@@ -14,6 +14,9 @@ export type Technique = (typeof TECHNIQUES)[number];
 /** How a page shows the running demo: filling the stage, or in a phone's frame. */
 export type StageKind = 'wide' | 'phone';
 
+/** What an effect is for: `showpiece` to be looked at, `product` a pattern an everyday app needs. */
+export type Use = 'showpiece' | 'product';
+
 export type Platform = 'iOS' | 'Android' | 'macOS' | 'Windows' | 'Linux' | 'Web';
 
 export interface Effect {
@@ -23,6 +26,7 @@ export interface Effect {
   /** The demo's name: `demos/<demo>.tsx`. */
   demo: string;
   category: Category;
+  use: Use;
   /** `phone` for an effect in the style of a phone app, `wide` for one of a website or desktop app. */
   stage: StageKind;
   /** The tile's height on the wall for a width of `TILE_WIDTH`. */
@@ -46,6 +50,7 @@ export const EFFECTS: Effect[] = [
     name: 'Card pack',
     demo: 'fx-card-pack',
     category: 'Cards',
+    use: 'showpiece',
     stage: 'wide',
     height: 560,
     description: 'Tear the foil open along the top, then turn the cards one by one until the rare one.',
@@ -59,6 +64,7 @@ export const EFFECTS: Effect[] = [
     name: 'Liquid glass tab bar',
     demo: 'fx-liquid-glass-tabs',
     category: 'Controls',
+    use: 'product',
     stage: 'phone',
     height: 380,
     description: 'A bar of glass that bends what scrolls behind it, with a pill to drag between tabs and a status menu that grows out of the bar.',
@@ -75,6 +81,7 @@ export const EFFECTS: Effect[] = [
     name: 'Holographic card',
     demo: 'fx-holographic-card',
     category: 'Cards',
+    use: 'showpiece',
     stage: 'wide',
     height: 440,
     description: 'A card that tilts with the pointer while the color and shine of its foil follow the angle.',
@@ -91,6 +98,7 @@ export const EFFECTS: Effect[] = [
     name: 'Delete to dust',
     demo: 'fx-delete-to-dust',
     category: 'Transitions',
+    use: 'showpiece',
     stage: 'phone',
     height: 380,
     description: 'A deleted photo breaks into grains that drift away, or burns from its edge, and comes back on undo.',
@@ -107,6 +115,7 @@ export const EFFECTS: Effect[] = [
     name: 'Genie minimize',
     demo: 'fx-genie-minimize',
     category: 'Transitions',
+    use: 'showpiece',
     stage: 'wide',
     height: 340,
     description: 'Windows you can drag pour into their dock icons along a curved funnel, and back out on a click.',
@@ -123,6 +132,7 @@ export const EFFECTS: Effect[] = [
     name: 'Gooey switch',
     demo: 'fx-gooey-switch',
     category: 'Controls',
+    use: 'showpiece',
     stage: 'wide',
     height: 260,
     description: 'A switch whose knob is a drop of liquid: it stretches, snaps across and pulls a tail behind it.',
@@ -139,6 +149,7 @@ export const EFFECTS: Effect[] = [
     name: 'Ripple transition',
     demo: 'fx-ripple-transition',
     category: 'Transitions',
+    use: 'showpiece',
     stage: 'wide',
     height: 400,
     description: 'A tap sends a ripple across the picture and the next one surfaces behind it; quick taps overlap.',
@@ -155,6 +166,7 @@ export const EFFECTS: Effect[] = [
     name: 'Mini player',
     demo: 'fx-mini-player',
     category: 'Transitions',
+    use: 'product',
     stage: 'phone',
     height: 480,
     description: 'A small player grows into the full one, and follows the finger back down.',
@@ -171,6 +183,7 @@ export const EFFECTS: Effect[] = [
     name: 'Rolling numbers',
     demo: 'fx-rolling-numbers',
     category: 'Text',
+    use: 'product',
     stage: 'wide',
     height: 260,
     description: 'Each digit rolls to its next value on its own, while signs and separators slide into place.',
@@ -197,11 +210,12 @@ export function builtEffects(root = ROOT): Effect[] {
 /**
  * The files of an effect's tile below `public/`, made by
  * `scripts/effects-media.py`: a still and a short silent loop that starts on
- * it. Without them the tile shows the name alone.
+ * it. Without them the tile shows the name alone. `stage` is a phone effect's
+ * whole screen, as its page's phone frame shows it.
  */
-export function effectMedia(id: string, root = ROOT): { poster?: string; loop?: string } {
+export function effectMedia(id: string, root = ROOT): { poster?: string; loop?: string; stage?: string } {
   const file = (path: string) => (existsSync(join(root, 'public', path)) ? path : undefined);
-  return { poster: file(`effects/${id}.webp`), loop: file(`effects/${id}.mp4`) };
+  return { poster: file(`effects/${id}.webp`), loop: file(`effects/${id}.mp4`), stage: file(`effects/${id}-stage.webp`) };
 }
 
 /** The most bytes a still and a loop may take; `scripts/effects-media.py` picks its quality to stay within them. */

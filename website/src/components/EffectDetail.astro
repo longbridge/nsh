@@ -27,7 +27,10 @@ const related = relatedEffects(effect, effects);
 const player = `${BASE}play/index.html?theme=dark#${effect.demo}`;
 const framed = effect.stage === 'phone';
 const staged = framed ? player.replace('?', '?idiom=phone&') : player;
-const { poster } = effectMedia(effect.id);
+const media = effectMedia(effect.id);
+// Only a phone's own screen matches the demo; a tile's still is blurred.
+const exact = framed && media.stage !== undefined;
+const still = exact ? media.stage : media.poster;
 const file = `${effect.demo}.tsx`;
 const code = await highlight(demoSource(effect.demo) ?? '');
 const arrow = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
@@ -57,7 +60,7 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   <div class="effect__stage" data-stage={effect.stage}>
     {hasPlayer()
       ? <div class="effect__device"><iframe src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
-          {poster && <div class="effect__still"><img src={`${BASE}${poster}`} alt="" fetchpriority="high" draggable="false" /></div>}
+          {still && <div class="effect__still" data-exact={exact ? '' : undefined}><img src={`${BASE}${still}`} alt="" fetchpriority="high" draggable="false" /></div>}
         </div>
       : <p>Run it on a simulator or device: <code>nsh run website/demos/{file}</code></p>}
   </div>
@@ -152,10 +155,11 @@ const external = arrow('M7 7h10v10M7 17 17 7');
     background: var(--background);
   }
   .effect__device { position: relative; height: 100%; }
-  /* Over the running demo, in the demos' page color, with the still at the
-     app's own size: it was recorded from a phone 390 points wide. */
-  .effect__still { position: absolute; inset: 0; display: grid; place-items: center; overflow: hidden; background: var(--background); pointer-events: none; }
-  .effect__still img { display: block; width: min(100%, 390px); max-height: 100%; object-fit: contain; }
+  /* Over the running demo. A still laid out like the demo is shown as it is;
+     any other only as blurred, dim color, so nothing doubles in the fade. */
+  .effect__still { position: absolute; inset: 0; overflow: hidden; background: var(--background); pointer-events: none; }
+  .effect__still img { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .effect__still:not([data-exact]) img { filter: blur(80px) brightness(0.4); scale: 1.4; }
   .effect__still[data-drawn] { visibility: hidden; opacity: 0; }
   @media (prefers-reduced-motion: no-preference) {
     .effect__still { transition: opacity 180ms ease, visibility 180ms; }
@@ -181,14 +185,15 @@ const external = arrow('M7 7h10v10M7 17 17 7');
       background: #050607;
       box-shadow: 0 24px 60px rgb(0 0 0 / 0.45);
     }
-    [data-stage="phone"] iframe {
+    /* The still is scaled as the demo is, so both fall on the same pixels. */
+    [data-stage="phone"] :is(iframe, .effect__still) {
       width: 390px;
       height: 844px;
       border-radius: 44px;
       transform: scale(var(--scale));
       transform-origin: 0 0;
     }
-    [data-stage="phone"] .effect__still { inset: calc(9px * var(--scale)); border-radius: calc(44px * var(--scale)); }
+    [data-stage="phone"] .effect__still { inset: calc(9px * var(--scale)) auto auto calc(9px * var(--scale)); }
   }
 
   .effect__about { display: flex; align-items: start; justify-content: space-between; gap: 1rem 2rem; padding-block: 1.5rem 2.5rem; }
@@ -225,6 +230,8 @@ const external = arrow('M7 7h10v10M7 17 17 7');
     .effect__bar :is(a) { min-height: 2.75rem; }
     /* Room beside and below to scroll the page past the demo. */
     .effect__stage, .effect__stage[data-stage="phone"] { height: 45rem; }
+    /* The demo has the reader's own width here, not the still's. */
+    .effect__still[data-exact] img { filter: blur(80px) brightness(0.4); scale: 1.4; }
     .effect__about { flex-direction: column; }
     .effect__actions [data-slot="button"] { min-height: 2.75rem; }
     .effect__actions [data-size="icon"] { min-width: 2.75rem; }

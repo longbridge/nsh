@@ -239,7 +239,9 @@ python3 scripts/effects-media.py [id ...]   # Chrome, ffmpeg, Python's playwrigh
 
 A still takes at most 40 kB and a loop 400 kB (`MEDIA_BUDGET` in `effects.ts`): the
 script lowers its quality to stay within them, and a test fails for a larger file.
-A detail page also shows the still over its demo until that has drawn (`initStage`).
+A detail page covers its demo until that has drawn (`initStage`): in the phone frame
+with `<id>-stage.webp`, the demo's own 390 by 844 screen, elsewhere with the tile's
+still, blurred. `use` tells a `showpiece` from a pattern for a `product`.
 
 `src/lib/masonry.ts` places the tiles, at build time and again when a filter changes.
 

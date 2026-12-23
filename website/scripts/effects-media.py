@@ -6,6 +6,8 @@ Chrome, uses it as `SCENES` says and writes, to `public/effects/`:
 
     <id>.mp4    a short silent loop
     <id>.webp   its first frame, the tile's still
+    <id>-stage.webp   for a `phone` effect: its whole screen, which its page
+                      shows until the demo runs
 
 Both are encoded as well as `MEDIA_BUDGET` there allows.
 
@@ -21,6 +23,7 @@ import argparse
 import base64
 import functools
 import http.server
+import io
 import json
 import math
 import pathlib
@@ -37,6 +40,8 @@ WEBSITE = pathlib.Path(__file__).resolve().parent.parent
 # The app's width in points, a phone's, and the files' width in pixels: twice
 # a tile's on the wall.
 POINTS = 390
+# The height of the phone frame on an effect's page.
+PHONE_HEIGHT = 844
 PIXELS = 640
 FPS = 30
 
@@ -151,15 +156,31 @@ def within(budget, path, qualities, encode):
     raise RuntimeError(f"{path.name}: {size} bytes at the lowest quality, at most {budget[path.suffix]}: make its scene shorter or calmer")
 
 
-def record(browser, origin, effect, out, budget):
-    visible = POINTS * effect["ratio"]
-    height = round(visible + CONTROLS.get(effect["id"], 0))
+def open_demo(browser, origin, effect, height):
     page = browser.new_page(viewport={"width": POINTS, "height": height}, device_scale_factor=2)
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(f"{origin}/play/index.html?theme=dark&idiom=phone#{effect['demo']}")
-    page.wait_for_function("document.getElementById('status').style.display === 'none' && document.getElementById('app').childElementCount > 0")
+    page.wait_for_function("document.getElementById('status').style.display === 'none' && document.querySelector('#app .nsh-v')")
     page.wait_for_timeout(1500)
+    return page, errors
+
+
+def picture_stage(browser, origin, effect, out, budget):
+    page, errors = open_demo(browser, origin, effect, PHONE_HEIGHT)
+    screen = Image.open(io.BytesIO(page.screenshot())).convert("RGB")
+    page.close()
+    if errors:
+        raise RuntimeError(f"{effect['id']}: {errors[0]}")
+    path = out / f"{effect['id']}-stage.webp"
+    quality = within(budget, path, range(82, 29, -4), lambda quality: screen.save(path, quality=quality, method=6))
+    print(f"{effect['id']}: stage {path.stat().st_size / 1000:.0f} kB (quality {quality})")
+
+
+def record(browser, origin, effect, out, budget):
+    visible = POINTS * effect["ratio"]
+    height = round(visible + CONTROLS.get(effect["id"], 0))
+    page, errors = open_demo(browser, origin, effect, height)
     hand = Hand(page, POINTS, height)
     frames = []
     cdp = page.context.new_cdp_session(page)
@@ -229,6 +250,8 @@ def main():
         browser = playwright.chromium.launch(channel="chrome", args=["--use-angle=metal"] if sys.platform == "darwin" else [])
         for effect in built:
             record(browser, origin, effect, out, budget)
+            if effect["stage"] == "phone":
+                picture_stage(browser, origin, effect, out, budget)
         browser.close()
 
 

@@ -267,8 +267,10 @@ disabled on Dark.
   (`stage: 'wide'`) fills it, unframed. One in the style of a phone app
   (`stage: 'phone'`) runs in a plain, drawn, dark phone of 390 by 844 points,
   scaled to fit; on a phone's screen it fills the stage without the frame.
-- Until the demo has drawn its first frame, shaders included, the effect's still
-  covers it, then fades out in 180ms (at once with reduced motion).
+- Until the demo has drawn its first frame, shaders included, a still covers
+  it, then fades out in 180ms (at once with reduced motion). In the phone frame
+  it is the demo's own first screen; elsewhere the tile's still, strongly
+  blurred and dimmed, so nothing shows twice as the demo comes in.
 
 ## Motion
 
