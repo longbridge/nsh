@@ -2584,14 +2584,13 @@ pub(crate) fn blink_caret_for_test(view: &NshView) {
 }
 
 /// `view` was removed ([`crate::input::removed`]): a field in it loses the
-/// focus without a blur, its `FOCUSED` state cleared.
-pub(crate) fn removed(surface: &Surface, view: &NshView) {
-    let field = FOCUS.with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()));
-    if let Some(field) = field
-        && crate::input::holds(view, &field)
-    {
-        drop_quietly(surface, &field);
-    }
+/// focus without a blur, its `FOCUSED` state cleared. Returns that field.
+pub(crate) fn removed(surface: &Surface, view: &NshView) -> Option<NshView> {
+    let field = FOCUS
+        .with(|f| f.borrow().get(&surface.key()).and_then(|f| f.view.clone()))
+        .filter(|field| crate::input::holds(view, field))?;
+    drop_quietly(surface, &field);
+    Some(field)
 }
 
 /// The focused `field` loses the focus without a word.
