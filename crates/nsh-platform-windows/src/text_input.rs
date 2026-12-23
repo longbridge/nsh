@@ -1444,10 +1444,7 @@ impl InputState {
             },
             SES_EX_NOACETATESELECTION as isize,
         );
-        // Spelling (and the touch keyboard's suggestions) where the app
-        // wants corrections: never in a password, shown or not.
-        let spell =
-            config.auto_correct && !config.secure && !config.visible_password() && config.editable;
+        let spell = checks_spelling(&config);
         drop(config);
         if !composing && self.applied_lcid.get() != target_lcid {
             apply_lcid_to(e, target_lcid.unwrap_or(0));
@@ -2024,6 +2021,13 @@ fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
     // SAFETY: a local out value.
     let _ = unsafe { layout.GetMetrics(&mut m) };
     m
+}
+
+/// Whether RichEdit checks the spelling of a field (and the touch keyboard
+/// suggests words): where the app wants corrections, never in a password,
+/// shown or not.
+fn checks_spelling(config: &InputConfig) -> bool {
+    config.auto_correct && !config.secure && !config.visible_password() && config.editable
 }
 
 /// Applies `CFM_LCID` to both RichEdit's default format and existing runs
@@ -3217,6 +3221,22 @@ fn uncut(input: &InputState, insert: impl FnOnce()) {
     input.set_limit(input.limit());
 }
 
+/// Runs `edit`, whose own text fits `maxLength`, and undoes the word RichEdit
+/// corrected to a longer one with it when that goes past the limit, which it
+/// does not heed for a correction: the word stays as typed, underlined.
+fn within_limit(input: &InputState, edit: impl FnOnce()) {
+    let Some(max) = input.config.borrow().max_length else {
+        edit();
+        return;
+    };
+    let before = char_count(&input.units());
+    edit();
+    let after = char_count(&input.units());
+    if after > max as usize && after > before {
+        input.send(EM_UNDO, 0, 0);
+    }
+}
+
 /// The characters (Unicode scalar values) of UTF-16 `units`; an unpaired
 /// surrogate counts as one.
 fn char_count(units: &[u16]) -> usize {
@@ -3558,7 +3578,7 @@ pub(crate) fn char_input(surface: &Rc<Surface>, text: &str) {
     }
     input.follow(&view);
     let fit = input.fit(&text);
-    uncut(&input, || type_text(&input, fit));
+    within_limit(&input, || uncut(&input, || type_text(&input, fit)));
     let changed = process(surface, &view, &input);
     if changed {
         key_press(surface, &view, key_of(fit));
@@ -4213,7 +4233,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             }
             0x59 | 0x5A => {
                 if editable && input.send(EM_CANREDO, 0, 0).0.0 != 0 {
-                    input.send(EM_REDO, 0, 0);
+                    within_limit(&input, || {
+                        input.send(EM_REDO, 0, 0);
+                    });
                     process(surface, &view, &input);
                 }
                 true
@@ -4226,8 +4248,32 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             }
             true
         }
+        // RichEdit checks and corrects only words whose characters followed
+        // a key down: with the characters alone (`char_input`) it leaves
+        // them as typed, without an underline. The key itself edits nothing
+        // there, and stays unhandled here, so that its character still comes.
+        _ if types_character(surface, event) && checks_spelling(&input.config.borrow()) => {
+            let lparam = 1
+                | (isize::from(event.scan as u8) << 16)
+                | (isize::from(event.extended) << 24)
+                | (isize::from(event.repeat) << 30);
+            input.send(WM_KEYDOWN, vk as usize, lparam);
+            false
+        }
         _ => false,
     }
+}
+
+/// Whether key down `event` queued a character for the window with the keys:
+/// not a shortcut (AltGr's Ctrl+Alt neither, which RichEdit may have one of
+/// its own for), nor a key the input method took.
+fn types_character(surface: &Surface, event: &KeyEvent) -> bool {
+    let m = event.modifiers;
+    event.translated
+        && !event.sys
+        && !(m.ctrl || m.alt || m.meta)
+        && event.vk != crate::keymap::VK_PROCESSKEY
+        && crate::keymap::has_queued_typed_char(surface, surface.input_root().id())
 }
 
 /// The top-level window that should own clipboard data copied or cut from
@@ -5895,6 +5941,67 @@ mod tests {
         );
         value(&view, text, 1);
         (view, input, cfg)
+    }
+
+    /// RichEdit checks the spelling only of characters that follow a key
+    /// down: a field that corrects sends it the one that queued the
+    /// character, and leaves the key unhandled so that the character comes.
+    #[test]
+    fn a_typing_key_reaches_richedit_where_spelling_is_checked() {
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, PostMessageW};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd = app.hwnd();
+        let (view, _, mut cfg) = make_input_with_family(surface, 506, "Segoe UI", "");
+        view.insert_before(&surface.root, None);
+        set_focus(surface, Some(&view));
+        let press = |modifiers: Modifiers, repeat: bool, types: bool| {
+            if types {
+                // SAFETY: posting to our own test window on this thread.
+                unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM('w' as usize), LPARAM(1)) }
+                    .unwrap();
+            }
+            crate::richedit::tests::take_key_downs();
+            let handled = key(
+                surface,
+                &KeyEvent {
+                    vk: 0x57,
+                    down: true,
+                    repeat,
+                    modifiers,
+                    scan: 0x11,
+                    extended: false,
+                    sys: false,
+                    translated: true,
+                    time: None,
+                },
+            );
+            let mut msg = MSG::default();
+            // SAFETY: removing our own message from this thread's queue.
+            let _ = unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE) };
+            assert!(!handled, "the key's character must still come");
+            crate::richedit::tests::take_key_downs()
+        };
+        let none = Modifiers::default();
+        let ctrl = Modifiers { ctrl: true, ..none };
+        let alt_gr = Modifiers { alt: true, ..ctrl };
+
+        cfg.auto_correct = true;
+        config(surface, &view, &cfg);
+        assert_eq!(press(none, false, true), [(0x57, 0x0011_0001)]);
+        assert_eq!(press(none, true, true), [(0x57, 0x4011_0001)]);
+        assert_eq!(press(none, false, false), [], "it types nothing");
+        assert_eq!(press(ctrl, false, true), [], "Ctrl's shortcuts are ours");
+        assert_eq!(press(alt_gr, false, true), [], "AltGr is Ctrl+Alt");
+
+        cfg.secure = true;
+        config(surface, &view, &cfg);
+        assert_eq!(press(none, false, true), [], "a password");
+        cfg.secure = false;
+        cfg.auto_correct = false;
+        config(surface, &view, &cfg);
+        assert_eq!(press(none, false, true), [], "autoCorrect off");
     }
 
     /// An explicit opaque `selectionColor` turns acetate selection off, so

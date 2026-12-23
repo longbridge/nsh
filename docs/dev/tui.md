@@ -1280,6 +1280,7 @@ permit clipboard writes; `nsh test` uses memory and never writes to the machine'
 | Font size, family, line height and letter spacing | Terminal font, display width and one row per line; imported fonts load from adjacent `assets/` or the development server |
 | Blur, materials, filters, backdrop effects, 3D transforms and blend modes | Left out |
 | View gradients (`backgroundImage`: linear, radial and conic) | The first stop as a fill, where the view has no fill of its own |
+| Gradient text (`backgroundClip: "text"`) | Each glyph in the background's color at its Cells, the box left empty |
 | Native animated values | Host-frame opacity, background/border/text colors, transforms and canvas slots; completion and cancellation reported |
 | 2D view transforms | Translation, rounded to Cells; scale, rotation and skew left out |
 | Canvas transforms | Affine paths on the braille grid, with animated numeric and color slots |
