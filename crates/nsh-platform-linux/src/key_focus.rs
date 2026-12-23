@@ -69,15 +69,38 @@ pub(crate) fn tab_with<R>(f: impl FnOnce() -> R) -> R {
 /// (`GtkWidget::focus`): only stops do, only then.
 pub(crate) fn offer(view: &NshView) {
     if TABBING.get() {
-        view.set_focusable(is_stop(view));
+        view.set_focusable(is_stop(view) && has_area(view));
     }
+}
+
+/// Whether `view` has an area, or is on its way to one in a layout
+/// animation. `display: none` lays out each view it holds at no size and
+/// unmaps none of them.
+fn has_area(view: &NshView) -> bool {
+    let size = crate::transition::frame_target(view)
+        .unwrap_or_else(|| view.state().frame)
+        .size;
+    size.width.0 > 0.0 && size.height.0 > 0.0
+}
+
+/// Whether GTK's focus traversal passes over `view` and everything in it
+/// ([`skips_subtree`]), or over the native widgets a view at no size hosts
+/// (an input's field, a component's). Any other view at no size may hold
+/// views that overflow it, and [`offer`] judges a stop.
+pub(crate) fn traversal_skips(view: &NshView) -> bool {
+    skips_subtree(view)
+        || (matches!(
+            view.kind(),
+            ViewKind::Input | ViewKind::Native | ViewKind::WebView | ViewKind::Video
+        ) && !has_area(view))
 }
 
 /// Whether GTK's focus traversal (Tab, Shift+Tab, the focus GTK hands out
 /// as a window maps) passes over `view` and everything in it: a disabled
 /// or `visibility: hidden` view takes its subtree out of it, the native
 /// fields in it too, as the headless runner and a browser's disabled
-/// `fieldset` do. `focus()` grabs the focus directly and is not affected.
+/// `fieldset` do. `focus()` grabs the focus directly; in such a view it is
+/// given up again as the batch ends ([`release_hidden_focus`]).
 pub(crate) fn skips_subtree(view: &NshView) -> bool {
     let state = view.state();
     state.style.hidden || state.props.accessibility.state.disabled
@@ -131,6 +154,66 @@ pub(crate) fn changed(view: &NshView) {
     if was_stop && !is_stop(view) {
         blur(view);
     }
+}
+
+/// A batch is applied: the keyboard focus leaves a stop or a field that the
+/// batch hid (`visibility: hidden` around it, or no area: `display: none`
+/// lays out each view it holds at no size) or disabled a view around, and
+/// its blur is reported. Neither unmaps a widget, so GTK would keep the
+/// focus there and the keys would act on what the user cannot see.
+/// [`changed`] sees only the view whose own style or props changed.
+pub(crate) fn release_hidden_focus(surface: &Surface) {
+    for root in std::iter::once(surface.root.clone())
+        .chain(crate::window::roots(surface).into_iter().map(|(_, r)| r))
+    {
+        let Some(window) = root.root() else { continue };
+        let Some(focus) = window.focus().filter(|focus| focus.is_ancestor(&root)) else {
+            continue;
+        };
+        // A GTK menu open over a view (an edit menu) has the focus itself,
+        // and shows whatever the view does.
+        if focus
+            .ancestor(gtk::Popover::static_type())
+            .is_some_and(|popover| popover.is_ancestor(&root))
+        {
+            continue;
+        }
+        // The view itself, or the one holding the field or hosted widget.
+        let view = match focus.downcast::<NshView>() {
+            Ok(view) => Some(view),
+            Err(focus) => focus.ancestor(NshView::static_type()).and_downcast(),
+        };
+        if let Some(view) = view
+            && view != root
+            && !keeps_focus(&view)
+        {
+            // A selection the focus is in goes with it: kept, it would show
+            // with no key to copy it, and take the focus back as its text
+            // changes.
+            crate::selectable_view::clear_in(surface, &view);
+            crate::text::clear_selection(&view);
+            window.set_focus(None::<&gtk::Widget>);
+        }
+    }
+}
+
+/// Whether `view`, which has the focus or holds the widget that has it, may
+/// keep it: it has an area, and neither it nor a view around it is
+/// `visibility: hidden` or disabled. The focus of a selectable area is its
+/// selection's ([`crate::selectable_view`]), which a disabled region keeps:
+/// its text stays selectable.
+fn keeps_focus(view: &NshView) -> bool {
+    if !has_area(view) {
+        return false;
+    }
+    let selection = view.is_focus() && view.state().states & state::FOCUSED == 0;
+    std::iter::successors(Some(view.clone()), NshView::parent_view).all(|view| {
+        if selection {
+            !view.state().style.hidden
+        } else {
+            !skips_subtree(&view)
+        }
+    })
 }
 
 /// `focus()` on a view that is not an input: the focus moves to it as Tab
@@ -1055,6 +1138,384 @@ mod tests {
                 }),
             });
         });
+    }
+
+    /// A pane (2) holding a stop (3), a field (4) and a view that takes no
+    /// presses (5).
+    fn pane(surface: &Rc<Surface>) {
+        let mut items = Vec::new();
+        for (id, parent, kind, area) in [
+            (2, ROOT_ID, ViewKind::View, frame(0.0, 0.0, 100.0, 120.0)),
+            (3, 2, ViewKind::View, frame(0.0, 0.0, 100.0, 30.0)),
+            (4, 2, ViewKind::Input, frame(0.0, 40.0, 100.0, 30.0)),
+            (5, 2, ViewKind::View, frame(0.0, 80.0, 100.0, 30.0)),
+        ] {
+            items.extend([
+                MountItem::Create { id, kind },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame { id, frame: area },
+            ]);
+        }
+        let mut events = EventMask::default();
+        events.set(EventKind::Press, true);
+        items.push(MountItem::Events { id: 3, events });
+        items.push(MountItem::Input {
+            id: 4,
+            config: Box::default(),
+        });
+        apply(surface, &items);
+    }
+
+    fn pane_style(hidden: bool, opacity: f32) -> MountItem {
+        MountItem::ViewStyle {
+            id: 2,
+            style: Box::new(ViewStyle {
+                hidden,
+                opacity,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn pane_disabled() -> MountItem {
+        let mut props = ViewProps::default();
+        props.accessibility.state.disabled = true;
+        MountItem::ViewProps {
+            id: 2,
+            props: Box::new(props),
+        }
+    }
+
+    /// Applies `items` as a whole batch, with its end.
+    fn batch(surface: &Rc<Surface>, items: &[MountItem]) {
+        apply(surface, items);
+        surface.mounter.borrow_mut().end_batch(surface);
+    }
+
+    /// A focused stop or field in a pane gives the focus up as the batch
+    /// that hides or disables the pane ends: `visibility: hidden` changes
+    /// only the pane's style, `display: none` only the frames. A restyle
+    /// that keeps the pane visible leaves the focus.
+    #[test]
+    fn hiding_a_pane_releases_the_focus_inside() {
+        let gone = [2, 3, 4, 5].map(|id| MountItem::Frame {
+            id,
+            frame: frame(0.0, 0.0, 0.0, 0.0),
+        });
+        for (name, change, released) in [
+            ("visibility: hidden", vec![pane_style(true, 1.0)], true),
+            ("display: none", gone.to_vec(), true),
+            ("disabled", vec![pane_disabled()], true),
+            ("a visible restyle", vec![pane_style(false, 0.5)], false),
+        ] {
+            for focused in [3, 4] {
+                let change = change.clone();
+                run(move || {
+                    let surface = surface();
+                    pane(&surface);
+                    let window = show(&surface);
+                    let target = view(&surface, focused);
+                    let holds = || {
+                        GtkWindowExt::focus(&window).is_some_and(|focus| {
+                            focus == *target.upcast_ref::<gtk::Widget>()
+                                || focus.is_ancestor(&target)
+                        })
+                    };
+                    assert!(wait_until(|| target.is_mapped()));
+                    let focus = MountItem::Command {
+                        id: focused,
+                        command: Command::Focus,
+                    };
+                    batch(&surface, &[focus]);
+                    assert!(wait_until(holds), "{name}: view {focused} takes the focus");
+
+                    batch(&surface, &change);
+                    let held = holds();
+                    let state = target.state().states & state::FOCUSED != 0;
+                    window.destroy();
+                    assert_eq!(held, !released, "{name}: view {focused}'s native focus");
+                    assert_eq!(state, !released, "{name}: view {focused}'s FOCUSED state");
+                });
+            }
+        }
+    }
+
+    /// Tab, either way, passes by the stop, the field and the hosted widget
+    /// of a pane that is `display: none`, wherever the pane is among the
+    /// other stops.
+    #[test]
+    fn tab_passes_what_a_pane_laid_out_at_no_size_holds() {
+        for y in [0.0, 60.0, 190.0] {
+            run(move || {
+                let surface = surface();
+                pane(&surface);
+                let mut items = Vec::new();
+                for (id, y) in [(6, 10.0), (7, 150.0)] {
+                    let mut events = EventMask::default();
+                    events.set(EventKind::Press, true);
+                    items.extend([
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::View,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id,
+                            frame: frame(0.0, y, 100.0, 30.0),
+                        },
+                        MountItem::Events { id, events },
+                    ]);
+                }
+                items.extend([
+                    MountItem::Create {
+                        id: 8,
+                        kind: ViewKind::Native,
+                    },
+                    MountItem::Insert {
+                        parent: 2,
+                        child: 8,
+                        before: None,
+                    },
+                ]);
+                items.extend([2, 3, 4, 5, 8].map(|id| MountItem::Frame {
+                    id,
+                    frame: frame(0.0, if id == 2 { y } else { 0.0 }, 0.0, 0.0),
+                }));
+                batch(&surface, &items);
+                view(&surface, 8).set_native(&gtk::Entry::new(), frame(0.0, 0.0, 0.0, 0.0));
+                let window = show(&surface);
+                let (first, last) = (view(&surface, 6), view(&surface, 7));
+                assert!(wait_until(|| last.is_mapped()));
+                let mut order = Vec::new();
+                for direction in [
+                    gtk::DirectionType::TabForward,
+                    gtk::DirectionType::TabForward,
+                    gtk::DirectionType::TabBackward,
+                ] {
+                    tab_with(|| window.child_focus(direction));
+                    order.push(GtkWindowExt::focus(&window));
+                }
+                window.destroy();
+                let stop = |view: &NshView| Some(view.clone().upcast::<gtk::Widget>());
+                assert_eq!(order, [stop(&first), stop(&last), stop(&first)], "y={y}");
+            });
+        }
+    }
+
+    /// A view focused for its selection (a selectable area, no stop) keeps
+    /// both as a view around is disabled, whose text stays selectable, and
+    /// gives both up as the pane hides: its text changing while hidden does
+    /// not take the focus back. An area that is a stop too gives them up the
+    /// same way.
+    #[test]
+    fn a_disabled_pane_leaves_a_selection_its_focus() {
+        use nsh_core::{AttributedText, TextLayout};
+        let text = |s: &str| MountItem::Text {
+            id: 6,
+            text: std::sync::Arc::new(AttributedText {
+                text: s.into(),
+                ..Default::default()
+            }),
+            layout: TextLayout(std::sync::Arc::new(())),
+            content: frame(0.0, 0.0, 100.0, 30.0),
+        };
+        let gone = [2, 3, 4, 5, 6].map(|id| MountItem::Frame {
+            id,
+            frame: frame(0.0, 0.0, 0.0, 0.0),
+        });
+        for (stop, hide) in [
+            (false, vec![pane_style(true, 1.0)]),
+            (false, gone.to_vec()),
+            (true, vec![pane_style(true, 1.0)]),
+        ] {
+            run(move || {
+                let surface = surface();
+                pane(&surface);
+                let props = ViewProps {
+                    selectable_view: true,
+                    focusable: stop.then_some(true),
+                    ..Default::default()
+                };
+                batch(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: 6,
+                            kind: ViewKind::Text,
+                        },
+                        MountItem::Insert {
+                            parent: 5,
+                            child: 6,
+                            before: None,
+                        },
+                        MountItem::ViewProps {
+                            id: 5,
+                            props: Box::new(props),
+                        },
+                        MountItem::Frame {
+                            id: 6,
+                            frame: frame(0.0, 0.0, 100.0, 30.0),
+                        },
+                        text("Selectable"),
+                    ],
+                );
+                let window = show(&surface);
+                let area = view(&surface, 5);
+                assert!(wait_until(|| area.is_mapped()));
+                let held = || {
+                    (
+                        area.is_focus(),
+                        crate::selectable_view::has_selection(&surface, &area),
+                    )
+                };
+                let select = MountItem::Command {
+                    id: 5,
+                    command: Command::SelectAll,
+                };
+                batch(&surface, &[select]);
+                let selected = held();
+                // A disabled stop has no focus to keep.
+                if !stop {
+                    batch(&surface, &[pane_disabled()]);
+                }
+                let disabled = held();
+                batch(&surface, &hide);
+                let hidden = held();
+                batch(&surface, &[text("Selectable text")]);
+                let changed = held();
+                window.destroy();
+                assert_eq!((selected, disabled), ((true, true), (true, true)));
+                assert_eq!(
+                    (hidden, changed),
+                    ((false, false), (false, false)),
+                    "stop: {stop}"
+                );
+            });
+        }
+    }
+
+    /// A selectable text's own selection goes with its focus as well.
+    #[test]
+    fn hiding_a_pane_ends_the_selection_of_a_text_inside() {
+        use nsh_core::{AttributedText, TextLayout};
+        run(|| {
+            let surface = surface();
+            pane(&surface);
+            let mut content = AttributedText {
+                selectable: Some(true),
+                ..Default::default()
+            };
+            content.push("Selectable", nsh_core::ResolvedTextStyle::default());
+            batch(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 6,
+                        kind: ViewKind::Text,
+                    },
+                    MountItem::Insert {
+                        parent: 2,
+                        child: 6,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 6,
+                        frame: frame(0.0, 0.0, 100.0, 30.0),
+                    },
+                    MountItem::Text {
+                        id: 6,
+                        text: std::sync::Arc::new(content),
+                        layout: TextLayout(std::sync::Arc::new(())),
+                        content: frame(0.0, 0.0, 100.0, 30.0),
+                    },
+                ],
+            );
+            let window = show(&surface);
+            let text = view(&surface, 6);
+            assert!(wait_until(|| text.is_mapped()));
+            text.activate_action("selection.select-all", None)
+                .expect("the text's own action");
+            // It can take the focus only while it has a selection.
+            let selected = (text.is_focus(), text.is_focusable());
+            batch(&surface, &[pane_style(true, 1.0)]);
+            let hidden = (text.is_focus(), text.is_focusable());
+            window.destroy();
+            assert_eq!((selected, hidden), ((true, true), (false, false)));
+        });
+    }
+
+    /// The edit menu open over a view keeps the focus GTK gave its item,
+    /// though a view around is disabled.
+    #[test]
+    fn an_open_menu_keeps_its_focus_in_a_disabled_pane() {
+        run(|| {
+            let surface = surface();
+            pane(&surface);
+            let window = show(&surface);
+            let area = view(&surface, 5);
+            assert!(wait_until(|| area.is_mapped()));
+            let item = gtk::Button::with_label("Copy");
+            let menu = gtk::Popover::new();
+            menu.set_child(Some(&item));
+            menu.set_parent(&area);
+            menu.popup();
+            let opened = wait_until(|| item.is_mapped() && (item.is_focus() || item.grab_focus()));
+            batch(&surface, &[pane_disabled()]);
+            let kept = item.is_focus();
+            menu.unparent();
+            window.destroy();
+            assert_eq!((opened, kept), (true, true));
+        });
+    }
+
+    /// A field that a layout animation grows from no width keeps the focus
+    /// it is given in the batch that starts it, and one shrinking to
+    /// nothing gives it up as it starts.
+    #[test]
+    fn a_layout_animation_is_judged_by_where_it_ends() {
+        let grow = |from: f32, to: f32| {
+            run(move || {
+                let surface = surface();
+                pane(&surface);
+                let resize = |width| MountItem::Frame {
+                    id: 4,
+                    frame: frame(0.0, 40.0, width, 30.0),
+                };
+                batch(&surface, &[resize(from)]);
+                let window = show(&surface);
+                let field = view(&surface, 4);
+                assert!(wait_until(|| field.is_mapped()));
+                batch(
+                    &surface,
+                    &[
+                        MountItem::LayoutAnimation(nsh_core::LayoutAnimation::EASE_IN_EASE_OUT),
+                        resize(to),
+                        MountItem::Command {
+                            id: 4,
+                            command: Command::Focus,
+                        },
+                    ],
+                );
+                let animates = crate::transition::frame_target(&field).is_some();
+                let focused =
+                    GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&field));
+                window.destroy();
+                (animates, focused)
+            })
+        };
+        for (from, to, focused) in [(0.0, 100.0, true), (100.0, 0.0, false)] {
+            if let Some(seen) = grow(from, to) {
+                assert_eq!(seen, (true, focused), "{from} to {to}");
+            }
+        }
     }
 
     /// The display's keycode for `key`.

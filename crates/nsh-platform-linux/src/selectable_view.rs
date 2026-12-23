@@ -472,16 +472,18 @@ impl Area {
 // --- Gestures -----------------------------------------------------------------------
 
 /// A pointer went down on `hit` (a hosted widget when `native`): clears a
-/// selection anywhere else, and returns the area a mouse press there
-/// selects in (its drags select rather than pan).
+/// selection anywhere else unless the press `keeps` it
+/// ([`crate::input::keeps_selection`]), and returns the area a mouse press
+/// there selects in (its drags select rather than pan).
 pub(crate) fn pressed(
     surface: &Surface,
     hit: &NshView,
     mouse: bool,
     native: bool,
+    keeps: bool,
 ) -> Option<NshView> {
     let state = &surface.selection;
-    if state.areas.borrow().is_empty() {
+    if keeps || state.areas.borrow().is_empty() {
         return None;
     }
     let area = area_of(hit).filter(|_| !native);
@@ -750,8 +752,15 @@ fn key_in(surface: &Rc<Surface>, id: NodeId, key: gdk::Key, modifiers: gdk::Modi
     match key {
         Key::c | Key::C | Key::Insert if ctrl && selected => copy(surface, id),
         Key::a | Key::A if ctrl => select_all(surface, id),
-        // Without a selection Escape goes on (to going back).
-        Key::Escape if selected => clear(surface, id),
+        // Without a selection Escape goes on (to going back), and with a
+        // dialog over it.
+        Key::Escape
+            if selected
+                && view_of(surface, id)
+                    .is_some_and(|area| crate::navigation::in_focus_scope(surface, &area)) =>
+        {
+            clear(surface, id)
+        }
         _ => return false,
     }
     true
@@ -1218,6 +1227,87 @@ The allow list is saved with one click. The Worker checks every address before i
                 ),
             ),
         )
+    }
+
+    #[cfg(feature = "dev")]
+    #[component]
+    fn Reply() -> impl IntoElement {
+        view()
+            .flex_1()
+            .items_start()
+            .child(view().selectable(true).child(text("alpha beta gamma")))
+            .child(text("delta epsilon").selectable(true))
+            .child(view().on_press(|| {}).child(text("Reply")))
+            .child(
+                view()
+                    .focusable(true)
+                    .on_press_down(|| {})
+                    .child(text("Editor")),
+            )
+            .child(text("Blank"))
+    }
+
+    /// A press on a button leaves what is selected elsewhere selected, for
+    /// its action; one on a view that takes the keyboard or on blank space
+    /// ends it.
+    #[test]
+    #[cfg(feature = "dev")]
+    fn a_press_on_a_button_keeps_the_selection_it_acts_on() {
+        use crate::input::{Simulated, simulate};
+        run(|| {
+            let surface = surface();
+            surface.start(nsh_engine::EngineConfig::new(
+                nsh_engine::Root::of::<Reply>(),
+            ));
+            let window = show(&surface);
+            window.set_default_size(400, 400);
+            let find = |content: &str| {
+                let views: Vec<NshView> =
+                    surface.mounter.borrow().views.values().cloned().collect();
+                views.into_iter().find(|v| {
+                    v.is_mapped()
+                        && v.state()
+                            .text
+                            .as_ref()
+                            .is_some_and(|t| t.text.text == *content)
+                })
+            };
+            assert!(wait_until(|| find("Blank").is_some()));
+            wait_until(|| false);
+            let at = |content: &str, dx: f32| {
+                let p = find(content)
+                    .unwrap()
+                    .compute_point(&surface.root, &graphene::Point::new(dx, 5.0))
+                    .unwrap();
+                (p.x(), p.y())
+            };
+            let click = |content: &str| {
+                let (x, y) = at(content, 5.0);
+                simulate(&surface, Simulated::Down(x, y));
+                simulate(&surface, Simulated::Up(x, y));
+            };
+            let area = area_of(&find("alpha beta gamma").unwrap()).unwrap();
+            let select = || {
+                let ((x, y), (tx, ty)) =
+                    (at("alpha beta gamma", 1.0), at("alpha beta gamma", 40.0));
+                simulate(&surface, Simulated::Down(x, y));
+                simulate(&surface, Simulated::Move(tx, ty));
+                simulate(&surface, Simulated::Up(tx, ty));
+                assert!(has_selection(&surface, &area));
+            };
+            select();
+            click("Reply");
+            assert!(has_selection(&surface, &area));
+            click("Editor");
+            assert!(!has_selection(&surface, &area));
+            select();
+            click("Blank");
+            assert!(!has_selection(&surface, &area));
+            // Another text's selection takes its place.
+            select();
+            click("delta epsilon");
+            assert!(!has_selection(&surface, &area));
+        });
     }
 
     /// A press on a character of the second paragraph, where it is drawn,

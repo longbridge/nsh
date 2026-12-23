@@ -3456,16 +3456,27 @@ impl Selection {
             let Some(view) = weak.upgrade() else {
                 return glib::Propagation::Proceed;
             };
-            let root = c.widget();
-            let inside = root
-                .as_ref()
+            let stays = c
+                .widget()
                 .and_then(|root| {
                     let (x, y) = event.position()?;
                     let (sx, sy) = root.native()?.surface_transform();
-                    root.pick(x - sx, y - sy, gtk::PickFlags::DEFAULT)
+                    let (x, y) = (x - sx, y - sy);
+                    let hit = root.pick(x, y, gtk::PickFlags::DEFAULT)?;
+                    if hit == *view.upcast_ref::<gtk::Widget>() || hit.is_ancestor(&view) {
+                        return Some(true);
+                    }
+                    // A control may act on what is selected.
+                    let mut top = view.clone();
+                    while let Some(parent) = top.parent_view() {
+                        top = parent;
+                    }
+                    let at = gtk::graphene::Point::new(x as f32, y as f32);
+                    let at = root.compute_point(&top, &at)?;
+                    Some(crate::input::press_keeps_selection(&top, at.x(), at.y()))
                 })
-                .is_some_and(|w| w == *view.upcast_ref::<gtk::Widget>() || w.is_ancestor(&view));
-            if !inside {
+                .unwrap_or_default();
+            if !stays {
                 // Later: the controller is not removed while it runs.
                 glib::idle_add_local_once(move || select(&view, None));
             }
@@ -3536,6 +3547,11 @@ fn select(view: &NshView, range: Option<(u32, u32)>) {
             s.release(view);
         }
     }
+}
+
+/// Clears the selection of `view`'s own text, and its focus with it.
+pub(crate) fn clear_selection(view: &NshView) {
+    select(view, None);
 }
 
 /// A press of the primary button (`n`: the click count).

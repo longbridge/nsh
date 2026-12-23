@@ -228,6 +228,11 @@ pub(crate) struct AppConfig {
     /// App icon: a square PNG, SVG or Apple `.icon`, relative to `nsh.json`;
     /// one for every target or one per platform ([`AppIcon`]).
     pub(crate) icon: Option<AppIcon>,
+    /// The files and directories a desktop app ships besides those it
+    /// imports, relative to `nsh.json`; `macos`, `windows` and `linux` add
+    /// their own ([`crate::app_assets`]).
+    #[serde(default)]
+    pub(crate) assets: Vec<PathBuf>,
     /// The lowest runtime that runs a signed package (`nsh publish`).
     pub(crate) min_runtime: Option<String>,
     /// The NSH versions the app is written for (`">=0.5"`), which every
@@ -2555,6 +2560,12 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     if !matches!(options.target, PackageTarget::Web | PackageTarget::Tui) {
         crate::updater::add_config(config, &id, &config_dir(&entry), options.out, &mut built)?;
     }
+    crate::app_assets::add(
+        config,
+        &config_dir(&entry),
+        options.target.asset_target(),
+        &mut built,
+    )?;
     // An app builds its own release runner: with only the native features
     // its bundle can reach, and those `nsh.json` keeps. A TSX app does too
     // where cargo is, else it ships the prebuilt runner, which has all.
@@ -3134,13 +3145,10 @@ fn package_linux(
     if let Some(json) = built.capabilities_json() {
         fs::write(resources.join("capabilities.json"), json)?;
     }
-    for asset in built.assets_for(options.target.asset_target()) {
-        let dest = resources.join("assets").join(&asset.path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
-    }
+    crate::app_assets::copy(
+        built.assets_for(options.target.asset_target()),
+        &resources.join("assets"),
+    )?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     let info = desktop_app_json(config, name, id, version);
     fs::write(resources.join("app.json"), info.to_string())?;
@@ -3284,13 +3292,10 @@ fn package_tui(
     if let Some(json) = built.capabilities_json() {
         fs::write(resources.join("capabilities.json"), json)?;
     }
-    for asset in built.assets_for(options.target.asset_target()) {
-        let dest = resources.join("assets").join(&asset.path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
-    }
+    crate::app_assets::copy(
+        built.assets_for(options.target.asset_target()),
+        &resources.join("assets"),
+    )?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     fs::write(
         resources.join("app.json"),
@@ -3444,13 +3449,10 @@ fn package_macos(
     if let Some(json) = built.capabilities_json() {
         fs::write(nsh.join("capabilities.json"), json)?;
     }
-    for asset in built.assets_for(options.target.asset_target()) {
-        let dest = nsh.join("assets").join(&asset.path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
-    }
+    crate::app_assets::copy(
+        built.assets_for(options.target.asset_target()),
+        &nsh.join("assets"),
+    )?;
     copy_apple_sounds(config, built, &resources)?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     let mut info = serde_json::json!({ "name": name, "id": id, "version": version });
@@ -3622,20 +3624,25 @@ fn seal_macos_app(
             }
         }
     }
-    // The app's signature seals its extensions': sign them inside-out first.
-    crate::app_extensions::sign_macos(extensions, Some(identity), out)?;
     let contents = app.join("Contents");
+    let assets = contents.join("Resources/nsh/assets");
     if let Some(profile) = profile {
         // Embedded before signing: the signature seals it.
         fs::copy(&profile.path, contents.join("embedded.provisionprofile"))
             .with_context(|| format!("copy {}", profile.path.display()))?;
     }
+    // Copies keep their extended attributes. `codesign` refuses a file with
+    // Finder information, which any asset may have, and App Store Connect a
+    // package with one still marked as downloaded (ITMS-91109), as a profile
+    // or an asset from a browser is.
     if store {
-        // App Store Connect refuses a package with a file still marked as
-        // downloaded (ITMS-91109), as a profile or an asset from a browser
-        // is: copies keep their extended attributes.
         clear_extended_attributes(app)?;
+    } else if assets.is_dir() {
+        clear_extended_attributes(&assets)?;
     }
+    // The app's signature seals what is inside: sign that first.
+    crate::app_extensions::sign_macos(extensions, Some(identity), out)?;
+    crate::app_assets::sign_macos(&assets, identity)?;
     codesign_macos(app, identity, entitlements_path.as_deref())?;
     codesign_verify(app)
 }
@@ -3671,7 +3678,8 @@ fn macos_signing(
     Ok((Some(profile), entitlements))
 }
 
-/// Removes the extended attributes of `app` and everything in it.
+/// Removes the extended attributes of `app` and everything in it, but the
+/// signatures of scripts, which are attributes (`com.apple.cs.…`).
 ///
 /// Walks the bundle and removes each attribute through the system calls,
 /// rather than running `xattr -cr`: the `xattr` first on `PATH` need not be
@@ -3693,12 +3701,13 @@ fn clear_extended_attributes(app: &Path) -> anyhow::Result<()> {
 #[cfg(not(target_os = "macos"))]
 fn clear_extended_attributes(app: &Path) -> anyhow::Result<()> {
     bail!(
-        "cannot clear the extended attributes of {}: a Mac App Store package is made on macOS",
+        "cannot clear the extended attributes of {}: a macOS package is signed on macOS",
         app.display()
     );
 }
 
-/// Removes the extended attributes of `path` itself.
+/// Removes the extended attributes of `path` itself
+/// ([`clear_extended_attributes`]).
 #[cfg(target_os = "macos")]
 fn clear_path_attributes(path: &Path) -> anyhow::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
@@ -3738,7 +3747,7 @@ fn clear_path_attributes(path: &Path) -> anyhow::Result<()> {
     names.truncate(size as usize);
     for name in names
         .split(|&byte| byte == 0)
-        .filter(|name| !name.is_empty())
+        .filter(|name| !name.is_empty() && !name.starts_with(b"com.apple.cs."))
     {
         let c_name = CString::new(name).expect("split at NUL bytes");
         // SAFETY: both are NUL-terminated strings.
@@ -4757,8 +4766,20 @@ pub(crate) fn codesign_macos(
     identity: &str,
     entitlements: Option<&Path>,
 ) -> anyhow::Result<()> {
+    run_codesign(bundle, codesign_macos_args(bundle, identity, entitlements))
+}
+
+/// Signs code the app ships ready-made as [`codesign_macos`] does, keeping
+/// the entitlements of the signature it has.
+pub(crate) fn codesign_nested(code: &Path, identity: &str) -> anyhow::Result<()> {
+    let mut args = vec!["--preserve-metadata=entitlements".into()];
+    args.extend(codesign_macos_args(code, identity, None));
+    run_codesign(code, args)
+}
+
+fn run_codesign(bundle: &Path, args: Vec<OsString>) -> anyhow::Result<()> {
     let output = Command::new("codesign")
-        .args(codesign_macos_args(bundle, identity, entitlements))
+        .args(args)
         .stdout(Stdio::null())
         .output()
         .context("run codesign")?;
@@ -5951,6 +5972,29 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `<dir>/<name>.app`, whose main executable is a script.
+    #[cfg(target_os = "macos")]
+    fn script_app(dir: &Path, name: &str) -> PathBuf {
+        let app = dir.join(format!("{name}.app"));
+        let macos = app.join("Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        let executable = macos.join(name);
+        fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut plist = plist::Dictionary::new();
+        plist.insert("CFBundleExecutable".into(), name.into());
+        plist.insert(
+            "CFBundleIdentifier".into(),
+            format!("dev.nsh.{name}").into(),
+        );
+        plist.insert("CFBundlePackageType".into(), "APPL".into());
+        plist::Value::Dictionary(plist)
+            .to_file_xml(app.join("Contents/Info.plist"))
+            .unwrap();
+        app
+    }
+
     /// A macOS package is signed only with `--sign`, as an iOS package is:
     /// without it the bundle stays unsigned, its entitlements written next
     /// to it for the signing that follows; `--sign -` signs it ad hoc and
@@ -5960,26 +6004,6 @@ mod tests {
     fn macos_apps_are_signed_only_with_an_identity() {
         let dir = std::env::temp_dir().join(format!("nsh-macos-seal-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let bundle = |name: &str| {
-            let app = dir.join(format!("{name}.app"));
-            let macos = app.join("Contents/MacOS");
-            fs::create_dir_all(&macos).unwrap();
-            let executable = macos.join(name);
-            fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
-            let mut plist = plist::Dictionary::new();
-            plist.insert("CFBundleExecutable".into(), name.into());
-            plist.insert(
-                "CFBundleIdentifier".into(),
-                format!("dev.nsh.{name}").into(),
-            );
-            plist.insert("CFBundlePackageType".into(), "APPL".into());
-            plist::Value::Dictionary(plist)
-                .to_file_xml(app.join("Contents/Info.plist"))
-                .unwrap();
-            app
-        };
         let signature = |app: &Path| {
             let output = Command::new("codesign")
                 .arg("-dv")
@@ -5998,7 +6022,7 @@ mod tests {
             store: false,
         };
 
-        let unsigned = bundle("Unsigned");
+        let unsigned = script_app(&dir, "Unsigned");
         let mut entitlements = plist::Dictionary::new();
         entitlements.insert("com.apple.security.app-sandbox".into(), true.into());
         seal_macos_app(&unsigned, None, signing(entitlements), &dir, "Unsigned").unwrap();
@@ -6014,7 +6038,7 @@ mod tests {
             Some(true)
         );
 
-        let ad_hoc = bundle("AdHoc");
+        let ad_hoc = script_app(&dir, "AdHoc");
         seal_macos_app(
             &ad_hoc,
             Some("-"),
@@ -6029,6 +6053,69 @@ mod tests {
         assert!(!dir.join("AdHoc.entitlements").exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The programs an app ships are signed with it, whatever attributes
+    /// their files came with: `codesign` refuses Finder information, and a
+    /// script's signature is an attribute.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_apps_sign_the_programs_they_ship() {
+        let dir = std::env::temp_dir().join(format!("nsh-macos-assets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let run = |program: &str, args: &[&str], path: &Path| {
+            let output = Command::new(program).args(args).arg(path).output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{program} {args:?}: {text}");
+            text
+        };
+        for (name, store) in [("Direct", false), ("Store", true)] {
+            let app = script_app(&dir, name);
+            let assets = app.join("Contents/Resources/nsh/assets");
+            fs::create_dir_all(&assets).unwrap();
+
+            let program = assets.join("program");
+            fs::copy("/usr/bin/true", &program).unwrap();
+            let mut jit = plist::Dictionary::new();
+            jit.insert("com.apple.security.cs.allow-jit".into(), true.into());
+            let entitlements = dir.join("jit.entitlements");
+            plist::Value::Dictionary(jit)
+                .to_file_xml(&entitlements)
+                .unwrap();
+            let sign = ["--force", "--sign", "-"];
+            let entitlements = entitlements.to_str().unwrap();
+            let with = [&sign[..], &["--entitlements", entitlements]].concat();
+            run("codesign", &with, &program);
+            // Finder information, and what a browser leaves.
+            let finder = format!("{}4{}", "0".repeat(17), "0".repeat(46));
+            let finder = ["-wx", "com.apple.FinderInfo", &finder];
+            run("/usr/bin/xattr", &finder, &program);
+            let quarantine = ["-w", "com.apple.quarantine", "0081;0;Safari;"];
+            run("/usr/bin/xattr", &quarantine, &program);
+
+            // A helper app with a script beside its main executable.
+            let helper = script_app(&assets, "Helper");
+            let script = helper.join("Contents/MacOS/script.sh");
+            fs::write(&script, "#!/bin/sh\n").unwrap();
+            run("codesign", &sign, &script);
+
+            let signing = MacosSigning {
+                extensions: &[],
+                profile: None,
+                entitlements: plist::Dictionary::new(),
+                store,
+            };
+            seal_macos_app(&app, Some("-"), signing, &dir, name).unwrap();
+            for code in [&program, &helper, &app] {
+                run("codesign", &["--verify", "--deep", "--strict"], code);
+            }
+            let kept = run("codesign", &["-d", "--entitlements", "-"], &program);
+            assert!(kept.contains("com.apple.security.cs.allow-jit"), "{kept}");
+            let attributes = run("/usr/bin/xattr", &[], &program);
+            assert!(!attributes.contains("quarantine"), "{attributes}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
