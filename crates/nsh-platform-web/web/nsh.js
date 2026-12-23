@@ -494,8 +494,13 @@ const KEYFRAMES = `
    across it takes no pointer events. The cell sticks inside it, at its left in either direction. */
 .nsh-track { position: absolute; z-index: 5; }
 .nsh-track > .nsh-v { position: sticky; margin-right: auto; }
+/* A scroll view's border stays on its edges as the content scrolls. It is the only box there with a height in the
+   flow, the viewport's, so it adds nothing to scroll. */
+.nsh-scroll > .nsh-border { position: sticky; box-sizing: border-box; width: 100%; height: 100%; }
 /* A list with sticky cells keeps their z-index to itself: above its other cells, never over the views after it. */
 .nsh-sticky { isolation: isolate; }
+/* Its border is over its sticky cells and a pinned bar too: after them, at the bar's z-index (op_sticky). */
+.nsh-sticky > .nsh-border { z-index: 6; }
 .nsh-fill { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border: 0; }
 img.nsh-fill { pointer-events: none; }
 .nsh-shader { pointer-events: none; border-radius: inherit; }

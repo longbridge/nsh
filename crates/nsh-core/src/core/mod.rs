@@ -2277,7 +2277,10 @@ pub struct Core<M: TextEngine> {
     /// Attached input accessories by `nativeID`.
     accessories: rustc_hash::FxHashMap<Box<str>, NodeId>,
     /// Height of the native header bar of screens: normal and large title.
-    header_heights: (Points, Points),
+    header_heights: std::cell::Cell<(Points, Points)>,
+    /// Measures `header_heights` the first time a layout reads them
+    /// ([`Core::__set_header_heights_source`]); taken by that read.
+    header_heights_source: std::cell::RefCell<Option<crate::HeaderHeightsSource>>,
     /// Natural sizes of the platform's controls.
     /// The surface's safe-area insets (stacks at the top extend their
     /// headers under the status bar).
