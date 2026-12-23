@@ -45,10 +45,10 @@ so an embedding GTK app decides whether it links WebKitGTK, and on by default in
 (their own feature `webview`). TSX apps use these defaults. Generated Rust app runners turn off default features;
 the app enables `nsh-platform-linux`'s `webview` feature in its own Cargo dependency when it uses web views. Cargo
 unifies that feature with the runner's platform dependency, so only apps that enable it link WebKitGTK.
-With `webview`, the release runner links `libwebkitgtk-6.0.so.4`, so that packaged app needs WebKitGTK 6.0
-installed to start (`libwebkitgtk-6.0-4` on Debian / Ubuntu; GNOME desktops have it), whether or not it shows a
-web view: WebKitGTK cannot be loaded on demand the way iOS and macOS load WebKit, as the `webkit6` bindings link
-it. `cargo xtask dist` builds both with web views when `pkg-config` finds `webkitgtk-6.0`, else without them
+With `webview`, the release runner opens `libwebkitgtk-6.0.so.4` with `dlopen` for its first web view
+(`native/webkit.rs`), so only a packaged app that shows one needs WebKitGTK 6.0 installed (`libwebkitgtk-6.0-4` on
+Debian / Ubuntu; GNOME desktops have it). Its `.deb` and `.rpm` depend on it when the app may make one or `nsh.json`
+grants web views (`linux_web_view` in `nsh-cli`'s `package.rs`). `cargo xtask dist` builds both with web views when `pkg-config` finds `webkitgtk-6.0`, else without them
 (`--no-default-features`, with a warning), so a distribution made without WebKitGTK's development files still
 works and its runner only needs GTK.
 
@@ -66,8 +66,10 @@ carries bubblewrap's reason, as when WebKitGTK is not installed.
   offset, sticky shift and transform in one `gsk::Transform`, the offset at whole points as GTK places its own widgets);
   frames are kept as `f32` points and the integer
   allocation only bounds picking. `snapshot` draws, in order: shadows and background (`decor.rs`), the content (text,
-  image, canvas), the children (clipped to the rounded bounds with `overflow: hidden`), the border, then hosted GTK
-  widgets (`ViewState::natives`: text editors, videos, web views).
+  image, canvas), the border, the children, hosted GTK widgets (`ViewState::natives`: text editors, videos, web views),
+  then the outline. As in CSS, a child placed over the border covers it. A view that clips (`overflow: hidden`, a scroll
+  view, an image) clips its children to its rounded border box, and a web view, video or native component is filled by its
+  widget: their border is drawn after the children and the widget (`ViewState::border_over_children`).
 - **One hop per commit.** The engine runs on its own thread (`nsh_engine::Engine`); its sink queues each commit and wakes
   the main loop once (`MainContext::invoke_with_priority`), and the main thread applies every queued batch in order
   (`surface.rs`, `mount.rs`). The wake-up runs at `G_PRIORITY_HIGH_IDLE` (`DRAIN_PRIORITY`): after input, before the
@@ -107,6 +109,8 @@ carries bubblewrap's reason, as when WebKitGTK is not installed.
   what was measured is what is drawn (`text.rs`). A line without a `lineHeight` is its font's ascent,
   descent and line gap tall, the gap half above and half below, as a browser's `line-height: normal` is. Pango's own
   lines leave the gap out, so `natural_line_heights` sets the height on each span; a `lineHeight` does not count it.
+  Lines without characters (an empty text's, the one after a final break) take their height from attributes that
+  reach past the text's end.
 - **Animations run on the frame clock**: native animation values (`animation.rs` over `nsh_core::animation`, the
   Android animator's design), JS frame requests, `LayoutAnimation`, style transitions and keyframes (`transition.rs`;
   curves, interpolation and timing in `nsh_core::transition`, shared with Windows, GPUI and macOS), scroll glides and
@@ -130,8 +134,8 @@ carries bubblewrap's reason, as when WebKitGTK is not installed.
 | Area | Module | GTK |
 |---|---|---|
 | Text | `text.rs` | Pango layouts on the engine thread, `gsk::TextNode` glyph runs; colors and decorations read per cluster from the spans (a layout is reused for texts that only differ in them); cap / x height from the font's OS/2 table (HarfBuzz); selectable text's range selection, desktop style (below) |
-| Selectable views | `selectable_view.rs` | One selection across the texts of a `selectable_view` view's subtree (`nsh_core::selection`'s model; depth-first order, an area inside another is part of it), driven from `input.rs`'s pointer handlers, so simulated drags select too: a mouse press in an area presses the model (GTK's double-click time and distance count clicks, Shift+click extends), a drag past 3 pt (10 pt over a press target, which then does not fire) drags it, dragging past a scroll view's edge around the area scrolls it; texts draw their part with the `selectable` highlight and run no selection of their own; the area view takes the focus while it has a selection (Ctrl+A / Ctrl+C / Ctrl+Insert / Escape, the menu's Copy and Select All), any press elsewhere but on a control (`input::keeps_selection`) or losing the focus clears it (one selection per surface), a finished drag sets the primary selection |
-| Decoration | `decor.rs` | GSK nodes: box shadows, colors, gradients, inset shadows, borders (over the children, as UIKit), outlines, filters |
+| Selectable views | `selectable_view.rs` | One selection across the texts of a `selectable_view` view's subtree (`nsh_core::selection`'s model; depth-first order, an area inside another is part of it), driven from `input.rs`'s pointer handlers, so simulated drags select too: a mouse press in an area presses the model (GTK's double-click time and distance count clicks, Shift+click extends), a drag past 3 pt (10 pt over a press target, which then does not fire) drags it, dragging past a scroll view's edge around the area scrolls it; texts draw their part with the `selectable` highlight and run no selection of their own; the area view takes the focus while it has a selection (Ctrl+A / Ctrl+C / Ctrl+Insert / Escape, the menu's Copy and Select All), any press elsewhere but on a control (`input::keeps_selection`) or the focus going to another widget of the window clears it (one selection per surface; a GTK menu, an anchored overlay, an alert or a dialog over it only borrows the focus, and its texts changing takes the focus from no widget), a finished drag sets the primary selection |
+| Decoration | `decor.rs` | GSK nodes: box shadows, colors, gradients, inset shadows, borders (under the children, over them in a view that clips), outlines, filters |
 | Images | `image.rs` | Loaded through the core's shared loader and decoded images (`docs/dev/images.md` "Loading and memory"): decoded at the view's size bucket (the `image` crate's `thumbnail` when shrinking, GDK's PNG / JPEG / TIFF loaders otherwise, the `image` crate for GIF and WebP), textures in the process's image budget, leased by the views showing them; a view that grows loads the next bucket; animated GIF / WebP play on timers of their frame delays (paused while unmapped); blur and tint at draw time |
 | Canvas | `canvas.rs` | The recorded drawing replayed with Cairo into an image surface at the surface's (fractional) scale, shown as 256 px texture tiles; animations redraw only their damage over the kept pixels of the drawing's static part, canvases out of sight wait (`docs/dev/canvas.md`); `fillRect` / `fillText` set the current path aside once (in device space) until an operation uses it; shadows blurred into a mask; conic gradients as mesh patterns |
 | Shaders | `shader.rs` | `nsh_engine::shader`'s frames as `GdkMemoryTexture`s (`docs/dev/shaders.md`): a fill under text, images and children; an effect, a running transition and the root's screen effect or transition instead of the children, whose render nodes the window's renderer renders into a texture (`gsk::Renderer::render_texture`) when GTK drew any of them again, downloaded as the shader's content or `sample_to`; what is behind a view the surface's views drawn anew up to it (`shader::skipped`; the widgets they host up to it as GTK last drew them) once a frame is painted after a view behind it changed, given to the shader when its pixels changed; pages and dialogs through a shader as a `NavPainter`'s node in a layer over the stack or the root, on the shader's own transition clock |

@@ -924,14 +924,28 @@ pub(crate) fn interpolate_stops(
         let Some(&next) = stops.get(i + 1) else {
             break;
         };
+        let rem = crate::geometry::REM_SIZE;
         let place = match (stop.position, next.position) {
             (Some(DefiniteLength::Fraction(a)), Some(DefiniteLength::Fraction(b))) if b.0 > a.0 => {
                 Some((a.0, b.0, true))
             }
             (Some(DefiniteLength::Absolute(a)), Some(DefiniteLength::Absolute(b))) => {
-                let rem = crate::geometry::REM_SIZE;
                 let (a, b) = (a.to_points(rem).0, b.to_points(rem).0);
                 (b > a).then_some((a, b, false))
+            }
+            // `stop_position` normalizes `0` / `0px` to `Fraction(0.0)`, which
+            // is also `0px` when paired with an absolute length stop.
+            (Some(DefiniteLength::Fraction(a)), Some(DefiniteLength::Absolute(b)))
+                if a.0 == 0.0 =>
+            {
+                let b = b.to_points(rem).0;
+                (b > 0.0).then_some((0.0, b, false))
+            }
+            (Some(DefiniteLength::Absolute(a)), Some(DefiniteLength::Fraction(b)))
+                if b.0 == 0.0 =>
+            {
+                let a = a.to_points(rem).0;
+                (0.0 > a).then_some((a, 0.0, false))
             }
             _ => None,
         };
@@ -2203,6 +2217,47 @@ mod tests {
 
         // Direct empty-slice guard on `spread_positions`.
         spread_positions(&mut []);
+    }
+
+    #[test]
+    fn gradient_interpolates_between_zero_and_absolute_length_stops() {
+        let mid_oklab = color("color-mix(in oklab, red, blue)").unwrap();
+
+        // `0px` (normalized to `Fraction(0.0)`) paired with a positive length stop.
+        let g = gradient("linear-gradient(in oklab, red 0px, blue 100px)").unwrap();
+        assert!(
+            g.stops.len() > 2,
+            "expected oklab samples, got {:?}",
+            g.stops
+        );
+        let half = g
+            .stops
+            .iter()
+            .find(|s| s.position == Some(DefiniteLength::from(px(50.0))))
+            .expect("midpoint at 50px");
+        assert_eq!(half.color, mid_oklab);
+
+        // Negative length stop paired with `0px`.
+        let g = gradient("linear-gradient(in oklab, red -50px, blue 0px)").unwrap();
+        assert!(
+            g.stops.len() > 2,
+            "expected oklab samples, got {:?}",
+            g.stops
+        );
+        let half = g
+            .stops
+            .iter()
+            .find(|s| s.position == Some(DefiniteLength::from(px(-25.0))))
+            .expect("midpoint at -25px");
+        assert_eq!(half.color, mid_oklab);
+
+        // Decreasing pair (`0px` then `-20px`) must not emit out-of-order samples.
+        let g = gradient("linear-gradient(in oklab, red 0px, blue -20px)").unwrap();
+        assert_eq!(g.stops.len(), 2);
+
+        // Non-zero fraction paired with an absolute length still cannot be resolved statically.
+        let g = gradient("linear-gradient(in oklab, red 50%, blue 100px)").unwrap();
+        assert_eq!(g.stops.len(), 2);
     }
 
     #[test]

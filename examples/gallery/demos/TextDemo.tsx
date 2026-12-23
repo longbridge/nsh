@@ -81,7 +81,7 @@ function Inline() {
           <Text style={{ color: colors.up, fontSize: 11, fontWeight: "600" }}>Live</Text>
         </View>
         {" and a button inside the sentence "}
-        <Press onPress={() => likes.set(likes() + 1)} style={{ verticalAlign: "middle" }} scale={0.9} accessibilityLabel="Like" hitSlop={10}>
+        <Press onPress={() => likes.set(likes() + 1)} style={{ verticalAlign: "middle" }} accessibilityLabel="Like" hitSlop={10}>
           <View
             style={{
               backgroundColor: colors.raised,
@@ -115,7 +115,6 @@ function ReadAloud() {
       role="link"
       accessibilityLabel={`Source ${n}, ${site}`}
       style={{ verticalAlign: "middle" }}
-      scale={0.9}
       hitSlop={8}
     >
       <View
@@ -155,7 +154,6 @@ function ReadAloud() {
           role="link"
           accessibilityLabel="Open image: the booster on the pad"
           style={{ verticalAlign: "middle" }}
-          scale={0.95}
           hitSlop={6}
         >
           <View

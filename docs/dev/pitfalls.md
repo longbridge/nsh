@@ -45,6 +45,18 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Taffy 0.15 custom measure callbacks must delegate to `taffy::compute_leaf_layout`** and only compute the content size. Returning the
   content size directly skips resolving the leaf's own style (width / height / padding / min / max), so leaves such as
   `<Image style={{width: 48}}>` end up with a zero size.
+- **Taffy sizes a flex item with an `aspectRatio` across by its content, or by the size its style asks for**, not by the size it
+  is flexed to: `flex: 1` in a row was as tall as its content (an empty box had no height), and a `width` that grew kept
+  the height of the width before. `View::ratio_cross_size` (`core/layout_tree.rs`) answers with the ratio of the flexed
+  size, and `FlexItemStyle` hides the ratio from Taffy where it would take the size from the style. An item stretched in a
+  column is as wide as its content, as in Chrome. An `aspectRatio` with a maximum across an item that is flexed, or with a
+  maximum along one whose size across is set, still follows Taffy.
+  - Taffy then takes that height for one the content gave, which percentages do not resolve against: a `100%` high photo in a
+    thumbnail kept its own height. `View::ratio_definite` marks it definite for the final layout.
+  - A minimum across written `auto` lets content enlarge the item, but not an image, a box with `overflow: "hidden"`, or an item
+    whose children take their size from it (`View::content_enlarges`).
+  - A column as wide as its content is measured with its items as they are before flexing, by the `height` in their style or by
+    their content, so it can be narrower than an item flexed in it, as in Chrome.
 - **Taffy 0.15's rounding pass is off; the core rounds layouts itself** (`rounded`, `Core::layout_origin`, the frame walk). Taffy rounds
   absolutely positioned nodes through their containing block's list of "hoisted" children, which it leaves stale: a childless node keeps
   the absolute child it last laid out, a hidden subtree's are never filled, a containing block served from the cache keeps its old ones.
@@ -562,7 +574,9 @@ Things that were found the hard way. Read the section of the area you change bef
   continuous corner) as `TriangulatingPathOp`, antialiased through a path atlas that a page of them fills
   (`Atlas full` in a `gfx` trace) on every frame it draws. `Decor.drawBorders` fills square solid sides of one color
   as rectangles: a list row's separator or a table cell's border was such a ring. Opaque bands overlap at the corners
-  (no antialiased seam where they meet); a translucent color takes the bands for one side only.
+  (no antialiased seam where they meet); a translucent color takes the bands for one side only. Dashed and
+  dotted borders whose sides differ are stroked side by side (a square single side directly with no clip, other
+  pattern sides clipped to their parts), not filled as a solid ring.
 - **Android, API levels and lint**: hosts that compile the Java runtime run Android Lint over it (NewApi,
   WrongConstant), while NSH's own build runs only javac. A class or helper reached only behind `SDK_INT >= N` carries
   `@TargetApi(N)`, as `Backdrop` does; a guard lint cannot see through (a helper that returns the check) is written at
@@ -632,6 +646,11 @@ Things that were found the hard way. Read the section of the area you change bef
   they were every text's ancestor: touching a text focused the whole window and next-item reached no text (#6959).
   Both stay focusable but are not important for accessibility. A view that holds the focus without being a control
   must do the same; `tests/text-reach/run.py` checks it on a device or emulator.
+- **Android, a menu button and the views beside it**: a `Box` holding `MenuButton`'s native button gives a screen reader
+  that button alone, so the content under it is not read twice (`Box.addChildrenForAccessibility`). It takes for
+  granted that the button's siblings are its content: flattened away (`nsh-core` `flatten.rs`), a `MenuButton` that
+  needed no view of its own (no testID, no decoration) put its button among the page's views and hid them all.
+  `Flattener` gives the box around the button a view. `tests/text-reach/run.py` checks this too.
 - **Android, per-view maps outlive a deleted view**: node ids are never reused, so an entry `Mounter` keeps per id is
   freed only by `Mounter.delete`. Any map keyed by node id (or holding a view) needs its removal there. `effects`,
   `stickyHosts` and `stickyOffsets` had none: a deleted `ScrollBox` with sticky cells (sticky headers, a built-in
@@ -861,6 +880,16 @@ Things that were found the hard way. Read the section of the area you change bef
   whether a rectangle is visible. `NshView` is a scroll container (`setScrollContainer(true)`) so that windows without a soft
   input mode resize instead of panning: the system picks the mode at the first layout, before the app's content is mounted,
   and a mode set from code afterwards is overridden. Windows that ask for `adjustPan` are left to the system.
+- **Android, the keyboard's height below Android 11**: the system has no inset of the keyboard's own there. The bottom
+  one of `getSystemWindowInset*()` is the navigation bar's height, and the keyboard's, the bar behind it included, while
+  that is up. `SafeInsets` takes the two apart by the window's stable bottom inset, the bar's height alone, as AndroidX's
+  `WindowInsetsCompat` does; `NshView`, `ModalHost` and the tab bar all go through it, so none may read that system inset
+  itself: a safe area with the keyboard in it cancels the lift of a sheet (`popup::keyboard_lift` subtracts one from the
+  other). The stable inset comes from `getRootWindowInsets()`: `DecorView` consumes it before it hands the insets on, and
+  with the 0 a view is given the navigation bar would pass for a keyboard. The `navigation_bar_height` resource is no
+  substitute, as it holds the bar's height where the bar is at the side (landscape) too. Two more differences from
+  Android 11: every window that resizes gets the keyboard's inset, the activity's under a dialog too, and a window in
+  `adjustPan` or `adjustNothing` gets none, so the keyboard's height stays 0 in it.
 - **Android, the keyboard a gesture drives has no duration**: the back swipe that dismisses the keyboard (predictive back,
   seen on Android 16) moves it by hand, and its `WindowInsetsAnimation` reports `getDurationMillis()` as -1. `KeyboardAnimation` takes the
   keyboard's curve and duration from timed moves only: -1 kept as the duration makes `ValueAnimator.setDuration` throw
@@ -891,8 +920,8 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Android, `Dialog` content placement**: `Box.place` lays a view out at its core frame directly, so the status bar offset of a
   non-translucent `Dialog` (no `statusBarTranslucent`) is a content view inside the Android dialog's container, not an offset applied to the root's layout; the dialog
   copies the activity's bar appearance (light / dark icons). `ModalHost` reads its window's own `SafeInsets` for dialogs
-  and sheets. The visible bars can omit a display cutout. Below API 30, limit the bottom system inset to the navigation
-  bar before merging the cutout, since only that system inset includes the keyboard.
+  and sheets. The visible bars can omit a display cutout. Below API 30 the keyboard is taken out of the bottom system
+  inset before merging the cutout, since only that inset includes it ("the keyboard's height below Android 11", above).
 - **Android, nested scrolling**: scroll views enable nested scrolling, or an outer vertical ScrollView intercepts every vertical
   drag meant for an inner one.
 - **Android, a zoomed scroll view in a pager**: `HorizontalScrollView` intercepts a move past the touch slop before the
@@ -1050,6 +1079,9 @@ Things that were found the hard way. Read the section of the area you change bef
   draws the glyphs hinted with the baseline on the pixel grid, a pixel or so beyond. A view with text (or a text field)
   adds a clear node `TEXT_OVERHANG` around its bounds that changes with each `NshView::changed`, so its damage covers
   that (`ViewState::draw_overhang`).
+- **Glyphs reach past their text's frame**: with a `lineHeight` shorter than the font, in a taller fallback font, or in a
+  frame that rounding made a pixel shorter than the text. A browser draws them, so `text::vertical_overflow` widens the
+  view's clip and damage by as much; lines past the frame of a box too short for its text are still cut.
 - **WebKitGTK hands back keys a page did not use, except arrows**: `PageClientImpl::doneWithKeyEvent` puts unused key
   presses back into GTK (so the window's bubble-phase controllers see Escape), but always keeps arrow keys, so Alt+Left
   never reaches the window from a focused page. `native/web.rs` takes the history keys in a capture-phase controller on
@@ -1138,6 +1170,10 @@ Things that were found the hard way. Read the section of the area you change bef
 
 ## macOS, AppKit
 
+- **AppKit clears the shadow of a view's own layer when the appearance changes**: a `setAppearance:` on the window or the application
+  (a theme change) sets `shadowOpacity` to 0 on every view under it. `drop-shadow()` lives there, so each view sets it again in
+  `viewDidChangeEffectiveAppearance` (`decor::apply_drop_shadow`, `tests/native/image_drop_shadow.rs`). Box shadows have layers of their
+  own, which AppKit leaves alone.
 - **`performWindowDragWithEvent:` moves the window only from the event AppKit is delivering**: given a press whose
   drags a `nextEventMatchingMask:` tracking loop already took off the queue, the window stayed put (#2274); given a
   drag that loop dequeued, it stayed put as well. Called from the view's `mouseDragged:` with that event, the window
@@ -1163,6 +1199,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `input::end_focus` before `removeFromSuperview`. A view inserted into another parent of the same window without being
   taken out first keeps the focus (`NshView::detach_for_same_window_insert`); one the batch removes and puts back
   hears its blur from `Mounter::report_moved_blurs`. `tests/host/FocusMove.test.tsx` checks both.
+
+- **`NSWindow` moves the first responder only for a press whose `clickCount` is 1**: a repeated press goes to the view
+  under it as it is. When the focus moved elsewhere between two presses at the same place (a shortcut calling
+  `focus()`), the second counts 2 and an `NSTextView` takes it without the focus, so typing goes to the other view. A
+  text view NSH hosts takes the focus itself in `mouseDown:` (`text_input::focus_pressed`); an `NSTextField` does so on
+  its own. `tests/host/RepeatPress.test.tsx` checks both.
 
 - **From macOS 27 AppKit decides whether a menu item shows its image, and typically hides it**: `setImage:` alone
   shows nothing, SF Symbols included. `NSMenuItem.preferredImageVisibility` `.visible` asks for it (the SDK's

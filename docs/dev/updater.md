@@ -177,9 +177,11 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
 - **Swapping.** Linux renames the whole directory, which keeps a user's own name for it. macOS keeps the `.app`
   directory and swaps its `Contents` (`swap_entries` at the bundle's top level), so the bundle stays the same file: a
   new directory at the same path left a pinned Dock tile bound to the old one, and the restarted app showed as a second
-  Dock icon until it was quit. Only a bundle the update renames moves as a whole. Windows
-  cannot rename a directory holding the running executable, but can rename the executable: `swap_entries` swaps entry
-  by entry, undoes on failure, and the next check removes what was still in use.
+  Dock icon until it was quit. Only a bundle the update renames moves as a whole. Windows cannot rename a directory
+  holding the running executable or an open file (such as a file-backed font), but can rename the files themselves:
+  `swap_entries` swaps entry by entry (descending into in-use directories and evacuating removed ones), undoes on
+  failure, and records any nested directories that kept leftovers in `.nsh-updater-leftovers` so the next
+  `remove_leftovers` cleans only them without walking the whole installation.
 - **Restarting** is `Application.restart()`'s path, the one way an NSH app starts again: the app quits as the user's
   quit does (storage written, windows closed), and the new version starts only after this process has exited, so the
   two never run side by side. Everything that can refuse the new app (its id, its executable, its signature) is

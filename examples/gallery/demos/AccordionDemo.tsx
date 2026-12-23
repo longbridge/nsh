@@ -155,6 +155,7 @@ export function AccordionDemo() {
           {...listRow({ first: true, style: { flexDirection: "row-reverse" } })}
           trackClass={look.trackClass}
           trackStyle={look.trackStyle}
+          thumbClass={look.thumbClass}
           thumbStyle={look.thumbStyle}
         >
           <RowLabel label={props.label} detail={props.detail} />
@@ -171,7 +172,7 @@ export function AccordionDemo() {
             visibility.set(props.label);
             last.set(`Profile visible to: ${props.label}`);
           }}
-          // The row is the group the ring sinks with.
+          // The row is the group the ring lightens with.
           class="group"
           {...listRow({ first: true })}
         >

@@ -1142,10 +1142,14 @@ impl<M: TextEngine> Core<M> {
         if key == self.root {
             return Ok(());
         }
+        if self.nodes[key as usize].kind == Kind::Modal {
+            self.forget_js_window(id);
+        }
         // What the core made for its `tooltip` goes first, out of it.
         if !self.overlay_state.tooltips.is_empty() {
             self.tooltip_released(id);
         }
+        self.hide_cut_text(id);
         // So does its drag preview; a drag of it ends.
         if !self.drag.is_idle() || self.nodes[key as usize].events.contains(EventKind::Drop) {
             self.drag_released(id);

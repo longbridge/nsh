@@ -899,9 +899,14 @@ forgotten.
 A view JS made (`<Chip>` in TSX) is made when its host is first in the root's tree, so it is under the view that
 placed it: it adopts the owner of the nearest component above it (where that one places its JS children, else its
 own owner), and `use_context` and failures reach that far (`owner_above`, `adopt`). Until then it waits
-(`components.waiting`). Its view also goes with the view of that component above, whatever order JS releases
-their nodes in, so it never runs on once the context it read is gone. A component a Rust view passes as a nested component's content, its children (`tabs().child(tab())`) or a slot's
-fill (`submenu().trigger(label())`), directly or inside plain views of that content
+(`components.waiting`). Its view also goes with the view of the nearest component above that provides it something
+(`Above::keeper`), whatever order JS releases their nodes in, so it never runs on once the context it read is gone. When
+JS keeps the component and places it again, its view is made again there on the same node: it has its props and reads
+the context of its new place, and state of its own starts over. A component that provides nothing (a `TitleBar`) does
+not end what JS placed in it: with `{frame(height(), content)}`, a new `TitleBar` around the same content, the views in
+the content go on with their state (an open popup), unless they see another context in the new place
+(`note_displaced_views`); then they are made again too. A component a Rust view passes as a nested component's
+content, its children (`tabs().child(tab())`) or a slot's fill (`submenu().trigger(label())`), directly or inside plain views of that content
 (`tabs().child(view().child(tab()))`), joins that host as JS children and JS slot content do (`Instance::joined`)
 and waits the same way, so it reads the context of the view that places it, not only its maker's. Only the context
 moves: its lifetime stays the run that made it, and its view goes with that run. A Rust component element also
@@ -1036,7 +1041,8 @@ what changed.
   so the list's own are left out). Each cell is then the placing component's row wrapper (`Inner::Row`) around a
   node showing the row (`Inner::VirtualRow`), so each part's handlers run with its own component.
 - Lazy children (`#[prop(lazy)] children: Children`, a sheet's: fresh content on each opening): the JS face makes the app's children only while the
-  view places them, under a `cond` on a signal; the core tells it in its events (`JsEvent::Children`, `true` /
+  view places them, under a `cond` on a signal that reads the children's getter tracked (`cond_prop`; one memo on the web), so an open
+  component's lone child expression (`{items().map(..)}`) is read again as what it reads changes; the core tells it in its events (`JsEvent::Children`, `true` /
   `false`) when the view starts or stops placing them (`ComponentSpec::lazy_children`), so they are made again on each
   opening and released after. Until they are made, `Children::is_empty()` is true. The content a Rust view passes
   such a component (`drawer().child(..)`) is lazy the same way: the core keeps it in a region of a signal it
@@ -1228,7 +1234,13 @@ item and its indicator are sent (`crates/nsh-base/tests/base/menu.rs`).
 the room its overlay is told on its side, as the dropdown's list is, so the core picks the side at the popup's
 natural size and the items scroll past the room (`gpui-component`'s `PopupMenu` scrolls the same way past its
 `max_h`; NSH needs no `scrollable` switch, `api-naming.md`). The app draws the surface on the popup's own box
-(`popupClass` / `popupStyle`), around the scroll view, so its edges and shadow stay put. The keys measure where the
+(`popupClass` / `popupStyle`), around the scroll view, so its edges and shadow stay put. The app's `header` is the
+first level's popup's (or the sheet's, after its grabber) child before that scroll view, so it stays put too, and
+under a sheet's submenu, whose items replace the ones in the same scroll view. In a popup it is held to the popup's
+inside width, told by a view of no height across it, and a margin as wide takes that back, so a long header wraps
+and the items alone give the popup its width (as the dropdown's list holds its `empty` and footer). That view also
+keeps a popup with a header at least 128 points wide (`HEADER_FLOOR`): a menu has no trigger's width as its least,
+as a dropdown's list has, and a short title would wrap over narrow items. The keys measure where the
 items are: the item they move to is scrolled into view, and Page Up / Page Down go a viewport at a time
 (`crates/nsh-base/tests/base/menu.rs`).
 

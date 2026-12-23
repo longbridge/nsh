@@ -89,8 +89,9 @@
   the timing's, CSS `ease` by default: `Easing::EASE`), a `Delay` for a last offset below 1. A delay is a leading
   zero-duration jump to the first keyframe (when it sits at offset 0) and a `Delay`: CSS `animation-fill-mode:
   backwards`, so a delayed entrance (a staggered row) shows its first frame, not the view at rest. Backward iterations mirror
-  the offsets and play each curve `Easing::reversed()`; iterations and `alternate` are `Loop`s of one or two passes. A zero-duration `Timing` ends on the frame it starts (`driver.rs`: only a positive
-  duration waits for its first tick), so a keyframe's jump and the next segment start together. `Easing::Steps(count,
+  the offsets and play each curve `Easing::reversed()`; iterations and `alternate` are `Loop`s of one or two passes. A zero-duration `Timing` ends on the frame it starts (`driver.rs`: once any delay has
+  elapsed, `t_ms >= duration_ms` finishes immediately while positive durations evaluate
+  `ease(easing, 0.0)` on their first active frame), so a keyframe's jump and the next segment start together. `Easing::Steps(count,
   StepPosition)` is CSS `steps()` (Easing Functions Level 2, without the before flag). `stagger_delay(index, count,
   StaggerFrom)` counts each item's intervals from the first, the last, the center (both middles of an even count at
   once) or an index; `Animated.stagger`'s `{ from }` and `Animation::stagger_from` use it. A `MotionSpec` is several

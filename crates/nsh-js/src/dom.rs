@@ -174,8 +174,8 @@ struct NodeData {
     /// Has a `panActivation`: becomes the responder when the platform
     /// activates its pan, and is not asked before.
     pan_gated: bool,
-    /// It was given a `selectionMenu`, whose functions go with it.
-    selection_menu: bool,
+    /// It was given a `contextMenu`, whose functions go with it.
+    context_menu: bool,
     /// The keys its platform props (`ios={{…}}`, …) last set, each with
     /// whether a base prop has set the same name since: an unchanged
     /// platform key is skipped only while nothing else wrote over it.
@@ -925,7 +925,7 @@ fn new_node(cx: *mut JsContext, id: NodeId, text: bool, tag: Option<Tag>) -> JsV
         popped: UNDEFINED,
         touch: Vec::new(),
         pan_gated: false,
-        selection_menu: false,
+        context_menu: false,
         platform_keys: Vec::new(),
         retained: Vec::new(),
         parent_ptr: ptr::null_mut(),
@@ -985,7 +985,7 @@ unsafe extern "C" fn screen_gone(
     UNDEFINED
 }
 
-unsafe extern "C" fn selection_menu_gone(
+unsafe extern "C" fn context_menu_gone(
     cx: *mut JsContext,
     _this: JsValue,
     _argc: c_int,
@@ -996,7 +996,7 @@ unsafe extern "C" fn selection_menu_gone(
     let mut id = 0f64;
     // SAFETY: set_prop supplied the view id as the sole data value.
     unsafe { qjs::JS_ToFloat64(cx, &mut id, *data) };
-    crate::desktop::clear_header(cx, id as NodeId, crate::desktop::Handlers::SelectionMenu);
+    crate::desktop::clear_header(cx, id as NodeId, crate::desktop::Handlers::ContextMenu);
     UNDEFINED
 }
 
@@ -1435,8 +1435,8 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
             d.shared.releases.borrow_mut().push(data.id);
         }
         // Header bar handlers live as long as the page, a
-        // selection menu's as long as its view.
-        if data.tag == Some(Tag::Screen) || data.selection_menu {
+        // context menu's as long as its view.
+        if data.tag == Some(Tag::Screen) || data.context_menu {
             crate::desktop::clear_header_rt(rt, data.id);
         }
         if data.tag == Some(Tag::Modal) {
@@ -1470,7 +1470,7 @@ unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs:
             cur = (*cur).next_sibling;
         }
     }
-    if data.tag == Some(Tag::Screen) || data.selection_menu {
+    if data.tag == Some(Tag::Screen) || data.context_menu {
         crate::desktop::mark_header_rt(rt, data.id, mark);
     }
     for &(_, v) in &data.handlers {
@@ -2213,7 +2213,7 @@ fn packs(name: &str, tag: Tag) -> bool {
             | "tooltip"
             | "dragPreview"
             | "canDrop"
-            | "selectionMenu"
+            | "contextMenu"
             | "headerLeftItems"
             | "headerRightItems"
             | "panActivation"
@@ -2483,23 +2483,23 @@ fn set_prop(
         }
         _ => {}
     }
-    if name == "selectionMenu" {
+    if name == "contextMenu" {
         // A bound prop's effect can run again without replacing the menu.
         // Register once with the owner that made the view instead.
         // SAFETY: live node data.
-        let had_menu = unsafe { std::mem::replace(&mut (*p).selection_menu, true) };
+        let had_menu = unsafe { std::mem::replace(&mut (*p).context_menu, true) };
         if !had_menu {
             let owner = owner_of_node(cx, id);
             if owner != reactive::NONE_OWNER {
                 let mut id = qjs::JS_NewFloat64(id as f64);
                 // SAFETY: only the numeric id, never the view, goes into the cleanup.
                 let cleanup = unsafe {
-                    qjs::JS_NewCFunctionData(cx, Some(selection_menu_gone), 0, 0, 1, &mut id)
+                    qjs::JS_NewCFunctionData(cx, Some(context_menu_gone), 0, 0, 1, &mut id)
                 };
                 reactive::with_owner(cx, owner, || reactive::add_cleanup(cx, cleanup));
             }
         }
-        return crate::desktop::set_selection_menu(cx, id, value);
+        return crate::desktop::set_context_menu(cx, id, value);
     }
     if name == "headerLeftItems" || name == "headerRightItems" {
         return crate::desktop::set_header_items(cx, id, name == "headerLeftItems", value);
@@ -3680,6 +3680,12 @@ fn needs_item_memo(cx: *mut JsContext, v: JsValue) -> bool {
 /// For an array of children holding functions, a copy with a memo for each
 /// function (owned), made under the running owner; `None` otherwise.
 fn memoize_run(cx: *mut JsContext, value: JsValue) -> Option<JsValue> {
+    // One function has no sibling to keep: what shows the array calls it.
+    memoize_items(cx, value, 2)
+}
+
+/// [`memoize_run`] of an array of at least `min` items.
+fn memoize_items(cx: *mut JsContext, value: JsValue, min: usize) -> Option<JsValue> {
     // SAFETY: reads of a live value.
     if unsafe { !qjs::JS_IsArray(value) } {
         return None;
@@ -3691,7 +3697,7 @@ fn memoize_run(cx: *mut JsContext, value: JsValue) -> Option<JsValue> {
         return None;
     };
     let functions = items.iter().filter(|&&v| needs_item_memo(cx, v)).count();
-    if items.len() < 2 || functions == 0 {
+    if items.len() < min || functions == 0 {
         free_values(cx, items);
         return None;
     }
@@ -4541,12 +4547,34 @@ unsafe extern "C" fn cond(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: dups the memos and functions own.
-    let when = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 0)) };
+    let args = [arg(argc, argv, 0), arg(argc, argv, 1), arg(argc, argv, 2)];
+    cond_with(cx, args, false)
+}
+
+/// [`cond`] of `[when, then, otherwise]` (borrowed). `tracked`: the
+/// branches are readers of props ([`prop_reader`]), whose getters hold the
+/// app's expression as written, so a branch is made again when what that
+/// expression reads changes. The compiler's branches are untracked: it
+/// gives an expression in one a function of its own.
+fn cond_with(cx: *mut JsContext, args: [JsValue; 3], tracked: bool) -> JsValue {
+    let [when, then, otherwise] = args;
+    // SAFETY: a dup the memo owns.
+    let when = unsafe { qjs::JS_DupValue(cx, when) };
     let condition = reactive::memo(cx, when, true);
-    let mut data = [condition, arg(argc, argv, 1), arg(argc, argv, 2)];
-    let func = unsafe { qjs::JS_NewCFunctionData(cx, Some(cond_run), 0, 0, 3, data.as_mut_ptr()) };
-    unsafe { qjs::JS_FreeValue(cx, condition) };
+    let mut data = [condition, then, otherwise];
+    // SAFETY: the function keeps dups of `data`; `condition` is ours.
+    let func = unsafe {
+        let f = qjs::JS_NewCFunctionData(
+            cx,
+            Some(cond_run),
+            0,
+            c_int::from(tracked),
+            3,
+            data.as_mut_ptr(),
+        );
+        qjs::JS_FreeValue(cx, condition);
+        f
+    };
     let branch = reactive::memo(cx, func, false);
     reactive::finish_value(cx, branch)
 }
@@ -4554,9 +4582,14 @@ unsafe extern "C" fn cond(
 /// `cond(when, then)` (borrowed values): `then()` while `when()` is truthy,
 /// nothing otherwise (owned; an exception value when it throws).
 pub(crate) fn cond_value(cx: *mut JsContext, when: JsValue, then: JsValue) -> JsValue {
-    let mut args = [when, then, UNDEFINED];
-    // SAFETY: borrowed arguments, as `cond` takes them.
-    unsafe { cond(cx, UNDEFINED, 3, args.as_mut_ptr()) }
+    cond_with(cx, [when, then, UNDEFINED], false)
+}
+
+/// What `reader` ([`prop_reader`], borrowed) reads while `when()` is
+/// truthy, read again when what the prop's expression reads changes;
+/// nothing otherwise (owned; an exception value when it throws).
+pub(crate) fn cond_prop(cx: *mut JsContext, when: JsValue, reader: JsValue) -> JsValue {
+    cond_with(cx, [when, reader, UNDEFINED], true)
 }
 
 unsafe extern "C" fn cond_run(
@@ -4564,10 +4597,10 @@ unsafe extern "C" fn cond_run(
     _this: JsValue,
     _argc: c_int,
     _argv: *mut JsValue,
-    _magic: c_int,
+    tracked: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: three data values (`cond`).
+    // SAFETY: three data values (`cond_with`).
     let (condition, then, otherwise) = unsafe { (*data, *data.add(1), *data.add(2)) };
     let c = unsafe { qjs::JS_Call(cx, condition, UNDEFINED, 0, ptr::null_mut()) };
     if unsafe { qjs::JS_IsException(c) } {
@@ -4579,9 +4612,13 @@ unsafe extern "C" fn cond_run(
     if !unsafe { qjs::JS_IsFunction(cx, branch) } {
         return UNDEFINED;
     }
-    reactive::untracked_with(cx, || unsafe {
-        qjs::JS_Call(cx, branch, UNDEFINED, 0, ptr::null_mut())
-    })
+    // SAFETY: a live function, kept by this one's data.
+    let render = || unsafe { qjs::JS_Call(cx, branch, UNDEFINED, 0, ptr::null_mut()) };
+    if tracked != 0 {
+        render()
+    } else {
+        reactive::untracked_with(cx, render)
+    }
 }
 
 /// A key rows are matched by: objects by identity, primitives by value.
@@ -5946,8 +5983,10 @@ unsafe extern "C" fn provider(
     reactive::finish_value(cx, rendered)
 }
 
-/// The provider's owner: sets the value, then renders the children in a
-/// memo under it (so functions among them run with the value in reach).
+/// The provider's owner: sets the value, then renders the children under it
+/// (so functions among them run with the value in reach). Two memos: one
+/// reads the children, one flattens what they give, so a function among them
+/// that changes does not read the children, and make its siblings, again.
 unsafe extern "C" fn provider_run(
     cx: *mut JsContext,
     _this: JsValue,
@@ -5965,35 +6004,68 @@ unsafe extern "C" fn provider_run(
         }
         reactive::provide(cx, key, value);
         qjs::JS_FreeValue(cx, value);
-        let children = qjs::JS_GetPropertyStr(cx, props, c"children".as_ptr());
+        let children = children_memo(cx, props);
         if qjs::JS_IsException(children) {
             return children;
         }
-        // A function among the children gets a memo of its own, made once
-        // here, as an error boundary's children do: the memo below then
-        // runs again for the child whose value changed, reading the
-        // others' kept values, and never calls a sibling's function again
-        // (which would make what it makes anew).
-        let children = if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
-            let memo = item_memo(cx, children);
-            if qjs::JS_IsException(memo) {
-                return memo;
-            }
-            memo
-        } else {
-            match memoize_run(cx, children) {
-                Some(memos) => {
-                    qjs::JS_FreeValue(cx, children);
-                    memos
-                }
-                None => children,
-            }
-        };
         let mut fdata = [children];
         let func = qjs::JS_NewCFunctionData(cx, Some(children_run), 0, 0, 1, fdata.as_mut_ptr());
         qjs::JS_FreeValue(cx, children);
         reactive::memo(cx, func, false)
     })
+}
+
+/// A memo of `props.children` (owned), made under the owner that set a
+/// context for them (an `ErrorBoundary`, a `Loading`, a provider): it reads
+/// them, so that owner does not run again, which would set the context
+/// again on top of itself.
+fn children_memo(cx: *mut JsContext, props: JsValue) -> JsValue {
+    let mut data = [props];
+    // SAFETY: the function keeps a dup of the props; the memo takes it.
+    let func =
+        unsafe { qjs::JS_NewCFunctionData(cx, Some(read_children), 0, 0, 1, data.as_mut_ptr()) };
+    if unsafe { qjs::JS_IsException(func) } {
+        return func;
+    }
+    reactive::memo(cx, func, false)
+}
+
+/// A run of a [`children_memo`]. Tracked: a lone child's getter holds the
+/// app's expression as written (`{items().map(..)}`), with no effect of its
+/// own, so it is read again when what it reads changes. A function among
+/// the children gets a memo of its own here, so that it runs under the
+/// context too, and a change in it makes none of its siblings again.
+///
+/// A getter that throws keeps the memo's last value, and its error goes to
+/// the boundary above: a memo that fails runs again when it is read, and
+/// the children would render twice.
+unsafe extern "C" fn read_children(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: one data value (`children_memo`); values got are owned.
+    unsafe {
+        let owner = reactive::owner_handle(cx);
+        let children = qjs::JS_GetPropertyStr(cx, *data, c"children".as_ptr());
+        if qjs::JS_IsException(children) {
+            reactive::fail_running(cx, owner);
+            return qjs::JS_DupValue(cx, arg(argc, argv, 0));
+        }
+        if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
+            return item_memo(cx, children);
+        }
+        match memoize_items(cx, children, 1) {
+            Some(memos) => {
+                qjs::JS_FreeValue(cx, children);
+                memos
+            }
+            None => children,
+        }
+    }
 }
 
 /// Unwraps children: functions called (tracked), arrays flattened.
@@ -6402,19 +6474,17 @@ unsafe extern "C" fn if_component(
     argv: *mut JsValue,
 ) -> JsValue {
     let props = arg(argc, argv, 0);
-    let mut args = [
+    let args = [
         prop_reader(cx, props, "when"),
         prop_reader(cx, props, "children"),
         prop_reader(cx, props, "else"),
     ];
-    // SAFETY: `cond` keeps dups of what it uses; ours are freed.
-    unsafe {
-        let r = cond(cx, UNDEFINED, 3, args.as_mut_ptr());
-        for v in args {
-            qjs::JS_FreeValue(cx, v);
-        }
-        r
+    let r = cond_with(cx, args, true);
+    for v in args {
+        // SAFETY: `cond_with` keeps dups of what it uses; ours are freed.
+        unsafe { qjs::JS_FreeValue(cx, v) };
     }
+    r
 }
 
 /// The global `Each` (`<Each of key>` called as a component: the compiler
@@ -6555,9 +6625,8 @@ unsafe extern "C" fn boundary_run(
     }
 }
 
-/// The memo of an `ErrorBoundary`'s children: names the boundary in its
-/// context, then renders them (untracked). A function among them gets a
-/// memo of its own here, so that it runs under the boundary too.
+/// The owner of an `ErrorBoundary`'s children: names the boundary in its
+/// context, then renders them.
 unsafe extern "C" fn boundary_view(
     cx: *mut JsContext,
     _this: JsValue,
@@ -6566,28 +6635,10 @@ unsafe extern "C" fn boundary_view(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: two data values (`boundary_run`); values got are owned.
+    // SAFETY: two data values (`boundary_run`).
     let (failed, props) = unsafe { (*data, *data.add(1)) };
     reactive::provide(cx, reactive::boundary_key(cx), failed);
-    reactive::untracked_with(cx, || unsafe {
-        let children = qjs::JS_GetPropertyStr(cx, props, c"children".as_ptr());
-        if qjs::JS_IsException(children) {
-            // Caught here, not as the memo's failure: a failed memo runs
-            // again when it is read, and the children would render twice.
-            reactive::catch_pending_at(cx, failed);
-            return UNDEFINED;
-        }
-        if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
-            return item_memo(cx, children);
-        }
-        match memoize_run(cx, children) {
-            Some(memos) => {
-                qjs::JS_FreeValue(cx, children);
-                memos
-            }
-            None => children,
-        }
-    })
+    children_memo(cx, props)
 }
 
 /// An `ErrorBoundary`'s `reset`: renders its children again.
@@ -6646,8 +6697,8 @@ pub(crate) unsafe extern "C" fn loading(
     }
 }
 
-/// The memo of a `Loading`'s children: names the boundary's count in its
-/// context, then renders them (untracked).
+/// The owner of a `Loading`'s children: names the boundary's count in its
+/// context, then renders them.
 unsafe extern "C" fn loading_view(
     cx: *mut JsContext,
     _this: JsValue,
@@ -6656,25 +6707,10 @@ unsafe extern "C" fn loading_view(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: two data values (`loading`); values got are owned.
+    // SAFETY: two data values (`loading`).
     let (count, props) = unsafe { (*data, *data.add(1)) };
     reactive::provide(cx, reactive::loading_key(cx), count);
-    reactive::untracked_with(cx, || unsafe {
-        let children = qjs::JS_GetPropertyStr(cx, props, c"children".as_ptr());
-        if qjs::JS_IsException(children) {
-            return children;
-        }
-        if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
-            return item_memo(cx, children);
-        }
-        match memoize_run(cx, children) {
-            Some(memos) => {
-                qjs::JS_FreeValue(cx, children);
-                memos
-            }
-            None => children,
-        }
-    })
+    children_memo(cx, props)
 }
 
 /// A run of a `Loading`'s memo: the fallback while first loads run, else
@@ -8302,6 +8338,89 @@ mod tests {
         );
     }
 
+    /// A lone child is read again under the context set once for it: setting
+    /// it again on each run would stack a frame per run, which every lookup
+    /// walks and whose drop recurses. A list down to one function runs it
+    /// under the boundary as well.
+    #[test]
+    fn a_lone_child_read_many_times_keeps_one_context() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ context, mount, signal, ErrorBoundary, Loading }} from "nsh";
+            import {{ component }} from "nsh:rt";
+            const Theme = context("light");
+            const n = signal(0);
+            const seen = [];
+            const props = () => ({{
+                value: "dark",
+                fallback: (error) => text(`caught ${{error?.message}}`),
+                get children() {{
+                    const value = n();
+                    return [value].map((v) => () => {{
+                        if (v < 0) throw new Error("item");
+                        if (v % 50000 === 0) seen.push(`${{v}} ${{Theme()}}`);
+                        return null;
+                    }});
+                }},
+            }});
+            mount(() => [ErrorBoundary, Loading, Theme.Provider].map((C) => component(C, props())));
+            globalThis.run = () => {{ for (let i = 1; i <= 100000; i++) n.set(i); report(seen); }};
+            globalThis.fail = () => n.set(-1);
+            "#
+        ))
+        .unwrap();
+        host.eval_script("run.js", "run()").unwrap();
+        assert_eq!(
+            reported(&host),
+            [concat!(
+                r#"["0 light","0 light","0 dark","50000 light","50000 light","50000 dark","#,
+                r#""100000 light","100000 light","100000 dark"]"#
+            )]
+        );
+        // Without a boundary above, the two others throw out of the write.
+        assert!(host.eval_script("fail.js", "fail()").is_err());
+        assert_eq!(texts(&host), ["caught item"]);
+    }
+
+    /// A lone child that throws under providers is rendered once: a memo that
+    /// failed runs again for each reader, which nested providers double each
+    /// time. The error goes to the boundary, or out of `mount` without one.
+    #[test]
+    fn a_providers_child_that_throws_is_rendered_once() {
+        for boundary in [true, false] {
+            let host = Host::new().unwrap();
+            let result = host.eval_source(&format!(
+                r#"{REPORT}
+                import {{ context, mount, ErrorBoundary, Loading }} from "nsh";
+                import {{ component }} from "nsh:rt";
+                const Theme = context("light");
+                let runs = 0;
+                globalThis.count = () => report(runs);
+                const provide = (depth) => component(depth % 2 ? Theme.Provider : Loading, {{
+                    value: "dark",
+                    get children() {{
+                        if (depth) return provide(depth - 1);
+                        runs++;
+                        throw new Error("child");
+                    }},
+                }});
+                mount(() => {boundary}
+                    ? component(ErrorBoundary, {{
+                        fallback: (error) => text(`caught ${{error.message}}`),
+                        get children() {{ return provide(5); }},
+                    }})
+                    : provide(5));
+                "#
+            ));
+            assert_eq!(result.is_ok(), boundary, "{result:?}");
+            let shown = texts(&host);
+            assert_eq!(shown.iter().any(|t| t == "caught child"), boundary);
+            host.eval_script("count.js", "count()").unwrap();
+            assert_eq!(texts(&host), ["1"], "boundary: {boundary}");
+        }
+    }
+
     #[test]
     fn evaluate_rejects_wrong_arguments_and_receivers() {
         let host = Host::new().unwrap();
@@ -9233,7 +9352,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_menu_capturing_a_parent_collects_after_unmount() {
+    fn context_menu_capturing_a_parent_collects_after_unmount() {
         let host = Host::new().unwrap();
         host.eval_source(
             r#"
@@ -9244,7 +9363,7 @@ mod tests {
                 const ref = { current: element("view") };
                 const child = element("view");
                 append(ref.current, child);
-                prop(child, "selectionMenu", [{ label: "Copy", onSelect: () => ref.current }]);
+                prop(child, "contextMenu", [{ label: "Copy", onSelect: () => ref.current }]);
                 globalThis.dispose = mount(() => ref.current);
             })();
             "#,
@@ -9260,7 +9379,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_menu_follows_the_view_owner_not_the_updating_effect() {
+    fn context_menu_follows_the_view_owner_not_the_updating_effect() {
         let host = Host::new().unwrap();
         host.eval_source(
             r#"
@@ -9271,14 +9390,14 @@ mod tests {
                 const view = globalThis.kept = element("view");
                 const bind = () => {
                     const onSelect = () => view;
-                    prop(view, "selectionMenu", [{ label: "Copy", onSelect }]);
+                    prop(view, "contextMenu", [{ label: "Copy", onSelect }]);
                     return new WeakRef(onSelect);
                 };
                 effect(() => {
                     if (tick()) return;
                     for (const clear of [undefined, []]) {
                         const old = bind();
-                        prop(view, "selectionMenu", clear);
+                        prop(view, "contextMenu", clear);
                         if (old.deref()) throw Error("kept cleared menu");
                     }
                     const old = bind();

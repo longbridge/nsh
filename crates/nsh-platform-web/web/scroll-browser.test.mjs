@@ -49,7 +49,7 @@ test('entering a sticky track cancels the content-coordinate layout animation', 
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('a scroll view\'s content takes the reading order it has on screen', { skip: !chromium }, async (t) => {
@@ -119,7 +119,7 @@ test('a scroll view\'s content takes the reading order it has on screen', { skip
     // A browser without `reading-flow` keeps the DOM's order.
     if (result === 'failed: unsupported') t.skip('no reading-flow in this browser');
     else assert.equal(result, 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('the drawn scroll bar\'s thumb has no fade transition under reduced motion', { skip: !chromium }, async () => {
@@ -154,7 +154,7 @@ test('the drawn scroll bar\'s thumb has no fade transition under reduced motion'
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('a drawn scroll bar\'s thumb leaves no overflow once its view shrinks', { skip: !chromium }, async () => {
@@ -217,7 +217,69 @@ test('a drawn scroll bar\'s thumb leaves no overflow once its view shrinks', { s
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('a scroll view\'s border stays on its edges as its content scrolls', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-scroll-border-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }
+      .b { border:6px solid blue; border-radius:20px; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        const box=(className,parent)=>{ const e=document.createElement('div'); e.className=className; parent.append(e); return e; };
+        for (const desktop of [true,false]) for (const dir of ['ltr','rtl']) for (const axis of ['nsh-ox','nsh-oy','nsh-oxy']) {
+          const label=[desktop?'desktop':'phone',dir,axis].join(' ');
+          const root=box('nsh-root'+(desktop?' nsh-desktop':''),document.body); root.dir=dir; root.style.height='300px';
+          const list=box('nsh-v nsh-scroll '+axis,root), spacer=box('nsh-spacer',list);
+          list.dir=dir; list._id=1; list._kind='scroll'; list._spacer=spacer; list._indicator=true;
+          list._horizontal=axis==='nsh-ox';
+          const cell=box('nsh-v',list); cell._id=2; cell._kind='cell';
+          const border=box('nsh-border b',list); list._border=border; list._borderOver=true;
+          const player=Object.create(Player.prototype);
+          player.views=new Map([[1,list],[2,cell]]); player.idiom=desktop?'desktop':'phone'; player.root=root;
+          const size=(w,h,cw,ch)=>{ player.op_f(['f',1,10,20,w,h]); player.op_f(['f',2,0,0,cw,ch]); player.op_scs(['scs',1,cw,ch]); };
+          const [cw,ch]=[axis==='nsh-oy'?200:900,axis==='nsh-ox'?100:900];
+          const placed=(what)=>{
+            // On the view's edges, but for a scroll bar of the browser's.
+            const a=list.getBoundingClientRect(), b=border.getBoundingClientRect();
+            const want=[a.left+list.clientLeft,a.top+list.clientTop,list.clientWidth,list.clientHeight], is=[b.left,b.top,b.width,b.height];
+            if (want.some((v,i)=>Math.abs(v-is[i])>0.01)) throw Error(label+' '+what+': '+is+' is not '+want);
+          };
+          size(200,100,cw,ch);
+          placed('at the start');
+          if (list.scrollWidth>Math.max(cw,list.clientWidth) || list.scrollHeight>Math.max(ch,list.clientHeight)) throw Error(label+': the border scrolls');
+          for (const by of [130.5,1e6]) {
+            list.scrollLeft=by; list.scrollTop=by;
+            if (!list.scrollLeft && !list.scrollTop) throw Error(label+': not scrolled');
+            placed('scrolled by '+by);
+            // Presses on the border reach the content under it.
+            if (document.elementFromPoint(100,22)!==cell) throw Error(label+': no press at the edge');
+          }
+          // Smaller, with nothing to scroll.
+          size(120.5,60.5,50,40);
+          if (list.scrollLeft || list.scrollTop || list.scrollWidth>121 || list.scrollHeight>61) throw Error(label+': still scrolls');
+          root.remove();
+        }
+        // Over the sticky cells and a pinned bar.
+        const list=box('nsh-v nsh-scroll nsh-oy nsh-sticky',document.body);
+        for (const z of [5,6]) box('nsh-track',list).style.cssText='left:0;top:0;width:100px;height:100px;z-index:'+z;
+        const border=box('nsh-border b',list);
+        list.style.cssText='left:0;top:0;width:100px;height:100px'; border.style.pointerEvents='auto';
+        if (document.elementFromPoint(50,2)!==border) throw Error('a sticky cell is over the border');
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
 
 test('fading edges mask the content, not the scroll bar, without growing the scrolled area', { skip: !chromium }, async () => {
@@ -271,5 +333,58 @@ test('fading edges mask the content, not the scroll bar, without growing the scr
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
-  } finally { await rm(dir, { recursive: true, force: true }); }
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('a right-to-left app scrolls and pins what the core placed from the left', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-rtl-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style=document.createElement('style'); style.textContent=KEYFRAMES; document.head.append(style);
+        const root=document.createElement('div'); root.className='nsh-root'; root.dir='rtl'; document.body.append(root);
+        for (const horizontal of [false,true]) {
+          const label=horizontal?'horizontal':'vertical';
+          const list=document.createElement('div'), spacer=document.createElement('div');
+          list.className='nsh-v nsh-scroll '+(horizontal?'nsh-ox':'nsh-oy');
+          list.style.cssText='left:0;top:0;width:300px;height:200px;';
+          list._id=1; list._kind='scroll'; list._horizontal=horizontal; list._events=new Set();
+          list._content=horizontal?[1000,200]:[300,1000];
+          spacer.className='nsh-spacer';
+          spacer.style.cssText='width:'+list._content[0]+'px;height:'+list._content[1]+'px;';
+          list.append(spacer); root.append(list);
+          const player=Object.create(Player.prototype); player.root=root; player.views=new Map([[1,list]]);
+          const cells=[0,1].map((i)=>{
+            const cell=document.createElement('div'); cell.className='nsh-v'; cell._id=2+i; cell._kind='view';
+            player.views.set(2+i,cell); list.append(cell);
+            const at=i?900:0;
+            player.op_f(['f',2+i,...(horizontal?[at,0,100,200]:[0,at,300,100])]);
+            return cell;
+          });
+          // The first cell sticks along the whole content.
+          player.op_sticky(['sticky',1,[[2,0,900]]]);
+          const at=(cell)=>{ const r=cell.getBoundingClientRect(); return r.left+','+r.top; };
+          if (at(cells[0])!=='0,0') throw Error(label+': pinned at '+at(cells[0])+' before the scroll');
+          // The whole content is in reach, from its left end to its right one.
+          list.scrollTo(horizontal?700:0,horizontal?0:800);
+          const end=horizontal?'200,0':'0,100';
+          if (at(cells[1])!==end) throw Error(label+': the last cell is at '+at(cells[1])+' at the end');
+          if (at(cells[0])!=='0,0') throw Error(label+': pinned at '+at(cells[0])+' at the end');
+          // What the views hold still has the app's direction.
+          for (const cell of cells) if (getComputedStyle(cell).direction!=='rtl') throw Error(label+': a cell is left to right');
+          list.remove();
+        }
+        document.body.dataset.result='passed';
+      } catch(e) { document.body.dataset.result='failed: '+e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
