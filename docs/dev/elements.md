@@ -1018,12 +1018,15 @@ next `reload()`, `load()` or new source shows a page again. Android's `WebBox` h
 same web view.
 
 `injectedJavaScriptBeforeContentLoaded` runs as each document starts: WebKit's user scripts and WebView2's
-document-created scripts do this themselves. Android's WebView has no such script, so `WebBox` writes it into the
-`html` source as its first `<script>` (after a doctype, which must stay first; `WebBox.withBefore`), as the web
-backend writes it into `srcdoc`, and does not run it again when that document starts, is reloaded or comes back from
-the history (the URL Android reports for it: `about:blank` or its base URL; a link to that URL is a page of its own).
-Every other document gets it from `evaluateJavascript` in `onPageStarted`, which runs after the document's first
-scripts; run there for the `html` document, it landed in the blank document before it and never ran.
+document-created scripts do this themselves. Android's framework has no such script, but the WebView package offers
+one to androidx.webkit (`addDocumentStartJavaScript`); `WebStartScript` calls the same interfaces without the
+dependency, wrapped to skip frames as on Windows. Where it cannot (before Android 9, an old WebView package), `WebBox`
+writes the script into the `html` source as its first `<script>` (after a doctype, which must stay first;
+`WebBox.withBefore`), as the web backend writes it into `srcdoc`, and does not run it again when that document starts,
+is reloaded or comes back from the history (the URL Android reports for it: `about:blank` or its base URL; a link to
+that URL is a page of its own). Every other document then gets it from `evaluateJavascript` in `onPageStarted`, which
+runs after the document's first scripts; run there for the `html` document, it landed in the blank document before it
+and never ran.
 
 A ref's `sendInput` (`Command::SendInput`, where `Environment::web_input` is set) gives the page trusted input. macOS
 sends the `WKWebView` AppKit events, Windows goes through the composition controller's mouse input and DevTools' key

@@ -71,6 +71,11 @@ final class WebBox extends WidgetBox {
     private Object[] source;
     private String injected, injectedBefore, userAgent;
     /**
+     * {@code injectedBefore}, run by the WebView as each document starts. Null where it cannot, and the fields below
+     * stand in.
+     */
+    private WebStartScript startScript;
+    /**
      * The {@code html} source's document carries {@code injectedBefore} as its first script ({@link #withBefore}):
      * pending until its load starts, then the URL Android reports for it, whose loads (a reload, the history) run
      * the script themselves. {@code onPageStarted} runs it for every other document.
@@ -357,7 +362,7 @@ final class WebBox extends WidgetBox {
                 inlinePending = false;
                 inlineUrl = url;
             }
-            if (injectedBefore != null && !inline) view.evaluateJavascript(injectedBefore, null);
+            if (injectedBefore != null && startScript == null && !inline) view.evaluateJavascript(injectedBefore, null);
             state(Native.LOAD_START, url, true);
         }
 
@@ -613,7 +618,9 @@ final class WebBox extends WidgetBox {
         boolean scriptsChanged = !Objects.equals(injected, this.injected)
                 || !Objects.equals(injectedBefore, this.injectedBefore);
         this.injected = injected;
+        boolean beforeChanged = !Objects.equals(injectedBefore, this.injectedBefore);
         this.injectedBefore = injectedBefore;
+        if (revived || beforeChanged) setStartScript(revived);
         // The page shown takes the change now; pages loaded later as they start.
         if (this.source != null && scrollable != this.scrollable) web.evaluateJavascript(noScroll(scrollable), null);
         this.scrollable = scrollable;
@@ -649,6 +656,12 @@ final class WebBox extends WidgetBox {
         settings.setDisplayZoomControls(false);
     }
 
+    /** Before the source loads: the script counts from the next document on. {@code fresh}: a new WebView, with none. */
+    private void setStartScript(boolean fresh) {
+        if (startScript != null && !fresh) startScript.remove();
+        startScript = injectedBefore == null ? null : WebStartScript.add(web, injectedBefore);
+    }
+
     private void loadSource() {
         switch ((int) source[0]) {
             case 1:
@@ -658,7 +671,7 @@ final class WebBox extends WidgetBox {
                 break;
             case 2:
                 String html = (String) source[1];
-                inlinePending = injectedBefore != null;
+                inlinePending = injectedBefore != null && startScript == null;
                 inlineUrl = null;
                 if (inlinePending) html = withBefore(html, injectedBefore);
                 web.loadDataWithBaseURL((String) source[2], html, "text/html", "UTF-8", null);
@@ -678,8 +691,8 @@ final class WebBox extends WidgetBox {
             java.util.regex.Pattern.compile("</script", java.util.regex.Pattern.CASE_INSENSITIVE);
 
     /**
-     * {@code html} with {@code script} as its first script, after its doctype, as the web backend writes it: Android
-     * has no script that runs as a document starts, and {@code evaluateJavascript} in {@code onPageStarted} runs
+     * {@code html} with {@code script} as its first script, after its doctype, as the web backend writes it: for a
+     * WebView without {@link WebStartScript}, where {@code evaluateJavascript} in {@code onPageStarted} runs
      * after the document's first scripts.
      */
     static String withBefore(String html, String script) {
@@ -727,7 +740,10 @@ final class WebBox extends WidgetBox {
         if (disposed) return;
         if (processGone) {
             // reload() shows the app's page again in a new WebView.
-            if (kind == 4 && source != null && revive()) loadSource();
+            if (kind == 4 && source != null && revive()) {
+                setStartScript(true);
+                loadSource();
+            }
             return;
         }
         if (kind >= 4 && kind <= 6) {
