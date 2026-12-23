@@ -290,6 +290,20 @@ const split = (title: string, q: string) => {
 
 Without `searchable` there is no field, and no query filters the items.
 
+## Header
+
+`header` is the app's element above the search field and the rows: a title that says what the choice is about, on
+the sheet of touch screens above all, which covers the trigger. It stays in place while the rows scroll. Keep it to
+content that is read: on the desktops the keyboard stays with the list, where Tab closes it.
+
+```tsx
+<Select
+  items={cities}
+  header={<Text class="px-4 pb-2 pt-4 text-base font-semibold" role="header">City</Text>}
+  trigger={trigger}
+/>
+```
+
 ## Rows the app draws
 
 `itemClass` styles each item's row, which shows the item's title until `renderItem` draws it: `focus:` applies to the highlighted row (where the
@@ -353,6 +367,7 @@ choice draws nothing again. `renderGroup` draws a section's header the same way:
 | `clearButton` | `.clear_button(..)` | `JSX.Element` | none | The content of the clear button: a cross, an icon. |
 | `clearButtonAccessibilityLabel` | `.clear_button_accessibility_label(..)` | `string` | none | What screen readers call the clear button. |
 | `trigger` | `.trigger(..)` | `JSX.Element` | none | What opens the list when pressed; the list is placed against it. |
+| `header` | `.header(..)` | `JSX.Element` | none | What the popup or sheet shows above the search field and the rows: a title. |
 | `empty` | `.empty(..)` | `JSX.Element` | none | What the list shows while no item does (a search with no match). |
 | `renderItem` | `.render_item(..)` | `(item: SelectEntry) => JSX.Element` | none | An item's row, drawn by the app from what the item is (its states are the row's classes); the item's title otherwise. |
 | `renderGroup` | `.render_group(..)` | `(group: SelectGroup) => JSX.Element` | none | A section's header, drawn by the app; its title otherwise. |
@@ -395,14 +410,15 @@ In Rust they are `nsh_base::SelectItem`, `SelectEntry` and `SelectGroup`; `value
 | The clear button | the select's view, after the trigger (`cleanable`, while an item is chosen) | `clearButtonClass`, `clearButtonStyle`; its content `clearButton` |
 | The popup or sheet | over everything, at the trigger (desktops) or at the bottom (touch screens) | `popupClass`, `popupStyle` |
 | The backdrop | behind the sheet (touch screens) | `backdropClass`, `backdropStyle` |
-| The search field | the popup, first (`searchable`) | `searchClass`, `searchStyle`, `searchPlaceholder`, `searchAccessibilityLabel`, `searchTestID` |
+| The header | the popup, first (`header`) | the app's own element |
+| The search field | the popup, after the header (`searchable`) | `searchClass`, `searchStyle`, `searchPlaceholder`, `searchAccessibilityLabel`, `searchTestID` |
 | The list | the popup, after the search field | `listClass`, `listStyle` |
 | A section's header | the list, before its items | `groupClass`, `groupStyle`, `renderGroup` |
 | An item's row | the list | `itemClass`, `itemStyle`, `renderItem` (`group-focus:`, `group-selected:`, `group-disabled:` inside, under `group` in `itemClass`) |
 | The empty state | the popup, while no item shows | its own element (`empty`) |
 
-The popup is a column: its height follows the search field and the rows, and the list scrolls within it. Left to
-itself, the popup is held to the room on its side of the trigger: it opens on the side where it fits whole (with
+The popup is a column: its height follows the header, the search field and the rows, and the list scrolls within it.
+Left to itself, the popup is held to the room on its side of the trigger: it opens on the side where it fits whole (with
 neither, the side with more room) and is never taller than that room. A `max-h-*` on `popupClass` caps it instead:
 the popup is at most that high on either side and chooses its side at that height, but no longer keeps to the room,
 so keep the cap short of what a small window leaves.

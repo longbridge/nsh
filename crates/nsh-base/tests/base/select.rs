@@ -55,6 +55,8 @@ struct HarnessProps {
     controlled_query: bool,
     /// What each opening's query starts with (`defaultQuery`).
     default_query: Option<String>,
+    /// A 40-point `header` that says `Choose food`.
+    header: bool,
 }
 
 fn fruits() -> Vec<SelectItem> {
@@ -93,6 +95,7 @@ fn props(items: Vec<SelectItem>) -> HarnessProps {
         space: None,
         controlled_query: false,
         default_query: None,
+        header: false,
     }
 }
 
@@ -229,6 +232,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     if let Some(q) = props.default_query.clone() {
         el = el.default_query(SharedString::from(q));
     }
+    if props.header {
+        el = el.header(
+            view()
+                .test_id("header")
+                .h(px(40.0))
+                .child(text("Choose food")),
+        );
+    }
     view()
         .pt(px(100.0))
         .pl(px(40.0))
@@ -338,6 +349,18 @@ impl App {
             .map(|(id, _)| *id)
             .max()
             .unwrap_or_else(|| panic!("no {role:?}"))
+    }
+
+    /// The bounds of the view `selector` names, on the screen.
+    fn bounds(&self, selector: &str) -> Bounds<Points> {
+        let id = self.app.screen().id(selector).unwrap();
+        self.app
+            .screen()
+            .layout_nodes()
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.bounds)
+            .unwrap_or_else(|| panic!("`{selector}` is not laid out"))
     }
 
     fn trigger(&self) -> ViewProps {
@@ -1389,6 +1412,47 @@ fn a_search_keystroke_in_a_long_list_sends_only_the_rows_in_view() {
     assert!(items < 600, "{items} mount items for a keystroke");
 }
 
+/// The header is the popup's or sheet's first child, above the search field
+/// and outside the rows' scroll view: a list taller than its room shrinks
+/// under it.
+#[test]
+fn the_header_stays_above_the_search_field_and_a_long_list() {
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        let mut app = start_on(
+            HarnessProps {
+                header: true,
+                searchable: true,
+                ..props(many(200))
+            },
+            os,
+            idiom,
+            false,
+        );
+        assert!(!app.shows("Choose food"));
+        app.open_list();
+        app.see("Item 0");
+        app.wait(Duration::from_millis(400)).unwrap();
+        let header = app.bounds("id:header");
+        let search = app.bounds("id:food-search");
+        let list = app.bounds("role:listbox");
+        assert_eq!(header.size.height, px(40.0), "{os:?}: it keeps its height");
+        assert_eq!(header.bottom(), search.origin.y, "{os:?}");
+        assert!(search.bottom() <= list.origin.y, "{os:?}");
+        assert!(
+            list.bottom() <= px(844.0),
+            "{os:?}: the list fits: {list:?}"
+        );
+        // It shows with no row too, and again at the next opening.
+        app.type_text("id:food-search", "zzz").unwrap();
+        app.see("No match");
+        assert!(app.shows("Choose food"));
+        app.back().unwrap();
+        app.gone("text:Choose food");
+        app.open_list();
+        app.see("Choose food");
+    }
+}
+
 // 7. Typeahead.
 
 #[test]
@@ -1654,6 +1718,26 @@ fn on_macos_the_chosen_item_opens_over_the_trigger() {
     // With nothing chosen there is no row to lay over it: below.
     let frame = popup_frame_on(Os::MacOs, props(fruits()));
     assert_eq!(frame.origin.y, px(130.0), "{frame:?}");
+}
+
+/// The header's height counts: the chosen row still lies over the trigger,
+/// the popup starting higher by the header.
+#[test]
+fn a_header_keeps_the_chosen_item_over_the_trigger_on_macos() {
+    let mut app = desktop(HarnessProps {
+        value: Some("apple".into()),
+        header: true,
+        ..props(fruits())
+    });
+    app.open_list();
+    app.see_row(">Apple ✓");
+    let row = app.bounds("role:option[Apple]");
+    let trigger = app.bounds("id:trigger");
+    // Within the rounding to whole points.
+    let off = row.center().y.0 - trigger.center().y.0;
+    assert!(off.abs() < 1.0, "{row:?} {trigger:?}");
+    // Its section's title is between them.
+    assert!(app.bounds("id:header").bottom() < row.origin.y);
 }
 
 #[test]

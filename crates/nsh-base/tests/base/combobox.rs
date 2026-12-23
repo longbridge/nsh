@@ -61,6 +61,8 @@ struct HarnessProps {
     empty_items: bool,
     /// Custom items; defaults to [`tags`].
     items: Option<Vec<SelectItem>>,
+    /// A 40-point `header` that says `Choose tags`.
+    header: bool,
 }
 
 fn props() -> HarnessProps {
@@ -82,6 +84,7 @@ fn props() -> HarnessProps {
         loading: false,
         empty_items: false,
         items: None,
+        header: false,
     }
 }
 
@@ -202,6 +205,14 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     }
     if let Some(q) = props.default_query.clone() {
         el = el.default_query(SharedString::from(q));
+    }
+    if props.header {
+        el = el.header(
+            view()
+                .test_id("header")
+                .h(px(40.0))
+                .child(text("Choose tags")),
+        );
     }
     if controlled_open {
         el = el.open(move || Some(open.get()));
@@ -520,6 +531,36 @@ fn the_footer_shows_below_the_rows() {
     assert!(!app.shows("Done"));
     app.open_list();
     app.see("Done");
+}
+
+/// The header is the popup's or sheet's first child, outside the rows'
+/// scroll view, and stays while choices toggle.
+#[test]
+fn the_header_shows_above_the_rows() {
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        let mut app = start_on(
+            os,
+            idiom,
+            HarnessProps {
+                header: true,
+                ..multiple()
+            },
+        );
+        assert!(!app.shows("Choose tags"));
+        app.open_list();
+        app.see("Choose tags");
+        app.wait(Duration::from_millis(400)).unwrap();
+        let nodes = app.screen().layout_nodes();
+        let bounds = |selector: &str| {
+            let id = app.screen().id(selector).unwrap();
+            nodes.iter().find(|n| n.id == id).unwrap().bounds
+        };
+        let (header, list) = (bounds("id:header"), bounds("role:listbox"));
+        assert_eq!(header.bottom(), list.origin.y, "{os:?}");
+        app.press("role:option[Rust]").unwrap();
+        app.see("Choose tags");
+        app.see_row("Rust ✓");
+    }
 }
 
 #[test]
