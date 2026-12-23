@@ -10,7 +10,7 @@ group: rust
 An **nshm** (NSH module) is a package that gives Native Shell apps components, modules and classes, as a crate gives Rust programs code. It comes in two kinds:
 
 - A **Rust nshm** is a Rust crate, published on crates.io or Git. An app uses it from Rust and from TSX: the same implementation, native on every platform.
-- A **TSX nshm** is TSX published as a Git repository with version tags. The app's bundle includes it, so an app that uses only TSX nshm needs no Rust, and the nshm ships with the app's packages and over-the-air updates.
+- A **TSX nshm** is TSX, published as a Git repository with version tags or on crates.io. The app's bundle includes it, so an app that uses only TSX nshm needs no Rust, and the nshm ships with the app's packages and over-the-air updates.
 
 [nsh-omarchy](https://github.com/native-shell/nsh-omarchy), for example, gives an app [Omarchy](https://omarchy.org)'s look: buttons, fields, menus, dialogs, tables and charts that follow the system's Omarchy theme as it changes.
 
@@ -1045,7 +1045,7 @@ fn main() {
 
 ### A TSX nshm
 
-A TSX nshm is a Git repository whose `nsh.json` describes it: its package name and version, the NSH versions it works with, and what it exports, each specifier with its TSX entry file:
+A TSX nshm is a folder, usually a whole Git repository, whose `nsh.json` describes it: its package name and version, the NSH versions it works with, and what it exports, each specifier with its TSX entry file:
 
 ```json
 {
@@ -1072,6 +1072,28 @@ export function Badge(props: { label: string }) {
 ```
 
 Its exports are its specifier or start with it (`acme-badge`, `acme-badge/icons`), and its files stay inside it. Apps import it as they import their own modules, and `nsh check` checks their TSX against its source. Publish a version by tagging it (`git tag v0.1.0 && git push --tags`); the tag's version must be the one its `nsh.json` says.
+
+`nsh add` reads the `nsh.json` at the root of a Git repository. If your nshm lives in a folder of a larger repository, or one repository holds several, publish each to crates.io from its own folder. Put a `Cargo.toml` and an empty `src/lib.rs` beside its `nsh.json`:
+
+```toml
+[package]
+name = "acme-badge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A rounded label for Native Shell apps"
+keywords = ["nshm"]
+include = ["nsh.json", "src/**"]
+```
+
+```json
+{
+  "nsh": ">=0.9",
+  "exports": { "acme-badge": "src/index.tsx" }
+}
+```
+
+Leave `name` and `version` out of this `nsh.json`: they come from the crate. Publish it with `cargo publish`, and apps install it with `nsh add acme-badge`. The crate only carries the TSX, so these apps still need no Rust. They need NSH 0.9 or later.
 
 A Rust nshm can export TSX as well, by the same `"exports"` in an `nsh.json` beside its `Cargo.toml`: TSX helpers written on top of its native module. Its name and version are then its crate's.
 
