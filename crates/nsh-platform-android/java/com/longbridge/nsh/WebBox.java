@@ -6,11 +6,13 @@ import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.ContextThemeWrapper;
 import android.view.InputDevice;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
@@ -183,9 +185,37 @@ final class WebBox extends WidgetBox {
      */
     static final class Page extends WebView {
         WebBox box;
+        private final ContextThemeWrapper themed;
+        private boolean night;
 
-        Page(Context context) {
-            super(context);
+        Page(Context context, boolean night) {
+            this(new ContextThemeWrapper(context, theme(night)), night);
+        }
+
+        private Page(ContextThemeWrapper themed, boolean night) {
+            super(themed);
+            this.themed = themed;
+            this.night = night;
+        }
+
+        private static int theme(boolean night) {
+            return night ? android.R.style.Theme_DeviceDefault : android.R.style.Theme_DeviceDefault_Light;
+        }
+
+        /**
+         * The page's {@code prefers-color-scheme}, and the look of its selects' lists. WebView reads it from its
+         * context's theme ({@code isLightTheme}), not from the configuration: the activity's, which stays the one the
+         * app started with, says nothing of the appearance shown. It reads the theme again only as one of its settings
+         * changes.
+         */
+        void setNight(boolean value) {
+            if (value == night) return;
+            night = value;
+            themed.setTheme(theme(value));
+            WebSettings settings = getSettings();
+            boolean gesture = settings.getMediaPlaybackRequiresUserGesture();
+            settings.setMediaPlaybackRequiresUserGesture(!gesture);
+            settings.setMediaPlaybackRequiresUserGesture(gesture);
         }
 
         @Override
@@ -216,6 +246,19 @@ final class WebBox extends WidgetBox {
             // ({@link Box#drawChildren}): it records its drawing anew.
             if (p instanceof Box) ((View) p).invalidate();
         }
+        // Out of the window (a covered page) it heard nothing of a change.
+        appearanceChanged();
+    }
+
+    @Override
+    protected void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        appearanceChanged();
+    }
+
+    /** The appearance shown changed (the system's, or the app's): the page's follows. */
+    void appearanceChanged() {
+        if (!disposed && !processGone) web.setNight(mounter.night());
     }
 
     /**
@@ -260,7 +303,7 @@ final class WebBox extends WidgetBox {
     static Box make(Context context, Mounter mounter, int id) {
         Page web;
         try {
-            web = new Page(context);
+            web = new Page(context, mounter.night());
         } catch (RuntimeException e) {
             android.util.Log.w("nsh", "WebView is not available: " + e);
             mounter.eventMap(id, Native.ERROR, new String[] {"message", "code"},
@@ -654,7 +697,7 @@ final class WebBox extends WidgetBox {
     private boolean revive() {
         Page fresh;
         try {
-            fresh = new Page(getContext());
+            fresh = new Page(getContext(), mounter.night());
         } catch (RuntimeException e) {
             android.util.Log.w("nsh", "WebView is not available: " + e);
             mounter.eventMap(id, Native.ERROR, new String[] {"message", "code"},

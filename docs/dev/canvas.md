@@ -148,7 +148,9 @@ whole canvas. Android's replays keep the path of each fill and stroke built of t
 replay's there (`CanvasPainter.stable`): Skia draws a curve's fill or a stroke from a coverage mask it rasterizes on
 the CPU and uploads, and keeps that mask only for a path it has met before (by its generation), so a canvas redrawn
 for an animated value alone does not rasterize its unchanged curves again. A path holding just one whole, unrotated
-circle or ellipse is drawn as an oval, which Skia draws without a mask. From API 29, a canvas whose animated value
+circle or ellipse is drawn as an oval, which Skia draws without a mask. A replay maps its points in Java
+(`State.map`, nothing under the identity) and copies a blank paint: `Matrix.mapPoints` for one to three points and
+`Paint.reset` were native calls worth a third of a replay. From API 29, a canvas whose animated value
 changes replays only the operations from the first one that reads an animated value (`CanvasPainter.paintSuffix`)
 over a `RenderNode` holding those before it, recorded again only when the drawing, its size or an image changes
 (`CanvasBox.drawSplit`). It splits where no save or clip is open and from where everything draws `source-over`,

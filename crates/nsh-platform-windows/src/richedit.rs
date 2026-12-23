@@ -1123,6 +1123,8 @@ impl Editor {
     /// it (else the window's default handling applies).
     pub(crate) fn send(&self, msg: u32, wparam: usize, lparam: isize) -> (LRESULT, bool) {
         const EM_REPLACESEL: u32 = 0x00C2;
+        #[cfg(test)]
+        tests::note_key_down(msg, wparam, lparam);
         if msg == WM_IME_STARTCOMPOSITION {
             self.host().ime_composing.set(true);
         }
@@ -2689,7 +2691,7 @@ fn vertical_dpi(dc: HDC) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::rc::Rc;
 
     use windows::Win32::UI::{
@@ -2701,6 +2703,23 @@ mod tests {
 
     /// `EM_REPLACESEL`.
     const EM_REPLACESEL: u32 = 0x00C2;
+
+    thread_local! {
+        static KEY_DOWNS: RefCell<Vec<(usize, isize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records a key down sent to the services.
+    pub(super) fn note_key_down(msg: u32, wparam: usize, lparam: isize) {
+        if msg == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
+            KEY_DOWNS.with_borrow_mut(|k| k.push((wparam, lparam)));
+        }
+    }
+
+    /// The key downs (`wParam`, `lParam`) this thread's editors got since the
+    /// last call.
+    pub(crate) fn take_key_downs() -> Vec<(usize, isize)> {
+        KEY_DOWNS.take()
+    }
 
     /// Runs the thread's message loop for `ms`.
     fn pump(ms: u64) {
