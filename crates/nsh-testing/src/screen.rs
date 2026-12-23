@@ -3801,6 +3801,15 @@ impl Screen {
         )
     }
 
+    /// Whether a press on `target` leaves the text selected elsewhere
+    /// selected ([`nsh_core::input::keeps_selection`]).
+    pub(crate) fn keeps_selection(&self, target: NodeId) -> bool {
+        nsh_core::input::keeps_selection(self.chain(target).into_iter().filter_map(|id| {
+            let view = self.nodes.get(&id)?;
+            Some((view.kind?, view.events, view.focusable))
+        }))
+    }
+
     /// Whether `id` is a sticky cell of the scroll view it is in: the
     /// platforms draw those over the other cells.
     fn is_sticky(&self, id: NodeId) -> bool {

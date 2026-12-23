@@ -3923,6 +3923,12 @@ pub(crate) fn focus(view: &NshView) {
 /// anyway ([`tab_to`]).
 fn focus_selecting(surface: &Rc<Surface>, view: &NshView) {
     let arrives = focused(surface).as_ref() != Some(view);
+    if arrives && crate::access::is_editor_sink(&view.state()) {
+        // The user goes on in the editor: Copy and Select All are about its
+        // text, not one selected before around it ([`copies_around`]).
+        crate::text::clear_selected();
+        crate::selectable_view::clear();
+    }
     set_focus(surface, Some(view));
     if arrives
         && let Some(input) = input_of(view)

@@ -458,6 +458,11 @@ impl AreaSelection {
         }
     }
 
+    /// The selectable view last pressed.
+    pub(crate) fn view(&self) -> Option<NshView> {
+        self.active.borrow().as_ref().and_then(Active::area)
+    }
+
     /// Whether something is selected.
     pub(crate) fn has_selection(&self) -> bool {
         self.active

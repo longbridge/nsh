@@ -1710,9 +1710,12 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 }
                 return;
             }
-            // Any press elsewhere clears a text selection.
-            crate::text::window_pressed(surface, x, y);
-            crate::selectable_view::window_pressed(surface, x, y);
+            // Any press elsewhere clears a text selection, except on a
+            // control, which may act on it.
+            if !keeps_selection(surface, x, y, key != Key::Mouse) {
+                crate::text::window_pressed(surface, x, y);
+                crate::selectable_view::window_pressed(surface, x, y);
+            }
             if hovers {
                 surface.input.last.set(Some((root_id, x, y)));
                 match event.button {
@@ -3079,6 +3082,35 @@ fn release_pressed(surface: &Surface, p: &mut Pointer) {
 }
 
 // --- Presses ------------------------------------------------------------------------
+
+/// Whether a press at `(x, y)` (root coordinates) leaves the text selected
+/// elsewhere selected: it is on a link or a control
+/// ([`nsh_core::input::keeps_selection`]) and selects no text itself.
+fn keeps_selection(surface: &Surface, x: f32, y: f32, touch: bool) -> bool {
+    let Some(hit) = pick(&surface.input_root(), x, y, true) else {
+        return false;
+    };
+    if hit.item.is_some()
+        || !touch
+            && (crate::selectable_view::target(&hit.view).is_some()
+                || crate::text::selectable(&hit.view.state()))
+    {
+        return false;
+    }
+    let (lx, ly) = local(&hit.view, x, y);
+    let link = {
+        let s = hit.view.state();
+        s.text
+            .as_ref()
+            .filter(|text| !text.text.links.is_empty())
+            .and_then(|text| text.text.link_at(crate::text::char_at(&s, lx, ly)?))
+            .is_some_and(|l| has_press(l.events))
+    };
+    link || nsh_core::input::keeps_selection(chain(&hit.view).iter().map(|v| {
+        let s = v.state();
+        (s.kind, s.events, s.props.focusable)
+    }))
+}
 
 /// The press a pointer down at `(x, y)` on `target` starts: the pressable
 /// text span under it, else the innermost enabled view listening to
@@ -9900,6 +9932,79 @@ mod tests {
             events,
             focus_stop: false,
         }
+    }
+
+    /// A press on a button leaves what is selected elsewhere selected, for
+    /// its action; one on a view that takes the keyboard or on blank space
+    /// ends it.
+    #[test]
+    fn a_press_on_a_button_keeps_the_selection_it_acts_on() {
+        std::thread::spawn(|| {
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+            let add = |id: NodeId, y: f32| {
+                let view = NshView::new(id, ViewKind::View);
+                view.state_mut().frame = rect(0.0, y, 100.0, 20.0);
+                view.insert_before(&surface.root, None);
+                view
+            };
+            let area = add(70, 0.0);
+            area.state_mut().props.selectable_view = true;
+            let text = NshView::new(71, ViewKind::Text);
+            text.state_mut().frame = rect(0.0, 0.0, 100.0, 20.0);
+            text.insert_before(&area, None);
+            crate::text::set(
+                &text,
+                &std::sync::Arc::new(nsh_core::AttributedText {
+                    text: "Quoted passage".into(),
+                    ..Default::default()
+                }),
+                &nsh_core::TextLayout(std::sync::Arc::new(())),
+                rect(0.0, 0.0, 100.0, 20.0),
+            );
+            let button = add(72, 40.0);
+            button.state_mut().events.set(EventKind::Press, true);
+            let editor = add(73, 80.0);
+            editor.state_mut().events.set(EventKind::PressDown, true);
+            editor.state_mut().props.focusable = Some(true);
+
+            let selected = || crate::selectable_view::has_selection(surface);
+            let select = || {
+                crate::selectable_view::select_in(surface, &area);
+                assert!(selected());
+            };
+            let click = |y: f32| {
+                for kind in [PointerKind::Down, PointerKind::Up] {
+                    pointer(
+                        surface,
+                        PointerEvent {
+                            kind,
+                            x: 10.0,
+                            y,
+                            button: 0,
+                            buttons: u8::from(kind == PointerKind::Down),
+                            pointer: 1,
+                            touch: false,
+                            pen: false,
+                            time: 1.0,
+                            modifiers: Modifiers::default(),
+                            clicks: 1,
+                        },
+                    );
+                }
+            };
+            select();
+            click(50.0);
+            assert!(selected(), "the button ended the selection");
+            click(90.0);
+            assert!(!selected(), "the editor kept the selection");
+            select();
+            click(130.0);
+            assert!(!selected(), "blank space kept the selection");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

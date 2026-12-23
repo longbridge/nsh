@@ -3307,6 +3307,10 @@ pub(crate) fn key(surface: &Rc<crate::surface::Surface>, event: &crate::input::K
     }) else {
         return false;
     };
+    // A dialog over the selection has keys of its own.
+    if !crate::navigation::in_focus_scope(surface, &view) {
+        return false;
+    }
     let m = event.modifiers;
     let command = if cfg!(target_os = "macos") {
         m.meta && !m.ctrl
