@@ -270,20 +270,26 @@ export function sweepTheme(change: () => void, from: Element, dark: boolean) {
     changed = true;
     change();
   };
-  const events = ['pointerdown', 'wheel', 'keydown', 'scroll', 'resize'];
   // The canvas stands for the page as it was: anything the reader does ends it.
+  // A press in a demo's frame only shows here as `blur`; `pagehide` is a reload
+  // before the theme has changed.
+  const events = ['pointerdown', 'wheel', 'keydown', 'scroll', 'resize', 'blur', 'pagehide'];
   const end = () => {
     if (stop !== end) return;
     stop = undefined;
     cancelAnimationFrame(raf);
     clearTimeout(late);
-    for (const type of events) removeEventListener(type, end, true);
+    for (const type of events) removeEventListener(type, act, true);
     turn();
     canvas.remove();
   };
+  // An element's own `blur` passes here too: only the window's counts.
+  const act = (e: Event) => {
+    if (e.type !== 'blur' || e.target === window) end();
+  };
   stop = end;
   const late = setTimeout(end, PATIENCE);
-  for (const type of events) addEventListener(type, end, { capture: true, passive: true });
+  for (const type of events) addEventListener(type, act, { capture: true, passive: true });
 
   void (async () => {
     const page = await shoot();
