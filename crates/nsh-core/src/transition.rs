@@ -1196,7 +1196,8 @@ pub(crate) struct Mix<'a> {
 /// The speeds of the numbers a [`Mix`] interpolates, one after the other in
 /// an order that depends only on what they belong to.
 struct MixSpeeds<'a> {
-    /// The speeds they started at.
+    /// The speeds they started at, those of the numbers to come: a long clip
+    /// path has hundreds, which must not search the whole list each.
     started: &'a [(Channel, f32)],
     /// [`spring_carry`] by now.
     carry: f32,
@@ -1224,6 +1225,10 @@ impl Mix<'_> {
     fn group(&mut self, group: u8) {
         if let Some(speeds) = &mut self.speeds {
             speeds.next = (group, 0);
+            // Noted in the order they are asked for, group by group.
+            if let Some(i) = speeds.started.iter().position(|((g, _), _)| *g == group) {
+                speeds.started = &speeds.started[i..];
+            }
         }
     }
 
@@ -1302,10 +1307,17 @@ impl MixSpeeds<'_> {
         if way == 0.0 {
             return 0.0;
         }
+        while self
+            .started
+            .first()
+            .is_some_and(|(c, _)| c.0 == channel.0 && c.1 < channel.1)
+        {
+            self.started = &self.started[1..];
+        }
         let started = self
             .started
-            .iter()
-            .find(|(c, _)| *c == channel)
+            .first()
+            .filter(|(c, _)| *c == channel)
             .map_or(0.0, |(_, speed)| *speed);
         if let Some(rates) = self.now.as_deref_mut() {
             let p = if moving { rates.p } else { 0.0 };
