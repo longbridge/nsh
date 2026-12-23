@@ -856,7 +856,7 @@ export const EFFECTS: Effect[] = [
     use: 'product',
     stage: 'wide',
     height: 205,
-    description: 'Lines join each value of a form to the words of the letter it was read from.',
+    description: 'A pencil line joins each value of a form to the words of the letter it was read from.',
     goodFor: 'Good for reviewing what was read from mail, scans and invoices.',
     techniques: ['Text'],
     credit: {
