@@ -265,7 +265,7 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
           {requests.map((request) => {
             const on = () => current().id === request.id;
             return (
-              <Button aria-pressed={on()} accessibilityLabel={request.sender} testID={`tab-${request.id}`} onPress={() => show(request)} class={FOCUS} hoverStyle={{ backgroundColor: on() ? c().paper : c().line }} activeStyle={{ scale: 0.97 }} style={{ height: 36, flexDirection: "row", alignItems: "center", gap: 7, paddingLeft: 13, paddingRight: 13, borderRadius: 10, backgroundColor: on() ? c().paper : "transparent" }}>
+              <Button aria-pressed={on()} accessibilityLabel={request.sender} onPress={() => show(request)} class={FOCUS} hoverStyle={{ backgroundColor: on() ? c().paper : c().line }} activeStyle={{ scale: 0.97 }} style={{ height: 36, flexDirection: "row", alignItems: "center", gap: 7, paddingLeft: 13, paddingRight: 13, borderRadius: 10, backgroundColor: on() ? c().paper : "transparent" }}>
                 <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: on() ? 600 : 500, color: on() ? c().ink : c().soft }}>{request.short}</Text>
                 <If when={progress()[request.id].state === "booked"}>
                   <Text accessibilityLabel="Booked" style={{ fontSize: 12.5, lineHeight: 17, color: c().accent }}>Booked</Text>
@@ -320,7 +320,7 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
           <View style={{ position: "absolute", left: sheetLeft(), top: sheetTop(), width: sheetWidth(), height: HEAD + ROW * 8 + FOOT, borderRadius: 14, backgroundColor: c().paper }}>
             <View style={{ height: HEAD, paddingLeft: pad(), paddingRight: 16, paddingTop: 14 }}>
               <Text role="header" style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: c().ink }}>Booking sheet</Text>
-              <Text accessibilityLiveRegion="polite" testID="summary" style={{ fontSize: 12.5, lineHeight: 17, color: c().soft, numberOfLines: 1 }}>{summary()}</Text>
+              <Text accessibilityLiveRegion="polite" style={{ fontSize: 12.5, lineHeight: 17, color: c().soft, numberOfLines: 1 }}>{summary()}</Text>
             </View>
             {labels.map((label, i) => (
               <View
@@ -332,7 +332,6 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
                 <Text style={{ width: 66, fontSize: 13, lineHeight: 18, color: active() === i ? c().accent : c().soft }}>{label}</Text>
                 <Input
                   ref={(input) => (inputs[i] = input)}
-                  testID={`value-${i}`}
                   accessibilityLabel={open(i) ? `${label}, to check: ${field(i).check}` : label}
                   value={value(i)}
                   readonly={booked()}
@@ -355,7 +354,6 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
                 />
                 <If when={open(i) || (edited(i) && !booked() && field(i).value !== "")}>
                   <Button
-                    testID={`act-${i}`}
                     accessibilityLabel={open(i) ? `Accept ${label}` : `Restore ${label}`}
                     onPress={() => {
                       if (open(i)) accept(i);
@@ -376,7 +374,6 @@ function Requests(props: { requests: Request[]; labels: string[] }) {
             ))}
             <View style={{ height: FOOT, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", paddingRight: 12, borderTopWidth: 1, borderTopColor: c().line }}>
               <Button
-                testID="main"
                 disabled={mine().state === "reading" || mine().state === "new"}
                 onPress={() => {
                   const { state } = mine();

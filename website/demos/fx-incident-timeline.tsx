@@ -402,7 +402,7 @@ function Question(props: { incident: Incident; ask: NonNullable<Step["ask"]>; fi
         <Text style={NOTE}>{props.ask.note}</Text>
       </View>
       <View style={{ flexDirection: "row", gap: 8 }}>
-        <Action label="Don't allow" testID="refuse" fill={props.fill} onPress={() => answer(false)} />
+        <Action label="Don't allow" fill={props.fill} onPress={() => answer(false)} />
         <Action label="Allow" testID="allow" kind="primary" fill={props.fill} onPress={() => answer(true)} />
       </View>
     </View>
@@ -457,7 +457,6 @@ function StepRow(props: { incident: Incident; at: number; open: boolean; asks: b
       >
         <Button
           ref={(r) => (row = r)}
-          testID={`step-${props.at}`}
           accessibilityLabel={`${title()}, ${stage() === "done" ? `done, ${time()}` : stage() === "now" ? `now, ${note()}` : `later, takes ${time()}`}`}
           accessibilityState={{ expanded: props.open }}
           onPress={props.onToggle}
@@ -533,11 +532,10 @@ function Controls(props: { incident: Incident; wide: boolean; main: (r: ViewRef)
           <If when={i.mode() !== "asking"}>
             <View style={{ flexDirection: "row", gap: 8 }}>
               <If when={i.mode() === "closed"}>
-                <Action label="Reopen" testID="reopen" onPress={i.reopen} />
+                <Action label="Reopen" onPress={i.reopen} />
               </If>
               <Action
                 ref={props.main}
-                testID="action"
                 kind={i.mode() === "working" || i.mode() === "closed" ? "plain" : "primary"}
                 glyph={i.mode() === "working" ? "pause" : i.mode() === "paused" ? "play" : undefined}
                 label={{ working: "Pause", asking: "", paused: "Resume", fixed: "Close incident", closed: "Replay" }[i.mode()]}

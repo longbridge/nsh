@@ -136,7 +136,7 @@ function Day(props: { week: Week; habit: Habit; day: number }) {
     held.set(false);
   };
   const up = () => held.set(false);
-  /** A press from a screen reader has no hold: it the day at once. */
+  /** A press from a screen reader has no hold: it fills or empties the day at once. */
   const press = () => {
     if (!byPointer) week.turn(habit, day);
     byPointer = false;

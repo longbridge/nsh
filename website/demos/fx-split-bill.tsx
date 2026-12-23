@@ -126,7 +126,7 @@ type Bill = ReturnType<typeof createBill>;
 
 // ---------------------------------------------------------------- look
 
-const ui = { page: "#0e1016", surface: "#171a21", raised: "#232732", text: "#f1f2f4", mid: "#a4a9b5", paper: "#f3f3ef", ink: "#1d1c1a", faded: "#67645e", rule: "#c9c7c0" };
+const ui = { page: "#0e1016", surface: "#171a21", raised: "#232732", text: "#f1f2f4", paper: "#f3f3ef", ink: "#1d1c1a", faded: "#67645e", rule: "#c9c7c0" };
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f1f2f4]";
 const PRINT = { fontFamily: "monospace", fontSize: 14, lineHeight: 20, color: ui.ink } as const;
 const ROW = 40;

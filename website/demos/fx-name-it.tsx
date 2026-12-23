@@ -13,7 +13,7 @@ import { announce, cleanup, createAnimatedValue, mount, reduceMotion, Scroll, Sh
 import type { AnimatedValue, InputRef, JSX } from "nsh";
 import { Button, Input, Tab, Tabs } from "nsh/base";
 
-const ui = { page: "#0e1016", surface: "#171a21", raised: "#262a35", text: "#f1f2f4", mid: "#a4a9b5", note: "#e3b877" };
+const ui = { page: "#0e1016", surface: "#171a21", text: "#f1f2f4", mid: "#a4a9b5", note: "#e3b877" };
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f1f2f4]";
 
 // ---------------------------------------------------------------- fitting a name

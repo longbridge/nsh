@@ -308,7 +308,6 @@ function Card(props: { project: Project; open: boolean; focus: boolean; onOpen: 
   return (
     <View style={{ borderRadius: 18, backgroundColor: "#ffffff", boxShadow: "0 1px 2px rgba(50,40,30,0.08), 0 4px 14px rgba(50,40,30,0.05)" }}>
       <Button
-        testID={props.project.name}
         ref={(ref) => {
           if (props.focus) setTimeout(() => ref?.focus(), 0);
         }}
@@ -432,7 +431,6 @@ function App() {
             <View style={{ alignItems: "center", paddingTop: 60, gap: 8 }}>
               <Text style={{ fontSize: 15, color: QUIET }}>No projects left</Text>
               <Button
-                testID="again"
                 onPress={() => {
                   move();
                   gone.set({});

@@ -221,8 +221,6 @@ fn cut(d: f32) -> f32 { return clamp(0.5 - d / fw, 0.0, 1.0); }
 fn rgb(h: u32) -> vec3f { return vec3f(f32(h >> 16u), f32((h >> 8u) & 255u), f32(h & 255u)) / 255.0; }
 fn bar(x: f32, a: f32, b: f32) -> f32 { return cut(max(a - x, x - b)); }
 fn box(p: vec2f, a: vec2f, b: vec2f) -> f32 { return bar(p.x, a.x, b.x) * bar(p.y, a.y, b.y); }
-/** Stripes of the width w, twice that apart, along x. */
-fn comb(x: f32, w: f32) -> f32 { return cut(abs(fract(x / (2.0 * w)) - 0.5) * 2.0 * w - w * 0.5); }
 
 fn art(i: i32, p: vec2f) -> vec3f {
   switch i {
@@ -740,7 +738,6 @@ function App() {
     <View style={{ flex: 1, height: height(), overflow: "hidden", backgroundColor: ROOMS[room()].wall }}>
       <View
         ref={stage}
-        testID="stage"
         role="adjustable"
         accessibilityLabel="Records in the crate"
         accessibilityValue={{ min: 1, max: RECORDS.length, now: at() + 1, text: `${RECORDS[at()].title} by ${RECORDS[at()].artist}` }}
@@ -808,7 +805,6 @@ function App() {
             {(item, i) => (
               <Button
                 role="radio"
-                testID={`room-${i()}`}
                 accessibilityLabel={item().name.toLowerCase()}
                 accessibilityState={{ checked: room() === i() }}
                 onPress={() => paint(i())}
@@ -835,7 +831,6 @@ function App() {
         <Text style={{ fontSize: 12, color: room() === 0 ? text() : "#1c1712", opacity: 0.62, pointerEvents: "none" }}>{out() ? "Tap to put it back" : "Drag down or up to flick through · tap to pull out"}</Text>
         <Button
           ref={button}
-          testID="pull"
           onPress={() => {
             button?.focus();
             take(!out());

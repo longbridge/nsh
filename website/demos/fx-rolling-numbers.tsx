@@ -72,7 +72,7 @@ function layout(amount: number) {
 }
 
 /** An amount against the right edge of `width`, so its cents stay where they are; scaled down when it is wider. */
-function Rolling(props: { amount: number; size: number; width: number; testID?: string }) {
+function Rolling(props: { amount: number; size: number; width: number }) {
   const size = props.size;
   const line = Math.round(size * 1.42);
   const slots = SLOTS.map((slot) => ({
@@ -136,7 +136,6 @@ function Rolling(props: { amount: number; size: number; width: number; testID?: 
     <View style={{ width: props.width, height: line }}>
       {/* What screen readers read: the value as one text, clear over the slots. */}
       <Text
-        testID={props.testID}
         accessibilityLiveRegion="polite"
         style={{ position: "absolute", left: 0, top: 0, width: props.width, height: line, fontSize: size * 0.5, lineHeight: line, textAlign: "right", numberOfLines: 1, color: "transparent" }}
       >
@@ -307,10 +306,9 @@ function App() {
           <Line label={count() && delivery() ? `Delivery, free from $${FREE_FROM}` : "Delivery"} value={delivery() ? money(delivery()) : count() ? "Free" : "–"} />
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 4 }}>
             <Text style={{ fontSize: 17, fontWeight: "600", color: TEXT }}>Total</Text>
-            <Rolling testID="number" amount={goods() + delivery()} size={44} width={width() - 48 - 60} />
+            <Rolling amount={goods() + delivery()} size={44} width={width() - 48 - 60} />
           </View>
           <Button
-            testID="checkout"
             disabled={count() === 0}
             onPress={() => placed.set(!placed())}
             style={{ height: 54, marginTop: 8, borderRadius: 27, flexDirection: "row", gap: 8, alignItems: "center", justifyContent: "center", backgroundColor: placed() ? "#2a3a33" : TEXT, opacity: count() ? 1 : 0.4 }}

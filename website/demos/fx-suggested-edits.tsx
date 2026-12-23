@@ -479,10 +479,10 @@ function Review(props: { letter: string[]; notes: string[] }) {
               }}
               style={{ position: "absolute", left: (wide() ? 40 : 20) + (answers()?.x ?? 0), top: (wide() ? 34 : 8) + (answers()?.y ?? 0), width: ANSWERS, flexDirection: "row", gap: 6 }}
             >
-              <Button testID="take" onPress={() => answer("taken")} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 36, width: 62, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: c().strong, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
+              <Button onPress={() => answer("taken")} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 36, width: 62, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: c().strong, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
                 <Text style={{ fontSize: 13.5, lineHeight: 18, fontWeight: 600, color: c().onStrong }}>Take</Text>
               </Button>
-              <Button testID="leave" onPress={() => answer("left")} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 36, width: 92, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: c().quiet, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
+              <Button onPress={() => answer("left")} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 36, width: 92, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: c().quiet, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" }}>
                 <Text style={{ fontSize: 13.5, lineHeight: 18, fontWeight: 600, color: c().ink }}>Leave out</Text>
               </Button>
             </View>
@@ -493,12 +493,12 @@ function Review(props: { letter: string[]; notes: string[] }) {
       {/* What is left to do, always in reach. */}
       <View style={{ alignItems: "center", borderTopWidth: 1, borderTopColor: c().line, backgroundColor: c().card }}>
         <View style={{ width: width() + (wide() ? 80 : 40), minHeight: 72, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: wide() ? 40 : 20, paddingRight: wide() ? 40 : 20 }}>
-          <Text testID="status" style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 18, fontVariant: ["tabular-nums"], color: stroke()?.changes.length ? c().ink : c().soft, numberOfLines: 3 }}>{status()}</Text>
+          <Text style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 18, fontVariant: ["tabular-nums"], color: stroke()?.changes.length ? c().ink : c().soft, numberOfLines: 3 }}>{status()}</Text>
           <Text accessibilityLiveRegion="polite" style={{ position: "absolute", left: 0, top: 0, width: 320, opacity: 0, pointerEvents: "none" }}>{typing() ? spoken() : ""}</Text>
           <Button testID="other" disabled={!preview() && past().length === 0 && !finished()} onPress={() => (preview() ? preview.set(undefined) : undo())} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 42, justifyContent: "center", paddingLeft: 14, paddingRight: 14, borderRadius: 11, backgroundColor: c().quiet }}>
             <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: !preview() && past().length === 0 && !finished() ? c().soft : c().ink }}>{preview() ? "Cancel" : "Undo"}</Text>
           </Button>
-          <Button testID="main" disabled={finished() || preview()?.size === 0} onPress={main} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 42, justifyContent: "center", paddingLeft: 16, paddingRight: 16, borderRadius: 11, backgroundColor: preview() || open().length === 0 ? c().strong : c().quiet, opacity: finished() ? 0.45 : 1 }}>
+          <Button disabled={finished() || preview()?.size === 0} onPress={main} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 42, justifyContent: "center", paddingLeft: 16, paddingRight: 16, borderRadius: 11, backgroundColor: preview() || open().length === 0 ? c().strong : c().quiet, opacity: finished() ? 0.45 : 1 }}>
             <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: preview() || open().length === 0 ? c().onStrong : c().ink }}>{mainLabel()}</Text>
           </Button>
         </View>

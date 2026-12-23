@@ -430,7 +430,6 @@ function Pouch(props: { files: Item[]; width: number; name: string; onName: (nam
         </View>
 
         <View
-          testID="slider"
           accessibilityElementsHidden
           pan={{ x: finger }}
           onTouchStart={(e) => (touch = last = e.pageX)}

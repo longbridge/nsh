@@ -243,7 +243,6 @@ function SignatureLine(props: { name: string; role: string; strokes: Stroke[]; s
     <View
       ref={props.ref}
       onPress={props.onPress}
-      testID={props.onPress && "line"}
       role={props.onPress ? "button" : undefined}
       accessibilityLabel={props.signed ? `${props.name}, ${props.role}, signed ${props.signed}` : `${props.name}, ${props.role}, not signed yet`}
       style={{ height: 82, borderRadius: 10, cursor: props.onPress ? "pointer" : undefined, backgroundColor: props.active || props.onPress ? WASH : "transparent" }}
@@ -354,7 +353,7 @@ function SignaturePad(props: { signing: Signing; width: number; onClose: () => v
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginRight: -14, marginBottom: 6 }}>
         <Text role="header" style={{ fontSize: 17, lineHeight: 24, fontWeight: "600", color: TEXT }}>Your signature</Text>
-        <Action label="Cancel" testID="cancel" onPress={props.onClose} />
+        <Action label="Cancel" onPress={props.onClose} />
       </View>
       <View
         testID="pad"
@@ -381,11 +380,11 @@ function SignaturePad(props: { signing: Signing; width: number; onClose: () => v
           when={empty()}
           else={
             <>
-              <Action label="Undo" testID="undo-stroke" onPress={() => {
+              <Action label="Undo" onPress={() => {
                 change(s.undoStroke);
                 if (empty()) focusSaved();
               }} />
-              <Action label="Clear" testID="clear" onPress={() => {
+              <Action label="Clear" onPress={() => {
                 change(s.clear);
                 focusSaved();
               }} />
@@ -394,7 +393,6 @@ function SignaturePad(props: { signing: Signing; width: number; onClose: () => v
         >
           <Action
             label="Use saved signature"
-            testID="saved"
             ref={(r) => (useSaved = r)}
             onPress={() => {
               change(s.writeSaved);

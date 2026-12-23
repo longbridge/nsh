@@ -284,14 +284,13 @@ function App() {
         <View style={{ width: Math.min(view().width - 32, 400), height: PANEL, borderRadius: 26, padding: 20, justifyContent: "space-between", backgroundColor: "#1f1c18", borderWidth: 1, borderColor: "#332e27" }}>
           <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between" }}>
             <Text style={{ fontSize: 18, fontWeight: "600", color: "#f4efe7" }}>{ROOM}</Text>
-            <Text testID="level" style={{ fontSize: 18, fontWeight: "500", color: value() === 0 ? "#a69d90" : "#f4efe7", fontVariant: ["tabular-nums"] }}>
+            <Text style={{ fontSize: 18, fontWeight: "500", color: value() === 0 ? "#a69d90" : "#f4efe7", fontVariant: ["tabular-nums"] }}>
               {value() === 0 ? "Off" : `${Math.round(value())}%`}
             </Text>
           </View>
           <View style={{ flexDirection: "row", gap: 8 }}>
             {SCENES.map((scene) => (
               <Button
-                testID={scene.name}
                 onPress={() => pick(scene.level)}
                 accessibilityState={{ selected: value() === scene.level }}
                 class="focus-visible:outline-2 focus-visible:outline-white active:scale-97"

@@ -451,7 +451,7 @@ function Editor(props: { turns: Turn[] }) {
             return (
               <View style={{ position: "absolute", left: -11, top: 0, width: 22, height: WAVE + 26, translate: [kept()[i] * pace(), 0], pointerEvents: here() ? "auto" : "none", transitionProperty: "translate", transitionDuration: reduceMotion() ? 0 : FOLD, transitionTimingFunction: EASE }}>
                 <If when={here()}>
-                  <Button testID={`fold-${i}`} accessibilityLabel={`Bring back ${quote(run(i))}, ${seconds(run(i)).toFixed(1)} seconds`} onPress={() => restore(i)} class={`group rounded-md ${FOCUS}`} style={{ width: 22, height: WAVE + 22, alignItems: "center" }}>
+                  <Button accessibilityLabel={`Bring back ${quote(run(i))}, ${seconds(run(i)).toFixed(1)} seconds`} onPress={() => restore(i)} class={`group rounded-md ${FOCUS}`} style={{ width: 22, height: WAVE + 22, alignItems: "center" }}>
                     <View class="group-hover:scale-125" style={{ marginTop: 4, width: 9, height: 9, borderRadius: 2, rotate: "45deg", backgroundColor: c().accent, transitionProperty: "transform", transitionDuration: 120 }} />
                     <View style={{ width: 1, flex: 1, marginTop: 2, backgroundColor: c().accent, opacity: 0.55 }} />
                   </Button>
@@ -463,7 +463,7 @@ function Editor(props: { turns: Turn[] }) {
         </View>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 12, marginTop: 8 }}>
-          <Button testID="play" accessibilityLabel={playing() ? "Pause" : "Play"} disabled={length() < 0.1} onPress={toggle} class={FOCUS} activeStyle={{ scale: 0.95 }} style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: c().strong, opacity: length() < 0.1 ? 0.4 : 1 }}>
+          <Button accessibilityLabel={playing() ? "Pause" : "Play"} disabled={length() < 0.1} onPress={toggle} class={FOCUS} activeStyle={{ scale: 0.95 }} style={{ width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", backgroundColor: c().strong, opacity: length() < 0.1 ? 0.4 : 1 }}>
             <If when={playing()} else={<View style={{ marginLeft: 3, width: 0, height: 0, borderTopWidth: 7, borderBottomWidth: 7, borderLeftWidth: 12, borderTopColor: "transparent", borderBottomColor: "transparent", borderLeftColor: c().onStrong }} />}>
               <View style={{ flexDirection: "row", gap: 4 }}>
                 <View style={{ width: 4, height: 14, borderRadius: 1, backgroundColor: c().onStrong }} />
@@ -471,7 +471,7 @@ function Editor(props: { turns: Turn[] }) {
               </View>
             </If>
           </Button>
-          <Text testID="status" accessibilityLiveRegion="polite" style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 18, fontVariant: ["tabular-nums"], color: c().soft, numberOfLines: 2 }}>{status()}</Text>
+          <Text accessibilityLiveRegion="polite" style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 18, fontVariant: ["tabular-nums"], color: c().soft, numberOfLines: 2 }}>{status()}</Text>
           <If when={review() !== undefined}>{tool({ id: "keep", label: "Cancel", onPress: () => review.set(undefined) })}</If>
           {tool({
             id: "fillers",

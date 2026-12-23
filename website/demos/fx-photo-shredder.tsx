@@ -348,7 +348,6 @@ function Papers(props: { papers: Paper[] }) {
                 <View style={{ position: "absolute", left: 0, right: 0, top: 0, height: row(), translate: [0, row() * place()], opacity: here() ? 1 : 0, pointerEvents: here() ? "auto" : "none", transitionProperty: "opacity, translate", transitionDuration: reduceMotion() ? 0 : 220, transitionTimingFunction: "cubic-bezier(0.22, 1, 0.36, 1)" }}>
                   <If when={here()}>
                     <Button
-                      testID={`look-${p.id}`}
                       accessibilityLabel={`Show ${p.name}`}
                       onPress={() => look(p.id)}
                       class={FOCUS}
@@ -362,7 +361,6 @@ function Papers(props: { papers: Paper[] }) {
                       <Text style={{ fontSize: 12.5, lineHeight: 17, fontVariant: ["tabular-nums"], color: c().soft }}>{p.size}</Text>
                     </Button>
                     <Checkbox
-                      testID={`tick-${p.id}`}
                       accessibilityLabel={p.until ? `${p.name}, has to be kept until ${p.until}` : `Tick ${p.name}`}
                       checked={on()}
                       disabled={p.until !== undefined}
@@ -382,14 +380,13 @@ function Papers(props: { papers: Paper[] }) {
             </View>
           </View>
           <View style={{ minHeight: wide() ? 72 : 64, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: 20, paddingRight: 14, borderTopWidth: 1, borderTopColor: c().line }}>
-            <Text testID="message" accessibilityLiveRegion="polite" style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 19, color: refused() ? c().ink : c().soft, numberOfLines: 2 }}>{message()}</Text>
+            <Text accessibilityLiveRegion="polite" style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 19, color: refused() ? c().ink : c().soft, numberOfLines: 2 }}>{message()}</Text>
             <If when={stage() === "ask" || (ticked().length > 0 && shredded() !== undefined)}>
-              <Button testID="other" onPress={() => (stage() === "ask" ? stage.set("rest") : back())} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 42, justifyContent: "center", paddingLeft: 14, paddingRight: 14, borderRadius: 11, backgroundColor: c().quiet }}>
+              <Button onPress={() => (stage() === "ask" ? stage.set("rest") : back())} class={FOCUS} activeStyle={{ scale: 0.97 }} style={{ height: 42, justifyContent: "center", paddingLeft: 14, paddingRight: 14, borderRadius: 11, backgroundColor: c().quiet }}>
                 <Text style={{ fontSize: 14, lineHeight: 19, fontWeight: 600, color: c().ink }}>{stage() === "ask" ? "Keep" : "Put back"}</Text>
               </Button>
             </If>
             <Button
-              testID="main"
               disabled={ticked().length === 0 && !undoing()}
               onPress={main}
               class={FOCUS}

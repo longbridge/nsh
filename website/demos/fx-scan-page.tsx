@@ -329,7 +329,6 @@ interface Shot {
 }
 
 interface Page extends Shot {
-  id: number;
   /** 0: where it was straightened, 1: on the stack. */
   stacked: AnimatedValue;
 }
@@ -357,7 +356,6 @@ function createScanner() {
   /** The corner under the magnifier. */
   const looking = signal(0);
   let now: Corners = PAPERS[0]!.found;
-  let id = 0;
   let next = 0;
   let later: { timer: ReturnType<typeof setTimeout>; run: () => void } | undefined;
   cleanup(() => clearTimeout(later?.timer));
@@ -459,7 +457,7 @@ function createScanner() {
     },
     add() {
       settle();
-      const page: Page = { ...shot(), corners: now, id: ++id, stacked: values() };
+      const page: Page = { ...shot(), corners: now, stacked: values() };
       pages.set([...pages(), page]);
       go(page.stacked, 1);
       there.set(0);

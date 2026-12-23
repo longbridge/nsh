@@ -241,7 +241,6 @@ function App() {
     <View style={{ flex: 1, backgroundColor: "#0e1016" }}>
       <Scroll
         ref={scroller}
-        testID="page"
         scrollValue={scrolled}
         scrollEventThrottle={50}
         onScroll={(e) => follow(e.offset.y, e.contentSize.height, e.size.height)}
@@ -280,7 +279,6 @@ function App() {
 
       <View style={{ pointerEvents: "box-none", position: "absolute", left: 0, right: 0, bottom: 20, alignItems: "center" }}>
         <ShaderEffect
-          testID="glass"
           source={GLASS}
           maxSampleOffset={PAD}
           uniforms={{ open: grown, read: scrolled.interpolate({ inputRange: [0, length()], outputRange: [0, 1] }), bar: BAR, pad: PAD }}
@@ -291,7 +289,6 @@ function App() {
           style={{ pointerEvents: "box-none", width: width(), height: BAR + LIST, justifyContent: "flex-end" }}
         >
           <View
-            testID="pull"
             pan={{ y: pull }}
             onPanStart={() => {
               typed = false;

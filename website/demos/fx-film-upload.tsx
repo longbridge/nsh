@@ -562,7 +562,6 @@ function Loupe(props: { loupe: LoupeState; sheet: Sheet; frames: Frame[] }) {
   const place = (value: AnimatedValue) => value.interpolate({ inputRange: [0, 1000], outputRange: [-radius, 1000 - radius], extrapolate: "extend" });
   return (
     <View
-      testID="loupe"
       accessibilityElementsHidden
       style={{
         position: "absolute", left: 0, top: 0, width: radius * 2, height: radius * 2, borderRadius: radius, zIndex: 3, pointerEvents: "none", opacity: shown,

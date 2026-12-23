@@ -416,7 +416,6 @@ function Forecast(props: { width: number; height: number; theme: Theme }) {
     <View style={{ width: W, height: H, alignItems: "center", justifyContent: "center", backgroundColor: theme.page }}>
       <View style={{ width: card.width, height: card.height, borderRadius: W >= 900 ? 28 : 0, overflow: "hidden", backgroundColor: theme.panel, ...(W >= 900 ? { boxShadow: "0 24px 60px rgba(20,28,40,0.14)" } : {}) }}>
         <Shader
-          testID="window"
           source={WINDOW}
           uniforms={{ ...TABLES, hour: along }}
           paused={reduceMotion() || !wet()}
@@ -435,7 +434,7 @@ function Forecast(props: { width: number; height: number; theme: Theme }) {
           </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: 18 }}>
-            <Text testID="temperature" style={{ width: roomy ? 142 : 118, fontSize: roomy ? 84 : 68, lineHeight: roomy ? 92 : 74, fontWeight: "300", letterSpacing: -2, color: theme.ink, fontVariant: ["tabular-nums"] }}>{degrees(now().temp)}</Text>
+            <Text style={{ width: roomy ? 142 : 118, fontSize: roomy ? 84 : 68, lineHeight: roomy ? 92 : 74, fontWeight: "300", letterSpacing: -2, color: theme.ink, fontVariant: ["tabular-nums"] }}>{degrees(now().temp)}</Text>
             <View style={{ flex: 1, gap: 2 }}>
               <Text style={{ fontSize: 17, lineHeight: 23, fontWeight: "600", color: theme.ink }}>{sky(now())}</Text>
               <Text style={{ fontSize: 15, lineHeight: 21, color: theme.quiet }}>{next(at())}</Text>

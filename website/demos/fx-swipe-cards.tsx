@@ -501,7 +501,6 @@ function CardDeck<T>(props: DeckProps<T>) {
               }}
             >
               <View
-                testID={first() ? "top" : undefined}
                 role="button"
                 accessibilityLabel={props.label(item())}
                 focusable={first() && !props.deck.paged()}
@@ -558,14 +557,13 @@ function CardDeck<T>(props: DeckProps<T>) {
           >
             {/* Two views that move against each other cut the page to the card's height. */}
             <View style={{ pointerEvents: "box-none", flex: 1, overflow: "hidden", ...corners(), transform: [{ translateY: shut().mul(-cut()) }] }}>
-              <View testID="page" style={{ ...page(), overflow: "hidden", ...corners(), backgroundColor: "#12151c", transform: [{ translateY: shut().mul(cut()) }] }}>
+              <View style={{ ...page(), overflow: "hidden", ...corners(), backgroundColor: "#12151c", transform: [{ translateY: shut().mul(cut()) }] }}>
                 <View style={{ pointerEvents: "box-none", position: "absolute", right: 16, top: 16, marginTop: "env(safe-area-inset-top)", zIndex: 1, opacity: opening().interpolate({ inputRange: [0.6, 1], outputRange: [0, 1] }) }}>
-                  <Button ref={(view: ViewRef) => (shutter = view)} testID="close" accessibilityLabel="Close" onPress={() => props.deck.close()} activeStyle={{ scale: 0.94 }} focusVisibleStyle={focusRing(22)} style={{ borderRadius: 22 }}>
+                  <Button ref={(view: ViewRef) => (shutter = view)} accessibilityLabel="Close" onPress={() => props.deck.close()} activeStyle={{ scale: 0.94 }} focusVisibleStyle={focusRing(22)} style={{ borderRadius: 22 }}>
                     {props.renderClose()}
                   </Button>
                 </View>
                 <View
-                  testID="picture"
                   pan={pull}
                   onTouchStart={(e) => grab({ x: e.locationX, y: e.locationY })}
                   onPanStart={() => pulled.set(true)}
@@ -860,10 +858,9 @@ function PlaceCard(props: { place: Place; saved: boolean; face: Face }) {
 const press = { activeStyle: { scale: 0.97 } };
 const quick = { transitionProperty: "background-color, scale", transitionDuration: 120 } as const;
 
-function Round(props: { off: boolean; label: string; id: string; icon: "back" | "chevron" | "close"; onPress: () => void }) {
+function Round(props: { off: boolean; label: string; icon: "back" | "chevron" | "close"; onPress: () => void }) {
   return (
     <Button
-      testID={props.id}
       accessibilityLabel={props.label}
       focusable={!props.off}
       onPress={props.onPress}
@@ -877,10 +874,9 @@ function Round(props: { off: boolean; label: string; id: string; icon: "back" | 
   );
 }
 
-function SaveButton(props: { off?: boolean; id: string; on: boolean; onPress: () => void }) {
+function SaveButton(props: { off?: boolean; on: boolean; onPress: () => void }) {
   return (
     <Button
-      testID={props.id}
       accessibilityState={{ selected: props.on }}
       focusable={!props.off}
       onPress={props.onPress}
@@ -898,7 +894,7 @@ function SaveButton(props: { off?: boolean; id: string; on: boolean; onPress: ()
 function PlacePage(props: { place: Place; saved: boolean; onSave: () => void }) {
   return (
     <View style={{ flex: 1 }}>
-      <Scroll testID="details" style={{ flex: 1 }} contentStyle={{ padding: 28, paddingBottom: 24, gap: 26 }} fadingEdgeLength={{ end: 24 }}>
+      <Scroll style={{ flex: 1 }} contentStyle={{ padding: 28, paddingBottom: 24, gap: 26 }} fadingEdgeLength={{ end: 24 }}>
         <Text style={{ fontSize: 17, lineHeight: 26, color: "#dde0e6" }}>{props.place.about}</Text>
         <View style={{ gap: 12 }}>
           {props.place.facts.map(([name, value]) => (
@@ -921,7 +917,7 @@ function PlacePage(props: { place: Place; saved: boolean; onSave: () => void }) 
         </View>
       </Scroll>
       <View style={{ paddingHorizontal: 28, paddingTop: 10, paddingBottom: "calc(env(safe-area-inset-bottom) + 24px)" }}>
-        <SaveButton id="save-page" on={props.saved} onPress={props.onSave} />
+        <SaveButton on={props.saved} onPress={props.onSave} />
       </View>
     </View>
   );
@@ -963,7 +959,7 @@ function Screen(props: { stage: Box }) {
           </Text>
           <Text style={{ fontSize: 15, lineHeight: 20, color: QUIET }}>Six places, four hours at most</Text>
         </View>
-        <View testID="count" role="text" accessibilityLabel={`${saved().length} saved`} style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+        <View role="text" accessibilityLabel={`${saved().length} saved`} style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
           <Heart full={saved().length > 0} size={20} tint={saved().length > 0 ? HEART : QUIET} />
           <Text style={{ fontSize: 17, fontWeight: "600", fontVariant: ["tabular-nums"], color: saved().length > 0 ? INK : QUIET }}>{saved().length}</Text>
         </View>
@@ -973,15 +969,15 @@ function Screen(props: { stage: Box }) {
         <View accessibilityLiveRegion="polite" style={{ height: 24, flexDirection: "row", alignItems: "center", gap: 12, opacity: notice() ? 1 : 0, transitionProperty: "opacity", transitionDuration: 160 }}>
           <Text style={{ fontSize: 15, color: QUIET }}>{notice()?.text ?? ""}</Text>
           {notice() && (
-            <Button testID="undo" hitSlop={12} onPress={undo} focusVisibleStyle={focusRing(6)}>
+            <Button hitSlop={12} onPress={undo} focusVisibleStyle={focusRing(6)}>
               <Text style={{ fontSize: 15, fontWeight: "600", color: INK }}>Undo</Text>
             </Button>
           )}
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 18 }}>
-          <Round off={deck.paged()} id="previous" label="Previous place" icon="back" onPress={deck.previous} />
-          <SaveButton off={deck.paged()} id="save" on={isSaved(deck.top())} onPress={toggle} />
-          <Round off={deck.paged()} id="next" label="Next place" icon="chevron" onPress={deck.next} />
+          <Round off={deck.paged()} label="Previous place" icon="back" onPress={deck.previous} />
+          <SaveButton off={deck.paged()} on={isSaved(deck.top())} onPress={toggle} />
+          <Round off={deck.paged()} label="Next place" icon="chevron" onPress={deck.next} />
         </View>
       </View>
 

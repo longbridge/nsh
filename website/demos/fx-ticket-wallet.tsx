@@ -404,7 +404,6 @@ function App() {
           {(item, i) => (
             <Button
               role="radio"
-              testID={`event-${i()}`}
               accessibilityLabel={`${item().day}, ${item().venue}`}
               accessibilityState={{ checked: now() === i() }}
               onPress={() => choose(i())}

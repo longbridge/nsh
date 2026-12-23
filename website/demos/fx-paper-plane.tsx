@@ -469,7 +469,6 @@ function Desk(props: { people: Person[]; papers: Stationery[]; draft: string }) 
           <Greeting name={people[person()].name} />
           <Input
             multiline
-            testID="letter"
             readonly={stage() !== "desk"}
             accessibilityLabel={`Your letter to ${people[person()].name}`}
             placeholder="What happened since the last one?"

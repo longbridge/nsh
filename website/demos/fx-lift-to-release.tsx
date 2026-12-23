@@ -297,7 +297,6 @@ function App() {
             when={step() === "staged"}
             else={
               <Button
-                testID="back"
                 onPress={goBack}
                 class="focus-visible:outline-2 focus-visible:outline-emerald-700 hover:bg-black/5 active:bg-black/10"
                 style={{ height: u(44), paddingHorizontal: u(18), borderRadius: u(22), alignItems: "center", justifyContent: "center" }}
