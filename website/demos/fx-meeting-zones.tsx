@@ -34,10 +34,10 @@ const CITIES = [
 const LAST = 23;
 
 type Mood = "good" | "odd" | "asleep";
-/** From this hour on, until the next line's. */
+/** From this hour on, until the next line's. The band changes color at the same hours. */
 const DAY: { from: number; word: string; mood: Mood }[] = [
   { from: 0, word: "Asleep", mood: "asleep" },
-  { from: 7, word: "Early", mood: "odd" },
+  { from: 6, word: "Early", mood: "odd" },
   { from: 8, word: "Working", mood: "good" },
   { from: 18, word: "Evening", mood: "odd" },
   { from: 19, word: "Dinner", mood: "odd" },
@@ -110,11 +110,12 @@ struct Uniforms { ahead: f32 }
 fn shade(uv: vec2f) -> vec4f {
   let h = fract((uv.x * 24.0 + uniforms.ahead + 48.0) / 24.0) * 24.0;
   let night = vec3f(0.345, 0.380, 0.500);
-  var c = mix(night, vec3f(0.925, 0.800, 0.735), smoothstep(5.2, 7.4, h));
-  c = mix(c, vec3f(0.955, 0.915, 0.810), smoothstep(7.2, 9.0, h));
-  c = mix(c, vec3f(0.900, 0.745, 0.665), smoothstep(16.8, 19.0, h));
-  c = mix(c, vec3f(0.590, 0.520, 0.610), smoothstep(18.8, 21.2, h));
-  c = mix(c, night, smoothstep(20.8, 23.2, h));
+  var c = mix(night, vec3f(0.925, 0.800, 0.735), smoothstep(5.6, 6.4, h));
+  c = mix(c, vec3f(0.955, 0.915, 0.810), smoothstep(7.6, 8.4, h));
+  c = mix(c, vec3f(0.900, 0.745, 0.665), smoothstep(17.6, 18.4, h));
+  c = mix(c, vec3f(0.790, 0.625, 0.625), smoothstep(18.6, 19.4, h));
+  c = mix(c, vec3f(0.590, 0.520, 0.610), smoothstep(20.6, 21.4, h));
+  c = mix(c, night, smoothstep(22.6, 23.4, h));
   // Midnight, a hairline.
   let off = min(h, 24.0 - h) / 24.0 * nsh.size.x;
   c = mix(c, vec3f(1.0), 0.75 * smoothstep(1.0, 0.4, off) * step(0.5, uv.x * nsh.size.x) * step(uv.x * nsh.size.x, nsh.size.x - 1.5));
