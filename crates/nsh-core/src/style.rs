@@ -6995,11 +6995,22 @@ mod tests {
         let mut s = Style::default();
         s.set("backgroundClip", StyleValue::Str("text")).unwrap();
         assert!(s.view.effects.as_ref().unwrap().background_clip_text);
-        s.set("backgroundClip", StyleValue::Str("border-box")).unwrap();
-        assert!(s.view.effects.as_ref().is_none_or(|e| !e.background_clip_text));
+        s.set("backgroundClip", StyleValue::Str("border-box"))
+            .unwrap();
+        assert!(
+            s.view
+                .effects
+                .as_ref()
+                .is_none_or(|e| !e.background_clip_text)
+        );
         s.set("backgroundClip", StyleValue::Str("text")).unwrap();
         s.set("backgroundClip", StyleValue::Null).unwrap();
-        assert!(s.view.effects.as_ref().is_none_or(|e| !e.background_clip_text));
+        assert!(
+            s.view
+                .effects
+                .as_ref()
+                .is_none_or(|e| !e.background_clip_text)
+        );
         assert!(s.set("backgroundClip", StyleValue::Str("padding")).is_err());
     }
 
