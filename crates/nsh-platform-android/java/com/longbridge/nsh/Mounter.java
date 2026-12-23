@@ -3485,10 +3485,23 @@ final class Mounter {
         if (shown == null || !image.imageShown || image.requestedPx != 0 || image.pixelSource) return;
         // `center` shows the decoded pixels as they are, so its size would change.
         if (image.resizeMode == 3) return;
-        int maxPx = Math.max(image.laidWidth, image.laidHeight);
+        int width = image.laidWidth, height = image.laidHeight;
         boolean cover = image.resizeMode == 0;
-        int coverWidth = cover ? image.laidWidth : 0, coverHeight = cover ? image.laidHeight : 0;
-        int side = shown.vector ? maxPx : CoverDecode.side(maxPx, coverWidth, coverHeight, shown.width, shown.height);
+        int side = sideFor(image, shown, width, height);
+        // A zoom shows it larger still. That reads its bytes again, not worth a download: only an image of the app or
+        // the device. Up to the pixels a bitmap may hold.
+        float shownAt = zoomShown(image);
+        if (shownAt > 1 && side > 0 && !image.uri.regionMatches(true, 0, "http", 0, 4)) {
+            int most = shown.vector ? 4096
+                    : Math.max(shown.width, shown.height) / Images.pixelSample(shown.width, shown.height);
+            float zoom = Math.min(shownAt, (float) most / side);
+            if (zoom > 1) {
+                width = Math.round(width * zoom);
+                height = Math.round(height * zoom);
+                side = sideFor(image, shown, width, height);
+            }
+        }
+        int maxPx = Math.max(width, height), coverWidth = cover ? width : 0, coverHeight = cover ? height : 0;
         if (side <= image.sharpenedSide || !shown.coarserThan(side)) return;
         image.sharpenedSide = side;
         image.sharpening = true;
@@ -3510,6 +3523,37 @@ final class Mounter {
     private static void sharpened(ImageBox image, Images.Image result) {
         if (result != image.shown()) image.setImage(result, 0);
         if (result.coarserThan(image.sharpenedSide)) image.sharpenedSide = Integer.MAX_VALUE;
+    }
+
+    /** The side {@code shown} is decoded at to fill {@code image} laid out {@code width} × {@code height}. */
+    private static int sideFor(ImageBox image, Images.Image shown, int width, int height) {
+        int maxPx = Math.max(width, height);
+        if (shown.vector || image.resizeMode != 0) return maxPx;
+        return CoverDecode.side(maxPx, width, height, shown.width, shown.height);
+    }
+
+    /**
+     * How much larger the zoomed scroll views around {@code image} show it. 1 while none of it is in sight: a page of
+     * photos holds the pixels of those looked at, not of all of them ({@link #zoomRested}).
+     */
+    private float zoomShown(ImageBox image) {
+        float zoom = 1;
+        for (android.view.ViewParent p = image.getParent(); p instanceof View; p = p.getParent()) {
+            if (p instanceof ScrollBox) zoom *= ((ScrollBox) p).zoom();
+        }
+        return zoom > 1 && image.getGlobalVisibleRect(sight) ? zoom : 1;
+    }
+
+    /**
+     * The zoomed scroll view with {@code content} came to rest, after a zoom, a pan or a glide: the images now in
+     * sight are decoded for the size they show at.
+     */
+    void zoomRested(ViewGroup content) {
+        for (int i = 0; i < content.getChildCount(); i++) {
+            View child = content.getChildAt(i);
+            if (child instanceof ImageBox) sharpenImage((ImageBox) child);
+            else if (child instanceof ViewGroup) zoomRested((ViewGroup) child);
+        }
     }
 
     private void cancelImage(ImageBox image) {
