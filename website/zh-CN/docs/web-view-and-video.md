@@ -69,6 +69,8 @@ pub fn App() -> impl IntoElement {
 
 在 Rust 中，`web_view(url)` 显示网页，`web_view_html(html, base_url)` 显示 HTML（`base_url` 是 `Option<&str>`）；URL 和 HTML 都可以是 signal 或闭包，它读取的值变化时页面会重新加载。改变 `src` 或 `html` 会加载新的页面。
 
+新的 `html` 无论改动多小都是一个新页面：它从顶部开始显示，脚本重新运行，图片可能会重新请求。要在原页面上更新内容（例如实时预览用户正在写的内容），保持 `html` 不变，在 `onLoad` 报告页面加载完成后，用 ref 的 [`postMessage`](#页面与应用之间的消息) 把新内容发给页面，由页面里的脚本显示。
+
 ### 属性
 
 在 Rust 中，每个属性是一个蛇形命名的构建方法（`injected_java_script`、`java_script_enabled`、`scrollable`、`user_agent`、`incognito`；`injectedJavaScriptBeforeContentLoaded` 对应 `injected_java_script_before_content`，iOS 的 `allowsBackForwardNavigationGestures` 对应 `back_forward_gestures`），每个事件是一个 `on_…` 方法（`on_navigation_state_change`），其监听函数收到 `WebNavigation`（`url`、`title`、`loading`、`can_go_back`、`can_go_forward`），`on_error` 和 `on_message` 收到 `&str`。Rust 还可以用 `url_scheme` 向页面提供应用自己的资源（[见下文](#应用提供的资源)）。

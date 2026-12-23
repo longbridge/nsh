@@ -74,6 +74,8 @@ A web view shows one of `src` and `html`:
 
 In Rust, `web_view(url)` shows a page and `web_view_html(html, base_url)` shows HTML (`base_url` an `Option<&str>`); the URL and the HTML can be a signal or a closure, which loads the page again when what it reads changes. Changing `src` or `html` loads the new page.
 
+A new `html` is a new page, however small the change. It opens at the top, its scripts start over, and its images may be requested again. To update a page in place (a live preview, for example), keep `html` the same. Once `onLoad` has fired, send the new content with the ref's [`postMessage`](#messaging-between-the-page-and-the-app) and let a script in the page show it.
+
 ### Props
 
 In Rust each prop is a builder method in snake case (`injected_java_script`, `java_script_enabled`, `scrollable`, `user_agent`, `incognito`; `injected_java_script_before_content` for `injectedJavaScriptBeforeContentLoaded`, `back_forward_gestures` for iOS's `allowsBackForwardNavigationGestures`) and each event an `on_…` method (`on_navigation_state_change`) whose listener gets a `WebNavigation` (`url`, `title`, `loading`, `can_go_back`, `can_go_forward`) or, for `on_error` and `on_message`, a `&str`. Rust also serves the page resources of the app's own with `url_scheme` ([below](#resources-the-app-serves)).
