@@ -187,7 +187,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         this.id = id;
         setClipChildren(false);
         setClipToPadding(false);
-        setBackground(decor);
+        decor.decorate(this);
         setWillNotDraw(false);
     }
 
@@ -802,6 +802,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         super.invalidateDrawable(drawable);
     }
 
+    @Override
+    protected boolean verifyDrawable(android.graphics.drawable.Drawable who) {
+        return who == decor || super.verifyDrawable(who);
+    }
+
     private void changedAnywhere() {
         insideOnly = false;
         View outer = this;
@@ -1095,7 +1100,6 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             // Clipping this view would clip its shadow: children move into a
             // content box that clips instead.
             content = new Box(getContext(), mounter, id);
-            content.setBackground(null);
             content.setClickable(false);
             content.contentWrapper = true;
             if (shaderTexture != null) removeView(shaderTexture);
@@ -1134,7 +1138,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     @Override
     public void draw(Canvas canvas) {
         insideOnly = false;
-        decor.drawClipped(canvas, this, () -> super.draw(canvas));
+        decor.drawClipped(canvas, this, () -> {
+            decor.drawUnder(canvas, this);
+            super.draw(canvas);
+        });
     }
 
     @Override

@@ -497,11 +497,11 @@ impl Painter<'_> {
             CellBounds::new(frame, cells, area)
         };
         // `clipPath`: what shows of the view and its children, and where it
-        // is hit, are the Cells of its rectangle (Cells have no rounded
-        // corners).
+        // is hit, are the Cells of the rectangle around it (Cells have no
+        // rounded corners and no slanted edges).
         let clip = match view.style.clip_path() {
             Some(c) => {
-                let (r, _) = c.resolve(view.frame.size);
+                let r = c.bounds(view.frame.size);
                 CellBounds::new(Bounds::new(at + r.origin, r.size), cells, area).clipped(clip)
             }
             None => clip,

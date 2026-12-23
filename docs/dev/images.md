@@ -2,9 +2,13 @@
 
 - **Images**: background NSURLSession / file read → ImageIO downsampling decode at the view's pixel size → `NSCache` (purged under memory pressure);
   requests for the same key are coalesced and downloads nobody waits for are cancelled (Android: HttpURLConnection / APK assets →
-  `BitmapFactory` power-of-two sampling, same coalescing; downloads and file and asset reads run on threads of their own
+  `BitmapFactory` sampling, same coalescing; a cancelled download's connection is closed, as an interrupt does not wake a thread waiting on a socket;
+  `BitmapFactory` ignores a photo's EXIF orientation, so `Images.decode` turns the bitmap upright and `getSize` measures it so; downloads and file and asset reads run on threads of their own
   apart from decodes, so a stalled download never holds a decode, an in-memory `data:` icon's included). With `cover`, iOS and Android decode large enough to fill
-  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. An image whose
+  both of the view's sides, so an image of another shape than the view decodes past the view's longer side. On Android `fill`
+  does too, and a bitmap goes from its power-of-two sample to the exact size its view needs (`CoverDecode.size`) when that
+  saves 256 KiB or more. An image that does not fill its view keeps its sample's size inside a scroll view that zooms in,
+  where the pixels past the view's show (`CoverDecode.SAMPLED`). An image whose
   view is laid out larger than it was decoded for (a thumbnail that opens, a Markdown image whose box grows once its size
   is known) decodes again (iOS `Mounter::queue_sharper_image`, Android `Mounter.sharpenImage`): the one shown stays until
   then, and the app gets no load events for it. On Android an animated image is a new drawable and plays from its first

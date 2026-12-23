@@ -1018,9 +1018,13 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
     if !window.positioned.get() {
         return;
     }
+    // Minimized: the root keeps its size and scale, which the restore's
+    // `WM_SIZE` brings up to date before it draws.
+    if crate::window::is_minimized(window.hwnd) {
+        return;
+    }
     let scale = crate::window::dpi(window.hwnd) as f32 / 96.0;
     window.pixels.set(pixels);
-    // Minimized: the root keeps its size.
     if pixels.0 == 0 || pixels.1 == 0 {
         return;
     }
@@ -1169,6 +1173,10 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
     }
     window.invalid.set(false);
     crate::surface::disarm_retry(window.hwnd, &window.retry_armed);
+    // Its swap chain was released: the restore's `WM_SIZE` makes another.
+    if crate::window::is_minimized(window.hwnd) {
+        return;
+    }
     let mut result = {
         window.painting.set(true);
         let _guard = PaintingGuard(&window.painting);
@@ -3557,6 +3565,66 @@ pub(crate) mod tests {
                 .is_some_and(|chain| chain.shows_a_frame()),
             "SW_RESTORE must recreate swap chain and present synchronously inside WM_SIZE before WM_PAINT"
         );
+
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    /// A window without a frame (or see-through) has a client area while
+    /// minimized, its icon's: the root stays laid out at the size it had,
+    /// for the first frame of the restore to show (#7294).
+    #[test]
+    fn minimized_app_window_keeps_its_last_layout() {
+        use nsh_core::desktop::WindowFrameStyle;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SendMessageW,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let id: NodeId = 42;
+        let hwnd = open_test_window(surface, id, None);
+        let window = get(surface, id).unwrap();
+        let mut attributes = WindowAttributes::default();
+        attributes.frame = Some(WindowFrameStyle::None);
+        crate::shell::apply(surface, hwnd, &attributes);
+        // SAFETY: the test's own window.
+        let show = |command| unsafe {
+            let _ = ShowWindow(hwnd, command);
+        };
+        show(SW_SHOWNOACTIVATE);
+        let layout = || {
+            (
+                window.pixels.get(),
+                window.reported.get(),
+                window.view.state().frame,
+                surface.environment.get().window,
+            )
+        };
+        let pixels = client_pixels(hwnd);
+        let shown = layout();
+        assert_eq!(shown.0, pixels);
+
+        for round in 0..2 {
+            show(SW_MINIMIZE);
+            let icon = client_pixels(hwnd);
+            assert!(
+                icon.0 > 0 && icon.1 > 0 && icon != pixels,
+                "a minimized client area of its own, not {icon:?}"
+            );
+            assert_eq!(layout(), shown, "minimized, round {round}");
+            // As a change of scale or display does meanwhile.
+            resized(surface, &window);
+            assert_eq!(layout(), shown, "resized while minimized");
+            // A drag it was minimized in ends.
+            // SAFETY: the test's own window, on its thread.
+            unsafe { SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None) };
+            assert!(window.swap.borrow().is_none(), "drawn while minimized");
+            show(SW_RESTORE);
+            assert_eq!(client_pixels(hwnd), pixels);
+            assert_eq!(layout(), shown, "restored, round {round}");
+        }
 
         close_all(surface);
         // SAFETY: the test app host window.
