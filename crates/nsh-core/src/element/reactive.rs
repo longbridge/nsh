@@ -1382,6 +1382,11 @@ fn use_context_any(ty: TypeId) -> Option<Rc<dyn Any>> {
     None
 }
 
+/// The innermost context an owner sees ([`Owner::context_mark`]): its
+/// address, which stays that context's while an owner that sees it lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ContextMark(usize);
+
 /// Provides on the current owner what `caller` sees and the current owner
 /// does not: the frames of the types it has no value of, the nearest of
 /// each. A component placed away from the code that built its element
@@ -1501,6 +1506,16 @@ impl Owner {
         let graph = graph();
         let parent = Self::of(graph, graph.parent(h.id));
         parent.0.map(|_| parent)
+    }
+
+    /// Names the context this owner sees: two live owners have the same mark
+    /// when neither sees anything provided that the other does not.
+    pub(crate) fn context_mark(&self) -> ContextMark {
+        ContextMark(
+            graph()
+                .context_of(self.graph_id())
+                .map_or(0, |frame| Rc::as_ptr(&frame).addr()),
+        )
     }
 
     /// Whether it is still live (not disposed).

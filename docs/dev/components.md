@@ -899,8 +899,10 @@ forgotten.
 A view JS made (`<Chip>` in TSX) is made when its host is first in the root's tree, so it is under the view that
 placed it: it adopts the owner of the nearest component above it (where that one places its JS children, else its
 own owner), and `use_context` and failures reach that far (`owner_above`, `adopt`). Until then it waits
-(`components.waiting`). Its view also goes with the view of that component above, whatever order JS releases
-their nodes in, so it never runs on once the context it read is gone. A component a Rust view passes as a nested component's content, its children (`tabs().child(tab())`) or a slot's
+(`components.waiting`). Its view also goes with the view of the nearest component above that provides it something
+(`Above::keeper`), whatever order JS releases their nodes in, so it never runs on once the context it read is gone. A
+component that provides nothing (a title bar) does not end what JS placed in it: JS may keep the content and move it
+into another one (`{bar(height(), content)}` makes the bar again around the same content). A component a Rust view passes as a nested component's content, its children (`tabs().child(tab())`) or a slot's
 fill (`submenu().trigger(label())`), directly or inside plain views of that content
 (`tabs().child(view().child(tab()))`), joins that host as JS children and JS slot content do (`Instance::joined`)
 and waits the same way, so it reads the context of the view that places it, not only its maker's. Only the context

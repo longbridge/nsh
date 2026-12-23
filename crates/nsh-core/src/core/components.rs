@@ -20,11 +20,11 @@ use crate::{
     ApplyError, Command, EdgeInsets, EventKind, EventMask, EventPayload, NodeId, Op, Prop, ROOT_ID,
     Tag, TextEngine,
     element::{
-        Action, AnswerSlot, AnyInstance, AnyValue, Attrs, Child, ClipboardRead, ComponentError,
-        ComponentSpec, ElKind, ElNode, Environment, Executor, FileAnswer, ImageSize, IntoElement,
-        JsEvent, JsResult, JsText, ListConfig, Listener, ModuleCx, ParentElement, PlaceFn,
-        Position, Posts, Reactive, Registry, Root, RustCall, RustOp, SharedString, StyleRefinement,
-        Task, Tokens, caught,
+        Above, Action, AnswerSlot, AnyInstance, AnyValue, Attrs, Child, ClipboardRead,
+        ComponentError, ComponentSpec, ElKind, ElNode, Environment, Executor, FileAnswer,
+        ImageSize, IntoElement, JsEvent, JsResult, JsText, ListConfig, Listener, ModuleCx,
+        ParentElement, PlaceFn, Position, Posts, Reactive, Registry, Root, RustCall, RustOp,
+        SharedString, StyleRefinement, Task, Tokens, caught,
         responder::ResponderEl,
         services::FetchFailure,
         view,
@@ -3947,10 +3947,11 @@ impl<M: TextEngine> Core<M> {
 
     /// The owner of the nearest component above `host` in the tree (where
     /// its view places its children, its view's, or a list cell's row),
-    /// else none; with that component's view's owner, which what JS made
-    /// there goes with (none for a row). In a render's holder: the view of
-    /// the component whose render it is, for both.
-    fn owner_above(&self, host: NodeId) -> (crate::element::Owner, crate::element::Owner) {
+    /// else none; with what a view JS made there goes with: that
+    /// component's view when it provides something there, else what that
+    /// view goes with itself (none for a row). In a render's holder: the
+    /// view of the component whose render it is, for both.
+    fn owner_above(&self, host: NodeId) -> Above {
         let mut key = self.key(host).ok();
         while let Some(k) = key {
             // What JS renders for a component's render prop is that
@@ -3959,7 +3960,7 @@ impl<M: TextEngine> Core<M> {
             // group), so what is made in it goes with the component, not
             // with the view of the placeholder it shows in now.
             if let Some(owner) = self.render_holder_owner(self.nodes[k as usize].id) {
-                return (owner, owner);
+                return Above::new(owner, owner);
             }
             let parent = self.nodes[k as usize].parent;
             if parent == NO_KEY {
@@ -3971,30 +3972,43 @@ impl<M: TextEngine> Core<M> {
             let id = self.base_of(self.nodes[parent as usize].id);
             // What JS made is under a component through its JS children:
             // under where it places them.
-            let owners = self
+            let above = self
                 .components
                 .instances
                 .get(&id)
                 .and_then(|inst| match &inst.inner {
                     Inner::Component(inner) => {
                         let view = inner.owner().filter(|o| o.is_live());
-                        inst.children_owner
-                            .filter(|o| o.is_live())
-                            .or(view)
-                            .map(|owner| (owner, view.unwrap_or(owner)))
+                        let owner = inst.children_owner.filter(|o| o.is_live()).or(view)?;
+                        Some(match view {
+                            Some(_) => inner.above_content(owner),
+                            None => Above::new(owner, owner),
+                        })
                     }
                     // A cell's row is made again in place (a recycled
                     // cell) while JS keeps what it shows: no keeper.
                     _ => inst
                         .cell_owner
-                        .map(|owner| (owner, crate::element::Owner::detached())),
+                        .map(|owner| Above::new(owner, crate::element::Owner::detached())),
                 });
-            if let Some(owners) = owners {
-                return owners;
+            if let Some(above) = above {
+                return above;
             }
         }
         let detached = crate::element::Owner::detached();
-        (detached, detached)
+        Above::new(detached, detached)
+    }
+
+    /// What the component that is the root of `host`'s view finds above it:
+    /// that view.
+    fn above_content(&self, host: NodeId) -> Option<Above> {
+        match &self.components.instances.get(&host)?.inner {
+            Inner::Component(inner) => inner
+                .owner()
+                .filter(|view| view.is_live())
+                .map(|view| inner.above_content(view)),
+            _ => None,
+        }
     }
 
     /// For a render's holder: the view owner of the component whose
@@ -4115,14 +4129,15 @@ impl<M: TextEngine> Core<M> {
                     self.restyle_view(host, inst);
                     return None;
                 }
-                let (owner, keeper) = self.owner_above(host);
-                let (owner, keeper) = if owner.is_live() {
-                    (owner, keeper)
-                } else {
-                    let window = self.js_window_owner(host).unwrap_or(owner);
-                    (window, window)
-                };
-                inner.adopt(owner, keeper);
+                let mut above = inst
+                    .above
+                    .and_then(|above| self.above_content(above))
+                    .unwrap_or_else(|| self.owner_above(host));
+                if !above.owner.is_live() {
+                    let window = self.js_window_owner(host).unwrap_or(above.owner);
+                    above = Above::new(window, window);
+                }
+                inner.adopt(above);
                 // A view that fails shows nothing.
                 caught(|| inner.view()).unwrap_or_else(|message| {
                     failure = Some(message);

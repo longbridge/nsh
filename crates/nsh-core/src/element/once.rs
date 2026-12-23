@@ -14,6 +14,8 @@ use std::{any::Any, marker::PhantomData};
 use super::{
     AnyValue, Component, Event, IntoElement, JsResult, MethodCall, Owner, PropError, Props,
     builder::{AnyEvent, ElNode},
+    component::Above,
+    reactive::ContextMark,
 };
 use crate::NodeId;
 
@@ -168,9 +170,13 @@ struct OnceState {
     parent: Owner,
     /// The run that created it; detached for externally managed JS hosts.
     lifetime: Owner,
-    /// For a JS host: the view of the component it is placed in, which its
-    /// view cannot outlive ([`Self::adopt`]).
+    /// For a JS host: what its view cannot outlive ([`Above::keeper`]).
     keeper: Owner,
+    /// [`Self::keeper`] keeps all the context the view is made in
+    /// ([`Above::keeps_all`]).
+    keeps_all: bool,
+    /// The context its view was made in, before what the view provides.
+    given: ContextMark,
     /// Where a Rust element of it was built: its view reads what that code
     /// sees and [`Self::parent`] does not.
     caller: Owner,
@@ -188,6 +194,8 @@ impl<C: Component> OnceInstance<C> {
                 parent: Owner::detached(),
                 lifetime: Owner::detached(),
                 keeper: Owner::detached(),
+                keeps_all: true,
+                given: ContextMark::default(),
                 caller: Owner::detached(),
                 host: 0,
             },
@@ -216,12 +224,15 @@ impl OnceState {
         }
         let host = self.host;
         let caller = self.caller;
+        let mut given = ContextMark::default();
         let (owner, node) = self.parent.run(|| {
             super::create_root(|| {
+                given = Owner::current().context_mark();
                 super::reactive::provide_context_from(caller);
                 make(host)
             })
         });
+        self.given = given;
         // Placement can adopt another context, but the creating run owns its
         // lifetime: the view goes with the run, before what the run made
         // (state its view may read), as a component a run makes goes in
@@ -234,10 +245,11 @@ impl OnceState {
             }
         } else {
             // JS made it, and releases its node when the garbage collector
-            // finalizes it: maybe after the one of the component it is
-            // placed in (the web's collector keeps no order). Its view reads
-            // that one's context, so it goes with that one's view, before
-            // what that view made.
+            // finalizes it: maybe after the one of a component above it (the
+            // web's collector keeps no order). Its view reads the context
+            // that one provides, so it goes with that one's view, before
+            // what that view made. One that provides nothing keeps nothing:
+            // JS may have moved this into another by then (#7518).
             owner.dispose_with(self.keeper);
         }
         self.owner = Some(owner);
@@ -253,11 +265,19 @@ impl OnceState {
         }
     }
 
-    fn adopt(&mut self, parent: Owner, keeper: Owner) {
+    fn adopt(&mut self, above: Above) {
+        let parent = above.owner;
         if self.owner.is_some() || !parent.is_live() {
             return;
         }
-        self.keeper = keeper;
+        self.keeper = above.keeper;
+        self.enter(parent);
+        self.keeps_all = above.keeps_all && self.parent.context_mark() == parent.context_mark();
+    }
+
+    /// Its view is made under `parent`, or where it was built when that is
+    /// under `parent`.
+    fn enter(&mut self, parent: Owner) {
         // Preserve a caller's more specific scope (including error boundaries)
         // when it is already under the placement owner. Otherwise the child
         // belongs under the provider where its receiving component placed it.
@@ -271,10 +291,28 @@ impl OnceState {
         self.parent = parent;
     }
 
+    fn above_content(&self, owner: Owner) -> Above {
+        // JS keeps the content, and may place it elsewhere once this view is
+        // gone. It goes with this view only when it may read what this view
+        // provides, or what the run that made the view did.
+        if self.keeps_all && owner.context_mark() == self.given {
+            Above {
+                owner,
+                keeper: self.keeper,
+                keeps_all: true,
+            }
+        } else {
+            Above::new(owner, self.owner.unwrap_or(owner))
+        }
+    }
+
     fn place(&mut self, host: NodeId, parent: Owner, caller: Owner) {
         self.host = host;
         self.parent = parent;
         self.lifetime = parent;
+        // Until it is adopted: what a run provides goes with that run, and
+        // JS provides nothing.
+        self.keeps_all = parent == Owner::detached();
         self.caller = caller;
     }
 }
@@ -357,8 +395,12 @@ impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
         self.state.owner.unwrap_or(self.state.parent)
     }
 
-    fn adopt(&mut self, parent: Owner, keeper: Owner) {
-        self.state.adopt(parent, keeper);
+    fn adopt(&mut self, above: Above) {
+        self.state.adopt(above);
+    }
+
+    fn above_content(&self, owner: Owner) -> Above {
+        self.state.above_content(owner)
     }
 
     fn place(&mut self, host: NodeId, parent: Owner, caller: Owner) {

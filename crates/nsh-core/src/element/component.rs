@@ -580,6 +580,30 @@ pub(crate) fn export_name(type_name: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
 }
 
+/// What a component finds above it where it is placed.
+#[derive(Clone, Copy)]
+pub(crate) struct Above {
+    /// The owner it is placed under, whose context it sees.
+    pub(crate) owner: super::Owner,
+    /// What a view JS made there cannot outlive: the view providing what it
+    /// may read. Detached when nothing does.
+    pub(crate) keeper: super::Owner,
+    /// `keeper` keeps all that is seen there: nothing between the two
+    /// provides more (a region of a view may, and goes before the view).
+    pub(crate) keeps_all: bool,
+}
+
+impl Above {
+    /// Placed under `owner`, in what `keeper` made.
+    pub(crate) fn new(owner: super::Owner, keeper: super::Owner) -> Self {
+        Self {
+            owner,
+            keeper,
+            keeps_all: keeper.is_live() && owner.context_mark() == keeper.context_mark(),
+        }
+    }
+}
+
 /// An instance: a component's props and view, their types erased.
 pub(crate) trait AnyInstance {
     fn set_prop(&mut self, name: &str, value: Option<AnyValue>) -> Result<bool, PropError>;
@@ -601,11 +625,13 @@ pub(crate) trait AnyInstance {
     /// Where a failure of its code goes first: its owner, or where it is
     /// made before it has one.
     fn failure_owner(&self) -> super::Owner;
-    /// Made by JS (where no owner is): its view will be made under
-    /// `parent`, the owner of the nearest component above it in the tree,
-    /// so it sees that one's context, and goes with `keeper`, that
-    /// component's view.
-    fn adopt(&mut self, parent: super::Owner, keeper: super::Owner);
+    /// Made by JS (where no owner is): its view will be made under the
+    /// owner of the nearest component above it in the tree, so it sees that
+    /// one's context, and goes with what keeps that context ([`Above`]).
+    fn adopt(&mut self, above: Above);
+    /// What content placed under `owner`, in this component's view (made
+    /// and live), finds above it.
+    fn above_content(&self, owner: super::Owner) -> Above;
     /// It is the component of `host`, made where `parent` owns: it goes
     /// with `parent` and reads its context (or that of where it is placed,
     /// [`Self::adopt`]), then what `caller`, where its Rust element was
