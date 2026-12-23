@@ -2504,6 +2504,10 @@ fn place_ime(host: &Host) {
         return;
     }
     let caret = host.caret.get();
+    if caret.height == 0 {
+        // The services have placed none yet.
+        return;
+    }
     let at = POINT {
         x: caret.x,
         y: caret.y,
