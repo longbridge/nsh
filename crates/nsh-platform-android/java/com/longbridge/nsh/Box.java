@@ -198,13 +198,13 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         }
     }
 
-    /** An outer box shadow draws outside the bounds, and compositing the
+    /** An outer box shadow or outline draws outside the bounds, and compositing the
      * view at alpha < 1 into the bounds-clipped offscreen buffer would cut
      * it; such a view reports no overlapping rendering, so the alpha
-     * applies per draw op and the shadow fades with the content. */
+     * applies per draw op and the decoration fades with the content. */
     @Override
     public boolean hasOverlappingRendering() {
-        if (decor.hasOuterShadows()) return false;
+        if (decor.hasOuterShadows() || decor.hasVisibleOutline()) return false;
         if (getClass() == Box.class
                 && getChildCount() == 0
                 && !hasShader()
@@ -1296,9 +1296,19 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             content.decor.clip(content, true);
             decor.clip(this, false);
         } else {
-            decor.clip(this, clip);
+            decor.clip(this, clip && !outlinePathClip());
         }
         invalidate();
+    }
+
+    /**
+     * Whether an `overflow: hidden` (or move-clipped) box that draws a visible outline and no
+     * outer shadow clips only its children by path while its render node stays unclipped. Unlike
+     * the shadow's content wrapper this never moves children, so a focus/active outline toggle
+     * cannot drop an input's focus, close the keyboard or cancel a touch.
+     */
+    private boolean outlinePathClip() {
+        return clip && content == null && !decor.hasOuterShadows() && decor.hasVisibleOutline();
     }
 
     @Override
@@ -1325,7 +1335,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         // The outline clips at the border's outer edge, so children would cover
         // the border at the corners: like CSS, a uniform border clips inside it.
         float inset = clip && decor.rounded() && decor.hasBorder() && decor.uniformBorder() ? decor.borderWidths[0] : 0;
-        if ((decor.needsPathClip(clip) || inset > 0) && content == null) {
+        if ((decor.needsPathClip(clip) || outlinePathClip() || inset > 0) && content == null) {
             Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), inset, clipPath());
             // Not over a web view: {@link #drawInCorners} draws the children once per piece, a
             // corner's through a layer, and the WebView's Vulkan functor aborts when a frame
