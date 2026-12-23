@@ -193,6 +193,15 @@ final class InputBox extends FrameLayout implements Node {
             }
 
             @Override
+            public void getFocusedRect(android.graphics.Rect r) {
+                // Android's directional search measures the views it could go to by this too, and TextView answers
+                // with the caret, a sliver at one side: a wide control beyond the field came out nearer, so an arrow
+                // skipped the field. Only a focused field is where its caret is.
+                if (isFocused()) super.getFocusedRect(r);
+                else getDrawingRect(r);
+            }
+
+            @Override
             public boolean onCheckIsTextEditor() {
                 return editable && super.onCheckIsTextEditor();
             }

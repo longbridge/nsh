@@ -983,6 +983,10 @@ Things that were found the hard way. Read the section of the area you change bef
   `StackBox.ScreenBox` makes the toolbar again and applies its last configuration to it; a screen out of the window
   does so as it comes back. `TabBarComponent` makes its tabs again for the same reason. `tests/header-density/run.py`
   checks both on a device or emulator.
+- **An arrow key skips a text field between wide controls.** Android's directional search measures each view it could
+  go to by `getFocusedRect`, and `TextView` answers with its caret, a few pixels at one side, focused or not: a control
+  beyond the field, centred under the one the key leaves, comes out nearer. `InputBox`'s field answers with its bounds
+  until it has the focus. `nsh test`'s keys do not run that search; `tests/embedding-focus/run.py` checks it.
 - **Android, a GPU view's `TextureView` window, replaced**: Android destroys a `TextureView`'s `SurfaceTexture` when
   the app goes to the background or the view leaves its window, and makes a new one when it shows. A hand-rolled render
   thread that kept the old window, or set the new one up on a stale surface, left half the screen black after the app
