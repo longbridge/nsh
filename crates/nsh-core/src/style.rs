@@ -776,22 +776,57 @@ impl TextTransform {
             TextTransform::None => s.into(),
             TextTransform::Uppercase => s.to_uppercase().into(),
             TextTransform::Lowercase => s.to_lowercase().into(),
-            TextTransform::Capitalize => {
-                let mut out = String::with_capacity(s.len());
-                let mut start = true;
-                for c in s.chars() {
-                    if start && c.is_alphanumeric() {
-                        out.extend(c.to_uppercase());
-                        start = false;
-                    } else {
-                        out.push(c);
-                        start |= c.is_whitespace();
-                    }
-                }
-                out.into()
-            }
+            TextTransform::Capitalize => capitalize(s).into(),
         }
     }
+}
+
+/// `text-transform: capitalize`: the first letter of each word in upper
+/// case. Words are the browsers': any punctuation, symbol or space ends one
+/// (`big-world`, `and/or`, `e.g.`), except an apostrophe or a middle dot
+/// right after a letter (`it's`), `_` and the characters that show nothing
+/// inside a word (a soft hyphen, a joiner). A Chinese character or kana is a word
+/// of its own.
+fn capitalize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    // The last character was in a word, and was a letter or digit of it.
+    let (mut inside, mut letter) = (false, false);
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            if inside {
+                out.push(c);
+            } else {
+                // `\u{DF}` is `Ss` at the start of a word, not `SS`.
+                let mut upper = c.to_uppercase();
+                out.extend(upper.next());
+                out.extend(upper.flat_map(char::to_lowercase));
+            }
+            inside = !is_cjk(c);
+            letter = inside;
+        } else {
+            out.push(c);
+            match c {
+                '\'' | '\u{2019}' | '\u{B7}' => inside = letter,
+                '_' => inside = true,
+                _ if is_joined(c) => continue,
+                _ => inside = false,
+            }
+            letter = false;
+        }
+    }
+    out
+}
+
+/// A character of a script written without spaces and case, a word by itself.
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// A combining mark or an invisible character that does not end a word.
+fn is_joined(c: char) -> bool {
+    matches!(c, '\u{AD}' | '\u{300}'..='\u{36F}' | '\u{200C}' | '\u{200D}' | '\u{2060}'
+        | '\u{FE00}'..='\u{FE0F}')
 }
 
 /// Where text that does not fit `numberOfLines` is cut (`textOverflow`).
@@ -7122,12 +7157,48 @@ mod tests {
         );
         assert_eq!(
             TextTransform::Capitalize.apply("hello wörld-x  ünd"),
-            "Hello Wörld-x  Ünd"
+            "Hello Wörld-X  Ünd"
         );
         assert_eq!(
             s.set("fontStyle", StyleValue::Str("oblique")),
             Err(StyleError::InvalidValue)
         );
+    }
+
+    /// The results are Chrome's.
+    #[test]
+    fn capitalize_starts_words_where_browsers_do() {
+        for (text, shown) in [
+            ("hello big-world it's 3rd", "Hello Big-World It's 3rd"),
+            (
+                "o'neil o\u{2019}neil co-op's",
+                "O'neil O\u{2019}neil Co-Op's",
+            ),
+            ("a/b c.d e_f g:h", "A/B C.D E_f G:H"),
+            (
+                "(paren) \"quote\" \u{2018}single\u{2019}",
+                "(Paren) \"Quote\" \u{2018}Single\u{2019}",
+            ),
+            ("1st x3y 24/7a 3d-print", "1st X3y 24/7a 3d-Print"),
+            (
+                "foo\u{2013}bar foo\u{2014}bar a\u{2026}b",
+                "Foo\u{2013}Bar Foo\u{2014}Bar A\u{2026}B",
+            ),
+            ("école ßtraße ﬁn", "École Sstraße Fin"),
+            ("e\u{301}cole cafe\u{301}s", "E\u{301}cole Cafe\u{301}s"),
+            (
+                "a\u{A0}b a\u{200B}b a\u{AD}b",
+                "A\u{A0}B A\u{200B}B A\u{AD}b",
+            ),
+            ("@name #tag $x &y +z -x --y", "@Name #Tag $X &Y +Z -X --Y"),
+            ("你好world 中a", "你好World 中A"),
+            (
+                "a🙂b x\u{B7}y x\u{2022}y ab''cd",
+                "A🙂B X\u{B7}y X\u{2022}Y Ab''Cd",
+            ),
+        ] {
+            assert_eq!(TextTransform::Capitalize.apply(text), shown);
+        }
     }
 
     #[test]
