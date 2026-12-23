@@ -13,6 +13,7 @@ mod desktop_menu;
 mod details;
 mod edit_cost;
 mod extensions;
+mod images;
 mod keyboard;
 mod layout_hits;
 mod link_clicks;

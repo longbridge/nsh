@@ -123,7 +123,10 @@
   the image and the `objectPosition` style (`ObjectPosition`, CSS's `object-position`, parsed by
   `css::object_position`; `object-top`, ... set it) places it, both computed by one function, `ResizeMode::fit`
   (`Center` keeps the natural size, CSS's `none`, and `ScaleDown` shrinks what is larger than the box, CSS's
-  `scale-down`, on every platform). iOS and Android decode a `Center` image at its own size, not its view's. The
+  `scale-down`, on every platform). Natural size here is in points: the source's declared `ImageSource::size`,
+  an SVG's intrinsic points, or a bitmap's source pixels over its file-name density (`@2x` is half), not the
+  decoded raster's pixels over the screen scale (iOS `DecodedImage::natural_points`, macOS `image::natural`).
+  iOS and Android decode a `Center` image at its own size, not its view's. The
   position is the image's, not the view's: it travels in `ImageOptions::position` with `MountItem::Image`, and a change
   sends that item again, not a `ViewStyle`. So does `imageRendering` (`ImageRendering`, `ImageOptions::rendering`:
   `pixelated` magnifies with nearest-neighbor sampling: Core Animation's `kCAFilterNearest`, Direct2D's

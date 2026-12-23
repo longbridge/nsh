@@ -355,7 +355,9 @@ When you import the Markdown again, the block keeps its full language and the co
 
 A command is a value: `toggleMark("bold")` makes an object the app keeps, binds to keys and passes to the editor.
 `editor.run(command)` runs it and returns whether it applied; `editor.can(command)` asks without changing anything,
-which is how a toolbar enables its buttons. `editor.isActive(name, attrs?)` tells whether a mark or a node is active
+which is how a toolbar enables its buttons. `run` and `insertContent` also return `false` when the change is refused, as
+at a [character limit](#links-character-counts-and-suggestions). With a `dispatchTransaction` handler, they return `true` even if the handler drops
+the change. `editor.isActive(name, attrs?)` tells whether a mark or a node is active
 at the selection (`isActive("heading", { level: 2 })`).
 
 | Command | What it does |
@@ -389,7 +391,7 @@ const canIndent = editor.can(sinkListItem("listItem"));
 | `revision` | How many transactions the state has applied |
 | `isEmpty`, `undoDepth`, `redoDepth`, `composing` | What a UI shows about the editor |
 | `setContent(content, format?)` | Replaces the document, as one undoable change |
-| `insertContent(content, format?)` | Inserts content over the selection |
+| `insertContent(content, format?)` | Inserts content over the selection; whether it was inserted |
 | `pasteHTML(html)`, `pasteText(text)` | Pastes HTML or plain text over the selection as a paste of it would go in; whether it pasted |
 | `getJSON()`, `getHTML()`, `getMarkdown()`, `getText()`, `textBetween(from?, to?, separator?)` | The document in a format |
 | `dispatch(tr)` | Applies a transaction given as JSON (its steps against the current document) |
@@ -482,7 +484,8 @@ Each extension adds Tiptap's commands, which `command(name, args)` runs: `toggle
 `setImage({ src })`, `toggleHighlight({ color })`, `setTextAlign("center")`, `unsetTextAlign`, and the link,
 character count and suggestion commands below. An image's `src` is what `Image` takes (a URL, a file path or
 `file:` URL, a `data:` URI); without `width` and `height` it shows at its natural size, and with one of them at that
-side and its aspect ratio.
+side and its aspect ratio. Where `classes.nodes.image` caps its box (`"max-h-24"`, `"max-w-40"`), the image shrinks to fit,
+keeping its aspect ratio.
 
 The list toggles work on whole lists, as a word processor's list buttons do: `toggleOrderedList` in a bulleted list
 numbers it at every level, nested lists included, and a list's own toggle takes the selected blocks out of every

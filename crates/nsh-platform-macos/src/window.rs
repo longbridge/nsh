@@ -398,6 +398,9 @@ pub(crate) struct Held {
     /// deferred to avoid allocating `NSThemeFrame` / titlebar chrome for apps
     /// that only open their own `<Window>` roots; upgraded before showing.
     pub(crate) deferred_chrome: Cell<bool>,
+    /// Whether the standalone app's host window has shown. Its chrome alone
+    /// does not say so: the app may configure the chrome of an unshown host.
+    pub(crate) shown: Cell<bool>,
 }
 
 impl Default for Held {
@@ -422,6 +425,7 @@ impl Default for Held {
             serial: Cell::new(0),
             focused: Cell::new(false),
             deferred_chrome: Cell::new(false),
+            shown: Cell::new(false),
         }
     }
 }
@@ -1603,9 +1607,11 @@ fn with_target_watch(surface: &Surface, id: NodeId, f: impl FnOnce(&Watch)) {
 
 /// Materializes the standalone host window's standard chrome before it is
 /// shown (or configured with titlebar chrome), when [`crate::run_app`] created
-/// it borderless and deferred because it does not show at launch.
+/// it borderless and deferred because it does not show at launch. Call it only
+/// right before the host shows: it records that ([`Held::shown`]).
 pub(crate) fn ensure_main_chrome(surface: &Surface, window: &NSWindow) {
     let held = &surface.main_window;
+    held.shown.set(true);
     if !held.deferred_chrome.replace(false) {
         return;
     }
