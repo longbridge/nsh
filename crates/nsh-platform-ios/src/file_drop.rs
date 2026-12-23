@@ -238,9 +238,9 @@ pub(crate) fn location(
     }
 }
 
-/// The directory this drop's copies go to: a new one in the app's
-/// temporary directory, so files of the same name do not collide.
-fn drop_directory() -> Option<std::path::PathBuf> {
+/// The directory the copies of one drop or paste go to: a new one in the
+/// app's temporary directory, so files of the same name do not collide.
+pub(crate) fn drop_directory() -> Option<std::path::PathBuf> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join("nsh-drops").join(format!(

@@ -1188,6 +1188,19 @@ fn items(board: &objc2_ui_kit::UIPasteboard) -> Vec<Item> {
 }
 
 impl Item {
+    /// This item's data of the type `kind`, as `board` holds it.
+    fn data(
+        &self,
+        board: &objc2_ui_kit::UIPasteboard,
+        kind: &NSString,
+    ) -> Option<Retained<NSData>> {
+        // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
+        // user's paste.
+        let data: Option<Retained<NSArray<NSData>>> =
+            unsafe { msg_send![board, dataForPasteboardType: kind, inItemSet: &*self.set] };
+        data?.firstObject()
+    }
+
     /// The type of the file this item is, if it is one: an item that is no
     /// text, link or image gives its first file type (a document copied in
     /// Files offers `com.adobe.pdf` or `org.openxmlformats.spreadsheetml.sheet`,
@@ -1228,11 +1241,7 @@ fn pasted_files(board: &objc2_ui_kit::UIPasteboard, max_size: Option<u64>) -> Ve
         .into_iter()
         .filter_map(|item| {
             let kind = item.file_type()?;
-            // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
-            // user's paste.
-            let data: Option<Retained<NSArray<NSData>>> =
-                unsafe { msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set] };
-            let data = data?.firstObject()?;
+            let data = item.data(board, &kind)?;
             let (mime, extension) = crate::file_drop::mime_and_extension(&kind);
             let name =
                 crate::file_drop::pasted_name(item.suggested.as_deref(), extension.as_deref());
@@ -1267,11 +1276,7 @@ pub(crate) fn pasted_text(board: &objc2_ui_kit::UIPasteboard) -> Option<Retained
                 .types
                 .iter()
                 .find(|kind| crate::file_drop::conforms(kind, "public.plain-text"))?;
-            // SAFETY: UIPasteboard's documented getter (iOS 3), read on the
-            // user's paste.
-            let data: Option<Retained<NSArray<NSData>>> =
-                unsafe { msg_send![board, dataForPasteboardType: &*kind, inItemSet: &*item.set] };
-            let bytes = data?.firstObject()?.to_vec();
+            let bytes = item.data(board, &kind)?.to_vec();
             Some(
                 archived_string(&bytes)
                     .unwrap_or_else(|| NSString::from_str(&decode_text(&bytes, None))),
@@ -1402,8 +1407,43 @@ fn decode_text(bytes: &[u8], encoding: Option<&str>) -> String {
         .to_owned()
 }
 
-/// `Clipboard.readFiles`: the `file:` URLs on the general pasteboard
-/// (files copied in the Finder, on Mac Catalyst).
+/// The files `board` holds as data ([`Item::file_type`]: a document copied
+/// in Files), copied into the app's temporary directory: the copies' `file:`
+/// URLs, in the items' order.
+fn copied_files(board: &objc2_ui_kit::UIPasteboard) -> Vec<String> {
+    let held: Vec<_> = items(board)
+        .into_iter()
+        .filter_map(|item| item.file_type().map(|kind| (item, kind)))
+        .collect();
+    let Some(dir) = (!held.is_empty())
+        .then(crate::file_drop::drop_directory)
+        .flatten()
+    else {
+        return Vec::new();
+    };
+    held.iter()
+        .enumerate()
+        .filter_map(|(index, (item, kind))| {
+            let data = item.data(board, kind)?;
+            let (_, extension) = crate::file_drop::mime_and_extension(kind);
+            let name =
+                crate::file_drop::pasted_name(item.suggested.as_deref(), extension.as_deref());
+            let item_dir = dir.join(index.to_string());
+            std::fs::create_dir_all(&item_dir).ok()?;
+            let path = NSString::from_str(&item_dir.join(name).to_string_lossy());
+            if !data.writeToFile_atomically(&path, false) {
+                log::warn!("a file on the pasteboard could not be copied");
+                return None;
+            }
+            let url = objc2_foundation::NSURL::fileURLWithPath(&path);
+            Some(url.absoluteString()?.to_string())
+        })
+        .collect()
+}
+
+/// `Clipboard.readFiles`: the `file:` URLs on the general pasteboard (files
+/// copied in the Finder, on Mac Catalyst), else copies of the files it holds
+/// as data ([`copied_files`]).
 pub(crate) fn read_clipboard_files(id: u32) -> EventPayload {
     let board = objc2_ui_kit::UIPasteboard::generalPasteboard();
     // SAFETY: plain getters.
@@ -1417,6 +1457,11 @@ pub(crate) fn read_clipboard_files(id: u32) -> EventPayload {
                 .collect()
         })
         .unwrap_or_default();
+    let files = if files.is_empty() {
+        copied_files(&board)
+    } else {
+        files
+    };
     clipboard::files_answer(id, &files)
 }
 
