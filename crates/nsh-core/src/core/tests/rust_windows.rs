@@ -1824,8 +1824,9 @@ fn EscapeCount() -> impl IntoElement {
 }
 
 /// The shortcuts of a component JS places in a window of the app's own
-/// (TS `<Window>`), with no Rust `window()` around it, are that window's, as an `Editor`'s arrows in a `Window` are; the same
-/// component in the main window keeps the main window's.
+/// (TS `<Window>`), with no Rust `window()` around it, are that window's,
+/// as an `Editor`'s arrows in a `Window` are; the same component in the
+/// main window keeps the main window's.
 #[test]
 fn a_component_js_places_in_a_window_binds_its_keys_there() {
     use super::views::texts;

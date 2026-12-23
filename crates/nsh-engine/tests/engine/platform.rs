@@ -1980,7 +1980,7 @@ struct Shown {
 impl Shown {
     /// Takes the batches until nothing comes any more.
     fn follow(&mut self, rx: &crossbeam_channel::Receiver<nsh_core::MountBatch>) {
-        for item in crate::components::until(rx, |_| false)
+        for item in crate::components::settle(rx)
             .into_iter()
             .flat_map(|b| b.items)
         {

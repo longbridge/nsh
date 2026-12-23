@@ -110,10 +110,11 @@ impl ViewKeys {
     /// [`Self::unplaced`] set). One bound outside a window's own context
     /// is in the window `owner_host_window` gives for its owner: the keys of a
     /// component JS placed in a window are that window's, and follow it to
-    /// the next one JS shows it in. One whose owner resolves to [`crate::ROOT_ID`] is
-    /// app-wide, as a binding made in the app root in JS is; one whose owner
-    /// resolves to `None` belongs to a detached host and is omitted until
-    /// re-attached. Those of typed characters ([`ViewKey::typed`]) come second.
+    /// the next one JS shows it in. One whose owner resolves to
+    /// [`crate::ROOT_ID`] is app-wide, as a binding made in the app root in JS
+    /// is; one whose owner resolves to `None` belongs to a detached host and is
+    /// omitted until re-attached. Those of typed characters
+    /// ([`ViewKey::typed`]) come second.
     pub(crate) fn bindings(
         &mut self,
         mut owner_host_window: impl FnMut(
