@@ -8422,11 +8422,14 @@ mod tests {
         let small = width("'opsz' 14", 400);
         let display = width("'opsz' 32", 400);
         assert!((display - small).abs() > px(1.0), "{display} {small}");
-        // The weight stays, and a `wght` axis wins over it, as in CSS.
-        let bold = width("normal", 900);
-        assert!((bold - normal).abs() > px(1.0), "{bold} {normal}");
+        // The weight stays, and a `wght` axis wins over it, as in CSS. Without
+        // axes DirectWrite fakes the bold of this font, which has no `STAT`
+        // table, by widening the regular one: compare weights with an axis set.
+        let bold = width("'opsz' 14", 900);
+        assert!((bold - small).abs() > px(1.0), "{bold} {small}");
         assert!((width("'opsz' 32", 900) - display).abs() > px(1.0));
-        assert!((width("'wght' 900", 400) - bold).abs() < px(0.5));
+        let wght = width("'wght' 900", 400);
+        assert!((wght - bold).abs() < px(0.5), "{wght} {bold}");
         // An axis the font lacks does nothing.
         assert!((width("'GRAD' 150", 400) - normal).abs() < px(0.5));
         assert_eq!(width("normal", 400), normal);
