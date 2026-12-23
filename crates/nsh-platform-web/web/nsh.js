@@ -182,6 +182,11 @@ const REFRESH_SPACE = 56;
  * `input::PAN_SLOP`): less than the browsers' own, so the move that
  * decides comes before they start scrolling. */
 const PAN_SLOP = 6;
+/** How far from where it went down a touch may still start a pan that left
+ * its first way to scrolling: past the browsers' slop, where they have
+ * begun to scroll what they can, and near enough that the view does not
+ * jump to the finger. */
+const PAN_TURN = 24;
 /** Euclidean distance (points) a pointer moves before a press or auxiliary
  * click is cancelled (`nsh-core`'s `input::PRESS_SLOP`). */
 const PRESS_SLOP = 10;
@@ -8130,7 +8135,7 @@ class Player {
       this.scrollEvent(el, "onScrollDragStart");
       this.pointers.set(e.pointerId, {
         mode: "bar", scroll: el, start: h ? e.clientX : e.clientY, offset: h ? el.scrollLeft : el.scrollTop,
-        touchPath: [], states: [],
+        touchPath: [], states: [], pans: [],
       });
       this.showBar(el);
       return true;
@@ -15842,8 +15847,11 @@ class Player {
    * only touches (and pens) that move mostly along it, as the browser
    * scrolls the others; and an inner scroll view keeps any touch drag it can
    * scroll. Those two leave the drag to a scroll the browser has yet to
-   * begin (`pointercancel`): until it does, a later move may still start the
-   * pan. A pan unbound since the pointer went down takes nothing. */
+   * begin (`pointercancel`), so a drag that turns may still start the pan
+   * within `PAN_TURN` of where it went down. Past that it is given up, as
+   * the native backends give up at the first move that starts nothing (their
+   * scroll views start with it), so that the view never jumps far to the
+   * finger. A pan unbound since the pointer went down takes nothing. */
   pickPan(p, dx, dy) {
     let left = false;
     for (const { el, scrolls } of p.pans) {
@@ -15862,7 +15870,7 @@ class Player {
       }
       left = true;
     }
-    if (!left) p.pans = [];
+    if (!left || Math.hypot(dx, dy) > PAN_TURN) p.pans = [];
     return false;
   }
 

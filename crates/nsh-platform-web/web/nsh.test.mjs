@@ -2044,6 +2044,19 @@ test("a native pan with a way starts only that way, and its start says where it 
   }
 });
 
+test("a responder that takes the touches while a scroll bar is held leaves the bar's drag alone", () => {
+  const { player } = fakePlayer();
+  const scroll = { _id: 3, style: {}, scrollLeft: 0, scrollTop: 40 };
+  player.pointers = new Map();
+  player.viewOf = () => scroll;
+  player.ancestors = () => [scroll];
+  player.barHit = () => true;
+  player.drive = player.scrollEvent = player.showBar = () => {};
+  assert.equal(player.grabBar({ pointerId: 7, target: scroll, clientX: 0, clientY: 10, preventDefault() {} }), true);
+  player.blockPans({ _id: 4 });
+  assert.equal(player.pointers.get(7).mode, "bar");
+});
+
 test("a pointer move maps its coalesced samples with the one root box and zoom it reads", () => {
   const { player } = fakePlayer();
   let boxes = 0;

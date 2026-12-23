@@ -933,6 +933,18 @@ test('a finger scrolls the list across the axis a pan is bound along', { skip: !
       assert.ok(scrolled.scrolled[2][1] > 30, `scrolled ${scrolled.scrolled[2]}`);
     });
 
+    await t.test('with nothing to scroll, a swipe that turns pans near where it started and not far from it', async () => {
+      // The browser has no part in it, so no scroll of its own ends the drag.
+      await evaluate("p.view(2).style.overflow = 'hidden'; p.view(10).style.touchAction = 'none'");
+      const turn = (y) => [[250, 20], ...[7, y, y].map((dy) => [250, 20 + dy]), ...[10, 30, 60, 120].map((dx) => [250 - dx, 20 + y])];
+      await trace(...turn(8));
+      const near = await evaluate('take(2)');
+      assert.deepEqual([near.started, near.ended, near.moved], [[10], 2, [-120, 8]]);
+      await trace(...turn(40));
+      assert.deepEqual(await evaluate('take(2)'), { started: [], ended: null, moved: null, scrolled: still });
+      await evaluate("p.view(2).style.overflow = ''; p.view(10).style.touchAction = ''");
+    });
+
     // DevTools sends no pen: whether the browser is kept from the touches a pen has on a phone or a tablet.
     await t.test('a pan that a pen or a finger started keeps the touches from the browser', async () => {
       for (const type of ['pen', 'touch']) {
