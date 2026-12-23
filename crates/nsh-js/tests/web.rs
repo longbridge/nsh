@@ -2430,3 +2430,26 @@ fn number_format_use_grouping_follows_ecma402_coercion() {
         r#"{"falsy":[[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"],[false,"10000"]],"special":["always","auto","min2"],"fallback":["auto","auto","min2","min2","min2"],"strings":["always","auto","min2","always"],"errors":["RangeError","RangeError","RangeError","TypeError"]}"#
     );
 }
+
+#[test]
+fn number_format_parses_empty_and_whitespace_strings_as_zero() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const plain = new Intl.NumberFormat("en-US");
+        const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+        globalThis.out = {
+            zeros: ["", "   ", "\t\n\r", "\u00a0", "\ufeff"].map((s) => plain.format(s)),
+            currency: ["", "  "].map((s) => usd.format(s)),
+            parts: plain.formatToParts(""),
+            bomNumber: plain.format("\ufeff 42.5 "),
+            nans: ["+", "-", " - ", ".", "+.", "-.", "abc"].map((s) => plain.format(s)),
+        };
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"{"zeros":["0","0","0","0","0"],"currency":["$0.00","$0.00"],"parts":[{"type":"integer","value":"0"}],"bomNumber":"42.5","nans":["NaN","NaN","NaN","NaN","NaN","NaN","NaN"]}"#
+    );
+}

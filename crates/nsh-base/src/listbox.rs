@@ -627,9 +627,9 @@ impl Listbox {
                         here.or_else(|| shown.follow(items, value))
                     })
                 });
-                if next != lb.highlight.get_untracked() {
-                    lb.set_highlight(next, Via::Pointer);
-                }
+                // Always update `highlighted` to match `next`'s current item value;
+                // `set_highlight` itself skips signal writes when the index is unchanged.
+                lb.set_highlight(next, Via::Pointer);
             });
         });
         // The search field went away (searchable turned off, the list

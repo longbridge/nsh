@@ -53,6 +53,10 @@
   so the Linux engine drops the whitespace glyphs before the ellipsis from the recorded runs and moves the ellipsis up
   (the line moving on by its alignment's share of the room freed), and Android lays the line out again with an ellipsis
   width that ends it at the word. A cut after a hyphen (`14-…`) stays as each engine draws it.
+  On CoreText a line cut before another paragraph ends with its own (`clamped_last_line`, for measuring and drawing):
+  the break has no width, so the next paragraph would continue on the line. `"First\nSecond"` in one line is `First…`,
+  though `First` fits, and `First` with `"clip"`; an empty line is a bare `…`, as with `-webkit-line-clamp`.
+  `"ellipsis-start"` and `"ellipsis-middle"` still cut the rest of the text as one line.
   The last line of a paragraph includes the whitespace hanging past its end in its width, unless an ellipsis
   replaces it: a caret after typed spaces (`RichEditor` puts one at the line's width) stands past them on every
   engine. A line broken inside a paragraph keeps its width within the box; a caret after its break-space stands

@@ -133,6 +133,24 @@ result.promiseBrand=Menu.popup([]) instanceof Promise;
 result.bufferBrand=Buffer.from('abc') instanceof Uint8Array;
 result.runs++;
 ''')
+        (root / "idle.js").write_text('''import {mount,signal,setTheme,setFontScale} from 'nsh';
+import {Checkbox} from 'nsh/base';
+import {setLocale} from 'nsh/i18n';
+import {element,prop,append,insert} from 'nsh:rt';
+const checked=signal(false);
+const writes={
+  component:()=>checked.set(true),
+  theme:()=>setTheme({cssVars:{light:{primary:'#ff0000'},dark:{primary:'#ff0000'}}}),
+  fontScale:()=>setFontScale(2),
+  locale:()=>setLocale('ar'),
+};
+window.writeLater=name=>setTimeout(writes[name],0);
+mount(()=>{const root=element('view');
+const box=element('view');prop(box,'testID','themed');prop(box,'class','bg-primary');prop(box,'style',{width:20,height:20});append(root,box);
+const text=element('text');prop(text,'testID','text');prop(text,'style',{fontSize:10});insert(text,'text');append(root,text);
+append(root,Checkbox({get checked(){return checked();},accessibilityLabel:'box'}));
+return root;});
+''')
         (root / "scroll.js").write_text('''import {mount,signal} from 'nsh';
 import {element,prop,append,insert} from 'nsh:rt';
 mount(()=>{const root=element('view');const scroll=element('scroll');
@@ -309,6 +327,38 @@ async def check_platform_props(page):
         "set": ["rgb(0, 255, 0)", "desktop"],
         "web emptied": ["rgba(0, 0, 0, 0)", "desktop"],
     }, seen
+
+
+async def check_idle_writes(page):
+    """What a browser timer writes shows without waiting for input, though the engine has nothing else to do."""
+    # `due`: whether the engine asked to be pumped again.
+    await page.evaluate('''()=>{
+      const schedule=player.schedule;
+      window.due=true;
+      player.schedule=function(delay){window.due=delay>=0;return schedule.call(this,delay);};
+      return player.runModule('./idle.js');
+    }''')
+    await page.locator("[data-testid=themed]").wait_for(state="attached")
+    shown = {
+        "component": "!!document.querySelector('[role=checkbox][aria-checked=true]')",
+        "theme": "getComputedStyle(document.querySelector('[data-testid=themed]')).backgroundColor === 'rgb(255, 0, 0)'",
+        "fontScale": "[...document.querySelectorAll('[data-testid=text], [data-testid=text] *')]"
+                     ".some(el => getComputedStyle(el).fontSize === '20px')",
+        "locale": "document.documentElement.lang === 'ar' || !!document.querySelector('[dir=rtl], [lang=ar]')",
+    }
+    late = []
+    for write, visible in shown.items():
+        await page.wait_for_function("!due && !player.pumpRequested", timeout=20000)
+        assert not await page.evaluate(visible), write
+        await page.evaluate("write => document.querySelector('iframe').contentWindow.writeLater(write)", write)
+        try:
+            await page.wait_for_function(visible, timeout=2000)
+        except TimeoutError:
+            late.append(write)
+            # Input pumps the engine, so the next write starts from an idle one.
+            await page.evaluate("player.requestPump()")
+    assert not late, f"not shown until the next input: {late}"
+    await page.evaluate("player.stop()")
 
 
 async def check_state_styles(page):
@@ -1175,6 +1225,7 @@ async def check(wasm, chrome, browser_name, suite, artifacts):
                     if suite in ("all", "interaction"):
                         cases += [(name, test, ()) for name, test in [
                             ("platform-props", check_platform_props),
+                            ("idle-writes", check_idle_writes),
                             ("pointer-styles", check_state_styles),
                             ("slop-hover", check_slop_hover),
                             ("touch-pointer-fields", check_touch_pointer_fields),

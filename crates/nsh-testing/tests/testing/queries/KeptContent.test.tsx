@@ -23,3 +23,15 @@ test("options kept as their group is made again are picked in the new one", asyn
   await app.press("id:radio-b");
   expect(app.texts()).toContain("Picked b");
 });
+
+test("a popover kept as the bar around it is made again stays open", async () => {
+  const app = await open("./KeptContent.tsx");
+  await app.press("id:details");
+  await app.waitFor("Panel at 44");
+  for (const height of [52, 60]) {
+    await app.press("id:taller");
+    await app.waitFor(`Panel at ${height}`);
+  }
+  await app.keyboard.press("escape");
+  expect(app.shows("Panel at 60")).toBe(false);
+});
