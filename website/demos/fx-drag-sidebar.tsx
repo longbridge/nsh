@@ -93,7 +93,7 @@ function Row(props: { thread: Thread; chosen: boolean; names: boolean; times: bo
       <Mark thread={props.thread} chosen={props.chosen} />
       <View class={fade} style={{ flex: 1, minWidth: HALFWAY - RAIL - 18, marginLeft: 12, marginRight: 10, opacity: props.names ? 1 : 0 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Text style={{ flex: 1, numberOfLines: 1, fontSize: 15, lineHeight: 21, fontWeight: props.thread.unread ? "700" : "600", color: INK }}>{props.thread.name}</Text>
+          <Text style={{ flex: 1, numberOfLines: 1, fontSize: 15, lineHeight: 21, fontWeight: props.thread.unread ? "600" : "400", color: INK }}>{props.thread.name}</Text>
           <If when={props.times}>
             <Text style={{ fontSize: 12, lineHeight: 18, color: MUTED }}>{props.thread.time}</Text>
           </If>

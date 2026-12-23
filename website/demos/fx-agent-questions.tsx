@@ -266,9 +266,12 @@ function App() {
     announce(found.length ? `${found.length} ${found.length === 1 ? "place fits" : "places fit"}` : "Nothing fits");
     setTimeout(() => scroller?.scrollToEnd({ animated: !reduceMotion() }), 0);
   };
+  /** Nothing is typed, and the sentence is whole: the round button sends it. */
+  const ready = () => phase() === "asking" && !current();
+  const sendable = () => line().trim() !== "" || ready();
   const send = () => {
     const text = line().trim();
-    if (!text) return;
+    if (!text) return void (ready() && submit());
     const found = read(text, phase() === "asking" ? current() : null);
     if (!Object.keys(found).length) return puzzled.set(true);
     asked++;
@@ -366,13 +369,13 @@ function App() {
               style={{ flex: 1, height: 40, fontSize: 16, color: INK, placeholderColor: "#767064" }}
             />
             <Button
-              disabled={line().trim() === ""}
+              disabled={!sendable()}
               onPress={send}
-              accessibilityLabel="Send"
-              class={`size-10 items-center justify-center rounded-full transition-colors duration-100 ${line().trim() ? "bg-[#25221c] hover:bg-[#3b372e] active:bg-black" : "bg-[#efeae0]"} ${FOCUS}`}
-              style={{ cursor: line().trim() ? "pointer" : "default" }}
+              accessibilityLabel={line().trim() || !ready() ? "Send" : "Look for places"}
+              class={`size-10 items-center justify-center rounded-full transition-colors duration-100 ${sendable() ? "bg-[#25221c] hover:bg-[#3b372e] active:bg-black" : "bg-[#efeae0]"} ${FOCUS}`}
+              style={{ cursor: sendable() ? "pointer" : "default" }}
             >
-              <Icon name="arrow-up" size={18} tint={line().trim() ? "#ffffff" : "#8b8475"} weight={2} />
+              <Icon name="arrow-up" size={18} tint={sendable() ? "#ffffff" : "#8b8475"} weight={2} />
             </Button>
           </View>
         </View>
