@@ -346,16 +346,28 @@ fn take_exception(cx: *mut JsContext) {
     keep_error(cx, exception);
 }
 
-/// Keeps `exception` (owned) as the round's error, unless one is kept.
+/// Keeps `exception` (owned) as the round's error, unless one is kept. An
+/// interrupt replaces an app's error: it ends the round.
 fn keep_error(cx: *mut JsContext, exception: JsValue) {
     // SAFETY: no other reference to the graph is live here.
     let g = unsafe { graph(cx) };
-    if g.data.error.is_none() {
-        g.data.error = Some(exception);
-    } else {
+    let dropped = match g.data.error {
+        Some(kept) if is_interrupt(kept) || !is_interrupt(exception) => Some(exception),
+        _ => g.data.error.replace(exception),
+    };
+    if let Some(dropped) = dropped {
         // SAFETY: ours.
-        unsafe { qjs::JS_FreeValue(cx, exception) };
+        unsafe { qjs::JS_FreeValue(cx, dropped) };
     }
+}
+
+/// Whether `exception` (borrowed) is the runtime stopping the script (over
+/// its budget, or its engine closing). `catch` never sees one, so an error
+/// boundary does not either: its fallback would run in the call being
+/// stopped, and show an app that closes as one that crashed.
+fn is_interrupt(exception: JsValue) -> bool {
+    // SAFETY: a flag check of a live value.
+    unsafe { qjs::JS_IsUncatchableError(exception) }
 }
 
 /// Error boundary `boundary` (its signal, owned) caught `exception`
@@ -422,13 +434,22 @@ pub(crate) fn live_owner(cx: *mut JsContext, (owner, generation): (u32, u32)) ->
 
 /// Hands the pending exception to the error boundary of owner `owner`
 /// (from [`owner_handle`]): whether one caught it (else it stays pending).
-/// A listener's failure goes there, as one of a computation does.
+/// A listener's failure goes there, as one of a computation does; an
+/// interrupt ([`is_interrupt`]) stays pending.
 pub(crate) fn catch_pending(cx: *mut JsContext, owner: (u32, u32)) -> bool {
     let Some(boundary) = boundary_of(cx, owner) else {
         return false;
     };
     // SAFETY: an exception is pending.
     let exception = unsafe { qjs::JS_GetException(cx) };
+    if is_interrupt(exception) {
+        // SAFETY: the boundary is ours; the throw takes the exception back.
+        unsafe {
+            qjs::JS_FreeValue(cx, boundary);
+            qjs::JS_Throw(cx, exception);
+        }
+        return false;
+    }
     catch(cx, boundary, exception);
     let r = finish(cx, UNDEFINED);
     // SAFETY: inline tag check; what the delivery threw stays pending.
@@ -438,9 +459,14 @@ pub(crate) fn catch_pending(cx: *mut JsContext, owner: (u32, u32)) -> bool {
 /// Hands the pending exception of the computation `owner` (from
 /// [`owner_handle`]) runs to the error boundary above it, or keeps it as the
 /// round's error, as a computation that fails does, for one that goes on.
+/// An interrupt ([`is_interrupt`]) is always the round's.
 pub(crate) fn fail_running(cx: *mut JsContext, owner: (u32, u32)) {
     // SAFETY: an exception is pending.
     let exception = unsafe { qjs::JS_GetException(cx) };
+    if is_interrupt(exception) {
+        keep_error(cx, exception);
+        return;
+    }
     match boundary_of(cx, owner) {
         Some(boundary) => catch(cx, boundary, exception),
         None => keep_error(cx, exception),
