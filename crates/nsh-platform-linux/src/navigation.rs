@@ -2451,8 +2451,8 @@ mod tests {
         });
     }
 
-    /// A page comes in and goes at once by default, telling the app both
-    /// ends of its change; one with `animation="slide"` moves.
+    /// A page comes in and goes at once by default; one with
+    /// `animation="slide"` moves.
     #[test]
     fn a_page_moves_only_with_the_animation_it_asks_for() {
         gtk_test::run(|| {

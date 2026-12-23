@@ -747,7 +747,7 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   300 ms with the page under it moving by 30 % of the width (with reduced motion the fade), a 200 ms fade for
   `"fade"`, nothing for `"none"` and by default in the desktop idiom (`screenMotion`), easing out cubically
   (`cubic-bezier(.333,1,.667,1)` is exactly 1 − (1 − t)³). Pages a batch removes stay until the stack is
-  reconciled after it (`reconcileStacks`): the top one slides out when the app popped it. A back whose `popstate`
+  reconciled after it (`reconcileStacks`): the top one leaves with its motion when the app popped it. A back whose `popstate`
   says the browser showed its own motion (`hasUAVisualTransition`: iOS Safari's edge swipe) takes the page away at
   once (`browserMoved`), since a slide of the player's would move the page under it, already in place, again. NSH
   draws no header: a

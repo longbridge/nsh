@@ -1069,6 +1069,14 @@ impl Nav {
             .cloned()
     }
 
+    /// Whether page `id` comes and goes with a motion, its own or its
+    /// shader's, rather than at once.
+    fn screen_moves(&self, surface: &Surface, id: NodeId) -> bool {
+        let animation = self.screens.get(&id).map(|s| s.config.animation);
+        Self::screen_motion(surface, animation.unwrap_or_default()).is_some()
+            || self.shader(surface, id).is_some()
+    }
+
     /// Forgets stack `id`, deleted (its screens with it): it is reconciled
     /// no more, and its transitions stop where they end without settling
     /// it or telling the app (its pages are gone), so that nothing here
@@ -1712,13 +1720,18 @@ pub(crate) fn stack_changed(surface: &Rc<Surface>, stack: &NshView, added: Optio
         image: None,
     });
     // The top screen just left: keep what it shows before the rest of the
-    // batch takes its content apart.
-    if added.is_none()
-        && st.image.is_none()
-        && let Some(top) = st.top.clone()
-        && !top.has_parent()
+    // batch takes its content apart, unless it goes at once.
+    let left = st
+        .top
+        .clone()
+        .filter(|top| added.is_none() && st.image.is_none() && !top.has_parent());
+    if let Some(top) = left
+        && nav.screen_moves(surface, top.id())
     {
-        st.image = shot(surface, &top).map(|image| (top.id(), image));
+        let image = shot(surface, &top).map(|image| (top.id(), image));
+        if let Some(st) = nav.stacks.get_mut(&id) {
+            st.image = image;
+        }
     }
     if let Some(screen) = added.filter(|v| v.kind() == ViewKind::Screen) {
         nav.screen(surface, screen);

@@ -1328,9 +1328,9 @@ view()
   capped at the first 10–12 rows so a long list never waits. A recycled cell, a re-render or a data tick plays
   nothing; rows scrolled into view later come in on their own, quickly.
 - **Loading gives way, it does not pop.** A skeleton pulses slowly and fades out while the content fades in over it.
-- **Navigation follows history** on mobile: going back animates back, going forward animates forward; switching between
-  sibling sections cross-fades rather than sliding. On desktop a page changes at once (`NavPage`'s default there): a
-  whole page crossing a large window is heavy.
+- **Navigation follows history**: on mobile, going back animates back and going forward animates forward. On desktop a
+  page changes at once (`NavPage`'s default there): a whole page crossing a large window is heavy. Switching between
+  sibling sections cross-fades or changes at once; it never slides.
 - **Layout changes glide only when they are the user's doing** (a sidebar collapsing, an item added or removed, a
   breakpoint): call `LayoutAnimation` before that update, not on every resize.
 

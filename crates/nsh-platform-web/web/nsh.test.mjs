@@ -6218,6 +6218,46 @@ test("a page slides by default on phones and tablets, and on desktop when it ask
   assert.deepEqual(motion("slide"), fade);
 });
 
+test("a page pushed without a motion covers the one below at once", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { player } = fakePlayer();
+  Object.assign(player, { reduceMotion: () => false, placeHeader() {}, syncHistorySoon() {} });
+  const saved = globalThis.document;
+  globalThis.document = { activeElement: null, body: {} };
+  try {
+    for (const [idiom, hiddenAtOnce] of [["desktop", true], ["phone", false]]) {
+      player.idiom = idiom;
+      const stack = { _kind: "stack", children: [] };
+      const screens = [1, 2, 3].map((id) => {
+        const classes = new Set();
+        return {
+          _id: id,
+          _kind: "screen",
+          _screen: { animation: "default" },
+          parentNode: stack,
+          style: {},
+          classList: {
+            add: (c) => classes.add(c),
+            toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)),
+            contains: (c) => classes.has(c),
+          },
+          animate: () => ({}),
+        };
+      });
+      stack.children = screens;
+      const hidden = () => screens.map((s) => s.classList.contains("nsh-hidden"));
+      player.stackChanged(stack, screens[2]);
+      assert.deepEqual(hidden(), [true, false, false], idiom);
+      player.moveScreens(screens[1], screens[2], true);
+      assert.deepEqual(hidden(), [true, hiddenAtOnce, false], idiom);
+      t.mock.timers.tick(400);
+      assert.deepEqual(hidden(), [true, true, false], idiom);
+    }
+  } finally {
+    globalThis.document = saved;
+  }
+});
+
 test("a page's slide ends on time without animation frames, and once", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { player } = fakePlayer();
