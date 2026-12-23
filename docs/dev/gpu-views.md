@@ -31,7 +31,8 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   view starts a render thread that opens the device (the default adapter on Windows Direct3D 12 so it matches the
   window's Direct3D 11 device for shared textures, otherwise a high-performance adapter; the shaders' backend order and
   Android `VulkanGuard`, all of the
-  adapter's features except the experimental ones, its limits; no backend validation layer, in debug builds too: Direct3D
+  adapter's features except the experimental ones, its limits with `max_non_sampler_bindings` cut to 65,536, as Direct3D
+  12 allocates a descriptor heap of that size up front; no backend validation layer, in debug builds too: Direct3D
   12's is process-wide and would take the shaders' device away) and owns the renderers. The main thread sends it
   commands (source, props, animated values, size, visibility) and, on its frame clock, asks for the frames due
   (`tick`): a view whose renderer animates, or that changed. An animated value's command names its prop with the
