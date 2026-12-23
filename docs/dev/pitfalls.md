@@ -944,7 +944,9 @@ Things that were found the hard way. Read the section of the area you change bef
   that draws it.
 - **Android widgets**: `MediaPlayer.setPlaybackParams` starts playback (set the rate only while playing) and a paused player draws nothing until
   it seeks; a `MediaPlayer` in its error state answers `getDuration` and `start` with another error event, and can repeat the first one
-  for each track, so `VideoBox` releases it at the first; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
+  for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
+  stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
+  hidden; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
 - **Android, negative letter spacing**: Minikin adds half the spacing on both sides of each glyph and trims the halves at line edges,
   so a line is wider than its sum of advances; `TextLayouts.Prepared.desired` adds the largest negative spacing back, or text laid
   out at its natural width wraps (`tracking-tight`).

@@ -338,11 +338,19 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     /**
      * Keeps the screen on while a picture plays, as {@code VideoView} does and AVPlayer by default: the user watches
      * it without touching the screen. {@code MediaPlayer} does it itself only for a {@code SurfaceHolder}. The window
-     * heeds a view it shows, so a video on a covered page or in an app in the background keeps nothing on.
+     * heeds a view it shows, so a video on a covered page keeps nothing on. In a hidden window the view lets go itself:
+     * an activity that resumes with it set can take it for a flag of its window's own, which then stays for good.
      */
     private void keepAwake() {
         MediaPlayer p = player;
-        texture.setKeepScreenOn(p != null && prepared && videoWidth > 0 && p.isPlaying());
+        texture.setKeepScreenOn(getWindowVisibility() == VISIBLE
+                && p != null && prepared && videoWidth > 0 && p.isPlaying());
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        keepAwake();
     }
 
     /**
