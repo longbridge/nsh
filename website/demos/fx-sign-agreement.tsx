@@ -1,12 +1,15 @@
 // Inspired by Digital signature by keshav: https://www.inspora.design/posts/digital-signature
-import { Canvas, type CanvasRenderingContext2D, cleanup, createAnimatedValue, effect, type GestureResponderEvent, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
-import { Button, Dialog } from "nsh/base";
-
+//
 // Sign a lease on its own signature line. The pad is where the finger writes,
 // and the ink appears on the document's line at the same moment, so nobody
 // signs a box away from the paper. The pen can also write a saved signature,
 // which is the way to sign with a keyboard.
-// Sending is simulated: `send` is the only part to replace.
+//
+// What to take: `SignaturePad` with `drawInk` and `penPoint` is the pen,
+// `createSigning` the state. Sending is simulated: `send` is the only part to
+// replace.
+import { Canvas, type CanvasRenderingContext2D, cleanup, createAnimatedValue, effect, type GestureResponderEvent, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
+import { Button, Dialog } from "nsh/base";
 
 // ---------------------------------------------------------------------------
 // Signatures
@@ -308,8 +311,6 @@ function Lease(props: { signing: Signing; writing: boolean; onSign: () => void; 
 
 // ---------------------------------------------------------------------------
 // The pad
-
-
 
 function SignaturePad(props: { signing: Signing; width: number; onClose: () => void; onSigned: () => void }) {
   const s = props.signing;

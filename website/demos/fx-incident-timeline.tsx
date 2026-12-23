@@ -1,12 +1,15 @@
 // Inspired by Rollback timeline by Sasha (@builtbysasha): https://www.inspora.design/posts/rollback-timeline
-import { Canvas, type CanvasRenderingContext2D, cleanup, computed, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
-import { Button, Collapsible } from "nsh/base";
-
+//
 // An agent repairs a slow search, and a person on call follows it on a phone:
 // what is wrong now, what the agent did, does and will do. It asks before the
 // one step that deletes something, and can be paused at any moment. Opening a
 // step shows what happened in it and marks its minutes on the chart.
-// The incident is simulated: `createIncident` is the part to replace.
+//
+// What to take: `StepRow`, `ResponseChart` and `Controls` show any incident
+// with the same state. The one here is simulated: `createIncident` is the part
+// to replace.
+import { Canvas, type CanvasRenderingContext2D, cleanup, computed, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, type ViewRef, type ViewStyle, windowSize } from "nsh";
+import { Button, Collapsible } from "nsh/base";
 
 // ---------------------------------------------------------------------------
 // The plan

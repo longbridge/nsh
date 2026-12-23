@@ -1,4 +1,11 @@
 // Inspired by Glass Slider by Reijo Palmiste: https://memorabl.es/work/glass-slider
+//
+// A lamp on the wall is its own dimmer: a glass bead on the tube, lit as far as the bead has been drawn. The wall, the
+// shelf and what stands on it take their light from that stretch of the tube, by the distance to it, so the room itself
+// shows the level. The control is a real slider; one shader draws the room, and knows one number.
+//
+// What to take: SCENE lights the room from the slider's one number. The slider in `App` has no look of its own, so it
+// can lie over any drawing.
 import {
   computed,
   createAnimatedValue,
@@ -13,11 +20,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button, Slider } from "nsh/base";
-
-// A lamp on the wall is its own dimmer: a glass bead on the tube, lit as far as the
-// bead has been drawn. The wall, the shelf and what stands on it take their light from
-// that stretch of the tube, by the distance to it, so the room itself shows the level.
-// The control is a real slider; one shader draws the room, and knows one number.
 
 const ROOM = "Reading corner";
 const SCENES = [

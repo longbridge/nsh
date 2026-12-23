@@ -1,4 +1,13 @@
-// Inspired by Filter sheet with a price ruler by prosku.a: https://kitesmotion.com/a/filter-sheet-with-a-price-ruler-287966 and Time range picker with a clock hand by prosku.a: https://kitesmotion.com/a/time-range-picker-with-a-clock-hand-729053
+// Inspired by Filter sheet with a price ruler by prosku.a: https://kitesmotion.com/a/filter-sheet-with-a-price-ruler-287966
+// Inspired by Time range picker with a clock hand by prosku.a: https://kitesmotion.com/a/time-range-picker-with-a-clock-hand-729053
+//
+// Finding a table for tonight. Price is set on a ruler and the hour on a dial,
+// and both carry bars that say how many places each step has, so nobody filters
+// down to nothing by surprise. One value can become two: "Up to" turns into
+// "Between" and the number, or the dial's handle, splits.
+//
+// What to take: `createFilters` holds what is asked for, `createSearch` what
+// matches it; the controls only show and change them.
 import {
   type AnimatedNode,
   type AnimatedValue,
@@ -24,12 +33,6 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Accordion, AccordionHeader, AccordionItem, AccordionPanel, AccordionTrigger, Button, Radio, RadioGroup, Sheet } from "nsh/base";
-
-// Finding a table for tonight. Price is set on a ruler and the hour on a dial, and
-// both carry bars that say how many places each step has, so nobody filters down to
-// nothing by surprise. One value can become two: "Up to" turns into "Between" and
-// the number, or the dial's handle, splits. `createFilters` holds what is asked for,
-// `createSearch` what matches it; the controls only show and change them.
 
 /** Springs there, or is there at once for people who ask for less motion. */
 function springTo(value: AnimatedValue, to: number, config: Parameters<AnimatedValue["spring"]>[1]) {

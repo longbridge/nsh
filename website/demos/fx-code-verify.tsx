@@ -1,5 +1,12 @@
 // Inspired by One-time code input from typo to verified by Yanis Lebzar: https://kitesmotion.com/a/one-time-code-input-from-typo-to-verified-738364
-
+//
+// Parcels are handed over against a code of four digits. One lens moves over
+// the strip: it shows where the next digit goes, reads the code while it is
+// checked, takes a wrong one away and opens when it is right.
+//
+// What to take: `CodeStrip` is the whole field: give it the value, the length
+// and a state, and it says when the code is complete. `Handover` shows it in
+// use.
 import {
   announce,
   cleanup,

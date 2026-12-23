@@ -7,6 +7,9 @@
 // The pot is one WGSL program. `brew` is the time the leaves have been in, a native value that runs by itself, and
 // `basket` is how far they are down. The program's clock runs only while tea is drawn out, for the slow threads under
 // the leaves; a finished pot is a still picture.
+//
+// What to take: `createPot` is the timer with its cups. POT draws the tea from `brew` and `basket`; `colorAt` gives the
+// same color to the views.
 import { announce, cleanup, createAnimatedValue, mount, reduceMotion, Scroll, Shader, signal, Text, View, windowSize } from "nsh";
 import { Button, Tab, Tabs } from "nsh/base";
 

@@ -1,5 +1,12 @@
 // Inspired by Asset table that files rows into folders by Divan Raj: https://kitesmotion.com/a/asset-table-that-files-rows-into-folders-303798
-
+//
+// A month's receipts, sorted into categories. Tick some and drag them onto a
+// category, press it, or use its number key; the whole selection goes along,
+// and every move can be undone.
+//
+// What to take: `Tray` is a category that rows are dropped on, `Row` a row that
+// can be dragged, ticked or reached by key. `App` keeps the selection and the
+// undo.
 import {
   announce,
   computed,

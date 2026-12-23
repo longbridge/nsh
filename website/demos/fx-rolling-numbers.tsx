@@ -1,14 +1,18 @@
-import { type AnimatedValue, Canvas, type CanvasRenderingContext2D, createAnimatedValue, effect, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, windowSize } from "nsh";
-import { Button } from "nsh/base";
-import { focusRing, Icon } from "./palette";
-
+// Inspired by Number flow: digits that roll between values by Max Barvian: https://kitesmotion.com/a/number-flow-digits-that-roll-between-values-797515
+//
 // A shopping bag whose total rolls to its next amount. Every place of the total
 // (the ones, the tens, the separator) is a slot that stays: a digit's slot is a
 // strip of 0 to 9 on a spring of its own, which turns the way the amount went,
 // and a digit that did not change does not move. JS starts the springs; the UI
 // thread runs them. Only the total rolls: it is the one number to watch. Screen
 // readers get it as one text.
-// Inspired by Number flow: digits that roll between values by Max Barvian: https://kitesmotion.com/a/number-flow-digits-that-roll-between-values-797515
+//
+// What to take: `Rolling` with `layout` and `Ruler`: give it an amount, a size
+// and a width.
+import { type AnimatedValue, Canvas, type CanvasRenderingContext2D, createAnimatedValue, effect, mount, reduceMotion, Scroll, setColorScheme, signal, Text, type TextStyle, View, windowSize } from "nsh";
+import { Button } from "nsh/base";
+import { focusRing, Icon } from "./palette";
+
 const PAGE = "#0e1016";
 const LINE = "#262a32";
 const TEXT = "#eceef1";

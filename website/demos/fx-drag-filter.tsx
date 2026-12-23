@@ -1,16 +1,18 @@
 // Inspired by Drag to filter animation by zadriel: https://www.inspora.design/posts/drag-to-filter-animation
-
-import { Canvas, mount, reduceMotion, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
-import { Button, Slider, type SliderRef } from "nsh/base";
-
+//
 // How long a week of orders took to arrive, and when the slow ones came in.
 // Drag over the chart to pick a stretch of minutes: the figures follow the
-// pointer, and on release the orders picked move over to the week they
-// belong to. The slider under the chart does the same from the keyboard.
+// pointer, and on release the orders picked move over to the week they belong
+// to. The slider under the chart does the same from the keyboard.
 //
-// Every dot is one order. The chart's pale dots are one drawing that stays;
-// the ones that move are views, and a transition on their `translate` carries
-// them, so a new choice midway starts from where they are.
+// Every dot is one order. The chart's pale dots are one drawing that stays; the
+// ones that move are views, and a transition on their `translate` carries them,
+// so a new choice midway starts from where they are.
+//
+// What to take: `Orders` takes the orders as a prop. `summary` and `answer`
+// turn a range into figures and words.
+import { Canvas, mount, reduceMotion, Scroll, setColorScheme, signal, Text, View, windowSize } from "nsh";
+import { Button, Slider, type SliderRef } from "nsh/base";
 
 const INK = "#24272b";
 const SOFT = "#666b72";

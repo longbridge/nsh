@@ -7,6 +7,9 @@
 //
 // The ends are the two thumbs of a `Slider`, so keys and screen readers have them too. The picture is one WGSL program
 // that two native values, `asleep` and `awake`, move; it draws nothing while they rest.
+//
+// What to take: `createWeek` keeps the nights and copies one to others, `Ends` is the two-thumb slider, and NIGHT draws
+// any stretch of time from two numbers.
 import { announce, createAnimatedValue, mount, PanResponder, reduceMotion, Scroll, Shader, signal, Text, View, windowSize } from "nsh";
 import { Button, Slider } from "nsh/base";
 

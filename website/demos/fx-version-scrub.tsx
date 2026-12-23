@@ -1,11 +1,15 @@
 // Our own idea.
-import { colorScheme, createAnimatedValue, mount, reduceMotion, Scroll, signal, Text, View, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+//
 // The history of a page, read by dragging along it. All its versions are set
 // before anything moves; the finger writes one animated value, and every word
-// reads its place and its visibility from it. Words that changed go and come, the
-// ones beside them close up, and lines that did not change stay where they are.
+// reads its place and its visibility from it. Words that changed go and come,
+// the ones beside them close up, and lines that did not change stay where they
+// are.
+//
+// What to take: `Page` sets all versions of a text on top of each other and
+// moves the words between them with one value.
+import { colorScheme, createAnimatedValue, mount, reduceMotion, Scroll, signal, Text, View, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 type Version = { by: string; when: string; note: string; name?: string; of?: string; text: string[] };
 

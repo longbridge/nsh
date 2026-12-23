@@ -1,3 +1,17 @@
+// Inspired by Liquid Glass tab bar with expanding status menu by rit3zh: https://kitesmotion.com/a/liquid-glass-tab-bar-with-expanding-status-menu-930074
+//
+// A bar of glass at the foot of a long read: how far it is, the chapter on the
+// page and the minutes left. A tap or a pull upwards grows the same piece of
+// glass into the list of chapters. One shader draws it: it reads the page
+// behind (`sample_backdrop`), frosts and bends it, and lays the bar's own text
+// (`sample_content`) over it. The finger moves one animated value and a spring
+// finishes the move, so the glass can be caught and turned back on its way.
+//
+// The glass stays dark enough for white text over any page. A chapter is there
+// at once: pages of text do not fly past.
+//
+// What to take: GLASS is the shader of the bar; it needs the page behind it and
+// the bar's text as its child. The rest of the bar is in `App`.
 import {
   Canvas,
   type CanvasRenderingContext2D,

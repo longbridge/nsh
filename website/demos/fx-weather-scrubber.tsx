@@ -1,11 +1,14 @@
 // Inspired by Weather Scrubber by Praneeth Jonnala: https://memorabl.es/work/weather-scrubber
+//
+// When to go out? The whole day is one chart, and a finger on it takes the
+// window to that hour: the sun crosses it, clouds and rain come and go, a lamp
+// is lit after dark. The finger writes an animated value that the mark, the dot
+// and the shader read; the words follow, on a plain panel beside the window.
+//
+// What to take: WINDOW draws the sky of any hour from the tables of the
+// forecast. `Forecast` is the chart, the finger and the words.
 import { colorScheme, createAnimatedValue, Image, mount, reduceMotion, Shader, signal, Text, View, windowSize } from "nsh";
 import { Button } from "nsh/base";
-
-// When to go out? The whole day is one chart, and a finger on it takes the window
-// to that hour: the sun crosses it, clouds and rain come and go, a lamp is lit
-// after dark. The finger writes an animated value that the mark, the dot and the
-// shader read; the words follow, on a plain panel beside the window.
 
 const HOURS = 24;
 const LAST = HOURS - 1;

@@ -1,8 +1,5 @@
 // Inspired by Email send that folds into a paper plane by Nils: https://kitesmotion.com/a/email-send-that-folds-into-a-paper-plane-895486
-
-import { Canvas, createAnimatedValue, createMotion, Easing, mount, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
-import { Button, Input } from "nsh/base";
-
+//
 // A page for slow letters. Sealing one folds the sheet into a paper plane, its
 // colored lining outside, which glides to the person it is for. Undo brings it
 // back from wherever it is and unfolds it into the draft.
@@ -11,6 +8,11 @@ import { Button, Input } from "nsh/base";
 // them, which takes no input: its child is the letter's text, and the shader
 // folds that sheet along the creases of a real paper dart. `clock`, in seconds,
 // runs the film, forwards and backwards.
+//
+// What to take: `Desk` takes the people, the papers and a first draft. LETTER
+// is the fold and the flight, for any sheet of the same proportions.
+import { Canvas, createAnimatedValue, createMotion, Easing, mount, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import { Button, Input } from "nsh/base";
 
 const INK = "#2b2d2c";
 const SOFT = "#5d625f";

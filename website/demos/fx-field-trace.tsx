@@ -1,13 +1,16 @@
 // Inspired by Source map component by Flo: https://www.inspora.design/posts/source-map-component
-
+//
+// Booking requests come in as letters; the sheet beside them is filled in from
+// the text. Point at a value, or move the focus to it, and a line runs to the
+// words it came from; point at the words and it runs the other way. A value
+// that was worked out rather than read says so, and is one press or the Return
+// key from being accepted. Everything can be typed over.
+//
+// What to take: `Requests` takes the letters and the labels of the fields.
+// `find` gives the boxes of some words in a laid-out text, over all their
+// lines.
 import { type CanvasRenderingContext2D, Canvas, colorScheme, createAnimatedValue, Easing, mount, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button, Input } from "nsh/base";
-
-// Booking requests come in as letters; the sheet beside them is filled in
-// from the text. Point at a value, or move the focus to it, and a line runs
-// to the words it came from; point at the words and it runs the other way.
-// A value that was worked out rather than read says so, and is one press or
-// the Return key from being accepted. Everything can be typed over.
 
 type Field = {
   value: string;

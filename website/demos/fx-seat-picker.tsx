@@ -1,11 +1,14 @@
 // Our own idea.
-import { colorScheme, createAnimatedValue, Image, mount, reduceMotion, Shader, signal, Text, View, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+//
 // Seats in a small theatre, chosen by what one sees from them. A finger on the
 // plan writes two animated values; the view of the stage and the lines of sight
-// read them, so both move with it. The words and the marked seats change when it
-// comes to other seats, and lifting it takes them.
+// read them, so both move with it. The words and the marked seats change when
+// it comes to other seats, and lifting it takes them.
+//
+// What to take: VIEW draws the stage as seen from any seat, SIGHT the lines to
+// it. `Picker` is the plan with its finger, keys and words.
+import { colorScheme, createAnimatedValue, Image, mount, reduceMotion, Shader, signal, Text, View, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 // The house, from the front row back: x is taken, o is free.
 type Zone = { name: string; price: number };

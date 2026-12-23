@@ -1,18 +1,20 @@
-// Settling proposed changes to a text with a stroke along the line.
-
-import { type CanvasRenderingContext2D, Canvas, colorScheme, type GestureResponderEvent, type KeyEvent, mount, reduceMotion, Scroll, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+// Our own idea.
+//
 // Someone has proposed changes to a letter. Each stands in its line, the old
 // words struck and the new ones after them. A stroke forward over a change
 // takes it, a stroke backward leaves the text as it was; one stroke can run
 // over many, and nothing is settled before it is let go. A press on a change
-// asks with two buttons right below it. On the keyboard the
-// right and left arrows do the same.
+// asks with two buttons right below it. On the keyboard the right and left
+// arrows do the same.
 //
 // The lines are broken once, with old and new words both in them. Settling a
-// change only ever makes its line shorter, and a line left empty stays open,
-// so nothing below it moves until the letter is finished.
+// change only ever makes its line shorter, and a line left empty stays open, so
+// nothing below it moves until the letter is finished.
+//
+// What to take: `Review` takes a letter and its notes. `parse` reads the
+// changes from `[old|new]` in the text.
+import { type CanvasRenderingContext2D, Canvas, colorScheme, type GestureResponderEvent, type KeyEvent, mount, reduceMotion, Scroll, signal, Text, untracked, View, type ViewRef, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 /** `[old|new]` is a change; the notes say why, in the same order. */
 const LETTER = [

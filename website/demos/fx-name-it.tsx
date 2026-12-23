@@ -1,14 +1,17 @@
 // Our own idea.
 //
 // Naming something new, seen where the name will really be: over the shop, on the bag, on the tag. Typing changes all
-// three at once and only the letters that are new settle in: metal ones drop onto their pins, ink soaks into the
-// paper, the stamp comes down. A name breaks into the lines that let it stand largest and is then measured, so short
-// and long ones both fill their place. Names worth keeping stay as chips, one press from each other.
+// three at once and only the letters that are new settle in: metal ones drop onto their pins, ink soaks into the paper,
+// the stamp comes down. A name breaks into the lines that let it stand largest and is then measured, so short and long
+// ones both fill their place. Names worth keeping stay as chips, one press from each other.
 //
 // The letters are real text, set by the platform with its kerning and joining. `ShaderEffect` hands their picture to a
 // few lines of WGSL that turn it into its material. The color a letter is set in is a message to the shader: red marks
 // the letters that are new, blue tells one change from the next. One native value, `settle`, then brings them in, so
 // nothing runs per letter and nothing runs once they have settled.
+//
+// What to take: `Fitted` sets a name as large as its place allows. METAL and PRINTED turn any text into a material, and
+// `createNaming` keeps the names.
 import { announce, cleanup, createAnimatedValue, mount, reduceMotion, Scroll, Shader, ShaderEffect, signal, Text, View, windowSize } from "nsh";
 import type { AnimatedValue, InputRef, JSX } from "nsh";
 import { Button, Input, Tab, Tabs } from "nsh/base";

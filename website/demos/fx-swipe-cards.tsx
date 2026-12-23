@@ -1,18 +1,18 @@
 // Inspired by Swipeable card stack of collections by 60fps: https://kitesmotion.com/a/swipeable-card-stack-of-collections-415995
 // Inspired by Card stack you swipe through and open by Duy Luong: https://kitesmotion.com/a/card-stack-you-swipe-through-and-open-122306
+//
+// Six places for a weekend away, as a deck of cards. A swipe to the left sends
+// the top card round to the back; a swipe to the right brings the last one
+// back. A tap or a push up lets the card grow into its page, and a drag down on
+// the page's picture shrinks it back under the finger.
+//
+// What to take: `CardDeck` below is the whole interaction and knows nothing
+// about places: give it items, `renderItem` for a card and `renderPage` for
+// what lies under the picture once it is open. Fingers move animated values
+// that the views are bound to, so nothing runs in JS while a card moves.
 import { type AnimatedNode, Canvas, type CanvasRenderingContext2D, computed, createAnimatedValue, Easing, effect, type JSX, keymap, mount, reduceMotion, safeArea, Scroll, setColorScheme, signal, Text, untracked, View, type ViewRef } from "nsh";
 import { Button } from "nsh/base";
 import { focusRing, Icon } from "./palette";
-
-// Six places for a weekend away, as a deck of cards. A swipe to the left sends
-// the top card round to the back; a swipe to the right brings the last one
-// back. A tap or a push up lets the card grow into its page, and a drag down
-// on the page's picture shrinks it back under the finger.
-//
-// `CardDeck` below is the whole interaction and knows nothing about places:
-// give it items, `renderItem` for a card and `renderPage` for what lies under
-// the picture once it is open. Fingers move animated values that the views are
-// bound to, so nothing runs in JS while a card moves.
 
 // ---- The deck ----------------------------------------------------------------
 

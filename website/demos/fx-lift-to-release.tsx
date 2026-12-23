@@ -1,4 +1,11 @@
 // Inspired by Lift to Pay by Charles Postiaux: https://memorabl.es/work/lift-to-pay
+//
+// A release goes live by being lifted from staging into production. Over half the way the place above is ready for it,
+// and letting go releases; lowered again, nothing happened. The version it replaces comes down in its place, one press
+// from going back.
+//
+// What to take: PLACE draws the place that answers the hand. In `App`, `letGo` decides whether a lift was enough,
+// `release` and `goBack` do the rest.
 import {
   announce,
   cleanup,
@@ -17,10 +24,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button } from "nsh/base";
-
-// A release goes live by being lifted from staging into production. Over half the way
-// the place above is ready for it, and letting go releases; lowered again, nothing
-// happened. The version it replaces comes down in its place, one press from going back.
 
 const SERVICE = "checkout-api";
 const NEXT = { version: "2.4.0", note: "14 changes · checks passed" };

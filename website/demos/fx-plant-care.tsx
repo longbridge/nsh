@@ -7,6 +7,9 @@
 //
 // The four plants are one WGSL program: leaves are curves with a width, laid over each other from back to front. Two
 // native values, `water` and `perk`, move everything in it. The app's code only steps the date, once per day gained.
+//
+// What to take: `createPlant` is the watering, with its limits and its undo, and knows nothing of the drawing. PLANT
+// draws a plant from its two values.
 import { announce, cleanup, createAnimatedValue, mount, reduceMotion, Scroll, Shader, signal, Text, View, windowSize } from "nsh";
 import { Button } from "nsh/base";
 

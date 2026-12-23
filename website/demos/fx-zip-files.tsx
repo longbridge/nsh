@@ -6,10 +6,10 @@
 // can also be pulled by hand, both ways. The archive itself is simulated, and
 // files of the visitor's own never leave the page.
 //
-// What to take: `createPacking` is the job (files, progress, a file that
-// fails, undo) and knows nothing of the drawing. `Pouch` draws it from one
-// animated value, the zip's place in points, which the job and the finger move.
-import { announce, type AnimatedValue, createAnimatedValue, createMotion, cleanup, effect, mount, type ViewStyle, Picker, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, type ViewRef, windowSize } from "nsh";
+// What to take: `createPacking` is the job (files, progress, a file that fails,
+// undo) and knows nothing of the drawing. `Pouch` draws it from one animated
+// value, the zip's place in points, which the job and the finger move.
+import { announce, createAnimatedValue, createMotion, cleanup, effect, mount, type ViewStyle, Picker, reduceMotion, Scroll, setColorScheme, Shader, signal, Text, View, type ViewRef, windowSize } from "nsh";
 import { Button, Input } from "nsh/base";
 import { desktop } from "./palette";
 

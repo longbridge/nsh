@@ -2,11 +2,14 @@
 //
 // A repair ticket that is filled in by talking, for a mechanic with oil on both hands. The rule under the line being
 // written is the level meter: it ripples with the voice and lies flat in a pause. New words are wet ink and dry to
-// black. When the speaker goes on to the next subject, so does the ink. Everything can be typed over, taken back in
-// one step, and nothing is saved before the user says so.
+// black. When the speaker goes on to the next subject, so does the ink. Everything can be typed over, taken back in one
+// step, and nothing is saved before the user says so.
 //
-// The sound is a recorded sample: a level track and the times of its words. In an app, feed `level` from the
-// recognizer and call `hear` with each word and the field it belongs to; everything else stays as it is.
+// The sound is a recorded sample: a level track and the times of its words. In an app, feed `level` from the recognizer
+// and call `hear` with each word and the field it belongs to; everything else stays as it is.
+//
+// What to take: `createTicket` fills the fields from what is heard, and undoes it. RULE is the line that ripples, for
+// any level from 0 to 1.
 import { announce, cleanup, createAnimatedValue, effect, Image, keymap, mount, reduceMotion, Shader, signal, Text, View, windowSize } from "nsh";
 import type { ViewRef } from "nsh";
 import { Button, Input, Switch } from "nsh/base";

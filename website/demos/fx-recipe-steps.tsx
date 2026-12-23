@@ -1,4 +1,12 @@
-// Cooking one step at a time, an original design for Native Shell.
+// Our own idea.
+//
+// A recipe to read from across the kitchen. One step at a time in large type, the next one showing below it; a swipe, a
+// press or an arrow key goes on. Amounts stand in the text and follow the number of guests, and so does the drawing
+// under it: one more onion, a longer piece of butter, a fuller pot. A step's timer moves from the step down into the
+// bar, where it runs on whatever step is open, and a press on it leads back to its step.
+//
+// What to take: `createCooking` holds the guests and the timers; `Steps` is the pager; each drawing is a function of
+// its own.
 import {
   type AnimatedValue,
   announce,
@@ -24,14 +32,6 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Button } from "nsh/base";
-
-// A recipe to read from across the kitchen. One step at a time in large type, the next one
-// showing below it; a swipe, a press or an arrow key goes on. Amounts stand in the text and
-// follow the number of guests, and so does the drawing under it: one more onion, a longer
-// piece of butter, a fuller pot. A step's timer moves from the step down into the bar, where
-// it runs on whatever step is open, and a press on it leads back to its step.
-// `createCooking` holds the guests and the timers; `Steps` is the pager; each
-// drawing is a function of its own.
 
 /** Springs there, or is there at once for people who ask for less motion. */
 function springTo(value: AnimatedValue, to: number, config: Parameters<AnimatedValue["spring"]>[1]) {

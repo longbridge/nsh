@@ -1,13 +1,13 @@
 // Our own idea.
 //
 // Scanning the family's recipes with a phone. The paper lies crooked on the
-// table, its corners are found, and one that is off is dragged into place
-// under a magnifier. Then the photo itself is pulled straight, evened out, and
-// goes on the stack. The three papers are drawn; a photo of the visitor's own
-// works the same way and never leaves the page.
+// table, its corners are found, and one that is off is dragged into place under
+// a magnifier. Then the photo itself is pulled straight, evened out, and goes
+// on the stack. The three papers are drawn; a photo of the visitor's own works
+// the same way and never leaves the page.
 //
-// What to take: SCAN straightens any picture between four corners. `Corner`
-// is a handle for the finger and the keyboard, `createScanner` the steps.
+// What to take: SCAN straightens any picture between four corners. `Corner` is
+// a handle for the finger and the keyboard, `createScanner` the steps.
 import { announce, type AnimatedValue, cleanup, createAnimatedValue, Easing, Image, mount, Picker, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
 import { Button } from "nsh/base";
 

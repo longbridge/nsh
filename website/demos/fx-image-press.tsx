@@ -2,9 +2,9 @@
 //
 // A picture that is too big to send. It lies there as a soft block as thick as
 // its file is large, in front of a slot as high as the limit. Press it down
-// with a finger until it fits, then it goes through. Its surface shows what
-// the smaller file will look like. The compression and the sending are
-// simulated, and a picture of the visitor's own never leaves the page.
+// with a finger until it fits, then it goes through. Its surface shows what the
+// smaller file will look like. The compression and the sending are simulated,
+// and a picture of the visitor's own never leaves the page.
 //
 // What to take: `createSending` is the job and its limits. `Block` draws a
 // picture and a height, from animated values; the finger, the slider and the

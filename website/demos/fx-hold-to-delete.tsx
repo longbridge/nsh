@@ -1,4 +1,11 @@
 // Our own idea.
+//
+// Deleting without a dialog. While the button is held it fills, and on the project itself each thing that goes is
+// struck out in its turn, with what that means beside it; the one that stays says so. Everything is one native value,
+// so letting go plays it back from wherever it is. Only letting go of a full button deletes, and Undo takes its place.
+//
+// What to take: `HoldToDelete` is the button with its undo. `Plan` and `Row` show what goes while it fills, from the
+// same animated value.
 import {
   announce,
   cleanup,
@@ -18,11 +25,6 @@ import {
   windowSize,
 } from "nsh";
 import { Button } from "nsh/base";
-
-// Deleting without a dialog. While the button is held it fills, and on the project itself
-// each thing that goes is struck out in its turn, with what that means beside it; the one
-// that stays says so. Everything is one native value, so letting go plays it back from
-// wherever it is. Only letting go of a full button deletes, and Undo takes its place.
 
 const HOLD = 1100;
 /** Undo waits this long, and longer while it is pointed at. */

@@ -1,15 +1,19 @@
 // Recreated from Record crate you flip through by Mehdi · Motionary (@mehdi_made): https://kitesmotion.com/a/record-crate-you-flip-through-867777
-import { cleanup, createAnimatedValue, Easing, effect, mount, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+//
 // A wooden crate of records on a sunny floor. Drag to flick through them, tap
-// to pull one out: it rises from the row, comes forward and its disc slides out.
+// to pull one out: it rises from the row, comes forward and its disc slides
+// out.
 //
 // One shader draws the room by casting a ray per point against the crate's
 // boards, thirteen sleeves and the disc, and another toward the sun through a
 // window. Two animated values run it: how far the row is flicked (the finger
-// moves it directly) and a clock for the pull. No code runs per frame.
-// The shader's children are never seen: they are the words it prints on sleeves.
+// moves it directly) and a clock for the pull. No code runs per frame. The
+// shader's children are never seen: they are the words it prints on sleeves.
+//
+// What to take: ROOM draws everything and takes the words for the sleeves from
+// its children. `App` turns the drag and the keys into its two values.
+import { cleanup, createAnimatedValue, Easing, effect, mount, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 const STEP = 31; // points of dragging per record
 const PULL = 1.9; // seconds from the row to the disc's rest

@@ -1,7 +1,5 @@
 // Inspired by Frosted album case with a spinning disc by 渣渣的赛博宇宙 (@leppppp1): https://kitesmotion.com/a/frosted-album-case-with-a-spinning-disc-122642
-import { Canvas, type CanvasRenderingContext2D, createAnimatedValue, Easing, mount, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
-import { Button } from "nsh/base";
-
+//
 // Tickets kept in a frosted wallet. Its cover hides the seat and the code from
 // people nearby; lift it, with a tap or by its edge, and the ticket comes into
 // focus while the pass for the gate slides out below.
@@ -11,6 +9,11 @@ import { Button } from "nsh/base";
 // it. One animated value is the cover's edge, so the finger holds it directly
 // and it can be stopped or turned back at any moment. The shader's children are
 // never seen: they are the printed ticket, its pass and the words on the cover.
+//
+// What to take: SCENE draws the wallet from the cover's edge. `ticket`, `code`,
+// `pass` and `words` print what it holds, on canvases.
+import { Canvas, type CanvasRenderingContext2D, createAnimatedValue, Easing, mount, reduceMotion, setColorScheme, ShaderEffect, signal, Text, View, type ViewRef, windowSize } from "nsh";
+import { Button } from "nsh/base";
 
 type Event = {
   title: [string, string];

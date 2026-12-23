@@ -1,8 +1,5 @@
 // Inspired by Photo Shredder by Gabriel Obholz: https://memorabl.es/work/photo-shredder
-
-import { colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, mount, type PanEvent, reduceMotion, Scroll, ShaderEffect, signal, Text, untracked, View, windowSize } from "nsh";
-import { Button, Checkbox } from "nsh/base";
-
+//
 // Old papers that need not be kept any longer. Tick some and shred them, or
 // push the page itself into the slot and let go. It can be stopped by hand
 // while it runs, pulled out again, and put back for ten seconds after.
@@ -10,6 +7,11 @@ import { Button, Checkbox } from "nsh/base";
 // One number moves everything: `feed`, how far the page has come down. Above
 // the slot the page is whole, below it the shader hangs it in strips, so
 // running the number backwards closes every cut.
+//
+// What to take: `Papers` takes the papers as a prop. STRIPS cuts whatever is
+// its child, so `Page` can be any view.
+import { colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, mount, type PanEvent, reduceMotion, Scroll, ShaderEffect, signal, Text, untracked, View, windowSize } from "nsh";
+import { Button, Checkbox } from "nsh/base";
 
 type Paper = {
   id: string;

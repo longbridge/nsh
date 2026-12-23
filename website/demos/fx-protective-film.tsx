@@ -1,4 +1,13 @@
 // Inspired by Protective Film Button by ozkan: https://memorabl.es/work/protective-film-button
+//
+// A new card arrives in its protective film, and is activated by taking the
+// film off from its corner. The film is one sheet that bends round a roll: the
+// pointer holds the tab, and where the roll lies follows from that alone. A
+// shader finds, for each point, which layers of the sheet are over it. The card
+// and its texts are real.
+//
+// What to take: FILM bends a sheet round a roll wherever the pointer holds it.
+// In `App` the pull moves the tab, and past `LETS_GO` the film comes off.
 import {
   announce,
   computed,

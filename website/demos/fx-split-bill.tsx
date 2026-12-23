@@ -7,6 +7,9 @@
 // The money is whole cents throughout (`settle`): every division hands its odd cents out, so the parts and what is not
 // taken yet always add up to the total. The drag runs on animated values the finger writes; code only hears of it when
 // another person comes under the line.
+//
+// What to take: `settle` and `divide` for the money, `createBill` for who had what. `createSlip` is the drag of a line
+// to a person.
 import { announce, cleanup, createAnimatedValue, effect, keymap, mount, reduceMotion, Scroll, Shader, signal, Text, View, windowSize } from "nsh";
 import type { ViewRef } from "nsh";
 import { Button } from "nsh/base";

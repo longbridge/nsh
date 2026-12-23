@@ -1,11 +1,14 @@
 // Inspired by Dot matrix voice assistant by Kelvin: https://kitesmotion.com/a/dot-matrix-voice-assistant-009808
 //
-// A kitchen timer for busy hands. One field of dots is the whole display: the clock while nothing runs, hills of
-// sound while it listens, a spark along the bottom row while it thinks, a moving line while it talks; and the answer
-// stands up out of that line as the time that is left. The bottom row then runs down with the timer.
+// A kitchen timer for busy hands. One field of dots is the whole display: the clock while nothing runs, hills of sound
+// while it listens, a spark along the bottom row while it thinks, a moving line while it talks; and the answer stands
+// up out of that line as the time that is left. The bottom row then runs down with the timer.
 //
 // The voices are recorded samples: a level track and the times of the words. In an app, feed `level` from the
 // recognizer and from the speech you play, and give `answer` what was heard. The timers are real, and typing works.
+//
+// What to take: `createField` and DOTS are the display, `createTimers` and `answer` the timers and what they say.
+// `createSession` joins them.
 import { announce, cleanup, createAnimatedValue, effect, Image, keymap, mount, reduceMotion, Shader, signal, Text, untracked, View, windowSize } from "nsh";
 import type { AnimatedValue, ViewRef } from "nsh";
 import { Button, Input } from "nsh/base";

@@ -1,4 +1,11 @@
 // Inspired by Subway route timeline that expands each step by prosku.a: https://kitesmotion.com/a/subway-route-timeline-that-expands-each-step-275001
+//
+// Where a parcel is, drawn as the way it travels. Every stretch keeps its scans on the line even while it is folded, as
+// small ticks; opening it draws the ticks apart until each one stands beside its scan. The parcel sits on the line
+// where it is now, and a new scan moves it on.
+//
+// What to take: `createParcel` holds the journey, `layOut` says where all of it goes, and one layout animation moves
+// everything that changed place.
 import {
   announce,
   createAnimatedValue,
@@ -17,12 +24,6 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Button } from "nsh/base";
-
-// Where a parcel is, drawn as the way it travels. Every stretch keeps its scans on the
-// line even while it is folded, as small ticks; opening it draws the ticks apart until
-// each one stands beside its scan. The parcel sits on the line where it is now, and a
-// new scan moves it on. `createParcel` holds the journey, `layOut` says where all of it
-// goes, and one layout animation moves everything that changed place.
 
 // ---------------------------------------------------------------------------------
 // Data

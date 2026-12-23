@@ -1,5 +1,15 @@
-// Cutting a recording by striking out its words.
-
+// Our own idea.
+//
+// The transcript is the timeline. Draw across some words and let go: they are
+// struck out, their stretch of the sound folds away and the two sides close up.
+// A press on the fold, or on the struck words, brings them back. The sound
+// itself is simulated here: every word has a time, nothing is played.
+//
+// The bars are views with a transition on their place, so a new cut midway
+// starts from where they are. The words keep their places in the text.
+//
+// What to take: `Editor` takes the turns of a talk. `timeline` gives every word
+// its time; with a real recording, use the times that came with it.
 import { colorScheme, createAnimatedValue, Easing, type GestureResponderEvent, type KeyEvent, mount, reduceMotion, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button } from "nsh/base";
 
