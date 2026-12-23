@@ -593,12 +593,13 @@ final class TabBarComponent implements NshComponent {
         }
     }
 
+    /** The navigation bar at the window's bottom (px), by the window's root {@code insets}: without the keyboard. */
     private static int navigationInset(WindowInsets insets) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Insets nav = insets.getInsets(WindowInsets.Type.navigationBars());
             return nav.bottom;
         }
-        return insets.getSystemWindowInsetBottom();
+        return SafeInsets.navigationBar(insets.getSystemWindowInsetBottom(), insets.getStableInsetBottom());
     }
 
     /** The navigation bar and display cutout at the window's sides (px: left, right). */

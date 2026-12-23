@@ -859,6 +859,21 @@ impl Ctx {
         let mut pending = None;
         if focused {
             let editor = input.style_editor();
+            let secure = matches!(&*input.editor.borrow(), Editor::Line { secure: true, .. });
+            if secure
+                && crate::view::left_pressing(view.ns().mtm())
+                && let Some(editor) = &editor
+                && editor.string().length() > 0
+                && editor.window().is_some_and(|w| w.isVisible())
+            {
+                // `NSSecureTextView` keeps plaintext glyphs until `drawRect:`
+                // enables bullet substitution and invalidates glyphs. Running
+                // that draw before `mouseDown:` aligns the click's down and up
+                // hit-tests on bullets; `setWantsLayer(true)` ensures the
+                // window's initial secure focus enters `drawRect:`.
+                editor.setWantsLayer(true);
+                editor.display();
+            }
             pending = input.pending_selection.take();
             if let Some((start, end)) = pending {
                 input.editor.borrow().select(start, end);
