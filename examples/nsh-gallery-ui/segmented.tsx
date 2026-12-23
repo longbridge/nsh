@@ -56,7 +56,7 @@ export function Segmented<T extends string>(props: {
   // The size and `fill` are read once, as a control's shape is.
   const look = segmentedLook({ size: props.size, fill: props.fill });
   return (
-    <Tabs style={look.style} indicatorStyle={look.indicatorStyle}>
+    <Tabs class={look.class} style={look.style} indicatorClass={look.indicatorClass} indicatorStyle={look.indicatorStyle}>
       <Each of={props.options}>
         {(option) => (
           <Tab
