@@ -3,6 +3,7 @@
 import type { ViewStyle } from "nsh";
 import { platform } from "nsh";
 import { colors, finish, follow, motion, terminal, TERMINAL_COLUMN, TERMINAL_ROW } from "../theme";
+import { dropEasing } from "./press";
 import { knobTravel, type SwitchGeometry, switchGeometries, switchSlop } from "./switch-geometry";
 
 /** A switch's size on a touch screen; with a pointer both are 28 × 16. */
@@ -13,6 +14,8 @@ export interface SwitchLook {
   /** Mirrors the track right to left, so the knob rests at the start there. */
   readonly trackClass: string;
   readonly trackStyle: ViewStyle;
+  /** The knob held: a drop of water, wider toward the track's middle. */
+  readonly thumbClass: string;
   readonly thumbStyle: ViewStyle;
 }
 
@@ -48,6 +51,10 @@ export function switchLook(on: () => boolean, size: SwitchSize = "regular"): Swi
     // side) and travels right; right to left the whole track is mirrored, so
     // it rests at the start and springs toward the end in either direction.
     trackClass: "rtl:-scale-x-100",
+    // The scale is its own property, beside the travel's `transform`. It
+    // grows from the side the knob rests against, so it never leaves the
+    // track's end.
+    thumbClass: terminal ? "" : `${dropEasing} origin-left checked:origin-right active:scale-x-[1.42] active:scale-y-[1.12] active:opacity-85`,
     get trackStyle(): ViewStyle {
       return {
         width: g.width,

@@ -202,7 +202,7 @@ function runs(demos: DemoEntry[]): { title?: string; demos: DemoEntry[] }[] {
 /** A demo of the phone's index: its icon, its name and one line of what it shows. */
 function DemoRow(props: { demo: DemoEntry; first: boolean }) {
   return (
-    <Press onPress={() => nav.push({ name: "demo", demo: props.demo })} scale={0.98} accessibilityLabel={props.demo.name}>
+    <Press onPress={() => nav.push({ name: "demo", demo: props.demo })} accessibilityLabel={props.demo.name}>
       <View style={{ minHeight: 60, flexDirection: "row", alignItems: "center", gap: 14, paddingHorizontal: 16 }}>
         <If when={!props.first}>
           <View style={{ position: "absolute", top: 0, left: 60, right: 0, height: 1, backgroundColor: colors.line }} />
@@ -711,7 +711,7 @@ function ThemeSetting() {
           ...(terminal ? { paddingHorizontal: TERMINAL_COLUMN } : { width: 30 }),
           alignItems: "center",
           justifyContent: "center",
-          borderRadius: 6,
+          borderRadius: 10,
           borderCurve: "continuous",
           borderWidth: 1,
           borderColor: "transparent",

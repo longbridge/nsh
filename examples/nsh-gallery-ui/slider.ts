@@ -1,5 +1,6 @@
 import type { TextStyle, ViewStyle } from "nsh";
 import { platform } from "nsh";
+import { dropEasing } from "./look/press";
 import { alpha, colors, finish } from "./theme";
 
 /** Options of `sliderLook`. */
@@ -57,7 +58,8 @@ export function sliderLook(o: SliderLookOptions = {}) {
     // The keyboard's ring on the thumb that has the focus (`focus-visible:`:
     // not after a press or a drag). An outline, which the knob's shadow in
     // `thumbStyle` leaves alone.
-    thumbClass: `rounded-full ${fade} hover:brightness-105 active:brightness-95 focus-visible:outline-3 focus-visible:outline-ring/50 disabled:brightness-100`,
+    // Held, the thumb is a drop of water: larger, longer along the rail.
+    thumbClass: `rounded-full ${dropEasing} hover:brightness-105 ${vertical ? "active:scale-x-[1.15] active:scale-y-[1.45]" : "active:scale-x-[1.45] active:scale-y-[1.15]"} active:opacity-85 focus-visible:outline-3 focus-visible:outline-ring/50 disabled:brightness-100`,
     get thumbStyle(): ViewStyle {
       return { width: thumb, height: thumb, borderWidth: 1, ...finish.knob };
     },

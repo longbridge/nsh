@@ -679,7 +679,7 @@ function FlipCard() {
     backfaceVisibility: "hidden",
   } as const;
   return (
-    <Press onPress={flip} scale={0.98} accessibilityLabel="Flip the card">
+    <Press onPress={flip} accessibilityLabel="Flip the card">
       <View style={{ height: 132 }}>
         <View
           style={{

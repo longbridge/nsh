@@ -16,7 +16,9 @@ const t = isZh
       usage: '使用 Logo',
       usageLead: '采用 NSH 开发的应用，都可以自由使用 NSH 的品牌 Logo 进行宣传，以标识应用采用了 NSH。',
       logo: 'Logo',
-      logoLead: '一道完整的绿色玻璃拱，光从左上方照下来。浅色背景用黑珠，深色背景用白珠。1024×1024 透明底，四周留了边，做圆形头像也不会被裁到。大尺寸展示时优先使用。',
+      logoLead: '一道完整的绿色玻璃拱，光从左上方照下来。浅色背景用黑珠，深色背景用白珠。1024×1024，四周留了边，做圆形头像也不会被裁到。透明底用于排版，不透明版自带底色，方便直接贴图。',
+      clearGround: '透明',
+      opaque: '不透明',
       onDark: '深色背景',
       onLight: '浅色背景',
       colorsSet: '多色 Logo',
@@ -59,7 +61,9 @@ const t = isZh
       usage: 'Using the logo',
       usageLead: 'Any app built with NSH is free to use the NSH logo in its promotion, to show that it is built with NSH.',
       logo: 'Logo',
-      logoLead: 'One unbroken arch of green glass, lit from the upper left. The bead is black on light backgrounds and white on dark ones. 1024×1024 with a transparent ground and room for a round avatar crop: the first choice wherever the logo is shown large.',
+      logoLead: 'One unbroken arch of green glass, lit from the upper left. The bead is black on light backgrounds and white on dark ones. 1024×1024, with room for a round avatar crop. Use the transparent one in layouts, and the opaque one, on its own background, to paste as a picture.',
+      clearGround: 'Transparent',
+      opaque: 'Opaque',
       onDark: 'On dark',
       onLight: 'On light',
       colorsSet: 'Color set',
@@ -145,7 +149,10 @@ const ui = ['#ff5754', '#ffc724', '#33bfff', '#2b6eff', '#945efc'].map((hex, i) 
             <div class:list={['brand__tile', logo.cls]}><img class:list={[{ brand__render: set.type === 'png' }]} src={asset(`nsh-logo-${logo.file}.${set.type}`)} alt={`Native Shell: ${set.title}, ${logo.label}`} width={set.type === 'png' ? 1024 : 144} height={set.type === 'png' ? 1024 : 144} /></div>
             <figcaption>
               <span>{logo.label}</span>
-              <span class="brand__links"><Button variant="outline" size="xs" href={asset(`nsh-logo-${logo.file}.${set.type}`)} download>{set.type.toUpperCase()}</Button></span>
+              <span class="brand__links">
+                <Button variant="outline" size="xs" href={asset(`nsh-logo-${logo.file}.${set.type}`)} download>{set.type === 'png' ? t.clearGround : 'SVG'}</Button>
+                {set.type === 'png' && <Button variant="outline" size="xs" href={asset(`nsh-logo-${logo.file}-opaque.png`)} download>{t.opaque}</Button>}
+              </span>
             </figcaption>
           </figure>
         ))}
@@ -167,10 +174,15 @@ const ui = ['#ff5754', '#ffc724', '#33bfff', '#2b6eff', '#945efc'].map((hex, i) 
                 </a>
               ))}
             </div>
-            <figcaption>
+            <figcaption class="brand__caption">
               <span>{item.label}</span>
-              <span class="brand__links">
-                {item.grounds.map((ground) => <Button variant="outline" size="xs" href={asset(`nsh-${item.id}-on-${ground}.png`)} download>{ground === 'dark' ? t.dark : t.light}</Button>)}
+              <span class="brand__kinds">
+                {[{ end: '', label: t.clearGround }, { end: '-opaque', label: t.opaque }].map((kind) => (
+                  <span class="brand__links">
+                    <span>{kind.label}</span>
+                    {item.grounds.map((ground) => <Button variant="outline" size="xs" href={asset(`nsh-${item.id}-on-${ground}${kind.end}.png`)} download aria-label={`${item.label}, ${kind.label}, ${ground === 'dark' ? t.dark : t.light}`}>{ground === 'dark' ? t.dark : t.light}</Button>)}
+                  </span>
+                ))}
               </span>
             </figcaption>
           </figure>
@@ -323,7 +335,12 @@ const ui = ['#ff5754', '#ffc724', '#33bfff', '#2b6eff', '#945efc'].map((hex, i) 
     font-size: 0.875rem;
   }
 
-  .brand__links { display: flex; gap: 0.4rem; }
+  .brand__links { display: flex; align-items: center; justify-content: flex-end; gap: 0.4rem; }
+  /* A picture's two kinds, a line each, their buttons in columns. */
+  .brand .brand__caption { align-items: flex-start; }
+  .brand__caption > span:first-child { line-height: 1.75rem; }
+  .brand__kinds { display: grid; gap: 0.4rem; }
+  .brand__kinds .brand__links > span { margin-right: 0.2rem; font-size: 0.8125rem; }
 
   .brand__tile {
     display: grid;

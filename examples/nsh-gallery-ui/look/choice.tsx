@@ -6,7 +6,7 @@ import type { AnimatedValue, ViewStyle } from "nsh";
 import { reduceMotion, View } from "nsh";
 import { Icon } from "../icons";
 import { alpha, colors, finish, focusRing, follow, isDark, radius, terminal, TERMINAL_ROW, tints } from "../theme";
-import { pressSink } from "./press";
+import { pressFade } from "./press";
 import { controlSize } from "./surface";
 
 /** What a checkbox's box shows: a check, a dash (indeterminate) or nothing. */
@@ -48,11 +48,10 @@ export const choiceWell = (o?: { disabled?: boolean }): ViewStyle =>
 const centered = { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center" } as const;
 
 /**
- * The press feedback of a box or a ring: it sinks to 90% while its row is
- * pressed (the row is the `group`: give it `class="group"`), and eases back;
- * still with reduced motion.
+ * The press feedback of a box or a ring: it lightens while its row is
+ * pressed (the row is the `group`: give it `class="group"`), and eases back.
  */
-export const choiceSink = "transition-transform duration-150 ease-out group-active:scale-90 motion-reduce:transition-none";
+export const choiceFade = "transition-opacity duration-150 ease-out group-active:opacity-70 motion-reduce:transition-none";
 
 /** The props `checkboxLook` gives a `Checkbox`'s indicator. */
 export interface CheckboxLook {
@@ -70,7 +69,7 @@ export interface CheckboxLook {
 export function checkboxLook(o?: ChoiceOptions): CheckboxLook {
   const d = dims(o?.scale);
   return {
-    indicatorClass: choiceSink,
+    indicatorClass: choiceFade,
     get indicatorStyle(): ViewStyle {
       return {
         width: d.control,
@@ -144,7 +143,7 @@ export function CheckboxMark(props: { mark: CheckboxMarkKind } & ChoiceOptions) 
 
 /**
  * A radio's ring, among the `Radio`'s children (give the radio
- * `class="group"`, so the ring sinks with it): sunk like a field, citrus
+ * `class="group"`, so the ring lightens with it): sunk like a field, citrus
  * once checked, with a dot of the ink on the citrus growing in from half
  * its size; 16 points with a pointer, 22 on a touch screen.
  */
@@ -153,7 +152,7 @@ export function RadioRing(props: { on: boolean; scale?: number; disabled?: boole
   const on = follow(() => (props.on ? 1 : 0));
   return (
     <View
-      class={choiceSink}
+      class={choiceFade}
       style={{ width: d.control, height: d.height, borderRadius: d.control / 2, alignItems: "center", justifyContent: "center", borderWidth: 1, ...choiceWell({ disabled: props.disabled }) }}
     >
       <ChoiceLight on={on} radius={d.control / 2} />
@@ -198,11 +197,10 @@ export interface ChoiceTileLook {
  * `<Radio {...choiceTileLook(() => on())}>`, the ring or box in its corner;
  * `on` is read where the look is applied, so a spread follows it): raised
  * while off, its edge the faint text color under the pointer; edged in the
- * accent over its tint while on, the change faded. It sinks to 97% while
- * pressed, natively (`pressSink`). Cards share a row (`flex: 1`).
+ * accent over its tint while on, the change faded. It lightens while
+ * pressed, natively (`pressFade`). Cards share a row (`flex: 1`).
  */
 export function choiceTileLook(on: Live<boolean>, o?: ChoiceTileOptions): ChoiceTileLook {
-  const sink = pressSink(0.97);
   const lit = () => !!read(on);
   return {
     get style(): ViewStyle {
@@ -218,7 +216,7 @@ export function choiceTileLook(on: Live<boolean>, o?: ChoiceTileOptions): Choice
         borderColor: on ? colors.text : colors.border,
         backgroundColor: on ? alpha(colors.text, 0.08) : colors.inset,
         boxShadow: on ? "none" : finish.raised.boxShadow,
-        transitionProperty: "transform, border-color, background-color, box-shadow",
+        transitionProperty: "opacity, border-color, background-color, box-shadow",
         transitionDuration: reduceMotion() ? 0 : 150,
         transitionTimingFunction: "ease-out",
         ...(read(o?.style) ?? {}),
@@ -227,9 +225,7 @@ export function choiceTileLook(on: Live<boolean>, o?: ChoiceTileOptions): Choice
     get hoverStyle(): ViewStyle | undefined {
       return read(o?.disabled) || lit() ? undefined : { borderColor: colors.faint };
     },
-    get activeStyle(): ViewStyle {
-      return sink.activeStyle;
-    },
+    activeStyle: pressFade,
     get focusVisibleStyle(): ViewStyle {
       return focusRing();
     },

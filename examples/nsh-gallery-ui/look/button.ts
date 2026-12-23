@@ -75,7 +75,7 @@ const slop = (height: number) => (pointer || terminal ? undefined : Math.max(0, 
 
 /** The properties a button's states change, eased over 150 ms: a press only
  * shades a button, which keeps its size. */
-const transition = pressTransition("background-color, border-color, box-shadow, opacity");
+const transition = pressTransition("background-color, border-color, box-shadow");
 
 const read = <T,>(v: Live<T> | undefined): T | undefined => (typeof v === "function" ? (v as () => T)() : v);
 
@@ -103,7 +103,7 @@ function rest(kind: ButtonKind, selected: boolean, disabled = false): ViewStyle 
  * pointer, 40 on a touch screen (`small` 24 / 36, `large` 34 / 48), a hit
  * slop making a touch target 44 points. Under the pointer a raised button
  * lightens, a ghost gets a whisper of the text color, a filled one a touch
- * of transparency; pressed it sinks to 97% (none with reduced motion) and
+ * of transparency; pressed it keeps its size and
  * shades (a raised button's inner shade, a filled one dims). Keyboard
  * focus: `focusRing()`. Disabled: half opacity, no hover or press (a filled one on the raised fill, its label muted). Pair it with
  * `buttonLabel` for the label and `buttonGlyph` for an icon.
@@ -201,8 +201,8 @@ export interface IconButtonLookOptions {
  * An icon-only button's props (spread them on a `Button` or a `View` with
  * `onPress`): a square of 28 points with a pointer, 40 on a touch screen
  * (a hit slop making 44), `radius.control`. A ghost by default, raised as
- * `secondary`; `on` takes a neutral fill. Pressed it sinks to 90% (none
- * with reduced motion). The terminal sizes it to its label.
+ * `secondary`; `on` takes a neutral fill. Pressed it takes its shade at the
+ * same size. The terminal sizes it to its label.
  */
 export function iconButtonLook(o: IconButtonLookOptions = {}) {
   const side = pointer ? 28 : 40;
@@ -253,7 +253,7 @@ export function iconButtonGlyph(o: IconButtonLookOptions = {}) {
  * A round icon button's props (a composer's send, a player's play):
  * `primary` the citrus fill, `secondary` raised; `size` across (28 with a
  * pointer, 40 on a touch screen, a hit slop making 44). Under the pointer
- * it lightens; pressed it sinks to 92% (none with reduced motion).
+ * it lightens; pressed it takes its shade at the same size.
  */
 export function roundButtonLook(variant: "primary" | "secondary" = "primary", o: { size?: number; disabled?: Live<boolean | undefined> } = {}) {
   const side = o.size ?? (pointer ? 28 : 40);

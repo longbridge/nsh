@@ -627,6 +627,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
           {...listRow({ first: props.first, disabled: () => props.disabled, style: { flexDirection: "row-reverse" } })}
           trackClass={look.trackClass}
           trackStyle={look.trackStyle}
+          thumbClass={look.thumbClass}
           thumbStyle={look.thumbStyle}
         >
           <RowDivider show={!props.first} />
@@ -701,6 +702,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
           trackClass={look.trackClass}
           // Level with the icon's circle (32 high under the tile's 14 of padding).
           trackStyle={{ ...look.trackStyle, position: "absolute", top: cornerTop(14 + 16, look.trackStyle.height as number, 12), end: 12 }}
+          thumbClass={look.thumbClass}
           thumbStyle={look.thumbStyle}
         >
           <View style={{ width: 32, height: 32, marginBottom: 8, borderRadius: 16, alignItems: "center", justifyContent: "center", borderWidth: 1, ...choiceWell(), transform: [{ scale: pop }] }}>
@@ -1120,7 +1122,9 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
             on the selected tab and springs to the next one natively (gpui-kit's `spring_move`). */}
         <Tabs
           onLayout={({ bounds }) => sized.room.set(bounds.size.width)}
+          class={look.class}
           style={look.style}
+          indicatorClass={look.indicatorClass}
           indicatorStyle={look.indicatorStyle}
         >
           <Each of={SECTIONS}>
@@ -2348,6 +2352,7 @@ export function Controls(props: { show: Control; firsts?: Control[] }) {
                   {...listRow({ start: size.gap, style: { flexDirection: "row-reverse" } })}
                   trackClass={look.trackClass}
           trackStyle={look.trackStyle}
+                  thumbClass={look.thumbClass}
                   thumbStyle={look.thumbStyle}
                 >
                   <RowDivider show />

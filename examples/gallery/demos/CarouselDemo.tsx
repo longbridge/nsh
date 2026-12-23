@@ -387,7 +387,6 @@ export function CarouselDemo() {
                 playing.set(!playing());
                 last.set(`Banners: ${playing() ? "playing" : "paused"}`);
               }}
-              scale={0.92}
               style={raised.style}
               hoverStyle={raised.hoverStyle}
             >
