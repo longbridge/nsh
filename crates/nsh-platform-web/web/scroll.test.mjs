@@ -440,15 +440,13 @@ test('a pinned horizontal bar stays inside the viewport right to left', () => {
   el.clientWidth = 300;
   p.op_scs(['scs', 0, 1000, 200]);
   p.op_sticky(['sticky', 0, [[1, 0, 0, 1]]]);
-  let track = cell(1).parentNode.parentNode;
-  assert.deepEqual([track.style.left, track.style.width], ['-4096px', '5096px']);
-  p.op_dir(['dir', true]);
-  track = cell(1).parentNode.parentNode;
-  assert.equal(track.parentNode, el);
-  assert.equal(track._anchor.style.marginRight, 'auto');
-  assert.deepEqual([track.style.left, track.style.width], ['-700px', '5096px']);
-  p.op_dir(['dir', false]);
-  assert.deepEqual([track.style.left, track.style.width], ['-4096px', '5096px']);
+  // Offsets count from the left either way: so does the track.
+  for (const rtl of [false, true]) {
+    p.op_dir(['dir', rtl]);
+    const track = cell(1).parentNode.parentNode;
+    assert.equal(track.parentNode, el);
+    assert.deepEqual([track.style.left, track.style.width], ['-4096px', '5096px']);
+  }
 });
 
 test('ordering a selectable scroll view skips its pinned bar', () => {
@@ -584,26 +582,23 @@ test('fading edges follow a resize, a pull and the browser', () => {
 });
 
 test('a horizontal view fades its left and right, right to left too', () => {
-  const { p, el } = faded(true);
-  p.root = { dir: 'ltr' };
-  p.op_sbh(['sbh', 0, behavior([10, 10])]);
-  const layer = el._layer;
-  // Left to right: at 0, the right fades.
-  assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,1\) 1300px, .* rgba\(0,0,0,0\) 1600px\)$/);
-  assert.equal(layer.style.maskPosition, `-1300px -400px`);
-  // Right to left the content runs left from 0: at 0 it is at its right
-  // end, and the left fades.
-  p.root.dir = 'rtl';
-  p.op_sbh(['sbh', 0, behavior([10, 10])]);
-  assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,0\) 1300px, .* rgba\(0,0,0,1\) 1600px\)$/);
-  p.wasm = { nsh_scroll: () => undefined };
-  el.scrollLeft = -700;
-  el.scrollTop = 0;
-  p.scrolled(el);
-  assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,1\) 1300px, .* rgba\(0,0,0,0\) 1600px\)$/);
-  assert.equal(layer.style.maskPosition, `${-700 - 1300}px -400px`);
-  // Its box reaches back only to the content's start, which scrolls.
-  assert.deepEqual([layer.style.left, layer.style.width], ['-700px', '1300px']);
+  // The offset counts from the left in both.
+  for (const dir of ['ltr', 'rtl']) {
+    const { p, el } = faded(true);
+    p.root = { dir };
+    p.op_sbh(['sbh', 0, behavior([10, 10])]);
+    const layer = el._layer;
+    // At 0, the right fades.
+    assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,1\) 1300px, .* rgba\(0,0,0,0\) 1600px\)$/);
+    assert.equal(layer.style.maskPosition, `-1300px -400px`);
+    // At the right end, the left.
+    p.wasm = { nsh_scroll: () => undefined };
+    el.scrollLeft = 700;
+    el.scrollTop = 0;
+    p.scrolled(el);
+    assert.match(layer.style.maskImage, /^linear-gradient\(to right, rgba\(0,0,0,0\) 1300px, .* rgba\(0,0,0,1\) 1600px\)$/);
+    assert.equal(layer.style.maskPosition, `${700 - 1300}px -400px`);
+  }
 });
 
 // Wheel and key glides (`scrollSmoothly`): their animation frames run one

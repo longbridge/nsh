@@ -940,6 +940,10 @@ browsers' touches into what phones report:
   nothing: the pointer pressed as it went up. Return and Space on a focused control make no click: `keyDown` prevents
   the browser's own activation. A disabled or inert view, a field and a link clicked with a modifier key take no press
   from a click, as from a pointer.
+- **Right to left**, `op_dir` sets `dir` on the root, which its content inherits, but `.nsh-scroll` and `.nsh-track`
+  stay `direction: ltr`: the core gives frames and offsets from the left in either direction, while a browser scrolls a
+  right-to-left box from its right end to negative offsets, and what lies past its right edge is out of reach. What is
+  in them has the root's direction again.
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while
