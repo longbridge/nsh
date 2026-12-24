@@ -2075,6 +2075,14 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .num(*end)
                 .end();
         }
+        Command::SetSelectionAt(at) => {
+            out.item("cmd")
+                .num(id)
+                .str("setSelectionAt")
+                .num(at.x.0)
+                .num(at.y.0)
+                .end();
+        }
         Command::InsertText(text) => {
             out.item("cmd").num(id).str("insertText").str(text).end();
         }

@@ -3913,6 +3913,12 @@ final class Mounter {
                 // `Command::FocusInPlace`: the pointer's focus.
                 focusInPlace(id, v);
                 break;
+            case 76: {
+                // `Command::SetSelectionAt`: a press a component passed on to the input.
+                float x = b.getFloat(), y = b.getFloat();
+                if (v instanceof InputBox) ((InputBox) v).placeCaret(x * density, y * density);
+                break;
+            }
             case 73:
                 // `Command::PerfMonitor`: the app turns the performance monitor on or off (`setFpsEnabled`).
                 host.setMeasuring(b.getInt() != 0);
