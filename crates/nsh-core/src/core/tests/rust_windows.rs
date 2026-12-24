@@ -2650,22 +2650,6 @@ fn a_dialog_passes_over_a_disabled_auto_focus_field() {
     }
 }
 
-thread_local! {
-    static DISABLED_FIELD: Cell<Option<crate::element::ElementRef>> = const { Cell::new(None) };
-}
-
-/// A dialog whose first field is disabled, before an enabled button.
-#[component]
-fn DisabledFieldDialog() -> impl IntoElement {
-    let field = element_ref();
-    DISABLED_FIELD.with(|f| f.set(Some(field)));
-    view().child(
-        modal()
-            .child(input().element_ref(&field).disabled(true))
-            .child(view().on_press(|| {}).child(text("ok"))),
-    )
-}
-
 /// The app's `focus()` of a disabled field goes nowhere, so the dialog's
 /// first control takes the focus as if it had not asked.
 #[test]
@@ -2676,14 +2660,32 @@ fn a_dialog_passes_over_a_disabled_field_the_app_focuses() {
         ..Default::default()
     });
     c.set_viewport(size(px(800.0), px(600.0)));
-    c.mount_root(&Root::of::<DisabledFieldDialog>());
-    {
-        let _entered = c.components.runtime.enter();
-        DISABLED_FIELD.with(Cell::get).unwrap().focus();
+    // A dialog (2) with a disabled field (3) before another (4).
+    for (id, parent, tag) in [
+        (2, ROOT_ID, Tag::Modal),
+        (3, 2, Tag::Input),
+        (4, 2, Tag::Input),
+    ] {
+        c.apply(Op::Create { id, tag }).unwrap();
+        c.apply(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        })
+        .unwrap();
     }
+    c.apply(Op::SetProp {
+        id: 3,
+        prop: crate::ops::Prop::Native(crate::NativeProp::Disabled(true)),
+    })
+    .unwrap();
+    c.apply(Op::Command {
+        id: 3,
+        command: Command::Focus,
+    })
+    .unwrap();
     let batch = c.commit().unwrap();
-    let ok = text_parent(&batch, "ok").expect("the ok button");
-    assert_eq!(focus_commands(&batch), [ok]);
+    assert_eq!(focus_commands(&batch), [4]);
 }
 
 #[test]
