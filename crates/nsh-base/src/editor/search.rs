@@ -62,8 +62,8 @@ struct Pattern {
     line_local: bool,
 }
 
-/// The matches last found, sorted (all of them: a search in the selection
-/// keeps those in its scope afterwards), and what they were found for and in.
+/// The matches last found, sorted, and what they were found for and in (the
+/// whole text, or the normalized scope of a search in the selection).
 #[derive(Default)]
 struct Found {
     key: Option<Key>,
@@ -80,17 +80,20 @@ struct Found {
 struct Key {
     query: Query,
     whole_word: bool,
+    scope: Option<Vec<Range<usize>>>,
     limit: usize,
 }
 
-/// Every match of `search` (at most `limit`), sorted; Err with the regex
-/// error for an invalid regular expression. An empty query finds nothing. A
-/// regular expression may match empty ranges (`^` finds every line's start,
-/// so a replacement can prefix lines), never two at one offset.
+/// Every match of `search` (at most `limit`) in `scope` (or the whole text
+/// when `None`), sorted; Err with the regex error for an invalid regular
+/// expression. An empty query finds nothing. A regular expression may match
+/// empty ranges (`^` finds every line's start, so a replacement can prefix
+/// lines), never two at one offset.
 pub(crate) fn find_all<'a>(
     buffer: &Buffer,
     search: &EditorSearch,
     compiled: &'a mut Compiled,
+    scope: Option<&[Range<usize>]>,
     limit: usize,
 ) -> Result<&'a [Range<usize>], String> {
     let Compiled { regex, found } = compiled;
@@ -100,6 +103,7 @@ pub(crate) fn find_all<'a>(
     let key = Key {
         query: query_of(search),
         whole_word: search.whole_word,
+        scope: scope.map(|ranges| normalize_scope(ranges, buffer.len())),
         limit,
     };
     found.update(pattern, buffer, key);
@@ -129,7 +133,7 @@ pub(crate) fn replacement(
     let Ok(Some(pattern)) = regex_for(&mut compiled.regex, search) else {
         return with.to_owned();
     };
-    expand(pattern, buffer.rope(), range.start, with)
+    expand(pattern, buffer.rope(), range, with)
 }
 
 /// What replacing each of `matches` (found by `search`) with `with` does:
@@ -149,7 +153,7 @@ pub(crate) fn replace_all(
         .iter()
         .map(|range| {
             let replaced = match &mut regex {
-                Some(pattern) => expand(pattern, buffer.rope(), range.start, with),
+                Some(pattern) => expand(pattern, buffer.rope(), range.clone(), with),
                 None => with.to_owned(),
             };
             (range.clone(), replaced)
@@ -181,25 +185,34 @@ pub(crate) fn previous_match(matches: &[Range<usize>], offset: usize) -> Option<
     })
 }
 
-/// The matches that lie inside one of `scope`'s ranges (a search in the
-/// selection): both kinds sorted, as [`find_all`] returns matches.
-pub(crate) fn within<'a>(
-    matches: &[Range<usize>],
-    scope: impl IntoIterator<Item = &'a Range<usize>>,
-) -> Vec<Range<usize>> {
-    let mut scope: Vec<&Range<usize>> = scope.into_iter().collect();
-    crate::sort::sort_by_key(&mut scope, |r| (r.start, r.end));
-    matches
+/// Sorts and clamps `scope`'s ranges to `len`, merging duplicates, strictly
+/// overlapping ranges, and empty ranges touching or inside another range.
+/// Non-empty touching ranges (`a..b`, `b..c`) stay separate so matches cannot
+/// cross between adjacent selections.
+fn normalize_scope(scope: &[Range<usize>], len: usize) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = scope
         .iter()
-        .filter(|m| {
-            // The last scope starting at or before the match is the only one
-            // that can hold it, unless scopes overlap: check those before it
-            // that still reach the match's end.
-            let index = scope.partition_point(|r| r.start <= m.start);
-            scope[..index].iter().rev().any(|r| m.end <= r.end)
+        .map(|r| {
+            let start = r.start.min(len);
+            let end = r.end.min(len);
+            start.min(end)..start.max(end)
         })
-        .cloned()
-        .collect()
+        .collect();
+    crate::sort::sort_by_key(&mut ranges, |r| (r.start, r.end));
+    let mut out: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = out.last_mut() {
+            if range.end <= last.end {
+                continue;
+            }
+            if range.start < last.end || last.start == range.start {
+                last.end = range.end;
+                continue;
+            }
+        }
+        out.push(range);
+    }
+    out
 }
 
 /// What `search`'s regex is compiled from.
@@ -320,20 +333,31 @@ impl Found {
         // A buffer's version counts its change lists, and its last line
         // span covers the last one.
         let edited = same
+            && key.scope.is_none()
             && pattern.line_local
             && self.version + 1 == version
             && self.edited(pattern, buffer, key.whole_word, key.limit);
         if !edited {
             self.ranges.clear();
-            self.complete = scan(
-                pattern,
-                buffer.rope(),
-                key.whole_word,
-                0,
-                buffer.len(),
-                key.limit,
-                &mut self.ranges,
-            );
+            self.complete = match &key.scope {
+                Some(scope) => scan_scope(
+                    pattern,
+                    buffer.rope(),
+                    key.whole_word,
+                    scope,
+                    key.limit,
+                    &mut self.ranges,
+                ),
+                None => scan(
+                    pattern,
+                    buffer.rope(),
+                    key.whole_word,
+                    0,
+                    buffer.len(),
+                    key.limit,
+                    &mut self.ranges,
+                ),
+            };
         }
         self.key = Some(key);
         self.version = version;
@@ -398,6 +422,33 @@ impl Found {
     }
 }
 
+/// Appends to `found` the matches of `pattern` in `rope` inside each range of
+/// the normalized `scope`, stopping once `found` holds `limit`. Whether it
+/// finished every range rather than stopping at the limit.
+fn scan_scope(
+    pattern: &mut Pattern,
+    rope: &Rope,
+    whole_word: bool,
+    scope: &[Range<usize>],
+    limit: usize,
+    found: &mut Vec<Range<usize>>,
+) -> bool {
+    for range in scope {
+        if !scan(
+            pattern,
+            rope,
+            whole_word,
+            range.start,
+            range.end,
+            limit,
+            found,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Appends to `found` the matches of `pattern` in `rope` that start in
 /// `at..=end`, until `found` holds `limit`; the last match in `found` is the one
 /// before them. Whether it got to `end` rather than to the limit.
@@ -457,17 +508,19 @@ fn input_at(rope: &Rope, at: usize, end: usize) -> Input<RopeyCursor<'_>> {
     Input::new(RopeyCursor::at(rope.slice(..), at)).range(at..end)
 }
 
-/// `with` expanded with the captures of the match of `pattern` at `start` in
+/// `with` expanded with the captures of the match of `pattern` over `range` in
 /// `rope` (as `regex` expands them); `with` as written when the regex no
 /// longer matches there.
-fn expand(pattern: &mut Pattern, rope: &Rope, start: usize, with: &str) -> String {
+fn expand(pattern: &mut Pattern, rope: &Rope, range: Range<usize>, with: &str) -> String {
     let Pattern {
         regex,
         cache,
         captures,
         ..
     } = pattern;
-    let mut input = Input::new(RopeyCursor::at(rope.slice(..), start)).range(start..);
+    // Bound the match to `range` while keeping the full rope as the haystack so
+    // look-arounds still see surrounding text without capturing past the scope.
+    let mut input = Input::new(RopeyCursor::at(rope.slice(..), range.start)).range(range);
     input.set_anchored(Anchored::Yes);
     regex.search_captures_with(cache, &mut input, captures);
     if !captures.is_match() {
@@ -546,6 +599,7 @@ mod tests {
             &Buffer::new(text),
             search,
             &mut Compiled::default(),
+            None,
             usize::MAX,
         )
         .unwrap()
@@ -693,7 +747,8 @@ mod tests {
         assert_eq!(found("a1 b22\nc333", &digits), vec!["1", "22", "333"]);
         let mut bad = search("(a");
         bad.regex = true;
-        let error = find_all(&Buffer::new("a"), &bad, &mut Compiled::default(), 10).unwrap_err();
+        let error =
+            find_all(&Buffer::new("a"), &bad, &mut Compiled::default(), None, 10).unwrap_err();
         // The error reads as `regex`'s.
         let pattern = String::from("(a");
         assert_eq!(error, regex::Regex::new(&pattern).unwrap_err().to_string());
@@ -727,6 +782,7 @@ mod tests {
                 &Buffer::new("aaaa"),
                 &search("a"),
                 &mut Compiled::default(),
+                None,
                 2
             )
             .unwrap()
@@ -744,7 +800,7 @@ mod tests {
         let buffer = Buffer::new("let a = 1;\nlet bb = 22;");
         let mut assign = search(r"let (?P<name>\w+) = (\d+)");
         assign.regex = true;
-        let matches = find_all(&buffer, &assign, &mut Compiled::default(), 10)
+        let matches = find_all(&buffer, &assign, &mut Compiled::default(), None, 10)
             .unwrap()
             .to_vec();
         assert_eq!(matches.len(), 2);
@@ -781,7 +837,7 @@ mod tests {
         let buffer = Buffer::new("xfoo\nfoo bar");
         let mut start = search("^(foo)");
         start.regex = true;
-        let matches = find_all(&buffer, &start, &mut Compiled::default(), 10)
+        let matches = find_all(&buffer, &start, &mut Compiled::default(), None, 10)
             .unwrap()
             .to_vec();
         assert_eq!(matches, vec![5..8]);
@@ -796,7 +852,7 @@ mod tests {
         );
         let mut prefix = search("^");
         prefix.regex = true;
-        let lines = find_all(&buffer, &prefix, &mut Compiled::default(), 10)
+        let lines = find_all(&buffer, &prefix, &mut Compiled::default(), None, 10)
             .unwrap()
             .to_vec();
         let edits = replace_all(&buffer, &lines, &prefix, &mut Compiled::default(), "// ");
@@ -822,11 +878,151 @@ mod tests {
     }
 
     #[test]
-    fn matches_within_a_scope() {
-        let matches = vec![0..2, 3..5, 6..8, 9..9, 10..12];
-        let scope = [9..12, 2..6];
-        assert_eq!(within(&matches, &scope), vec![3..5, 9..9, 10..12]);
-        assert_eq!(within(&matches, &[]), Vec::<Range<usize>>::new());
+    fn scoped_search_normalizes_scopes_and_applies_limit_inside_them() {
+        // Unsorted, duplicate, nested, overlapping, and touching scopes.
+        assert_eq!(
+            normalize_scope(
+                &[
+                    9..12,
+                    2..6,
+                    3..5,
+                    4..7,
+                    7..9,
+                    2..2,
+                    7..7,
+                    9..9,
+                    12..12,
+                    10..20
+                ],
+                15
+            ),
+            vec![2..7, 7..9, 9..15]
+        );
+        assert_eq!(
+            normalize_scope(&[Range { start: 5, end: 2 }, 2..2], 10),
+            vec![2..5]
+        );
+
+        // Touching non-empty scopes do not match across their seam or duplicate
+        // zero-length matches at the seam.
+        let buffer = Buffer::new("abcd");
+        let seam = [0..2, 2..4];
+        assert!(
+            find_all(
+                &buffer,
+                &search("bc"),
+                &mut Compiled::default(),
+                Some(&seam),
+                10
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let mut empty = search("x*");
+        empty.regex = true;
+        assert_eq!(
+            find_all(&buffer, &empty, &mut Compiled::default(), Some(&seam), 10)
+                .unwrap()
+                .to_vec(),
+            vec![0..0, 1..1, 2..2, 3..3, 4..4]
+        );
+        assert!(
+            find_all(
+                &buffer,
+                &search("a"),
+                &mut Compiled::default(),
+                Some(&[]),
+                10
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // The limit applies within the scope, not to earlier buffer matches.
+        let text = "x\n".repeat(12);
+        let buffer = Buffer::new(&text);
+        let scope_range = 18..text.len();
+        let mut compiled = Compiled::default();
+        let found = find_all(
+            &buffer,
+            &search("x"),
+            &mut compiled,
+            Some(std::slice::from_ref(&scope_range)),
+            5,
+        )
+        .unwrap()
+        .to_vec();
+        assert_eq!(found, vec![18..19, 20..21, 22..23]);
+        assert!(compiled.complete());
+
+        let wide_range = 10..text.len();
+        let mut capped = Compiled::default();
+        let found = find_all(
+            &buffer,
+            &search("x"),
+            &mut capped,
+            Some(std::slice::from_ref(&wide_range)),
+            5,
+        )
+        .unwrap()
+        .to_vec();
+        assert_eq!(found.len(), 5);
+        assert!(found.iter().all(|r| r.start >= 10));
+        assert!(!capped.complete());
+    }
+
+    #[test]
+    fn scoped_search_sees_surrounding_text_and_bounds_captures() {
+        let find_in = |buffer: &Buffer, options: &EditorSearch, range: Range<usize>| {
+            find_all(
+                buffer,
+                options,
+                &mut Compiled::default(),
+                Some(std::slice::from_ref(&range)),
+                10,
+            )
+            .unwrap()
+            .to_vec()
+        };
+        // Whole-word, `\b`, `^`, and `$` still see surrounding text outside the scope.
+        let buffer = Buffer::new("foobar\nfoo bar");
+        let mut word = search("foo");
+        word.whole_word = true;
+        assert!(find_in(&buffer, &word, 0..3).is_empty());
+        assert_eq!(find_in(&buffer, &word, 7..10), vec![7..10]);
+        let mut bounded = search(r"\bfoo\b");
+        bounded.regex = true;
+        assert!(find_in(&buffer, &bounded, 0..3).is_empty());
+        assert_eq!(find_in(&buffer, &bounded, 7..10), vec![7..10]);
+        let mut start = search("^foo");
+        start.regex = true;
+        assert_eq!(find_in(&buffer, &start, 7..10), vec![7..10]);
+        assert!(find_in(&buffer, &start, 11..14).is_empty());
+        let mut end = search("bar$");
+        end.regex = true;
+        assert_eq!(find_in(&buffer, &end, 3..6), vec![3..6]);
+        assert!(find_in(&buffer, &end, 1..4).is_empty());
+
+        // Replacement expansion does not capture past the matched range end.
+        let line = Buffer::new("foo bar");
+        let mut greedy = search("(foo.*)");
+        greedy.regex = true;
+        let matches = find_in(&line, &greedy, 0..3);
+        assert_eq!(matches, vec![0..3]);
+        assert_eq!(
+            replacement(
+                &line,
+                matches[0].clone(),
+                &greedy,
+                &mut Compiled::default(),
+                "[$1]"
+            ),
+            "[foo]"
+        );
+        assert_eq!(
+            replace_all(&line, &matches, &greedy, &mut Compiled::default(), "[$1]"),
+            vec![(0..3, "[foo]".to_owned())]
+        );
     }
 
     #[test]
@@ -894,7 +1090,7 @@ mod tests {
             options.whole_word = whole_word;
             for limit in [usize::MAX, 7] {
                 let expected = string_matches(&string_regex(&options), &text, whole_word, limit);
-                let found = find_all(&buffer, &options, &mut Compiled::default(), limit)
+                let found = find_all(&buffer, &options, &mut Compiled::default(), None, limit)
                     .unwrap()
                     .to_vec();
                 assert_eq!(
@@ -951,7 +1147,7 @@ mod tests {
                     options.whole_word = whole_word;
                     let mut buffer = Buffer::new(text);
                     let mut compiled = Compiled::default();
-                    find_all(&buffer, &options, &mut compiled, limit).unwrap();
+                    find_all(&buffer, &options, &mut compiled, None, limit).unwrap();
                     for _ in 0..30 {
                         match random(8) {
                             0 => {
@@ -977,12 +1173,13 @@ mod tests {
                                 buffer.edit(edits, &caret, &caret, EditKind::Other);
                             }
                         }
-                        let kept = find_all(&buffer, &options, &mut compiled, limit)
+                        let kept = find_all(&buffer, &options, &mut compiled, None, limit)
                             .unwrap()
                             .to_vec();
-                        let again = find_all(&buffer, &options, &mut Compiled::default(), limit)
-                            .unwrap()
-                            .to_vec();
+                        let again =
+                            find_all(&buffer, &options, &mut Compiled::default(), None, limit)
+                                .unwrap()
+                                .to_vec();
                         assert_eq!(
                             kept,
                             again,
@@ -1045,9 +1242,15 @@ mod tests {
                 string_matches(&string, &buffer.text(), whole_word, MATCH_LIMIT).len()
             });
             time(&format!("{what}: rope, find"), &mut || {
-                find_all(&buffer, &options, &mut Compiled::default(), MATCH_LIMIT)
-                    .unwrap()
-                    .len()
+                find_all(
+                    &buffer,
+                    &options,
+                    &mut Compiled::default(),
+                    None,
+                    MATCH_LIMIT,
+                )
+                .unwrap()
+                .len()
             });
             let middle = buffer.len() / 2;
             let caret = Selections::single(Selection::caret(middle));
@@ -1061,7 +1264,7 @@ mod tests {
                 string_matches(&string, &buffer.text(), whole_word, MATCH_LIMIT).len()
             });
             let mut compiled = Compiled::default();
-            find_all(&buffer, &options, &mut compiled, MATCH_LIMIT).unwrap();
+            find_all(&buffer, &options, &mut compiled, None, MATCH_LIMIT).unwrap();
             time(&format!("{what}: rope, type and find"), &mut || {
                 buffer.edit(
                     vec![(middle..middle, "x".to_owned())],
@@ -1069,7 +1272,7 @@ mod tests {
                     &caret,
                     EditKind::Typing,
                 );
-                find_all(&buffer, &options, &mut compiled, MATCH_LIMIT)
+                find_all(&buffer, &options, &mut compiled, None, MATCH_LIMIT)
                     .unwrap()
                     .len()
             });

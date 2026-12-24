@@ -396,8 +396,10 @@ alone: a look-around (`^`, `$`, `\b`, `\A`, `\z`) sees one char past either end,
 which an edit of other lines leaves as it was. The matches before the lines stay, those after them move by the edit's
 length, and when the limit had cut the matches off and fewer are left, the search goes on from the last one
 (`search::Found::edited`). A search that can match a line break, a new query, and an edit of a text the matches were
-not found in just before search the whole text again. The matches are kept before `inSelection` keeps those in its
-scope, so a change of the scope alone searches nothing.
+not found in just before search the whole text again. With `inSelection`, `search::find_all` scans only the
+normalized scope ranges so the 10 000-match limit applies inside the selection (and `replaceAll` rescans only that
+scope without the limit when the scoped search hit the cap); unscoped searches still cache whole-buffer matches and
+incrementally rescan changed lines for line-local queries.
 
 ### Diagnostics and decorations
 
