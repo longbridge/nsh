@@ -45,6 +45,21 @@ pub(super) fn sweep_at_start() {
     }
 }
 
+/// The name of a session's directory.
+fn session_name(hash: u64) -> String {
+    format!("{hash:016x}")
+}
+
+/// Whether `lock` is named as a session's lock. [`root`] is in the app's
+/// cache directory, where the app may keep folders and locks of its own.
+fn is_session_lock(lock: &Path) -> bool {
+    lock.extension().is_some_and(|e| e == LOCK)
+        && lock
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| u64::from_str_radix(s, 16).is_ok_and(|hash| session_name(hash) == s))
+}
+
 /// Removes the sessions of `root` that no live core holds.
 pub(super) fn sweep(root: &Path) {
     if !is_own_dir(root) {
@@ -55,9 +70,7 @@ pub(super) fn sweep(root: &Path) {
     };
     for entry in entries.flatten() {
         let lock = entry.path();
-        if lock.extension().is_none_or(|e| e != LOCK)
-            || !entry.file_type().is_ok_and(|t| t.is_file())
-        {
+        if !is_session_lock(&lock) || !entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
         let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock) else {
@@ -210,7 +223,7 @@ impl Session {
         }
         let random = RandomState::new();
         for attempt in 0..8u32 {
-            let name = format!("{:016x}", random.hash_one((std::process::id(), attempt)));
+            let name = session_name(random.hash_one((std::process::id(), attempt)));
             let path = self.root.join(name);
             let lock_path = path.with_extension(LOCK);
             let lock = OpenOptions::new()
