@@ -1,6 +1,7 @@
 //! Asset imports (`import icon from "./icon.svg"`) as the bundler gives
 //! them (`nsh-bundler`'s `plugin.rs`): an image is an `ImageAsset` (its
-//! `asset:/` URL and size in points), audio and video their URL.
+//! `asset:/` URL and size in points), audio and video their URL, a font
+//! its family name (the engine loads it, `App::take_fonts`).
 //!
 //! Temporary (`docs/nsh-integration.md`): no density siblings (`scales`),
 //! no `?url` imports, and the URL is the file's path from the app's root
@@ -10,6 +11,7 @@ use std::path::Path;
 
 const IMAGES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "heic", "svg"];
 const MEDIA: &[&str] = &["wav", "m4a", "aac", "mp3", "mp4", "mov", "m4v", "webm"];
+const FONTS: &[&str] = &["ttf", "otf", "woff", "woff2"];
 
 /// The module of asset `path` of the app whose root is `root`; `None` for
 /// other files.
@@ -24,6 +26,16 @@ pub(crate) fn module(root: &Path, path: &str) -> Option<String> {
         .collect::<Vec<_>>()
         .join("/");
     let url = format!("asset:/{rel}");
+    // A font is its family name; the runtime has the engine load it.
+    if FONTS.contains(&ext.as_str()) {
+        let family = std::fs::read(file)
+            .ok()
+            .and_then(|data| nsh_core::font_family(&data).ok())
+            .unwrap_or_default();
+        return Some(format!(
+            "import {{ font }} from \"nsh:rt\";\nconst family: string = font({url:?}, {family:?});\nexport default family;\n"
+        ));
+    }
     if MEDIA.contains(&ext.as_str()) {
         return Some(format!(
             "const url: string = {url:?};\nexport default url;\n"

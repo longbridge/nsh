@@ -11,6 +11,7 @@ import {
   listen,
   setDispatcher,
   setFrames,
+  addFont,
 } from "native:nsh";
 import {
   Cell,
@@ -332,6 +333,13 @@ setDispatcher((id: number, name: string, payload: string): void => {
     handler(event);
   });
 });
+
+/** A font import (`import pacifico from "./Pacifico.ttf"`): the engine
+ * loads `url`; the import is the family name it registers. */
+export function font(url: string, family: string): string {
+  addFont(url);
+  return family;
+}
 
 /** Display frames: the `requestAnimationFrame` callbacks (`nsh:globals`),
  * with the time the frame began (`ago` ms before now). */

@@ -99,6 +99,9 @@ struct Shared {
     /// Runs the `requestAnimationFrame` callbacks (given how long ago the
     /// frame began, in ms), and tells whether any wait.
     frames: Option<(Root<TsFunc<(f64,), ()>>, Root<TsFunc<(), bool>>)>,
+    /// The URLs of the fonts imported, for the engine to load
+    /// ([`App::take_fonts`]).
+    fonts: Vec<String>,
 }
 
 /// See [`Shared::callback_listener`].
@@ -538,6 +541,12 @@ impl App {
         }
     }
 
+    /// Moves the URLs of the fonts the app imported since the last call
+    /// to `out`, for the engine to load.
+    pub fn take_fonts(&mut self, out: &mut Vec<String>) {
+        out.append(&mut self.shared.borrow_mut().fonts);
+    }
+
     /// Whether `requestAnimationFrame` callbacks wait for a display frame.
     pub fn wants_frame(&mut self) -> bool {
         let Some(frames) = self.shared.borrow_mut().frames.take() else {
@@ -906,6 +915,10 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     );
     // The platform goes back as without listeners (`BackHandler.on`'s
     // fallback): a stack pops, or the app leaves.
+    let s = shared.clone();
+    let module = module.func("addFont", move |url: String| {
+        s.borrow_mut().fonts.push(url);
+    });
     let s = shared.clone();
     let module = module.func("rootBack", move || {
         s.borrow_mut().ops.push(Op::Command {

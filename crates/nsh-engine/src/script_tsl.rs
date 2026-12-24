@@ -166,7 +166,9 @@ impl Script {
 
     pub(crate) fn set_theme_tokens(&self, _: nsh_core::element::ThemeTokens) {}
 
-    pub(crate) fn take_fonts(&self, _: &mut Vec<String>) {}
+    pub(crate) fn take_fonts(&self, out: &mut Vec<String>) {
+        self.app.borrow_mut().take_fonts(out);
+    }
 
     pub(crate) fn take_network(&self, _: &mut NetworkQueue) {}
 
