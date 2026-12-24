@@ -2478,6 +2478,10 @@ test("native links with focusable=false or hidden=true stay out of Tab order unt
     const el = fakeElement(tag);
     if (tag !== "a") return el;
     return Object.create(el, {
+      isConnected: { value: true },
+      closest: { value: () => null },
+      focus: { value() { document.activeElement = this; } },
+      blur: { value() { this.blurred = true; if (document.activeElement === this) document.activeElement = null; } },
       matches: {
         value: (selector) => selector === ":focus-visible" || (selector.includes("a[href]") && el.hasAttribute("href")),
       },
@@ -2584,6 +2588,19 @@ test("native links with focusable=false or hidden=true stay out of Tab order unt
     assert.equal(stop(retagged), 0, "retagged link re-enabled");
     player.op_vp([, 6, { role: "link", href: "/docs", hidden: true }]);
     assert.equal(stop(retagged), -1, "retagged link hidden");
+
+    // Screen-reader focus (a11yFocus) stays on a focusable=false link across prop updates.
+    player.op_vp([, 6, { role: "link", href: "/docs", focusable: false }]);
+    assert.equal(stop(retagged), -1);
+    document.activeElement = null;
+    player.op_cmd([0, 6, "a11yFocus"]);
+    assert.equal(document.activeElement, retagged, "a11yFocus focuses focusable=false link");
+    assert.equal(stop(retagged), -1, "a11yFocus keeps tabindex=-1");
+    retagged.blurred = false;
+    player.op_vp([, 6, { role: "link", href: "/docs", focusable: false, label: "Docs updated" }]);
+    assert.equal(document.activeElement, retagged, "a11yFocus survives prop update with new label");
+    assert.equal(retagged.blurred, false, "a11yFocus link is not blurred on prop update");
+    assert.equal(stop(retagged), -1, "updated focusable=false link stays out of Tab order");
   } finally {
     globalThis.document = savedDocument;
   }

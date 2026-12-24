@@ -303,6 +303,27 @@ test('a link with an href and focusable={false} is skipped by Tab and Shift+Tab,
     assert.equal(await activeId(), 4, 'Tab leaves re-enabled link');
     await pressKey('Tab', 'Tab', 9, 8);
     assert.equal(await activeId(), 3, 'Shift+Tab reaches re-enabled link');
+
+    // Screen-reader focus (a11yFocus) stays on a focusable=false link across prop updates.
+    const a11yBefore = await evaluate(`(() => {
+      player.op_vp(['vp', 3, { role: 'link', href: 'https://example.com/docs', focusable: false }]);
+      player.op_cmd([0, 3, 'a11yFocus']);
+      return { active: document.activeElement?._id ?? null, tabIndex: player.view(3).tabIndex };
+    })()`);
+    assert.deepEqual(a11yBefore, { active: 3, tabIndex: -1 });
+    const a11yAfter = await evaluate(`(() => {
+      player.op_vp(['vp', 3, { role: 'link', href: 'https://example.com/docs', focusable: false, label: 'Docs updated' }]);
+      const el = player.view(3);
+      return {
+        active: document.activeElement?._id ?? null,
+        tabIndex: el.tabIndex,
+        label: el.getAttribute('aria-label'),
+      };
+    })()`);
+    assert.deepEqual(a11yAfter, { active: 3, tabIndex: -1, label: 'Docs updated' });
+    await evaluate('player.view(2).focus()');
+    await pressKey('Tab', 'Tab', 9);
+    assert.equal(await activeId(), 4, 'Tab still skips focusable={false} link after a11yFocus');
   } finally {
     ws?.close();
     proc.kill();

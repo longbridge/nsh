@@ -11848,7 +11848,7 @@ class Player {
           if (text) this.announce(text);
           break;
         }
-        if (!el.hasAttribute("tabindex")) {
+        if (!el.hasAttribute("tabindex") || el.tabIndex < 0) {
           el.tabIndex = -1;
           el._a11yFocus = true;
         }
