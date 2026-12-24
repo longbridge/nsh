@@ -1294,11 +1294,14 @@ thread_local! {
     /// Cached origin-centered geometries and stroke style for the control bar's
     /// mute icon.
     static MUTE_GLYPHS: RefCell<Option<MuteGlyphs>> = const { RefCell::new(None) };
+    /// [`time_format`], kept from its first use.
+    static TIME_FORMAT: RefCell<Option<Option<IDWriteTextFormat>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn clear_thread_cache() {
     let _ = MANAGER.try_with(|slot| slot.borrow_mut().take());
     let _ = MUTE_GLYPHS.try_with(|slot| slot.borrow_mut().take());
+    let _ = TIME_FORMAT.try_with(|slot| slot.borrow_mut().take());
 }
 
 /// The thread's DXGI device manager, holding the current device.
@@ -1430,11 +1433,11 @@ fn make_frame(gfx: &gfx::Gfx, size: (u32, u32), generation: u64) -> Result<Frame
 
 /// The control bar's time format, made once per thread.
 fn time_format() -> Option<IDWriteTextFormat> {
-    thread_local! {
-        static FORMAT: Option<IDWriteTextFormat> = {
+    TIME_FORMAT.with_borrow_mut(|format| {
+        format
             // SAFETY: plain DirectWrite calls with valid strings.
-            unsafe {
-                gfx::dwrite()
+            .get_or_insert_with(|| unsafe {
+                let format = gfx::dwrite()
                     .CreateTextFormat(
                         &HSTRING::from("Segoe UI"),
                         None,
@@ -1442,18 +1445,16 @@ fn time_format() -> Option<IDWriteTextFormat> {
                         DWRITE_FONT_STYLE_NORMAL,
                         DWRITE_FONT_STRETCH_NORMAL,
                         12.0,
-                        &HSTRING::from(""),
+                        &HSTRING::new(),
                     )
-                    .ok()
-                    .inspect(|f| {
-                        let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-                        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                    })
-            }
-        };
-    }
-    FORMAT.with(Clone::clone)
+                    .ok()?;
+                let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                Some(format)
+            })
+            .clone()
+    })
 }
 
 /// Receives the media engine's notifications (on Media Foundation's
@@ -1675,14 +1676,17 @@ mod tests {
     }
 
     #[test]
-    fn clear_thread_cache_releases_mute_glyphs() {
+    fn clear_thread_cache_releases_the_control_bars_resources() {
         with_test_video(|_surface, _item| {
             let gfx = gfx::get().expect("test Direct3D/Direct2D device");
             assert!(mute_glyphs(&gfx).is_some());
             assert!(MUTE_GLYPHS.with(|slot| slot.borrow().is_some()));
+            assert!(time_format().is_some());
+            assert!(TIME_FORMAT.with(|slot| slot.borrow().is_some()));
 
             clear_thread_cache();
             assert!(MUTE_GLYPHS.with(|slot| slot.borrow().is_none()));
+            assert!(TIME_FORMAT.with(|slot| slot.borrow().is_none()));
         });
     }
 

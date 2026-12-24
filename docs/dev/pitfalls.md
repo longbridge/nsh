@@ -128,6 +128,21 @@ Things that were found the hard way. Read the section of the area you change bef
   and min sizes 0 (an unset or `auto` `minWidth` / `minHeight` is 0). Taffy's `auto` minimum is CSS's automatic minimum size (the
   min-content size); text has no cheap min-content and reports its natural width, so `flex: 1` text in a row could not shrink and
   overflowed instead of wrapping. Yoga has no automatic minimum.
+- **A container sized by its content works out its width first, then lays its items out at it** (`layout_tree::compute_flex_layout`), when
+  an item reads that width: a percentage in its size, limits, padding or margins, and in a row its `flexBasis` or the gap. In one pass
+  Taffy measures the height while the width is unknown, with the percentages as nothing or the content's own, and the items paint past
+  the container (`a_box_sized_by_its_content_holds_what_percentages_add`). Items that read nothing take the one pass as before,
+  and so does an image inside a box whose own width is still being worked out: its smaller height would come back as a smaller width
+  (`an_image_with_a_percentage_keeps_the_boxes_around_it`). An item of a row that has its height from its `aspectRatio` waits like an
+  image (`a_ratio_with_a_percentage_keeps_the_boxes_around_it`).
+  Such boxes nest (a thread of replies, each `maxWidth: "90%"`), and each lays out what is in it at a width of its own, so the layouts
+  would multiply with the depth (`nested_boxes_with_percentages_do_not_multiply_layouts`). Where more than `WIDTHS_IN` (3) of them are
+  inside each other, all of them take the one pass, and can be too short as above. Doing it for the innermost or the outermost three of
+  a deeper nest is no limit: their sizes then differ with the space, and the boxes around or in them are laid out again for each.
+  The boxes in a box are counted in its tree and the ones around it on the way down (`View::nest`), which is part of the cache's key.
+  Both stop at a box of a fixed size, as a change in there does not clear the caches above it
+  (`boxes_in_a_fixed_box_do_not_count_as_nested`), but not at `flex: 1`: that is a relayout boundary only in a parent of a definite
+  size.
 - **`MountItem::Insert` positions by sibling (`before`), not by index**: platforms insert their own subviews into containers
   (`UIRefreshControl` at the bottom, scroll indicators), which would shift indices.
 - **Platforms clamp scroll offsets to the content**: UIKit clamps `contentOffset` when `contentSize` shrinks, Android's
@@ -135,8 +150,15 @@ Things that were found the hard way. Read the section of the area you change bef
   before shrinking it; when a list's viewport and content grow together, the content goes before the frame, scroll or
   not (an inverted list whose header grows with its viewport keeps its offset), as a frame grown over the old content
   clamps the offset to it. Android sizes the content view at once in `setContentSize` (not at the next layout pass). What
-  a `scrollBy` or `scrollTo` (a command, an initial `contentOffset`) could not reach yet is owed on Android and paid as
-  the content grows (`ScrollBox.payOwed`), until the user scrolls: a pager's pages arriving after its offset.
+  a `scrollTo` (a command, an initial `contentOffset`) could not reach yet is owed on Android and paid as the content
+  grows (`ScrollBox.payOwed`), until a touch: a pager's pages arriving after its offset. While a layout animation
+  still moves the view to a smaller height, what a `scrollBy` or shrinking content (`oweShrinking`) loses to the clamp
+  is owed too, no further than the end at the laid-out height (`capOwed`).
+- **The platform's own clamp reaches the core late**: when a viewport grows (the keyboard goes away), the scroll view
+  clamps the offset itself, over the frame's animation, and its reports arrive after commits that follow at once (a phone
+  turned with the keyboard up). A relative `ScrollBy` from the offset before the clamp counts it twice, so a list that
+  follows its end takes itself for no further than the end it last anchored to (`ListState::clamp_to_anchored_end`).
+  It sends no scroll for the growth itself: that would jump ahead of the frame's animation.
 - **Scroll reports can predate the core's own scrolls**: each report carries how many `ScrollBy` / list `ScrollTo` the view
   has applied (`EngineControl::scroll(.., applied)`), and the core adds the ones still pending; otherwise a stale offset
   moves the window (and fires `onLoadMore`) backwards.

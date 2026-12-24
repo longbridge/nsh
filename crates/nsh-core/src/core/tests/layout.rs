@@ -1645,6 +1645,419 @@ fn a_card_holds_its_flex_one_body() {
     }
 }
 
+/// The height of a container sized by its content (`container`), 120 wide
+/// by its first item, holding a second one styled `item` around a 40 × 10
+/// box, in a 200pt column.
+fn hug_height(container: &[(&str, StyleValue)], item: &[(&str, StyleValue)]) -> f32 {
+    let mut c = core();
+    let view = |id| Op::Create { id, tag: Tag::View };
+    let number = StyleValue::Number;
+    let mut own = vec![("alignSelf", StyleValue::Str("flex-start"))];
+    own.extend_from_slice(container);
+    let mut ops = vec![
+        view(2),
+        style_op(2, &[("width", number(200.0))]),
+        view(3),
+        style_op(3, &own),
+        view(4),
+        style_op(4, &[("width", number(120.0)), ("height", number(10.0))]),
+        view(5),
+        style_op(5, item),
+        view(6),
+        style_op(6, &[("width", number(40.0)), ("height", number(10.0))]),
+    ];
+    for (parent, child) in [(5, 6), (3, 4), (3, 5), (2, 3), (ROOT_ID, 2)] {
+        ops.push(Op::Insert {
+            parent,
+            child,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    frame_of(&batch, 3).unwrap().size.height.0
+}
+
+/// A container sized by its content is as tall as its items are once their
+/// percentages are resolved against its width, as in a browser: it kept the
+/// height measured before its width was known, and the items painted past it.
+#[test]
+fn a_box_sized_by_its_content_holds_what_percentages_add() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let row = ("flexDirection", text("row"));
+    let wrap = ("flexWrap", text("wrap"));
+    let absolute = ("position", text("absolute"));
+    // 10%, 20% and 50% of the 120 the first item makes the container.
+    let cases: [(&[_], &[_], f32); 11] = [
+        (&[], &[("padding", text("10%"))], 10.0 + 34.0),
+        (&[], &[("marginTop", text("10%"))], 10.0 + 22.0),
+        (
+            &[],
+            &[("width", text("50%")), ("aspectRatio", number(2.0))],
+            10.0 + 30.0,
+        ),
+        (
+            &[("padding", number(10.0))],
+            &[("paddingTop", text("20%"))],
+            30.0 + 34.0,
+        ),
+        (
+            &[("maxWidth", number(80.0))],
+            &[("paddingTop", text("20%"))],
+            10.0 + 26.0,
+        ),
+        (&[absolute], &[("paddingTop", text("20%"))], 10.0 + 34.0),
+        // 160 wide: both items side by side.
+        (&[row], &[("marginTop", text("10%"))], 26.0),
+        // No longer side by side in 160, once 50% is 80 and 10% is 16.
+        (&[row, wrap], &[("flexBasis", text("50%"))], 20.0),
+        (&[row, wrap, ("columnGap", text("10%"))], &[], 20.0),
+        // What does not read the width keeps its size, and what is out of
+        // the flow does not count.
+        (&[], &[("padding", number(5.0))], 10.0 + 20.0),
+        (&[], &[absolute, ("paddingTop", text("20%"))], 10.0),
+    ];
+    for (container, item, height) in cases {
+        let got = hug_height(container, item);
+        assert!(
+            (got - height).abs() < 0.01,
+            "{container:?} around {item:?}: {got}, not {height}"
+        );
+    }
+}
+
+/// An image sized by a percentage does not narrow the boxes around it that
+/// its natural width sizes: resolved while a box further out was still
+/// working out its width, the percentage gave the image a smaller height,
+/// and that height a smaller width for all of them.
+#[test]
+fn an_image_with_a_percentage_keeps_the_boxes_around_it() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    for depth in 1..=4 {
+        let mut c = core();
+        let mut ops = vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("width", number(300.0)),
+                    ("flexDirection", text("row")),
+                    ("alignItems", text("flex-start")),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ];
+        let image = 3 + depth;
+        for id in 3..=image {
+            let tag = if id == image { Tag::Image } else { Tag::View };
+            ops.push(Op::Create { id, tag });
+            ops.push(Op::Insert {
+                parent: id - 1,
+                child: id,
+                before: None,
+            });
+        }
+        ops.push(style_op(
+            image,
+            &[("width", text("50%")), ("flexShrink", number(1.0))],
+        ));
+        ops.push(Op::SetProp {
+            id: image,
+            prop: Prop::Source(Some(ImageSource {
+                uri: "asset:/photo.png".into(),
+                size: Some(size_pt(200.0, 100.0)),
+                scales: ImageScales::NONE,
+                data: None,
+            })),
+        });
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        for id in 3..image {
+            let size = frame_of(&batch, id).unwrap().size;
+            assert_eq!(size, size_pt(200.0, 50.0), "view {id} of {depth}");
+        }
+        let size = frame_of(&batch, image).unwrap().size;
+        assert_eq!(size, size_pt(100.0, 50.0), "image in {depth}");
+    }
+}
+
+/// Nor does an item of a row with an `aspectRatio` and a percentage of its
+/// width: its height, from the ratio, came back as a smaller width too.
+#[test]
+fn a_ratio_with_a_percentage_keeps_the_boxes_around_it() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let row = ("flexDirection", text("row"));
+    let mut c = core();
+    let mut ops = Vec::new();
+    for (id, parent, style) in [
+        (2, ROOT_ID, &[("width", number(200.0)), row][..]),
+        (3, 2, &[]),
+        (4, 3, &[row]),
+        (
+            5,
+            4,
+            &[("width", text("50%")), ("aspectRatio", number(2.0))],
+        ),
+        (6, 5, &[("width", number(40.0)), ("height", number(30.0))]),
+        (7, 2, &[("width", number(30.0)), ("height", number(90.0))]),
+    ] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            style_op(id, style),
+            Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // As in Chrome.
+    assert_eq!(
+        [3, 4, 5].map(|id| frame_of(&batch, id).unwrap().size),
+        [
+            size_pt(40.0, 90.0),
+            size_pt(40.0, 10.0),
+            size_pt(20.0, 10.0)
+        ]
+    );
+}
+
+/// A box around an image with a percentage is laid out one way while its
+/// parent's width is worked out and another once it is known, so its cached
+/// layouts tell the two apart: a box next to it resized and back leaves it
+/// as a layout from scratch does.
+#[test]
+fn an_image_with_a_percentage_is_not_answered_from_the_other_pass() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let row = ("flexDirection", text("row"));
+    let start = ("alignItems", text("flex-start"));
+    // The image's box of a page whose other box is of each size in turn.
+    let image_box = |sizes: &[(f32, f32)]| {
+        let mut c = core();
+        let mut ops = Vec::new();
+        for (parent, id, tag, style) in [
+            (
+                ROOT_ID,
+                2,
+                Tag::View,
+                &[("width", number(300.0)), row, start][..],
+            ),
+            (2, 3, Tag::View, &[start]),
+            (3, 4, Tag::View, &[start]),
+            (4, 5, Tag::View, &[row]),
+            (
+                5,
+                6,
+                Tag::Image,
+                &[("width", text("50%")), ("flexShrink", number(1.0))],
+            ),
+            (3, 7, Tag::View, &[]),
+        ] {
+            ops.extend([
+                Op::Create { id, tag },
+                style_op(id, style),
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]);
+        }
+        ops.push(Op::SetProp {
+            id: 6,
+            prop: Prop::Source(Some(ImageSource {
+                uri: "asset:/photo.png".into(),
+                size: Some(size_pt(200.0, 100.0)),
+                scales: ImageScales::NONE,
+                data: None,
+            })),
+        });
+        let mut frame = None;
+        for &(width, height) in sizes {
+            ops.push(style_op(
+                7,
+                &[("width", number(width)), ("height", number(height))],
+            ));
+            apply(&mut c, std::mem::take(&mut ops));
+            if let Some(batch) = c.commit() {
+                frame = frame_of(&batch, 5).or(frame);
+            }
+        }
+        frame.unwrap()
+    };
+    let (small, wide) = ((40.0, 10.0), (250.0, 20.0));
+    assert_eq!(image_box(&[small, wide]), image_box(&[wide]));
+    assert_eq!(image_box(&[wide, small]), image_box(&[small]));
+}
+
+/// Boxes sized by their content, each a percentage of the one around it at
+/// most (a thread of replies), cost layouts in proportion to the depth and
+/// what is at it, as they do without the percentages worked out: each box
+/// was laid out at the width of every one around it, over and over, 12,013
+/// times in all 16 deep, 56,259 with padding and 486,470 with an image in
+/// each too. Working them out for the innermost few only is not enough:
+/// their widths differ, and every box around them is laid out for each.
+#[test]
+fn nested_boxes_with_percentages_do_not_multiply_layouts() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    // With `line` in each box, or an image, and a box styled `between`
+    // around it.
+    let layouts = |depth: u32, reply: &[_], line: Option<&str>, between: &[_]| {
+        let mut c = core();
+        let mut ops = Vec::new();
+        for level in 0..=depth {
+            let id = 2 + level * 4;
+            let parent = if level == 0 { ROOT_ID } else { id - 4 };
+            let style = if level == 0 {
+                vec![("width", number(300.0))]
+            } else {
+                [&[("alignSelf", text("flex-start"))], reply].concat()
+            };
+            ops.extend([
+                Op::Create { id, tag: Tag::View },
+                style_op(id, &style),
+                Op::Create {
+                    id: id + 1,
+                    tag: line.map_or(Tag::Image, |_| Tag::Text),
+                },
+            ]);
+            let mut inserts = vec![(id, id + 1), (parent, id)];
+            if level > 0 && !between.is_empty() {
+                ops.push(Op::Create {
+                    id: id + 3,
+                    tag: Tag::View,
+                });
+                ops.push(style_op(id + 3, between));
+                inserts[1] = (id + 3, id);
+                inserts.push((parent, id + 3));
+            }
+            if let Some(line) = line {
+                ops.push(Op::CreateText {
+                    id: id + 2,
+                    text: line.into(),
+                });
+                inserts.push((id + 1, id + 2));
+            } else {
+                ops.push(Op::SetProp {
+                    id: id + 1,
+                    prop: Prop::Source(Some(ImageSource {
+                        uri: "asset:/photo.png".into(),
+                        size: Some(size_pt(40.0, 30.0)),
+                        scales: ImageScales::NONE,
+                        data: None,
+                    })),
+                });
+            }
+            for (parent, child) in inserts {
+                ops.push(Op::Insert {
+                    parent,
+                    child,
+                    before: None,
+                });
+            }
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        c.layout.computed
+    };
+    let short = Some("hello");
+    let long = Some("a reply that is long enough to wrap to more than one line");
+    // A relayout boundary in a parent of a definite size only, which none of
+    // these is: what is in it counts.
+    let flexed = [
+        ("flex", number(1.0)),
+        ("overflow", text("hidden")),
+        ("maxWidth", text("90%")),
+    ];
+    let indented = [
+        ("flex", number(1.0)),
+        ("justifyContent", text("center")),
+        ("marginLeft", text("5%")),
+    ];
+    let paragraph = Some(
+        "a paragraph that goes on for a good while, so that it takes several lines at every \
+         width there is here, the widest and the narrowest too",
+    );
+    let most = ("maxWidth", text("90%"));
+    let (plain, padded) = ([most], [most, ("padding", number(4.0))]);
+    // As many as with the percentages left unresolved.
+    for (depth, reply, line, between, count) in [
+        (8, &plain[..], short, &[][..], 294),
+        (16, &plain, short, &[], 1085),
+        (16, &padded, short, &[], 2316),
+        (8, &plain, long, &[], 356),
+        (16, &plain, long, &[], 2906),
+        (16, &padded, None, &[], 1214),
+        (12, &plain, short, &flexed, 4558),
+        // With the innermost three worked out, 96,624.
+        (12, &[], paragraph, &indented, 8202),
+    ] {
+        let layouts = layouts(depth, reply, line, between);
+        assert!(
+            layouts <= count,
+            "{depth} deep, {reply:?} in {between:?}, {line:?}: {layouts} layouts"
+        );
+    }
+}
+
+/// Only boxes whose size can reach a container count towards the ones nested
+/// in it: past a few it leaves the percentages out, and a change in a box of
+/// a fixed size does not lay the container out again to notice.
+#[test]
+fn boxes_in_a_fixed_box_do_not_count_as_nested() {
+    let (number, text) = (StyleValue::Number, StyleValue::Str);
+    let height = |depth: u32, fixed: bool| {
+        let mut c = core();
+        // A container with an item 20 tall, `marginTop: 10%` of its width of
+        // 100, and one of 100 x 50 with `depth` more containers inside each
+        // other.
+        let mut boxes = vec![
+            (2, ROOT_ID, vec![("alignSelf", text("flex-start"))]),
+            (
+                3,
+                2,
+                vec![("height", number(20.0)), ("marginTop", text("10%"))],
+            ),
+            (4, 2, vec![("alignSelf", text("flex-start"))]),
+        ];
+        if fixed {
+            boxes[2].2 = vec![("width", number(100.0)), ("height", number(50.0))];
+        }
+        for id in 5..5 + depth {
+            let style = [("alignSelf", text("flex-start")), ("maxWidth", text("90%"))];
+            boxes.push((id, id - 1, style.to_vec()));
+        }
+        let inner = [("width", number(100.0)), ("height", number(50.0))];
+        boxes.push((5 + depth, 4 + depth, inner.to_vec()));
+        let mut ops = Vec::new();
+        for (id, parent, style) in boxes {
+            ops.extend([
+                Op::Create { id, tag: Tag::View },
+                style_op(id, &style),
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]);
+        }
+        apply(&mut c, ops);
+        frame_of(&c.commit().unwrap(), 2).unwrap().size.height.0
+    };
+    assert_eq!(height(2, false), 80.0);
+    assert_eq!(height(4, false), 70.0, "the limit is reached");
+    assert_eq!(height(4, true), 80.0);
+}
+
 #[test]
 fn node_record_sizes() {
     // #1345: the per-node records the core keeps for every node.
