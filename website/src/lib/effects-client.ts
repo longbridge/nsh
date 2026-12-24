@@ -136,7 +136,8 @@ export function initTiles(root: ParentNode) {
 
 const shownTiles = () => [...document.querySelectorAll<HTMLElement>('.effect-tile:not([inert] *)')];
 let frame = 0;
-const schedule = () => (frame ||= requestAnimationFrame(nearest));
+/** Has the tile nearest the middle play, on touch. */
+export const schedule = () => (frame ||= requestAnimationFrame(nearest));
 function nearest() {
   frame = 0;
   if (!touch.matches || document.readyState !== 'complete') return;

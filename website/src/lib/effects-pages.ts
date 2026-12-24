@@ -5,7 +5,7 @@
 // that stays, and the way back starts as fast. The addresses are real: each is a
 // page of its own when it is loaded, opened in a tab or without scripts.
 import { addCopyButton } from './code-copy';
-import { askAgain, beforeLoops, inBuild, initSource, initStage, initTiles, loadRuntime, openEarly, saveData, shapeIn, stop } from './effects-client';
+import { askAgain, beforeLoops, inBuild, initSource, initStage, initTiles, loadRuntime, openEarly, saveData, schedule, shapeIn, stop } from './effects-client';
 import type { Opens } from './effects';
 
 /** How long the picture moves, and how long everything else fades, in milliseconds. */
@@ -397,6 +397,8 @@ async function show(next: View, y: number, seek: boolean): Promise<boolean> {
     over = true;
     undo.forEach((step) => step());
     running.forEach((animation) => animation.cancel());
+    // Out of the page the browser stops them, and they would come back as they were.
+    last.root.querySelectorAll<HTMLElement>('.effect-tile').forEach(stop);
     last.root.remove();
     style.cssText = '';
     if (move === way) move = undefined;
@@ -609,6 +611,7 @@ async function go(path: string, back: boolean) {
       next.root.querySelector<HTMLElement>('h1')?.focus({ preventScroll: true });
     } else {
       wall = { ...next, y: scrollY };
+      schedule();
       tileIn(next, from)?.closest('a')?.focus({ preventScroll: true });
     }
   } catch {
