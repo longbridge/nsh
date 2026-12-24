@@ -29,7 +29,7 @@ import {
 import type { Bounds, InputRef, JSX, ListRef, NativeComponentRef, Point, RevealOptions, ScrollRef } from "nsh:types";
 // The declarations' types (that module imports `nsh:impl`, which imports this
 // one: types only).
-import type { ListProps, ListSlot } from "nsh:decl.d.ts";
+import type { ListProps, ListSlot, ReadonlyListSource } from "nsh:decl.d.ts";
 
 const warned: Set<string> = new Set<string>();
 
@@ -508,7 +508,8 @@ export function merge<P extends object, R>(c: (props: P) => R, ...parts: (Partia
 
 /** `ref={target}`: calls a function target with the node (`true`), else
  * leaves the assignment to the caller (`false`). */
-export function ref(target: any, node: ViewNode, name?: string): boolean {
+// (Generic: a component's ref gives what the component does, a `ListRef`.)
+export function ref<T>(target: any, node: T, name?: string): boolean {
   if (typeof target === "function") {
     target(node);
     return true;
@@ -566,17 +567,29 @@ function slot(s: ListSlot | undefined): any {
  * `<List>`: for now a scroll view rendering every item (no virtualization,
  * separators or viewability; see docs/nsh-integration.md in ts-lite).
  */
+/** The rows of `each`: a list source's read into an array (every row; nsh-js
+ * reads only those shown). */
+function rowsOf<T>(each: readonly T[] | ReadonlyListSource<T>): readonly T[] {
+  if (Array.isArray(each)) return each;
+  const out: T[] = [];
+  for (let i = 0; i < each.length; i++) out.push(each.at(i));
+  return out;
+}
+
 export function list<T>(props: ListProps<T>): JSX.Element {
   const node = element("scroll");
   spread(node, props, LIST_KEYS);
   const key = props.keyExtractor;
   const rows = each<T>(
-    (): readonly T[] => props.each,
+    (): readonly T[] => rowsOf<T>(props.each),
     (item: () => T, index: () => number): JSX.Element => props.children(item, index),
     key === undefined ? undefined : (item: T): unknown => key(item, 0),
   );
   insert(node, (): any => {
-    const empty = props.each.length === 0 && props.empty !== undefined;
+    // (Narrowed first: ts-lite does not read `length` off the union.)
+    const data = props.each;
+    const size = Array.isArray(data) ? data.length : data.length;
+    const empty = size === 0 && props.empty !== undefined;
     return [slot(props.header), empty ? slot(props.empty) : rows, slot(props.footer)];
   });
   return node;
