@@ -305,6 +305,8 @@ Events:
 - `nsh.json`'s `"window"` block supplies optional launch defaults for the
   first window (size, position, title bar) before JS runs; it does not create
   a window. The app declares the window explicitly.
+  A hot update that opens this window anew keeps its defaults; a window
+  opened after it closed opens as it asks.
 - An app can start with zero visible windows (macOS), one window, or several
   windows created from app-level code.
 - `defaultVisible` is retired: it is ignored with a build warning. The host

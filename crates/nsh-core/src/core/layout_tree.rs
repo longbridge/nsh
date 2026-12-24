@@ -56,7 +56,9 @@
 //!   the sides of its parent it does not read, a row keeps its layout.
 
 use std::{
+    cell::Cell,
     hash::{Hash, Hasher},
+    num::NonZeroU8,
     rc::Rc,
 };
 
@@ -144,6 +146,9 @@ struct LayoutNode<C> {
     /// Detached children wait in [`Self::children`] until compacted in one
     /// pass ([`LayoutTree::flush_detached`]).
     detached_children: bool,
+    /// The images in it ([`View::images_in`]), once asked since its cache
+    /// was last cleared.
+    images: Cell<Option<Images>>,
     /// A leaf's answers to the inputs the layout asked of it since its
     /// cache was last cleared, each once: what the layouts above it were
     /// computed from. `None` once there were more than [`MEASURED`] to keep.
@@ -194,6 +199,7 @@ impl<C> LayoutNode<C> {
             boxed: false,
             aligned: Aligned::Edges,
             detached_children: false,
+            images: Cell::new(None),
             measured: Some(Vec::new()),
         }
     }
@@ -218,6 +224,7 @@ impl<C> LayoutNode<C> {
         // `None` (tracking given up) tracks again; a kept buffer keeps its
         // capacity.
         self.measured.get_or_insert_with(Vec::new).clear();
+        self.images.set(None);
     }
 }
 
@@ -315,7 +322,8 @@ impl<C> LayoutTree<C> {
     }
 
     /// Tells the leaves that are replaced elements by what measures them:
-    /// content does not enlarge one past its `aspectRatio`.
+    /// their height gives them a width, and content does not enlarge one past
+    /// its `aspectRatio`.
     pub(crate) fn set_replaced(&mut self, replaced: fn(&C) -> bool) {
         self.replaced = replaced;
     }
@@ -1561,10 +1569,65 @@ where
     M: FnMut(LayoutInput, NodeId, Option<&mut C>, &Style, Aligned) -> LayoutOutput,
 {
     let n = view.node(node);
-    let vertical = matches!(
-        n.style.flex_direction,
-        FlexDirection::Column | FlexDirection::ColumnReverse
-    );
+    let vertical = !is_row(n.style.flex_direction);
+    // A column whose width comes from its content measures its items'
+    // heights in the space it was offered. When an item that cannot narrow
+    // (a wide table, a scroll of code) makes it wider than that space, its
+    // other items are laid out at the wider width, where text wraps to fewer
+    // lines, but the column kept the heights measured in the narrower space
+    // and leaves a gap below them (#4182). As in CSS, the items are laid out
+    // again at the column's final width. Its parent asks for that width
+    // too, so the answer comes from the cache.
+    //
+    // So are images at any width: one stretched to it is as tall as its
+    // proportions make it there. The width comes from their natural sizes
+    // then, not from a height they grow or shrink to.
+    //
+    // A column laid out without a width (a root) also settles it first where
+    // an item takes its width from the height it is flexed to: the column is
+    // as wide as the item is before flexing (`View::ratio_cross_size`).
+    if vertical && inputs.known_dimensions.width.is_none() {
+        let space = inputs.available_space.width.into_option();
+        let images = view.images_in(node);
+        let image = images.natural();
+        if inputs.axis == RequestedAxis::Horizontal {
+            // An image or an `aspectRatio` that takes a percentage of the
+            // height has its width from it.
+            if image
+                && !images.read_height()
+                && n.style.aspect_ratio.is_none()
+                && inputs.known_dimensions.height.take().is_some()
+            {
+                // The cache keys a layout by the space only where the size
+                // is not known: this one must not depend on it.
+                inputs.available_space.height = AvailableSpace::MaxContent;
+            }
+        } else {
+            let follows = inputs.run_mode == RunMode::PerformLayout
+                && view
+                    .child_ids(node)
+                    .any(|child| view.ratio_container(child).is_some());
+            let settles = image || follows;
+            if settles || space.is_some() {
+                let width = view
+                    .compute_child_layout(
+                        node,
+                        LayoutInput {
+                            run_mode: RunMode::ComputeSize,
+                            axis: RequestedAxis::Horizontal,
+                            ..inputs
+                        },
+                        None,
+                    )
+                    .size
+                    .width;
+                if settles || space.is_some_and(|space| width > space) {
+                    inputs.known_dimensions.width = Some(width);
+                }
+            }
+        }
+    }
+    let n = view.node(node);
     let (known, available) = if vertical {
         (
             inputs.known_dimensions.height,
@@ -1616,45 +1679,58 @@ where
             inputs.known_dimensions_are_definite.width = true;
         }
     }
-    // A column whose width comes from its content measures its items'
-    // heights in the space it was offered. When an item that cannot narrow
-    // (a wide table, a scroll of code) makes it wider than that space, its
-    // other items are laid out at the wider width, where text wraps to fewer
-    // lines, but the column kept the heights measured in the narrower space
-    // and leaves a gap below them (#4182). As in CSS, the items are laid out
-    // again at the column's final width. Its parent asks for that width
-    // too, so the answer comes from the cache.
-    //
-    // A column laid out without a width (a root) also settles it first where
-    // an item takes its width from the height it is flexed to: the column is
-    // as wide as the item is before flexing (`View::ratio_cross_size`).
-    let space = inputs.available_space.width.into_option();
-    let unsized_column = vertical
-        && inputs.axis != RequestedAxis::Horizontal
-        && inputs.known_dimensions.width.is_none();
-    let follows = unsized_column
-        && inputs.run_mode == RunMode::PerformLayout
-        && view
-            .child_ids(node)
-            .any(|child| view.ratio_container(child).is_some());
-    if unsized_column && (space.is_some() || follows) {
-        let width = view
-            .compute_child_layout(
-                node,
-                LayoutInput {
-                    run_mode: RunMode::ComputeSize,
-                    axis: RequestedAxis::Horizontal,
-                    ..inputs
-                },
-                None,
-            )
-            .size
-            .width;
-        if follows || space.is_some_and(|space| width > space) {
-            inputs.known_dimensions.width = Some(width);
-        }
-    }
     compute_flexbox_layout(view, node, inputs)
+}
+
+/// How many boxes that take a percentage of the width are inside each other
+/// around an image where its natural size gives them theirs, the innermost
+/// ones. Each lays out what is in it at widths of its own, so with no limit
+/// the layouts multiply with every level: a box with this many in it is laid
+/// out as if no image was there.
+const IMAGE_WIDTHS: u8 = 3;
+
+/// What the images in a node do to its width ([`View::images_in`]), in one
+/// byte of the node: two flags and, up to [`IMAGE_WIDTHS`], how many boxes
+/// that take a percentage of the width are inside each other around one.
+#[derive(Clone, Copy)]
+struct Images(NonZeroU8);
+
+impl Images {
+    const NONE: Self = Self(NonZeroU8::MIN);
+
+    fn new(natural: bool, read_height: bool) -> Self {
+        Self(Self::NONE.0 | (u8::from(natural) << 1) | (u8::from(read_height) << 2))
+    }
+
+    fn widths(self) -> u8 {
+        self.0.get() >> 3
+    }
+
+    /// These and `other`, next to each other.
+    fn with(self, other: Self) -> Self {
+        let widths = self.widths().max(other.widths());
+        let flags = (self.0 | other.0).get() & 6;
+        Self(Self::NONE.0 | flags | (widths << 3))
+    }
+
+    /// These, in a box that takes a percentage of the width.
+    fn nested(self) -> Self {
+        let widths = (self.widths() + 1).min(IMAGE_WIDTHS);
+        self.with(Self(Self::NONE.0 | (widths << 3)))
+    }
+
+    /// Whether one gives it its natural size: not one whose `width` or
+    /// `height` is a percentage. Applied to the width it gives the boxes
+    /// around it, that would narrow them again.
+    fn natural(self) -> bool {
+        self.0.get() & 2 != 0 && self.widths() < IMAGE_WIDTHS
+    }
+
+    /// Whether one, or a box with an `aspectRatio`, takes a percentage of
+    /// its parent's height, and its width from it.
+    fn read_height(self) -> bool {
+        self.0.get() & 4 != 0
+    }
 }
 
 /// Whether a node styled `style` reads its parent's width and its parent's
@@ -1969,6 +2045,74 @@ where
         &self.tree.nodes[key(node)]
     }
 
+    /// A column whose width comes from its content asks a stretched item for
+    /// its height in all of the space offered. An image's height follows its
+    /// width and gives the column its width back, so the image and the boxes
+    /// around it filled that space. As in CSS, an item with an image in it
+    /// is asked at the width its content gives it, here within that space.
+    fn fit_image(&mut self, node: NodeId, mut inputs: LayoutInput) -> LayoutInput {
+        let Some(space) = inputs.known_dimensions.width else {
+            return inputs;
+        };
+        if inputs.run_mode == RunMode::ComputeSize
+            && inputs.axis == RequestedAxis::Vertical
+            && inputs.known_dimensions.height.is_none()
+            && inputs.parent_size.width.is_none()
+            && self.images_in(node).natural()
+            && self.tree.layout_parent(node).is_some_and(|parent| {
+                let style = &self.node(parent).style;
+                style.display == Display::Flex
+                    && !is_row(style.flex_direction)
+                    && self.images_in(parent).natural()
+            })
+        {
+            let mut content = inputs;
+            content.known_dimensions.width = None;
+            content.axis = RequestedAxis::Horizontal;
+            let width = self.compute_child_layout(node, content, None).size.width;
+            inputs.known_dimensions.width = Some(width.min(space));
+        }
+        inputs
+    }
+
+    /// The images `node`'s width may come from: itself, or those in it with
+    /// no width in points on the way.
+    fn images_in(&self, node: NodeId) -> Images {
+        let n = self.node(node);
+        let size = n.style.size;
+        if self.tree.grid().is_some()
+            || n.style.display == Display::None
+            || size.width.into_raw().tag() == taffy::CompactLength::LENGTH_TAG
+        {
+            return Images::NONE;
+        }
+        if let Some(images) = n.images.get() {
+            return images;
+        }
+        let images = if n.context.as_deref().is_some_and(self.tree.replaced) {
+            let percent = is_percent(size.width.into_raw()) || is_percent(size.height.into_raw());
+            Images::new(!percent, n.reads_parent.height)
+        } else {
+            let ratio = n.style.aspect_ratio.is_some() && n.reads_parent.height;
+            let mut images = Images::new(false, ratio);
+            for child in self.child_ids(node) {
+                let c = self.node(child);
+                if !c.style.position.is_out_of_flow() {
+                    let inner = self.images_in(child);
+                    let nests = c.reads_parent.width && c.context.is_none() && inner.natural();
+                    images = images.with(if nests { inner.nested() } else { inner });
+                    // A box that takes a percentage of the height gives it to
+                    // the image in it, and has its width from there.
+                    let from_height = inner.natural() && c.reads_parent.height;
+                    images = images.with(Images::new(false, from_height));
+                }
+            }
+            images
+        };
+        n.images.set(Some(images));
+        images
+    }
+
     /// Measures the leaf `node` with `inputs` (with no style of its own
     /// when `plain`: a terminal's), recording the answer
     /// ([`LayoutNode::measured`]).
@@ -2181,6 +2325,7 @@ where
             self.tree.nodes[key(node)].last = None;
             return compute_hidden_layout(self, node);
         }
+        let inputs = self.fit_image(node, inputs);
         let inputs = self.ratio_definite(node, inputs);
         let ratio = self.ratio_cross_size(node, &inputs);
         let inputs = match ratio {

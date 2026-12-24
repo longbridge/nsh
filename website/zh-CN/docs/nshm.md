@@ -649,6 +649,8 @@ const result = JSON.parse(await DiskTree.request("/scan", JSON.stringify({ path 
 - **每个 crate 独立。** 它有自己的 `Cargo.toml`、依赖和测试（在它的目录里 `cargo test`），并在 `~/.nsh/builds` 里优化构建一次，直到它改变。应用根目录仍是 TSX 项目。
 - **接口小。** TSX 只能通过 `#[native_module]` 注册的内容访问 Rust，声明由 Rust 签名生成（`.nsh/types/<crate>.d.ts`），边界有类型，评审时一目了然。
 
+把 crate 的 `Cargo.lock` 一起提交：在一份新检出的代码里，第一次构建从它锁定的版本开始。`ext/` 里有多个 crate 时，把它们放进同一个 Cargo workspace，共用一个锁文件；各有各的锁文件时，构建不会采用其中任何一个。
+
 用 `cargo new --lib ext/<name>` 新增 crate，写上 `#[native_module("<name>")]`，再运行 `nsh add --path ext/<name>`。界面留在 TSX，需要原生性能、平台能力或 crates.io 生态的部分放进 Rust；必须原生的视图也可以由 crate 导出为组件（[Rust nshm](#rust-nshm)）。
 
 ## 编写 nshm

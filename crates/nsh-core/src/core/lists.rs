@@ -158,13 +158,11 @@ impl<M: TextEngine> Core<M> {
                         _ => false,
                     })
                 });
-            if let Some(j) = queued
-                && !keep_earlier
-            {
-                self.mount[j] = MountItem::ScrollContent { id, size };
-            }
-            if queued.is_none() || keep_earlier {
-                scroll.content_item = Some((batch, self.mount.len()));
+            let content_at = queued.filter(|_| !keep_earlier).unwrap_or(self.mount.len());
+            if content_at < self.mount.len() {
+                self.mount[content_at] = MountItem::ScrollContent { id, size };
+            } else {
+                scroll.content_item = Some((batch, content_at));
                 self.mount.push(MountItem::ScrollContent { id, size });
             }
             // Right to left, a horizontal scroll view starts at its right
@@ -190,11 +188,15 @@ impl<M: TextEngine> Core<M> {
                         let viewport = Points(viewport);
                         let dx = size.width.max(viewport) - old.width.max(viewport);
                         if dx != Points::ZERO {
-                            self.mount.push(MountItem::ScrollBy {
-                                id,
-                                dx,
-                                dy: Points::ZERO,
-                            });
+                            // Platforms clamp the offset to the content:
+                            // scroll before it shrinks, after it grows.
+                            let at = if dx < Points::ZERO {
+                                content_at
+                            } else {
+                                self.mount.len()
+                            };
+                            let dy = Points::ZERO;
+                            self.mount.insert(at, MountItem::ScrollBy { id, dx, dy });
                             self.scroll_issued(key, PendingScroll::By(dx.0));
                         }
                     }
@@ -765,7 +767,10 @@ impl<M: TextEngine> Core<M> {
         // Cells left without an item, or not showing theirs yet (a paced
         // bind, or one the frame's rounds did not reach), still show their
         // last one. Those in the render window (the data changed, the list
-        // jumped) would show through: move them out of sight. They, the ones
+        // jumped) would show through: move them out of sight. So are those
+        // past the end of content that got shorter: hidden or not, they
+        // keep a browser's scroll range at its old length, so it neither
+        // comes back to the content nor reports that it did. They, the ones
         // never placed, any cell laid out again while unbound (the list
         // resized across its cross axis, or styles/clipping/children changed
         // inside it while its mounted frame stayed stale), any unbound cell
@@ -833,7 +838,9 @@ impl<M: TextEngine> Core<M> {
             } else {
                 (frame.origin.y.0 - cells_inset.0, frame.size.height.0)
             };
-            if start + size <= window_start || start >= window_end {
+            // Past the end of the content, a browser still scrolls to it.
+            let past_end = start + size > content_len + 1.0;
+            if !past_end && (start + size <= window_start || start >= window_end) {
                 if changed
                     || self.nodes[cell as usize].relaid
                     || inverted_shifted

@@ -183,8 +183,9 @@ placeholder and the caret. The scroll view is `flex: 1 1 auto` in the root, so t
 auto`: without a height it is the content's height (the core lays the blocks' texts out in the same commit as the
 edit), a `max-height` shrinks the scroll view, which scrolls from then on, and a set height or flex size is filled
 as before. A block is a view keyed by id whose classes and styles are its node's
-part (`classes.nodes` / `styles.nodes` by type name, then `type[attr=value]`), node decorations' `class` and the
-`selectedNode` part. Containers hold their children's views; the children of a node whose spec's `extra.listMarker`
+part (`classes.nodes` / `styles.nodes` by type name, then `type[attr=value]`), node decorations' `class` and `style` (CSS,
+`parts::css_style`) and the `selectedNode` part; a decoration's `style`, as every declared style, wins over
+classes, the `selectedNode` part's included. Containers hold their children's views; the children of a node whose spec's `extra.listMarker`
 is `"bullet"` or `"ordered"` (the starter's lists) carry a marker the view draws in the `bulletMarker` or `orderedMarker` part, absolutely
 placed in the indent before the item (`•`, `◦`, `▪` by bulleted depth, or the number from the list's
 `extra.listMarkerStart` attribute, `order` by default), as TextView places its markers; it is not in the document and
@@ -377,6 +378,8 @@ does, the sink belongs to that destination as any input does, and the document a
 `clipboard_text_serializer`, else `slice_to_text`; the HTML by the schema's `DomSerializer` and
 `serialize_for_clipboard`, which records the slice's open depths and context in `data-pm-slice` as ProseMirror does,
 so ProseMirror and Tiptap editors read it back too.
+A press while an input method composes first ends the composition where it was typed (`Rv::after_composition`), as in a native
+text field, and is made once the text is laid out with the commit.
 
 Touch screens (`view/touch.rs`, after the code `Editor`'s `touch.rs`): a tap places the caret as a press does, a
 double tap (two taps within 300 ms and 24 points, or the platform's click count) selects a word and a triple tap the

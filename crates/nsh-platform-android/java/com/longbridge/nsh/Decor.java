@@ -349,9 +349,14 @@ final class Decor extends Drawable {
         return false;
     }
 
+    /** True if a CSS outline strokes outside the box's border edge. */
+    boolean hasVisibleOutline() {
+        return outlineWidth > 0 && Color.alpha(outlineColor) > 0;
+    }
+
     /** Whether this decoration draws only inside its view's bounds: no outer box shadow, no outline. */
     boolean drawsInside() {
-        return !hasOuterShadows() && !(outlineWidth > 0 && Color.alpha(outlineColor) > 0);
+        return !hasOuterShadows() && !hasVisibleOutline();
     }
 
     /** Whether this decoration draws anything of its own. */

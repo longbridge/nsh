@@ -549,8 +549,9 @@ pub(crate) type ContentFade = (bool, f32, FadeStops);
 /// content at the ends of its axis (`fadingEdgeLength`), as it is
 /// scrolled now, with the axis (`true` along x) and the viewport's length
 /// along it: positions run over the viewport from the view's own edges
-/// (not the content inset). `None` when neither end fades, so nothing is
-/// pushed.
+/// (not the content inset). A mirrored view's offset counts from the right:
+/// what lies past its left edge is the content past its far end. `None` when
+/// neither end fades, so nothing is pushed.
 pub(crate) fn content_fade(state: &ViewState) -> Option<ContentFade> {
     let s = state.scroll.as_ref()?;
     let fade = s.behavior.fading_edge;
@@ -560,7 +561,8 @@ pub(crate) fn content_fade(state: &ViewState) -> Option<ContentFade> {
     let size = state.frame.size;
     let max = s.max(size);
     let (viewport, max, offset) = if s.horizontal {
-        (size.width, max.x, s.x)
+        let offset = if s.mirrored { max.x - s.x } else { s.x };
+        (size.width, max.x, offset)
     } else {
         (size.height, max.y, s.y)
     };
@@ -1027,6 +1029,39 @@ mod tests {
                 "a sticky header is content"
             );
             assert!(pinned_to_viewport(&view.state(), 6), "the built-in bar");
+        });
+    }
+
+    #[test]
+    fn a_right_to_left_list_fades_the_side_its_content_goes_on() {
+        crate::gtk_test::run(|| {
+            let view = NshView::new(2, ViewKind::Scroll);
+            let opacities = |x: f32| {
+                let mut state = view.state_mut();
+                state.frame = crate::gtk_test::frame(0.0, 0.0, 100.0, 40.0);
+                let s = state.scroll.as_mut().unwrap();
+                s.content = nsh_core::geometry::size(Points(300.0), Points(40.0));
+                s.horizontal = true;
+                s.mirrored = true;
+                s.x = Points(x);
+                s.behavior.fading_edge = nsh_core::FadingEdge {
+                    start: Points(20.0),
+                    end: Points(40.0),
+                };
+                drop(state);
+                let [left, a, b, right] = content_fade(&view.state()).unwrap().2;
+                assert_eq!(
+                    (a.1, b.1),
+                    (0.2, 0.6),
+                    "`start` is the left, `end` the right"
+                );
+                (left.0, right.0)
+            };
+            // It starts at its right: more of it lies to the left only.
+            assert_eq!(opacities(0.0), (0.0, 1.0));
+            assert_eq!(opacities(100.0), (0.0, 0.0));
+            assert_eq!(opacities(190.0), (0.5, 0.0), "near its left end");
+            assert_eq!(opacities(200.0), (1.0, 0.0));
         });
     }
 

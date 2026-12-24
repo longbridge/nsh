@@ -722,17 +722,18 @@ fn spare_list_cells_are_hidden_until_placed_again() {
             "cell {cell} keeps its row"
         );
     }
-    for (row, &cell) in cells.iter().enumerate().skip(3) {
+    for &cell in &cells[3..] {
         assert_eq!(
             hidden_in(&batch, cell),
             (Some(true), Some(true)),
             "spare cell {cell}"
         );
-        // Those in the render window (to 800 pt) move out of sight too.
-        let moved = (row < 16).then_some(-1.0e6);
+        // Those out of the render window (from 800 pt) move out of sight
+        // too: past the last row, they would keep a browser scrolling to
+        // them.
         assert_eq!(
             frame_of(&batch, cell).map(|f| f.origin.y.0),
-            moved,
+            Some(-1.0e6),
             "spare cell {cell}"
         );
     }
