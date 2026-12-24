@@ -213,13 +213,15 @@
   if (!gl) return;
   const program = gl.createProgram();
   for (const [kind, source] of [[gl.VERTEX_SHADER, "attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}"], [gl.FRAGMENT_SHADER, `precision highp float;
-uniform sampler2D word,drag;uniform vec2 size;uniform float t,dark;
+uniform sampler2D word,drag;uniform vec2 size;uniform vec3 press;uniform float t,dark;
 const vec3 LIME=vec3(.42,.86,.10),LEAF=vec3(.10,.76,.30),MINT=vec3(.02,.72,.66),SKY=vec3(.06,.62,.98),BLUE=vec3(.10,.38,.96),IRIS=vec3(.46,.32,.98),ROSE=vec3(.98,.42,.74);
 void main(){
-  vec2 uv=gl_FragCoord.xy/size;
+  // a press sinks the word around the finger; let go, it springs back past flat
+  vec2 off=gl_FragCoord.xy/size.y-press.xy;float dent=exp(-dot(off,off)/.05)*press.z;
+  vec2 at=gl_FragCoord.xy/size.y+off*dent*.42,uv=at*size.y/size;
   float ink=texture2D(word,uv).r;
   if(ink<.004){gl_FragColor=vec4(0.);return;}
-  vec2 p=gl_FragCoord.xy/size.y-(texture2D(drag,uv).rg-.50196)*1.6;
+  vec2 p=at-(texture2D(drag,uv).rg-.50196)*1.6;
   vec2 q=p*2.3;
   for(float i=1.;i<5.;i++)q+=.62/i*sin(i*1.25*q.yx+t*.42*vec2(1.,-.8)+vec2(i*1.7,i*2.6));
   float fold=sin(q.x*1.9+q.y*1.3),band=sin(q.y*2.2-q.x*.8+1.2);
@@ -232,6 +234,7 @@ void main(){
   float shade=smoothstep(.1,-1.,fold),light=pow(max(sin(q.x*1.9+q.y*1.3-.9),0.),7.);
   c=mix(c,c*c*vec3(.55,.92,1.04),shade*mix(.62,.42,dark));
   c+=(1.-c)*light*mix(.30,.46,dark);
+  c=mix(c,c*c*vec3(.6,.9,1.),clamp(dent*mix(.8,.4,dark),0.,1.));c+=(1.-c)*clamp(-dent,0.,1.)*.5;
   gl_FragColor=vec4(c*ink,ink);
 }`]]) {
     const shader = gl.createShader(kind);
@@ -251,7 +254,7 @@ void main(){
     for (const [key, value] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_MIN_FILTER, gl.LINEAR]]) gl.texParameteri(gl.TEXTURE_2D, key, value);
     return gl.TEXTURE0 + i;
   });
-  const size = at2("size"), time = at2("t"), dark = at2("dark"), now = () => performance.now() / 1000;
+  const size = at2("size"), time = at2("t"), dark = at2("dark"), pressed = at2("press"), now = () => performance.now() / 1000;
 
   // The grid, in heights of the canvas: `flow` is the speed of the liquid, `pulled` how far the color has gone.
   const W = 80, H = 44, REACH = 0.16, flow = new Float32Array(W * H * 2), bytes = new Uint8Array(W * H * 4).fill(128);
@@ -266,6 +269,15 @@ void main(){
       const near = Math.exp(-far), cross = 2 * (dx * vy - dy * vx) * near;
       const fx = vx * near + dy * cross, fy = vy * near - dx * cross;
       flow[i] += (fx - flow[i]) * 0.5 * near ** 0.25; flow[i + 1] += (fy - flow[i + 1]) * 0.5 * near ** 0.25;
+    }
+    calmAt = now() + 6;
+  }
+  // The word is let go at (x, y): the color is thrown outward in a ring.
+  function toss(x, y, hard) {
+    const wide = canvas.width / canvas.height;
+    for (let j = 0, i = 0; j < H; j++) for (let k = 0; k < W; k++, i += 2) {
+      const dx = (k + 0.5) / W * wide - x, dy = (j + 0.5) / H - y, far = Math.hypot(dx, dy) / 0.17, out = hard * Math.exp(1 - far * far) / 0.17;
+      flow[i] += dx * out; flow[i + 1] += dy * out;
     }
     calmAt = now() + 6;
   }
@@ -290,6 +302,7 @@ void main(){
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
 
   let frame = 0, seen = false, last = 0, touched = 0;
+  const press = { x: 0, y: 0, held: false, deep: 0, speed: 0 };
   function draw() {
     frame = 0;
     if (!canvas.width) return;
@@ -301,7 +314,12 @@ void main(){
       const k = (round - 4.6) / 1.4, wide = canvas.width / canvas.height, way = Math.floor((t - touched) / 6) % 2 ? -1 : 1;
       stir(wide * (0.5 + way * (k - 0.5) * 0.9), 0.5 + 0.12 * Math.sin(k * 9), way * wide * 0.64, 0.77 * Math.cos(k * 9));
     }
-    if (!calm.matches) run(step);
+    if (calm.matches) press.deep = press.held ? 1 : 0;
+    else {
+      run(step);
+      for (let left = step; left > 0; left -= 0.004) { press.speed += (((press.held ? 1 : 0) - press.deep) * 420 - press.speed * (press.held ? 30 : 11)) * 0.004; press.deep += press.speed * 0.004; }
+    }
+    gl.uniform3f(pressed, press.x, press.y, press.deep);
     gl.uniform2f(size, canvas.width, canvas.height);
     gl.uniform1f(time, calm.matches ? 4 : t);
     gl.uniform1f(dark, root.classList.contains("light") ? 0 : 1);
@@ -331,9 +349,23 @@ void main(){
   new IntersectionObserver(([entry]) => { seen = entry.isIntersecting; if (seen) wake(); }).observe(canvas);
   new MutationObserver(wake).observe(root, { attributeFilter: ["class"] });
   let finger;
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.button) return;
+    const box = canvas.getBoundingClientRect();
+    press.x = (e.clientX - box.left) / box.height; press.y = 1 - (e.clientY - box.top) / box.height;
+    press.held = true; touched = now(); wake();
+  });
+  for (const end of ["pointerup", "pointercancel", "blur"]) addEventListener(end, () => {
+    if (!press.held) return;
+    press.held = false; touched = now();
+    // a quick tap still sinks far enough to be seen
+    if (!calm.matches) { if (press.deep < 0.7) press.speed = Math.max(press.speed, 17); toss(press.x, press.y, 1.1); }
+    wake();
+  });
   canvas.addEventListener("pointermove", (e) => {
     const box = canvas.getBoundingClientRect(), next = [(e.clientX - box.left) / box.height, 1 - (e.clientY - box.top) / box.height, now()], from = finger;
     finger = next; touched = next[2];
+    if (press.held) { press.x = next[0]; press.y = next[1]; if (calm.matches) wake(); }
     if (!from || next[2] - from[2] > 0.12) return;
     // a fast stroke is filled in between two events
     const long = Math.hypot(next[0] - from[0], next[1] - from[1]), pass = Math.max(0.008, next[2] - from[2]), dots = Math.min(8, Math.ceil(long / 0.05));

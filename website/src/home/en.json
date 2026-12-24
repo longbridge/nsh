@@ -79,7 +79,7 @@
       },
       {
         "title": "Motion and shaders",
-        "body": "Springs, gestures that follow the finger and GPU shaders are ready to use. Move the pointer across the word.",
+        "body": "Springs, gestures that follow the finger and GPU shaders are ready to use. Move across the word, or press it.",
         "cta": "Shader"
       },
       {

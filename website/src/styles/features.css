@@ -274,7 +274,7 @@ html:not(.light) .f-t-menu { --sys: #8a72ff; }
 .f-show { height: 352px; margin-bottom: 16px; }
 .f-two > :first-child { grid-column: 1 / -1; }
 .f-two > :first-child > p { max-width: 62em; }
-.f-show canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.f-show canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: pointer; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
 
 /* Windows of whole apps, all of one size */
 .f-window { position: absolute; inset: 24px 28px; display: grid; overflow: hidden; border-radius: 12px; background: var(--page); box-shadow: var(--lift); font-size: 12px; line-height: 18px; }
