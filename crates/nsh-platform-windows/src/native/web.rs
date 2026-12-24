@@ -7013,6 +7013,7 @@ mod tests {
             radii: [0.0; 4],
             continuous: false,
             alpha: 1.0,
+            scale: 1.0,
         }));
         web.focused.set(true);
 
