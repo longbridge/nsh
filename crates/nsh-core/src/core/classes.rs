@@ -215,6 +215,15 @@ impl Part {
     }
 }
 
+/// The header colors resolved from a screen's `Part::Header` classes and
+/// inline style, cached so unchanged restyles do not resend `ScreenConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeaderColors {
+    pub(super) background: Option<Color>,
+    pub(super) title: Option<Color>,
+    pub(super) tint: Option<Color>,
+}
+
 /// What only some nodes have ([`super::Node`]'s `parts`).
 #[derive(Debug, Default)]
 pub(super) struct NodeParts {
@@ -232,6 +241,8 @@ pub(super) struct NodeParts {
     /// `contentClass`; a typed list has none): they are parsed again when
     /// the theme or the design tokens they read change.
     class_names: Vec<(Part, Box<str>)>,
+    /// The last resolved colors of [`Part::Header`].
+    header: Option<HeaderColors>,
     /// The group whose press it shows as a part (`Prop::ProjectedActive`).
     active_group: Option<&'static str>,
     /// It was last styled with that group's press.
@@ -1315,7 +1326,13 @@ impl<M: TextEngine> Core<M> {
         match part {
             Part::Header => {
                 if self.nodes[key as usize].kind == Kind::Screen {
-                    self.mark(key, dirty::SCREEN);
+                    let colors = self.header_colors(key);
+                    if let Some(parts) = self.nodes[key as usize].parts.as_deref_mut()
+                        && parts.header != colors
+                    {
+                        parts.header = colors;
+                        self.mark(key, dirty::SCREEN);
+                    }
                 }
             }
             Part::Content => {
@@ -1328,6 +1345,18 @@ impl<M: TextEngine> Core<M> {
             }
             _ => {}
         }
+    }
+
+    /// The background, title and tint colors resolved from `key`'s
+    /// `Part::Header` classes and inline style; `None` when it has neither.
+    pub(super) fn header_colors(&self, key: Key) -> Option<HeaderColors> {
+        let style = self.part_resolved(key, Part::Header)?;
+        let background = style.view.background_color;
+        Some(HeaderColors {
+            background: (background.0 & 0xff != 0).then_some(background),
+            title: style.text.color,
+            tint: style.view.tint_color,
+        })
     }
 
     /// The padding, gaps and cell alignment a list's `contentClass` sets.

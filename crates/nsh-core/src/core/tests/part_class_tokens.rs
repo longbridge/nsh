@@ -295,3 +295,44 @@ fn a_headers_breakpoint_classes_follow_window_size_and_skip_unrelated_changes() 
     static_c.set_viewport(size_pt(900.0, 800.0));
     assert_eq!(header(static_c.commit()), None);
 }
+
+#[test]
+fn a_headers_breakpoint_classes_send_nothing_without_crossing_a_breakpoint() {
+    let mut c = core();
+    c.set_viewport(size_pt(600.0, 800.0));
+    page(&mut c, "bg-[#112233] md:bg-[#445566]");
+    assert_eq!(
+        header(c.commit()).map(|h| h.0),
+        Some(Some(Color(0x1122_33ff)))
+    );
+
+    // Resizing width without crossing md (768pt) sends no ScreenConfig.
+    for width in [620.0, 700.0, 767.0, 600.0] {
+        c.set_viewport(size_pt(width, 800.0));
+        assert_eq!(header(c.commit()), None, "width {width}");
+    }
+
+    // Resizing height alone sends no ScreenConfig.
+    for height in [820.0, 900.0, 500.0] {
+        c.set_viewport(size_pt(600.0, height));
+        assert_eq!(header(c.commit()), None, "height {height}");
+    }
+
+    // Crossing up to 768pt sends the updated ScreenConfig once.
+    c.set_viewport(size_pt(768.0, 800.0));
+    assert_eq!(
+        header(c.commit()).map(|h| h.0),
+        Some(Some(Color(0x4455_66ff)))
+    );
+    for width in [800.0, 900.0, 1024.0] {
+        c.set_viewport(size_pt(width, 800.0));
+        assert_eq!(header(c.commit()), None, "width {width}");
+    }
+
+    // Crossing back below 768pt sends the updated ScreenConfig once.
+    c.set_viewport(size_pt(767.0, 800.0));
+    assert_eq!(
+        header(c.commit()).map(|h| h.0),
+        Some(Some(Color(0x1122_33ff)))
+    );
+}
