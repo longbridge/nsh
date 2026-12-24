@@ -162,8 +162,8 @@ html:not(.light) .f-t-select .f-raised { background: linear-gradient(#40382b, #3
 .f-edit span + span { background: linear-gradient(var(--rule), var(--rule)) 0 50% / 1px 12px no-repeat; }
 .f-note .off { opacity: 0; scale: .7; }
 .f-phone { position: relative; align-self: end; width: 250px; height: 200px; border-radius: 28px 28px 0 0; overflow: hidden; }
-/* a market app, dark on both themes, with the brand's green and figures in a mono face; its list runs under a tab bar of glass */
-html .f-tile.f-t-scroll { --page: #131416; --text: #f3f1ee; --soft: #8d8b88; --rule: rgb(255 255 255 / 8%); --sys: #79e34a; --up: #3ccf91; --down: #ff6464; --lift: 0 0 0 1px rgb(255 255 255 / 6%), 0 18px 32px -14px rgb(14 24 20 / 45%); }
+/* a market app, dark on both themes, with figures in a mono face; its list runs under a tab bar of glass */
+html .f-tile.f-t-scroll { --page: #131416; --text: #f3f1ee; --soft: #8d8b88; --rule: rgb(255 255 255 / 8%); --up: #3ccf91; --down: #ff6464; --lift: 0 0 0 1px rgb(255 255 255 / 6%), 0 18px 32px -14px rgb(14 24 20 / 45%); }
 .f-stocks { align-self: center; width: 268px; height: 196px; border-radius: 34px; color: var(--text); }
 .f-tabs { position: absolute; inset: auto 13px 13px; display: flex; justify-content: space-between; }
 /* the list dims a little under the bar, and keeps its colors for the glass */
@@ -174,7 +174,7 @@ html .f-tile.f-t-scroll { --page: #131416; --text: #f3f1ee; --soft: #8d8b88; --r
 .f-tabs :is(i, b) { display: grid; place-items: center; }
 .f-tabs > b { width: 46px; }
 .f-tabs i { width: 48px; border-radius: 19px; }
-.f-tabs i.on { background: rgb(255 255 255 / 11%); color: var(--sys); }
+.f-tabs i.on { background: rgb(255 255 255 / 11%); color: #fff; }
 .f-roll { padding: 10px 18px 0; animation: f-roll 6s cubic-bezier(.3, .9, .3, 1) infinite; }
 .f-roll u { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; color: #fff; font-size: 13px; font-weight: 600; text-decoration: none; }
 .f-roll svg { width: 46px; }
