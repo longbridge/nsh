@@ -110,6 +110,15 @@ pub fn engine_context<T: Send + Sync + 'static>() -> Option<Arc<T>> {
     CURRENT.with(|current| current.borrow().as_ref()?.get::<T>())
 }
 
+/// The engine's context on this thread, to move to another thread and
+/// [`EngineContext::enter`] there: `blocking` does this, so the work it
+/// runs off the engine thread still reads the host's values (per the
+/// module doc: read the context first, then move the value). `None`
+/// without one.
+pub fn current_context() -> Option<EngineContext> {
+    CURRENT.with(|current| current.borrow().clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,5 +163,22 @@ mod tests {
         drop(inner);
         assert!(released.load(Ordering::SeqCst));
         assert_eq!(engine_context::<u32>().as_deref(), Some(&7));
+    }
+
+    /// `blocking` moves the context to its thread: the work reads the
+    /// host's values off the engine thread (nsh-elec-quote reads
+    /// `data_dir` in blocking module calls; without this it fell back to
+    /// an ephemeral directory).
+    #[tokio::test]
+    async fn blocking_sees_the_context_it_was_spawned_with() {
+        let context = EngineContext::default().with(9_u32);
+        let _entered = context.enter();
+        let seen = crate::element::blocking(|| engine_context::<u32>().map(|v| *v))
+            .await
+            .expect("join");
+        assert_eq!(seen, Some(9));
+        // The engine thread's own context is untouched by the closure's
+        // guard dropping on the blocking thread.
+        assert_eq!(engine_context::<u32>().as_deref(), Some(&9));
     }
 }

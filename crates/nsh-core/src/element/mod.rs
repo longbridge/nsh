@@ -170,7 +170,7 @@ pub use self::{
         ComponentRef, ElementRef, ElementTarget, ElementTargets, EvaluateOptions, Evaluation,
         FollowTarget, ScrollEdgeTarget,
     },
-    engine_context::{EngineContext, EngineContextGuard, engine_context},
+    engine_context::{EngineContext, EngineContextGuard, current_context, engine_context},
     env::Environment,
     events::{
         CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, HintReason,
