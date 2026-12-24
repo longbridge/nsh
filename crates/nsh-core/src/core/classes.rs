@@ -2410,7 +2410,12 @@ impl<M: TextEngine> Core<M> {
     /// The nearest ancestor of `key` that is `@container` `name` (`""`:
     /// any container).
     fn container_of(&self, key: Key, name: &str) -> Option<Key> {
-        let mut k = self.nodes[key as usize].parent;
+        self.container_from(self.nodes[key as usize].parent, name)
+    }
+
+    /// The nearest node from `k` upward (inclusive) that is `@container`
+    /// `name` (`""`: any container).
+    fn container_from(&self, mut k: Key, name: &str) -> Option<Key> {
         while k != NO_KEY {
             let node = &self.nodes[k as usize];
             if node.classes.as_ref().is_some_and(|c| {
@@ -2445,11 +2450,18 @@ impl<M: TextEngine> Core<M> {
         self.content_width(self.container_of(key, name)?)
     }
 
-    /// `key` was inserted: its classes and those under it were resolved
-    /// where it was (detached, before the insert, no container around), so
-    /// those reading a container now in an `@container` resolve again.
-    pub(super) fn container_moved(&mut self, key: Key) {
-        if self.container_of(key, "").is_none() {
+    /// `key` moved from `old_parent` to its current parent (or detached, with
+    /// `parent == NO_KEY`): its classes and those under it were resolved under
+    /// `old_parent`'s containers, so if either `old_parent` or its new parent
+    /// sits in an `@container`, those reading a container resolve again.
+    pub(super) fn container_moved(&mut self, key: Key, old_parent: Key) {
+        let new_parent = self.nodes[key as usize].parent;
+        if old_parent == new_parent {
+            return;
+        }
+        if self.container_from(old_parent, "").is_none()
+            && self.container_from(new_parent, "").is_none()
+        {
             return;
         }
         if self.nodes[key as usize]

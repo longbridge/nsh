@@ -1064,6 +1064,300 @@ fn container_queries_follow_inserts_and_padding() {
 }
 
 #[test]
+fn container_queries_clear_when_leaving_container() {
+    let mut c = core();
+    c.set_viewport(size_pt(1024.0, 768.0));
+    view_with_classes(&mut c, 2, "@container w-full");
+    view_with_classes(&mut c, 3, "w-full");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            class_op(4, "p-2 @md:p-8"),
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            style_op(5, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 5).unwrap().origin.x.0, 32.0);
+
+    // Direct reparent to a plain non-container parent restores `p-2`.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 3,
+            child: 4,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 5).unwrap().origin.x.0, 8.0);
+
+    // Moving back into the wide container restores `p-8`.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 5).unwrap().origin.x.0, 32.0);
+
+    // Detaching, releasing the old container so `containers` drains, then
+    // inserting into a plain parent still restores `p-2`.
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 4,
+        }],
+    );
+    apply(&mut c, vec![Op::Release { id: 2 }]);
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 3,
+            child: 4,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 5).unwrap().origin.x.0, 8.0);
+}
+
+#[test]
+fn container_queries_follow_subtree_migration() {
+    let mut c = core();
+    c.set_viewport(size_pt(1024.0, 768.0));
+    view_with_classes(&mut c, 2, "@container/outer w-full");
+    view_with_classes(&mut c, 3, "w-full");
+    apply(
+        &mut c,
+        vec![
+            // Plain wrapper (no `@md:` of its own) holding a descendant that reads the outer container.
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            class_op(5, "p-2 @md:p-8"),
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            // Inner container with one child querying the inner container and one querying `outer`.
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            class_op(7, "@container w-[600px]"),
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            class_op(8, "p-2 @md:p-8"),
+            Op::Create {
+                id: 9,
+                tag: Tag::View,
+            },
+            style_op(9, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 8,
+                child: 9,
+                before: None,
+            },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            class_op(10, "p-2 @md/outer:p-8"),
+            Op::Create {
+                id: 11,
+                tag: Tag::View,
+            },
+            style_op(11, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            Op::Insert {
+                parent: 7,
+                child: 8,
+                before: None,
+            },
+            Op::Insert {
+                parent: 7,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 7,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 6).unwrap().origin.x.0, 32.0);
+    assert_eq!(frame_of(&batch, 9).unwrap().origin.x.0, 32.0);
+    assert_eq!(frame_of(&batch, 11).unwrap().origin.x.0, 32.0);
+
+    // Moving the plain wrapper out restores `p-2` on its descendant.
+    // Moving the inner container out keeps `p-8` for the inner query and restores `p-2` for `outer`.
+    apply(
+        &mut c,
+        vec![
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 7,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 6).unwrap().origin.x.0, 8.0);
+    // Node 9 keeps `p-8` from its moved inner container, so no frame item is emitted.
+    assert_eq!(frame_of(&batch, 9), None);
+    let key9 = c.key(9).unwrap();
+    assert_eq!(c.nodes[key9 as usize].frame.origin.x.0, 32.0);
+    assert_eq!(frame_of(&batch, 11).unwrap().origin.x.0, 8.0);
+}
+
+#[test]
+fn container_queries_follow_switching_containers() {
+    let mut c = core();
+    c.set_viewport(size_pt(1024.0, 768.0));
+    view_with_classes(&mut c, 2, "@container w-[600px]");
+    view_with_classes(&mut c, 3, "@container w-[300px]");
+    view_with_classes(&mut c, 4, "@container/wide w-[600px]");
+    view_with_classes(&mut c, 5, "@container/other w-[600px]");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            class_op(6, "p-2 @md:p-8"),
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            style_op(7, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 6,
+                child: 7,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 6,
+                before: None,
+            },
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            class_op(8, "p-2 @md/wide:p-8"),
+            Op::Create {
+                id: 9,
+                tag: Tag::View,
+            },
+            style_op(9, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 8,
+                child: 9,
+                before: None,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 8,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 7).unwrap().origin.x.0, 32.0);
+    assert_eq!(frame_of(&batch, 9).unwrap().origin.x.0, 32.0);
+
+    // Wide -> narrow and named `wide` -> differently-named `other`.
+    apply(
+        &mut c,
+        vec![
+            Op::Insert {
+                parent: 3,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: 5,
+                child: 8,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 7).unwrap().origin.x.0, 8.0);
+    assert_eq!(frame_of(&batch, 9).unwrap().origin.x.0, 8.0);
+
+    // Switching back to the wide container restores `p-8`.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 2,
+            child: 6,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 7).unwrap().origin.x.0, 32.0);
+}
+
+#[test]
 fn fractional_translations_follow_the_size() {
     let mut c = core();
     view_with_classes(&mut c, 2, "w-20 h-10 -translate-x-1/2 translate-y-full");
