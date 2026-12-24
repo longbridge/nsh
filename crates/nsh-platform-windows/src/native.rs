@@ -787,7 +787,7 @@ pub(crate) fn has_composed_hosts(surface: &Surface) -> bool {
             Host::Component(c) => c.view.upgrade().or_else(|| surface.view(c.id)),
             _ => None,
         };
-        view.is_some_and(|view| crate::app_window::window_of(surface, &view) == nsh_core::ROOT_ID)
+        view.is_some_and(|view| crate::app_window::is_root_window(surface, &view))
     })
 }
 
@@ -818,7 +818,7 @@ pub(crate) fn composition_rebound(surface: &Rc<Surface>, composition: &Rc<Compos
         // of the surface's own windows keeps its portal there.
         let in_root = web
             .view(surface)
-            .is_some_and(|view| crate::app_window::window_of(surface, &view) == nsh_core::ROOT_ID);
+            .is_some_and(|view| crate::app_window::is_root_window(surface, &view));
         if in_root {
             web.rebind_to(composition.clone());
         }
@@ -835,9 +835,7 @@ pub(crate) fn composition_rebound(surface: &Rc<Surface>, composition: &Rc<Compos
                         .view
                         .upgrade()
                         .and_then(|view| surface.view(view.id()))
-                        .is_some_and(|view| {
-                            crate::app_window::window_of(surface, &view) == nsh_core::ROOT_ID
-                        })
+                        .is_some_and(|view| crate::app_window::is_root_window(surface, &view))
             }
         };
         if !bound_here {
@@ -1343,19 +1341,21 @@ impl ComponentItem {
                     Some(visual)
                 }
                 // Another view holds the child: not this owner's failure
-                // to retry boundedly or fall back from — it nests here
-                // whenever that view lets go, staying hidden until then.
+                // to retry boundedly or fall back from — register as
+                // waiting (its let-go wakes this surface) and stay
+                // hidden until then.
                 Err(crate::surface::EmbedRefusal::HeldByOther) => {
-                    if self.embed_retries.get() < EMBED_RETRIES {
-                        self.embed_retries.set(self.embed_retries.get() + 1);
-                        view.changed();
+                    if !self.closed.get() {
+                        child.note_host_waiting(surface);
                     }
                     return false;
                 }
                 Err(crate::surface::EmbedRefusal::Cycle) => {
                     log::warn!("native: an embedded AppView would nest in a cycle");
-                    self.mark_fallback_owner(owner);
-                    view.changed();
+                    if !self.closed.get() {
+                        self.mark_fallback_owner(owner);
+                        view.changed();
+                    }
                     return false;
                 }
                 Err(
@@ -4081,11 +4081,10 @@ mod tests {
         // One host view per embedded surface: a second view's embed is
         // refused, and the standing binding is untouched.
         let rival = crate::compose::Portal::new(composition_b.clone()).unwrap();
-        assert!(
-            child_surface
-                .embed_under(host_surface, 61, &composition_b, &rival)
-                .is_err()
-        );
+        assert!(matches!(
+            child_surface.embed_under(host_surface, 61, &composition_b, &rival),
+            Err(crate::surface::EmbedRefusal::HeldByOther)
+        ));
         assert!(item.compose_at_in(owner_b, Some(&at), &[]));
 
         window_closing(host_surface, host.hwnd());

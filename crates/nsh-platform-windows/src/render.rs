@@ -458,17 +458,15 @@ impl<'a> DrawCx<'a> {
 
     /// A composed item (`item`, `size` points with `radii`, at `m`) is
     /// drawn here: records where it goes, and what follows goes into the
-    /// next layer. `false` when it is clipped away entirely.
+    /// next layer. Its placement, or `None` when clipped away entirely.
     fn compose(
         &mut self,
         item: &Rc<dyn Hosted>,
         m: Mat4,
         size: (f32, f32),
         radii: CornerRadii,
-    ) -> bool {
-        let Some(at) = self.placement(m, size, radii, item.keeps_child_window()) else {
-            return false;
-        };
+    ) -> Option<Placement> {
+        let at = self.placement(m, size, radii, item.keeps_child_window())?;
         let clips = if item.wants_clips() {
             self.rounded_clips(self.scale)
         } else {
@@ -482,7 +480,7 @@ impl<'a> DrawCx<'a> {
         if let Some(split) = &mut self.split {
             split.pending = true;
         }
-        true
+        Some(at)
     }
 
     /// Where something of `size` points with `radii`, at `m`, goes in the
@@ -508,10 +506,16 @@ impl<'a> DrawCx<'a> {
         // page and the child window rect is only an approximation.
         let scaled = keeps_child_window
             && m.is_affine()
+            && m.m[2][2] == 1.0
+            && m.m[0][2] == 0.0
+            && m.m[1][2] == 0.0
+            && m.m[2][0] == 0.0
+            && m.m[2][1] == 0.0
             && t.M12 == 0.0
             && t.M21 == 0.0
             && t.M11 != 0.0
-            && t.M22 != 0.0;
+            && t.M22 != 0.0
+            && (t.M11.abs() == t.M22.abs() || radii.is_zero());
         let (fx, fy) = if scaled {
             (t.M11.abs(), t.M22.abs())
         } else {
@@ -531,15 +535,10 @@ impl<'a> DrawCx<'a> {
             matrix.M32 = matrix.M32.round();
         }
         if scaled {
-            // The scaled bounds' corner (a flip's AABB minimum).
-            let scaled_size = (
-                (size.0 * fx * s).round() as i32,
-                (size.1 * fy * s).round() as i32,
-            );
-            let bounds = crate::compose::map_bounds(
-                &matrix,
-                &rect_f(0.0, 0.0, scaled_size.0 as f32, scaled_size.1 as f32),
-            );
+            // The scaled bounds' corner: the generic matrix over the
+            // unscaled rect (a flip's AABB minimum).
+            let bounds =
+                crate::compose::map_bounds(&matrix, &rect_f(0.0, 0.0, size.0 * s, size.1 * s));
             matrix = Matrix3x2 {
                 M11: 1.0,
                 M12: 0.0,
@@ -2023,12 +2022,13 @@ pub(super) fn draw_content_inner(
                 }
             };
             let size = (r.size.width.0, r.size.height.0);
-            let recorded = cx.compose(&native.item, m, size, radii);
+            let placed = cx.compose(&native.item, m, size, radii);
             // A composed item that keeps a child window for its input
             // (an embedded `AppView`, [`crate::native`]) still follows
             // its view with that window, as a windowed item does below.
-            if recorded && native.item.keeps_child_window() {
-                let at = cx.composed.last().expect("compose recorded").at;
+            if let Some(at) = placed
+                && native.item.keeps_child_window()
+            {
                 let rect = windowed_rect(&at);
                 cx.drawn.push((native.item.clone(), rect));
             }
@@ -9199,46 +9199,55 @@ mod tests {
         let Ok(gfx) = gfx::get() else {
             return;
         };
-        let surface = Surface::new(Default::default());
-        surface.resized((400, 400), 1.0);
-        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
-        let container = view(
-            Some(&surface.root),
-            2,
-            ViewKind::View,
-            rect(0.0, 0.0, 200.0, 200.0),
-        );
-        {
-            let mut transform = nsh_core::Transform::IDENTITY;
-            transform.push(nsh_core::TransformKind::Scale, 2.0);
-            container.state_mut().style.transform = transform;
-        }
-        let host = view(
-            Some(&container),
-            3,
-            ViewKind::Native,
-            rect(20.0, 20.0, 100.0, 60.0),
-        );
-        let item: Rc<dyn Hosted> = Rc::new(Item);
-        host.state_mut().natives.push(crate::view::Native {
-            item,
-            rect: rect(0.0, 0.0, 100.0, 60.0),
-        });
+        // (scale, expected window-rect origin): scaled about the
+        // container's centre (100, 100), the host's (20, 20)-(120, 80)
+        // box maps to (-60, -60)-(140, 60) at 2x, and to the AABB
+        // (60, 140)-(260, 260) at -2x.
+        for (scale, origin) in [(2.0f32, (-60, -60)), (-2.0f32, (60, 140))] {
+            let surface = Surface::new(Default::default());
+            surface.resized((400, 400), 1.0);
+            surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+            let container = view(
+                Some(&surface.root),
+                2,
+                ViewKind::View,
+                rect(0.0, 0.0, 200.0, 200.0),
+            );
+            {
+                let mut transform = nsh_core::Transform::IDENTITY;
+                transform.push(nsh_core::TransformKind::Scale, scale);
+                container.state_mut().style.transform = transform;
+            }
+            let host = view(
+                Some(&container),
+                3,
+                ViewKind::Native,
+                rect(20.0, 20.0, 100.0, 60.0),
+            );
+            let item: Rc<dyn Hosted> = Rc::new(Item);
+            host.state_mut().natives.push(crate::view::Native {
+                item,
+                rect: rect(0.0, 0.0, 100.0, 60.0),
+            });
 
-        let back = target(&gfx, (400, 400));
-        let drawn = draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
-        assert_eq!(drawn.composed.len(), 1);
-        let at = &drawn.composed[0].at;
-        assert_eq!(
-            (at.matrix.M11, at.matrix.M12, at.matrix.M21, at.matrix.M22),
-            (1.0, 0.0, 0.0, 1.0)
-        );
-        assert_eq!(at.size, (200, 120));
-        assert_eq!(drawn.items.len(), 1);
-        let rect = drawn.items[0].1;
-        assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (200, 120));
-        // Scaled 2x about the container's centre (100, 100): the host's
-        // (20, 20) corner lands at 100 + (20 - 100) * 2 = -60.
-        assert_eq!((rect.left, rect.top), (-60, -60));
+            let back = target(&gfx, (400, 400));
+            let drawn = draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+            assert_eq!(drawn.composed.len(), 1, "scale {scale}");
+            let at = &drawn.composed[0].at;
+            assert_eq!(
+                (at.matrix.M11, at.matrix.M12, at.matrix.M21, at.matrix.M22),
+                (1.0, 0.0, 0.0, 1.0),
+                "scale {scale}"
+            );
+            assert_eq!(at.size, (200, 120), "scale {scale}");
+            assert_eq!(drawn.items.len(), 1, "scale {scale}");
+            let rect = drawn.items[0].1;
+            assert_eq!(
+                (rect.right - rect.left, rect.bottom - rect.top),
+                (200, 120),
+                "scale {scale}"
+            );
+            assert_eq!((rect.left, rect.top), origin, "scale {scale}");
+        }
     }
 }

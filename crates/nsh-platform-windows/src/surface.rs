@@ -531,6 +531,12 @@ pub(crate) struct Surface {
     /// items need one), so a surface that drew partial frames before
     /// embedding draws them again after.
     had_composition: Cell<bool>,
+    /// Host surfaces waiting for this surface to let go (see
+    /// `note_host_waiting`): woken by the next transplant away.
+    waiting_hosts: RefCell<Vec<Weak<Surface>>>,
+    /// A composition installed only as `composition` (no base): kept
+    /// alive here so the Weak does not die with its maker.
+    held_composition: RefCell<Option<Rc<crate::compose::Composition>>>,
     /// Surfaces nested in this surface's composition
     /// ([`Surface::embed_under`]), kept by `transplant` as they nest
     /// and leave.
@@ -673,6 +679,8 @@ impl Surface {
             embedded_in: RefCell::default(),
             own_composition: Cell::new(false),
             had_composition: Cell::new(false),
+            waiting_hosts: RefCell::default(),
+            held_composition: RefCell::default(),
             nested: RefCell::default(),
             composed: RefCell::default(),
             on_resized: RefCell::default(),
@@ -1875,10 +1883,10 @@ impl Surface {
     }
 
     /// Whether `screen` (screen coordinates) is covered for this
-    /// surface's view in its host surface: the host draws something
-    /// else there, so this surface's window lets the pointer pass
-    /// (`WM_NCHITTEST`'s `HTTRANSPARENT`). `false` also when the host
-    /// or its view cannot be found: the pointer then stays here.
+    /// surface's view in its host surface, so this surface's window
+    /// lets the pointer pass (`WM_NCHITTEST`'s `HTTRANSPARENT`).
+    /// `false` also when the host or its view cannot be found: the
+    /// pointer then stays here.
     pub(crate) fn embedded_covered(&self, screen: POINT) -> bool {
         let Some((host, id)) = self
             .embedded_in()
@@ -1933,10 +1941,8 @@ impl Surface {
         // One host view per embedded surface, rechecked here: two views
         // mounting the same child in one batch both pass registration.
         if let Some((current, current_view)) = self.embedded_in()
-            && !(current_view == view
-                && current
-                    .upgrade()
-                    .is_some_and(|h| Rc::ptr_eq(&h, host_surface)))
+            && let Some(current) = current.upgrade()
+            && !(current_view == view && Rc::ptr_eq(&current, host_surface))
         {
             return Err(EmbedRefusal::HeldByOther);
         }
@@ -1998,8 +2004,8 @@ impl Surface {
         // surface that drew partial ones.
         let install = self.had_composition.get() || crate::native::has_composed_hosts(self);
         let next = self.own_composition.get().then(|| own.clone());
-        let weak_install = install.then(|| own.clone());
-        if !self.transplant(next, None, weak_install) {
+        let composition_install = install.then(|| own.clone());
+        if !self.transplant(next, None, composition_install) {
             log::warn!("surface: cannot leave the host composition while painting");
             return false;
         }
@@ -2030,13 +2036,26 @@ impl Surface {
         }
     }
 
+    /// Registers `host` as waiting for this surface to let go: the next
+    /// transplant away wakes it (`invalidate_main`), so its bind is
+    /// retried without polling.
+    pub(crate) fn note_host_waiting(&self, host: &Rc<Surface>) {
+        let mut waiting = self.waiting_hosts.borrow_mut();
+        if !waiting
+            .iter()
+            .any(|weak| weak.upgrade().is_some_and(|s| Rc::ptr_eq(&s, host)))
+        {
+            waiting.push(Rc::downgrade(host));
+        }
+    }
+
     /// Swaps the composition this surface's tree hangs on (`next` is the
     /// base: the nested composition while embedded, this window's own
     /// or `None` otherwise), releasing its swap chains and detaching
-    /// the old tree first. `weak` is installed as the surface's
-    /// composition (`composition()`), which every frame with one draws
-    /// whole: callers pass it only when the surface had a composition
-    /// before embedding or has hosted items needing one now.
+    /// the old tree first. `composition_install` is installed as the
+    /// surface's composition (`composition()`), which every frame with
+    /// one draws whole: callers pass it only when the surface had a
+    /// composition before embedding or has hosted items needing one now.
     /// `false` while a frame owns the surface or its swap chain is
     /// borrowed: nothing is detached or released, and the caller keeps
     /// the current tree (logged there).
@@ -2044,7 +2063,7 @@ impl Surface {
         self: &Rc<Self>,
         next: Option<Rc<crate::compose::Composition>>,
         embedded: Option<(Weak<Surface>, NodeId)>,
-        weak: Option<Rc<crate::compose::Composition>>,
+        composition_install: Option<Rc<crate::compose::Composition>>,
     ) -> bool {
         if self.painting.get() || self.swap.try_borrow_mut().is_err() {
             return false;
@@ -2054,10 +2073,14 @@ impl Surface {
             old.detach();
         }
         *self.composition.borrow_mut() = Default::default();
-        *self.base.borrow_mut() = next;
-        if let Some(weak) = &weak {
-            *self.composition.borrow_mut() = Rc::downgrade(weak);
+        *self.base.borrow_mut() = next.clone();
+        if let Some(install) = &composition_install {
+            *self.composition.borrow_mut() = Rc::downgrade(install);
         }
+        *self.held_composition.borrow_mut() = match (&next, &composition_install, &embedded) {
+            (None, Some(install), None) => Some(install.clone()),
+            _ => None,
+        };
         let previous = self.embedded_in.borrow_mut().take();
         *self.embedded_in.borrow_mut() = embedded.clone();
         if let Some((host, _)) = &previous
@@ -2066,9 +2089,12 @@ impl Surface {
             host.nested
                 .borrow_mut()
                 .retain(|weak| weak.upgrade().is_none_or(|s| s.key() != self.key()));
-            // A view waiting to take this surface over (same batch, other
-            // surface) nests at its next frame: ask its host to draw one.
-            if !Rc::ptr_eq(&host, self) {
+            // A view waiting to take this surface over nests at its next
+            // frame: ask its host to draw one.
+            host.invalidate_main();
+        }
+        for waiting in std::mem::take(&mut *self.waiting_hosts.borrow_mut()) {
+            if let Some(host) = waiting.upgrade() {
                 host.invalidate_main();
             }
         }
