@@ -12,7 +12,7 @@ use std::{ffi::c_void, ptr::NonNull};
 
 use objc2::{msg_send, runtime::AnyObject, sel};
 use objc2_core_foundation::{CFType, CGFloat, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{CGColor, CGPath, CGPathElement, CGPathElementType};
+use objc2_core_graphics::{CGColor, CGPath};
 use objc2_foundation::{NSNumber, NSObjectProtocol, NSString, NSValue};
 use objc2_quartz_core::{
     CACurrentMediaTime, CALayer, CAMediaTiming, CASpringAnimation, CATransform3D,
@@ -134,7 +134,8 @@ fn way(from: &AnyObject, to: &AnyObject, shown: Option<&AnyObject>) -> Option<Ve
     (a.len() == b.len()).then(|| ways.collect())
 }
 
-/// The numbers of a number, point, size, rectangle, color or path.
+/// The numbers of a number, point, size, rectangle, color or path
+/// (its box).
 fn numbers(value: &AnyObject) -> Option<Vec<f64>> {
     if let Some(n) = value.downcast_ref::<NSNumber>() {
         return Some(vec![n.as_f64()]);
@@ -163,7 +164,7 @@ fn numbers(value: &AnyObject) -> Option<Vec<f64>> {
         // SAFETY: a color has as many components as it says.
         return Some(unsafe { std::slice::from_raw_parts(parts, n) }.to_vec());
     }
-    value.downcast_ref::<CGPath>().map(points)
+    value.downcast_ref::<CGPath>().map(outline)
 }
 
 /// The struct `T` in `value`, an `NSValue` of the type whose encoding starts
@@ -190,29 +191,12 @@ fn transform(value: &AnyObject) -> Option<CATransform3D> {
     structure(value, b"{CATransform3D=")
 }
 
-/// The coordinates of `path`'s points.
-fn points(path: &CGPath) -> Vec<f64> {
-    unsafe extern "C-unwind" fn visit(info: *mut c_void, element: NonNull<CGPathElement>) {
-        // SAFETY: `info` is the `Vec` passed below, alive through the call.
-        let out = unsafe { &mut *info.cast::<Vec<f64>>() };
-        // SAFETY: Core Graphics passes a valid element.
-        let element = unsafe { element.as_ref() };
-        let n = match element.r#type {
-            CGPathElementType::MoveToPoint | CGPathElementType::AddLineToPoint => 1,
-            CGPathElementType::AddQuadCurveToPoint => 2,
-            CGPathElementType::AddCurveToPoint => 3,
-            _ => 0,
-        };
-        for i in 0..n {
-            // SAFETY: an element has as many points as its type.
-            let p = unsafe { *element.points.as_ptr().add(i) };
-            out.extend([p.x, p.y]);
-        }
-    }
-    let mut out: Vec<f64> = Vec::new();
-    // SAFETY: `visit` writes to `out` only during the call.
-    unsafe { CGPath::apply(Some(path), (&raw mut out).cast(), Some(visit)) };
-    out
+/// The box around `path`. Not its points: what Core Animation shows on the
+/// way need not be made of the elements of the path it was given, and the
+/// paths NSH animates (shadows, masks) move with a size.
+fn outline(path: &CGPath) -> Vec<f64> {
+    let r = CGPath::path_bounding_box(Some(path));
+    vec![r.origin.x, r.origin.y, r.size.width, r.size.height]
 }
 
 /// A transform as Core Animation interpolates it: moved, scaled and skewed
@@ -346,7 +330,6 @@ fn turn_way(
 mod tests {
     use nsh_core::{Transition, TransitionProps, element::Spring};
     use objc2::{MainThreadMarker, rc::Retained};
-    use objc2_core_foundation::CFRetained;
     use objc2_core_graphics::CGMutablePath;
     use objc2_foundation::ns_string;
     use objc2_quartz_core::CATransaction;
@@ -476,17 +459,35 @@ mod tests {
 
     #[test]
     fn a_path_keeps_its_speed() {
-        let rect = |w: f64| -> Retained<AnyObject> {
-            let path: CFRetained<CGMutablePath> = CGMutablePath::new();
+        let value = |path: &CGMutablePath| {
+            let layer = CALayer::new();
+            layer.setShadowPath(Some(path));
+            crate::interaction::value(&layer, ns_string!("shadowPath")).expect("a path")
+        };
+        let rect = |w: f64| {
+            let path = CGMutablePath::new();
             let r = CGRect::new(CGPoint::ZERO, CGSize::new(w, 10.0));
             // SAFETY: a valid path and a null transform.
             unsafe { CGMutablePath::add_rect(Some(&path), std::ptr::null(), r) };
-            let layer = CALayer::new();
-            layer.setShadowPath(Some(&path));
-            crate::interaction::value(&layer, ns_string!("shadowPath")).expect("a path")
+            value(&path)
+        };
+        // The same shape of other elements, as on screen midway.
+        let shown = {
+            let (path, m) = (CGMutablePath::new(), std::ptr::null());
+            let corners = [(150.0, 0.0), (150.0, 10.0), (0.0, 10.0), (0.0, 0.0)];
+            // SAFETY: a valid path and null transforms.
+            unsafe {
+                CGMutablePath::move_to_point(Some(&path), m, 0.0, 0.0);
+                let (mut x0, mut y0) = (0.0, 0.0);
+                for (x, y) in corners {
+                    CGMutablePath::add_curve_to_point(Some(&path), m, x0, y0, x, y, x, y);
+                    (x0, y0) = (x, y);
+                }
+            }
+            value(&path)
         };
         let old = spring(40.0, &rect(0.0), &rect(300.0));
-        let v = speed_along(&old, 100.05, &rect(150.0), &rect(0.0)).expect("moving");
+        let v = speed_along(&old, 100.05, &shown, &rect(0.0)).expect("moving");
         let expected = -2.0 * rate(STIFFNESS, 40.0, 0.0, 0.05);
         assert!((v - expected).abs() < 1e-6, "{v}, not {expected}");
     }
