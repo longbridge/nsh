@@ -12,6 +12,10 @@ import {
   setDispatcher,
   setFrames,
   addFont,
+  setJsResponder,
+  clearJsResponder,
+  isAncestorOf,
+  measureNode,
 } from "native:nsh";
 import {
   Cell,
@@ -26,11 +30,42 @@ import {
   write,
   Owner,
 } from "nsh-reactive";
-import type { Bounds, InputRef, JSX, ListRef, NativeComponentRef, Point, RevealOptions, ScrollRef, VideoRef, WebViewRef } from "nsh:types";
+import type {
+  Bounds,
+  CoalescedSample,
+  GestureResponderEvent,
+  InputRef,
+  JSX,
+  ListRef,
+  Modifiers,
+  NativeComponentRef,
+  Point,
+  PointerType,
+  ResponderGestureState,
+  RevealOptions,
+  ScrollRef,
+  TouchPoint,
+  VideoRef,
+  WebViewRef,
+} from "nsh:types";
 import { installWeb } from "nsh:web";
 // The declarations' types (that module imports `nsh:impl`, which imports this
 // one: types only).
 import type { ListProps, ListSlot, ReadonlyListSource } from "nsh:decl.d.ts";
+
+/** The calls waiting for the core's answers, by number (settled by
+ * `runtime/components.ts`'s reply listener). */
+export const replies: Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }> = new Map<
+  number,
+  { resolve: (v: any) => void; reject: (e: Error) => void }
+>();
+
+/** A promise of the core's answer to call `call`. */
+export function awaitReply<R>(call: number): Promise<R> {
+  return new Promise<R>((resolve: (v: R) => void, reject: (e: Error) => void): void => {
+    replies.set(call, { resolve: (v: any): void => resolve(v), reject });
+  });
+}
 
 const warned: Set<string> = new Set<string>();
 
@@ -69,8 +104,8 @@ export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRe
     notYet("selectAll()");
   }
   measure(): Promise<{ bounds: Bounds; pagePosition: Point } | null> {
-    notYet("measure()");
-    return Promise.resolve(null);
+    // (Answered as module functions' calls are: `runtime/components.ts`.)
+    return awaitReply<{ bounds: Bounds; pagePosition: Point } | null>(measureNode(this.id));
   }
   reveal(options?: RevealOptions): void {
     notYet("reveal()");
@@ -230,11 +265,17 @@ function replace(parent: ViewNode, current: ViewNode[], next: ViewNode[], marker
     kept = 0;
     for (const c of current) {
       if (kept < next.length && c === next[kept]) kept++;
-      else removeNode(parent.id, c.id);
+      else {
+        removeNode(parent.id, c.id);
+        if (touchesFollowed()) touchRemoved(c.id);
+      }
     }
     return;
   }
-  for (const c of current) removeNode(parent.id, c.id);
+  for (const c of current) {
+    removeNode(parent.id, c.id);
+    if (touchesFollowed() && next.indexOf(c) < 0) touchRemoved(c.id);
+  }
   for (const n of next) insertNode(parent.id, n.id, marker);
 }
 
@@ -321,7 +362,18 @@ function setHandlerOf(id: number, name: string, value: any): void {
   } else if (map !== undefined) {
     map.delete(name);
   }
-  if (had !== has) listen(id, name, has);
+  if (had === has) return;
+  if (TOUCH_HANDLERS.has(name)) {
+    // The touch and responder handlers: the view listens to touches
+    // (`onTouch`) while it has any.
+    const before = touchHandlerCount(id);
+    const after = before + (has ? 1 : -1);
+    if (after > 0) touchHandlers.set(id, after);
+    else touchHandlers.delete(id);
+    if (before === 0 || after === 0) listen(id, "onTouch", after > 0);
+    return;
+  }
+  listen(id, name, has);
 }
 
 function json(v: any): string {
@@ -338,6 +390,10 @@ export function prop(node: ViewNode, name: string, value: any): void {
   if (name === "ref") {
     if (typeof value === "function") value(node);
     return;
+  }
+  if (name === "panActivation") {
+    if (value === undefined || value === null) panGated.delete(node.id);
+    else panGated.add(node.id);
   }
   setProp(node.id, name, json(value));
 }
@@ -365,8 +421,451 @@ export function spread(node: ViewNode, source: any, skip?: any): void {
   });
 }
 
+// ----- touches and the gesture responder -----
+//
+// nsh-js's `touch.rs` (and the web platform's `gesture.js`): views with a
+// touch or responder handler listen to touches (`onTouch`), which arrive
+// with the path of listening views from the target outwards. Touch
+// handlers capture inwards and bubble outwards; the responder is
+// negotiated with the `…ShouldSetResponder` handlers, which also get the
+// gesture since the first finger went down. A view with `panActivation`
+// is not asked: it becomes the responder when the platform activates its
+// pan (`activated`).
+
+const TOUCH_HANDLERS: Set<string> = new Set<string>([
+  "onTouchStart",
+  "onTouchMove",
+  "onTouchEnd",
+  "onTouchCancel",
+  "onTouchStartCapture",
+  "onTouchMoveCapture",
+  "onTouchEndCapture",
+  "onTouchCancelCapture",
+  "onStartShouldSetResponder",
+  "onMoveShouldSetResponder",
+  "onStartShouldSetResponderCapture",
+  "onMoveShouldSetResponderCapture",
+  "onResponderGrant",
+  "onResponderReject",
+  "onResponderStart",
+  "onResponderMove",
+  "onResponderEnd",
+  "onResponderRelease",
+  "onResponderTerminate",
+  "onResponderTerminationRequest",
+]);
+
+/** How many touch handlers each view has. */
+const touchHandlers: Map<number, number> = new Map<number, number>();
+/** The views waiting for their pan (`panActivation`). */
+const panGated: Set<number> = new Set<number>();
+
+function touchHandlerCount(id: number): number {
+  const n = touchHandlers.get(id);
+  return n === undefined ? 0 : n;
+}
+
+/** A finger of the core's touch event (`payload.rs`). */
+interface TouchPointJson {
+  identifier: number;
+  target: number;
+  path: number[];
+  pageX: number;
+  pageY: number;
+  locationX: number;
+  locationY: number;
+  changed: boolean;
+  pointerType: PointerType;
+  pressure: number;
+  tiltX: number;
+  tiltY: number;
+  eraser: boolean;
+  barrel: boolean;
+  coalesced: CoalescedSample[];
+  timestamp: number;
+}
+
+/** The core's touch event (`payload.rs`). */
+interface TouchJson {
+  phase: "start" | "move" | "end" | "cancel";
+  timestamp: number;
+  modifiers: Modifiers;
+  activated?: number;
+  points: TouchPointJson[];
+}
+
+function touchPoint(p: TouchPointJson): TouchPoint {
+  return {
+    identifier: p.identifier,
+    target: p.target,
+    pageX: p.pageX,
+    pageY: p.pageY,
+    locationX: p.locationX,
+    locationY: p.locationY,
+    timestamp: p.timestamp,
+    pointerType: p.pointerType,
+    pressure: p.pressure,
+    tiltX: p.tiltX,
+    tiltY: p.tiltY,
+    eraser: p.eraser,
+    barrel: p.barrel,
+    coalesced: p.coalesced,
+  };
+}
+
+/** What the touch and responder handlers get. */
+class ResponderEvent implements GestureResponderEvent {
+  identifier: number;
+  target: number;
+  pageX: number;
+  pageY: number;
+  locationX: number;
+  locationY: number;
+  timestamp: number;
+  pointerType: PointerType;
+  pressure: number;
+  tiltX: number;
+  tiltY: number;
+  eraser: boolean;
+  barrel: boolean;
+  coalesced: CoalescedSample[];
+  touches: TouchPoint[];
+  changedTouches: TouchPoint[];
+  modifiers: Modifiers;
+  stopped: boolean = false;
+  constructor(about: TouchPoint, touches: TouchPoint[], changed: TouchPoint[], modifiers: Modifiers) {
+    this.identifier = about.identifier;
+    this.target = about.target;
+    this.pageX = about.pageX;
+    this.pageY = about.pageY;
+    this.locationX = about.locationX;
+    this.locationY = about.locationY;
+    this.timestamp = about.timestamp;
+    this.pointerType = about.pointerType;
+    this.pressure = about.pressure;
+    this.tiltX = about.tiltX;
+    this.tiltY = about.tiltY;
+    this.eraser = about.eraser;
+    this.barrel = about.barrel;
+    this.coalesced = about.coalesced;
+    this.touches = touches;
+    this.changedTouches = changed;
+    this.modifiers = modifiers;
+  }
+  get nativeEvent(): GestureResponderEvent {
+    return this;
+  }
+  stopPropagation(): void {
+    this.stopped = true;
+  }
+}
+
+/** The gesture since the first finger went down (nsh-core's
+ * `PanGesture`): the fingers' centroid, how far it moved and how fast. A
+ * finger going down or up makes the centroid jump, which is no movement. */
+class TouchGesture {
+  moveX: number = 0;
+  moveY: number = 0;
+  x0: number = 0;
+  y0: number = 0;
+  dx: number = 0;
+  dy: number = 0;
+  vx: number = 0;
+  vy: number = 0;
+  numberActiveTouches: number = 0;
+  // The centroid, time and fingers of the last update.
+  lastX: number = 0;
+  lastY: number = 0;
+  lastT: number = 0;
+  lastN: number = 0;
+
+  begin(t: TouchJson): void {
+    const c = centroid(t);
+    this.moveX = c[0];
+    this.moveY = c[1];
+    this.x0 = c[0];
+    this.y0 = c[1];
+    this.dx = 0;
+    this.dy = 0;
+    this.vx = 0;
+    this.vy = 0;
+    this.numberActiveTouches = c[2];
+    this.lastX = c[0];
+    this.lastY = c[1];
+    this.lastT = t.timestamp;
+    this.lastN = c[2];
+  }
+
+  update(t: TouchJson): void {
+    const c = centroid(t);
+    const x = c[0];
+    const y = c[1];
+    const n = c[2];
+    if (t.timestamp === this.lastT && n === this.lastN) return;
+    this.numberActiveTouches = n;
+    if (n === 0) {
+      // The last finger lifted: the gesture ends where the fingers were.
+      this.lastT = t.timestamp;
+      this.lastN = 0;
+      return;
+    }
+    if (n === this.lastN) {
+      // Timestamps are milliseconds, velocities per second.
+      const dt = Math.max(t.timestamp - this.lastT, 1) / 1000;
+      this.dx += x - this.lastX;
+      this.dy += y - this.lastY;
+      this.vx = this.vx * 0.3 + ((x - this.lastX) / dt) * 0.7;
+      this.vy = this.vy * 0.3 + ((y - this.lastY) / dt) * 0.7;
+    }
+    this.moveX = x;
+    this.moveY = y;
+    this.lastX = x;
+    this.lastY = y;
+    this.lastT = t.timestamp;
+    this.lastN = n;
+  }
+
+  state(): ResponderGestureState {
+    return {
+      moveX: this.moveX,
+      moveY: this.moveY,
+      x0: this.x0,
+      y0: this.y0,
+      dx: this.dx,
+      dy: this.dy,
+      vx: this.vx,
+      vy: this.vy,
+      numberActiveTouches: this.numberActiveTouches,
+    };
+  }
+}
+
+/** The centroid of the fingers down during `t` (an end or a cancel lists
+ * the lifted ones too) and their number. */
+function centroid(t: TouchJson): [number, number, number] {
+  const lifted = t.phase === "end" || t.phase === "cancel";
+  let x = 0;
+  let y = 0;
+  let n = 0;
+  for (const p of t.points) {
+    if (lifted && p.changed) continue;
+    x += p.pageX;
+    y += p.pageY;
+    n++;
+  }
+  const d = Math.max(n, 1);
+  return [x / d, y / d, n];
+}
+
+/** The listening views of each finger down, innermost first. */
+const touchPaths: Map<number, number[]> = new Map<number, number[]>();
+let responder: number | null = null;
+/** Grants so far: a responder and its grant tell one gesture's from the
+ * next (a handler may re-enter the dispatch). */
+let grants = 0;
+const gesture: TouchGesture = new TouchGesture();
+/** The last finger dispatched, for a terminate when the responder goes. */
+let lastTouch: ResponderEvent | null = null;
+
+/** The current responder's grant; -1: no responder. */
+function currentGrant(): number {
+  return responder === null ? -1 : grants;
+}
+
+/** A dispatch's responder: the grant it found, or the one it made. */
+interface Ours {
+  grant: number;
+}
+
+function touchHandler(id: number, name: string): any {
+  const map = handlers.get(id);
+  return map === undefined ? undefined : map.get(name);
+}
+
+function runTouch(id: number, name: string, e: ResponderEvent): any {
+  const h: any = touchHandler(id, name);
+  if (typeof h !== "function") return undefined;
+  return h(e);
+}
+
+function release(): void {
+  if (responder === null) return;
+  responder = null;
+  clearJsResponder();
+}
+
+/** Makes `id` the responder; `ours` gets its grant before any handler runs
+ * (one may throw or re-enter). */
+function grant(id: number, e: ResponderEvent, ours: Ours): void {
+  responder = id;
+  grants++;
+  ours.grant = grants;
+  const block = runTouch(id, "onResponderGrant", e) === true;
+  // A nested dispatch may already have released or replaced this grant.
+  if (currentGrant() === ours.grant) setJsResponder(id, block);
+}
+
+/** View `wanting` wants the touches: it becomes the responder unless the
+ * current one refuses to let go. */
+function takeOver(wanting: number, e: ResponderEvent, ours: Ours): void {
+  const r = responder;
+  if (r !== null) {
+    if (typeof touchHandler(r, "onResponderTerminationRequest") === "function") {
+      if (runTouch(r, "onResponderTerminationRequest", e) === false) {
+        runTouch(wanting, "onResponderReject", e);
+        return;
+      }
+    }
+    if (currentGrant() !== ours.grant) return;
+    release();
+    runTouch(r, "onResponderTerminate", e);
+  }
+  grant(wanting, e, ours);
+}
+
+/** Asks `path` whether a view wants to become the responder (`kind`:
+ * `onStartShouldSetResponder` or `onMoveShouldSetResponder`), from the
+ * views around both the target and the current responder, the responder
+ * itself and views waiting for their pan left out. */
+function negotiate(kind: string, path: number[], e: ResponderEvent, ours: Ours): void {
+  const r = responder;
+  let from = 0;
+  if (r !== null) {
+    while (from < path.length && !isAncestorOf(path[from], r)) from++;
+    if (from < path.length && path[from] === r) from++;
+  }
+  const asked = path.slice(from);
+  let gs: ResponderGestureState | null = null;
+  const ask = (id: number, name: string): boolean => {
+    if (panGated.has(id)) return false;
+    const h: any = touchHandler(id, name);
+    if (typeof h !== "function") return false;
+    if (gs === null) gs = gesture.state();
+    return h(e, gs) === true;
+  };
+  let wanting = -1;
+  const capture = kind + "Capture";
+  for (let i = asked.length - 1; i >= 0 && wanting < 0; i--) if (ask(asked[i], capture)) wanting = asked[i];
+  for (let i = 0; i < asked.length && wanting < 0; i++) if (ask(asked[i], kind)) wanting = asked[i];
+  if (wanting >= 0 && wanting !== r) takeOver(wanting, e, ours);
+}
+
+/** `name` on `path` (innermost first): capture outside in, then bubble. */
+function twoPhase(path: number[], name: string, e: ResponderEvent): void {
+  const capture = name + "Capture";
+  for (let i = path.length - 1; i >= 0; i--) {
+    if (e.stopped) return;
+    runTouch(path[i], capture, e);
+  }
+  for (const id of path) {
+    if (e.stopped) return;
+    runTouch(id, name, e);
+  }
+}
+
+/** Delivers a touch event to the handlers along its path. */
+function dispatchTouch(t: TouchJson): void {
+  const phase = t.phase;
+  if (phase === "start") {
+    for (const p of t.points) {
+      if (p.changed) touchPaths.set(p.identifier, p.path.filter((id: number): boolean => touchHandlerCount(id) > 0));
+    }
+  }
+  const lifted = phase === "end" || phase === "cancel";
+  // The gesture starts with the first fingers: no other was down (two
+  // landing together come in one event).
+  if (phase === "start" && t.points.every((p: TouchPointJson): boolean => p.changed)) gesture.begin(t);
+  else if (phase === "start" || phase === "move") gesture.update(t);
+  const down: TouchPoint[] = [];
+  const changed: TouchPoint[] = [];
+  for (const p of t.points) {
+    if (!lifted || !p.changed) down.push(touchPoint(p));
+    if (p.changed) changed.push(touchPoint(p));
+  }
+  if (changed.length === 0) return;
+  const about = changed[0];
+  const known = touchPaths.get(about.identifier);
+  const path: number[] = known === undefined ? [] : known;
+  const e = new ResponderEvent(about, down, changed, t.modifiers);
+  lastTouch = new ResponderEvent(about, [], [about], t.modifiers);
+  // The last finger lifted or the touches were cancelled: the gesture ends,
+  // and with it the responder (one finger of several lifting ends nothing).
+  const terminal = phase === "cancel" || (phase === "end" && down.length === 0);
+  const ours: Ours = { grant: currentGrant() };
+  try {
+    const raw = phase === "start" ? "onTouchStart" : phase === "move" ? "onTouchMove" : phase === "end" ? "onTouchEnd" : "onTouchCancel";
+    twoPhase(path, raw, e);
+    // A raw handler may have removed the responder: negotiating on the old
+    // path would grant it again at once.
+    if (currentGrant() === ours.grant) {
+      e.stopped = false;
+      // A pan the platform activated: its view takes the touches.
+      const activated = t.activated;
+      if (activated !== undefined && panGated.has(activated) && touchHandlerCount(activated) > 0 && responder !== activated) {
+        takeOver(activated, e, ours);
+      }
+      if (phase === "start") negotiate("onStartShouldSetResponder", path, e, ours);
+      else if (phase === "move") negotiate("onMoveShouldSetResponder", path, e, ours);
+      const r = responder;
+      if (r !== null) {
+        if (phase === "cancel") {
+          release();
+          runTouch(r, "onResponderTerminate", e);
+        } else {
+          runTouch(r, phase === "start" ? "onResponderStart" : phase === "move" ? "onResponderMove" : "onResponderEnd", e);
+          if (terminal && currentGrant() === ours.grant) {
+            release();
+            runTouch(r, "onResponderRelease", e);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    // A handler threw before the gesture's responder was released: it is
+    // released all the same, or it would keep the next gestures' touches
+    // and native scroll views blocked (not one a re-entered dispatch
+    // granted since: that gesture goes on).
+    if (terminal && ours.grant !== -1 && currentGrant() === ours.grant) release();
+    throw err;
+  } finally {
+    if (lifted) for (const p of changed) touchPaths.delete(p.identifier);
+  }
+}
+
+/** Whether a gesture is followed (a responder, fingers down). */
+function touchesFollowed(): boolean {
+  return responder !== null || touchPaths.size > 0;
+}
+
+/** Node `subtree` left the tree: its views leave the fingers' paths, and a
+ * responder in it is terminated. */
+function touchRemoved(subtree: number): void {
+  const fingers: number[] = [];
+  touchPaths.forEach((path: number[], finger: number): void => {
+    fingers.push(finger);
+  });
+  for (const finger of fingers) {
+    const path = touchPaths.get(finger);
+    if (path !== undefined) touchPaths.set(finger, path.filter((id: number): boolean => !isAncestorOf(subtree, id)));
+  }
+  const r = responder;
+  if (r === null || !isAncestorOf(subtree, r)) return;
+  release();
+  const e = lastTouch;
+  if (e !== null) runTouch(r, "onResponderTerminate", e);
+}
+
 /** The core's events, delivered to the node's handler (`onPress`). */
 setDispatcher((id: number, name: string, payload: string): void => {
+  if (name === "onTouch") {
+    const touch: TouchJson = JSON.parse(payload);
+    batch((): void => {
+      untracked((): void => {
+        dispatchTouch(touch);
+      });
+    });
+    return;
+  }
   const map = handlers.get(id);
   if (map === undefined) return;
   const handler = map.get(name);
@@ -529,7 +1028,17 @@ export function merge<P extends object, R>(c: (props: P) => R, ...parts: (Partia
   const sources: (() => any)[] = [];
   for (const part of parts) {
     const p: any = part;
-    sources.push((): any => (typeof p === "function" ? p() : p));
+    // A spread that may change (`{...props()}`, `{...track(...)}`) is
+    // followed through a memo: made again when what it reads changes, not
+    // on every read, so the handlers and the `ref` of one call share its
+    // state (nsh-js's components are host elements, whose `spread` reads
+    // one value of the source for all its props).
+    if (typeof p === "function") {
+      const f: () => any = p;
+      sources.push(memo<any>((): any => f(), null, false));
+    } else {
+      sources.push((): any => p);
+    }
   }
   for (let i = 0; i < sources.length; i++) {
     const src: any = sources[i]();

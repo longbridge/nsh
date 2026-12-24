@@ -42,7 +42,9 @@ import { Image as imageModule, WebView as webViewModule } from "nsh:rust:impl";
 import type {
   AppInfo,
   FpsMode,
+  PanHandler,
   PanResponderCallbacks,
+  PanResponderGestureState,
   PanResponderInstance,
   GpuViewProps,
   ImageModule,
@@ -63,6 +65,7 @@ import type {
 } from "nsh:decl.d.ts";
 import type {
   Edges,
+  GestureResponderEvent,
   ImageAsset,
   ImageProps,
   JSX,
@@ -287,11 +290,155 @@ export function ScreenTransition(props: ScreenTransitionProps): JSX.Element {
   return hostElement("screentransition", props);
 }
 
-/** `PanResponder`: the responder events are not delivered on ts-lite yet
- * (docs/nsh-integration.md), so its handlers are none. */
+let panStates = 0;
+
+/** A pan's gesture state across the responder's events (nsh-js's
+ * `touch.rs`): since the grant once the view is the responder. */
+class PanState implements PanResponderGestureState {
+  stateID: number;
+  moveX: number = 0;
+  moveY: number = 0;
+  x0: number = 0;
+  y0: number = 0;
+  dx: number = 0;
+  dy: number = 0;
+  vx: number = 0;
+  vy: number = 0;
+  numberActiveTouches: number = 0;
+  // The centroid, time and touch count of the last update.
+  lastX: number = 0;
+  lastY: number = 0;
+  lastT: number = 0;
+  lastN: number = 0;
+  constructor() {
+    this.stateID = ++panStates;
+  }
+
+  /** A grant or a first finger: the gesture starts here. */
+  reset(e: GestureResponderEvent): void {
+    const c = touchesCentroid(e);
+    this.moveX = c[0];
+    this.moveY = c[1];
+    this.x0 = c[0];
+    this.y0 = c[1];
+    this.dx = 0;
+    this.dy = 0;
+    this.vx = 0;
+    this.vy = 0;
+    this.numberActiveTouches = c[2];
+    this.remember(c[0], c[1], e.timestamp, c[2]);
+  }
+
+  /** Moves the gesture to `e`'s touches (a finger going down or up makes
+   * the centroid jump, which is no movement). */
+  update(e: GestureResponderEvent): void {
+    const time = e.timestamp;
+    const c = touchesCentroid(e);
+    const x = c[0];
+    const y = c[1];
+    const n = c[2];
+    if (time === this.lastT && n === this.lastN) return;
+    this.numberActiveTouches = n;
+    if (n === 0) {
+      // The last finger lifted: the gesture ends where the fingers were.
+      this.remember(this.lastX, this.lastY, time, 0);
+      return;
+    }
+    if (n === this.lastN) {
+      // Timestamps are milliseconds, velocities per second.
+      const dt = Math.max(time - this.lastT, 1) / 1000;
+      this.dx += x - this.lastX;
+      this.dy += y - this.lastY;
+      this.vx = this.vx * 0.3 + ((x - this.lastX) / dt) * 0.7;
+      this.vy = this.vy * 0.3 + ((y - this.lastY) / dt) * 0.7;
+    }
+    this.moveX = x;
+    this.moveY = y;
+    this.remember(x, y, time, n);
+  }
+
+  remember(x: number, y: number, t: number, n: number): void {
+    this.lastX = x;
+    this.lastY = y;
+    this.lastT = t;
+    this.lastN = n;
+  }
+}
+
+/** The centroid of `e.touches` and their number. */
+function touchesCentroid(e: GestureResponderEvent): [number, number, number] {
+  let x = 0;
+  let y = 0;
+  for (const p of e.touches) {
+    x += p.pageX;
+    y += p.pageY;
+  }
+  const n = e.touches.length;
+  const d = Math.max(n, 1);
+  return [x / d, y / d, n];
+}
+
+/** `PanResponder` (React Native's): `{ panHandlers }` tracking a pan's
+ * gesture state (`dx`, `vx`, ...) across the responder's events. */
 export const PanResponder: { create(config: PanResponderCallbacks): PanResponderInstance } = {
   create(config: PanResponderCallbacks): PanResponderInstance {
-    const handlers: TouchProps = {};
+    const gs = new PanState();
+    const ask = (f: PanHandler<boolean> | undefined, e: GestureResponderEvent, fallback: boolean): boolean =>
+      f === undefined ? fallback : f(e, gs);
+    const tell = (f: PanHandler | undefined, e: GestureResponderEvent): void => {
+      if (f !== undefined) f(e, gs);
+    };
+    const handlers: TouchProps = {
+      onStartShouldSetResponderCapture: (e: GestureResponderEvent): boolean => {
+        if (e.touches.length === 1) gs.reset(e);
+        gs.numberActiveTouches = e.touches.length;
+        return ask(config.onStartShouldSetPanResponderCapture, e, false);
+      },
+      onStartShouldSetResponder: (e: GestureResponderEvent): boolean => ask(config.onStartShouldSetPanResponder, e, false),
+      onMoveShouldSetResponderCapture: (e: GestureResponderEvent): boolean => {
+        gs.update(e);
+        return ask(config.onMoveShouldSetPanResponderCapture, e, false);
+      },
+      onMoveShouldSetResponder: (e: GestureResponderEvent): boolean => {
+        gs.update(e);
+        return ask(config.onMoveShouldSetPanResponder, e, false);
+      },
+      // The gesture starts at the grant.
+      onResponderGrant: (e: GestureResponderEvent): boolean => {
+        gs.reset(e);
+        tell(config.onPanResponderGrant, e);
+        return ask(config.onShouldBlockNativeResponder, e, true);
+      },
+      onResponderReject: (e: GestureResponderEvent): void => tell(config.onPanResponderReject, e),
+      onResponderStart: (e: GestureResponderEvent): void => {
+        gs.update(e);
+        tell(config.onPanResponderStart, e);
+      },
+      onResponderMove: (e: GestureResponderEvent): void => {
+        gs.update(e);
+        tell(config.onPanResponderMove, e);
+      },
+      onResponderEnd: (e: GestureResponderEvent): void => {
+        gs.update(e);
+        tell(config.onPanResponderEnd, e);
+      },
+      onResponderRelease: (e: GestureResponderEvent): void => {
+        try {
+          tell(config.onPanResponderRelease, e);
+        } finally {
+          gs.stateID = ++panStates;
+        }
+      },
+      onResponderTerminate: (e: GestureResponderEvent): void => {
+        try {
+          tell(config.onPanResponderTerminate, e);
+        } finally {
+          gs.stateID = ++panStates;
+        }
+      },
+      onResponderTerminationRequest: (e: GestureResponderEvent): boolean =>
+        ask(config.onPanResponderTerminationRequest, e, true),
+    };
     return { panHandlers: handlers };
   },
 };

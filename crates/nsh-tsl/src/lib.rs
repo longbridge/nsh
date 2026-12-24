@@ -78,6 +78,9 @@ struct Shared {
     ops: Vec<Op>,
     /// The tags of the elements made, for decoding their props.
     tags: HashMap<NodeId, Tag>,
+    /// The parents of the nodes inserted (`isAncestorOf`, for the touch
+    /// responder).
+    parents: HashMap<NodeId, NodeId>,
     dispatcher: Option<Root<Dispatcher>>,
     warned: std::collections::HashSet<String>,
     /// The UI sets' components.
@@ -843,7 +846,9 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     });
     let s = shared.clone();
     let module = module.func("insertNode", move |parent: f64, child: f64, before: f64| {
-        s.borrow_mut().ops.push(Op::Insert {
+        let mut s = s.borrow_mut();
+        s.parents.insert(child as NodeId, parent as NodeId);
+        s.ops.push(Op::Insert {
             parent: parent as NodeId,
             child: child as NodeId,
             before: (before != 0.0).then_some(before as NodeId),
@@ -851,10 +856,12 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     });
     let s = shared.clone();
     let module = module.func("removeNode", move |parent: f64, child: f64| {
-        s.borrow_mut().ops.push(Op::Remove {
-            parent: parent as NodeId,
-            child: child as NodeId,
-        });
+        let mut s = s.borrow_mut();
+        let (parent, child) = (parent as NodeId, child as NodeId);
+        if s.parents.get(&child) == Some(&parent) {
+            s.parents.remove(&child);
+        }
+        s.ops.push(Op::Remove { parent, child });
     });
     let s = shared.clone();
     let module = module.func("listen", move |id: f64, name: String, on: bool| {
@@ -1235,6 +1242,54 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let s = shared.clone();
     let module = module.func("addFont", move |url: String| {
         s.borrow_mut().fonts.push(url);
+    });
+    // The touch responder (`runtime/rt.ts`'s, nsh-js's `touch.rs`): node
+    // `id` takes the gesture's touches (`block`: native scroll views and
+    // pans around it may not take them over), or none does.
+    let s = shared.clone();
+    let module = module.func("setJsResponder", move |id: f64, block: bool| {
+        s.borrow_mut().ops.push(Op::Command {
+            id: id as NodeId,
+            command: nsh_core::Command::SetJsResponder { block },
+        });
+    });
+    let s = shared.clone();
+    let module = module.func("clearJsResponder", move || {
+        s.borrow_mut().ops.push(Op::Command {
+            id: 1,
+            command: nsh_core::Command::ClearJsResponder,
+        });
+    });
+    // `ref.measure()`: the core answers call number it returns with a
+    // `Measurement` (or null) as module functions' calls are answered.
+    let s = shared.clone();
+    let module = module.func("measureNode", move |id: f64| -> f64 {
+        let mut s = s.borrow_mut();
+        s.last_call = s.last_call.wrapping_add(1).max(1);
+        let call = s.last_call;
+        s.ops.push(Op::Command {
+            id: id as NodeId,
+            command: nsh_core::Command::Measure { call },
+        });
+        f64::from(call)
+    });
+    // Whether `node` is `of` or one of its ancestors (by the insertions
+    // made).
+    let s = shared.clone();
+    let module = module.func("isAncestorOf", move |node: f64, of: f64| -> bool {
+        let s = s.borrow();
+        let (node, mut at) = (node as NodeId, of as NodeId);
+        // (Bounded: a cycle the ops could never make ends it all the same.)
+        for _ in 0..4096 {
+            if at == node {
+                return true;
+            }
+            match s.parents.get(&at) {
+                Some(&p) => at = p,
+                None => return false,
+            }
+        }
+        false
     });
     let s = shared.clone();
     let module = module.func("rootBack", move || {

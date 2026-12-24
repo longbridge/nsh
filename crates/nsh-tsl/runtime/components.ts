@@ -4,7 +4,7 @@
 // props are decoded in Rust by the spec (`setRustProp`), its events come
 // as `onNativeEvent` on the host.
 import { callRustFunction, classCall, classDispose, componentCall, componentSpec, setRustProp, setListened, insertNode, moduleCall, setCallbackListener, setReplyListener } from "native:nsh";
-import { ViewNode, element, insert, prop, spread } from "nsh:rt";
+import { ViewNode, element, insert, prop, replies, spread } from "nsh:rt";
 import { Cell, renderEffect, track, untracked, write } from "nsh-reactive";
 
 const specs: Map<string, any> = new Map<string, any>();
@@ -325,9 +325,6 @@ setCallbackListener((id: number, json: string): string => {
     return JSON.stringify({ error: { message: e instanceof Error ? e.message : String(e) } });
   }
 });
-
-/** The calls waiting for the core's answers, by number. */
-const replies: Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }> = new Map();
 
 setReplyListener((call: number, ok: boolean, json: string): void => {
   const r = replies.get(call);

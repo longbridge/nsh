@@ -342,6 +342,10 @@ pub(crate) fn payload_json(payload: &EventPayload) -> Option<Value> {
                 }),
             );
             obj.insert("timestamp".into(), json!(touch.timestamp));
+            obj.insert("modifiers".into(), modifiers_object(&touch.modifiers));
+            if let Some(id) = touch.activated {
+                obj.insert("activated".into(), json!(id));
+            }
             let points: Vec<Value> = touch
                 .points
                 .iter()
