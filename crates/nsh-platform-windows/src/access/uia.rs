@@ -6266,6 +6266,109 @@ mod tests {
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
+    /// A client hears of the row the app marks in the tree with the keyboard,
+    /// and of nothing after it: the end of that batch, or a later one, does not
+    /// announce the whole tree over the row.
+    #[test]
+    fn a_row_the_app_marks_is_the_last_focus_a_client_hears_of() {
+        use nsh_core::{Accessibility, AccessibilityRole as Role, MountItem, ViewProps};
+
+        use crate::access::{FocusedBy, focus};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for (id, parent, role, focusable) in [
+                (10, ROOT_ID, Role::Tree, Some(true)),
+                (11, 10, Role::TreeItem, Some(false)),
+                (12, 10, Role::TreeItem, Some(false)),
+                (13, ROOT_ID, Role::Header, None),
+            ] {
+                let props = ViewProps {
+                    focusable,
+                    accessibility: Accessibility {
+                        role,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                for item in [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props),
+                    },
+                ] {
+                    m.apply(&surface, &item);
+                }
+            }
+        }
+        let [tree, row, other, heading] = [10, 11, 12, 13].map(|id| surface.view(id).unwrap());
+        for (i, view) in [&tree, &row, &other, &heading].into_iter().enumerate() {
+            view.state_mut().frame = crate::geom::rect(0.0, 40.0 * i as f32, 300.0, 32.0);
+        }
+        // Ends a batch, then takes the focus event the message loop would raise.
+        let heard = || {
+            for view in super::super::collect_active_descendant_focus_changes(&surface) {
+                super::focus_changed(&surface, &view);
+            }
+            match FOCUS_EVENT.take() {
+                Some(FocusTarget::Element(_, id)) => Some(id),
+                _ => None,
+            }
+        };
+        let name = |id| tree.state_mut().props.accessibility.active_descendant = id;
+
+        super::super::LISTENING.set(true);
+        assert!(crate::keyboard::focus_control(&surface, &tree));
+        assert_eq!(heard(), Some(tree.id()));
+        for marked in [&row, &other, &row] {
+            focus(&surface, marked, FocusedBy::App);
+            assert_eq!(heard(), Some(marked.id()));
+            assert_eq!(heard(), None);
+        }
+
+        // The tree's active descendant is still followed, before and after a
+        // mark.
+        name(Some(other.id()));
+        assert_eq!(heard(), Some(other.id()));
+        focus(&surface, &row, FocusedBy::App);
+        assert_eq!(heard(), Some(row.id()));
+        assert_eq!(heard(), None);
+        name(Some(row.id()));
+        assert_eq!(heard(), Some(row.id()));
+        name(None);
+        assert_eq!(heard(), Some(tree.id()));
+
+        // An element outside the tree, and what a client focuses, are the focus
+        // themselves.
+        for (view, by) in [
+            (&heading, FocusedBy::App),
+            (&heading, FocusedBy::Client),
+            (&row, FocusedBy::Client),
+        ] {
+            focus(&surface, view, by);
+            assert_eq!(heard(), Some(view.id()));
+            assert_eq!(heard(), None);
+            assert!(crate::keyboard::focus_control(&surface, &tree));
+            assert_eq!(heard(), Some(tree.id()));
+        }
+
+        super::super::LISTENING.set(false);
+        crate::access::clear_focus(&surface, ROOT_ID);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
     #[test]
     fn active_descendant_focus_changes_track_transitions_and_guards() {
         use nsh_core::{
