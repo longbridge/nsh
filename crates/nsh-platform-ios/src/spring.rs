@@ -11,7 +11,7 @@
 use std::{ffi::c_void, ptr::NonNull};
 
 use objc2::{msg_send, runtime::AnyObject, sel};
-use objc2_core_foundation::{CFType, CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGPath};
 use objc2_foundation::{NSNumber, NSObjectProtocol, NSString, NSValue};
 use objc2_quartz_core::{
