@@ -1,8 +1,8 @@
-import { Canvas, type CanvasRenderingContext2D, computed, effect, signal, Text, View } from "nsh";
+import { Canvas, type CanvasRenderingContext2D, computed, effect, type JSX, signal, Text, View } from "nsh";
 import { createAnimatedValue } from "nsh";
 import { colors, Legend, radius, Segmented } from "../../ui";
-import { type Candle, compact, OPEN, price, SESSION, type Stock, signed, time, toneOf } from "./market";
-import { alpha, calm, dashed, grid, pulse, scrub } from "./parts";
+import { type Candle, compact, dateOf, OPEN, price, SESSION, type Stock, signed, time, toneOf } from "./market";
+import { alpha, Block, calm, dashed, grid, pulse, scrub } from "./parts";
 
 export type Period = "intraday" | "1m" | "5m" | "15m" | "1D";
 const periods: { value: Period; label: string }[] = [
@@ -80,7 +80,7 @@ function line(cx: CanvasRenderingContext2D, n: number, x: (i: number) => number,
   for (let i = 1; i < n; i++) cx.lineTo(x(i), y(i));
 }
 
-const label = (c: Candle, period: Period) => (period === "1D" ? (c.t === 0 ? "Today" : `${c.t}d ago`) : time(c.t, false));
+const label = (c: Candle, period: Period) => (period === "1D" ? (c.t === 0 ? "Today" : dateOf(c.t)) : time(c.t, false));
 
 /** The geometry of one drawing, shared with the crosshair. */
 interface Frame {
@@ -98,9 +98,10 @@ interface Frame {
  * The stock's chart: the intraday time-share line with its average price,
  * or candles with MA5 / 10 / 20, both over volume. Drag sideways for the
  * crosshair; its lines move natively and the readout floats beside it.
- * The plot is 216 pt tall unless `height` says otherwise.
+ * The plot is 216 pt tall unless `height` says otherwise; `children` go
+ * under it, on the same surface.
  */
-export function Chart(props: { stock: Stock; running: () => boolean; height?: number }) {
+export function Chart(props: { stock: Stock; running: () => boolean; height?: number; children?: JSX.Element }) {
   const period = signal<Period>("intraday");
   const cursor = signal<number | null>(null);
   const width = signal(0);
@@ -254,7 +255,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
       cx.beginPath();
       if (up) cx.roundRect(x - body / 2 + 0.5, top + 0.5, body - 1, h - 1, Math.max(0, r - 0.5));
       else cx.roundRect(x - body / 2, top, body, h, r);
-      cx.fillStyle = up ? colors.inset : color;
+      cx.fillStyle = up ? colors.surface : color;
       cx.fill();
       if (up) cx.stroke();
       const vh = (c.v / (vmax || 1)) * f.volH;
@@ -285,29 +286,45 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
     }
   };
 
+  const legend = () => (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 14, rowGap: 6 }}>
+      <If
+        when={intraday()}
+        else={
+          <Each of={averages}>
+            {(a) => {
+              const v = () => average(data(), cursor() ?? data().length - 1, a().n);
+              return <Legend color={a().color} label={`MA${a().n}`} value={v() === null ? "–" : p(v()!)} />;
+            }}
+          </Each>
+        }
+      >
+        <Legend color={toneOf(focus().c - prevClose())} label="Price" value={p(focus().c)} />
+        <Legend color={colors.warn} label="Avg" value={p(focus().a)} />
+        <Legend color={colors.faint} label="Vol" value={compact(focus().v)} />
+      </If>
+    </View>
+  );
   return (
-    <View style={{ gap: 10 }}>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", columnGap: 16, rowGap: 10 }}>
-        <Segmented options={periods} value={period()} onChange={(v) => period.set(v)} size="small" />
-        <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 14, rowGap: 6 }}>
-          <If
-            when={intraday()}
-            else={
-              <Each of={averages}>
-                {(a) => {
-                  const v = () => average(data(), cursor() ?? data().length - 1, a().n);
-                  return <Legend color={a().color} label={`MA${a().n}`} value={v() === null ? "–" : p(v()!)} />;
-                }}
-              </Each>
-            }
-          >
-            <Legend color={toneOf(focus().c - prevClose())} label="Price" value={p(focus().c)} />
-            <Legend color={colors.warn} label="Avg" value={p(focus().a)} />
-            <Legend color={colors.faint} label="Vol" value={compact(focus().v)} />
+    <Block
+      flush
+      head={
+        <>
+          {/* As wide as its labels beside the legend; across a phone's row. */}
+          <View style={{ flexShrink: 0, flexGrow: props.height ? 0 : 1, marginStart: -5 }}>
+            <Segmented options={periods} value={period()} onChange={(v) => period.set(v)} size="small" fill={!props.height} />
+          </View>
+          <If when={props.height}>
+            <View style={{ flex: 1 }} />
+            {legend()}
           </If>
-        </View>
-      </View>
-      <View style={{ height: props.height ?? HEIGHT }}>
+        </>
+      }
+    >
+      <If when={!props.height}>
+        <View style={{ paddingHorizontal: 13, paddingTop: 12 }}>{legend()}</View>
+      </If>
+      <View style={{ height: props.height ?? HEIGHT, margin: 13 }}>
         <Canvas
           style={{ height: props.height ?? HEIGHT }}
           onLayout={(e) => width.set(e.bounds.size.width)}
@@ -373,7 +390,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
             cx.beginPath();
             cx.roundRect(pad.left + plotW + 2, ly - 9, pad.right - 2, 18, 5);
             cx.fill();
-            cx.fillStyle = colors.inset;
+            cx.fillStyle = colors.surface;
             cx.textAlign = "right";
             cx.textBaseline = "middle";
             cx.font = "600 11px system-ui";
@@ -431,7 +448,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
               borderRadius: 4.5,
               backgroundColor: colors.text,
               borderWidth: 2,
-              borderColor: colors.inset,
+              borderColor: colors.surface,
               translate: [centerX, cy],
             }}
           />
@@ -476,6 +493,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
           </If>
         </View>
       </View>
-    </View>
+      {props.children}
+    </Block>
   );
 }

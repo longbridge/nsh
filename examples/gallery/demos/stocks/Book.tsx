@@ -1,7 +1,7 @@
 import { Canvas, computed, effect, LayoutAnimation, platform, signal, Text, untracked, View } from "nsh";
 import { Select } from "nsh/base";
 import { Chevron, colors, finish, focusRing, Legend, listboxProps, OptionRow, radius, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal } from "../../ui";
-import { compact, type Level, LEVELS, type Market, price, type Stock, toneOf } from "./market";
+import { compact, type Level, LEVELS, type Market, price, type Stock } from "./market";
 import { alpha, Block, calm, grid, Head, hatch, SpringBar } from "./parts";
 
 const ROW = terminal ? TERMINAL_ROW : 26;
@@ -44,7 +44,7 @@ export function Depth(props: { market: Market; stock: Stock }) {
   });
   const top = calm(0.25);
   return (
-    <Block title="Depth" note={`±${SPAN} ticks · cumulative`}>
+    <Block title="Depth" note={`cumulative, ${SPAN} ticks each way`}>
       <If when={!terminal}>
         <Canvas
           style={{ height: 120 }}
@@ -130,13 +130,13 @@ function LevelRow(props: { stock: Stock; level: () => Level | undefined; total: 
   return (
     <View style={{ height: ROW, flexDirection: "row", alignItems: "center", gap: COLUMN_GAP }}>
       <If when={!terminal}>
-        <View style={{ position: "absolute", right: 0, top: 1, bottom: 1, width: `${share() * 100}%`, backgroundColor: tint() }} />
+        <View style={{ position: "absolute", right: 0, top: 1, bottom: 1, width: `${share() * 100}%`, borderRadius: 3, backgroundColor: tint() }} />
       </If>
       <Text style={{ width: LEVEL_WIDTH, fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>
         {props.side === "bid" ? "B" : "A"}
         {props.n}
       </Text>
-      <Text style={{ flex: 1, fontSize: 14, color: toneOf((props.level()?.price ?? 0) - props.stock.quote().prevClose), fontVariant: ["tabular-nums"] }}>
+      <Text style={{ flex: 1, fontSize: 14, color: props.side === "bid" ? colors.up : colors.down, fontVariant: ["tabular-nums"] }}>
         {props.level() ? price(props.level()!.price, props.stock) : "–"}
       </Text>
       <Text style={{ width: SIZE_WIDTH, textAlign: "right", fontSize: 14, color: colors.text, fontVariant: ["tabular-nums"] }}>
@@ -164,11 +164,14 @@ export function OrderBook(props: { market: Market; stock: Stock; first?: boolean
     const s = sums(), n = depth() - 1;
     return scale.fit(0, Math.max(1, s.bids[n] ?? 0, s.asks[n] ?? 0)).hi;
   });
-  const share = () => {
-    const s = sums(), n = depth() - 1;
+  // Four times a second: a bar sprung on every tick would never arrive.
+  const beat = computed(() => Math.floor(props.market.ticks() / 5));
+  const share = computed(() => {
+    beat();
+    const s = untracked(sums), n = depth() - 1;
     const bids = s.bids[n] ?? 0, asks = s.asks[n] ?? 0;
     return bids + asks ? bids / (bids + asks) : 0.5;
-  };
+  });
   const spread = () => {
     const b = book();
     return b.asks[0] && b.bids[0] ? b.asks[0].price - b.bids[0].price : 0;

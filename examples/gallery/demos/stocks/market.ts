@@ -1,4 +1,4 @@
-import { batch, type Signal, signal } from "nsh";
+import { batch, type Signal, signal, token } from "nsh";
 import { colors } from "../../ui";
 
 /** A simulated market: fictional companies whose prices walk every 50 ms.
@@ -23,6 +23,12 @@ export const LEVELS = 10;
 const TAPE = 40;
 /** A trade at least this big is a block (highlighted on the tape). */
 export const BLOCK = 8000;
+/** Trades a stock out of focus reports as one: only the focused stock's are
+ * made one by one, so both trade about as many shares a minute. */
+const PRINTS = 11;
+/** How much of the morning's volatility a minute of live trading keeps: a
+ * live minute moves the price about as far as one of the history's. */
+const CALM = 0.45;
 /** The composite's previous close. */
 export const INDEX_BASE = 4120.55;
 /** Issues in the composite (the listing and the rest, for breadth). */
@@ -45,6 +51,11 @@ export const buckets = [
   { label: "Large", note: "≤ 8K", max: BLOCK - 1 },
   { label: "Block", note: "8K +", max: Infinity },
 ] as const;
+
+/** Each sector's color, in charts and on a stock's mark: hues that mean
+ * nothing else here (green and red are rises and falls), then the neutrals. */
+export const sectorColor = (sector: Sector): string =>
+  ({ tech: colors.info, health: token("violet"), finance: token("hue-sky-text"), consumer: colors.warn, industry: colors.muted, energy: colors.code })[sector];
 
 export interface Quote {
   last: number;
@@ -120,6 +131,8 @@ export interface Stock {
   sigma: number;
   /** Where the price drifts back to. */
   anchor: number;
+  /** The price before it is rounded to a tick. */
+  fair: number;
 }
 
 /** The fictional listing: code, name, sector, previous close, volatility. */
@@ -180,7 +193,7 @@ function makeStock(index: number, [code, name, sector, prevClose, sigma]: (typeo
     const c = close;
     const h = Math.max(o, c) * (1 + rand() * sigma * 4);
     const l = Math.min(o, c) * (1 - rand() * sigma * 4);
-    days.unshift({ t: d, o: round(o, tick), h: round(h, tick), l: round(l, tick), c: round(c, tick), v: 2e6 + rand() * 6e6, a: c });
+    days.unshift({ t: d, o: round(o, tick), h: round(h, tick), l: round(l, tick), c: round(c, tick), v: 24e6 + rand() * 36e6, a: c });
     close = o;
   }
   // Today, minute by minute up to the start.
@@ -198,7 +211,7 @@ function makeStock(index: number, [code, name, sector, prevClose, sigma]: (typeo
       price = round(price + (lean + gauss(rand) * sigma * 0.45) * price - 0.002 * (price - prevClose), tick);
       h = Math.max(h, price);
       l = Math.min(l, price);
-      const size = lotSize(rand);
+      const size = lotSize(rand) * PRINTS;
       v += size;
       volume += size;
       turnover += size * price;
@@ -214,6 +227,7 @@ function makeStock(index: number, [code, name, sector, prevClose, sigma]: (typeo
     tick,
     sigma,
     anchor: prevClose,
+    fair: price,
     days,
     quote: signal<Quote>({ last: price, open, high, low, prevClose, volume, turnover, dir: 0, changedAt: -1 }),
     minutes: signal(minutes, { equals: false }),
@@ -369,13 +383,16 @@ export function createMarket(): Market {
         }
         let { last, high, low, volume, turnover } = q;
         const count = isFocused ? 1 + Math.floor(rand() * 3) : 1;
+        // The focused stock trades about seven times as often: each trade
+        // moves it less, so a minute goes as far as any other stock's.
+        const pace = isFocused ? 0.15 : 1;
         let side = 1;
         for (let k = 0; k < count; k++) {
-          const move = gauss(rand) * stock.sigma * last - 0.003 * (last - stock.anchor);
-          const next = round(last + move, stock.tick);
+          stock.fair += gauss(rand) * stock.sigma * CALM * Math.sqrt(pace) * last - 0.003 * pace * (stock.fair - stock.anchor);
+          const next = round(stock.fair, stock.tick);
           side = next > last ? 1 : next < last ? -1 : rand() < 0.5 ? 1 : -1;
           last = next;
-          let size = lotSize(rand);
+          let size = lotSize(rand) * (isFocused ? 1 : PRINTS);
           // Now and then an institution trades the focused stock in size.
           if (isFocused && rand() < 0.035) size *= 8 + Math.floor(rand() * 16);
           volume += size;
@@ -391,7 +408,7 @@ export function createMarket(): Market {
           }
         }
         // The anchor wanders too, so the day has a trend.
-        stock.anchor += gauss(rand) * stock.sigma * 0.2 * stock.anchor;
+        stock.anchor += gauss(rand) * stock.sigma * 0.2 * Math.sqrt(isFocused ? 0.3 : 1) * stock.anchor;
         const dir = last > q.last ? 1 : last < q.last ? -1 : q.dir;
         stock.quote.set({ ...q, last, high, low, volume, turnover, dir, changedAt: last !== q.last ? n : q.changedAt });
         mean += (last - q.prevClose) / q.prevClose;
@@ -518,6 +535,27 @@ export function grouped(value: number, decimals = 2) {
     out += whole[i];
   }
   return `${value < 0 ? "-" : ""}${out}${fraction ? `.${fraction}` : ""}`;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+const dates = new Map<number, string>();
+/** `Dec 10`: the weekday `days` trading days before today. */
+export function dateOf(days: number) {
+  let label = dates.get(days);
+  if (!label) dates.set(days, (label = findDate(days)));
+  return label;
+}
+
+function findDate(days: number) {
+  const date = new Date();
+  // The market is open today: on a weekend, today is the Friday before.
+  while (date.getDay() % 6 === 0) date.setDate(date.getDate() - 1);
+  for (let left = days; left > 0; ) {
+    date.setDate(date.getDate() - 1);
+    if (date.getDay() % 6 !== 0) left--;
+  }
+  return `${MONTHS[date.getMonth()]} ${date.getDate()}`;
 }
 
 /** 1.23M, 45.6K. */
