@@ -59,8 +59,6 @@ export interface Effect {
   platforms: Platform[];
   /** The first version it runs on, when it needs a newer one than its neighbors. */
   since?: string;
-  /** Shown across the whole row above the others, when it is the wall's first: a season's effect. */
-  banner?: boolean;
   /** Its files the site serves (`mediaHref`); a tile without them shows the name alone. */
   media: { poster?: string; loop?: string; stage?: string; tall?: string; square?: string };
   /** Whose photographs its source shows. */

@@ -3,20 +3,17 @@
 // (`lib/mosaic.ts`), laid out when the page is built.
 import EffectTile from './EffectTile.astro';
 import type { Effect } from '../lib/effects';
-import { COLUMNS, mosaic } from '../lib/mosaic';
+import { mosaic } from '../lib/mosaic';
 
 export interface Props {
   effects: Effect[];
 }
 
 const { effects } = Astro.props;
-const flag = (is: unknown) => (is ? '' : undefined);
-const places = mosaic(effects.length, effects[0]?.banner).map(({ column, row, rows, sets, banner }) => ({
+const places = mosaic(effects.length).map(({ tile, column, row, rows, across }) => ({
   style: `--column:${column.join('/')};--row:${row}/span ${rows}`,
-  'data-fills': flag(!sets),
-  'data-large': flag(rows > 1),
-  'data-alone': flag(column[1] - column[0] === COLUMNS),
-  'data-banner': flag(banner),
+  'data-tile': tile,
+  'data-across': across ? '' : undefined,
 }));
 ---
 
@@ -42,28 +39,23 @@ const places = mosaic(effects.length, effects[0]?.banner).map(({ column, row, ro
   .effects__head p { margin: 1rem 0 0; }
 
   .effects__columns { container-type: inline-size; }
-  .effects__wall { display: grid; gap: 1.5rem; }
-  /* Below the mosaic's width a small tile keeps its own shape, so nothing in it is cut off. */
-  @container (max-width: 899.98px) {
-    .effects__wall > .effect-tile:not([data-large], [data-banner]) { --picture: 15 / 8; }
+  .effects__wall { display: grid; gap: 1.25rem; }
+  /* Every tile in the shape its picture has. */
+  .effects__wall > .effect-tile { --picture: 15 / 8; }
+  .effects__wall > [data-tile="big"] { --picture: 847 / 494; }
+  .effects__wall > [data-tile="tall"] { --picture: 413 / 494; }
+  /* Two columns: the big ones across, and the tall one beside the two small ones after it. */
+  @container (min-width: 568px) and (max-width: 975.98px) {
+    .effects__wall { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: dense; }
+    .effects__wall > [data-across] { grid-column: 1 / -1; }
+    .effects__wall > [data-tile="tall"]:not([data-across]) { --picture: auto; grid-row: span 2; }
   }
-  /* On a phone a banner is 4 to 3, as the large tiles are: the middle of its picture. */
-  @container (min-width: 560px) {
-    .effects__wall > .effect-tile[data-banner] { --picture: 21 / 9; }
-  }
-  /* In two columns a large tile has the row to itself, and the small ones go in pairs. */
-  @container (min-width: 560px) and (max-width: 899.98px) {
-    .effects__wall { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .effects__wall > .effect-tile:is([data-large], [data-alone]) { grid-column: 1 / -1; }
-  }
-  /* The small tiles give the rows their height; the large ones fill it, so
-     pictures and names end on the same lines. */
-  @container (min-width: 900px) {
+  /* The small tiles give the rows their height; the big and tall ones fill it,
+     so pictures and names end on the same lines. */
+  @container (min-width: 976px) {
     .effects__wall { grid-template-columns: repeat(12, minmax(0, 1fr)); }
-    .effects__wall > .effect-tile { grid-area: auto; grid-column: var(--column); grid-row: var(--row); }
-    .effects__wall > .effect-tile:not([data-banner]) { --picture: 15 / 8; }
-    .effects__wall > .effect-tile[data-fills] { --picture: auto; }
-    .effects__wall > .effect-tile[data-alone]:not([data-banner]) { --picture: 8 / 3; }
+    .effects__wall > .effect-tile { grid-column: var(--column); grid-row: var(--row); }
+    .effects__wall > [data-tile="full"] { --picture: 1280 / 494; }
   }
 
   @media (max-width: 640px) {

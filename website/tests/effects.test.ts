@@ -123,40 +123,35 @@ test('more effects are the next on the wall, around its end, without the page it
 });
 
 test('the mosaic fills whole rows, whatever the number of effects', () => {
-  for (let count = 0; count <= 20; count++) {
+  for (let count = 0; count <= 26; count++) {
     const places = mosaic(count);
     expect(places).toHaveLength(count);
     const cells = places.flatMap(({ column: [from, to], row, rows }) =>
       Array.from({ length: (to - from) * rows }, (_, i) => `${row + Math.floor(i / (to - from))}:${from + (i % (to - from))}`));
     // No two tiles overlap and no cell stays empty.
     expect(new Set(cells).size).toBe(cells.length);
-    const last = Math.max(0, ...places.map(({ row, rows }) => row + rows - 1));
-    expect(cells.length).toBe(last * COLUMNS);
-    // Every row has a tile that gives it its height.
-    for (let row = 1; row <= last; row++) expect(places.some((place) => place.sets && place.row === row)).toBe(true);
+    expect(cells.length).toBe(Math.max(0, ...places.map(({ row, rows }) => row + rows - 1)) * COLUMNS);
+    // In two columns as well: a tall one has two cells there, one beside each of two small ones.
+    const cellsOf = places.filter(({ across }) => !across).map(({ tile }) => (tile === 'tall' ? 2 : 1) as number);
+    expect(cellsOf.reduce((sum, cell) => sum + cell, 0) % 2).toBe(0);
   }
 });
 
-test('eight effects: a large one beside two, the same turned round, and a pair', () => {
-  expect(mosaic(8).map(({ column: [from, to], row, rows }) => [from, to, row, rows])).toEqual([
-    [1, 8, 1, 2], [8, 13, 1, 1], [8, 13, 2, 1],
-    [1, 6, 3, 1], [1, 6, 4, 1], [6, 13, 3, 2],
-    [1, 8, 5, 1], [8, 13, 5, 1],
+test('the pattern: a big one beside two small, a tall beside a big, three small, and one more across', () => {
+  const nine = mosaic(9).map(({ tile, column: [from, to], row, rows }) => [tile, from, to, row, rows]);
+  expect(nine).toEqual([
+    ['big', 1, 9, 1, 2], ['small', 9, 13, 1, 1], ['small', 9, 13, 2, 1],
+    ['tall', 1, 5, 3, 2], ['big', 5, 13, 3, 2],
+    ['small', 1, 5, 5, 1], ['small', 5, 9, 5, 1], ['small', 9, 13, 5, 1],
+    ['full', 1, 13, 6, 1],
   ]);
-});
-
-test('seven effects are the first seven of eight, the last across the row', () => {
-  expect(mosaic(7).slice(0, 6)).toEqual(mosaic(8).slice(0, 6));
-  expect(mosaic(7)[6]).toMatchObject({ column: [1, COLUMNS + 1], row: 5, sets: true });
-});
-
-test('a banner stands above the mosaic, which is the same without it', () => {
-  for (const count of [1, 2, 9]) {
-    const [banner, ...rest] = mosaic(count, true);
-    expect(banner).toEqual({ column: [1, COLUMNS + 1], row: 1, rows: 1, sets: true, banner: true });
-    expect(rest.map((place) => ({ ...place, row: place.row - 1 }))).toEqual(mosaic(count - 1));
-  }
-  expect(mosaic(0, true)).toEqual([]);
+  // The others stay where they are when one is added after whole groups, and the pattern begins again.
+  expect(mosaic(8)).toEqual(mosaic(9).slice(0, 8));
+  expect(mosaic(11).slice(8).map(({ tile, row }) => [tile, row])).toEqual([['big', 6], ['small', 6], ['small', 7]]);
+  // What is left for less than a group.
+  expect(mosaic(2).map(({ tile, across }) => [tile, across])).toEqual([['tall', true], ['big', true]]);
+  expect(mosaic(7).slice(5).map(({ tile }) => tile)).toEqual(['tall', 'big']);
+  expect(mosaic(4)[3].tile).toBe('full');
 });
 
 test('the built pages, sitemap and llms.txt list the same effects', () => {

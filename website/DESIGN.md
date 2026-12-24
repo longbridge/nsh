@@ -349,15 +349,14 @@ in the room `--arch-room` keeps.
 stage. Both follow the reader's theme as every page does; an effect keeps the
 ground it was made on, inside its tile or its stage.
 
-- The wall opens with the inner pages' head, a title and one line, then a set
-  mosaic, 24px apart: a large tile beside two small ones, the next row turned
-  round, then a pair, 7 to 5, or one
-  across the row at 8 to 3 (`src/lib/mosaic.ts`). Outer edges are flush and
-  rows end together. Narrower screens show the same order, large tiles 4 to 3 and
-  small ones in their own 15 to 8: in two columns a large one takes the row and
-  the small ones go in pairs, on a phone all stand one below the other. There are few effects, chosen: no filter.
-- A season's effect can stand first, across the whole row above the mosaic (`banner` in its
-  `effect.json`): 21 to 9, on a phone 4 to 3. The mosaic below is the same with and without it.
+- The wall opens with the inner pages' head, a title and one line, then a
+  mosaic of 12 columns, 20px apart, from a pattern that repeats
+  (`src/lib/mosaic.ts`): a big tile of 8 columns beside two small ones of 4; a
+  tall one of 4 beside a big one; three small ones. A last one has the row to
+  itself. Outer edges are flush and rows end together. Every picture is made in
+  its tile's shape, so none is cut. Narrower screens have two columns, with the big
+  ones across and the tall one beside two small ones, and a phone one. There are
+  few effects, chosen: no filter.
 - A tile shows one thing, large and centred, with quiet space round it: no whole
   screens, lists or small text. It is a still, taken in the middle of the
   action. A short silent loop plays while it is pointed at or focused, and on
