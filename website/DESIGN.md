@@ -86,13 +86,13 @@ The values below are the dark theme's.
   data. On dark a raised button has an edge clearly lighter than its fill,
   a fill a touch lighter at the top and a 1px drop without blur. Corners are small (`rounded-md`), never capsules.
 - **One accent, citrus `#b4d975`** (text on it `#13160c`): the logo, links,
-  the current TOC entry, the nsh module's tag in the hero, the
+  the nsh module's tag in the hero, the
   accent of the diagrams. Never a large fill.
 - Status colours: up / success `#45d49a`, danger `#ff6170`, info `#7ea8ff`,
   warn `#ffb547`, as small tinted badges or dots. Callouts take one
   palette colour each (note info, tip up green, important citrus, warning
   amber, caution danger): a soft tint over the page (`--callout-tint`, 11%
-  dark, 7% light), a 25% border, the icon and label in the colour, the body
+  dark, 7% light), the icon and label in the colour, the body
   in the text colour. No purple anywhere but code keywords.
 - **Code colours are tokens** (`--code-*`): Shiki emits the allsum-light
   theme's hex values (`src/light.theme.json`) and `global.css` maps
@@ -100,14 +100,16 @@ The values below are the dark theme's.
   code share one palette. Never hand-colour a snippet.
 - Diagrams in `public/diagrams` come as a light and a dark file, each with
   `:root` tokens in its theme's palette; the page shows the one of its theme.
-- **Code blocks** are one card (radius 14, hairline, the card gradient and
-  top highlight, a soft outer shadow, no inner shadow): a header row naming
-  the language (`pre::before`, from `data-language`) with the copy button,
-  a hairline, the code on a faintly tinted surface. Syntax colours per
-  theme are Allsum's code palette, the one TextView highlights with:
-  keywords violet (citrus-green on dark), strings green, numbers amber, functions and types blue,
-  properties gold, built-ins teal, comments faint italic. Tables are clean cards (a faint header tint, 13px muted
-  labels, row hairlines). Inline code is a light-touch chip.
+- **Code blocks** are one smooth ground (`--code-surface`, radius of a card), without an edge, a header or a
+  rule. The copy button lies over the corner in the block's own colour. Tabs are plain words on that ground,
+  in line with the code; a thin line slides under the chosen one. A demo's bar is the same.
+  Inline code is a soft chip without an edge.
+- **Tables lie on the page**, without a box or a filled head: quiet 13px labels over a hairline, hairlines
+  between rows, the first column in line with the text.
+- **Callouts** are a soft tint without an edge.
+- **The columns beside an article** have no rules. In the sidebar the names stand on the nav's left edge and the
+  current page's plain grey fill hangs out past it; group titles are quiet. In "On this page" the section
+  being read turns to ink with a small bead before it.
 - **A touch of liquid glass**, on floating and layered surfaces only: the nav
   bar, the copy buttons and badges get a
   translucent fill (`--glass-fill`), a lit rim (`--glass-edge`: top light,
@@ -125,10 +127,11 @@ The values below are the dark theme's.
   in docs they scroll inside `.diagram-scroll` rather than shrink below
   640px.
 - Radii: cards 16px, insets 12px, controls 10px.
-- The logo (`public/logo.svg`, inline in `Logo.astro`) is the banners' mark:
+- The nav and the footer show the rendered logo (`Logo.astro`), cut to its arch from
+  `public/brand/nsh-logo-on-*.png` as `src/home/mark-*.webp`; in the nav it is 28px beside a 16px name.
+- The logo as SVG (`public/logo.svg`) is the banners' mark:
   the shell as a lit citrus tube holding a bead, drawn in SVG layers that
-  hold at favicon size, its colours the theme's `--logo-*` (a deeper citrus
-  and a dark bead on the light theme). The favicon (`favicon.svg`) is the
+  hold at favicon size. The favicon (`favicon.svg`) is the
   mark on a transparent background, its colours switching with
   `prefers-color-scheme` inside the SVG; `apple-touch-icon.png` and
   `icon-512.png` are `nsh-logo-on-light-opaque.png` made smaller. Link cards
