@@ -69,14 +69,17 @@ pub(crate) fn remove_leftover(app_id: &str) {
     if !leftover(&text, starts_this) {
         return;
     }
-    // `nsh run` holds a lock on this file while it runs the app.
-    let running = path.with_file_name(format!(".{app_id}.desktop.run"));
-    if let Ok(file) = std::fs::File::open(&running)
-        && matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
-    {
+    // A run holds the lock from before it writes the entry until it removed
+    // it (`run_lock` of crates/nsh-cli/src/run.rs).
+    let lock = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join(format!("nsh-run-{app_id}.lock"));
+    let lock = std::fs::OpenOptions::new().append(true).open(lock).ok();
+    // Kept until the entry is gone: a run that starts meanwhile waits for it.
+    if lock.as_ref().is_some_and(|file| file.try_lock().is_err()) {
         return;
     }
-    let _ = std::fs::remove_file(&running);
     if let Err(e) = std::fs::remove_file(&path) {
         log::warn!("nsh: cannot remove {}: {e}", path.display());
     }
@@ -119,7 +122,14 @@ pub(crate) fn register(app_id: &str, name: &str, schemes: &[String], mime_types:
     let this = exe.canonicalize().unwrap_or_else(|_| exe.clone());
     let starts_this =
         |program: &str| resolve(program).is_some_and(|p| p.canonicalize().is_ok_and(|p| p == this));
-    let plan = plan(current.as_deref(), &ours, app_id, &types, starts_this);
+    // `nsh run` started it: with arguments (a TSX app's host), or naming the
+    // app's directory (a Rust app's runner).
+    let development = !args.is_empty() || std::env::var_os("NSH_APP_DIR").is_some();
+    let plan = if development && installed(current.as_deref(), app_id, starts_this) {
+        Plan::Foreign
+    } else {
+        plan(current.as_deref(), &ours, app_id, &types, starts_this)
+    };
     if plan == Plan::Foreign {
         log::info!(
             "nsh: {} starts another copy of the app; leaving it as it is",
@@ -232,6 +242,20 @@ enum Plan {
     Write(String),
     /// It starts another executable: left alone.
     Foreign,
+}
+
+/// Whether `current` is the entry NSH wrote for an installed copy of the app,
+/// which a development run leaves alone: rewritten, it would hide the
+/// installed app from launchers, or start the development build, long after
+/// the run.
+fn installed(current: Option<&str>, app_id: &str, starts_this: impl Fn(&str) -> bool) -> bool {
+    current.is_some_and(|text| {
+        written_by_nsh(text, app_id)
+            && value(text, "NoDisplay").is_none_or(|v| v != "true")
+            && !value(text, "Exec")
+                .and_then(|exec| program(&exec))
+                .is_some_and(|program| starts_this(&program))
+    })
 }
 
 /// What the entry `current` (`None`: there is none) needs: NSH's own, `ours`,
@@ -483,7 +507,8 @@ fn entry(
         escape(app_id)
     ));
     if !args.is_empty() {
-        text.push_str("NoDisplay=true\n");
+        // Its run's to remove, as the one `nsh run` writes.
+        text.push_str(&format!("NoDisplay=true\n{DEVELOPMENT}=true\n"));
     }
     let types: String = types.all.iter().map(|kind| format!("{kind};")).collect();
     text.push_str(&format!("MimeType={types}\n{GENERATED}=true\n"));
@@ -643,6 +668,28 @@ mod tests {
         assert!(!leftover(&other, starts("/usr/lib/com.a.b/B")));
         let own = run.replace(DEVELOPMENT, GENERATED);
         assert!(!leftover(&own, starts("/usr/lib/com.a.b/B")));
+    }
+
+    /// A run of an app with links does not hide its installed copy (#7724).
+    #[test]
+    fn a_development_run_leaves_the_installed_copys_entry() {
+        let types = types(&["b"], &[]);
+        let installed_at = |exe: &str, args: &[String]| {
+            let text = entry("com.a.b", "B", Path::new(exe), args, &types, None);
+            installed(Some(&text), "com.a.b", |program| {
+                program == "/x/nsh-linux-host"
+            })
+        };
+        assert!(installed_at("/usr/lib/com.a.b/B", &[]));
+        // Its own, and the hidden one of an earlier host, are rewritten.
+        assert!(!installed_at("/x/nsh-linux-host", &[]));
+        let host_args = ["--app-id".to_owned(), "com.a.b".to_owned()];
+        assert!(!installed_at("/old/nsh-linux-host", &host_args));
+        assert!(!installed(None, "com.a.b", |_| false));
+        // The hidden one is a leftover to the installed app.
+        let host = Path::new("/x/nsh-linux-host");
+        let hidden = entry("com.a.b", "B", host, &host_args, &types, None);
+        assert!(leftover(&hidden, |program| program == "/usr/lib/com.a.b/B"));
     }
 
     #[test]

@@ -421,6 +421,8 @@ pub(crate) fn run(
         // bundle around it.
         Target::Linux => {
             let id = crate::package::app_id(entry)?;
+            // A stop from here on removes the entry.
+            let _stoppable = ui::Stoppable::new();
             let _entry = dev_desktop_entry(&id, &host);
             let mut command = Command::new(&host);
             command.env("NSH_DEV_APP_DIR", work.parent().expect("source directory"));
@@ -620,7 +622,7 @@ fn dev_desktop_entry(id: &str, exec: &Path) -> Option<DevDesktopEntry> {
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    match write_dev_desktop_entry(&dir.join("applications"), id, exec) {
+    match write_dev_desktop_entry(&dir.join("applications"), &run_lock(id), id, exec) {
         Ok(entry) => entry,
         Err(e) => {
             ui::warn(format!(
@@ -632,43 +634,37 @@ fn dev_desktop_entry(id: &str, exec: &Path) -> Option<DevDesktopEntry> {
 }
 
 /// The desktop entry of a run in place, which goes with the last run of the
-/// app: each holds a shared lock on a file next to it, `.<id>.desktop.run`
-/// (not on the entry, which the app replaces to add the links it opens).
+/// app: each holds a shared lock on the app's [`run_lock`] from before it
+/// writes the entry, and the last one an exclusive one as it removes it.
 struct DevDesktopEntry {
     path: PathBuf,
-    running: PathBuf,
     lock: Option<fs::File>,
-}
-
-impl DevDesktopEntry {
-    fn hold(path: PathBuf) -> Self {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let running = path.with_file_name(format!(".{name}.run"));
-        let lock = fs::File::create(&running)
-            .ok()
-            .filter(|file| file.try_lock_shared().is_ok());
-        Self {
-            path,
-            running,
-            lock,
-        }
-    }
 }
 
 impl Drop for DevDesktopEntry {
     fn drop(&mut self) {
-        drop(self.lock.take());
-        let another_run = fs::File::open(&self.running)
-            .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
-        if another_run {
-            return;
+        // Without a lock (no such directory) nothing tells of another run.
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+            if lock.try_lock().is_err() {
+                return;
+            }
         }
-        let _ = fs::remove_file(&self.running);
         // An installer or the user may have put their own there.
         if fs::read_to_string(&self.path).is_ok_and(|text| text.contains(DEV_DESKTOP_MARK)) {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
+
+/// The file the runs of the app `id` lock, which the app looks at too
+/// before it removes an entry a killed run left
+/// (`crates/nsh-platform-linux/src/links.rs`).
+fn run_lock(id: &str) -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join(format!("nsh-run-{id}.lock"))
 }
 
 const DEV_DESKTOP_MARK: &str = "X-NSH-Development=true";
@@ -701,13 +697,22 @@ fn exec_argument(arg: &str) -> String {
     crate::package::desktop_entry_string(&quoted)
 }
 
-/// The entry in `dir`, `None` where there is one that is not a run's.
+/// The entry in `dir`, `None` where there is one that is not a run's. `lock`
+/// is the app's [`run_lock`].
 fn write_dev_desktop_entry(
     dir: &Path,
+    lock: &Path,
     id: &str,
     exec: &Path,
 ) -> anyhow::Result<Option<DevDesktopEntry>> {
     let path = dir.join(format!("{id}.desktop"));
+    // Waits for a run that is removing the entry.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(lock)
+        .ok()
+        .filter(|file| file.lock_shared().is_ok());
     if let Ok(existing) = fs::read_to_string(&path)
         && !existing.contains(DEV_DESKTOP_MARK)
     {
@@ -721,7 +726,7 @@ fn write_dev_desktop_entry(
         fs::create_dir_all(dir)?;
         fs::write(&path, entry)?;
     }
-    Ok(Some(DevDesktopEntry::hold(path)))
+    Ok(Some(DevDesktopEntry { path, lock }))
 }
 
 /// Runs a Rust app (`nsh.json` `"root"`): its own runner, with no JS
@@ -812,6 +817,8 @@ fn run_rust_app(
             };
             let dir = run.join("run/nsh");
             resources(&dir)?;
+            // A stop from here on removes the entry.
+            let _stoppable = ui::Stoppable::new();
             let _entry = (target == Target::Linux)
                 .then(|| dev_desktop_entry(&id, &runner))
                 .flatten();
@@ -3069,10 +3076,16 @@ mod tests {
     fn dev_desktop_entry_never_replaces_an_installed_one() {
         let dir = std::env::temp_dir().join(format!("nsh-dev-desktop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("com.example.a.desktop");
         let write = |exec: &str| {
-            super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new(exec))
-                .unwrap()
+            super::write_dev_desktop_entry(
+                &dir,
+                &dir.join("lock"),
+                "com.example.a",
+                std::path::Path::new(exec),
+            )
+            .unwrap()
         };
         let first = write("/x/host");
         let written = std::fs::read_to_string(&path).unwrap();
@@ -3101,10 +3114,16 @@ mod tests {
     fn dev_desktop_entry_goes_with_the_last_run() {
         let dir = std::env::temp_dir().join(format!("nsh-dev-desktop-end-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("com.example.a.desktop");
         let write = || {
-            super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new("/x/host"))
-                .unwrap()
+            super::write_dev_desktop_entry(
+                &dir,
+                &dir.join("lock"),
+                "com.example.a",
+                std::path::Path::new("/x/host"),
+            )
+            .unwrap()
         };
         let (first, second) = (write(), write());
         // The app replaces the file to add its links.
@@ -3114,11 +3133,11 @@ mod tests {
         drop(first);
         assert!(path.exists(), "another run needs it");
         drop(second);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(!path.exists());
         // One a killed run left goes with the next.
         std::fs::write(&path, text).unwrap();
         drop(write());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(!path.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3166,6 +3185,7 @@ mod tests {
         for program in programs {
             let _entry = super::write_dev_desktop_entry(
                 &dir,
+                &dir.join("lock"),
                 "com.example.a",
                 std::path::Path::new(program),
             )
@@ -3196,6 +3216,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _entry = super::write_dev_desktop_entry(
             &dir,
+            &dir.join("lock"),
             "com.example.a",
             std::path::Path::new("/my apps/host"),
         )
