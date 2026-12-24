@@ -114,8 +114,9 @@ The values below are the dark theme's.
   bottom dark) and backdrop blur where content passes under them, with an
   opaque fallback. Cards and reading surfaces stay calm.
 - **The nav bar is flat.** At the top of a page it has no ground; once scrolled
-  it is frosted, with one hairline under it. Its pills have one thin line.
-  Neither the bar nor a pill casts a shadow.
+  it is frosted, with one hairline under it. Its pills are glass: a
+  thin line, light along the rim and a little shade inside. Neither the bar
+  nor a pill casts a shadow.
 - **The home page's pictures of apps** (`features.css`) are each an app of its own, with its own colours, type
   and controls, since an interface made with NSH looks the way its maker wants. They share proportions and
   finish, not a look, and hold the app's real content. No illustrated scenes: the chat's answer has a flat chart of

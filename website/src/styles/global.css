@@ -124,7 +124,8 @@
   --liquid: rgb(255 255 255 / 10%);
   --liquid-hover: rgb(255 255 255 / 17%);
   --liquid-track: rgb(255 255 255 / 5%);
-  --liquid-line: rgb(255 255 255 / 10%);
+  --liquid-line: rgb(255 255 255 / 9%);
+  --liquid-edge: inset 0 1px 0 rgb(255 255 255 / 24%), inset 0 -1px 0 rgb(255 255 255 / 18%), inset 0 7px 6px -6px rgb(255 255 255 / 14%), inset 0 -7px 6px -6px rgb(255 255 255 / 10%);
   /* Surfaces are nearly flat, so their top light is a faint 1px inset highlight: bright enough to read as an
      edge catching light, faint enough not to double the border under it. */
   --highlight: rgb(255 255 255 / 3%);
@@ -220,7 +221,8 @@ html.light {
   --liquid: rgb(255 255 255 / 72%);
   --liquid-hover: rgb(255 255 255 / 96%);
   --liquid-track: rgb(14 40 26 / 5%);
-  --liquid-line: rgb(14 40 26 / 10%);
+  --liquid-line: rgb(14 40 26 / 13%);
+  --liquid-edge: inset 0 0 0 1px #fff, inset 0 7px 6px -5px rgb(14 40 26 / 7%), inset 0 -7px 6px -5px rgb(14 40 26 / 10%);
   --highlight: #ffffff;
   --band-tinted: #f4f6f5;
   --logo-top: #a3f06c;
@@ -543,24 +545,25 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   cursor: pointer;
   transition: border-color 140ms ease, color 140ms ease;
 }
-/* What sits in the bar is flat glass: one even clear tint and one thin line, without a shadow.
+/* What sits in the bar is glass: one even clear tint in a thin line, light along the rim and a breath of shade
+   inside it. All of it lies within the shape; nothing casts a shadow.
    A row of choices lies in a flat well, and only the chosen one is glass. */
 .site-nav :is(.site-nav__search-btn, .site-nav__actions > a, .site-nav__versions summary, .theme-switch [aria-checked="true"]) {
   border-color: var(--liquid-line);
   border-radius: 99px;
   background: var(--liquid) padding-box;
-  box-shadow: none;
+  box-shadow: var(--liquid-edge);
 }
 .site-nav :is(.site-nav__search-btn, .site-nav__actions > a, .site-nav__versions summary):hover, .site-nav__versions[open] summary { background: var(--liquid-hover) padding-box; }
 .site-nav .theme-switch { background: var(--liquid-track); box-shadow: none; }
-.site-nav .theme-switch::before { box-shadow: inset 0 0 0 1px var(--liquid-line); }
+.site-nav .theme-switch:has(> [aria-checked="true"])::before { box-shadow: inset 0 0 0 1px var(--liquid-line), var(--liquid-edge); }
 .site-nav .site-nav__search-key { border: 0; background: none; box-shadow: none; color: var(--faint); }
 /* Of the links only the current one is glass; the pointer brings a flat tint,
    so two neighbours never read as one shape. */
 .site-nav__projects summary { border-radius: 99px; }
-.site-nav__projects summary:hover { background: var(--liquid); box-shadow: inset 0 0 0 1px var(--liquid-line); }
+.site-nav__projects summary:hover { background: var(--liquid); box-shadow: inset 0 0 0 1px var(--liquid-line), var(--liquid-edge); }
 @media (min-width: 1141px) {
-  .site-nav__link.active { background: var(--liquid); box-shadow: inset 0 0 0 1px var(--liquid-line); }
+  .site-nav__link.active { border-color: var(--liquid-line); background: var(--liquid) padding-box; box-shadow: var(--liquid-edge); }
   .site-nav__link:not(.active):hover { background: var(--liquid-track); }
 }
 .site-nav__search-btn:hover { color: var(--foreground); }

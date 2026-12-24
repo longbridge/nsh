@@ -174,8 +174,8 @@ html.light {
   color: var(--foreground);
 }
 
-/* Chinese glyphs sit high in a line of the page's font: a little room above puts them in the middle. */
-[data-slot="button"]:lang(zh):not([data-size^="icon"]) { padding-top: 0.13em; }
+/* At this size the glyphs, Chinese and Latin, sit half a pixel high; the smaller sizes are centred as they are. */
+[data-slot="button"][data-size="lg"] { padding-top: 0.07em; }
 
 [data-slot="button"][data-variant="default"] {
   @apply finish-primary;
