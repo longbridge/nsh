@@ -91,7 +91,7 @@ const typing = show.type.steps.split(' / ').map((step) => step.split(': ')).map(
       {rest.map((c) => (
         <article>
           <div class={`f-show f-s-${c.id}`} aria-hidden={c.id === 'shader' ? 'true' : undefined}>
-            {c.id === 'same' && <><pre set:html={linked} /><HomeAsk /><HomeAsk wide /></>}
+            {c.id === 'same' && <><pre set:html={linked} /><HomeAsk talk={show.talk} /><HomeAsk wide talk={show.talk} /></>}
             {c.id === 'parts' && <HomeParts parts={show.parts} />}
             {c.id === 'shader' && <canvas data-word={show.shader}></canvas>}
             {c.id === 'embed' && <HomeTrade trade={show.embed} stock={stocks[1]} />}

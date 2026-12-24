@@ -86,7 +86,8 @@ html:not(.light) .f-ask aside { --pane: rgb(255 255 255 / 5%); --blur: blur(10px
 .mine { padding: 6px 12px; border-radius: var(--turn, 16px); background: var(--said); }
 :is(.f-tile, .f-show) .up { color: var(--up); }
 :is(.f-tile, .f-show) .down { color: var(--down); }
-.f-ask .mine { align-self: end; }
+.f-ask .mine { align-self: end; font-size: 12.5px; line-height: 18px; }
+.f-ask section > div > p { overflow: hidden; font-size: 12.5px; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
 .f-ask section > div { flex: 1; display: flex; flex-direction: column; min-height: 0; margin-top: 10px; }
 .f-ask section > div > svg {
   --sky-0: #5fb4e2; --sky-1: #b5e0e4; --sky-2: #ffe7b5; --glow: #ffd98a; --sun: #fffbe6;
@@ -105,7 +106,7 @@ html:not(.light) .f-ask section > div > svg {
 .f-ask .stars { fill: #fff; opacity: 0; }
 html:not(.light) .f-ask .stars { opacity: .75; }
 .f-ask footer { position: absolute; inset: auto 12px 12px; display: flex; align-items: center; justify-content: space-between; height: 40px; padding: 0 6px 0 16px; border-radius: 20px; }
-.f-ask footer var { background: color-mix(in srgb, var(--text) 26%, transparent); }
+.f-ask footer span { color: color-mix(in srgb, var(--text) 72%, transparent); font-size: 13px; }
 :is(.f-ask footer, .f-field) b { display: grid; place-items: center; border-radius: 50%; background: var(--glass-accent); box-shadow: inset 0 0 0 .5px rgb(51 150 20 / 45%), inset 0 1px 1px rgb(255 255 255 / 80%); color: #123006; }
 .f-ask footer b { width: 28px; height: 28px; }
 
@@ -173,7 +174,7 @@ html:not(.light) .f-t-select .f-raised { background: linear-gradient(#40382b, #3
 .f-phone { position: relative; align-self: end; width: 250px; height: 200px; border-radius: 28px 28px 0 0; overflow: hidden; }
 /* a market app, dark on both themes, with one orange and figures in a mono face; its list runs under a tab bar of glass */
 html .f-tile.f-t-scroll { --page: #131416; --text: #f3f1ee; --soft: #8d8b88; --rule: rgb(255 255 255 / 8%); --sys: #ff7a1f; --up: #3ccf91; --down: #ff6464; --lift: 0 0 0 1px rgb(255 255 255 / 6%), 0 18px 32px -14px rgb(14 24 20 / 45%); }
-.f-stocks { align-self: start; width: 268px; height: 208px; border-radius: 0 0 40px 40px; color: var(--text); }
+.f-stocks { align-self: center; width: 268px; height: 196px; border-radius: 34px; color: var(--text); }
 .f-tabs { position: absolute; inset: auto 13px 13px; display: flex; justify-content: space-between; }
 /* the list fades as it nears the bar */
 .f-tabs::before { content: ""; position: absolute; inset: -30px -13px -13px; background: linear-gradient(transparent, color-mix(in srgb, var(--page) 88%, transparent) 66%); }
@@ -349,11 +350,10 @@ html:not(.light) .f-t-menu { --sys: #8a72ff; }
 .p-tabs label:has(:focus-visible) { outline: 2px solid color-mix(in srgb, var(--sys) 60%, transparent); }
 .f-parts .p-tabs input { position: absolute; inset: 0; opacity: 0; }
 /* the number rides on the end of the bar and leans with its speed; at the end it turns into a tick */
-.f-parts > div > .p-progress { --done: 64; --lean: 0deg; --fill: var(--sky); position: relative; display: block; width: 92px; margin-top: 20px; cursor: pointer; }
-.f-parts > div > .p-progress.full { --fill: #5bd52c; }
+.f-parts > div > .p-progress { --done: 64; --lean: 0deg; --fill: #5bd52c; position: relative; display: block; width: 92px; margin-top: 20px; cursor: pointer; }
 .p-progress u { display: block; height: 6px; overflow: hidden; border-radius: 99px; background: color-mix(in srgb, var(--text) 10%, transparent); }
 .p-progress i { display: block; height: 100%; border-radius: 99px; background: var(--fill); translate: calc(-100% + var(--done) * 1%); transition: background 200ms; }
-.p-progress em { position: absolute; bottom: 12px; left: calc(var(--done) * 1%); display: grid; place-items: center; width: 30px; height: 20px; margin-left: -15px; rotate: var(--lean); border-radius: 7px; background: var(--fill); color: #06283c; font-size: 11px; line-height: 20px; font-variant-numeric: tabular-nums; transform-origin: 50% 130%; transition: background 200ms; }
+.p-progress em { position: absolute; bottom: 12px; left: calc(var(--done) * 1%); display: grid; place-items: center; width: 30px; height: 20px; margin-left: -15px; rotate: var(--lean); border-radius: 7px; background: var(--fill); color: #0b2203; font-size: 11px; line-height: 20px; font-variant-numeric: tabular-nums; transform-origin: 50% 130%; transition: background 200ms; }
 .p-progress em::before { content: ""; position: absolute; bottom: -2.5px; left: 50%; width: 7px; height: 7px; margin-left: -3.5px; rotate: 45deg; border-radius: 1.5px; background: inherit; }
 .p-progress em > * { position: relative; grid-area: 1 / 1; transition: scale var(--spring), opacity 120ms; }
 .p-progress b { font-weight: 600; }
@@ -508,6 +508,10 @@ html:not(.light) .f-pick::before { background: #3a4240; }
   .f-trade aside { display: none; }
   .f-s-model { height: auto; padding: 20px; }
   .f-trade figcaption .f-pick button { padding-inline: 7px; }
+  .f-trade figcaption { gap: 5px; }
+  .f-trade figcaption :is(b, strong) { font-size: 14px; }
+  .f-trade figcaption > span:not(.f-pick) { font-size: 11px; }
+  .f-line text { font-size: 12.5px; }
   .f-show .f-maker { position: relative; inset: auto; width: auto; grid-template: 276px 320px / minmax(0, 1fr); }
   .f-s-same { height: auto; flex-wrap: wrap; justify-content: center; gap: 20px 12px; padding: 24px 16px; }
   .f-s-same pre { flex: 1 0 100%; font-size: 11px; }

@@ -94,6 +94,24 @@
       }
     ],
     "show": {
+      "talk": {
+        "title": "Sunrise hike",
+        "question": "Best spot for the sunrise?",
+        "answer": [
+          "Take the ridge trail by the river.",
+          "It is an easy 40-minute walk.",
+          "Start at 5:50 to be in time."
+        ],
+        "more": "Ask anything",
+        "new": "New chat",
+        "recent": "Recent",
+        "chats": [
+          "Sunrise hike",
+          "Packing list",
+          "Train to the lake",
+          "Trail snacks"
+        ]
+      },
       "type": {
         "asked": "How fast is it?",
         "typed": "NSH is ",

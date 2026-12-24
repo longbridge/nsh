@@ -300,18 +300,18 @@
     first.observe(maker);
   }
 
-  // The price chart plays the afternoon of a real day as if it were now: the line or the
+  // The price chart plays the last two hours of a real day as if it were now: the line or the
   // candles grow with each trade. A range of the last hours moves along with the time.
   {
-    const chart = document.querySelector(".f-line"), figure = chart.closest("figure"), day = chart.dataset.day.split(",").map((moment) => moment.split(" ").map(Number)), moment = figure.querySelector("output"), W = 318, H = 108, OPEN = 180, END = 390, CLOSE = Number(chart.dataset.close);
+    const chart = document.querySelector(".f-line"), figure = chart.closest("figure"), day = chart.dataset.day.split(",").map((moment) => moment.split(" ").map(Number)), moment = figure.querySelector("output"), W = 318, H = 108, OPEN = 270, END = 390, CLOSE = Number(chart.dataset.close);
     const spans = [...figure.querySelectorAll(".f-spans button")], looks = [...figure.querySelectorAll("figcaption button")], quote = figure.querySelector("strong"), change = quote.nextElementSibling;
     const ease = (k) => (k < 0.5 ? 4 * k ** 3 : 1 - (2 - 2 * k) ** 3 / 2), f = (n) => n.toFixed(1), clock = (minute) => `${Math.floor((570 + minute) / 60)}:${String(Math.floor(570 + minute) % 60).padStart(2, "0")}`;
     // the day's prices are three minutes apart; between two of them the trades waver a little
     const trade = (minute) => {
       const i = Math.min(day.length - 1, Math.max(1, Math.ceil(minute / 3) - 1)), [m0, p0] = day[i - 1], [m1, p1] = day[i], k = Math.min(1, Math.max(0, (minute - m0) / (m1 - m0)));
-      return p0 + (p1 - p0) * k + Math.sin(minute * 7.3) * 0.16 * Math.sin(Math.PI * k);
+      return p0 + (p1 - p0) * k + Math.sin(minute * 2.2) * 0.12 * Math.sin(Math.PI * k);
     };
-    let time = calm.matches ? END : OPEN, tip = trade(time), asked = tip, traded = 0, back = 0, span = 390, candles = 0, pointed = null;
+    let time = calm.matches ? END : OPEN, tip = trade(time), traded = 0, back = 0, span = 390, candles = 0, pointed = null;
     let was = null, begun = 0, frame = 0, seen = false, last = 0;
     const past = () => [...day.filter(([minute]) => minute < time), [time, tip]];
     const range = () => (span === 390 ? { from: 0, to: 390, candles } : { from: time - span, to: time + candles * span * 0.05, candles });
@@ -353,19 +353,20 @@
       chart.querySelector(".pulse").style.display = pointed === null ? "" : "none";
     }
     function print() {
-      const off = Math.round((asked - CLOSE) / CLOSE * 1e4) / 100, text = asked.toFixed(2);
-      if (quote.textContent !== text && !calm.matches) quote.animate([{ color: `var(--${asked > Number(quote.textContent) ? "up" : "down"})` }, {}], { duration: 320, easing: "ease-in" });
+      const off = Math.round((tip - CLOSE) / CLOSE * 1e4) / 100, text = tip.toFixed(2);
+      if (quote.textContent !== text && !calm.matches) quote.animate([{ color: `var(--${tip > Number(quote.textContent) ? "up" : "down"})` }, {}], { duration: 320, easing: "ease-in" });
       quote.textContent = text; change.textContent = `${off < 0 ? "−" : "+"}${Math.abs(off).toFixed(2)}%`; change.className = off < 0 ? "down" : "up";
       figure.classList.toggle("lower", off < 0);
     }
     function step(now) {
       const gone = Math.min(0.05, Math.max(0, (now - last) / 1000)); last = now;
       if (!calm.matches) {
-        // eight minutes a second; the day closes, rests, and the afternoon is played again
+        // eight minutes a second; the day closes, rests, and those hours are played again
         if (time < END) time = Math.min(END, time + gone * 8);
-        else if ((back += gone) > 4) { back = 0; time = OPEN; was = view; begun = now; asked = tip = trade(time); print(); }
-        if (now - traded > 400) { traded = now; asked = trade(time); print(); }
-        tip += (asked - tip) * (1 - Math.exp(-gone * 14));
+        else if ((back += gone) > 4) { back = 0; time = OPEN; was = view; begun = now; }
+        // the line follows every trade; the quote is read a few times a second
+        tip = trade(time);
+        if (now - traded > 400) { traded = now; print(); }
       }
       const goal = range(), k = was && !calm.matches ? Math.min(1, Math.max(0, now - begun) / 620) : 1, e = ease(k);
       view = k < 1 ? Object.fromEntries(Object.keys(goal).map((key) => [key, was[key] + (goal[key] - was[key]) * e])) : goal;
