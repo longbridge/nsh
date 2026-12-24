@@ -140,7 +140,8 @@ const sectionOf = (p: Page) => label(SECTIONS.find((s) => s.id === p.section)!.l
         }, 1600);
       } catch {}
     });
-    pre.append(button);
+    // A demo's code fades at its edges, and that mask would hide a button in the bar above it.
+    (pre.closest('.demo--source-only') ?? pre).append(button);
   }
 
   initCodeTabs();

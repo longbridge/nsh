@@ -111,7 +111,7 @@ The values below are the dark theme's.
   first column in place while the others scroll.
 - **Callouts** are a soft tint without an edge.
 - **The columns beside an article** have no rules. In the sidebar the names stand on the nav's left edge and the
-  current page's plain grey fill hangs out past it; group titles are quiet. "On this page" marks the section
+  current page's plain grey fill hangs out past it; group titles are quiet. "On this page" has a dark title with an icon, and marks the section
   being read with the same fill, which slides along as the page scrolls.
 - **An article ends** with the previous and the next page on plain ground, then the links to its source as
   quiet text, without a rule or icons.

@@ -776,7 +776,8 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
   scrollbar-width: none;
 }
 .toc::-webkit-scrollbar { display: none; }
-.toc__label { margin: 0 0 0.5rem; color: var(--faint); font-weight: 500; line-height: 1.2; }
+.toc__label { display: flex; align-items: center; gap: 0.45rem; margin: 0 0 0.65rem; color: var(--foreground); font-weight: 600; line-height: 1.2; }
+.toc__label svg { flex: none; color: var(--muted-foreground); }
 .toc ul { position: relative; isolation: isolate; display: grid; gap: 1px; margin: 0 0 0 -0.7rem; padding: 0; list-style: none; }
 .toc__item a {
   display: block;
@@ -1417,7 +1418,11 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
 .demo__body > [role="tabpanel"]:not([data-active]) { display: none; }
 .demo .demo__code pre { margin: 0; border: 0; border-radius: 0; box-shadow: none; }
 .demo--source-only .demo__code { max-height: 32rem; }
-.demo--source-only .demo__bar { min-height: calc(2rem + 2 * var(--code-gap)); padding: 0 1.15rem; }
+/* The file's name has the same room above and below, whether the code is at its start or scrolled: the bar is as
+   high as one with tabs, the code adds no room of its own, and its faded edge is pulled up a pixel. */
+.demo--source-only .demo__bar { height: calc(1.5rem + 2 * var(--code-gap)); padding: 0 1.15rem; }
+.demo--source-only .demo__code { margin-top: -1px; }
+.doc-content .demo--source-only .demo__code pre code { padding-top: 0; }
 /* The tabs of a code block and a demo: the block's ground is their well, and the shared thumb (ui.css) slides on it.
    Their words stand in line with the code. */
 :root { --code-gap: 6px; --code-radius: 14px; }
@@ -1439,7 +1444,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
 /* A demo that only shows its source keeps the copy button in its bar, in place while the code scrolls. */
 .demo { position: relative; }
 .demo--source-only .demo__code pre { position: static; }
-.doc-content .demo--source-only .doc-code-copy { top: var(--code-gap); right: var(--code-gap); }
+.doc-content .demo--source-only .doc-code-copy { top: var(--code-gap); right: var(--code-gap); width: 1.5rem; height: 1.5rem; }
 
 .demo--missing { padding: 1rem; color: var(--destructive); font-size: 0.875rem; }
 
