@@ -531,6 +531,12 @@ const KEYFRAMES = `
    each element that has it against the viewport every frame, so a long list's rows would cost more than they save. Not
    on a scroll view, which draws as before: skipped, Chromium has it report offset 0. */
 .nsh-asleep:not(.nsh-scroll) { clip-path: inset(100%) !important; content-visibility: auto; }
+/* What reads its children in the order they are on screen (\`orderReading\`); in the DOM's order in a sleeping view.
+   Chrome (seen in 151 and 159) crashes the page over a \`reading-flow\` in content that \`content-visibility: auto\`
+   skips from its first layout on, whatever puts it out of sight. Not given back while the focus is inside: the order
+   would change as Tab moves, which then passes stops over. */
+.nsh-reading { reading-flow: source-order; }
+.nsh-asleep:not(.nsh-scroll) .nsh-reading { reading-flow: normal; }
 .nsh-clip { overflow: clip; }
 /* A shared element's move clips its children to its moving bounds, whatever its \`overflow\` (\`op_fc\`). */
 .nsh-move-clip.nsh-move-clip { overflow: clip; }
@@ -4140,7 +4146,7 @@ class Player {
         if (f && (child._id !== undefined || child._list)) kids.push(horizontal ? [f[0], f[1], child] : [f[1], f[0], child]);
       }
       kids.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-      if (host.style.readingFlow !== "source-order") host.style.readingFlow = "source-order";
+      host.classList.add("nsh-reading");
       // Each child's position along the axis is its order when those are
       // apart by a pixel or more: a cell keeps it while the list scrolls,
       // so only the cells bound to other rows are written again (the rank
@@ -7369,7 +7375,10 @@ class Player {
   /** The shared WebGL 2 context; `null` where there is none (said once). */
   shaderGl() {
     if (this._shaderGl !== undefined) return this._shaderGl;
-    const canvas = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(1, 1) : document.createElement("canvas");
+    // Never in the document, but not an `OffscreenCanvas`: Firefox reads the
+    // whole of one back for each copy to a view (`drawShader`), tens of
+    // milliseconds for a large one, and copies this one on the GPU.
+    const canvas = document.createElement("canvas");
     const gl = canvas.getContext("webgl2", { premultipliedAlpha: true, antialias: false, preserveDrawingBuffer: false });
     if (!gl) {
       console.warn("[nsh] shaders: no WebGL 2; shader views draw nothing");
@@ -14275,10 +14284,11 @@ class Player {
   }
 
   /** The Tab stops under `scope`, in DOM order (a scroll view's content
-   * in its `reading-order`, as the browser reads it, `orderReading`), with
-   * overlays placed after the view their `tabAfter` names when `placed`,
-   * as `nsh_core::input::tab_order` walks: right after it, before its
-   * children; one whose view is not met stays where it is. */
+   * in its `reading-order` where the browser reads it so: not in a
+   * sleeping view, `orderReading`), with overlays placed after the view
+   * their `tabAfter` names when `placed`, as `nsh_core::input::tab_order`
+   * walks: right after it, before its children; one whose view is not met
+   * stays where it is. */
   tabStops(scope, placed) {
     const out = [];
     const waiting = new Map();
@@ -14286,7 +14296,7 @@ class Player {
       if (el.inert) return;
       if (el.matches(TAB_STOPS) && el.tabIndex >= 0 && !el.disabled && el.getClientRects().length > 0) out.push(el);
       let children = [...el.children];
-      if (el.style?.readingFlow === "source-order") {
+      if (el.classList.contains("nsh-reading") && getComputedStyle(el).readingFlow === "source-order") {
         children.sort((a, b) => (Number(a.style?.readingOrder) || 0) - (Number(b.style?.readingOrder) || 0));
       } else if (placed && this.restacked) {
         // Views a `zIndex` moved after their siblings go back to their
