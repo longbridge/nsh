@@ -1193,7 +1193,9 @@ final class InputBox extends FrameLayout implements Node {
         super.onMeasure(widthSpec, heightSpec);
     }
 
+    /** Focuses the field, now or once it shows; a disabled one takes no focus. */
     void focus() {
+        if (mounter.disabled(this)) return;
         if (edit.isShown() && edit.hasWindowFocus() && edit.getWidth() > 0) {
             edit.requestFocus();
             if (editable) showKeyboard();
@@ -1210,6 +1212,7 @@ final class InputBox extends FrameLayout implements Node {
             public void onGlobalLayout() {
                 if (!edit.isShown() || !edit.hasWindowFocus() || edit.getWidth() <= 0) return;
                 cancelPendingFocus();
+                if (mounter.disabled(InputBox.this)) return;
                 edit.requestFocus();
                 if (editable) {
                     // The IME serves the field once the focus change is dispatched.
