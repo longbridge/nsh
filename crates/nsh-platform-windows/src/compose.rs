@@ -1049,6 +1049,7 @@ mod tests {
             assert!(other.CreateTargetForHwnd(hwnd, true).is_ok());
             assert!(other.CreateTargetForHwnd(hwnd, false).is_err());
         }
+        app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
     }
@@ -1073,6 +1074,7 @@ mod tests {
         c.backdrops_placed(&[card()]);
         assert!(!c.topmost());
         assert!(!c.has_backdrops());
+        app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
     }
@@ -1098,6 +1100,7 @@ mod tests {
         c.backdrops_placed(&[card()]);
         assert!(!c.has_backdrops());
         assert!(!c.topmost());
+        app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
