@@ -128,6 +128,10 @@ jobs:
         uses: ./.github/actions/cargo
         with:
           cache: core
+          # And this file: a cache is saved once, with the profile set above.
+          lockfiles: |
+            Cargo.lock
+            .github/workflows/core.yml
 
       - name: Clippy
         run: cargo clippy --all-targets $PACKAGES -- -D warnings

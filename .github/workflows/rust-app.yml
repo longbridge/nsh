@@ -198,6 +198,10 @@ jobs:
         uses: ./.github/actions/cargo
         with:
           cache: rust-app-web
+          # And this file: a cache is saved once, with the profile set above.
+          lockfiles: |
+            Cargo.lock
+            .github/workflows/rust-app.yml
       # nsh-extra's web code (the browser's geolocation, Web Share and Web
       # Speech APIs), which no other job compiles: the native jobs build it
       # empty.
