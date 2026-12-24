@@ -776,6 +776,12 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
     shared::wheel_begin(&Host::new(surface, view));
 }
 
+/// Fingers came to rest on the touchpad: a glide of `view` stops where it
+/// is. Whether it glided.
+pub(crate) fn catch(surface: &Rc<Surface>, view: &NshView) -> bool {
+    shared::catch(&Host::new(surface, view))
+}
+
 /// Scrolls `view` by `(dx, dy)` points (positive toward the end). Without
 /// [`wheel_begin`] it is a mouse wheel, which settles when idle.
 pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {

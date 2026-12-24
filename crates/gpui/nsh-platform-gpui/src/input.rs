@@ -3547,13 +3547,17 @@ fn touchpad_target(
     let delta = nsh_core::geometry::point(Points(dx), Points(dy));
     let takes = |v: &NshView| takes_delta(v, delta);
     let target = input::scroll_target(views.clone(), delta.x, delta.y, scroll_axis, takes);
-    input::touchpad_target(views, target, delta, scroll_axis, takes_delta, |v| {
-        v.kind() == ViewKind::Scroll
-            && v.state()
-                .scroll
-                .as_ref()
-                .is_some_and(|s| s.behavior.pans_freely())
-    })
+    input::touchpad_target(views, target, delta, scroll_axis, takes_delta, pans_freely)
+}
+
+/// Whether a touchpad scroll can move `view` together with one across it.
+fn pans_freely(view: &NshView) -> bool {
+    view.kind() == ViewKind::Scroll
+        && view
+            .state()
+            .scroll
+            .as_ref()
+            .is_some_and(|s| s.behavior.pans_freely())
 }
 
 /// The axis `view` scrolls along (horizontal or not), if it scrolls.
@@ -3992,12 +3996,14 @@ fn pinch_scale(scale: f32, absolute: f32, delta: f32) -> f32 {
 }
 
 /// Fingers rest on the touchpad at `(x, y)`: hold the field or scroll view
-/// under them, stopping a scroll view's glide until they scroll or lift.
+/// under them, stopping the glides there (both of a diagonal scroll) until
+/// they scroll or lift.
 fn touchpad_hold(surface: &Rc<Surface>, x: f32, y: f32, time: f64) {
     let Some(hit) = pick(&surface.input_root(), x, y, true) else {
         return;
     };
-    let Some(view) = chain(&hit.view).into_iter().find(|v| {
+    let mut views = chain(&hit.view).into_iter();
+    let Some(view) = views.find(|v| {
         v.kind() == ViewKind::Scroll
             || (v.kind() == ViewKind::Input
                 && (crate::text_input::can_scroll(v, -1.0)
@@ -4005,6 +4011,11 @@ fn touchpad_hold(surface: &Rc<Surface>, x: f32, y: f32, time: f64) {
     }) else {
         return;
     };
+    // The innermost is held; those around it (a table's rows around its
+    // columns) may glide too.
+    for around in views.filter(pans_freely) {
+        crate::scroll::catch(surface, &around);
+    }
     let mut wheel = Wheel::new(view.clone(), CrossScroll::default(), time, true);
     wheel.held = true;
     *surface.input.wheel.borrow_mut() = Some(wheel);
@@ -4977,6 +4988,31 @@ mod tests {
             assert!(pan(&surface, 2.0, 10.0, 1000.0 + f64::from(i)));
         }
         assert_eq!(at(&rows, &columns), (0.0, 100.0));
+    }
+
+    #[test]
+    fn resting_fingers_stop_both_glides_of_a_diagonal_scroll() {
+        for rests in [false, true] {
+            let (surface, rows, columns) = two_axes();
+            let input = |dx: f32, dy: f32, time: f64, step: WheelInput| {
+                wheel_input(&surface, 100.0, 100.0, dx, dy, time, step)
+            };
+            for i in 0..10 {
+                let time = 1000.0 + 10.0 * f64::from(i);
+                assert!(input(
+                    10.0,
+                    12.0,
+                    time,
+                    WheelInput::Touchpad { phased: true }
+                ));
+            }
+            assert!(input(0.0, 0.0, 1092.0, WheelInput::Stop { fling: true }));
+            if rests {
+                touchpad_hold(&surface, 100.0, 100.0, 1100.0);
+            }
+            let glides = [&rows, &columns].map(|v| crate::scroll::catch(&surface, v));
+            assert_eq!(glides, [!rests; 2]);
+        }
     }
 
     #[test]
