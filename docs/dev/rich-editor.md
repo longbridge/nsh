@@ -523,7 +523,8 @@ editor.dispatchTransaction = (tr) => editor.applyTransaction(tr);
   `dispatchTransaction` may commit the transaction later) beside the JSON the hooks see, and the plugin maps them
   natively; `filterTransaction` / `appendTransaction` are called
   with `Callback::call` only inside the app's own synchronous calls (`CallGuard`), so the platform's input never
-  waits for JS. `dispatchTransaction` is called in the app's calls and posted for input; the Rust transaction waits
+  waits for JS. They run outside the session's lock, so they may read the editor (the state from before the
+  transaction); a dispatch from inside one is refused (`StateError::DispatchInHook`). `dispatchTransaction` is called in the app's calls and posted for input; the Rust transaction waits
   under its `id` until `applyTransaction` takes it, keeping its Rust metadata (history).
 - Methods that may run JS hooks (`run`, `dispatch`, `setContent`, ...) take `this: Instance<Self>` rather than a
   borrow, so a hook calling the editor again (`applyTransaction` from `dispatchTransaction`) is not re-entrant.

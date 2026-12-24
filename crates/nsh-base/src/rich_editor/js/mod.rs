@@ -861,6 +861,8 @@ impl RichEditorSession {
     ) -> Result<(), String> {
         let tr = this.with(|e| e.take_transaction(&tr))?;
         let (session, _) = Self::handles(&this);
+        // From a hook of a transaction `dispatch` is applying.
+        session.check_not_applying().map_err(|e| e.to_string())?;
         let _guard = CallGuard::enter();
         let (state, applied) = session
             .state()
