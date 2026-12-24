@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 
 use super::*;
 use crate::{
-    LayoutTransition,
+    LayoutTransition, SharedResize,
     transition::{
         CarriedFrames, Live,
         motion_tests::{Film, Subject, springs},
@@ -34,6 +34,7 @@ struct Scene {
     bounds: bool,
     /// [`Subject::value`] is where the right edge of its content is.
     content: bool,
+    resize: SharedResize,
 }
 
 const CELLS: [(NodeId, f32); 2] = [(4, 0.0), (6, 400.0)];
@@ -70,6 +71,7 @@ impl Scene {
             widths,
             bounds,
             content: false,
+            resize: SharedResize::Layout,
         };
         scene.put(0);
         scene
@@ -108,6 +110,7 @@ impl Scene {
                 ],
             ),
             prop_op(id, Prop::SharedTransition(Some(self.transition))),
+            prop_op(id, Prop::SharedResize(self.resize)),
             prop_op(
                 id,
                 if self.bounds {
@@ -143,6 +146,7 @@ impl Scene {
     /// Applies `batch` as a desktop backend does.
     fn mount(&mut self, batch: &MountBatch) {
         let mut update = None;
+        let mut content = None;
         let mut carried = CarriedFrames::default();
         for item in &batch.items {
             match *item {
@@ -155,12 +159,26 @@ impl Scene {
                         carried.carry(id, by, v.frame, Some(&v.live));
                     }
                 }
+                MountItem::FrameContent { id, resize, size } => {
+                    content = Some((id, resize, size));
+                }
                 MountItem::Frame { id, frame } => {
                     let view = self.views.entry(id).or_default();
                     let moved = carried.take(id);
+                    let content = content.take_if(|(v, ..)| *v == id);
+                    // Going there already: its move runs on.
+                    if moved.is_none() && view.live.frame_target().unwrap_or(view.frame) == frame {
+                        if let Some((_, resize, size)) = content {
+                            view.live.follow_content(resize, size);
+                        }
+                        continue;
+                    }
                     match update {
                         Some(t) if view.frame != Bounds::default() => {
                             view.live.move_frame(view.frame, frame, t);
+                            if let Some((_, resize, size)) = content {
+                                view.live.follow_content(resize, size);
+                            }
                         }
                         _ => {
                             view.frame = moved.as_ref().map_or(frame, |m| m.shown(frame));
@@ -325,6 +343,33 @@ fn a_shared_element_made_again_on_its_way_goes_on() {
             assert!((a - b).abs() < 1.0, "{name}, frame {i}: {a}, {b}");
         }
         assert_eq!(again.value(), 400.0);
+    }
+}
+
+/// Its content, laid out for where it goes, is clipped or scaled to where it
+/// shows until it is there, also when it is made again where it was going.
+#[test]
+fn a_shared_element_made_again_on_its_way_keeps_its_content_in_it() {
+    for resize in [SharedResize::Clip, SharedResize::Scale] {
+        let mut scene = Scene::new(springs()[0].1, [100.0, 300.0], false);
+        scene.resize = resize;
+        scene.put(1);
+        scene.run(0, 6);
+        for remade in [false, true] {
+            if remade {
+                scene.remake(1);
+            }
+            let view = &scene.views[&scene.shown];
+            assert!(view.frame.size.width.0 < 290.0);
+            assert!(
+                view.live.clips_content(),
+                "{resize:?}, made again: {remade}"
+            );
+            let scaled = view.live.content_scale(view.frame.size).is_some();
+            assert_eq!(scaled, resize == SharedResize::Scale);
+        }
+        scene.run(6, 200);
+        assert!(!scene.views[&scene.shown].live.clips_content());
     }
 }
 

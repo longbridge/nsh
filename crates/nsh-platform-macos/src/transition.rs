@@ -227,6 +227,16 @@ pub(crate) fn frame_changed(
     view.moved();
 }
 
+/// `view` goes on with a move it took over ([`resume_frame`]), a shared
+/// element's: its children follow the frame as [`frame_changed`] says.
+/// Nothing when its frame does not animate.
+pub(crate) fn follow_content(view: &NshView, resize: SharedResize, size: Size<Points>) {
+    if let Some(live) = view.state_mut().live.as_deref_mut() {
+        live.follow_content(resize, size);
+    }
+    view.moved();
+}
+
 /// `view` goes on with the move `carried` of the view whose place it takes at
 /// `start` (`MountItem::FrameFrom`), which its frame already shows.
 pub(crate) fn resume_frame(

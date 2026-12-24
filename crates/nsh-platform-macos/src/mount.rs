@@ -797,6 +797,11 @@ impl Mounter {
                 // to the shown one must still stop the animation.
                 let target = crate::transition::frame_target(view);
                 if carried.is_none() && target.unwrap_or(view.state().frame) == *frame {
+                    // It goes on with the move it took over, its content
+                    // following as the batch says.
+                    if let Some((resize, size)) = content {
+                        crate::transition::follow_content(view, resize, size);
+                    }
                     return;
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
