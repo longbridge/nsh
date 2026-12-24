@@ -260,7 +260,10 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   `android::Reverse`) and removes that rule, and only that one (`adb reverse --remove tcp:<port>`), however the run
   ends: normally, by an error, by Ctrl-C or SIGTERM, or for a restart of an app with a Rust crate (`rust_app::Restart`;
   the next run sets it again). Otherwise a host left on the device keeps reaching whatever dev server listens on that port
-  next, of any app. Ctrl-C reaches the run through `element::Stoppable`: while one is held, the signal handler records
+  next, of any app. Host-process Android runtimes (`apksim` / `droidsim`, identified by `ro.droidsim=1`) share this
+  machine's `127.0.0.1` directly (`DevRoute::HostLoopback`) and skip `adb reverse`; the run still holds
+  `ui::Stoppable`, so Ctrl-C or SIGTERM stops the host app before exiting. Ctrl-C reaches the run through
+  `element::Stoppable`: while one is held, the signal handler records
   SIGINT / SIGTERM instead of ending the process, the dev session's watch loop returns, the command undoes what it set
   up, and `main` then ends the process by the same signal; a second signal ends it at once. `nsh dev --server-only` serves hosts started separately. Mobile targets
   use an explicit `--target ios` or `--target android`.
@@ -514,8 +517,17 @@ views that report it:
 - `press_key` (`headless/keyboard.rs`, `app.keyboard.press`): the keystroke as `nsh`'s `keymap` parses it for the
   environment's OS; on every environment (a hardware keyboard: phones and tablets have one too) the root's keymap
   (`MountItem::Keymap`, `Screen::keymap`) finds the binding that fires where the focus is, among the focused
-  window's and those of no window (`Keymap::find_in`), and the root hears `KeyCommand`; then, on a desktop, the
-  application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`) chooses its item with that shortcut
+  window's and those of no window (`Keymap::find_in`), and the root hears `KeyCommand`; then, on every platform but in a
+  terminal, whose host delivers its own (`Headless::delivers_raw_input`), the focused view hears `KeyDown`, which the
+  core bubbles, and nothing below runs for a key a rule captures (`Headless::captures_key`). `KeyUp` comes last, after
+  what the key does below, to the view focused by then (`Headless::send_release`), and also for a keystroke the keymap
+  took. iOS and Android do this for a hardware keyboard's keys too, as UIKit and Android report them: iOS sends a held
+  key's `KeyDown` once, and no `KeyUp` of a keystroke the keymap took or of a captured Tab; on both a focused input
+  keeps every key, where the desktops and the web pass a function key and a single-line input's Tab on to the views
+  around it (`Headless::input_passes_key`). Text typed into a view with `onTextInput` sends no `KeyDown`, only `KeyUp`,
+  and on Android neither, and does nothing below; focused native content (a web view) hears neither, and on Linux keeps
+  every key. Any other key goes on: on a desktop, the application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`)
+  chooses its item with that shortcut
   (`MenuItem::find_shortcut`, keeping `MenuAction::fires_while_editing` while an input has the focus) and the root
   hears `Menu`, as the platforms' menus do after the keymap; else, on the desktops (macOS, Windows, Linux), the web and in a
   terminal, Tab / Shift+Tab move the keyboard focus between the stops
@@ -1051,8 +1063,10 @@ the header's back button (the bar button carrying the back chevron's mask); dial
 The system's appearance is the simulator's: the CLI switches it (`simctl ui appearance`) and restores it after the
 app; the screen keeps its device's size. Android (`nsh-platform-android`, feature `dev`; `TestAgent.java`;
 `nsh-cli/src/test_android.rs`): the CLI installs the host on the device `--device` or `ANDROID_SERIAL` names, else the
-first one `adb devices` lists (`android::device`). Local Android Emulator tests (`emulator-<port>`) reach the
-loopback server at `10.0.2.2` for the test WebSocket and HTTP assets. Other devices use `adb reverse` and
+first one `adb devices` lists (`android::device`). Host-process runtimes (`apksim` / `droidsim`, `ro.droidsim=1`)
+share this machine's `127.0.0.1` directly without `adb reverse`, even when their `adbd` serial is `emulator-<port>`,
+and use the same `"loopback"` cleartext stamp as `adb reverse` devices. Local Android Emulator tests (`emulator-<port>`)
+reach the loopback server at `10.0.2.2` for the test WebSocket and HTTP assets. Other devices use `adb reverse` and
 `127.0.0.1`. The route selects the test APK's network security configuration and is part of its build stamp.
 Each `open` starts the host with a data directory of its own in the host's cache
 (`dataDir`, emptied as it starts and kept when Android restores the activity after killing its process). As `nsh run --target android` does for a TSX app, it passes the variables of its

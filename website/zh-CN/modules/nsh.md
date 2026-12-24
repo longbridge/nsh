@@ -2714,6 +2714,8 @@ Rust 函数是同步的，因为数据就在内存中：在组件运行的地方
 
 每个应用有自己的存储，键和值合计最多 5 MB。调用按应用发起的顺序执行，所以在 `setItem` 之后调用 `getItem` 无需等待写入就能读到新值。读取来自内存；写入在后台成批落盘。
 
+在 TSX 中，`setItem`、`removeItem` 和 `clear` 的 promise 在改动写入磁盘后才完成，所以等到完成的改动在应用崩溃后仍然存在。磁盘无法写入时（磁盘已满，或目录只读）promise 会 reject，`code` 是对应的 I/O 错误（`"ENOSPC"`、`"EACCES"`）：此时改动在应用运行期间留在内存中，下一次改动会尝试把两者一起写入。每次 `await` 都要等磁盘，通常是几毫秒：要保存很多键时，先同时发起调用，再用 `Promise.all` 一起等待，它们会一次写入。Rust 函数在写入之前返回，写盘出错时记录到日志。
+
 | 平台 | 数据保存位置 |
 |---|---|
 | iOS | 应用容器内的 `Library/Application Support/nsh/<app id>/storage.json` |
@@ -2725,7 +2727,7 @@ Rust 函数是同步的，因为数据就在内存中：在组件运行的地方
 
 `storage.json` 旁边的 `storage.log` 记录自上次写入文件以来的改动：每次改动只追加到这里，所以改一个键不会重写其他键；日志超过文件大小时、以及应用退出时，才会重写文件。备份或迁移时请两个文件一起。
 
-损坏的 `storage.json` 会被保留为同目录下的 `storage.json.corrupt`（日志保留为 `storage.log.corrupt`），应用从空存储开始；读不了的文件则让应用的改动只留在内存中，文件本身永远不会被覆盖。
+损坏的 `storage.json` 会被保留为同目录下的 `storage.json.corrupt`（日志保留为 `storage.log.corrupt`），应用从空存储开始；读不了的文件则让应用的改动只留在内存中，文件本身永远不会被覆盖，这些改动的 promise 会 reject。
 
 在 Web 上，应用的多个标签页共用同一份存储：其中一个标签页设置、删除或清空的内容，其他标签页随后都能读到，并会收到 [`change`](#storageon)。桌面应用的多个窗口也同样共用。浏览器拒绝保存的值（浏览器自身的配额用尽，或用户禁止了网站保存数据）会像超过 5 MB 的值一样被拒绝。
 
@@ -2753,7 +2755,7 @@ let theme = Storage::get_item("theme").unwrap_or_else(|| "system".into());
 setItem(key: string, value: string): Promise<void>;
 ```
 
-把 `key` 设为 `value`，替换原有的值。如果存储会超过 5 MB，或在 Web 上浏览器拒绝保存这个值，则 Promise 以一个 `code` 为 `"ERR_NSH_QUOTA_EXCEEDED"` 的 `Error` 拒绝，值不会被保存。Rust：`Storage::set_item(key, value)`，此时返回 `Err(StorageFull)`。值都是字符串：结构化数据保存为 JSON（Rust 用 `serde_json::to_string`，TSX 用 `JSON.stringify`），再读回（`serde_json::from_str`、`JSON.parse`）。
+把 `key` 设为 `value`，替换原有的值。如果存储会超过 5 MB，或在 Web 上浏览器拒绝保存这个值，则 Promise 以一个 `code` 为 `"ERR_NSH_QUOTA_EXCEEDED"` 的 `Error` 拒绝，值不会被保存。Rust：`Storage::set_item(key, value)`，此时返回 `Err(StorageFull)`。在 TSX 中，[磁盘无法写入](#storage)时也会拒绝，`code` 是对应的 I/O 错误。值都是字符串：结构化数据保存为 JSON（Rust 用 `serde_json::to_string`，TSX 用 `JSON.stringify`），再读回（`serde_json::from_str`、`JSON.parse`）。
 
 ```tsx tabs
 Storage.setItem("draft", JSON.stringify({ title: title(), body: body() }));

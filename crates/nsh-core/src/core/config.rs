@@ -103,6 +103,7 @@ impl<M: TextEngine> Core<M> {
             attachments_resized: false,
             attachments_fitted: Vec::new(),
             containers: Vec::new(),
+            left_containers: 0,
             outer_asked: Vec::new(),
             edge_pinned: Vec::new(),
             sticky_views: Vec::new(),
@@ -235,6 +236,8 @@ impl<M: TextEngine> Core<M> {
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
             drag: drag::DragState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            videos: Default::default(),
         }
     }
 

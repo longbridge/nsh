@@ -5,7 +5,10 @@
 
 use std::ops::Range;
 
-use windows::Win32::{Foundation::RECT, UI::Accessibility::UiaPoint};
+use windows::Win32::{
+    Foundation::{POINT, RECT},
+    UI::Accessibility::UiaPoint,
+};
 
 use super::{
     super::{Area, client_origin, intersect, placement, scale_in, window, window_of},
@@ -24,6 +27,66 @@ struct Layout<'a> {
     clip: Area,
 }
 
+struct Viewport {
+    /// In RichEdit client pixels. Limits hit tests and the rows we visit.
+    rect: RECT,
+    /// Client pixels to screen pixels, including ancestor transforms.
+    screen: Mat4,
+    /// Clip again after projecting the row's four corners.
+    clip: Area,
+}
+
+fn compute_viewport(
+    editor: &Editor,
+    content: nsh_core::Bounds<nsh_core::Points>,
+    (ox, oy): (i32, i32),
+    pixels: f32,
+    place_to_root: Mat4,
+    root: Mat4,
+    root_clip: Option<Area>,
+) -> Option<Viewport> {
+    if pixels <= 0. || !pixels.is_finite() {
+        return None;
+    }
+    // During a projected drawing pass the layout and window can have
+    // different scales. Use the last native layout's origin and scale
+    // but the current view transform (a parent may have scrolled).
+    let screen = place_to_root
+        .translate(content.origin.x.0, content.origin.y.0)
+        .scale(1. / pixels, 1. / pixels)
+        .translate(-(ox as f32), -(oy as f32))
+        .then(&root);
+    let width = content.size.width.0 * pixels;
+    let height = content.size.height.0 * pixels;
+    let box_rect = screen.bounds(ox as f32, oy as f32, width, height)?;
+    let clip = match root_clip {
+        Some(c) => intersect(c, box_rect),
+        None => box_rect,
+    };
+    let mut viewport = inverse_bounds(&screen, clip)?;
+    // A single-line field centers the native line on the content box.
+    // Its client top can be above or below the box's top.
+    let client = editor.props().client;
+    viewport.left = viewport.left.max(ox).max(client.left);
+    viewport.top = viewport.top.max(oy).max(client.top);
+    viewport.right = viewport
+        .right
+        .min(ox.saturating_add(width.round() as i32))
+        .min(client.right);
+    viewport.bottom = viewport
+        .bottom
+        .min(oy.saturating_add(height.round() as i32))
+        .min(client.bottom);
+    if viewport.right <= viewport.left || viewport.bottom <= viewport.top {
+        return None;
+    }
+    Some(Viewport {
+        rect: viewport,
+        screen,
+        clip,
+    })
+}
+
 fn with_layout<R>(t: &Target, text: &[u16], read: impl FnOnce(Layout<'_>) -> R) -> Option<R> {
     if text.is_empty() {
         return None;
@@ -38,46 +101,22 @@ fn with_layout<R>(t: &Target, text: &[u16], read: impl FnOnce(Layout<'_>) -> R) 
         .translate(x as f32, y as f32)
         .scale(scale, scale);
     let clip = root.bounds(visible.0, visible.1, visible.2, visible.3)?;
-    text_input::with_accessible_layout(&t.view, |editor, content, (ox, oy), pixels| {
-        if pixels <= 0. || !pixels.is_finite() {
-            return None;
-        }
-        // During a projected drawing pass the layout and window can have
-        // different scales. Use the last native layout's origin and scale
-        // but the current view transform (a parent may have scrolled).
-        let screen = place
-            .to_root
-            .translate(content.origin.x.0, content.origin.y.0)
-            .scale(1. / pixels, 1. / pixels)
-            .translate(-(ox as f32), -(oy as f32))
-            .then(&root);
-        let width = content.size.width.0 * pixels;
-        let height = content.size.height.0 * pixels;
-        let box_rect = screen.bounds(ox as f32, oy as f32, width, height)?;
-        let clip = intersect(clip, box_rect);
-        let mut viewport = inverse_bounds(&screen, clip)?;
-        // A single-line field centers the native line on the content box.
-        // Its client top can be above or below the box's top.
-        let client = editor.props().client;
-        viewport.left = viewport.left.max(ox).max(client.left);
-        viewport.top = viewport.top.max(oy).max(client.top);
-        viewport.right = viewport
-            .right
-            .min(ox.saturating_add(width.round() as i32))
-            .min(client.right);
-        viewport.bottom = viewport
-            .bottom
-            .min(oy.saturating_add(height.round() as i32))
-            .min(client.bottom);
-        if viewport.right <= viewport.left || viewport.bottom <= viewport.top {
-            return None;
-        }
+    text_input::with_accessible_layout(&t.view, |editor, content, origin, pixels| {
+        let vp = compute_viewport(
+            editor,
+            content,
+            origin,
+            pixels,
+            place.to_root,
+            root,
+            Some(clip),
+        )?;
         Some(read(Layout {
             editor,
             text,
-            viewport,
-            screen,
-            clip,
+            viewport: vp.rect,
+            screen: vp.screen,
+            clip: vp.clip,
         }))
     })?
 }
@@ -267,4 +306,134 @@ pub(super) fn visible(t: &Target, text: &[u16]) -> Vec<Range<u32>> {
         });
     });
     spans
+}
+
+fn line_vertical_bounds(editor: &Editor, text: &[u16], line: u32) -> Option<(i32, i32)> {
+    let start = editor.line_start(line)?;
+    let end = editor.line_start(line + 1).unwrap_or(text.len() as u32);
+    let rect = editor.range_rect(start, end.max(start), true);
+    let client = editor.props().client;
+    if let Some(r) = rect
+        && r.bottom > r.top
+        && r.top > client.top
+        && r.bottom < client.bottom
+    {
+        return Some((r.top, r.bottom));
+    }
+    if let Some(bounds) = editor.point_vertical_bounds(start) {
+        return Some(bounds);
+    }
+    let top = editor.position(start).y;
+    if let Some(next_start) = editor.line_start(line + 1) {
+        let next_top = editor.position(next_start).y;
+        if next_top > top {
+            return Some((top, next_top));
+        }
+    }
+    if line > 0
+        && let Some(prev_start) = editor.line_start(line - 1)
+    {
+        let prev_top = editor.position(prev_start).y;
+        if top > prev_top {
+            return Some((top, top.saturating_add(top - prev_top)));
+        }
+    }
+    rect.filter(|r| r.bottom > r.top).map(|r| (r.top, r.bottom))
+}
+
+pub(super) fn scroll_into_view(t: &Target, text: &[u16], span: Range<u32>, align_to_top: bool) {
+    if text.is_empty() {
+        return;
+    }
+    let Some(place) = placement(&t.view) else {
+        return;
+    };
+    let id = window_of(&t.surface, &t.view);
+    let Some((_, hwnd)) = window(&t.surface, id) else {
+        return;
+    };
+    let scale = scale_in(&t.surface, id, hwnd);
+    let (x, y) = client_origin(hwnd);
+    let root = Mat4::new()
+        .translate(x as f32, y as f32)
+        .scale(scale, scale);
+    let root_clip = place.visible.and_then(|v| root.bounds(v.0, v.1, v.2, v.3));
+    text_input::scroll_accessible(&t.view, |editor, content, origin, pixels, multiline| {
+        let Some(vp) = compute_viewport(
+            editor,
+            content,
+            origin,
+            pixels,
+            place.to_root,
+            root,
+            root_clip,
+        )
+        .or_else(|| compute_viewport(editor, content, origin, pixels, place.to_root, root, None)) else {
+            return false;
+        };
+        let viewport = vp.rect;
+        editor.ensure_layout();
+        let initial = editor.scroll_pos();
+        let mut current = initial;
+        if multiline {
+            let target_offset = if span.start < span.end && !align_to_top {
+                prev_start(TextUnit_Character, text, span.end as usize) as u32
+            } else {
+                span.start
+            };
+            let Some(line) = editor.line_at(target_offset) else {
+                return false;
+            };
+            let limit = editor.scroll_limit();
+            for _ in 0..2 {
+                let Some((top, bottom)) = line_vertical_bounds(editor, text, line) else {
+                    break;
+                };
+                let delta = if align_to_top {
+                    top.saturating_sub(viewport.top)
+                } else {
+                    bottom.saturating_sub(viewport.bottom)
+                };
+                let target_y = current.y.saturating_add(delta).clamp(0, limit);
+                if target_y == current.y {
+                    break;
+                }
+                let next = editor.set_scroll_pos(POINT {
+                    x: current.x,
+                    y: target_y,
+                });
+                if next.y == current.y {
+                    break;
+                }
+                current = next;
+            }
+        } else {
+            let a = editor.position(span.start).x;
+            let b = editor.position(span.end).x;
+            let left = a.min(b);
+            let right = a.max(b);
+            let delta = if right.saturating_sub(left) > viewport.right.saturating_sub(viewport.left)
+            {
+                if align_to_top {
+                    left.saturating_sub(viewport.left)
+                } else {
+                    right.saturating_sub(viewport.right)
+                }
+            } else if left < viewport.left {
+                left.saturating_sub(viewport.left)
+            } else if right > viewport.right {
+                right.saturating_sub(viewport.right)
+            } else {
+                0
+            };
+            let target_x = current.x.saturating_add(delta).max(0);
+            if target_x != current.x {
+                current = editor.set_scroll_pos(POINT {
+                    x: target_x,
+                    y: current.y,
+                });
+            }
+        }
+        current != initial
+    });
 }

@@ -1399,9 +1399,16 @@ fn cargo_test_results(
         let Some((name, lines)) = failure.take() else {
             return;
         };
+        let matches_name = |recorded: &str, section: &str| {
+            recorded == section
+                || matches!(
+                    recorded.strip_prefix(section),
+                    Some(" - should panic" | " - compile fail" | " - compile")
+                )
+        };
         let Some(result) = targets
             .last_mut()
-            .and_then(|(_, results)| results.iter_mut().find(|r| r.name == name))
+            .and_then(|(_, results)| results.iter_mut().find(|r| matches_name(&r.name, &name)))
         else {
             return;
         };
@@ -1855,6 +1862,61 @@ test src/lib.rs - App (line 3) ... ok
             "thread 'tests::fails' panicked at src/lib.rs:9:9:\nmath is broken"
         );
         assert!(targets[0].1[1].failure.is_none());
+    }
+
+    #[test]
+    fn cargo_test_results_keeps_failure_output_for_should_panic_and_doc_tests() {
+        let output = "     Running unittests src/lib.rs (target/debug/deps/app-0123)
+
+running 1 test
+test tests::panics - should panic ... FAILED
+
+failures:
+
+---- tests::panics stdout ----
+note: test did not panic as expected
+
+failures:
+    tests::panics
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+
+   Doc-tests app
+
+running 2 tests
+test src/lib.rs - Bad (line 5) - compile fail ... FAILED
+test src/lib.rs - NoRun (line 12) - compile ... FAILED
+
+failures:
+
+---- src/lib.rs - Bad (line 5) stdout ----
+Test compiled successfully, but it's marked `compile_fail`
+
+---- src/lib.rs - NoRun (line 12) stdout ----
+error[E0425]: cannot find value `missing` in this scope
+
+failures:
+    src/lib.rs - Bad (line 5)
+    src/lib.rs - NoRun (line 12)
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
+";
+        let targets = cargo_test_results(output, &|source| {
+            source.map_or("app (doc tests)".to_owned(), |s| format!("app/{s}"))
+        });
+        assert_eq!(targets.len(), 2);
+        assert_eq!(
+            targets[0].1[0].failure.as_ref().unwrap().message,
+            "note: test did not panic as expected"
+        );
+        assert_eq!(
+            targets[1].1[0].failure.as_ref().unwrap().message,
+            "Test compiled successfully, but it's marked `compile_fail`"
+        );
+        assert_eq!(
+            targets[1].1[1].failure.as_ref().unwrap().message,
+            "error[E0425]: cannot find value `missing` in this scope"
+        );
     }
 
     /// A headless run refuses `--device` before it builds or runs anything:

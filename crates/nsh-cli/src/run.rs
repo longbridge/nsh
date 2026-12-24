@@ -1246,9 +1246,13 @@ fn run_android(
             uses_cleartext_traffic: config.android.uses_cleartext_traffic,
         }),
     )?;
-    // The device reaches the dev server on its own 127.0.0.1 through
-    // `adb reverse`, until the run ends.
-    let _reverse = android::Reverse::add(sdk, serial, session.port())?;
+    let route = android::DevRoute::for_run(sdk, serial)?;
+    // Hold Stoppable even without an `adb reverse` rule (e.g. `apksim`), so
+    // Ctrl-C / SIGTERM lets us stop the host app before exiting.
+    let _stoppable = ui::Stoppable::new();
+    // The device reaches the dev server on 127.0.0.1 directly (apksim /
+    // droidsim) or through `adb reverse`, until the run ends.
+    let _reverse = route.forward(sdk, serial, session.port())?;
     let url = session.loopback_url();
     let activity = format!("{package}/com.longbridge.nsh.DevActivity");
     let mut start = android::dev_start(&activity);
@@ -4324,6 +4328,10 @@ mod tests {
             Cleartext::Dev(DevRoute::Reverse)
         );
         assert_eq!(
+            Test(DevRoute::HostLoopback).cleartext(),
+            Cleartext::Dev(DevRoute::HostLoopback)
+        );
+        assert_eq!(
             Test(DevRoute::Emulator).cleartext(),
             Cleartext::Dev(DevRoute::Emulator)
         );
@@ -4336,10 +4344,13 @@ mod tests {
         let base = "classes.dex:100:1";
         let shared_stamp =
             super::android_host_version(base.to_owned(), &android, Test(DevRoute::Reverse));
+        let host_loopback_stamp =
+            super::android_host_version(base.to_owned(), &android, Test(DevRoute::HostLoopback));
         let loopback_stamp =
             super::android_host_version(base.to_owned(), &android, App(&loopback_cfg));
         let any_stamp = super::android_host_version(base.to_owned(), &android, App(&any_cfg));
 
+        assert_eq!(shared_stamp, host_loopback_stamp);
         assert_eq!(shared_stamp, loopback_stamp);
         let emulator_stamp =
             super::android_host_version(base.to_owned(), &android, Test(DevRoute::Emulator));

@@ -196,9 +196,9 @@
   key another surface's image uses (the caches are per process). The access check lets `data:` and `blob:` through
   (bytes the app has); only `Image`'s `src` and `placeholder` and Rust components' image props (an `ImageSrc`,
   whose decoding asks `JsHost::image_blob`, which `nsh-js` answers with the same `blob::resolve_image_url`, so an
-  `Avatar`'s `src` and an `<Image>`'s of one URL share their key and bytes) resolve a `blob:` URL, and a video or a
-  canvas image given one report the platform's error. `Image.getSize` of a `blob:` URL reads the size from its bytes'
-  header in the core (`runtime/image.rs`, `picker::image_size`), with no platform request, so it answers in headless
+  `Avatar`'s `src` and an `<Image>`'s of one URL share their key and bytes) resolve a `blob:` URL to an image, a
+  native `<Video>` to a file (below), and a canvas image given one reports the platform's error. `Image.getSize` of a
+  `blob:` URL reads the size from its bytes' header in the core (`runtime/image.rs`, `picker::image_size`), with no platform request, so it answers in headless
   runs too; `prefetch` of one resolves at once. A `data:` URI that does not decode becomes `data:,`
   (shows nothing, `onError`): an app writing a key itself never reaches another surface's cache entry. A `blob:`
   URL keeps the key and bytes it resolved to (`BlobUrls`), so setting it again hashes nothing and sends nothing new.
@@ -209,6 +209,13 @@
   through `Native.imageBytes`, the web runtime gets them once per key (`image_bytes`) as a browser blob URL that
   `asset()` maps the key to, revoked (`release_image`) when no source holds them. `Image.getSize` / `prefetch` of a
   `data:` URI decode it on the platform (`nsh_core::image::decode_data_uri`, the one decoder every backend uses).
+- **Videos from memory** (`core/video_source.rs`, `core/temp_media.rs`; not on the web): players open neither a
+  `blob:` URL nor a `data:` URI, so the core writes the bytes to a temporary file on a blocking thread and mounts its
+  plain path. `nsh-js` gives a `<Video>`'s `blob:` URL the blob's bytes when the prop is set, so revoking it later
+  changes nothing; the core decodes a `data:` URI on the same thread. The video has no source until the file is
+  written, and the last `seek` asked meanwhile follows the source. The file goes with the source, the node or the
+  core. Files are in `<app cache>/media/` (else the system's temporary folder), one locked directory per core; the
+  next start removes those of processes that died. A malformed URI or a failed write is the video's `onError`.
 - **Pixel buffers** (`ImageSrc::rgba`, Rust only): an `ImageData` made by `ImageData::from_rgba` keeps the app's
   straight RGBA buffer (no copy) and reports it through `ImageData::rgba()`. The source goes by a fresh
   `data:image/png;nsh-key=<random>` key per buffer (no digest of megabytes of pixels per frame; the key's form is one

@@ -119,27 +119,19 @@
      as they follow the page's theme. */
   --screen: var(--nsh-gallery-background);
 
-  --nav-glass: rgb(14 18 17 / 66%);
-  --nav-edge: inset 0 -1px 0 rgb(214 232 224 / 9%), 0 6px 16px -8px rgb(0 0 0 / 55%);
+  --nav-glass: rgb(10 12 12 / 70%);
+  --nav-edge: inset 0 -1px 0 rgb(214 232 224 / 8%);
   --liquid: rgb(255 255 255 / 10%);
   --liquid-hover: rgb(255 255 255 / 17%);
   --liquid-track: rgb(255 255 255 / 5%);
-  --liquid-edge: inset 0 1px 0 rgb(255 255 255 / 24%), inset 0 -1px 0 rgb(255 255 255 / 22%), inset 0 6px 5px -5px rgb(255 255 255 / 11%), inset 0 -6px 5px -5px rgb(255 255 255 / 10%), 0.5px 0 0 rgb(0 0 0 / 45%), -0.5px 0 0 rgb(0 0 0 / 45%);
+  --liquid-line: rgb(255 255 255 / 9%);
+  --liquid-edge: inset 0 1px 0 rgb(255 255 255 / 24%), inset 0 -1px 0 rgb(255 255 255 / 18%), inset 0 7px 6px -6px rgb(255 255 255 / 14%), inset 0 -7px 6px -6px rgb(255 255 255 / 10%);
   /* Surfaces are nearly flat, so their top light is a faint 1px inset highlight: bright enough to read as an
      edge catching light, faint enough not to double the border under it. */
   --highlight: rgb(255 255 255 / 3%);
   --band-tinted: #0f1212;
-  --logo-top: #94ef59;
-  --logo-body: #4cc81f;
-  --logo-low: #3fb915;
-  --logo-edge: #2a8a0c;
-  --logo-shine: #ceffae;
-  --logo-bead-lo: #c9ced4;
-  --logo-bead-hi: #ffffff;
-  --logo-bead-rim: #7c838c;
-  --code-surface: rgb(0 0 0 / 14%);
+  --code-surface: #131716;
   --chip-bg: rgb(255 255 255 / 6.5%);
-  --chip-edge: rgb(255 255 255 / 5%);
   /* Liquid glass, for floating and layered surfaces only: a translucent
      fill, a lit rim (top light, bottom dark) and a gentle shadow. */
   --glass-fill: rgb(24 29 28 / 56%);
@@ -152,7 +144,6 @@
   --callout-tint: 8%;
   --callout-tint-end: 8%;
   --callout-base: var(--card);
-  --callout-edge: rgb(255 255 255 / 6%);
   --active-shadow: 0 1px 2px rgb(0 0 0 / 35%);
 
   /* One family for headings, prose and controls: the banner's Figtree. CJK falls back to the system faces. */
@@ -165,9 +156,6 @@
   --sidebar-width: 232px;
   --toc-width: 208px;
   --layout-max-width: 1280px;
-
-  /* The soft band round the keyboard's focus. */
-  --focus-halo: color-mix(in srgb, var(--nsh-gallery-hue-green) 15%, transparent);
 
   color-scheme: dark;
 }
@@ -219,16 +207,14 @@ html.light {
   --shadow-dialog: 0 25px 60px -12px rgb(16 20 30 / 28%);
 
   --nav-glass: rgb(255 255 255 / 70%);
-  --nav-edge: inset 0 -1px 0 rgb(14 24 20 / 6%), 0 6px 16px -10px rgb(20 50 32 / 16%);
-  --liquid: rgb(255 255 255 / 72%);
-  --liquid-hover: rgb(255 255 255 / 96%);
+  --nav-edge: inset 0 -1px 0 rgb(14 24 20 / 7%);
+  --liquid: rgb(14 40 26 / 5%);
+  --liquid-hover: rgb(14 40 26 / 8%);
   --liquid-track: rgb(14 40 26 / 5%);
-  --liquid-edge: inset 0 1px 0 #ffffff, inset 0 -1px 0 #ffffff, 0 0 0 1px rgb(14 40 26 / 9%), 0 1px 2px rgb(14 40 26 / 5%);
+  --liquid-line: rgb(14 40 26 / 9%);
+  --liquid-edge: inset 0 1px 0 #fff, inset 0 -1px 0 rgb(255 255 255 / 90%), inset 0 7px 6px -6px rgb(255 255 255 / 90%), inset 0 -7px 6px -6px rgb(255 255 255 / 80%);
   --highlight: #ffffff;
   --band-tinted: #f4f6f5;
-  --logo-top: #a3f06c;
-  --logo-body: #5dd32a;
-  --logo-low: #4abf1c;
   /* The logo's green as text and lines: the same hue, deepened and a little
      quieter so it reads on white (5.1:1). */
   --citrus: #3aab0e;
@@ -240,14 +226,8 @@ html.light {
 /* Over the gallery theme's light tokens, which load after this file. */
 html.light:root {
   /* The primary button takes the shared theme's citrus fill (`accent`). */
-  --logo-edge: #2f8c0a;
-  --logo-shine: #deffc4;
-  --logo-bead-lo: #0b1210;
-  --logo-bead-hi: #3b4a42;
-  --logo-bead-rim: #000000;
-  --code-surface: rgb(24 24 27 / 2.5%);
-  --chip-bg: rgb(21 22 26 / 5.5%);
-  --chip-edge: rgb(21 22 26 / 4%);
+  --code-surface: #f5f7f6;
+  --chip-bg: rgb(14 24 20 / 5.5%);
   --glass-fill: rgb(255 255 255 / 58%);
   --glass-thumb: linear-gradient(180deg, #ffffff, #fafbfa);
   --glass-edge: inset 1px 1.5px 0 rgb(255 255 255 / 95%), 0 0 0 0.5px rgb(14 24 20 / 12%);
@@ -257,7 +237,6 @@ html.light:root {
   --callout-tint: 7%;
   --callout-tint-end: 7%;
   --callout-base: var(--background);
-  --callout-edge: var(--highlight);
   --active-shadow: 0 1px 2px rgb(40 40 20 / 8%);
 
   color-scheme: light;
@@ -326,7 +305,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 
 ::selection { background: color-mix(in srgb, var(--selection) 35%, transparent); }
 
-:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; box-shadow: 0 0 0 4px var(--focus-halo); }
+:focus-visible { outline: 1px solid var(--ring); outline-offset: 2px; }
 
 /* Scrollbars. Chromium (Chrome, Edge) and Safari style them with the
    ::-webkit-scrollbar pseudo-elements, Firefox only with the standard
@@ -367,6 +346,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 .skip-link:focus { transform: none; }
 
 .logo { display: block; flex-shrink: 0; }
+.logo img { width: 100%; height: 100%; }
 
 /* ====================================================================
    Code: Shiki gives token boundaries, the tokens give colours (both themes).
@@ -437,12 +417,12 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
 .site-nav__brand {
   display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.55rem;
   flex-shrink: 0;
   color: var(--foreground);
-  font-size: 0.9rem;
-  font-weight: 640;
-  letter-spacing: -0.025em;
+  font-size: 1rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   white-space: nowrap;
   text-decoration: none;
 }
@@ -496,7 +476,7 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
 .site-nav__versions-menu a.site-nav__versions-releases { margin-top: 4px; position: relative; }
 .site-nav__versions-menu a.site-nav__versions-releases::before { content: ""; position: absolute; left: 0; right: 0; top: -3px; border-top: 1px solid var(--line); }
 
-.site-nav__logo { width: 1.5rem; height: 1.5rem; }
+.site-nav__logo { width: 1.75rem; height: 1.75rem; }
 
 .site-nav__links { display: flex; align-items: center; gap: 0.375rem; min-width: 0; }
 
@@ -546,24 +526,25 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   cursor: pointer;
   transition: border-color 140ms ease, color 140ms ease;
 }
-/* What sits in the bar is liquid glass: one even clear tint, a hairline of
-   light along the top and the foot alike, and a breath of light inside each.
+/* What sits in the bar is glass, by one recipe in both themes: an even tint a little off the ground, light along
+   the top and the bottom, and a faint glow in from both. All of it lies within the shape; nothing casts a shadow.
    A row of choices lies in a flat well, and only the chosen one is glass. */
 .site-nav :is(.site-nav__search-btn, .site-nav__actions > a, .site-nav__versions summary, .theme-switch [aria-checked="true"]) {
-  border-color: transparent;
+  border-color: var(--liquid-line);
   border-radius: 99px;
-  background: var(--liquid);
+  background: var(--liquid) padding-box;
   box-shadow: var(--liquid-edge);
 }
-.site-nav :is(.site-nav__search-btn, .site-nav__actions > a, .site-nav__versions summary):hover, .site-nav__versions[open] summary { background: var(--liquid-hover); }
+.site-nav :is(.site-nav__search-btn, .site-nav__actions > a, .site-nav__versions summary):hover, .site-nav__versions[open] summary { background: var(--liquid-hover) padding-box; }
 .site-nav .theme-switch { background: var(--liquid-track); box-shadow: none; }
+.site-nav .theme-switch:has(> [aria-checked="true"])::before { box-shadow: inset 0 0 0 1px var(--liquid-line), var(--liquid-edge); }
 .site-nav .site-nav__search-key { border: 0; background: none; box-shadow: none; color: var(--faint); }
 /* Of the links only the current one is glass; the pointer brings a flat tint,
    so two neighbours never read as one shape. */
 .site-nav__projects summary { border-radius: 99px; }
-.site-nav__projects summary:hover { background: var(--liquid); box-shadow: var(--liquid-edge); }
+.site-nav__projects summary:hover { background: var(--liquid); box-shadow: inset 0 0 0 1px var(--liquid-line), var(--liquid-edge); }
 @media (min-width: 1141px) {
-  .site-nav__link.active { background: var(--liquid); box-shadow: var(--liquid-edge); }
+  .site-nav__link.active { border-color: var(--liquid-line); background: var(--liquid) padding-box; box-shadow: var(--liquid-edge); }
   .site-nav__link:not(.active):hover { background: var(--liquid-track); }
 }
 .site-nav__search-btn:hover { color: var(--foreground); }
@@ -618,7 +599,7 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   .site-nav__projects { margin-inline-start: 0; }
   .site-nav__projects-menu { position: fixed; top: 3.5rem; left: 1rem; right: 1rem; width: auto; }
   .site-nav__projects-menu a span { white-space: normal; }
-  .site-nav__brand > span { display: none; }
+  .site-nav__brand > span:not(.logo) { display: none; }
   .site-nav__languages summary .site-nav__languages-icon { display: block; width: 1rem; height: 1rem; }
   .site-nav__languages-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
@@ -646,38 +627,65 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   overflow: hidden;
   border: 0;
   border-radius: var(--radius-surface);
-  background: color-mix(in srgb, var(--popover) 80%, transparent);
+  background: var(--popover);
   color: var(--foreground);
-  box-shadow: var(--glass-edge), var(--shadow-dialog);
-  backdrop-filter: blur(24px) saturate(1.4);
+  box-shadow: 0 0 0 1px var(--nsh-gallery-finish-menu-border-color), var(--shadow-dialog);
 }
-#search-modal::backdrop { background: rgb(6 7 8 / 60%); backdrop-filter: blur(6px); }
-#search-ui { flex: 1; min-height: 0; overflow-y: auto; padding: 0.5rem; }
-.search-blank { padding: 2rem 1.5rem 2.5rem; text-align: center; }
-.search-blank__title { margin: 0; font-size: 0.95rem; font-weight: 620; }
-.search-blank__body { margin: 0.35rem 0 0; color: var(--muted-foreground); font-size: 0.85rem; }
-.search-footer { display: flex; gap: 1rem; margin: 0; padding: 0.6rem 0.9rem; border-top: 1px solid var(--line); color: var(--muted-foreground); font-size: 0.72rem; }
+#search-modal::backdrop { background: rgb(6 7 8 / 55%); }
+html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
+@media (prefers-reduced-motion: no-preference) {
+  #search-modal[open] { animation: search-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+  @keyframes search-in { from { opacity: 0; transform: translateY(-6px); } }
+}
+#search-ui { flex: 0 1 auto; min-height: 0; overflow-y: auto; }
+
+/* The empty field offers a few places to start, as rows like the results'. */
+.search-start { margin: 0; padding: 0.5rem; list-style: none; }
+.search-start[hidden] { display: none; }
+.search-start a { display: grid; grid-template-columns: 9rem minmax(0, 1fr); gap: 1rem; align-items: baseline; padding: 0.55rem 0.75rem; border-radius: 10px; color: var(--foreground); font-size: 0.875rem; font-weight: 500; text-decoration: none; }
+.search-start span { overflow: hidden; color: var(--muted-foreground); font-size: 0.8125rem; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+.search-start a:is(:hover, :focus-visible) { background: var(--nav-active); outline: none; }
+.search-footer { flex: none; display: flex; gap: 1.1rem; margin: 0; padding: 0.6rem 1.25rem; border-top: 1px solid var(--line); color: var(--muted-foreground); font-size: 0.75rem; }
 .search-footer span { display: inline-flex; align-items: center; gap: 0.3rem; }
+.search-footer kbd + kbd { margin-inline-end: 0.15rem; }
 
 #search-ui .pagefind-ui {
   --pagefind-ui-primary: var(--foreground);
   --pagefind-ui-text: var(--foreground);
   --pagefind-ui-background: transparent;
-  --pagefind-ui-border: var(--border);
+  --pagefind-ui-border: var(--line);
   --pagefind-ui-tag: var(--raised);
   --pagefind-ui-border-width: 1px;
   --pagefind-ui-border-radius: var(--radius-control);
   --pagefind-ui-font: inherit;
 }
-/* Pagefind's field, as the site's Input (ui.css). */
-#search-ui .pagefind-ui__search-input { border: 1px solid var(--input); background: var(--card); color: var(--foreground); font-size: 0.95rem; outline: none; transition: border-color 140ms ease, box-shadow 140ms ease; }
-#search-ui .pagefind-ui__search-input:focus-visible { border-color: var(--ring); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 50%, transparent); }
+/* The field is the panel's first row, not a box in a box: the caret says where the typing goes. */
+#search-ui .pagefind-ui__form { position: static; }
+#search-ui .pagefind-ui__form::before { z-index: 3; top: 19px; left: 20px; width: 16px; height: 16px; opacity: 0.55; }
+#search-ui .pagefind-ui__search-input { position: sticky; z-index: 2; top: 0; height: 54px; padding: 0 5rem 0 3rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: var(--popover); color: var(--foreground); font-size: 1rem; font-weight: 400; outline: none; box-shadow: none; }
 #search-ui .pagefind-ui__search-input::placeholder { color: var(--faint); opacity: 1; }
-#search-ui .pagefind-ui__search-clear { background: transparent; color: var(--muted-foreground); }
-#search-ui .pagefind-ui__result { border-top: 1px solid var(--line); }
-#search-ui .pagefind-ui__result-link { color: var(--foreground); font-weight: 560; }
-#search-ui .pagefind-ui__result-excerpt { color: var(--muted-foreground); font-size: 0.85rem; }
-#search-ui mark { border-radius: 3px; background: color-mix(in srgb, var(--citrus) 22%, transparent); color: var(--foreground); }
+#search-ui .pagefind-ui__search-clear { z-index: 3; top: 13px; right: 14px; height: 28px; padding: 0 0.6rem; border-radius: 999px; background: transparent; color: var(--muted-foreground); font-size: 0.75rem; }
+#search-ui .pagefind-ui__search-clear:is(:hover, :focus-visible) { background: var(--nav-active); color: var(--foreground); outline: none; }
+#search-ui .pagefind-ui__drawer { padding: 0 0.5rem 0.5rem; }
+#search-ui .pagefind-ui__results-area { margin-top: 0; }
+#search-ui .pagefind-ui__message { height: auto; padding: 0.8rem 0.75rem 0.4rem; color: var(--muted-foreground); font-size: 0.75rem; font-weight: 400; }
+#search-ui .pagefind-ui__result { padding: 0.35rem 0; border: 0; }
+#search-ui .pagefind-ui__result-inner { width: 100%; margin: 0; }
+#search-ui .pagefind-ui__result-title { width: 100%; font-size: 0.9rem; font-weight: 550; }
+#search-ui .pagefind-ui__result-link { display: block; padding: 0.4rem 0.75rem; border-radius: 10px; color: var(--foreground); font-weight: 550; }
+#search-ui .pagefind-ui__result-link:is(:hover, :focus-visible) { background: var(--nav-active); outline: none; text-decoration: none; }
+#search-ui .pagefind-ui__result-nested { width: 100%; padding: 0 0 0 0.9rem; }
+#search-ui .pagefind-ui__result-nested .pagefind-ui__result-link { font-size: 0.82rem; font-weight: 450; }
+#search-ui .pagefind-ui__result-nested .pagefind-ui__result-link::before { content: none; }
+#search-ui .pagefind-ui__result-excerpt { min-width: 0; margin: 0; padding: 0 0.75rem 0.3rem; color: var(--muted-foreground); font-size: 0.8125rem; line-height: 1.5; }
+#search-ui .pagefind-ui__button { height: 36px; margin-top: 0.5rem; border: 0; border-radius: 10px; background: var(--nav-active); font-size: 0.8125rem; font-weight: 500; }
+@media (max-width: 640px) {
+  #search-modal[open] { margin-top: 0.75rem; width: calc(100% - 1.5rem); }
+  .search-start a { grid-template-columns: minmax(0, 1fr); gap: 0.1rem; }
+  /* The keys are a keyboard's. */
+  .search-footer { display: none; }
+}
+#search-ui mark { background: none; color: var(--foreground); font-weight: 600; }
 
 /* ====================================================================
    Docs shell: sidebar · article · on this page
@@ -695,12 +703,13 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   top: var(--nav-height);
   flex-shrink: 0;
   align-self: flex-start;
-  width: var(--sidebar-width);
+  width: calc(var(--sidebar-width) + 0.75rem);
+  /* The current page's fill hangs out past the nav's edge, so the names stand on it. */
+  margin-inline-start: -0.75rem;
   height: calc(100vh - var(--nav-height));
   overflow-y: auto;
   padding-block: 2rem;
-  padding-inline: 0.5rem 1rem;
-  border-inline-end: 1px solid var(--line);
+  padding-inline: 0.75rem 1rem;
   /* The links keep their place whether or not the list overflows. */
   scrollbar-gutter: stable;
 }
@@ -708,29 +717,29 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
 .sidebar-group__title {
   margin: 0 0 0.5rem;
   padding: 0.3rem 0;
-  color: var(--foreground);
+  color: var(--faint);
   font-size: 0.8125rem;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 /* A gap between the rows, so the current one and the one under the pointer never touch. */
 .sidebar-group__items { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
 .sidebar-subgroup {
-  margin: 1.75rem 0 0.4rem;
-  color: var(--foreground);
+  margin: 1.6rem 0 0.35rem;
+  color: var(--faint);
   font-size: 0.8125rem;
-  font-weight: 600;
+  font-weight: 500;
 }
 .sidebar-subgroup:first-child { margin-top: 0.25rem; }
 
 .sidebar-item {
   display: block;
   /* The fill reaches past the text on both sides, so names and group titles share one edge. */
-  margin-inline: -0.6rem;
-  padding: 0.25rem 0.6rem;
-  border-radius: 7px;
-  color: var(--muted-foreground);
-  font-size: 0.8125rem;
+  margin-inline: -0.75rem;
+  padding: 0.3rem 0.75rem;
+  border-radius: 10px;
+  color: color-mix(in srgb, var(--foreground) 78%, var(--muted-foreground));
+  font-size: 0.875rem;
   line-height: 1.5;
   text-decoration: none;
   transition: color 140ms ease, background 140ms ease;
@@ -741,7 +750,7 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
 .sidebar-item.active:hover {
   background-color: var(--nav-active);
   color: var(--foreground);
-  font-weight: 550;
+  font-weight: 500;
 }
 
 .docs-sidebar__toggle { display: none; }
@@ -767,22 +776,36 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   scrollbar-width: none;
 }
 .toc::-webkit-scrollbar { display: none; }
-.toc__label { margin: 0 0 0.7rem; color: var(--foreground); font-size: 0.8125rem; font-weight: 600; line-height: 1.2; }
-.toc ul { margin: 0; padding: 0; border-inline-start: 1px solid var(--line); list-style: none; }
+.toc__label { display: flex; align-items: center; gap: 0.45rem; margin: 0 0 0.65rem; color: var(--foreground); font-weight: 600; line-height: 1.2; }
+.toc__label svg { flex: none; color: var(--muted-foreground); }
+.toc ul { position: relative; isolation: isolate; display: grid; gap: 1px; margin: 0 0 0 -0.7rem; padding: 0; list-style: none; }
 .toc__item a {
   display: block;
-  margin-inline-start: -1px;
-  padding-block: 0.22rem;
-  padding-inline: 0.8rem 0;
-  border-inline-start: 1px solid transparent;
+  padding: 0.26rem 0.7rem;
+  border-radius: 8px;
   color: var(--muted-foreground);
-  line-height: 1.4;
+  line-height: 1.45;
   text-decoration: none;
-  transition: color 140ms ease, border-color 140ms ease;
+  transition: color 200ms ease;
 }
-.toc__item a:hover { border-inline-start-color: var(--border-hover); color: var(--foreground); }
-.toc__item a.is-current { border-inline-start-color: var(--citrus); color: var(--foreground); }
-.toc__item--sub a { padding-inline-start: 1.55rem; font-size: 0.78rem; }
+.toc__item--sub a { padding-inline-start: 1.5rem; font-size: 0.78rem; }
+.toc__item a:is(:hover, .is-current) { color: var(--foreground); }
+/* The section being read: the sidebar's quiet fill, one for the list, which slides along as the page scrolls. */
+.toc__item a.is-current { background: var(--nav-active); }
+@supports (anchor-scope: --toc) {
+  .toc ul { anchor-scope: --toc; }
+  .toc__item a.is-current { anchor-name: --toc; background: none; }
+  .toc ul:has(.is-current)::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    position-anchor: --toc;
+    inset: anchor(top) 0 anchor(bottom);
+    border-radius: 8px;
+    background: var(--nav-active);
+    transition: top 260ms cubic-bezier(0.3, 0.7, 0.2, 1), bottom 260ms cubic-bezier(0.3, 0.7, 0.2, 1);
+  }
+}
 
 @media (max-width: 1180px) {
   .toc { display: none; }
@@ -800,7 +823,6 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
     margin-inline: -1.5rem;
     padding: 0.6rem 1.5rem;
     overflow: visible;
-    border-inline-end: 0;
     border-bottom: 1px solid var(--line);
     background: color-mix(in srgb, var(--background) 88%, transparent);
     backdrop-filter: blur(18px);
@@ -850,6 +872,28 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
    Article
    ==================================================================== */
 
+/* What scrolls inside a page fades out where more of it lies beyond an edge; at the end of the way the edge is
+   clear again. It follows the scroll itself, so what does not overflow has no fade. */
+@property --fade-start { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --fade-end { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@keyframes fade-start { from { --fade-start: 0px; } to { --fade-start: 3px; } }
+@keyframes fade-end { from { --fade-end: 3px; } to { --fade-end: 0px; } }
+@supports (animation-timeline: scroll()) {
+  :is(.demo__code, .doc-content pre code, .code-tabs__head) {
+    --fade-to: right;
+    mask-image: linear-gradient(to var(--fade-to), transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
+    animation: fade-start linear both, fade-end linear both;
+    animation-timeline: scroll(self inline);
+    animation-range: 0 12px, calc(100% - 12px) 100%;
+  }
+  .demo .demo__code { --fade-to: bottom; animation-timeline: scroll(self block); }
+}
+
+@keyframes table-edge {
+  from { box-shadow: none; }
+  1%, to { box-shadow: 1px 0 var(--border); }
+}
+
 .doc-header { margin-bottom: 1.25rem; }
 .doc-header__kicker {
   margin: 0 0 0.75rem;
@@ -887,15 +931,13 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   li > ul, li > ol { margin: 0.25rem 0 0; }
 
   h2 {
-    margin: 3rem 0 0;
-    padding-bottom: 0.65rem;
-    border-bottom: 1px solid var(--line);
-    font-size: 1.4rem;
-    font-weight: 650;
+    margin: 3.25rem 0 0;
+    font-size: 1.5rem;
+    font-weight: 600;
     letter-spacing: -0.024em;
     line-height: 1.3;
   }
-  h3 { margin: 2.1rem 0 0; font-size: 1.125rem; font-weight: 640; letter-spacing: -0.014em; }
+  h3 { margin: 2.1rem 0 0; font-size: 1.125rem; font-weight: 600; letter-spacing: -0.014em; }
   h4 { margin: 1.6rem 0 0; font-size: 1rem; font-weight: 640; }
   :is(h2, h3, h4) + * { margin-top: 0.9rem; }
 
@@ -943,102 +985,61 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
 
   /* Inline code: a light-touch chip, so a paragraph full of them stays calm. */
   :not(pre) > code {
-    padding: 0.08em 0.36em;
+    padding: 0.14em 0.38em;
     border-radius: 6px;
     background: var(--chip-bg);
-    box-shadow: inset 0 0 0 1px var(--chip-edge);
     color: var(--foreground);
-    font-size: 0.92em;
+    font-size: 0.875em;
     line-height: 1.2;
     overflow-wrap: anywhere;
   }
   :is(h2, h3, h4) code { font-size: 0.88em; }
 
-  /* Code blocks: one card (hairline, the card's light gradient and top
-     highlight, no outer shadow: a page holds many of them), a header row naming the language with
-     the copy button, a hairline, and the code on a faintly tinted surface. */
+  /* Code blocks: one smooth ground, without an edge, a header or a rule. The copy button lies over its corner. */
   pre {
     position: relative;
     overflow: hidden;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-card);
-    background: var(--finish-card-bg) !important;
-    background-color: var(--card) !important;
-    box-shadow: inset 0 1px 0 var(--highlight);
-    font-size: 0.875rem;
+    border-radius: var(--code-radius);
+    background: var(--code-surface) !important;
+    font-size: 0.8125rem;
   }
-  pre::before {
-    display: flex;
-    align-items: center;
-    height: 2.25rem;
-    padding: 0 0.9rem;
-    border-bottom: 1px solid var(--divider);
-    color: var(--muted-foreground);
-    font: 600 0.7rem/1 var(--font-mono);
-    letter-spacing: 0.04em;
-    content: attr(data-language);
-  }
-  pre[data-language="sh"]::before, pre[data-language="bash"]::before { content: "Shell"; }
-  pre[data-language="tsx"]::before { content: "TSX"; }
-  pre[data-language="ts"]::before { content: "TypeScript"; }
-  pre[data-language="js"]::before { content: "JavaScript"; }
-  pre[data-language="json"]::before { content: "JSON"; }
-  pre[data-language="swift"]::before { content: "Swift"; }
-  pre[data-language="kotlin"]::before { content: "Kotlin"; }
-  pre[data-language="java"]::before { content: "Java"; }
-  pre[data-language="rust"]::before { content: "Rust"; }
-  pre[data-language="toml"]::before { content: "TOML"; }
-  pre[data-language="diff"]::before { content: "Diff"; }
-  pre[data-language="xml"]::before { content: "XML"; }
-  pre[data-language="html"]::before { content: "HTML"; }
-  pre[data-language="yaml"]::before { content: "YAML"; }
-  pre[data-language="css"]::before { content: "CSS"; }
-  pre[data-language="plaintext"]::before, pre[data-language="txt"]::before, pre[data-language="text"]::before, pre:not([data-language])::before { content: "Text"; }
-  pre code { display: block; padding: 0.9rem 1.1rem 1rem; overflow-x: auto; background: var(--code-surface); font-size: 1em; line-height: 1.7; tab-size: 2; }
+  pre code { display: block; padding: 1rem 1.15rem; overflow-x: auto; background: none; font-size: 1em; line-height: 1.7; tab-size: 2; }
 
-  /* The copy button sits in the header row as a ghost icon button (the
-     site's Button `ghost`): no surface until the pointer is on it. Its
-     corners follow the card's, inset by the gap between them. */
+  /* The copy button wears the block's own ground, so a long line ends under it. Its corners follow the block's,
+     inset by the gap between them. */
   .doc-code-copy {
     position: absolute;
-    top: 0.25rem;
-    right: 0.25rem;
+    /* In the middle of a block of one line. */
+    top: 0.69rem;
+    right: 0.69rem;
     display: grid;
     place-items: center;
-    width: 1.75rem;
-    height: 1.75rem;
-    border-radius: 6px;
-    background: transparent;
+    width: 2rem;
+    height: 2rem;
+    border-radius: calc(var(--code-radius) - var(--code-gap));
+    background: var(--code-surface);
     color: var(--muted-foreground);
     cursor: pointer;
-    opacity: 0.75;
-    transition: opacity 150ms ease, color 150ms ease, background-color 150ms ease;
+    transition: color 150ms ease, background-color 150ms ease;
   }
-  pre:hover .doc-code-copy, pre:focus-within .doc-code-copy, .doc-code-copy[data-copied] { opacity: 1; }
-  .doc-code-copy:hover { background: color-mix(in srgb, var(--accent) 60%, transparent); }
+  .doc-code-copy:hover { background: color-mix(in srgb, var(--foreground) 7%, var(--code-surface)); }
   .doc-code-copy:hover, .doc-code-copy[data-copied] { color: var(--foreground); }
   .doc-code-copy[data-copied] { color: var(--success); }
-  .doc-code-copy svg { width: 0.85rem; height: 0.85rem; }
+  .doc-code-copy svg { width: 0.95rem; height: 0.95rem; }
 
-  /* Code tabs (remark-code-tabs.js): the same card as a code block, its
-     header row a plain word per language, the chosen one underlined, as the
-     demo panels' Preview / Source switch; the copy button stays in the row. */
+  /* Code tabs (remark-code-tabs.js): the same ground as a code block, with a row of tabs on it. */
   .code-tabs {
     position: relative;
     margin-block: 1rem;
     overflow: hidden;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-card);
-    background: var(--finish-card-bg);
-    background-color: var(--card);
-    box-shadow: inset 0 1px 0 var(--highlight);
+    border-radius: var(--code-radius);
+    background: var(--code-surface);
   }
   .code-tabs__head {
     display: flex;
     align-items: center;
-    min-height: 34px;
-    padding: 0 2.6rem 0 14px;
-    border-bottom: 1px solid var(--divider);
+    margin-inline-end: 3rem;
+    padding: var(--code-gap) 0 0.5rem var(--code-gap);
     overflow-x: auto;
     scrollbar-width: none;
   }
@@ -1047,45 +1048,63 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   /* Named tabs (`tab="…"`) differ in length: each takes its label's width
      instead of an equal share, which would clip the longer ones. */
   .code-tabs__tab[data-tab^="tab:"] { flex: none; }
-  .code-tabs .doc-code-copy { top: 4px; right: 4px; }
-  .code-tabs__panel:focus-visible { outline-offset: -2px; }
+  /* The code has the keyboard, to scroll: a faint line round the whole block, along its corners. */
+  .code-tabs__panel:focus-visible { outline: none; }
+  .code-tabs:has(> .code-tabs__panel:focus-visible)::after { content: ""; position: absolute; inset: 0; pointer-events: none; border: 1px solid color-mix(in srgb, var(--foreground) 32%, transparent); border-radius: inherit; }
   .code-tabs__panel[hidden] { display: none; }
   .code-tabs pre {
     position: static;
     margin: 0;
     overflow: visible;
-    border: 0;
     border-radius: 0;
     background: transparent !important;
-    box-shadow: none;
   }
-  .code-tabs pre::before { display: none; }
-  .code-tabs:hover .doc-code-copy, .code-tabs:focus-within .doc-code-copy { opacity: 1; }
+  .code-tabs pre code { padding-top: 0.25rem; }
+  .code-tabs .doc-code-copy { top: var(--code-gap); right: var(--code-gap); width: 1.5rem; height: 1.5rem; }
 
-  /* Tables: a clean card, a faintly tinted header with small muted labels,
-     hairlines between rows. */
+  /* Tables lie on the page: quiet labels over a hairline, hairlines between rows, no box. */
   table {
     display: block;
     width: max-content;
     max-width: 100%;
     overflow-x: auto;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-card);
     border-collapse: separate;
     border-spacing: 0;
-    background: var(--card);
     font-size: 0.875rem;
   }
-  thead tr { background: color-mix(in srgb, var(--foreground) 3.5%, var(--card)); }
-  th { color: var(--muted-foreground); font-size: 0.8125rem; font-weight: 560; white-space: nowrap; }
-  th, td { padding: 0.6rem 0.9rem; line-height: 1.6; text-align: start; vertical-align: top; }
-  thead th { border-bottom: 1px solid var(--line); }
+  th { color: var(--muted-foreground); font-size: 0.8125rem; font-weight: 500; white-space: nowrap; }
+  th, td { padding: 0.65rem 1.25rem 0.65rem 0; line-height: 1.6; text-align: start; vertical-align: top; }
+  html[dir="rtl"] & :is(th, td) { padding-inline: 0 1.25rem; }
+  thead th { padding-block: 0 0.55rem; border-bottom: 1px solid var(--border); }
   tbody tr + tr td { border-top: 1px solid var(--line); }
   /* Code in a cell keeps to one line and prose keeps a readable width: a
      table wider than the page scrolls sideways instead of breaking
      `boolean` into `boole an`. */
   td code { white-space: nowrap; overflow-wrap: normal; word-break: normal; }
   td:last-child { min-width: 16rem; }
+  /* A reference table (four columns or more): the first column names the row,
+     so it stays while the others scroll under it, with a hairline at its edge
+     from then on. It is held to a width that leaves the last column room, and
+     code wraps in both; a matrix keeps its row labels on one line until the
+     page is narrow. */
+  :where(table:has(th:nth-child(4))) {
+    :is(th, td):first-child { position: sticky; z-index: 1; inset-inline-start: 0; background: var(--background); }
+    td:last-child code { white-space: normal; }
+    @supports (animation-timeline: scroll()) {
+      :is(th, td):first-child { animation: table-edge linear both; animation-timeline: scroll(nearest inline); }
+    }
+    @media (max-width: 959px) {
+      td:last-child { min-width: min(16rem, 62vw - 2.25rem); }
+      td:last-child code { overflow-wrap: anywhere; }
+    }
+  }
+  table:has(th:nth-child(4)):not(:has(.status)) {
+    :is(th, td):first-child { max-width: min(18rem, 38vw); white-space: normal; overflow-wrap: break-word; }
+    td:first-child code { white-space: normal; overflow-wrap: break-word; }
+  }
+  @media (max-width: 959px) {
+    table:has(th:nth-child(4)):has(.status) :is(th, td):first-child { max-width: 38vw; white-space: normal; }
+  }
   /* A comparison matrix (a table with status dots): status cells and row
      labels on one line, the last column as wide as its content, NSH's
      column tinted. */
@@ -1095,7 +1114,10 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   table:has(.status) { font-size: 0.8rem; }
   table:has(.status) :is(th, td) { padding-inline: 0.42rem; }
   table:has(.status) :is(th, td):nth-child(2) { background: color-mix(in srgb, var(--citrus) 8%, transparent); }
-  table:has(.status) th:nth-child(2) { color: var(--foreground); }
+  table:has(.status) th:nth-child(2) { border-radius: 10px 10px 0 0; color: var(--foreground); }
+  table:has(.status) tr:last-child td:nth-child(2) { border-radius: 0 0 10px 10px; }
+  table:has(.status) :is(th, td):first-child { padding-inline-start: 0; }
+  table:has(.status) thead th { padding-top: 0.55rem; }
   /* A table of measurements (`<div class="data-table">` around it): each
      reading on one line, the table scrolling sideways when it is wider. */
   .data-table :is(th, td) { white-space: nowrap; }
@@ -1162,13 +1184,11 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   .callout {
     max-width: 46rem;
     padding: 0.8rem 1rem 0.85rem;
-    border: 1px solid color-mix(in srgb, var(--callout) 25%, transparent);
     border-radius: var(--radius-card);
     background: linear-gradient(
       color-mix(in srgb, var(--callout) var(--callout-tint), var(--callout-base)),
       color-mix(in srgb, var(--callout) var(--callout-tint-end), var(--callout-base))
     );
-    box-shadow: inset 0 1px 0 var(--callout-edge);
     color: var(--foreground);
   }
   .callout > * { margin-block: 0.45rem; }
@@ -1199,40 +1219,35 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   .callout--caution { --callout: var(--destructive); --callout-icon: url('data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"%3E%3Cpath d="M7.9 2h8.2L22 7.9v8.2L16.1 22H7.9L2 16.1V7.9Z"/%3E%3Cpath d="M12 8v4M12 16h.01"/%3E%3C/svg%3E'); }
 }
 
-.doc-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem 1.5rem;
-  margin-top: 3.5rem;
-  padding-top: 1.25rem;
-  border-top: 1px solid var(--line);
-  font-size: 0.8125rem;
-}
-.doc-meta a { display: inline-flex; align-items: center; gap: 0.4rem; color: var(--muted-foreground); text-decoration: none; }
-.doc-meta a:hover { color: var(--foreground); }
-
+/* The end of a page: where to go next, then two quiet links to its source. */
 .doc-pager {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1rem;
-  margin-top: 1.5rem;
+  gap: 0.75rem;
+  margin-top: 4rem;
 }
 .doc-pager__link {
   display: flex;
   flex-direction: column;
-  gap: 0.3rem;
-  padding: 0.9rem 1.1rem;
-  border: 1px solid var(--border);
+  gap: 0.2rem;
+  padding: 0.85rem 1.15rem 0.9rem;
   border-radius: var(--radius-card);
-  background: var(--finish-card-bg);
+  background: var(--code-surface);
   color: var(--foreground);
   text-decoration: none;
-  transition: border-color 150ms ease;
+  transition: background-color 150ms ease;
 }
-.doc-pager__link:hover { border-color: var(--border-hover); }
+.doc-pager__link:hover { background: color-mix(in srgb, var(--foreground) 4%, var(--code-surface)); }
 .doc-pager__link--next { grid-column: 2; text-align: end; }
-.doc-pager__label { color: var(--faint); font-size: 0.75rem; }
-.doc-pager__title { font-size: 0.925rem; font-weight: 600; }
+.doc-pager__label { color: var(--muted-foreground); font-size: 0.8125rem; }
+.doc-pager__title { font-size: 0.9375rem; font-weight: 500; }
+.doc-pager__arrow { display: inline-block; transition: translate 200ms cubic-bezier(0.3, 0.7, 0.2, 1); }
+.doc-pager__link:hover .doc-pager__arrow { translate: -3px 0; }
+.doc-pager__link--next:hover .doc-pager__arrow { translate: 3px 0; }
+
+.doc-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem 1.5rem; margin-top: 1.25rem; padding-inline: 1.15rem; font-size: 0.8125rem; }
+.doc-meta a { color: var(--muted-foreground); text-decoration: none; transition: color 140ms ease; }
+.doc-meta a:hover { color: var(--foreground); }
 
 @media (max-width: 640px) {
   .doc-pager { grid-template-columns: minmax(0, 1fr); }
@@ -1346,9 +1361,8 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
 
 .demo {
   overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-card);
-  background: var(--card) var(--finish-card-bg);
+  border-radius: var(--code-radius);
+  background: var(--code-surface);
 }
 
 .doc-content .demo { margin-block: 1.5rem 2rem; }
@@ -1357,9 +1371,7 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   display: flex;
   align-items: center;
   gap: 0.75rem;
-  min-height: 2.25rem;
-  padding: 4px;
-  border-bottom: 1px solid var(--divider);
+  padding: var(--code-gap);
   background: transparent;
   font-size: 0.8rem;
 }
@@ -1401,23 +1413,38 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
 .demo__stage .phone__bar { display: none; }
 
 /* The scrollbar lies on the code's own ground, not on a strip of the card's. */
-.demo__code { max-height: 42rem; overflow: auto; background: linear-gradient(var(--code-surface), var(--code-surface)) var(--card); }
+.demo__code { max-height: 42rem; overflow: auto; }
 .demo .demo__code :is(pre, code) { background: transparent !important; }
 .demo__body > [role="tabpanel"]:not([data-active]) { display: none; }
 .demo .demo__code pre { margin: 0; border: 0; border-radius: 0; box-shadow: none; }
-.demo .demo__code pre::before { display: none; }
 .demo--source-only .demo__code { max-height: 32rem; }
-.demo--source-only .demo__bar { padding-inline: 0.75rem; }
-/* Tabs in the corner of a card: their corners share the card's centers, 4px and 6px in. */
-/* The tabs of a code block are plain words on its header; a line under the chosen one lies on the header's own rule. */
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) { align-self: stretch; display: flex; gap: 16px; height: auto !important; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { position: relative; height: auto; min-width: 0; padding: 0 2px !important; border: 0 !important; border-radius: 0 !important; background: none !important; box-shadow: none !important; color: var(--muted-foreground); font-size: 13px; transition: color 120ms; }
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]):is(:hover, :focus-visible, [aria-selected="true"], [aria-pressed="true"], [data-state="on"]) { color: var(--foreground); }
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"])::before { display: none; }
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"])::after { content: ""; position: absolute; inset: auto 0 0; width: auto; height: 2px; border-radius: 2px 2px 0 0; background: var(--foreground); opacity: 0; transition: opacity 120ms; }
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]):is([aria-selected="true"], [aria-pressed="true"], [data-state="on"])::after { opacity: 1; }
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]):focus-visible { outline: 0 !important; }
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]):focus-visible::after { background: var(--ring); opacity: 1; }
+/* The file's name has the same room above and below, whether the code is at its start or scrolled: the bar is as
+   high as one with tabs, the code adds no room of its own, and its faded edge is pulled up a pixel. */
+.demo--source-only .demo__bar { height: calc(1.5rem + 2 * var(--code-gap)); padding: 0 1.15rem; }
+.demo--source-only .demo__code { margin-top: -1px; }
+.doc-content .demo--source-only .demo__code pre code { padding-top: 0; }
+/* The tabs of a code block and a demo: the block's ground is their well, and the shared thumb (ui.css) slides on it.
+   Their words stand in line with the code. */
+:root { --code-gap: 6px; --code-radius: 14px; }
+/* What stands in the corner of a block shares the center of its corner: the block's radius less the gap. */
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) { padding: 0; border-radius: 0; background: none; }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):is(*, #_) { height: 1.5rem; }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):is(*, #_)::before,
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { border-radius: calc(var(--code-radius) - var(--code-gap)); }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { padding-inline: calc(1.15rem - var(--code-gap) - 1px); font-size: 0.8125rem; }
+/* The chosen one is a flat grey fill, as in the sidebar: nothing is raised off the code's ground. */
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):is(*, #_)::before { border-color: transparent; background: color-mix(in srgb, var(--foreground) 6.5%, transparent); box-shadow: none; }
+@supports not (anchor-scope: --thumb) {
+  :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]):is([aria-selected="true"], [aria-checked="true"], [aria-pressed="true"]) { border-color: transparent; background: color-mix(in srgb, var(--foreground) 6.5%, transparent); box-shadow: none; }
+}
+/* The keyboard's place shows on the thumb's own edge, without a second frame. */
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :focus-visible { box-shadow: none; }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):is(*, #_):has(> :focus-visible)::before { border-color: color-mix(in srgb, var(--foreground) 40%, transparent); }
+
+/* A demo that only shows its source keeps the copy button in its bar, in place while the code scrolls. */
+.demo { position: relative; }
+.demo--source-only .demo__code pre { position: static; }
+.doc-content .demo--source-only .doc-code-copy { top: var(--code-gap); right: var(--code-gap); width: 1.5rem; height: 1.5rem; }
 
 .demo--missing { padding: 1rem; color: var(--destructive); font-size: 0.875rem; }
 
@@ -1460,6 +1487,9 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0ms !important; animation-duration: 0ms !important; }
+  /* Driven by the scroll, not by time: a table's edge line, the fading edges of code. */
+  .doc-content :is(th, td):first-child { animation-duration: auto !important; }
+  :is(.demo__code, .doc-content pre code, .code-tabs__head) { animation-duration: auto !important; }
 }
 
 .doc-machine-notice {

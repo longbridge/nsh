@@ -786,6 +786,30 @@ fn set_inspectable(web: &AnyObject) {
     }
 }
 
+/// Keeps the page of `web` visible while other windows or the lock screen
+/// cover its window, when a test drives the surface of `key`: a test's
+/// window opens behind the one the user works in. WebKit hides the page of
+/// a covered window (`document.visibilityState`), stops its frames and
+/// drops what it painted, so a picture of the window shows it blank. The
+/// window's own `occlusionState` stays true: the surface reads from it
+/// whether display links fire.
+#[cfg(feature = "dev")]
+fn show_covered_in_tests(web: &AnyObject, key: u64) {
+    if !crate::surface::Surface::with_key(key).is_some_and(|s| s.testing()) {
+        return;
+    }
+    // SAFETY: WebKit's own switch for its test runner, which takes a `BOOL`;
+    // private, so only development hosts name it, and sent only where it
+    // exists.
+    unsafe {
+        let detect = objc2::sel!(_setWindowOcclusionDetectionEnabled:);
+        let responds: bool = msg_send![web, respondsToSelector: detect];
+        if responds {
+            let _: () = msg_send![web, _setWindowOcclusionDetectionEnabled: false];
+        }
+    }
+}
+
 /// Makes a spare `WKWebView` ([`SpareWeb`]) unless there is one.
 fn make_spare_web() {
     if WEB_SPARE.with(|s| s.borrow().is_some()) || !webkit() {
@@ -2773,6 +2797,8 @@ impl WebHost {
         }
         self.config = Some(spare.config);
         set_inspectable(&spare.web);
+        #[cfg(feature = "dev")]
+        show_covered_in_tests(&spare.web, self.surface);
         self.web = Some(spare.web);
         self.sync_background();
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
@@ -2866,6 +2892,8 @@ impl WebHost {
         });
         if let Some(web) = &web {
             set_inspectable(web);
+            #[cfg(feature = "dev")]
+            show_covered_in_tests(web, self.surface);
         }
         self.web = web;
         self.handler.ivars().evaluations.set_web(self.web.as_ref());
