@@ -19,6 +19,7 @@ const ABOUT = 'link[rel="canonical"], link[hreflang], meta[name="description"], 
 /** A page as it was fetched. */
 interface Page {
   title: string;
+  lang: string;
   head: Element[];
   /** The links of the bar and the footer: the bar's lead to this page in other versions. */
   links: (string | null)[];
@@ -124,6 +125,7 @@ const viewIn = (doc: Document) => doc.querySelector<HTMLElement>('#main > .effec
 function read(doc: Document): Page {
   return {
     title: doc.title,
+    lang: doc.documentElement.lang,
     head: [...doc.head.querySelectorAll(ABOUT)],
     links: shellLinks(doc).map((link) => link.getAttribute('href')),
     scripts: scripts(doc),
@@ -597,6 +599,8 @@ async function go(path: string, back: boolean) {
         if (mine !== turn) return;
         leaving = undefined;
       }
+      // Its bar is in the other language: from a Chinese wall to an effect, loaded there, and back.
+      if (page.lang !== document.documentElement.lang) return location.reload();
       next = { path, root: page.view.cloneNode(true) as HTMLElement };
       know(next.root);
       initTiles(next.root);
