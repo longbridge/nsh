@@ -20,7 +20,10 @@
 //! needs the user's permission, and Android has no count to set (launchers
 //! mark an app that has notifications showing).
 
-use crate::element::PropEnum;
+use crate::{
+    EventPayload, PayloadValue,
+    element::{JsObject, PropEnum},
+};
 
 /// Whether the user lets the app show notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
@@ -78,6 +81,53 @@ pub struct Notification {
     /// over it, and a platform that cannot play it plays the default. See
     /// [`Self::sound`].
     pub sound: Option<String>,
+    /// Its buttons, in order, the most important first: systems show only
+    /// the first few. See [`Self::action`].
+    pub actions: Vec<NotificationAction>,
+}
+
+/// A button of a notification.
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+#[non_exhaustive]
+pub struct NotificationAction {
+    /// What `press` reports as its `action`: the app's name for it, never
+    /// the label, which changes with the app's language.
+    pub id: String,
+    /// What it says.
+    pub label: String,
+}
+
+/// A press of a notification or of one of its buttons.
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+#[non_exhaustive]
+pub struct NotificationPress {
+    /// The notification's `id`.
+    pub id: String,
+    /// The pressed button's `id`, or `null` for the notification itself.
+    pub action: Option<String>,
+}
+
+impl NotificationPress {
+    /// A press of the notification called `id`, on its button `action` or on
+    /// the notification itself.
+    pub fn new(id: impl Into<String>, action: Option<String>) -> Self {
+        Self {
+            id: id.into(),
+            action,
+        }
+    }
+
+    /// The payload a platform reports it with
+    /// ([`EventKind::Notification`](crate::EventKind::Notification)).
+    #[doc(hidden)]
+    pub fn into_payload(self) -> EventPayload {
+        let mut fields = vec![(NotificationEvent::PRESSED, PayloadValue::Str(self.id))];
+        if let Some(action) = self.action {
+            fields.push((NotificationEvent::ACTION, PayloadValue::Str(action)));
+        }
+        EventPayload::Map(fields)
+    }
 }
 
 impl Notification {
@@ -89,7 +139,23 @@ impl Notification {
             body: body.into(),
             silent: false,
             sound: None,
+            actions: Vec::new(),
         }
+    }
+
+    /// Adds a button saying `label`, which a press reports as `id`
+    /// ([`NotificationPress::action`]). Buttons show in the order they are
+    /// added, the first few of them: put the important ones first. Pressing
+    /// one brings the app to the front and removes the notification, as
+    /// pressing the notification does. Where the system shows none (the web,
+    /// a Linux daemon without the `actions` capability) the notification
+    /// shows without them.
+    pub fn action(mut self, id: impl Into<String>, label: impl Into<String>) -> Self {
+        self.actions.push(NotificationAction {
+            id: id.into(),
+            label: label.into(),
+        });
+        self
     }
 
     /// Shows it without a sound or vibration ([`Self::silent`]).
@@ -202,6 +268,9 @@ impl NotificationEvent {
     pub const SHOWN: &'static str = "shown";
     /// The id of the notification the user pressed.
     pub const PRESSED: &'static str = "pressed";
+    /// With [`Self::PRESSED`], the id of the button the user pressed; absent
+    /// for the notification itself.
+    pub const ACTION: &'static str = "action";
 }
 
 #[cfg(test)]
@@ -216,6 +285,25 @@ mod tests {
         assert_eq!(n.clone().silent(true).sound_path(), None);
         assert_eq!(Notification::new("a", "T", "").sound("").sound, None);
         assert_eq!(Notification::sound_file_name("sounds/Ding.caf"), "Ding.caf");
+    }
+
+    #[test]
+    fn a_press_names_its_button_only_when_there_is_one() {
+        let n = Notification::new("a", "T", "")
+            .action("reply", "Reply")
+            .action("mute", "Mute");
+        let ids: Vec<_> = n.actions.iter().map(|a| (&*a.id, &*a.label)).collect();
+        assert_eq!(ids, [("reply", "Reply"), ("mute", "Mute")]);
+        let id = (NotificationEvent::PRESSED, PayloadValue::Str("a".into()));
+        let action = (NotificationEvent::ACTION, PayloadValue::Str("reply".into()));
+        assert_eq!(
+            NotificationPress::new("a", None).into_payload(),
+            EventPayload::Map(vec![id.clone()])
+        );
+        assert_eq!(
+            NotificationPress::new("a", Some("reply".into())).into_payload(),
+            EventPayload::Map(vec![id, action])
+        );
     }
 
     #[test]

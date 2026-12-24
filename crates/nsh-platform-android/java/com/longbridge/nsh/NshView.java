@@ -872,7 +872,7 @@ public class NshView extends FrameLayout {
      * @param intent the activity's intent
      */
     public void handleNotificationIntent(android.content.Intent intent) {
-        Notifications.handleIntent(intent);
+        Notifications.handleIntent(getContext(), intent);
     }
 
     /**

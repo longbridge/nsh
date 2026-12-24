@@ -2364,6 +2364,56 @@ import ding from "./sounds/message.caf";
 await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you there?", sound: ding });
 ```
 
+`actions` adds buttons to the notification, each with the `id` the app knows it by and the `label` it says. `press`
+reports the one pressed as its `action`. Pressing a button brings the app to the front and removes the
+notification. As with a press of the notification itself, it starts an app that has ended, except on Linux.
+
+```tsx
+await Notifications.show({
+  id: "chat:42",
+  title: "Ada",
+  body: "Are you coming?",
+  actions: [
+    { id: "reply", label: "Reply" },
+    { id: "mute", label: "Mute" },
+  ],
+});
+
+Notifications.on("press", ({ id, action }) => {
+  if (action === "reply") openReply(id);
+  else if (action === "mute") mute(id);
+  else openChat(id);
+});
+```
+
+```rust
+use nsh_core::{notifications::Notification, prelude::*};
+
+let notification = Notification::new("chat:42", "Ada", "Are you coming?")
+    .action("reply", "Reply")
+    .action("mute", "Mute");
+show_notification(notification).await;
+
+let press = next_notification_press().await;
+match press.action.as_deref() {
+    Some("reply") => open_reply(&press.id),
+    Some("mute") => mute(&press.id),
+    _ => open_chat(&press.id),
+}
+```
+
+| Platform | Buttons |
+| --- | --- |
+| macOS | On the notification, or in its menu when there are several |
+| iOS | Once the user expands the notification |
+| Android | Up to three, under the text |
+| Windows | Up to five, under the text |
+| Linux | Where the desktop's notification daemon shows them (its `actions` capability) |
+| Web | None: browsers show them only for a service worker's notifications |
+
+Put the important ones first. The notification shows either way, so let pressing the notification itself lead to what
+the buttons do.
+
 ### Notifications.closeAll
 
 `closeAll()` removes every notification the app showed, shown or waiting to show. Call it when the user signs out, so
@@ -2380,7 +2430,8 @@ async function signOut() {
 
 ### Notifications.on
 
-`press` reports the `id` of the notification the user pressed. A press can start the app: it waits for the first
+`press` reports the `id` of the notification the user pressed, and the `action` of the button they pressed on it, `null`
+for the notification itself. A press can start the app: it waits for the first
 listener, so listen when the app starts, and keep what the press opens in the `id`. On Android an embedding app's
 activity passes its intents to `NshView.handleNotificationIntent`, in `onCreate` and `onNewIntent`; presses of the
 notifications other code showed (a push service's SDK's) go to the handler Rust code sets with

@@ -8002,7 +8002,9 @@ fn Notifier() -> impl IntoElement {
     let add = move |line: String| shown.set(format!("{} {line}", untracked(|| shown.get())));
     spawn(async move {
         loop {
-            add(format!("pressed {}", next_notification_press().await));
+            let press = next_notification_press().await;
+            let action = press.action.map_or_else(String::new, |a| format!("/{a}"));
+            add(format!("pressed {}{action}", press.id));
         }
     });
     view()
@@ -8122,12 +8124,15 @@ fn notifications_go_through_the_platform() {
     );
     notification_event(
         &mut c,
-        vec![(Field::PRESSED, PayloadValue::Str("b".into()))],
+        vec![
+            (Field::PRESSED, PayloadValue::Str("b".into())),
+            (Field::ACTION, PayloadValue::Str("reply".into())),
+        ],
     );
     let shown = run_until(&mut c, |s| s.iter().any(|t| t.contains("pressed b")));
     assert_eq!(
         shown.last().unwrap(),
-        "said granted shown true pressed a pressed b"
+        "said granted shown true pressed a pressed b/reply"
     );
 }
 
