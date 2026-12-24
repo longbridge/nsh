@@ -171,7 +171,7 @@ pub(crate) enum Action {
         AnswerSlot<Result<Vec<u8>, super::JsError>>,
     ),
     /// A notification's request ([`crate::notifications`]).
-    Notification(NotificationAction),
+    Notification(NotificationRequest),
     /// A media session update ([`crate::media_session`]).
     MediaSession(MediaSessionRequest),
     /// Reads whether the app launches at login (`None`) or turns it on
@@ -336,7 +336,7 @@ pub(crate) enum AudioAction {
 }
 
 /// What the app asks about notifications ([`Action::Notification`]).
-pub(crate) enum NotificationAction {
+pub(crate) enum NotificationRequest {
     /// The permission; with `ask`, the user is asked first when they were
     /// not yet. The answer resolves the slot.
     Permission {
@@ -354,8 +354,8 @@ pub(crate) enum NotificationAction {
     CloseAll,
     /// Sets the app's badge.
     SetBadge(u32),
-    /// The id of the next notification pressed resolves the slot.
-    NextPress(AnswerSlot<String>),
+    /// The next press resolves the slot.
+    NextPress(AnswerSlot<crate::notifications::NotificationPress>),
 }
 
 /// What the app asks of the system's media controls ([`Action::MediaSession`]).

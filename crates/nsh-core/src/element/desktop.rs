@@ -1316,9 +1316,10 @@ pub fn on_quit_request(f: impl Fn() + 'static) {
 }
 
 /// Runs `f` each time the OS asks the app to show itself (TS:
-/// `Application.on("reopen", …)`): a macOS Dock or Finder reopen, or a
-/// later launch on Windows and Linux. The app opens or focuses the window
-/// it wants; nothing shows implicitly. Removed with the current owner.
+/// `Application.on("reopen", …)`): a macOS Dock or Finder reopen, a later
+/// launch on Windows and Linux, or a notification press on Linux. The app
+/// opens or focuses the window it wants; nothing shows implicitly. Removed
+/// with the current owner.
 pub fn on_reopen(f: impl Fn() + 'static) {
     let owner = Owner::current();
     let listener: super::quit::ReopenListener = Rc::new(move || owner.run(&f));
