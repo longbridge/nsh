@@ -2708,6 +2708,13 @@ fn a_container_sized_by_its_items_holds_them_to_their_maximum() {
     // One that shrinks keeps its margin beside its maximum.
     let text = [shrink, ("maxWidth", N(300.0)), margin];
     assert_eq!(fitted(&[(&text, 297.0)]), 305.0);
+    // One that grows from a basis and does not shrink counts for its basis,
+    // whichever item has the maximum.
+    let grown = [("flexBasis", N(200.0)), ("flexGrow", N(1.0))];
+    let held = [grown[0], grown[1], ("maxWidth", N(300.0))];
+    assert_eq!(fitted(&[(&held, 100.0)]), 200.0);
+    let beside = [("maxWidth", N(120.0))];
+    assert_eq!(fitted(&[(&grown, 100.0), (&beside, 80.0)]), 280.0);
     // An item out of the flow has no part in it.
     let aside = [("position", S("absolute")), ("maxWidth", N(240.0))];
     let basis = [("flexBasis", N(200.0)), shrink];

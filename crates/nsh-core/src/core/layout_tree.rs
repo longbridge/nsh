@@ -1572,8 +1572,9 @@ impl<C> LayoutTree<C> {
 /// Nor does Taffy hold a base to the item's maximum there: a column around a
 /// `maxHeight` came out taller than the row it is in had been measured with
 /// (#7750). Where an item has one, the bases count up to the max-content
-/// size, which does. Taffy takes the margins of an item that grows or
-/// shrinks out of its maximum there, so such a container is left as it was.
+/// size, which does. There, Taffy takes the margins of an item that grows or
+/// shrinks out of its maximum, and leaves out the basis of one that grows and
+/// does not shrink, so a container with either is left as it was.
 ///
 /// `around` is [`View::nest`] while `node`'s parent is laid out.
 fn compute_flex_layout<C, M>(
@@ -1676,7 +1677,7 @@ where
     } else {
         (inputs.known_dimensions.width, inputs.available_space.width)
     };
-    let (mut grows, mut limited, mut loses_margins) = (false, false, false);
+    let (mut grows, mut limited, mut understated) = (false, false, false);
     if known.is_none()
         && matches!(available, AvailableSpace::Definite(_))
         && n.style.flex_wrap == FlexWrap::NoWrap
@@ -1687,6 +1688,11 @@ where
             if style.display == Display::None || style.position.is_out_of_flow() {
                 continue;
             }
+            let basis = style.flex_basis;
+            understated |= style.flex_grow > 0.0
+                && style.flex_shrink == 0.0
+                && !basis.is_auto()
+                && basis != Dimension::length(0.0);
             let (max, margin) = (style.max_size, style.margin);
             let (main, cross, margins) = if vertical {
                 (max.height, max.width, [margin.top, margin.bottom])
@@ -1696,13 +1702,13 @@ where
             // An `aspectRatio` carries a maximum over to the other side.
             if !main.is_auto() || (style.aspect_ratio.is_some() && !cross.is_auto()) {
                 limited = true;
-                loses_margins |= (style.flex_grow > 0.0 || style.flex_shrink > 0.0)
+                understated |= (style.flex_grow > 0.0 || style.flex_shrink > 0.0)
                     && margins
                         .iter()
                         .any(|m| !m.is_auto() && *m != LengthPercentageAuto::length(0.0));
             }
         }
-        limited &= !loses_margins;
+        limited &= !understated;
     }
     if let AvailableSpace::Definite(space) = available
         && (grows || limited)
