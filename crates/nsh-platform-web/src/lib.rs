@@ -54,10 +54,11 @@ use std::{
 };
 
 use nsh_core::{
-    EventKind, EventPayload, MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size,
+    Command, EventKind, EventPayload, MountBatch, MountItem, PayloadValue, Points, ROOT_ID, Size,
     canvas::render::RenderFailure,
     geometry::{DevicePixels, point, px, size},
     keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers},
+    notifications::NotificationCommand,
 };
 use nsh_engine::{
     App, Assets, ColorScheme, EngineConfig, EngineControl, Environment, Idiom, Lifecycle, Limits,
@@ -1755,27 +1756,24 @@ fn flush() {
                     KEYMAP.with(|k| *k.borrow_mut() = keymap);
                     continue;
                 }
-                if let MountItem::Image {
-                    source, options, ..
-                } = item
-                {
-                    for source in source.iter().chain(&options.placeholder) {
-                        if let Some(data) = &source.data
-                            && app.inline_images.register(source)
-                        {
-                            match data.rgba() {
-                                // An `<img>` shows files only: a pixel
-                                // buffer goes as a PNG made for the hand-over
-                                // and dropped after it, not kept with the
-                                // pixels.
-                                Some((width, height, pixels)) => ffi::image_bytes(
-                                    &source.uri,
-                                    &nsh_core::image::rgba_png(width, height, pixels),
-                                ),
-                                None => ffi::image_bytes(&source.uri, data),
-                            }
+                match item {
+                    MountItem::Image {
+                        source, options, ..
+                    } => {
+                        for source in source.iter().chain(&options.placeholder) {
+                            register_image(&mut app.inline_images, source);
                         }
                     }
+                    MountItem::Command {
+                        command:
+                            Command::Notification(NotificationCommand::Show { notification, .. }),
+                        ..
+                    } => {
+                        if let Some(icon) = &notification.icon {
+                            register_image(&mut app.inline_images, icon);
+                        }
+                    }
+                    _ => {}
                 }
                 if !matches!(
                     item,
@@ -1797,6 +1795,24 @@ fn flush() {
         finish_animations(app);
     });
     request_frames();
+}
+
+/// Hands the page the bytes of `source` when they are in memory and it does
+/// not have them.
+fn register_image(images: &mut nsh_core::image::InlineImages, source: &nsh_core::ImageSource) {
+    let Some(data) = &source.data else { return };
+    if !images.register(source) {
+        return;
+    }
+    match data.rgba() {
+        // An `<img>` shows files only: a pixel buffer goes as a PNG made for
+        // the hand-over and dropped after it, not kept with the pixels.
+        Some((width, height, pixels)) => ffi::image_bytes(
+            &source.uri,
+            &nsh_core::image::rgba_png(width, height, pixels),
+        ),
+        None => ffi::image_bytes(&source.uri, data),
+    }
 }
 
 fn finish_animations(app: &mut Running) {

@@ -1237,8 +1237,10 @@ struct Notifications {
     next: u32,
     /// Permission requests waiting for the platform's answer.
     permissions: FxHashMap<u32, AnswerSlot<crate::notifications::NotificationPermission>>,
-    /// Notifications waiting for the platform's answer.
-    shows: FxHashMap<u32, AnswerSlot<bool>>,
+    /// Notifications waiting for the platform's answer, with the bytes of an
+    /// icon that is in memory: Android and the browser load it by its URI
+    /// ([`crate::image::InlineImages`]), which finds them while one is held.
+    shows: FxHashMap<u32, (AnswerSlot<bool>, Option<crate::ImageData>)>,
     /// The platform was told to report presses.
     listening: bool,
     /// Presses no listener took yet.
@@ -8786,7 +8788,8 @@ impl<M: TextEngine> Core<M> {
                 let state = &mut self.components.notifications;
                 let id = state.next;
                 state.next = id.wrapping_add(1);
-                state.shows.insert(id, answer);
+                let icon = notification.icon.as_ref().and_then(|i| i.data.clone());
+                state.shows.insert(id, (answer, icon));
                 NotificationCommand::Show { id, notification }
             }
             NotificationRequest::Close(id) => {
@@ -9078,7 +9081,7 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
                 (Field::SHOWN, crate::PayloadValue::Bool(shown)) => {
-                    if let Some(answer) = id.and_then(|id| state.shows.remove(&id)) {
+                    if let Some((answer, _)) = id.and_then(|id| state.shows.remove(&id)) {
                         answer.borrow_mut().deliver(*shown);
                     }
                 }
