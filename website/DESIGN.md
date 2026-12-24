@@ -33,7 +33,7 @@ the look of the UI nsh draws.
 4. **Restraint carries the design.** Hierarchy comes from type scale, weight,
    hairlines and surface depth (card, inset, raised), not colour fills. The
    only gradients are the surfaces' own top-to-bottom light. Citrus marks one
-   primary button, links, the slogan and what is on; figures, table columns
+   primary button, links and what is on; figures, table columns
    and code names stay in the text colours.
 
 ## Colour
@@ -86,7 +86,7 @@ The values below are the dark theme's.
   data. On dark a raised button has an edge clearly lighter than its fill,
   a fill a touch lighter at the top and a 1px drop without blur. Corners are small (`rounded-md`), never capsules.
 - **One accent, citrus `#b4d975`** (text on it `#13160c`): the logo, links,
-  the slogan, the current TOC entry, the nsh module's tag in the hero, the
+  the current TOC entry, the nsh module's tag in the hero, the
   accent of the diagrams. Never a large fill.
 - Status colours: up / success `#45d49a`, danger `#ff6170`, info `#7ea8ff`,
   warn `#ffb547`, as small tinted badges or dots. Callouts take one
@@ -109,8 +109,7 @@ The values below are the dark theme's.
   properties gold, built-ins teal, comments faint italic. Tables are clean cards (a faint header tint, 13px muted
   labels, row hairlines). Inline code is a light-touch chip.
 - **A touch of liquid glass**, on floating and layered surfaces only: the nav
-  bar, the search panel, menus, segmented controls (a glassy track, the
-  selected item a lit glass pill), the copy buttons and badges get a
+  bar, the copy buttons and badges get a
   translucent fill (`--glass-fill`), a lit rim (`--glass-edge`: top light,
   bottom dark) and backdrop blur where content passes under them, with an
   opaque fallback. Cards and reading surfaces stay calm.
@@ -234,6 +233,10 @@ move; it is a study of the direction, not finished artwork.
 Controls are simple. Buttons have one edge and one light; switches, checkboxes,
 radios and toggles are flat; a selected row or a toggle that is on is plain
 grey. Fields keep their border on hover, and pressing never shrinks a control.
+The keyboard's focus is one thin line, never a halo. A segmented control has one
+thumb that slides to the choice, its leading edge first, so it stretches like a drop.
+The search panel is opaque: its field is the panel's first row, without a box or a
+ring, and while it is empty a few places to start stand under it.
 Layered glass is for the large calls to action only.
 
 Every control is a component of `src/components/ui/`, after shadcn/ui:
@@ -265,7 +268,9 @@ without nested `em` shrinkage. The home page's headings are in Figtree
 (`@fontsource-variable/figtree`), the banners' face, the site's one webfont.
 
 - The home page's name: `clamp(3.4rem, 8.1vw, 7.25rem)`, weight 500, tracking
-  −0.035em; the slogan is scaled to exactly the name's width.
+  −0.035em; the slogan is scaled to exactly the name's width, ink to ink.
+  It is the text color and still: in the
+  hero, green belongs to the logo and the primary button.
 - A page's title (`.page-head h1`): `clamp(2.4rem, 4.6vw, 3.6rem)`, weight
   600, tracking −0.03em.
 - Section heading: `clamp(2rem, 4vw, 3.25rem)`, weight 600.
@@ -309,8 +314,8 @@ without nested `em` shrinkage. The home page's headings are in Figtree
 ## The hero
 
 The home hero is the banners' composition drawn live: the name, the citrus
-slogan, the lead and actions, then the 8 platforms on a row under a hairline,
-with the line that names an arch. The ground is the site's `--background` in
+slogan, the lead and actions, then the 8 platforms in one evenly spaced row,
+TUI and GPUI a size smaller after a thin slash (four by two on narrow screens). The ground is the site's `--background` in
 dark and `#f8f9fa` in light (`--hero-ground`); a soft wash of it behind the copy
 keeps the halftone clear of the text on wide screens.
 

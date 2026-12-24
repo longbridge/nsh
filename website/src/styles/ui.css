@@ -156,9 +156,9 @@ html.light {
 @utility finish-chip {
   @apply shadow-(--nsh-gallery-finish-chip-box-shadow);
 }
-/* shadcn's focus ring: the border takes the ring colour, a soft 3px halo outside. */
+/* The keyboard's focus: the border takes the ring colour. No halo round it. */
 @utility focus-ring {
-  @apply outline-none focus-visible:outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-(--focus-halo);
+  @apply outline-none focus-visible:outline-none focus-visible:border-ring focus-visible:shadow-[inset_0_0_0_1px_var(--ring)];
 }
 
 /* --------------------------------------------------------------------
@@ -267,7 +267,7 @@ html.light {
 [data-slot="select"] { @apply relative inline-flex min-w-0; }
 
 [data-slot="select-trigger"] {
-  @apply flex h-9 w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-md border finish-field px-3 py-2 text-sm whitespace-nowrap text-foreground transition-[color,box-shadow,border-color] focus-ring disabled:cursor-not-allowed disabled:opacity-50 aria-expanded:border-ring aria-expanded:ring-[3px] aria-expanded:ring-(--focus-halo);
+  @apply flex h-9 w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-md border finish-field px-3 py-2 text-sm whitespace-nowrap text-foreground transition-[color,box-shadow,border-color] focus-ring disabled:cursor-not-allowed disabled:opacity-50 aria-expanded:border-ring;
   font-family: inherit;
   &[data-size="sm"] { @apply h-8 text-[0.8125rem]; }
   & > svg { @apply size-4 shrink-0 text-muted-foreground opacity-80 transition-transform duration-150; }
@@ -354,13 +354,49 @@ html.light {
   &[data-size="sm"] { @apply h-8; }
   &[data-size="xs"] { @apply h-7; }
 }
+/* One thumb slides between the items, anchored to the selected one. Its leading edge arrives before its
+   trailing one, so it stretches on the way like a drop. Without anchor positioning each item draws its own. */
+@supports (anchor-scope: --thumb) {
+  :is([data-slot="tabs-list"], [data-slot="toggle-group"][data-variant="segmented"]) {
+    position: relative;
+    isolation: isolate;
+    anchor-scope: --thumb;
+    --lead: 220ms cubic-bezier(0.3, 0.7, 0.2, 1);
+    --trail: 380ms cubic-bezier(0.3, 0.8, 0.2, 1);
+    &:has(> :is([aria-selected="true"], [aria-checked="true"], [aria-pressed="true"], [data-state="active"], [data-state="on"]))::before {
+      content: "";
+      position: absolute;
+      z-index: -1;
+      position-anchor: --thumb;
+      top: anchor(top);
+      bottom: anchor(bottom);
+      left: anchor(left);
+      right: anchor(right);
+      border-radius: 9999px;
+      border: 1px solid transparent;
+      @apply finish-thumb;
+      transition: left var(--lead), right var(--lead);
+    }
+    &:has(> :last-child:is([aria-selected="true"], [aria-checked="true"], [aria-pressed="true"], [data-state="active"], [data-state="on"]))::before { transition: right var(--lead), left var(--trail); }
+    &:has(> :first-child:is([aria-selected="true"], [aria-checked="true"], [aria-pressed="true"], [data-state="active"], [data-state="on"]))::before { transition: left var(--lead), right var(--trail); }
+    @media (prefers-reduced-motion: reduce) { &::before { transition: none !important; } }
+  }
+}
 :is([data-slot="tabs-trigger"], [data-slot="toggle-group"][data-variant="segmented"] > [data-slot="toggle-group-item"]) {
   @apply inline-flex h-full min-w-0 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-transparent bg-transparent px-3 text-sm font-medium whitespace-nowrap text-muted-foreground transition-[color,background-color,border-color,box-shadow] duration-150 focus-ring hover:bg-transparent hover:text-foreground disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5;
   font-family: inherit;
   line-height: 1;
   &:is([aria-selected="true"], [aria-checked="true"], [aria-pressed="true"], [data-state="active"], [data-state="on"]) {
     @apply finish-thumb text-foreground;
+    @supports (anchor-scope: --thumb) {
+      anchor-name: --thumb;
+      border-color: transparent;
+      background: none;
+      box-shadow: none;
+    }
   }
+  /* The keyboard's place: a thin neutral line, without a halo. */
+  &:focus-visible { border-color: transparent; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 45%, transparent); }
   /* An icon alone is a square. */
   &:has(> svg:only-child) { @apply aspect-square flex-none px-0; }
 }

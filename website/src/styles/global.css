@@ -166,9 +166,6 @@
   --toc-width: 208px;
   --layout-max-width: 1280px;
 
-  /* The soft band round the keyboard's focus. */
-  --focus-halo: color-mix(in srgb, var(--nsh-gallery-hue-green) 15%, transparent);
-
   color-scheme: dark;
 }
 
@@ -326,7 +323,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
 
 ::selection { background: color-mix(in srgb, var(--selection) 35%, transparent); }
 
-:focus-visible { outline: 1px solid var(--ring); outline-offset: 1px; box-shadow: 0 0 0 4px var(--focus-halo); }
+:focus-visible { outline: 1px solid var(--ring); outline-offset: 2px; }
 
 /* Scrollbars. Chromium (Chrome, Edge) and Safari style them with the
    ::-webkit-scrollbar pseudo-elements, Firefox only with the standard
@@ -646,38 +643,65 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   overflow: hidden;
   border: 0;
   border-radius: var(--radius-surface);
-  background: color-mix(in srgb, var(--popover) 80%, transparent);
+  background: var(--popover);
   color: var(--foreground);
-  box-shadow: var(--glass-edge), var(--shadow-dialog);
-  backdrop-filter: blur(24px) saturate(1.4);
+  box-shadow: 0 0 0 1px var(--nsh-gallery-finish-menu-border-color), var(--shadow-dialog);
 }
-#search-modal::backdrop { background: rgb(6 7 8 / 60%); backdrop-filter: blur(6px); }
-#search-ui { flex: 1; min-height: 0; overflow-y: auto; padding: 0.5rem; }
-.search-blank { padding: 2rem 1.5rem 2.5rem; text-align: center; }
-.search-blank__title { margin: 0; font-size: 0.95rem; font-weight: 620; }
-.search-blank__body { margin: 0.35rem 0 0; color: var(--muted-foreground); font-size: 0.85rem; }
-.search-footer { display: flex; gap: 1rem; margin: 0; padding: 0.6rem 0.9rem; border-top: 1px solid var(--line); color: var(--muted-foreground); font-size: 0.72rem; }
+#search-modal::backdrop { background: rgb(6 7 8 / 55%); }
+html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
+@media (prefers-reduced-motion: no-preference) {
+  #search-modal[open] { animation: search-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+  @keyframes search-in { from { opacity: 0; transform: translateY(-6px); } }
+}
+#search-ui { flex: 0 1 auto; min-height: 0; overflow-y: auto; }
+
+/* The empty field offers a few places to start, as rows like the results'. */
+.search-start { margin: 0; padding: 0.5rem; list-style: none; }
+.search-start[hidden] { display: none; }
+.search-start a { display: grid; grid-template-columns: 9rem minmax(0, 1fr); gap: 1rem; align-items: baseline; padding: 0.55rem 0.75rem; border-radius: 10px; color: var(--foreground); font-size: 0.875rem; font-weight: 500; text-decoration: none; }
+.search-start span { overflow: hidden; color: var(--muted-foreground); font-size: 0.8125rem; font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
+.search-start a:is(:hover, :focus-visible) { background: var(--nav-active); outline: none; }
+.search-footer { flex: none; display: flex; gap: 1.1rem; margin: 0; padding: 0.6rem 1.25rem; border-top: 1px solid var(--line); color: var(--muted-foreground); font-size: 0.75rem; }
 .search-footer span { display: inline-flex; align-items: center; gap: 0.3rem; }
+.search-footer kbd + kbd { margin-inline-end: 0.15rem; }
 
 #search-ui .pagefind-ui {
   --pagefind-ui-primary: var(--foreground);
   --pagefind-ui-text: var(--foreground);
   --pagefind-ui-background: transparent;
-  --pagefind-ui-border: var(--border);
+  --pagefind-ui-border: var(--line);
   --pagefind-ui-tag: var(--raised);
   --pagefind-ui-border-width: 1px;
   --pagefind-ui-border-radius: var(--radius-control);
   --pagefind-ui-font: inherit;
 }
-/* Pagefind's field, as the site's Input (ui.css). */
-#search-ui .pagefind-ui__search-input { border: 1px solid var(--input); background: var(--card); color: var(--foreground); font-size: 0.95rem; outline: none; transition: border-color 140ms ease, box-shadow 140ms ease; }
-#search-ui .pagefind-ui__search-input:focus-visible { border-color: var(--ring); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 50%, transparent); }
+/* The field is the panel's first row, not a box in a box: the caret says where the typing goes. */
+#search-ui .pagefind-ui__form { position: static; }
+#search-ui .pagefind-ui__form::before { z-index: 3; top: 19px; left: 20px; width: 16px; height: 16px; opacity: 0.55; }
+#search-ui .pagefind-ui__search-input { position: sticky; z-index: 2; top: 0; height: 54px; padding: 0 5rem 0 3rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: var(--popover); color: var(--foreground); font-size: 1rem; font-weight: 400; outline: none; box-shadow: none; }
 #search-ui .pagefind-ui__search-input::placeholder { color: var(--faint); opacity: 1; }
-#search-ui .pagefind-ui__search-clear { background: transparent; color: var(--muted-foreground); }
-#search-ui .pagefind-ui__result { border-top: 1px solid var(--line); }
-#search-ui .pagefind-ui__result-link { color: var(--foreground); font-weight: 560; }
-#search-ui .pagefind-ui__result-excerpt { color: var(--muted-foreground); font-size: 0.85rem; }
-#search-ui mark { border-radius: 3px; background: color-mix(in srgb, var(--citrus) 22%, transparent); color: var(--foreground); }
+#search-ui .pagefind-ui__search-clear { z-index: 3; top: 13px; right: 14px; height: 28px; padding: 0 0.6rem; border-radius: 999px; background: transparent; color: var(--muted-foreground); font-size: 0.75rem; }
+#search-ui .pagefind-ui__search-clear:is(:hover, :focus-visible) { background: var(--nav-active); color: var(--foreground); outline: none; }
+#search-ui .pagefind-ui__drawer { padding: 0 0.5rem 0.5rem; }
+#search-ui .pagefind-ui__results-area { margin-top: 0; }
+#search-ui .pagefind-ui__message { height: auto; padding: 0.8rem 0.75rem 0.4rem; color: var(--muted-foreground); font-size: 0.75rem; font-weight: 400; }
+#search-ui .pagefind-ui__result { padding: 0.35rem 0; border: 0; }
+#search-ui .pagefind-ui__result-inner { width: 100%; margin: 0; }
+#search-ui .pagefind-ui__result-title { width: 100%; font-size: 0.9rem; font-weight: 550; }
+#search-ui .pagefind-ui__result-link { display: block; padding: 0.4rem 0.75rem; border-radius: 10px; color: var(--foreground); font-weight: 550; }
+#search-ui .pagefind-ui__result-link:is(:hover, :focus-visible) { background: var(--nav-active); outline: none; text-decoration: none; }
+#search-ui .pagefind-ui__result-nested { width: 100%; padding: 0 0 0 0.9rem; }
+#search-ui .pagefind-ui__result-nested .pagefind-ui__result-link { font-size: 0.82rem; font-weight: 450; }
+#search-ui .pagefind-ui__result-nested .pagefind-ui__result-link::before { content: none; }
+#search-ui .pagefind-ui__result-excerpt { min-width: 0; margin: 0; padding: 0 0.75rem 0.3rem; color: var(--muted-foreground); font-size: 0.8125rem; line-height: 1.5; }
+#search-ui .pagefind-ui__button { height: 36px; margin-top: 0.5rem; border: 0; border-radius: 10px; background: var(--nav-active); font-size: 0.8125rem; font-weight: 500; }
+@media (max-width: 640px) {
+  #search-modal[open] { margin-top: 0.75rem; width: calc(100% - 1.5rem); }
+  .search-start a { grid-template-columns: minmax(0, 1fr); gap: 0.1rem; }
+  /* The keys are a keyboard's. */
+  .search-footer { display: none; }
+}
+#search-ui mark { background: none; color: var(--foreground); font-weight: 600; }
 
 /* ====================================================================
    Docs shell: sidebar · article · on this page
@@ -1413,6 +1437,7 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) { align-self: stretch; display: flex; gap: 16px; height: auto !important; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { position: relative; height: auto; min-width: 0; padding: 0 2px !important; border: 0 !important; border-radius: 0 !important; background: none !important; box-shadow: none !important; color: var(--muted-foreground); font-size: 13px; transition: color 120ms; }
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]):is(:hover, :focus-visible, [aria-selected="true"], [aria-pressed="true"], [data-state="on"]) { color: var(--foreground); }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"])::before { display: none !important; }
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"])::before { display: none; }
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"])::after { content: ""; position: absolute; inset: auto 0 0; width: auto; height: 2px; border-radius: 2px 2px 0 0; background: var(--foreground); opacity: 0; transition: opacity 120ms; }
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]):is([aria-selected="true"], [aria-pressed="true"], [data-state="on"])::after { opacity: 1; }

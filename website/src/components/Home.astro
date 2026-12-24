@@ -93,13 +93,10 @@ const surfaces = [
         </div>
       </div>
       <div class="h-room"></div>
-      <!-- The arches' legend: naming a platform lights its arch. -->
-      <ul class="h-ground h-os" aria-label={copy.platforms}>
-        {surfaces.slice(0, 6).map((p) => <li><button type="button" data-stack={`${p.views}, ${p.text}, ${p.needs}`}>{p.name}<small aria-hidden="true">{p.kit ?? p.views}</small></button></li>)}
-      </ul>
-      <!-- Not systems of their own: a terminal, and an app drawn by GPUI. -->
-      <ul class="h-ground h-also h-os" aria-label={copy.platforms}>
-        {surfaces.slice(6).map((p) => <li><button type="button" data-stack={`${p.views}, ${p.text}, ${p.needs}`}>{p.name}<small aria-hidden="true">{p.kit}</small></button></li>)}
+      <!-- The arches' legend: naming a platform lights its arch. The last two are not systems of their own, a
+           terminal and an app drawn by GPUI, so they stand apart, a size smaller. -->
+      <ul class="h-os" aria-label={copy.platforms}>
+        {surfaces.map((p, i) => <li class:list={{ also: i > 5 }}><button type="button" data-stack={`${p.views}, ${p.text}, ${p.needs}`}>{p.name}<small aria-hidden="true">{p.kit ?? p.views}</small></button></li>)}
       </ul>
       <p id="hero-read" aria-live="polite">{copy.idle}</p>
     </div>
