@@ -6500,6 +6500,7 @@ impl Mounter {
                 // over the selection's handles); it stays able to become
                 // the first responder and take typed text.
                 if let Native::Input(input) = &s.native {
+                    input.set_accessibility_help(&props.accessibility);
                     input.set_accessibility_value(mtm, props.accessibility.value.as_ref());
                 }
                 if matches!(s.native, Native::Input(_)) {
@@ -9334,6 +9335,170 @@ mod tests {
         // A backward selection, as a range.
         assert_eq!(selected(&fresh_view), NSRange::new(3, 4));
         assert!(responder(&fresh_view).is_some());
+
+        drop(mounter);
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+    }
+
+    /// VoiceOver reads an input's description, hint and `invalid` state
+    /// after its name and value (`accessibilityHint`), in the language the
+    /// app's text shows in; none of it goes in the value.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn an_input_answers_accessibility_with_its_description_hint_and_invalid() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{InputConfig, MountBatch, ViewProps, prelude::*};
+        use objc2::msg_send;
+        use objc2_foundation::NSString;
+        use objc2_ui_kit::UITextView;
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: as in the tests above, all on this thread, no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+
+        let props = |id, description: Option<&str>, hint: Option<&str>, invalid| {
+            let mut props = ViewProps::default();
+            props.accessibility.description = description.map(Into::into);
+            props.accessibility.hint = hint.map(Into::into);
+            props.accessibility.state.invalid = invalid;
+            MountItem::ViewProps {
+                id,
+                props: Box::new(props),
+            }
+        };
+        // The hint VoiceOver reads, the (empty) value staying free of it.
+        let read = |mounter: &Mounter, id| -> Option<String> {
+            let Some(super::Slot {
+                native: Native::Input(input),
+                ..
+            }) = mounter.slot(id)
+            else {
+                panic!("expected Native::Input");
+            };
+            let view = input.editor_view();
+            // SAFETY: UIAccessibility's getter.
+            let value: Option<Retained<NSString>> = unsafe { msg_send![view, accessibilityValue] };
+            assert_eq!(value.map(|s| s.to_string()).unwrap_or_default(), "");
+            // SAFETY: UIAccessibility's getter.
+            let hint: Option<Retained<NSString>> = unsafe { msg_send![view, accessibilityHint] };
+            hint.map(|s| s.to_string())
+        };
+
+        for (id, multiline) in [(10, false), (11, true)] {
+            let mut config = InputConfig::default();
+            config.multiline = multiline;
+            // The props come before the configuration, which swaps the
+            // single-line field for a text view: they carry over to it.
+            mounter.apply(MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    props(id, Some("Enter an email."), Some("Work address"), true),
+                    MountItem::Input {
+                        id,
+                        config: Box::new(config.clone()),
+                    },
+                ],
+            });
+            let Some(super::Slot {
+                native: Native::Input(input),
+                ..
+            }) = mounter.slot(id)
+            else {
+                panic!("expected Native::Input");
+            };
+            assert_eq!(
+                input.editor_view().downcast_ref::<UITextView>().is_some(),
+                multiline
+            );
+
+            assert_eq!(
+                read(&mounter, id).as_deref(),
+                Some("invalid data. Enter an email. Work address")
+            );
+
+            // Read as VoiceOver asks: the words follow the app's language.
+            mounter
+                .target
+                .set_text_locale(nsh_core::platform::Locale::parse("zh-Hans").unwrap());
+            assert_eq!(
+                read(&mounter, id).as_deref(),
+                Some("数据无效. Enter an email. Work address")
+            );
+            mounter
+                .target
+                .set_text_locale(nsh_core::platform::Locale::parse("en").unwrap());
+
+            // The other kind of editor takes the hint over, both ways.
+            config.multiline = !multiline;
+            mounter.apply(MountBatch {
+                items: vec![MountItem::Input {
+                    id,
+                    config: Box::new(config),
+                }],
+            });
+            let Some(super::Slot {
+                native: Native::Input(input),
+                ..
+            }) = mounter.slot(id)
+            else {
+                panic!("expected Native::Input");
+            };
+            assert_eq!(
+                input.editor_view().downcast_ref::<UITextView>().is_some(),
+                !multiline
+            );
+            assert_eq!(
+                read(&mounter, id).as_deref(),
+                Some("invalid data. Enter an email. Work address")
+            );
+
+            mounter.apply(MountBatch {
+                items: vec![props(id, None, Some("Work address"), false)],
+            });
+            assert_eq!(read(&mounter, id).as_deref(), Some("Work address"));
+            mounter.apply(MountBatch {
+                items: vec![props(id, None, None, false)],
+            });
+            assert_eq!(read(&mounter, id), None);
+        }
 
         drop(mounter);
         drop(engine);
