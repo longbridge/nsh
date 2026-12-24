@@ -91,7 +91,10 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   panel (its own app windows stay top-level windows of their own, and backdrop views inside it show no blur: a nested
   tree has no window composition slots to move between); its window remains for focus, IME, UIA and input, and
   its `WM_NCHITTEST` returns `HTTRANSPARENT` where host content drawn after the component covers the point.
-  A plain Win32 host's child keeps the HWND swap chain and opaque background it always had.
+  A plain Win32 host's child keeps the HWND swap chain and opaque background it always had. Under a rotated or
+  perspective ancestor the visual matrix carries the transform and the window takes the placement's axis-aligned
+  bounds, so its input rectangle does not follow the rotation; under a non-uniform scale the panel's corner radii
+  (one per corner in `Placement`) follow the x scale.
 - **Backdrop views** (`backdrop.rs`). `windows={{ backdrop: { material: "blur" } }}` (`WindowsBackdrop::default()`) puts the system's
   blur of what is behind a see-through window under one view: a host backdrop brush (`CreateHostBackdropBrush`, with
   `DWMWA_USE_HOSTBACKDROPBRUSH`), a `Windows.UI.Composition` object that cannot join NSH's DirectComposition tree. A
