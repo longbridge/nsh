@@ -1632,6 +1632,28 @@ pub(crate) fn load_icon(
     )
 }
 
+/// Loads a notification's icon, at most `longest` pixels on its longer side,
+/// off the main thread; `done` runs on the main thread with its (first)
+/// frame, before this returns when it is in memory.
+pub(crate) fn load_notification_icon(
+    surface: &Surface,
+    source: &ImageSource,
+    longest: u32,
+    done: impl FnOnce(Result<CFRetained<CGImage>, String>) + 'static,
+) {
+    let side = nsh_core::geometry::Points(longest as f32);
+    let want = Want {
+        size: size(side, side),
+        scale: 1.0,
+        mode: ResizeMode::Contain,
+    };
+    let done = move |icon: Result<MenuIcon, String>| done(icon.map(|i| i.image));
+    // The notification waits for it, not a view: the load runs to its end.
+    if let Some(load) = load_icon(surface, source, want, done) {
+        load.detach();
+    }
+}
+
 /// The first frame of `picture`, loaded from `uri`; an SVG is rasterized
 /// by the shared SVG renderer, so its frame is a bitmap here too.
 fn bitmap(_uri: &str, picture: Picture) -> Result<CanvasBitmap, String> {

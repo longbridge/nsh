@@ -25,6 +25,14 @@
 //! closing them all removes only the marked ones: on iOS the center is the
 //! embedding app's too, and its own notifications stay.
 //!
+//! A notification's icon ([`Notification::icon`]) is an attachment, which
+//! the system shows as a thumbnail; the app's icon stays. The backend's
+//! image pipeline loads it, and it goes to the framework as a PNG file, the
+//! only way the framework takes one: written off the main thread to the
+//! temporary directory, from where the framework moves it to its own store.
+//! The framework refuses a whole notification for an attachment it cannot
+//! read, so a refused one is asked for again without it.
+//!
 //! Buttons ([`Notification::action`]) are a category of the center's, which a
 //! notification names. The center holds one set of categories for the whole
 //! app, read and replaced asynchronously, so a notification with buttons
@@ -45,6 +53,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashSet, VecDeque},
     ffi::CStr,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         OnceLock,
@@ -53,12 +62,13 @@ use std::{
 };
 
 use block2::{DynBlock, RcBlock};
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier};
 use nsh_core::{
-    EventKind, EventPayload, JsonValue, PayloadValue, ROOT_ID,
+    EventKind, EventPayload, ImageSource, JsonValue, PayloadValue, ROOT_ID,
+    canvas::render::ImageFormat,
     notifications::{
         Notification, NotificationAction, NotificationCommand, NotificationEvent,
-        NotificationPermission, NotificationPress,
+        NotificationPermission, NotificationPress, WaitingIcons,
     },
 };
 use nsh_engine::EngineControl;
@@ -69,8 +79,11 @@ use objc2::{
     rc::Retained,
     runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol},
 };
-use objc2_core_foundation::{CFBoolean, CFType};
-use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSNumber, NSSet, NSString};
+use objc2_core_foundation::{CFBoolean, CFRetained, CFType};
+use objc2_core_graphics::CGImage;
+use objc2_foundation::{
+    NSArray, NSBundle, NSDictionary, NSError, NSNumber, NSSet, NSString, NSURL,
+};
 
 /// `UNAuthorizationOptionBadge | Sound | Alert`.
 const AUTHORIZATION: usize = 1 | 2 | 4;
@@ -90,7 +103,19 @@ const CATEGORY: &str = "nsh.actions:";
 /// front.
 const FOREGROUND: usize = 1 << 2;
 
+/// The longest side in pixels the backends load an icon at. The system
+/// shows it at about 40 points, and as wide as the notification once the
+/// user expands it.
+#[doc(hidden)]
+pub const ICON_PIXELS: u32 = 512;
+
+/// Takes a notification's icon once it is loaded, on the main thread.
+#[doc(hidden)]
+pub type IconLoaded = Box<dyn FnOnce(Result<CFRetained<CGImage>, String>)>;
+
 thread_local! {
+    /// The notifications waiting for their icons.
+    static WAITING: RefCell<WaitingIcons> = RefCell::default();
     /// The engine that listens to presses, once the app does.
     static LISTENER: RefCell<Option<EngineControl>> = const { RefCell::new(None) };
     /// Presses before the app listens.
@@ -469,8 +494,13 @@ define_class!(
     }
 );
 
-/// Applies `command`, reporting through `control`. On the main thread.
-pub fn command(control: &EngineControl, command: &NotificationCommand) {
+/// Applies `command`, reporting through `control`; `load_icon` loads a
+/// notification's icon, at most [`ICON_PIXELS`] long. On the main thread.
+pub fn command(
+    control: &EngineControl,
+    command: &NotificationCommand,
+    load_icon: impl FnOnce(&ImageSource, IconLoaded),
+) {
     if !ENABLED.get() {
         match command {
             NotificationCommand::Permission { id, .. } => {
@@ -488,28 +518,38 @@ pub fn command(control: &EngineControl, command: &NotificationCommand) {
             Some(center) => report_permission(&center, control.clone(), *id),
             None => answer_permission(control, *id, NotificationPermission::Unavailable),
         },
+        NotificationCommand::Show { id, .. } if center().is_none() => {
+            answer_shown(control, *id, false);
+        }
         NotificationCommand::Show { id, notification } => {
-            let (control, id, notification) = (control.clone(), *id, notification.clone());
-            in_order(move || {
-                let Some(center) = center() else {
-                    return answer_shown(&control, id, false);
-                };
-                if notification.actions.is_empty() {
-                    return show(&center, control, id, &notification);
+            let show = Show {
+                control: control.clone(),
+                request: *id,
+                notification: notification.clone(),
+            };
+            match &notification.icon {
+                Some(source) => {
+                    let load = WAITING.with_borrow_mut(|w| w.wait(&notification.id));
+                    load_icon(source, Box::new(move |icon| show.icon_loaded(load, icon)));
                 }
-                let actions = notification.actions.clone();
-                wait_for_buttons(move || show(&center, control, id, &notification));
-                register_buttons(&actions);
-            });
+                None => {
+                    WAITING.with_borrow_mut(|w| w.forget(&notification.id));
+                    show.now(None);
+                }
+            }
         }
         NotificationCommand::Close(id) => {
+            WAITING.with_borrow_mut(|w| w.forget(id));
             let id = id.clone();
             in_order(move || close(&id));
         }
-        NotificationCommand::CloseAll => in_order(|| {
-            let Some(center) = center() else { return };
-            close_all(&center);
-        }),
+        NotificationCommand::CloseAll => {
+            WAITING.with_borrow_mut(WaitingIcons::clear);
+            in_order(|| {
+                let Some(center) = center() else { return };
+                close_all(&center);
+            });
+        }
         NotificationCommand::Listen => {
             install();
             LISTENER.with(|l| *l.borrow_mut() = Some(control.clone()));
@@ -789,16 +829,180 @@ fn report_permission(center: &AnyObject, control: EngineControl, id: u32) {
     let () = unsafe { msg_send![center, getNotificationSettingsWithCompletionHandler: &*done] };
 }
 
-fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Notification) {
+/// A notification to show, and the request it answers.
+#[derive(Clone)]
+struct Show {
+    control: EngineControl,
+    request: u32,
+    notification: Notification,
+}
+
+/// A notification's icon written for the framework.
+#[derive(Clone)]
+struct IconFile {
+    path: PathBuf,
+    /// What it waited as ([`WaitingIcons`]).
+    load: u64,
+}
+
+impl Show {
+    fn answer(&self, shown: bool) {
+        answer_shown(&self.control, self.request, shown);
+    }
+
+    /// Whether `load` still shows it. One the app has shown again or closed
+    /// since is not shown: it counts as shown and replaced.
+    fn still_waits(&self, load: u64) -> bool {
+        let waits = WAITING.with_borrow(|w| w.is_waiting(&self.notification.id, load));
+        if !waits {
+            self.answer(true);
+        }
+        waits
+    }
+
+    /// Its icon arrived, or failed: writes it, off the main thread, and
+    /// shows the notification. On the main thread.
+    fn icon_loaded(self, load: u64, icon: Result<CFRetained<CGImage>, String>) {
+        if !self.still_waits(load) {
+            return;
+        }
+        match icon {
+            Ok(icon) => {
+                let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+                    DispatchQueueGlobalPriority::Default,
+                ));
+                queue.exec_async(move || {
+                    let file = write_icon(&icon, load);
+                    main(move || self.icon_written(load, file));
+                });
+            }
+            Err(e) => self.without_icon(load, &e),
+        }
+    }
+
+    fn icon_written(self, load: u64, file: Result<PathBuf, String>) {
+        match file {
+            Ok(path) if self.still_waits(load) => self.now(Some(IconFile { path, load })),
+            Ok(path) => remove_icon(&path),
+            Err(e) => self.without_icon(load, &e),
+        }
+    }
+
+    /// Shows it without the icon, which failed with `error`.
+    fn without_icon(self, load: u64, error: &str) {
+        if !self.still_waits(load) {
+            return;
+        }
+        let name = &self.notification.id;
+        WAITING.with_borrow_mut(|w| w.forget(name));
+        log::warn!("notifications: {name} shows without its icon: {error}");
+        self.now(None);
+    }
+
+    /// Shows it with `icon`, after the commands before it and once the center
+    /// has its buttons ([`in_order`]). On the main thread.
+    fn now(self, icon: Option<IconFile>) {
+        in_order(move || {
+            let Some(center) = center() else {
+                self.answer(false);
+                return;
+            };
+            if self.notification.actions.is_empty() {
+                return self.add(&center, icon);
+            }
+            let actions = self.notification.actions.clone();
+            wait_for_buttons(move || self.add(&center, icon));
+            register_buttons(&actions);
+        });
+    }
+
+    /// Hands it to the framework, with `icon`.
+    fn add(self, center: &AnyObject, icon: Option<IconFile>) {
+        let notification = self.notification.clone();
+        let file = icon.clone();
+        let done = move |error: Option<String>| {
+            let show = self.clone();
+            let Some(IconFile { path, load }) = file.clone() else {
+                if let Some(error) = &error {
+                    log::warn!("notifications: not shown: {error}");
+                }
+                show.answer(error.is_none());
+                return;
+            };
+            main(move || {
+                // Moved away by the framework, unless it refused it.
+                remove_icon(&path);
+                match error {
+                    Some(error) => show.without_icon(load, &error),
+                    None => {
+                        WAITING.with_borrow_mut(|w| w.take(&show.notification.id, load));
+                        show.answer(true);
+                    }
+                }
+            });
+        };
+        add(center, &notification, icon.as_ref().map(|i| &*i.path), done);
+    }
+}
+
+/// `icon` as a PNG file of its own in the temporary directory.
+fn write_icon(icon: &CGImage, load: u64) -> Result<PathBuf, String> {
+    let png = crate::canvas_image::encode(icon, ImageFormat::Png).map_err(|e| format!("{e:?}"))?;
+    let name = format!("nsh-notification-{}-{load}.png", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
+}
+
+fn remove_icon(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::debug!("notifications: {}: {e}", path.display());
+    }
+}
+
+/// The attachment showing the image file `path`.
+fn attachment(path: &Path) -> Result<Retained<AnyObject>, String> {
+    let class = AnyClass::get(c"UNNotificationAttachment").ok_or("no attachments here")?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    let options: Option<&NSDictionary> = None;
+    // SAFETY: a documented factory method; an empty identifier has the
+    // framework make one.
+    let made: Result<Retained<AnyObject>, Retained<NSError>> = unsafe {
+        msg_send![
+            class,
+            attachmentWithIdentifier: &*NSString::from_str(""),
+            URL: &*url,
+            options: options,
+            error: _
+        ]
+    };
+    made.map_err(|e| e.localizedDescription().to_string())
+}
+
+/// Asks the framework to show `notification` with the image file `icon`;
+/// `done` hears why it did not, on a queue of the framework's.
+fn add(
+    center: &AnyObject,
+    notification: &Notification,
+    icon: Option<&Path>,
+    done: impl Fn(Option<String>) + 'static,
+) {
     install();
     let (Some(content), Some(request), Some(sound)) = (
         AnyClass::get(c"UNMutableNotificationContent"),
         AnyClass::get(c"UNNotificationRequest"),
         AnyClass::get(c"UNNotificationSound"),
     ) else {
-        answer_shown(&control, id, false);
+        done(Some("the framework has no notifications".to_owned()));
         return;
     };
+    let attachment = icon.and_then(|path| {
+        attachment(path)
+            .inspect_err(|e| log::warn!("notifications: the icon is not attached: {e}"))
+            .ok()
+    });
     // SAFETY: documented classes, properties and factory methods; a nil
     // trigger shows the notification now.
     unsafe {
@@ -827,6 +1031,10 @@ fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Noti
             let sound: Retained<AnyObject> = msg_send![sound, defaultSound];
             let () = msg_send![&*content, setSound: &*sound];
         }
+        if let Some(attachment) = attachment {
+            let attachments = NSArray::from_retained_slice(&[attachment]);
+            let () = msg_send![&*content, setAttachments: &*attachments];
+        }
         #[cfg(target_os = "macos")]
         if crate::headless::is_enabled() {
             // Into the notification list, without a banner or a sound.
@@ -850,11 +1058,7 @@ fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Noti
         ];
         let done = RcBlock::new(move |error: *mut NSError| {
             // SAFETY: an error of the call or nil.
-            let error = error.as_ref();
-            if let Some(error) = error {
-                log::warn!("notifications: not shown: {}", error.localizedDescription());
-            }
-            answer_shown(&control, id, error.is_none());
+            done(error.as_ref().map(|e| e.localizedDescription().to_string()));
         });
         let () = msg_send![
             center,
@@ -1054,6 +1258,24 @@ mod tests {
         let dictionary = NSDictionary::<NSString, AnyObject>::from_slices(&keys, values);
         // SAFETY: a dictionary of string keys is a dictionary of objects.
         unsafe { Retained::cast_unchecked(dictionary) }
+    }
+
+    #[test]
+    fn an_icon_is_written_as_a_file_of_its_own() {
+        // SAFETY: the bitmap allocates and owns its buffer.
+        let bitmap = crate::canvas_image::bitmap_context(3, 2).expect("a bitmap");
+        let image = objc2_core_graphics::CGBitmapContextCreateImage(Some(&bitmap)).expect("image");
+        let (first, second) = (
+            write_icon(&image, 1).unwrap(),
+            write_icon(&image, 2).unwrap(),
+        );
+        assert_ne!(first, second);
+        assert!(std::fs::read(&first).unwrap().starts_with(b"\x89PNG"));
+        remove_icon(&first);
+        // The framework may have moved it away.
+        remove_icon(&first);
+        assert!(!first.exists() && second.exists());
+        remove_icon(&second);
     }
 
     #[test]
