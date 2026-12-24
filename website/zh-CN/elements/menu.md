@@ -501,7 +501,7 @@ import { MenuButton } from "nsh/base";
 </MenuButton>
 ```
 
-每次选择都会调用 `onSelect`，你随后设置的 `items` 会立刻显示在打开的菜单里。已打开的子菜单按 `id` 识别，`id` 为空时按 `label` 识别；标签会变时（如「联系人 (2)」），给它一个 `id`。iOS 15、Mac Catalyst 和桌面没有这样的系统菜单，每次选择都会关闭菜单。如果所有平台都需要连续勾选，用 `Menu`，给它的条目设 `closeOnSelect={false}`。
+每次选择都会调用 `onSelect`，你随后设置的 `items` 会立刻显示在打开的菜单里。已打开的子菜单按 `id` 识别，`id` 为空时按 `label` 识别，它外层的分组和子菜单也一样；标签会变时（如「联系人 (2)」），给它一个 `id`。iOS 15、Mac Catalyst 和桌面没有这样的系统菜单，每次选择都会关闭菜单。如果所有平台都需要连续勾选，用 `Menu`，给它的条目设 `closeOnSelect={false}`。
 
 - **iOS 和 Mac Catalyst**：触发器上覆盖一个透明的 `UIButton`，它的 `UIMenu` 是主操作：点按、VoiceOver 激活或硬件键盘都会立即打开菜单，不等待 JS。`icon` 是 SF Symbol；`title` 显示在菜单顶部。菜单从触发器处长出，展开期间触发器隐藏、收起时恢复，与系统按钮一致。VoiceOver 访问的是这个按钮（名称来自 `accessibilityLabel`），而不是它下面的触发器内容。新的 `items` 立即生效，已打开的菜单也会更新。无论菜单在触发器下方还是上方展开，条目都按给出的顺序从上到下排列；iOS 15 上 UIKit 没有固定顺序，向上展开的菜单从下往上排列，第一个条目紧挨触发器。
 - **桌面（macOS、Windows、Linux）**：按下时在指针处以平台的上下文菜单显示这些条目（同 `nsh/desktop` 的 `Menu.popup`），分组之间用分隔线；不显示 `icon`、`title` 和 `destructive`。

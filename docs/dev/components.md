@@ -1329,9 +1329,9 @@ menu's preview), which UIKit hides while the menu is up; the button sets itself 
 element, and an action emits `select` with the app's id, or `selectOpen` when it leaves the menu open (the item's
 `closeOnSelect` false: `UIMenuElementAttributes.keepsMenuPresented`, iOS 16; iOS 15, Catalyst and the desktops close).
 New items change an open menu: on iOS through `updateVisibleMenu`, every menu and action identified by its id (its label
-without one), so an open submenu gets its own new self; on Android by changing the level's rows in place. On Android the same component is
-`MenuButtonComponent.java`: a transparent button whose tap shows a system popup window (`SystemMenus.java`) with rows
-laid out as Material 3's menus, alike under every vendor's theme. On a
+without one), so an open submenu gets its own new self; on Android by changing the level's rows in place. On Android the
+same component is `MenuButtonComponent.java`: a transparent button whose tap shows a system popup window
+(`SystemMenus.java`) with rows laid out as Material 3's menus, alike under every vendor's theme. On a
 desktop OS a press shows the same items with `popup_menu`; on the web the content opens nothing. A `ContextMenu` given
 `items` is the same kind of menu on iOS and Android: the native component `nsh/context-menu` (`system_context_menu.rs`,
 `ContextMenuComponent.java`) shows the system's menu from `MenuButton`'s item data, and `menu.rs` reports it with the

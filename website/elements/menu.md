@@ -600,10 +600,10 @@ user can turn on several checks in a row:
 ```
 
 Each choice reports `onSelect`, and the open menu shows the `items` you set in answer at once. An open submenu is
-recognized in them by its `id`, or by its `label` when the `id` is empty: give it an `id` when its label may change
-(`"People (2)"`). iOS 15, Mac Catalyst and
-the desktops have no such menu: there every choice closes it. When several choices in a row matter on every platform,
-use `Menu` with `closeOnSelect={false}` on its items.
+recognized in them by its `id`, or by its `label` when the `id` is empty, and so is a section or submenu around it:
+give one an `id` when its label may change (`"People (2)"`). iOS 15, Mac Catalyst and the desktops have no such menu:
+there every choice closes it. When several choices in a row matter on every platform, use `Menu` with
+`closeOnSelect={false}` on its items.
 
 - **iOS and Mac Catalyst**: the trigger is covered by a transparent `UIButton` whose `UIMenu` is its primary action:
   a tap, VoiceOver's activation or a hardware keyboard opens it at once, without waiting for JS. `icon` is an SF

@@ -125,13 +125,23 @@ final class SystemMenus {
         return entries;
     }
 
-    /** The {@link Entry#key} of {@code e} under the menu {@code under}, after {@code siblings}: no sibling's. */
+    /**
+     * The {@link Entry#key} of {@code e} under the menu {@code under}, after {@code siblings}: no sibling's. Entries
+     * of one name (sections without id and label) are told apart by which of them each is, not by its place, which
+     * other entries change.
+     */
     private static String key(String under, Entry e, List<Entry> siblings) {
-        String key = under + '\u001f' + (e.id.isEmpty() ? e.label : e.id);
+        String name = name(e);
+        int nth = 0;
         for (Entry sibling : siblings) {
-            if (sibling.key.equals(key)) return key + '\u001f' + siblings.size();
+            if (name(sibling).equals(name)) nth++;
         }
-        return key;
+        String key = under + '\u001f' + name;
+        return nth == 0 ? key : key + '\u001f' + nth;
+    }
+
+    private static String name(Entry e) {
+        return e.id.isEmpty() ? e.label : e.id;
     }
 
     private static String text(Object o) {

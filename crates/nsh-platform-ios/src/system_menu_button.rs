@@ -210,22 +210,30 @@ pub(crate) type Choose = Rc<dyn Fn(Chosen)>;
 /// The identifiers of the elements of `entries` under the menu `under`: the
 /// app's id, else the label, so the same item in new items has the same one
 /// wherever it moved. UIKit then changes an open menu's rows rather than
-/// replacing them, and an open submenu is found again ([`find`]).
+/// replacing them, and an open submenu is found again ([`find`]). Entries of
+/// one name (sections without id and label) are told apart by which of them
+/// each is, not by its place, which other entries change.
 fn identifiers(under: &str, entries: &[Entry]) -> Vec<String> {
-    let mut made: Vec<String> = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let name = if entry.id.is_empty() {
-            &entry.label
-        } else {
-            &entry.id
-        };
-        let mut identifier = format!("{under}\u{1f}{name}");
-        if made.contains(&identifier) {
-            identifier = format!("{identifier}\u{1f}{}", made.len());
-        }
-        made.push(identifier);
-    }
-    made
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|entry| {
+            if entry.id.is_empty() {
+                &*entry.label
+            } else {
+                &*entry.id
+            }
+        })
+        .collect();
+    names
+        .iter()
+        .enumerate()
+        .map(
+            |(i, name)| match names[..i].iter().filter(|other| *other == name).count() {
+                0 => format!("{under}\u{1f}{name}"),
+                nth => format!("{under}\u{1f}{name}\u{1f}{nth}"),
+            },
+        )
+        .collect()
 }
 
 /// The identifier of a whole menu.
@@ -867,10 +875,12 @@ mod tests {
             json!({ "id": "", "label": "People", "items": [{ "id": "ann", "label": "Ann" }] });
         let clear = json!({ "id": "clear", "label": "Clear" });
         let before = identifiers("m", &parse_items(std::slice::from_ref(&people)));
-        let after = identifiers("m", &parse_items(&[clear, people.clone()]));
+        let after = identifiers("m", &parse_items(&[clear.clone(), people.clone()]));
         assert_eq!(before[0], after[1]);
-        let twice = identifiers("m", &parse_items(&[people.clone(), people]));
+        let twice = identifiers("m", &parse_items(&[people.clone(), people.clone()]));
         assert_ne!(twice[0], twice[1]);
+        let after = identifiers("m", &parse_items(&[clear, people.clone(), people]));
+        assert_eq!(twice, after[1..]);
     }
 
     /// Only `closeOnSelect: false` keeps the menu open.
