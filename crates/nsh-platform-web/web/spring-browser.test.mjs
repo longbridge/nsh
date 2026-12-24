@@ -104,6 +104,21 @@ test('a frame sent back on its way keeps the speed of each of its numbers', { sk
   }
 });
 
+test('a frame sent back the way it came takes one curve, one sent elsewhere the speed of each number', { skip: !chromium }, async () => {
+  const keyframes = await film(`${FRAME}
+    const counts = [];
+    const sent = (x, y, w) => () => {
+      move(x, y, w);
+      counts.push(el.getAnimations()[0].effect.getKeyframes().length);
+    };
+    interrupted(() => 0, () => move(300, 40, 200), sent(0, 0, 100));
+    p.apply([['f', 2, 0, 0, 100, 50]]);
+    interrupted(() => 0, () => move(300, 40, 200), sent(300, 0, 100));
+    return counts;`);
+  assert.equal(keyframes[0], 2);
+  assert.ok(keyframes[1] > 40, `${keyframes[1]}`);
+});
+
 test('a frame that keeps its place moves on as it was when another number changes', { skip: !chromium }, async () => {
   const [once, again] = await film(`${FRAME}
     const x = () => el.getBoundingClientRect().left;
