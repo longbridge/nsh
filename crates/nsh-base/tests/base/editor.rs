@@ -2414,6 +2414,28 @@ fn a_press_under_the_text_of_a_min_rows_editor_focuses_it() {
     see(&mut app, "Sel 0:5");
 }
 
+/// A press elsewhere ends what an input method composes where it was typed,
+/// as in a native text field, then puts the caret at the press.
+#[test]
+fn a_press_elsewhere_commits_the_composition_where_it_was_typed() {
+    let mut app = start(props("alpha\ngamma"));
+    app.press_at("text:gamma", point(px(500.0), px(5.0)))
+        .unwrap();
+    see(&mut app, "Sel 1:5");
+    app.compose("id:editor", "ni").unwrap();
+    see(&mut app, &value("alpha\ngamma"));
+    app.press_at("text:alpha", point(px(1.0), px(5.0))).unwrap();
+    see(&mut app, &value("alpha\ngammani"));
+    see(&mut app, "Sel 0:0");
+    app.compose("id:editor", "h").unwrap();
+    // In the line composed in, past what is composed.
+    app.wait(Duration::from_secs(1)).unwrap();
+    app.press_at("text:halpha", point(px(500.0), px(5.0)))
+        .unwrap();
+    see(&mut app, &value("halpha\ngammani"));
+    see(&mut app, "Sel 0:6");
+}
+
 /// A text color as a Rust app types it (`StyleRefinement`), not as
 /// declarations.
 fn typed_color(color: u32) -> nsh_core::element::Style {

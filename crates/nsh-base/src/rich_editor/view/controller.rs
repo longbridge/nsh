@@ -54,8 +54,9 @@ use crate::{
         transform::{Mapping, drop_point},
     },
     sink_text::{
-        SinkEdit, backspace_len, common_prefix, composed_beyond, deleted_text, exact_deletion,
-        is_replacement, replayed_backspaces, sink_edit, utf16_to_byte,
+        COMPOSITION_END_WAIT, HeldPress, SinkEdit, backspace_len, common_prefix, composed_beyond,
+        deleted_text, exact_deletion, is_replacement, replayed_backspaces, sink_edit,
+        utf16_to_byte,
     },
 };
 
@@ -495,6 +496,8 @@ pub(crate) struct Rv {
     pub(crate) composition: Signal<Option<String>>,
     pub(crate) sink_value: Signal<String>,
     sink: Rc<RefCell<Sink>>,
+    /// The press that waits for a composition to end.
+    pub(super) held_press: HeldPress<Rv>,
     /// The state the view's own last transaction left the session in, until
     /// the view takes it (`take_state`): any other state came from outside
     /// the view (the app's `dispatch`), which none of the sink's own
@@ -644,6 +647,7 @@ impl Rv {
             composition: signal(None),
             sink_value: signal(String::new()),
             sink: Rc::default(),
+            held_press: HeldPress::default(),
             own_state: Rc::default(),
             notices: Arc::default(),
             next_composition: Rc::new(Cell::new(1)),
@@ -973,7 +977,9 @@ impl Rv {
                 self.resync_sink();
             }
         }
-        if state.scroll_to_selection() != old.scroll_to_selection() {
+        // The press that ends a composition shows the caret where it lands, not
+        // where the commit leaves it.
+        if state.scroll_to_selection() != old.scroll_to_selection() && !self.held_press.is_held() {
             self.request_scroll(ScrollTarget::Selection);
         }
         if doc_changed {
@@ -2002,6 +2008,37 @@ impl Rv {
         if changed {
             self.cx.emit(RichEditorEvent::CompositionChange(composing));
         }
+        if !composing && let Some(turn) = self.held_press.turn() {
+            // Where the press lands is read in the text's layout: the one
+            // with the commit in it.
+            let rv = self.clone();
+            let content = self.content;
+            self.scroll_owner.run(|| {
+                spawn(async move {
+                    content.measure().await;
+                    rv.held_press.make(&rv, &turn);
+                });
+            });
+        }
+    }
+
+    /// Makes `press` once what an input method composes, if anything, has
+    /// ended where it was typed ([`HeldPress`]).
+    pub(super) fn after_composition(&self, press: impl FnOnce(&Self) + 'static) {
+        if !(self.sink.borrow().composing || self.held_press.is_held()) {
+            return press(self);
+        }
+        let turn = self.held_press.hold(press);
+        let rv = self.clone();
+        self.scroll_owner.run(|| {
+            drop(set_timeout(COMPOSITION_END_WAIT, move || {
+                rv.held_press.make(&rv, &turn);
+            }));
+        });
+        // Now, not with the press: a browser's touch closes the keyboard
+        // unless the press that starts it focuses the field.
+        self.focus();
+        self.input.commit_composition();
     }
 
     /// Draws the composition at the caret: what of it the document does not
@@ -3042,8 +3079,19 @@ impl Rv {
 
     // Presses.
 
-    /// A press at `at` in the content box.
+    /// A press at `at` in the content box, made once what an input method
+    /// composes has ended ([`Self::after_composition`]).
     pub(crate) fn press(
+        &self,
+        at: Point<Points>,
+        page: Point<Points>,
+        modifiers: Modifiers,
+        clicks: u32,
+    ) {
+        self.after_composition(move |rv| rv.press_now(at, page, modifiers, clicks));
+    }
+
+    pub(super) fn press_now(
         &self,
         at: Point<Points>,
         page: Point<Points>,
@@ -3498,6 +3546,9 @@ impl Rv {
 
     /// The pointer dragged to `page` (root): the selection extends there.
     pub(crate) fn drag_to(&self, page: Point<Points>) {
+        if self.held_press.is_held() {
+            return;
+        }
         if self.table_dragging() {
             return self.table_drag_to(page);
         }
@@ -3700,6 +3751,9 @@ impl Rv {
     /// The press ended: a drag that moves the selection drops it where
     /// the drop cursor is, or selects as a press when it never moved.
     pub(crate) fn release(&self) {
+        if self.held_press.let_go(Self::release) {
+            return;
+        }
         if self.table_dragging() {
             return self.table_release();
         }
@@ -3904,6 +3958,7 @@ impl Rv {
             RichEditorEvent::Blur
         });
         if !focused {
+            self.held_press.forget();
             self.drag.borrow_mut().take();
             self.drop_at.set(None);
             self.close_edit_menu();
