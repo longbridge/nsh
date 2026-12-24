@@ -2213,11 +2213,11 @@
 		function make(sourced, source, fetcher, options, tracked) {
 			if (typeof fetcher !== "function") throw new TypeError("resource: the fetcher is not a function");
 			const initial = options != null && "initialValue" in Object(options);
-			const id = invoke(800, [initial]);
+			const handle = { id: invoke(800, [initial]) };
+			finalizers.register(handle, handle.id);
 			const value = reactive.signal(initial ? options.initialValue : void 0);
 			const error = reactive.signal(void 0), state = reactive.signal(initial ? "ready" : "unresolved"), trigger = reactive.signal(0);
 			const read = () => value();
-			finalizers.register(read, id);
 			let refetching = false;
 			let controller;
 			let release = initial ? void 0 : reactive.holdLoading?.();
@@ -2229,7 +2229,7 @@
 			if (release) reactive.cleanup(letGo);
 			const settle = (run, ok, result) => {
 				if (!live()) return;
-				const next = invoke(ok ? 804 : 805, [id, run]);
+				const next = invoke(ok ? 804 : 805, [handle.id, run]);
 				if (next === void 0) return;
 				controller = void 0;
 				reactive.batch(() => {
@@ -2249,7 +2249,7 @@
 					trigger.update((n) => n + 1);
 				},
 				mutate(next) {
-					const status = invoke(806, [id]);
+					const status = invoke(806, [handle.id]);
 					reactive.batch(() => {
 						value.set(next);
 						error.set(void 0);
@@ -2264,18 +2264,18 @@
 				trigger();
 				const key = sourced ? typeof sourceKey === "function" ? sourceKey() : sourceKey : void 0;
 				reactive.cleanup(() => {
-					invoke(803, [id]);
+					invoke(803, [handle.id]);
 					controller?.abort();
 				});
 				const begin = reactive.untracked(() => {
 					const refreshing = refetching;
 					refetching = false;
 					if (sourced && (key === void 0 || key === null || key === false)) {
-						state.set(invoke(802, [id]));
+						state.set(invoke(802, [handle.id]));
 						letGo();
 						return;
 					}
-					const [run, status] = invoke(801, [id]);
+					const [run, status] = invoke(801, [handle.id]);
 					controller = new AbortController();
 					state.set(status);
 					return {

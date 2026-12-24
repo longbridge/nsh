@@ -1524,6 +1524,10 @@ Things that were found the hard way. Read the section of the area you change bef
   covers namespace imports without relying on multiple import maps. Regenerate `bootstrap.js` with the command
   in `docs/dev/web.md`; a module-mode minifier removes its strict directive, so the publisher restores the
   directive before loading the result as a classic script.
+- **Bundling drops a statement that only keeps an object alive**: `resource.js` held its accessor with `void read`,
+  which neither `bootstrap.js` nor a published app has, so a collection released a resource still in use and its next
+  cleanup threw `released resource`. Register for finalization an object the code reads anyway, and test lifetimes on
+  the generated `bootstrap.js` (`resource.test.mjs`).
 - **WebKit does not hand a `<link rel=preload as=fetch>` still in flight to the `fetch` of the same URL**: the
   `fetch` downloads the file again, and only once the preload has finished does it come from the HTTP cache (iOS 26.5
   Safari: the wasm twice in 4 of 11 cold loads on Wi-Fi, each time the runtime asked before the preload was done;
