@@ -376,7 +376,9 @@ ground it was made on, inside its tile or its stage.
 - Until the demo has drawn its first frame, shaders included, a still covers
   it, sharp and whole, then fades out in 180ms (at once with reduced motion).
   In the phone frame it is the demo's own first screen; elsewhere the tile's
-  still. Without JavaScript it stays.
+  still, or, where the tile shows the demo at another size, one of its two
+  openings, for a wide stage and for a tall one: nothing changes its size or
+  place as the demo appears. Without JavaScript it stays.
 
 ## Motion
 

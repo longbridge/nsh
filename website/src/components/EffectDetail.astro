@@ -26,8 +26,12 @@ const more = moreEffects(effect, effects);
 const player = `${BASE}play/index.html?theme=dark#${effect.demo}`;
 const framed = effect.stage === 'phone';
 const staged = framed ? player.replace('?', '?idiom=phone&') : player;
-// A phone's still is the demo's own screen; any other is the tile's, whole.
-const still = (framed && effect.media.stage) || effect.media.poster;
+// The demo's own opening, where the catalog has it, falls on what the demo then
+// draws; the tile's picture is shown whole.
+const { poster, stage: opening, tall } = effect.media;
+const still = opening ?? poster;
+// Lazy, for the browser then loads only the one of the two it shows.
+const stills = opening && tall && !framed ? [opening, tall] : [];
 const markdown = url(`effects/${effect.id}.md`);
 const code = await sourceParts(effectSource(effect.id) ?? '');
 const arrow = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
@@ -57,7 +61,13 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   <div class="effect__stage" data-stage={effect.stage}>
     {hasPlayer()
       ? <div class="effect__device"><iframe src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
-          {still && <div class="effect__still"><img src={mediaHref(still)} alt="" fetchpriority="high" draggable="false" /></div>}
+          {still && (
+            <div class="effect__still">
+              {stills.length > 0
+                ? stills.map((src) => <img class="effect__opening" src={mediaHref(src)} alt="" loading="lazy" fetchpriority="high" draggable="false" />)
+                : <img src={mediaHref(still)} alt="" fetchpriority="high" draggable="false" />}
+            </div>
+          )}
         </div>
       : <p>Run it on a simulator or device: <code>nsh run effects/{effect.id}/App.tsx</code></p>}
     {hasPlayer() && effect.shaders && <p class="effect__needs" role="status" data-text="This effect needs WebGL 2 to run." hidden></p>}
@@ -155,6 +165,15 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   /* Over the demo until it has drawn; without JavaScript it stays. */
   .effect__still { position: absolute; inset: 0; overflow: hidden; background: var(--background); pointer-events: none; }
   .effect__still img { display: block; width: 100%; height: 100%; object-fit: contain; }
+  /* Two openings, for a stage wider than high and for one higher than wide:
+     each fills the stage, so its scene has the size the demo gives it there. */
+  .effect__still:has(.effect__opening) { container-type: size; }
+  .effect__still .effect__opening { object-fit: cover; }
+  .effect__still .effect__opening:last-child { display: none; }
+  @container (max-aspect-ratio: 1/1) {
+    .effect__still .effect__opening:first-child { display: none; }
+    .effect__still .effect__opening:last-child { display: block; }
+  }
   .effect__still[data-drawn] { visibility: hidden; opacity: 0; }
   @media (prefers-reduced-motion: no-preference) {
     .effect__still { transition: opacity 180ms ease, visibility 180ms; }

@@ -27,6 +27,7 @@ beforeAll(() => {
   for (const file of ['still.webp', 'loop.mp4', 'stage.webp']) put(`effects/a/${file}`, '');
   put('effects/b/App.tsx', '');
   put('effects/b/effect.json', { ...about, since: '0.12.0' });
+  for (const file of ['stage.webp', 'stage-tall.webp']) put(`effects/b/${file}`, '');
   put('effects/broken/App.tsx', '');
   put('effects/broken/effect.json', '{');
   put('effects/unsaid/App.tsx', '');
@@ -41,7 +42,7 @@ afterAll(() => rmSync(root, { recursive: true }));
 test('the catalog is read in its order, without an effect that cannot be read or lacks what its page needs', () => {
   const [b, a, ...more] = loadEffects(root);
   expect(more).toEqual([]);
-  expect(b).toMatchObject({ id: 'b', demo: 'fx-b', since: '0.12.0', photos: [], media: {} });
+  expect(b).toMatchObject({ id: 'b', demo: 'fx-b', since: '0.12.0', photos: [], media: { stage: 'effects/b/stage.webp', tall: 'effects/b/stage-tall.webp' } });
   expect(a.media).toEqual({ poster: 'effects/a/still.webp', loop: 'effects/a/loop.mp4', stage: 'effects/a/stage.webp' });
   expect(mediaHref(a.media.poster!)).toBe('/effects/a/still.webp');
 });
