@@ -40,7 +40,7 @@ use nsh_core::{
     element::{
         CallbackHandle, ClassDef, ClassInstance, Exception, JsCall, JsClass, JsHost, JsIn, JsKind,
         JsRaw, Member, MemberCall, MemberKind, Posts, PropError, RowField, RustCall, RustOp,
-        SharedString, SyncCall, Thrown, Tracer,
+        SharedString, SyncCall, Thrown, Tracer, TrackedCalls,
     },
 };
 use rquickjs::qjs;
@@ -1729,6 +1729,10 @@ pub(crate) fn host_outside_calls<'a>(cx: Ctx) -> CallHost<'a> {
 /// (a promise's, when it settles) or the message of what it threw; without
 /// a reply, what it throws is reported as uncaught.
 pub(crate) fn run_call(cx: Ctx, mut call: JsCall) {
+    if let Some(tracked) = call.take_tracked() {
+        run_tracked(cx, tracked);
+        return;
+    }
     let callback = call.callback().clone();
     let function = (callback.as_ref() as &dyn Any)
         .downcast_ref::<JsCallback>()
@@ -1822,11 +1826,65 @@ pub(crate) fn run_call(cx: Ctx, mut call: JsCall) {
     }
 }
 
+/// Makes the calls of `tracked` in an effect of the graph, which tells it
+/// when what they read changes, until it is stopped.
+fn run_tracked(cx: Ctx, tracked: TrackedCalls) {
+    if !tracked.wanted() {
+        return;
+    }
+    let tracked = Rc::new(tracked);
+    let calls = tracked.clone();
+    let run = js::closure(cx, Vec::new(), move |cx, _, _| {
+        calls.run(|call| {
+            // An interrupt drops the calls left, as `run_posted` does.
+            if classes(cx).uncatchable.borrow().is_none() {
+                run_call(cx, call);
+            }
+        });
+        Ok(V::undefined())
+    });
+    let Ok(run) = run else {
+        js::report_exception(cx);
+        return;
+    };
+    let effect = crate::reactive::start_effect(cx, run.take());
+    tracked.following(classes(cx).posts.clone(), effect);
+    // What the effects of a write in the function threw.
+    if crate::reactive::finish_listener(cx) {
+        js::report_exception(cx);
+    }
+}
+
+/// Ends the effects nobody follows any more ([`Posts::end_effect`]). An
+/// interrupted cleanup leaves the others to the next turn, as this one has
+/// no time left for them: it is pending when this fails.
+fn end_effects(cx: Ctx) -> R<()> {
+    let posts = &classes(cx).posts;
+    let mut ended = posts.take_ended().into_iter();
+    while let Some(effect) = ended.next() {
+        crate::reactive::stop_effect(cx, effect);
+        // What the cleanups of what the function made threw.
+        if !crate::reactive::finish_listener(cx) {
+            continue;
+        }
+        let e = js::take_exception(cx);
+        // SAFETY: a check of a live value.
+        if unsafe { qjs::JS_IsUncatchableError(e.raw()) } {
+            ended.for_each(|effect| posts.end_effect(effect));
+            return Err(js::throw(cx, e));
+        }
+        js::report(cx, e);
+    }
+    Ok(())
+}
+
 /// Runs the JS calls Rust queued ([`nsh_core::element::Callback::post`],
 /// `call_async`), in order. Those queued meanwhile wait for the next turn.
 /// An uncatchable exception (an interrupt) stops them: it is pending when
-/// this fails, and the calls left are dropped.
+/// this fails, and the calls left are dropped (one of a cleanup before them
+/// leaves them to the next turn).
 pub(crate) fn run_posted(cx: Ctx) -> R<()> {
+    end_effects(cx)?;
     let calls = classes(cx).posts.take_calls();
     for call in calls {
         // The app's conversions (the arguments, the result) run here, with
@@ -1846,7 +1904,7 @@ pub(crate) fn run_posted(cx: Ctx) -> R<()> {
     Ok(())
 }
 
-/// Whether JS calls Rust queued are waiting.
+/// Whether JS calls Rust queued are waiting, or effects to end.
 pub(crate) fn has_posted(cx: Ctx) -> bool {
     classes(cx).posts.has_calls()
 }
@@ -1862,7 +1920,7 @@ pub(crate) mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use nsh_core::{
-        element::{Answer, PropError, Registry},
+        element::{Answer, PropError, Registry, Tracked},
         prelude::*,
     };
 
@@ -2291,6 +2349,9 @@ pub(crate) mod tests {
         static ANSWERS: std::cell::RefCell<Vec<Answer<Result<i64, String>>>> =
             const { std::cell::RefCell::new(Vec::new()) };
         static NOISE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// What `Asker.follow` follows.
+        static FOLLOWED: std::cell::RefCell<Vec<Tracked<i64>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
         static WATCHERS: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -2326,6 +2387,19 @@ pub(crate) mod tests {
             ANSWERS.with(|a| a.borrow_mut().push(answer));
         }
 
+        /// Asks `question` about each of `items` in the next turn, and
+        /// follows what it reads until the test lets go.
+        pub(crate) fn follow(question: Callback<i64, i64>, items: Vec<i64>) {
+            let tracked = question.call_tracked(items);
+            FOLLOWED.with(|f| f.borrow_mut().push(tracked));
+        }
+
+        /// Lets go of the last question followed.
+        pub(crate) fn let_go() {
+            let tracked = FOLLOWED.with(|f| f.borrow_mut().pop());
+            drop(tracked);
+        }
+
         /// Asks for a change in the next turn.
         pub(crate) fn ask_change(question: Callback<(), Change>) {
             drop(question.call_async(()));
@@ -2339,6 +2413,21 @@ pub(crate) mod tests {
         /// Calls `f` at once, and goes on whatever it did.
         pub(crate) fn call_through(f: Callback<(), i64>) -> i64 {
             f.call(()).unwrap_or(-1)
+        }
+    }
+
+    /// Follows a question while it lives.
+    #[class]
+    pub(crate) struct Follower {
+        _followed: Tracked<i64>,
+    }
+
+    #[class]
+    impl Follower {
+        pub(crate) fn new(question: Callback<i64, i64>) -> Self {
+            Self {
+                _followed: question.call_tracked([1]),
+            }
         }
     }
 
@@ -2470,6 +2559,7 @@ pub(crate) mod tests {
             .class::<Token>()
             .class::<Bomb>()
             .class::<Asker>()
+            .class::<Follower>()
             .class::<Noisy>()
             .class::<Watcher>()
             .class::<Shouter>()
@@ -2490,7 +2580,7 @@ pub(crate) mod tests {
     /// with `show(...)`.
     pub(crate) fn run(host: &Host, code: &str) -> Result<Vec<String>, String> {
         host.eval_source(&format!(
-            "import {{ text as show }} from \"nsh:rt\";\nimport {{ Tally, Token, Bomb, Asker, Noisy, Watcher, Shouter, Tools }} from \"test/classes\";\n{code}"
+            "import {{ text as show }} from \"nsh:rt\";\nimport {{ Tally, Token, Bomb, Asker, Follower, Noisy, Watcher, Shouter, Tools }} from \"test/classes\";\n{code}"
         ))
         .map_err(|e| e.message)?;
         let mut ops = Vec::new();
@@ -2884,6 +2974,319 @@ pub(crate) mod tests {
             std::task::Poll::Ready(Err("the JS function was not called (JS stopped)".to_owned()))
         );
         Tally::forget();
+    }
+
+    /// What `future` gives now, if it is ready.
+    fn now<T>(future: impl std::future::Future<Output = T>) -> Option<T> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(future).poll(&mut cx) {
+            std::task::Poll::Ready(v) => Some(v),
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    fn followed() -> Tracked<i64> {
+        FOLLOWED.with(|f| f.borrow_mut().pop().expect("a followed question"))
+    }
+
+    /// The nodes of the host's reactive graph.
+    fn nodes(host: &Host) -> usize {
+        // SAFETY: a short borrow of the graph of a live context.
+        host.with_raw(|cx| unsafe { crate::reactive::graph(cx) }.slots().0)
+    }
+
+    const FOLLOWS: &str = r#"
+        import { computed, signal } from "nsh";
+        globalThis.by = signal(1);
+        globalThis.high = signal(0);
+        globalThis.made = 0;
+        const over = computed(() => high() > 10);
+    "#;
+
+    #[test]
+    fn tracked_calls_say_once_when_what_they_read_changes() {
+        let host = host();
+        run(
+            &host,
+            &format!(
+                "{FOLLOWS} Asker.follow(n => {{ made++; return over() ? 0 : n * by(); }}, [1, 2]);"
+            ),
+        )
+        .unwrap();
+        host.run_posted_without_core();
+        let mut tracked = followed();
+        assert_eq!(now(tracked.results()), Some(vec![Ok(1), Ok(2)]));
+        // The same value, a memo's too, changes nothing.
+        run(&host, "by.set(1); high.set(3);").unwrap();
+        assert_eq!(now(tracked.changed()), None);
+        run(&host, "by.set(4); by.set(5);").unwrap();
+        assert_eq!(now(tracked.changed()), Some(()));
+        run(&host, "high.set(11);").unwrap();
+        assert_eq!(now(tracked.changed()), None, "said once");
+        // Asking again is the caller's.
+        assert_eq!(run(&host, "show(String(made));").unwrap(), ["2"]);
+    }
+
+    #[test]
+    fn dropping_tracked_calls_stops_following() {
+        let host = host();
+        run(&host, FOLLOWS).unwrap();
+        let before = nodes(&host);
+        let follow = "Asker.follow(n => { made++; return n * by(); }, [1, 2, 3]);";
+        run(&host, follow).unwrap();
+        host.run_posted_without_core();
+        assert_eq!(nodes(&host), before + 1, "one effect for the calls");
+        drop(followed());
+        host.run_posted_without_core();
+        assert_eq!(nodes(&host), before);
+        run(&host, "by.set(2);").unwrap();
+        assert_eq!(run(&host, "show(String(made));").unwrap(), ["3"]);
+        // Dropped before the turn that would make them: none is made.
+        run(&host, follow).unwrap();
+        drop(followed());
+        host.run_posted_without_core();
+        assert_eq!(nodes(&host), before);
+        assert_eq!(run(&host, "show(String(made));").unwrap(), ["3"]);
+    }
+
+    /// What the function makes goes when what it read changes, and when
+    /// nobody follows it any more: in a JS turn, as its cleanups are JS.
+    #[test]
+    fn tracked_calls_own_what_the_function_makes() {
+        let host = host();
+        run(
+            &host,
+            &format!(
+                r#"{FOLLOWS}
+                import {{ cleanup }} from "nsh";
+                globalThis.ran = 0;
+                globalThis.cleaned = 0;
+                globalThis.numbers = n => {{
+                    cleanup(() => {{ cleaned++; if (n === 2) throw new Error("cleanup"); }});
+                    return computed(() => {{ ran++; return n * by(); }})();
+                }};"#
+            ),
+        )
+        .unwrap();
+        let before = nodes(&host);
+        run(&host, "Asker.follow(numbers, [1, 2]);").unwrap();
+        host.run_posted_without_core();
+        assert_eq!(nodes(&host), before + 3);
+        let mut tracked = followed();
+        assert_eq!(now(tracked.results()), Some(vec![Ok(1), Ok(2)]));
+        let counts = "show(`${ran} ${cleaned}`);";
+        let _ = run(&host, "by.set(2);");
+        assert_eq!(now(tracked.changed()), Some(()));
+        assert_eq!(nodes(&host), before + 1);
+        let shown = run(&host, counts).unwrap();
+        assert!(shown[0].ends_with(" 2"), "{shown:?}");
+        drop(tracked);
+
+        run(&host, "ran = cleaned = 0; Asker.follow(numbers, [1, 2]);").unwrap();
+        host.run_posted_without_core();
+        drop(followed());
+        assert_eq!(
+            run(&host, counts).unwrap(),
+            ["2 0"],
+            "not outside a JS turn"
+        );
+        host.run_posted_without_core();
+        assert!(!host.has_exception());
+        assert_eq!(run(&host, counts).unwrap(), ["2 2"]);
+        assert_eq!(nodes(&host), before);
+        run(&host, "by.set(3);").unwrap();
+        assert_eq!(
+            run(&host, counts).unwrap(),
+            ["2 2"],
+            "nothing runs any more"
+        );
+    }
+
+    /// The collector drops an instance that follows: JS runs only after it.
+    #[test]
+    fn tracked_calls_an_instance_keeps_stop_after_it_is_collected() {
+        let host = host();
+        run(&host, FOLLOWS).unwrap();
+        let before = nodes(&host);
+        run(
+            &host,
+            r#"
+            import { cleanup } from "nsh";
+            (() => {
+                const holder = {};
+                // The function keeps what follows it.
+                holder.follower = new Follower(n => {
+                    cleanup(() => made++);
+                    return holder.follower ? n * by() : 0;
+                });
+            })();
+            "#,
+        )
+        .unwrap();
+        host.run_posted_without_core();
+        assert_eq!(nodes(&host), before + 1);
+        host.collect_garbage();
+        assert_eq!(run(&host, "show(String(made));").unwrap(), ["0"]);
+        host.run_posted_without_core();
+        assert_eq!(nodes(&host), before);
+        assert_eq!(run(&host, "show(String(made));").unwrap(), ["1"]);
+        run(&host, "by.set(2);").unwrap();
+    }
+
+    /// Each call answers for itself, on the spot.
+    #[test]
+    fn a_tracked_call_that_throws_leaves_the_others() {
+        let host = host();
+        run(
+            &host,
+            &format!(
+                r#"{FOLLOWS}
+                Asker.follow(n => {{
+                    if (n === 2) throw new Error("no " + by());
+                    return n === 4 ? new Promise(() => {{}}) : n;
+                }}, [1, 2, 3, 4]);"#
+            ),
+        )
+        .unwrap();
+        host.run_posted_without_core();
+        assert!(!host.has_exception());
+        let mut tracked = followed();
+        let results = now(tracked.results()).unwrap();
+        assert_eq!(results[..3], [Ok(1), Err("no 1".to_owned()), Ok(3)]);
+        assert!(results[3].is_err(), "a promise is no number: {results:?}");
+        run(&host, "by.set(2);").unwrap();
+        assert_eq!(now(tracked.changed()), Some(()), "read before it threw");
+    }
+
+    #[test]
+    fn tracked_calls_end_with_the_vm() {
+        let host = host();
+        run(
+            &host,
+            &format!("{FOLLOWS} Asker.follow(n => n * by(), [1]);"),
+        )
+        .unwrap();
+        host.run_posted_without_core();
+        let mut running = followed();
+        run(&host, "Asker.follow(n => n * by(), [1, 2]);").unwrap();
+        host.stop("over a quota".to_owned());
+        host.run_posted_without_core();
+        let stopped = || Err("the JS function was not called (JS stopped)".to_owned());
+        assert_eq!(now(followed().results()), Some(vec![stopped(), stopped()]));
+        drop(host);
+        assert_eq!(now(running.results()), Some(vec![Ok(1)]));
+        assert_eq!(now(running.changed()), None);
+        drop(running);
+    }
+
+    /// A call lets go of what follows it: the ones after are not made, and
+    /// the effect ends as it does later.
+    #[test]
+    fn a_tracked_call_that_is_let_go_as_it_runs_stops_following() {
+        let host = host();
+        run(&host, FOLLOWS).unwrap();
+        let before = nodes(&host);
+        run(
+            &host,
+            "Asker.follow(n => { made++; Asker.letGo(); return n * by(); }, [1, 2]);",
+        )
+        .unwrap();
+        host.run_posted_without_core();
+        assert_eq!(run(&host, "show(String(made));").unwrap(), ["1"]);
+        host.run_posted_without_core();
+        assert_eq!(nodes(&host), before);
+    }
+
+    /// An interrupted call drops the calls after it, not the effects to end.
+    #[test]
+    fn an_interrupted_call_leaves_no_effect_nobody_follows() {
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![registry()],
+            limits: nsh_core::js::Limits {
+                call_budget: std::time::Duration::from_millis(50),
+                ..Default::default()
+            },
+            ..HostOptions::default()
+        })
+        .unwrap();
+        run(&host, FOLLOWS).unwrap();
+        let before = nodes(&host);
+        run(&host, "Asker.follow(n => n * by(), [1]);").unwrap();
+        host.run_posted_without_core();
+        run(&host, "Asker.ask(() => { for (;;) {} });").unwrap();
+        drop(followed());
+        host.run_posted_without_core();
+        assert_eq!(nodes(&host), before);
+    }
+
+    /// A cleanup that throws leaves the turn to the others; one that is
+    /// interrupted has used it up, so they and the calls have the next.
+    #[test]
+    fn an_interrupted_cleanup_leaves_the_rest_to_the_next_turn() {
+        for (fails, now) in [("throw new Error();", "1 1"), ("for (;;) {}", "0 0")] {
+            let host = Host::with_options(HostOptions {
+                ui_sets: vec![registry()],
+                limits: nsh_core::js::Limits {
+                    call_budget: std::time::Duration::from_millis(50),
+                    ..Default::default()
+                },
+                ..HostOptions::default()
+            })
+            .unwrap();
+            run(&host, FOLLOWS).unwrap();
+            let before = nodes(&host);
+            run(
+                &host,
+                &format!(
+                    r#"
+                    import {{ cleanup }} from "nsh";
+                    globalThis.cleaned = globalThis.called = 0;
+                    Asker.follow(n => {{ cleanup(() => {{ {fails} }}); return n * by(); }}, [1]);
+                    Asker.follow(n => {{
+                        // Long enough to be interrupted, were its time up.
+                        cleanup(() => {{ for (let i = 0; i < 50000; i++); cleaned++; }});
+                        return n * by();
+                    }}, [1]);
+                    "#
+                ),
+            )
+            .unwrap();
+            host.run_posted_without_core();
+            let second = followed();
+            drop(followed());
+            drop(second);
+            run(&host, "Asker.ask(() => { called++; return 0; });").unwrap();
+            let counts = "show(`${cleaned} ${called}`);";
+            host.run_posted_without_core();
+            assert_eq!(run(&host, counts).unwrap(), [now], "{fails}");
+            host.run_posted_without_core();
+            assert_eq!(run(&host, counts).unwrap(), ["1 1"], "{fails}");
+            assert_eq!(nodes(&host), before);
+            assert!(!host.has_posted());
+        }
+    }
+
+    /// An interrupted call stops the ones after it.
+    #[test]
+    fn an_interrupted_tracked_call_drops_the_rest() {
+        let host = Host::with_options(HostOptions {
+            ui_sets: vec![registry()],
+            limits: nsh_core::js::Limits {
+                call_budget: std::time::Duration::from_millis(50),
+                ..Default::default()
+            },
+            ..HostOptions::default()
+        })
+        .unwrap();
+        run(
+            &host,
+            &format!("{FOLLOWS} Asker.follow(n => {{ made++; for (;;) {{}} }}, [1, 2]);"),
+        )
+        .unwrap();
+        host.run_posted_without_core();
+        let results = now(followed().results()).unwrap();
+        assert!(results.iter().all(Result::is_err), "{results:?}");
+        assert_eq!(run(&host, "show(String(made));").unwrap(), ["1"]);
     }
 
     #[test]

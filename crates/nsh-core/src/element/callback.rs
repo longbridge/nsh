@@ -15,10 +15,10 @@ use std::{
 };
 
 use super::{
-    JsValue, PropError, TsTypes,
+    JsValue, Posts, PropError, TsTypes,
     class::{Arg, Class, ClassDef, Instance, Ret},
     js::{JsHost, JsIn, JsOwned},
-    task::Answer,
+    task::{Answer, AnswerSlot},
 };
 
 /// A JS function as Rust keeps it (`nsh-js` implements it).
@@ -87,6 +87,8 @@ pub struct JsCall {
     settles: bool,
     /// The reply wants what was thrown whole ([`Exception::thrown`]).
     traced: bool,
+    /// The calls to make in its place ([`Callback::call_tracked`]).
+    tracked: Option<TrackedCalls>,
 }
 
 impl JsCall {
@@ -103,7 +105,14 @@ impl JsCall {
             reply,
             settles,
             traced,
+            tracked: None,
         }
+    }
+
+    /// The calls to make in an effect of JS's reactive graph, in place of
+    /// this one ([`Callback::call_tracked`]).
+    pub fn take_tracked(&mut self) -> Option<TrackedCalls> {
+        self.tracked.take()
     }
 
     /// The function to call.
@@ -161,6 +170,109 @@ impl fmt::Debug for JsCall {
         f.debug_struct("JsCall")
             .field("reply", &self.reply.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+/// The calls of one [`Callback::call_tracked`], as the host makes them:
+/// an effect of JS's reactive graph runs [`TrackedCalls::run`].
+#[doc(hidden)]
+pub struct TrackedCalls {
+    /// Taken by the first run.
+    calls: RefCell<Option<Vec<JsCall>>>,
+    changed: AnswerSlot<()>,
+    follow: Rc<RefCell<Follow>>,
+}
+
+/// Where a [`Callback::call_tracked`] is.
+enum Follow {
+    /// The calls were not all made yet.
+    Queued,
+    /// This effect follows what they read, until it is given back to the
+    /// posts of its VM.
+    Effect(Posts, (u32, u32)),
+    /// The [`Tracked`] is gone.
+    Stopped,
+}
+
+impl TrackedCalls {
+    /// Whether what asked for the calls is still there to hear of them.
+    pub fn wanted(&self) -> bool {
+        !matches!(*self.follow.borrow(), Follow::Stopped)
+    }
+
+    /// A run of the effect: the first makes each call with `call`, tracked,
+    /// while they are wanted; the next one says that what they read
+    /// changed, and reads nothing.
+    pub fn run(&self, call: impl FnMut(JsCall)) {
+        let calls = self.calls.take();
+        match calls {
+            Some(calls) => calls
+                .into_iter()
+                .take_while(|_| self.wanted())
+                .for_each(call),
+            None => self.changed.borrow_mut().deliver(()),
+        }
+    }
+
+    /// `effect` (its id and generation) follows what the calls read:
+    /// [`Posts::end_effect`] gets it as the [`Tracked`] goes, or now when a
+    /// call let go of it.
+    pub fn following(&self, posts: Posts, effect: (u32, u32)) {
+        if self.wanted() {
+            *self.follow.borrow_mut() = Follow::Effect(posts, effect);
+        } else {
+            posts.end_effect(effect);
+        }
+    }
+}
+
+impl fmt::Debug for TrackedCalls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrackedCalls").finish_non_exhaustive()
+    }
+}
+
+/// What [`Callback::call_tracked`] called: the results, and when they are
+/// out of date. Dropping it (the task holding it ends) stops following what
+/// the function read. It does not keep the function.
+#[doc(hidden)]
+#[must_use = "dropping it cancels the calls"]
+pub struct Tracked<R> {
+    results: Vec<Answer<Result<R, String>>>,
+    changed: Answer<()>,
+    follow: Rc<RefCell<Follow>>,
+}
+
+impl<R> Tracked<R> {
+    /// What each call returned, or the message of what it threw, in the
+    /// order of the arguments (once: nothing after).
+    pub async fn results(&mut self) -> Vec<Result<R, String>> {
+        let answers = std::mem::take(&mut self.results);
+        let mut results = Vec::with_capacity(answers.len());
+        for answer in answers {
+            results.push(answer.await);
+        }
+        results
+    }
+
+    /// Waits until a signal or a memo that a call read has another value
+    /// (once).
+    pub async fn changed(&mut self) {
+        (&mut self.changed).await
+    }
+}
+
+impl<R> Drop for Tracked<R> {
+    fn drop(&mut self) {
+        if let Follow::Effect(posts, effect) = self.follow.replace(Follow::Stopped) {
+            posts.end_effect(effect);
+        }
+    }
+}
+
+impl<R> fmt::Debug for Tracked<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tracked").finish_non_exhaustive()
     }
 }
 
@@ -282,8 +394,16 @@ impl<A: CallbackArgs + 'static, R: CallbackRet + 'static> Callback<A, R> {
     /// Calls the function in the next JS turn: its result (a promise it
     /// returns, settled), or the message of what it threw.
     pub fn call_async(&self, args: A) -> Answer<Result<R, String>> {
+        let (answer, call) = self.question(args, true);
+        self.handle.post(call);
+        answer
+    }
+
+    /// A call of the function whose result the answer gets, a promise's
+    /// when it `settles`.
+    fn question(&self, args: A, settles: bool) -> (Answer<Result<R, String>>, JsCall) {
         let (answer, slot) = Answer::new();
-        self.handle.post(JsCall::new(
+        let call = JsCall::new(
             self.handle.clone(),
             args,
             Some(Box::new(move |result| {
@@ -292,10 +412,43 @@ impl<A: CallbackArgs + 'static, R: CallbackRet + 'static> Callback<A, R> {
                     .and_then(|v| R::from_js(v).map_err(|e| e.0));
                 slot.borrow_mut().deliver(value);
             })),
-            true,
+            settles,
             false,
-        ));
-        answer
+        );
+        (answer, call)
+    }
+
+    /// Calls the function with each of `args` in the next JS turn, as one
+    /// effect of JS's reactive graph: [`Tracked::changed`] says when a
+    /// signal or a memo the calls read has another value, once, and the
+    /// caller asks again. What the function makes (a `computed`) is the
+    /// effect's, and goes with it. For a function prop that answers for many
+    /// items and follows what the app reads in it (`Editor`'s
+    /// `lineNumbers`). The function answers on the spot: a promise it
+    /// returns is its result, not what it settles to.
+    #[doc(hidden)]
+    pub fn call_tracked(&self, args: impl IntoIterator<Item = A>) -> Tracked<R> {
+        let calls = args.into_iter().map(|args| self.question(args, false));
+        let (results, calls) = calls.unzip();
+        let (changed, slot) = Answer::new();
+        let follow = Rc::new(RefCell::new(Follow::Queued));
+        self.handle.post(JsCall {
+            callback: self.handle.clone(),
+            args: None,
+            reply: None,
+            settles: false,
+            traced: false,
+            tracked: Some(TrackedCalls {
+                calls: RefCell::new(Some(calls)),
+                changed: slot,
+                follow: follow.clone(),
+            }),
+        });
+        Tracked {
+            results,
+            changed,
+            follow,
+        }
     }
 
     /// [`Callback::call_async`], with what the function threw (or its

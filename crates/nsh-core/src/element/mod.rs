@@ -155,7 +155,7 @@ pub use self::{
     },
     callback::{
         Callback, CallbackArgs, CallbackHandle, CallbackRet, Exception, JsCall, Settles, Trace,
-        Tracer,
+        Tracer, Tracked, TrackedCalls,
     },
     class::{
         Arg, AsyncCall, Class, ClassDef, ClassInstance, ClassRefs, ClassSpec, Instance, Member,

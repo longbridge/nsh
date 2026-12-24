@@ -9,7 +9,7 @@ use nsh_core::{
     Op,
     element::{
         CallbackHandle, ClassDef, ClassInstance, Exception, JsCall, JsHost, JsIn, JsKind,
-        JsPrimitive, JsRaw, Posts, PropError, RustCall, RustOp, System, TaskStart,
+        JsPrimitive, JsRaw, Posts, PropError, RustCall, RustOp, System, TaskStart, TrackedCalls,
     },
     js::host::HostInput,
 };
@@ -211,8 +211,29 @@ impl Bindings {
         self.callbacks.borrow_mut().insert(id, &callback);
         callback
     }
+    /// Ends the effects nobody follows any more, then runs the calls Rust
+    /// posted.
+    pub(super) fn run_posted(&self) {
+        let ended = self.posts.borrow().take_ended();
+        if let Some(runtime) = self.reactive.borrow().upgrade() {
+            for effect in ended {
+                runtime.stop_effect(effect);
+                if let Some(error) = runtime.take_error() {
+                    super::timers::report(Err(error));
+                }
+            }
+        }
+        let calls = self.posts.borrow().take_calls();
+        for call in calls {
+            self.run_call(call);
+        }
+    }
     pub(super) fn run_call(&self, mut call: JsCall) {
         if self.stopped.get() {
+            return;
+        }
+        if let Some(tracked) = call.take_tracked() {
+            self.run_tracked(tracked);
             return;
         }
         let callback = call.callback().value(self);
@@ -238,7 +259,14 @@ impl Bindings {
             callback.call(&Value(0), &args)
         };
         match result {
-            Err(error) => call.reply(Err(Exception::from(error.0))),
+            Err(error) => {
+                if call.wants_reply() && self.frames.borrow().is_empty() {
+                    // The reply has it, and no call from JS is around this
+                    // one: left pending, the next would throw it.
+                    drop(Value(invoke(27, 0, 0, 0, 0.0) as u32));
+                }
+                call.reply(Err(Exception::from(error.0)));
+            }
             Ok(result) if call.settles() => {
                 let id = self.call_id();
                 self.pending.borrow_mut().insert(id, call);
@@ -246,6 +274,32 @@ impl Bindings {
             }
             Ok(result) => call.reply(Ok(JsIn::new(self, raw(result.0)))),
         }
+    }
+    /// Makes the calls of `tracked` in an effect of the graph, which tells
+    /// it when what they read changes, until it is stopped (as nsh-js's).
+    fn run_tracked(&self, tracked: TrackedCalls) {
+        let Some(runtime) = self.reactive.borrow().upgrade() else {
+            return;
+        };
+        if !tracked.wanted() {
+            return;
+        }
+        let tracked = Rc::new(tracked);
+        let (host, calls) = (self.own.clone(), tracked.clone());
+        let run = self.new_function(Box::new(move || {
+            if let Some(host) = host.upgrade() {
+                calls.run(|call| host.run_call(call));
+            }
+        }));
+        let run = match run {
+            Ok(run) => Value(id(run)),
+            Err(error) => return super::timers::report(Err(error)),
+        };
+        let effect = runtime.start_effect(run);
+        if let Some(error) = runtime.take_error() {
+            super::timers::report(Err(error));
+        }
+        tracked.following(self.posts.borrow().clone(), effect);
     }
     /// Runs function `id` (`new_function`'s), released or not.
     pub(super) fn call_function(&self, id: u32) {

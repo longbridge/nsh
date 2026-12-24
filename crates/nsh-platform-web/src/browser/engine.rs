@@ -228,10 +228,7 @@ impl Host for Runtime {
         );
     }
     fn run_posted(&self) {
-        let calls = self.bindings.posts.borrow().take_calls();
-        for call in calls {
-            self.bindings.run_call(call);
-        }
+        self.bindings.run_posted();
     }
     fn has_posted(&self) -> bool {
         self.bindings.posts.borrow().has_calls()

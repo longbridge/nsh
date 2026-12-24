@@ -593,6 +593,13 @@ statics, and `async fn`s (`this: Instance<Self>` first, for a method) members re
   (`RustCall::Post`: the op's place releases it whichever way the op goes), and what those ops post goes before it,
   so posts run in program order. `call_async` settles a
   promise the function returns; once the VM stops, queued and later calls are dropped and their replies say so.
+  These calls are untracked. `call_tracked` (`#[doc(hidden)]`, for `nsh-base`'s `Editor`) makes one for each of a list
+  of arguments in one JS turn, as one render effect of JS's graph. The effect's second run, once a value the calls read
+  changed, says `Tracked::changed`, and the caller asks again. The calls answer on the spot (a promise is not awaited).
+  The effect owns what the function makes, whose cleanups are JS, so dropping the `Tracked` ends it in the next JS turn:
+  `Posts::end_effect`, a list apart from the calls, which an interrupted call takes with it. An interrupted cleanup
+  leaves the effects after it, and the calls, to the next turn. A `Tracked` does not keep the function. Both hosts do
+  this (`run_tracked` in `nsh-js`'s `classes.rs` and in the browser's `bindings.rs`).
   `nsh-js` keeps the functions in a table of the context (freed with it, so callbacks Rust keeps longer do
   nothing). `#[class]` on the struct implements the `unsafe trait Trace` from every field whose type implements it
   (chosen by type, so aliases count); the object's mark hook reports them when it is the instance's only owner, so

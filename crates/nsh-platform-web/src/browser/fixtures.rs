@@ -1,10 +1,11 @@
 //! Actual-Wasm ownership fixtures, excluded from published artifacts.
 use std::cell::RefCell;
 
-use nsh_core::prelude::*;
+use nsh_core::{element::Tracked, prelude::*};
 
 thread_local! {
     static KEPT: RefCell<Vec<Callback<(), i32>>> = const { RefCell::new(Vec::new()) };
+    static FOLLOWED: RefCell<Vec<Tracked<i32>>> = const { RefCell::new(Vec::new()) };
     static LISTENING: RefCell<Vec<(u32, Callback<(), i32>)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -30,6 +31,35 @@ impl CallbackBox {
             .and_then(|callback| callback.call(()).ok())
             .unwrap_or(-1)
     }
+    /// Asks `question` with the next posts, whatever it answers.
+    pub(crate) fn ask(question: Callback<(), i32>) {
+        drop(question.call_async(()));
+    }
+    /// Asks `question` about each of `items` with the next posts
+    /// ([`nsh_browser_test_run_posted`]) and follows what it reads.
+    pub(crate) fn follow(question: Callback<i32, i32>, items: Vec<i32>) {
+        let tracked = question.call_tracked(items);
+        FOLLOWED.with(|f| f.borrow_mut().push(tracked));
+    }
+    /// What the last question followed gave (-1: it threw), none before.
+    pub(crate) fn results() -> Option<Vec<i32>> {
+        FOLLOWED.with(|f| {
+            let mut f = f.borrow_mut();
+            let results = now(f.last_mut()?.results())?;
+            Some(results.into_iter().map(|r| r.unwrap_or(-1)).collect())
+        })
+    }
+    /// Whether what the last question read changed since.
+    pub(crate) fn changed() -> bool {
+        FOLLOWED.with(|f| {
+            let mut f = f.borrow_mut();
+            f.last_mut().is_some_and(|t| now(t.changed()).is_some())
+        })
+    }
+    pub(crate) fn unfollow() {
+        let tracked = FOLLOWED.with(|f| f.borrow_mut().pop());
+        drop(tracked);
+    }
     /// `text` read from the page and given back.
     pub(crate) fn echo(text: String) -> String {
         text
@@ -54,6 +84,42 @@ impl CallbackBox {
     pub(crate) fn listening() -> u32 {
         LISTENING.with(|l| l.borrow().len() as u32)
     }
+}
+
+/// What `future` gives now, if it is ready.
+fn now<T>(future: impl Future<Output = T>) -> Option<T> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match std::pin::pin!(future).poll(&mut cx) {
+        std::task::Poll::Ready(v) => Some(v),
+        std::task::Poll::Pending => None,
+    }
+}
+
+/// The nodes of the running app's reactive graph.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_test_nodes() -> u32 {
+    super::REACTIVE.with(|slot| {
+        let runtime = slot.borrow();
+        runtime.as_ref().map_or(0, |r| r.reactive.nodes() as u32)
+    })
+}
+
+/// Runs the calls Rust posted, as the engine does at a commit round.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_test_run_posted() {
+    let bindings = super::REACTIVE.with(|slot| {
+        let runtime = slot.borrow();
+        runtime.as_ref().map(|r| r.bindings.clone())
+    });
+    let Some(bindings) = bindings else {
+        return;
+    };
+    // The posts' ops go, which releases their places.
+    bindings
+        .ops
+        .borrow_mut()
+        .retain(|op| !matches!(op, nsh_core::Op::Rust(_)));
+    bindings.run_posted();
 }
 
 pub(super) fn registry() -> nsh_core::element::Registry {

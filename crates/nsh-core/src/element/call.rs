@@ -285,6 +285,8 @@ pub struct Posts(Rc<PostsInner>);
 #[derive(Default)]
 struct PostsInner {
     queue: RefCell<VecDeque<Entry>>,
+    /// Effects of JS's graph to end ([`Posts::end_effect`]).
+    ended: RefCell<Vec<(u32, u32)>>,
     next_parked: Cell<u64>,
     /// The core is applying an op JS sent ([`Posts::in_op`]).
     in_op: Cell<u32>,
@@ -424,14 +426,35 @@ impl Posts {
         self.0.closed.set(true);
         let queue = std::mem::take(&mut *self.0.queue.borrow_mut());
         drop(queue);
+        self.0.ended.borrow_mut().clear();
     }
 
-    /// Whether a call can run now.
+    /// Has the host end `effect` of JS's reactive graph (its id and
+    /// generation) in the next JS turn, as its cleanups are JS: what
+    /// followed a [`super::Callback::call_tracked`] is gone, wherever it
+    /// was dropped (a finalizer too). Kept apart from the calls, which an
+    /// interrupted one takes with it.
+    #[doc(hidden)]
+    pub fn end_effect(&self, effect: (u32, u32)) {
+        if !self.0.closed.get() {
+            self.0.ended.borrow_mut().push(effect);
+            self.wake();
+        }
+    }
+
+    /// The effects to end, before the calls run.
+    #[doc(hidden)]
+    pub fn take_ended(&self) -> Vec<(u32, u32)> {
+        self.0.ended.take()
+    }
+
+    /// Whether a call can run now, or an effect is to end.
     pub fn has_calls(&self) -> bool {
-        matches!(
-            self.0.queue.borrow().front(),
-            Some(Entry::Ready(_) | Entry::Parked { released: true, .. })
-        )
+        !self.0.ended.borrow().is_empty()
+            || matches!(
+                self.0.queue.borrow().front(),
+                Some(Entry::Ready(_) | Entry::Parked { released: true, .. })
+            )
     }
 
     /// The calls that can run now, in order: up to the first parked one not
