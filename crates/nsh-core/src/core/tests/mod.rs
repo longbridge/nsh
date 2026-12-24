@@ -1890,6 +1890,8 @@ fn nearest_into_view() -> Op {
 }
 
 /// Components that run once: their views mounted with bindings.
+#[cfg(not(target_arch = "wasm32"))]
+mod videos;
 mod views;
 
 mod rust_desktop;
