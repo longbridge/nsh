@@ -160,6 +160,30 @@ fn rust_exports_module_class_and_callbacks() {
     assert!(seen.contains(&"Copies so far: 1".to_owned()), "{seen:?}");
 }
 
+/// The post-editor example: its app crate's rich editor extensions
+/// (registered by the set's setup, which the core runs) and module, the
+/// post it starts from going out as the HTML it came in as.
+#[test]
+fn post_editor_extensions_from_its_crate() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let mut config = config("post-editor/App.tsx");
+    config.ui_sets = vec![nsh_base::registry(), post_editor_native::registry()];
+    let (_engine, rx) = start_with(config);
+    let sample = concat!(
+        r#"<p>看多 <span type="security-tag" counter_id="ST/US/NVDA" name="NVIDIA" trend="1"></span> "#,
+        r#"<span type="mention" member_id="1001" name="Alice">@Alice</span> 的下一个季度</p>"#
+    );
+    // (The first batch comes after the app and its rich editor's modules
+    // compile: longer than `wait_for`'s pause in a debug build.)
+    let first = rx
+        .recv_timeout(Duration::from_secs(300))
+        .expect("a first batch");
+    let (mut shown, _) = wait_for(&rx, sample);
+    shown.extend(texts(&first));
+    assert!(shown.iter().any(|t| t == sample), "{shown:?}");
+    assert!(shown.contains(&"hashtags: []".to_owned()), "{shown:?}");
+}
+
 /// Answers every request with its URL, on another thread.
 struct EchoNetwork(std::sync::Mutex<Vec<String>>);
 

@@ -37,6 +37,8 @@ tsl-std-zlib = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crate
 nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "plot", "rich-editor", "term"] }
 # The example app crate `examples/rust-exports` imports (`one`).
 rust-exports-native = { path = "../../examples/rust-exports/native" }
+# The example app crate `examples/post-editor` imports (`one`).
+post-editor-native = { path = "../../examples/post-editor/native" }
 # The UI set `examples/extra` imports (`one`).
 nsh-extra = { path = "../nsh-extra", features = ["share", "speech"] }
 env_logger.workspace = true

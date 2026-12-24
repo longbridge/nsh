@@ -497,6 +497,9 @@ fn one() {
             if example.starts_with("rust-exports/") {
                 sets.push(rust_exports_native::registry());
             }
+            if example.starts_with("post-editor/") {
+                sets.push(post_editor_native::registry());
+            }
             if example.starts_with("extra/") {
                 sets.push(nsh_extra::registry());
             }

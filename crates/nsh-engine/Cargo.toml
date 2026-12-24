@@ -103,6 +103,8 @@ crossbeam-channel.workspace = true
 env_logger.workspace = true
 # The app crate of `examples/rust-exports`, for `tests/tsl.rs`.
 rust-exports-native = { path = "../../examples/rust-exports/native" }
+# The app crate of `examples/post-editor`, for `tests/tsl.rs`.
+post-editor-native = { path = "../../examples/post-editor/native" }
 # A WebSocket server for `tests/engine/websocket.rs`.
 tokio-tungstenite.workspace = true
 
