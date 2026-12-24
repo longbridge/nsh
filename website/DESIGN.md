@@ -107,7 +107,8 @@ The values below are the dark theme's.
   theme are Allsum's code palette, the one TextView highlights with:
   keywords violet (citrus-green on dark), strings green, numbers amber, functions and types blue,
   properties gold, built-ins teal, comments faint italic. Tables are clean cards (a faint header tint, 13px muted
-  labels, row hairlines). Inline code is a light-touch chip.
+  labels, row hairlines); a reference table (four columns or more) keeps its
+  first column in place while the others scroll. Inline code is a light-touch chip.
 - **A touch of liquid glass**, on floating and layered surfaces only: the nav
   bar, the search panel, menus, segmented controls (a glassy track, the
   selected item a lit glass pill), the copy buttons and badges get a
