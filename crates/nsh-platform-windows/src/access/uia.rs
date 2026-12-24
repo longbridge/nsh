@@ -1660,7 +1660,7 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
         } else if !crate::keyboard::focus_control(&t.surface, &t.view) {
             // A stop of the keyboard takes the focus as Tab gives it; the
             // others keep UI Automation's focus alone.
-            super::focus(&t.surface, &t.view);
+            super::focus(&t.surface, &t.view, super::FocusedBy::Client);
         }
         Ok(())
     }
@@ -4188,7 +4188,7 @@ mod tests {
         // then focus text input field7 in window 7. Window 7's focus change
         // must neither erase window 8's explicit accessibility focus nor
         // shadow it in root8.GetFocus().
-        crate::access::focus(surface, &heading8);
+        crate::access::focus(surface, &heading8, crate::access::FocusedBy::Client);
         crate::text_input::focus(&field7);
 
         let automation_id = |frag: IRawElementProviderFragment| -> String {
@@ -5046,7 +5046,7 @@ mod tests {
         let menu_item = surface.view(43).unwrap();
         menu_item.state_mut().frame = crate::geom::rect(0.0, 0.0, 120.0, 48.0);
         crate::popup::sync(&surface);
-        crate::access::focus(&surface, &menu_item);
+        crate::access::focus(&surface, &menu_item, crate::access::FocusedBy::App);
 
         let popup_root_frag: IRawElementProviderFragment = Root {
             key: surface.key(),
@@ -5764,6 +5764,13 @@ mod tests {
             assert_eq!(focused(), is(&button_at));
         }
         input.state_mut().props.accessibility.active_descendant = None;
+        assert!(crate::keyboard::focus_control(&surface, &button));
+
+        // What the app put it on stays through keys: the current row of a tree
+        // that keeps the keyboard.
+        crate::access::focus(&surface, &heading, crate::access::FocusedBy::App);
+        press(VK_F9.0);
+        assert_eq!(focused(), is(&heading_at));
         assert!(crate::keyboard::focus_control(&surface, &button));
 
         // 4. A disabled element refuses the focus.
