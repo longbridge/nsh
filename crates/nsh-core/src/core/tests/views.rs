@@ -638,7 +638,7 @@ fn what_can_be_told_apart_from_a_plain_page_is_released_at_once() {
                 .iter()
                 .find(|n| n.1.events.contains(EventKind::Blur));
             let row = row.expect("the row that hears a blur").1.id;
-            c.component_event(row, EventKind::Focus, &EventPayload::None);
+            c.set_states(row, crate::tailwind::state::FOCUSED);
             c.commit();
         }
         let (removed, deleted, left) = flip_page(&mut c, host);
