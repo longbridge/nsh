@@ -192,7 +192,6 @@
     const point = (name) => {
       clearTimeout(leaving);
       if (name === shown) return;
-      // between two parts, or on a line of neither, the last one stays for a moment
       if (!name) { leaving = setTimeout(() => { shown = undefined; code.classList.remove("lit"); pieces.forEach((piece) => piece.classList.remove("f-away")); }, 220); return; }
       const rows = [...code.querySelectorAll(`[data-part="${name}"]`)], first = rows[0], final = rows.at(-1);
       // the band comes up where it is needed, and slides only when it is there already
@@ -203,7 +202,8 @@
       for (const piece of pieces) piece.classList.toggle("f-away", piece.dataset.part !== name);
     };
     const part = (e) => e.target.closest("[data-part]")?.dataset.part;
-    same.addEventListener("pointerover", (e) => point(part(e)));
+    // between two parts the last one stays, so nothing flickers on the way; only leaving the card lets go
+    same.addEventListener("pointerover", (e) => point(part(e) ?? shown));
     same.addEventListener("pointerleave", () => point());
     same.addEventListener("focusin", (e) => { if (e.target.matches(":focus-visible")) point(part(e)); });
     same.addEventListener("focusout", () => point());
