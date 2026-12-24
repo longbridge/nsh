@@ -869,7 +869,8 @@ pub(crate) fn sync_visibility(surface: &Surface) {
         let may_have_swap = w.painting.get()
             || w.retry_armed.get()
             || w.swap.try_borrow().map_or(true, |s| s.is_some());
-        if !paintable && may_have_swap {
+        let has_composed = !w.closed.get() && w.composed.try_borrow().is_ok_and(|c| !c.is_empty());
+        if !paintable && (may_have_swap || has_composed) {
             to_release.push(w.clone());
         } else if paintable && !may_have_swap {
             to_invalidate.push(w.clone());
@@ -898,10 +899,23 @@ fn release_surface(window: &AppWindow) {
     };
     swap.take();
     drop(swap);
+    let web = window.web.borrow().upgrade();
+    // Notify composed items (native components, web views) that they are no
+    // longer placed while the secondary window is hidden or minimized.
+    // Closing a window does not call `placed(None)` (`NativeComponent::placed`).
+    if !window.closed.get() {
+        crate::surface::composed_placed(
+            window.hwnd,
+            &window.composed,
+            web.as_deref(),
+            Vec::new(),
+            &[],
+        );
+    }
     if let Some(c) = window.composition.as_ref() {
         c.release_surfaces();
     }
-    if let Some(web) = window.web.borrow().upgrade() {
+    if let Some(web) = web {
         web.release_surfaces();
     }
     crate::surface::cancel_retry(window.hwnd, &window.retry_count, &window.retry_armed);
@@ -4652,5 +4666,96 @@ pub(crate) mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn release_surface_unplaces_composed_items_on_app_window() {
+        struct ComposedProbe {
+            calls: Rc<RefCell<Vec<(HWND, bool)>>>,
+        }
+        impl crate::view::Hosted for ComposedProbe {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn compose_at_in(&self, owner: HWND, at: Option<&crate::compose::Placement>) -> bool {
+                self.calls.borrow_mut().push((owner, at.is_some()));
+                false
+            }
+        }
+        struct Cleanup<'a>(&'a Surface, HWND);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                close_all(self.0);
+                // SAFETY: destroying the test app host window.
+                let _ = unsafe { DestroyWindow(self.1) };
+            }
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _cleanup = Cleanup(surface, app.hwnd());
+        let sec_hwnd = open_test_window(surface, 98, None);
+        let sec = get(surface, 98).expect("test app window");
+        sec.show_state.set(ShowState::Opened);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        sec.composed.borrow_mut().push(Rc::new(ComposedProbe {
+            calls: calls.clone(),
+        }));
+
+        // Even without a resident swap chain, hiding an opened app window
+        // unplaces its composed items once.
+        sync_visibility(surface);
+        assert_eq!(&*calls.borrow(), &[(sec_hwnd, false)]);
+        assert!(sec.composed.borrow().is_empty());
+
+        // Releasing again while hidden does not replay `placed(None)`.
+        release_surface(&sec);
+        assert_eq!(calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn closing_app_window_does_not_unplace_composed_items() {
+        struct ComposedProbe {
+            calls: Rc<RefCell<Vec<(HWND, bool)>>>,
+        }
+        impl crate::view::Hosted for ComposedProbe {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn compose_at_in(&self, owner: HWND, at: Option<&crate::compose::Placement>) -> bool {
+                self.calls.borrow_mut().push((owner, at.is_some()));
+                false
+            }
+        }
+        struct Cleanup<'a>(&'a Surface, HWND);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                close_all(self.0);
+                // SAFETY: destroying the test app host window.
+                let _ = unsafe { DestroyWindow(self.1) };
+            }
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _cleanup = Cleanup(surface, app.hwnd());
+        let _sec_hwnd = open_test_window(surface, 99, None);
+        let sec = get(surface, 99).expect("test app window");
+        sec.show_state.set(ShowState::Opened);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        sec.composed.borrow_mut().push(Rc::new(ComposedProbe {
+            calls: calls.clone(),
+        }));
+
+        // `closed` hides the window before the app removes its root; neither
+        // the synchronous hide nor subsequent surface release or destruction
+        // may call `placed(None)`.
+        closed(surface, 99, WindowCloseCause::ClosePress);
+        sync_visibility(surface);
+        release_surface(&sec);
+        close_all(surface);
+        assert!(calls.borrow().is_empty());
     }
 }
