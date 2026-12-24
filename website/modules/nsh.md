@@ -2859,7 +2859,7 @@ type AudioErrorCode =
 ### Sound.load
 
 Loads a sound from an imported audio file (`import click from "./sounds/click.wav"`: the import is the file's
-`asset:/` URL, and the file ships with the app), a `file:` URL, a `data:` URI, an `http(s)` URL
+`asset:/` URL, and the file ships with the app), a `file:` URL, a `data:` URI, a `blob:` URL, an `http(s)` URL
 the app's `network` capability grants or, on Android, a MediaStore item (`content://media/…`, granted by
 `mediaLibrary`), or from a sound file's bytes (a `Uint8Array` the app made or downloaded; in
 Rust also bytes it embeds, `load_sound(include_bytes!("tick.wav"))`), and decodes it into memory. The bytes' format
@@ -2888,7 +2888,8 @@ function Key(props: { label: string }) {
 
 ### AudioPlayer
 
-A player loads nothing until `play()` or `preload()`. Its `state` and `currentTime` follow the platform's reports:
+A player takes an asset, a `file:` URL, a `data:` URI, a `blob:` URL (revoking it once the player is made is fine) or an
+`http(s)` URL `network` grants. It loads nothing until `play()` or `preload()`. Its `state` and `currentTime` follow the platform's reports:
 `load` comes once it knows its duration (`Infinity` for a live stream), `progress` about four times a second while it
 plays and after a seek, `buffer` when it waits for data, `end` when it played to its end (a player that loops starts
 again instead). `play()` resolves once it plays and rejects as `error` reports a failure. A player stops with
