@@ -119,12 +119,12 @@
      as they follow the page's theme. */
   --screen: var(--nsh-gallery-background);
 
-  --nav-glass: rgb(14 18 17 / 66%);
-  --nav-edge: inset 0 -1px 0 rgb(214 232 224 / 9%), 0 6px 16px -8px rgb(0 0 0 / 55%);
+  --nav-glass: rgb(10 12 12 / 80%);
+  --nav-edge: inset 0 -1px 0 rgb(214 232 224 / 8%);
   --liquid: rgb(255 255 255 / 10%);
   --liquid-hover: rgb(255 255 255 / 17%);
   --liquid-track: rgb(255 255 255 / 5%);
-  --liquid-edge: inset 0 1px 0 rgb(255 255 255 / 24%), inset 0 -1px 0 rgb(255 255 255 / 22%), inset 0 6px 5px -5px rgb(255 255 255 / 11%), inset 0 -6px 5px -5px rgb(255 255 255 / 10%), 0.5px 0 0 rgb(0 0 0 / 45%), -0.5px 0 0 rgb(0 0 0 / 45%);
+  --liquid-line: rgb(255 255 255 / 10%);
   /* Surfaces are nearly flat, so their top light is a faint 1px inset highlight: bright enough to read as an
      edge catching light, faint enough not to double the border under it. */
   --highlight: rgb(255 255 255 / 3%);
@@ -215,12 +215,12 @@ html.light {
   --shadow-panel: 0 20px 50px -24px rgb(16 20 30 / 24%);
   --shadow-dialog: 0 25px 60px -12px rgb(16 20 30 / 28%);
 
-  --nav-glass: rgb(255 255 255 / 70%);
-  --nav-edge: inset 0 -1px 0 rgb(14 24 20 / 6%), 0 6px 16px -10px rgb(20 50 32 / 16%);
+  --nav-glass: rgb(255 255 255 / 80%);
+  --nav-edge: inset 0 -1px 0 rgb(14 24 20 / 7%);
   --liquid: rgb(255 255 255 / 72%);
   --liquid-hover: rgb(255 255 255 / 96%);
   --liquid-track: rgb(14 40 26 / 5%);
-  --liquid-edge: inset 0 1px 0 #ffffff, inset 0 -1px 0 #ffffff, 0 0 0 1px rgb(14 40 26 / 9%), 0 1px 2px rgb(14 40 26 / 5%);
+  --liquid-line: rgb(14 40 26 / 10%);
   --highlight: #ffffff;
   --band-tinted: #f4f6f5;
   --logo-top: #a3f06c;
@@ -543,24 +543,24 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   cursor: pointer;
   transition: border-color 140ms ease, color 140ms ease;
 }
-/* What sits in the bar is liquid glass: one even clear tint, a hairline of
-   light along the top and the foot alike, and a breath of light inside each.
+/* What sits in the bar is flat glass: one even clear tint and one thin line, without a shadow.
    A row of choices lies in a flat well, and only the chosen one is glass. */
 .site-nav :is(.site-nav__search-btn, .site-nav__actions > a, .site-nav__versions summary, .theme-switch [aria-checked="true"]) {
-  border-color: transparent;
+  border-color: var(--liquid-line);
   border-radius: 99px;
-  background: var(--liquid);
-  box-shadow: var(--liquid-edge);
+  background: var(--liquid) padding-box;
+  box-shadow: none;
 }
-.site-nav :is(.site-nav__search-btn, .site-nav__actions > a, .site-nav__versions summary):hover, .site-nav__versions[open] summary { background: var(--liquid-hover); }
+.site-nav :is(.site-nav__search-btn, .site-nav__actions > a, .site-nav__versions summary):hover, .site-nav__versions[open] summary { background: var(--liquid-hover) padding-box; }
 .site-nav .theme-switch { background: var(--liquid-track); box-shadow: none; }
+.site-nav .theme-switch::before { box-shadow: inset 0 0 0 1px var(--liquid-line); }
 .site-nav .site-nav__search-key { border: 0; background: none; box-shadow: none; color: var(--faint); }
 /* Of the links only the current one is glass; the pointer brings a flat tint,
    so two neighbours never read as one shape. */
 .site-nav__projects summary { border-radius: 99px; }
-.site-nav__projects summary:hover { background: var(--liquid); box-shadow: var(--liquid-edge); }
+.site-nav__projects summary:hover { background: var(--liquid); box-shadow: inset 0 0 0 1px var(--liquid-line); }
 @media (min-width: 1141px) {
-  .site-nav__link.active { background: var(--liquid); box-shadow: var(--liquid-edge); }
+  .site-nav__link.active { background: var(--liquid); box-shadow: inset 0 0 0 1px var(--liquid-line); }
   .site-nav__link:not(.active):hover { background: var(--liquid-track); }
 }
 .site-nav__search-btn:hover { color: var(--foreground); }

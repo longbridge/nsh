@@ -113,6 +113,9 @@ The values below are the dark theme's.
   translucent fill (`--glass-fill`), a lit rim (`--glass-edge`: top light,
   bottom dark) and backdrop blur where content passes under them, with an
   opaque fallback. Cards and reading surfaces stay calm.
+- **The nav bar is flat.** At the top of a page it has no ground; once scrolled
+  it is frosted, with one hairline under it. Its pills have one thin line.
+  Neither the bar nor a pill casts a shadow.
 - Diagrams are never upscaled (at most their 880px viewBox width, centred);
   in docs they scroll inside `.diagram-scroll` rather than shrink below
   640px.
