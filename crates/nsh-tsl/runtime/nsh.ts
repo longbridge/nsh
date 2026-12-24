@@ -21,9 +21,13 @@ import {
   hostCall,
   hostParams,
   hostPost,
+  perfMonitor,
+  perfStatsJson,
   platformJson,
   setEnvironmentListener,
   setHostListener,
+  setPerfMonitor,
+  setPerfMonitorMode,
 } from "native:nsh";
 import { reduceMotion as reduceMotionNow } from "native:nsh-animated";
 import { insetsKey } from "nsh:navigation";
@@ -31,11 +35,13 @@ import { computedOrResource, linkedSignal as linkedSignalImpl, resource as resou
 import { Image as imageModule, WebView as webViewModule } from "nsh:rust:impl";
 // The declarations' types (the module imports this one's values back).
 import type {
+  FpsMode,
   GpuViewProps,
   ImageModule,
   InitializedResource,
   NativeComponentProps,
   NativeComponentSpec,
+  PerfStats,
   PlatformInfo,
   Resource,
   ResourceInfo,
@@ -292,6 +298,33 @@ export function safeAreaInsets(): Accessor<Edges> {
 export const fontScale: Accessor<number> = (): number => facts$().fontScale;
 export const pixelRatio: Accessor<number> = (): number => facts$().pixelRatio;
 export const locale: Accessor<string> = (): string => facts$().locale;
+
+// ----- the performance monitor -----
+
+/** Whether the platform's performance monitor measures (reactive). */
+export const fpsEnabled: Accessor<boolean> = (): boolean => {
+  environment();
+  return perfMonitor();
+};
+
+/** What the performance monitor measured last (reactive), `null` while
+ * it does not measure. */
+const perfStats$ = computed<PerfStats | null>((): PerfStats | null => {
+  environment();
+  return JSON.parse<PerfStats | null>(perfStatsJson());
+});
+export const perfStats: Accessor<PerfStats | null> = (): PerfStats | null => perfStats$();
+
+/** Asks the platform to turn its performance monitor on or off;
+ * `fpsEnabled()` follows what it did. */
+export function setFpsEnabled(enabled: boolean): void {
+  setPerfMonitor(enabled);
+}
+
+/** How the performance monitor shows. */
+export function setFpsMode(mode: FpsMode): void {
+  setPerfMonitorMode(mode);
+}
 
 export const reduceMotion: Accessor<boolean> = (): boolean => {
   environment();

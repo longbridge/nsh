@@ -156,9 +156,13 @@ impl Script {
 
     pub(crate) fn set_displays(&self, _: &[nsh_core::desktop::Display]) {}
 
-    pub(crate) fn set_fps_enabled(&self, _: bool) {}
+    pub(crate) fn set_fps_enabled(&self, enabled: bool) {
+        self.app.borrow_mut().set_perf_monitor(enabled);
+    }
 
-    pub(crate) fn set_perf_stats(&self, _: Option<&nsh_core::platform::PerfStats>) {}
+    pub(crate) fn set_perf_stats(&self, stats: Option<&nsh_core::platform::PerfStats>) {
+        self.app.borrow_mut().set_perf_stats(stats);
+    }
 
     pub(crate) fn set_input_modality(&self, _: nsh_core::platform::InputModality) {}
 

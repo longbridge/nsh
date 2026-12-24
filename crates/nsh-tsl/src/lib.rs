@@ -86,6 +86,10 @@ struct Shared {
     env: Environment,
     /// Told when [`Shared::env`] changes (the runtime's signal).
     env_listener: Option<Root<TsFunc<(), ()>>>,
+    /// Whether the platform's performance monitor measures
+    /// (`fpsEnabled()`), and what it measured last (`perfStats()`, JSON).
+    perf_monitor: bool,
+    perf_stats: Option<String>,
     /// `nsh/desktop`'s part.
     desktop: desktop::Desktop,
     /// The embedding app's channel (`host`), when it has one.
@@ -452,17 +456,54 @@ impl App {
     /// What the platform reports changed: `colorScheme()`, the main
     /// window's `state()` and `titleBar()` and the rest follow.
     pub fn set_environment(&mut self, env: &Environment) {
-        let (listener, window) = {
+        let (changed, window) = {
             let mut s = self.shared.borrow_mut();
             let changed = s.env != *env;
             let window = desktop::environment_changes(&s.env, env);
             s.env = *env;
-            (changed.then(|| s.env_listener.take()).flatten(), window)
+            (changed, window)
         };
         for (what, json) in window {
             desktop::call(&mut self.vm, &self.shared, what, nsh_core::ROOT_ID, json);
         }
-        let Some(listener) = listener else {
+        if changed {
+            self.environment_changed();
+        }
+    }
+
+    /// Whether the platform's performance monitor measures
+    /// (`fpsEnabled()`).
+    pub fn set_perf_monitor(&mut self, enabled: bool) {
+        let changed =
+            std::mem::replace(&mut self.shared.borrow_mut().perf_monitor, enabled) != enabled;
+        if changed {
+            self.environment_changed();
+        }
+    }
+
+    /// What the performance monitor measured last (`perfStats()`; `None`
+    /// while it does not measure).
+    pub fn set_perf_stats(&mut self, stats: Option<&nsh_core::platform::PerfStats>) {
+        let json = stats.map(|st| {
+            serde_json::json!({
+                "fps": st.fps,
+                "refreshRate": st.refresh_rate,
+                "dropped": st.dropped.0,
+                "memory": st.memory,
+            })
+            .to_string()
+        });
+        let changed =
+            std::mem::replace(&mut self.shared.borrow_mut().perf_stats, json.clone()) != json;
+        if changed {
+            self.environment_changed();
+        }
+    }
+
+    /// Tells the runtime the environment changed (its signal; the
+    /// accessors read again).
+    fn environment_changed(&mut self) {
+        let Some(listener) = self.shared.borrow_mut().env_listener.take() else {
             return;
         };
         let result = listener.call(&mut self.vm, ());
@@ -814,6 +855,34 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
             ColorScheme::Dark => "dark",
         }
         .to_owned()
+    });
+    let s = shared.clone();
+    let module = module.func("perfMonitor", move || s.borrow().perf_monitor);
+    let s = shared.clone();
+    let module = module.func("perfStatsJson", move || {
+        s.borrow()
+            .perf_stats
+            .clone()
+            .unwrap_or_else(|| "null".to_owned())
+    });
+    let s = shared.clone();
+    let module = module.func("setPerfMonitor", move |enabled: bool| {
+        s.borrow_mut().ops.push(Op::Command {
+            id: nsh_core::ROOT_ID,
+            command: nsh_core::Command::PerfMonitor(enabled),
+        });
+    });
+    let s = shared.clone();
+    let module = module.func("setPerfMonitorMode", move |mode: String| {
+        let mode = match mode.as_str() {
+            "collapsed" => nsh_core::FpsMode::Collapsed,
+            "hidden" => nsh_core::FpsMode::Hidden,
+            _ => nsh_core::FpsMode::Expanded,
+        };
+        s.borrow_mut().ops.push(Op::Command {
+            id: nsh_core::ROOT_ID,
+            command: nsh_core::Command::PerfMonitorMode(mode),
+        });
     });
     let s = shared.clone();
     let module = module.func(
