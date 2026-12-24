@@ -2156,6 +2156,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
         surface.chrome.context_area.take();
         // Only the `WM_CONTEXTMENU` of this key is NSH's to answer.
         input.context_key.set(false);
+        crate::access::key_pressed(surface);
     }
     // The window's shortcuts (full screen, the dev host's reload) work
     // wherever the focus is, except on a view that captures the key (a

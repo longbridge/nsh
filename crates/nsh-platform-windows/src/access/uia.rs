@@ -219,6 +219,21 @@ fn surface_of(key: u64) -> Result<Rc<Surface>> {
     Surface::by_key(key).ok_or_else(not_available)
 }
 
+impl Target {
+    /// Refuses what a client asks of a disabled element, or of one a modal
+    /// covers: a client may still hold such an element, though the tree no
+    /// longer has it.
+    fn accepts_actions(&self) -> Result<()> {
+        if self.view.state().props.accessibility.state.disabled {
+            return Err(not_enabled());
+        }
+        if is_behind_modal(&self.surface, &self.view) {
+            return Err(not_available());
+        }
+        Ok(())
+    }
+}
+
 fn target(key: u64, id: NodeId) -> Result<Target> {
     let surface = surface_of(key)?;
     let view = surface
@@ -434,7 +449,8 @@ fn behind_modal(surface: &Surface, tree: NodeId, view: &NshView) -> bool {
     crate::navigation::modal_of(surface, tree).is_some_and(|m| !is_within(&m, view))
 }
 
-fn is_within(ancestor: &NshView, view: &NshView) -> bool {
+/// Whether `view` is `ancestor` or inside it.
+pub(super) fn is_within(ancestor: &NshView, view: &NshView) -> bool {
     let mut at = Some(view.clone());
     while let Some(v) = at {
         if &v == ancestor {
@@ -1252,13 +1268,11 @@ impl Element_Impl {
         target(self.key, self.id)
     }
 
-    /// The view and its control type, refusing changes to disabled
-    /// elements.
+    /// The view and its control type, refusing changes to disabled elements
+    /// and to those a modal covers.
     fn enabled(&self) -> Result<Target> {
         let t = self.target()?;
-        if t.view.state().props.accessibility.state.disabled {
-            return Err(not_enabled());
-        }
+        t.accepts_actions()?;
         Ok(t)
     }
 
@@ -1640,14 +1654,14 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
     }
 
     fn SetFocus(&self) -> Result<()> {
-        let t = self.target()?;
+        let t = self.enabled()?;
         if t.view.kind() == ViewKind::Input {
             crate::text_input::focus(&t.view);
             super::focus_changed(&t.surface, &t.view);
         } else if !crate::keyboard::focus_control(&t.surface, &t.view) {
             // A stop of the keyboard takes the focus as Tab gives it; the
             // others keep UI Automation's focus alone.
-            super::focus(&t.surface, &t.view);
+            super::focus(&t.surface, &t.view, super::FocusedBy::Client);
         }
         Ok(())
     }
@@ -1718,9 +1732,7 @@ impl IValueProvider_Impl for Element_Impl {
 impl IRangeValueProvider_Impl for Element_Impl {
     fn SetValue(&self, value: f64) -> Result<()> {
         let (t, (_, _, now)) = self.range()?;
-        if t.view.state().props.accessibility.state.disabled {
-            return Err(not_enabled());
-        }
+        t.accepts_actions()?;
         // Apps change their value in steps: one step toward the target.
         let name = if value > now {
             "increment"
@@ -2199,12 +2211,7 @@ impl IRawElementProviderSimple_Impl for TextSpan_Impl {
 impl IRawElementProviderSimple2_Impl for TextSpan_Impl {
     fn ShowContextMenu(&self) -> Result<()> {
         let (t, part) = self.resolve()?;
-        if t.view.state().props.accessibility.state.disabled {
-            return Err(not_enabled());
-        }
-        if behind_modal(&t.surface, tree_of(&t.surface, &t.view), &t.view) {
-            return Err(not_available());
-        }
+        t.accepts_actions()?;
         if !crate::input::show_context_menu_span(&t.surface, &t.view, self.span.node, part.range) {
             return Err(not_supported());
         }
@@ -2271,6 +2278,7 @@ impl IRawElementProviderFragment_Impl for TextSpan_Impl {
 
     fn SetFocus(&self) -> Result<()> {
         let (t, _) = self.resolve()?;
+        t.accepts_actions()?;
         super::focus_span(&t.surface, &t.view, self.span);
         Ok(())
     }
@@ -2291,12 +2299,7 @@ impl IInvokeProvider_Impl for TextSpan_Impl {
         let Some(node) = self.span.node else {
             return Err(not_supported());
         };
-        if t.view.state().props.accessibility.state.disabled {
-            return Err(not_enabled());
-        }
-        if behind_modal(&t.surface, tree_of(&t.surface, &t.view), &t.view) {
-            return Err(not_available());
-        }
+        t.accepts_actions()?;
         if !super::activate_span(&t.surface, &t.view, node) {
             return Err(not_supported());
         }
@@ -4186,7 +4189,7 @@ mod tests {
         // then focus text input field7 in window 7. Window 7's focus change
         // must neither erase window 8's explicit accessibility focus nor
         // shadow it in root8.GetFocus().
-        crate::access::focus(surface, &heading8);
+        crate::access::focus(surface, &heading8, crate::access::FocusedBy::Client);
         crate::text_input::focus(&field7);
 
         let automation_id = |frag: IRawElementProviderFragment| -> String {
@@ -5044,7 +5047,7 @@ mod tests {
         let menu_item = surface.view(43).unwrap();
         menu_item.state_mut().frame = crate::geom::rect(0.0, 0.0, 120.0, 48.0);
         crate::popup::sync(&surface);
-        crate::access::focus(&surface, &menu_item);
+        crate::access::focus(&surface, &menu_item, crate::access::FocusedBy::App);
 
         let popup_root_frag: IRawElementProviderFragment = Root {
             key: surface.key(),
@@ -5556,6 +5559,279 @@ mod tests {
         }
 
         crate::access::clear_focus(&surface, ROOT_ID);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    /// The accessibility focus is where it was put last: a client's
+    /// `SetFocus` on what the keyboard cannot reach wins over the control that
+    /// keeps the keyboard, until the keyboard focus moves or is asked for
+    /// again.
+    #[test]
+    fn set_focus_reports_what_the_keyboard_cannot_reach_and_refuses_disabled_or_covered() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AttributedText, EventKind, EventMask,
+            ModalAnimation, ModalConfig, MountItem, ResolvedTextStyle, TextEngine as _, TextLink,
+            ViewProps,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_F9};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for (id, parent, kind, role, focusable) in [
+                (10, ROOT_ID, ViewKind::Input, Role::None, None),
+                (11, ROOT_ID, ViewKind::View, Role::Button, Some(true)),
+                (12, ROOT_ID, ViewKind::View, Role::Header, None),
+                (13, ROOT_ID, ViewKind::Text, Role::None, None),
+                (14, 11, ViewKind::View, Role::Button, None),
+            ] {
+                let props = ViewProps {
+                    focusable,
+                    accessibility: Accessibility {
+                        role,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                for item in [
+                    MountItem::Create { id, kind },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props),
+                    },
+                ] {
+                    m.apply(&surface, &item);
+                }
+            }
+        }
+        let [input, button, heading, text] = [10, 11, 12, 13].map(|id| surface.view(id).unwrap());
+        for (i, view) in [&input, &button, &heading, &text].into_iter().enumerate() {
+            view.state_mut().frame = crate::geom::rect(0.0, 40.0 * i as f32, 300.0, 32.0);
+        }
+        crate::text_input::create(&surface, &input);
+        crate::text_input::config(&surface, &input, &nsh_core::InputConfig::default());
+
+        let mut events = EventMask::default();
+        events.set(EventKind::Press, true);
+        let mut content = AttributedText::default();
+        content.push("See ", ResolvedTextStyle::default());
+        let start = content.len_utf16();
+        content.push("the guide", ResolvedTextStyle::default());
+        content.links.push(TextLink {
+            start,
+            end: content.len_utf16(),
+            node: 101,
+            events,
+            focus_stop: true,
+        });
+        let engine = crate::text::DWriteTextEngine::default();
+        let layout = engine.layout(
+            &engine.prepare(&content),
+            nsh_core::Size::new(nsh_core::Points(300.0), nsh_core::Points(32.0)),
+        );
+        crate::text::set(
+            &text,
+            &Arc::new(content),
+            &layout,
+            crate::geom::rect(0.0, 0.0, 300.0, 32.0),
+        );
+
+        let root: IRawElementProviderFragmentRoot = Root {
+            key: surface.key(),
+            window: ROOT_ID,
+        }
+        .into();
+        let link = walk_children(&element(surface.key(), &text))
+            .into_iter()
+            .find(|c| {
+                read_prop(c, UIA_ControlTypePropertyId) == VarVal::I32(UIA_HyperlinkControlTypeId.0)
+            })
+            .expect("the link");
+        let [input_at, button_at, heading_at] =
+            [&input, &button, &heading].map(|v| element(surface.key(), v));
+        // SAFETY: COM calls on live providers of this thread.
+        let focused = || unsafe { root.GetFocus() }.ok().map(|f| read_runtime_id(&f));
+        let is = |at: &IRawElementProviderFragment| Some(read_runtime_id(at));
+        // SAFETY: as above.
+        let set_focus = |at: &IRawElementProviderFragment| unsafe { at.SetFocus() };
+        let changes = || {
+            super::super::collect_active_descendant_focus_changes(&surface)
+                .iter()
+                .map(NshView::id)
+                .collect::<Vec<_>>()
+        };
+
+        let press = |vk: u16| {
+            crate::input::key(
+                &surface,
+                crate::input::KeyEvent {
+                    vk,
+                    down: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                    scan: 0,
+                    extended: false,
+                    sys: false,
+                    translated: false,
+                    time: None,
+                },
+            )
+        };
+
+        for (stop, stop_at) in [(&input, &input_at), (&button, &button_at)] {
+            for target in [&link, &heading_at] {
+                set_focus(stop_at).unwrap();
+                assert_eq!(focused(), is(stop_at));
+
+                // 1-3. The focus event and `GetFocus` name the same element,
+                // and the next commit keeps it. The keyboard stays put.
+                set_focus(target).unwrap();
+                assert_eq!(focused(), is(target));
+                assert_eq!(changes(), Vec::<NodeId>::new());
+                assert_eq!(focused(), is(target));
+                assert_eq!(
+                    super::super::keyboard_focus_owner_in(&surface, ROOT_ID).as_ref(),
+                    Some(stop)
+                );
+                assert_eq!(
+                    read_prop(stop_at, UIA_HasKeyboardFocusPropertyId),
+                    VarVal::Bool(true)
+                );
+
+                // A press or `focus()` on the control that has the keyboard
+                // brings the accessibility focus back to it.
+                if stop.kind() == ViewKind::Input {
+                    crate::text_input::focus(stop);
+                } else {
+                    assert!(crate::keyboard::focus_control(&surface, stop));
+                }
+                assert_eq!(focused(), is(stop_at));
+            }
+        }
+
+        // The keyboard focus moving, as Tab moves it, takes it too.
+        for (target, next, next_at) in [
+            (&link, &input, &input_at),
+            (&heading_at, &button, &button_at),
+        ] {
+            set_focus(target).unwrap();
+            assert_eq!(focused(), is(target));
+            if next.kind() == ViewKind::Input {
+                crate::text_input::focus(next);
+            } else {
+                assert!(crate::keyboard::focus_control(&surface, next));
+            }
+            assert_eq!(focused(), is(next_at));
+        }
+
+        // What the control names as active does not take a client's focus: a
+        // list names another node, or none, as it scrolls too.
+        crate::text_input::focus(&input);
+        // Without a client on the machine, a focus change is not on record yet.
+        let settle = || {
+            if !super::super::clients_listening() {
+                changes();
+            }
+        };
+        for (target, option) in [(&link, &heading), (&heading_at, &text), (&link, &heading)] {
+            set_focus(target).unwrap();
+            settle();
+            for named in [None, Some(option.id()), None, Some(option.id())] {
+                input.state_mut().props.accessibility.active_descendant = named;
+                assert_eq!(changes(), Vec::<NodeId>::new());
+                assert_eq!(focused(), is(target));
+            }
+
+            // A key the control gets does, whichever node is named by then;
+            // holding a modifier does not (it silences a screen reader).
+            press(VK_CONTROL.0);
+            assert_eq!(focused(), is(target));
+            press(VK_F9.0);
+            assert_eq!(focused(), is(&element(surface.key(), option)));
+            settle();
+            assert_eq!(changes(), Vec::<NodeId>::new());
+
+            // From then on clients hear of the option the arrow keys reach.
+            input.state_mut().props.accessibility.active_descendant = Some(button.id());
+            assert_eq!(changes(), vec![button.id()]);
+            assert_eq!(focused(), is(&button_at));
+        }
+        input.state_mut().props.accessibility.active_descendant = None;
+        assert!(crate::keyboard::focus_control(&surface, &button));
+
+        // The app's focus wins outside the control with the keyboard, until a
+        // key; a row it marks inside leaves the focus on the control.
+        use crate::access::{FocusedBy, focus};
+        let row = surface.view(14).unwrap();
+        focus(&surface, &heading, FocusedBy::App);
+        assert_eq!(focused(), is(&heading_at));
+        press(VK_F9.0);
+        assert_eq!(focused(), is(&button_at));
+        focus(&surface, &row, FocusedBy::App);
+        assert_eq!(focused(), is(&button_at));
+        press(VK_F9.0);
+        assert_eq!(focused(), is(&button_at));
+        for target in [&link, &heading_at, &element(surface.key(), &row)] {
+            set_focus(target).unwrap();
+            assert_eq!(focused(), is(target));
+            press(VK_F9.0);
+            assert_eq!(focused(), is(&button_at));
+        }
+
+        // 4. A disabled element refuses the focus.
+        for (view, at) in [(&text, &link), (&heading, &heading_at), (&input, &input_at)] {
+            view.state_mut().props.accessibility.state.disabled = true;
+            assert_eq!(
+                set_focus(at).unwrap_err().code(),
+                HRESULT(UIA_E_ELEMENTNOTENABLED as i32)
+            );
+            assert_eq!(focused(), is(&button_at));
+            view.state_mut().props.accessibility.state.disabled = false;
+        }
+
+        // 4. So does one a modal covers, and one that had the focus as the
+        // modal opened gives it up.
+        set_focus(&link).unwrap();
+        let modal = NshView::new(20, ViewKind::Modal);
+        modal.state_mut().frame = crate::geom::rect(0.0, 0.0, 300.0, 200.0);
+        crate::navigation::modal_config(
+            &surface,
+            &modal,
+            &ModalConfig {
+                animation: ModalAnimation::None,
+                ..Default::default()
+            },
+        );
+        crate::navigation::present(&surface, &modal);
+        assert_ne!(focused(), is(&link));
+        for at in [&link, &heading_at, &input_at, &button_at] {
+            assert_eq!(
+                set_focus(at).unwrap_err().code(),
+                HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+            );
+            assert_ne!(focused(), is(at));
+        }
+        let covered: IInvokeProvider = button_at.cast().unwrap();
+        // SAFETY: a COM call on a live provider of this thread.
+        assert_eq!(
+            unsafe { covered.Invoke() }.unwrap_err().code(),
+            HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+        );
+        crate::navigation::dismiss(&surface, &modal);
+        set_focus(&link).unwrap();
+        assert_eq!(focused(), is(&link));
+
+        crate::access::clear_focus(&surface, ROOT_ID);
+        crate::text_input::destroyed(&surface);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }

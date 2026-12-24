@@ -757,6 +757,23 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   While an input method composes, a `value` is held natively and applied when the composition ends, if no edit came
   after it: setting a field's text ends its composition on every platform, so an app that uppercases or filters its
   value would otherwise commit the pinyin as typed (#170).
+  The input follows the writes to the signals its `value` reads, not only the changes of the value: once the user has
+  typed, any such write gives the input its value back, however late, also when it leaves the value as it was (a letter
+  a digits field rejects, a text cut to its limit). An edit that no write answers stays as typed, so an app may take it
+  later or never. A write that changes nothing runs no effect, so the graph keeps the bindings the user has typed over
+  (`Graph::edited`, `nsh-core/src/reactive.rs`; almost always none), and only those are looked at: by a write that
+  changes nothing, and by a binding that ran and gave the same text. A signal that holds an object counts as a whole.
+  In a spread, the text has an effect of its own, as when it is written as an attribute, so a write for another prop
+  is not one for the text; each run of the spread makes that effect again, and an edit goes over to the new one
+  (`Graph::rebound`). A function that reads the signals of all its props when it is called (`() => ({ value: code(),
+  placeholder: hint() })`, spread or merged) is left out (`shared_reads`): which prop a write is for cannot be told, and
+  a rejected letter that stays is better than lost text. The hosts then send `Prop::Value` again
+  (`Host::take_ops` in `nsh-js` and on the web, `Core::drain_views` for Rust views), so the edit count, the
+  composition and the caret are handled as for any `value`. When JS gives the text to a Rust component as a prop, the
+  core tells JS that the component's input was edited (`JsEvent::Typed`, only for a component with both props and a
+  listener from JS), and JS watches the component's string and number props in the same way. A component must
+  therefore not write a signal its input's text reads for an edit it only reports: that write would answer the edit
+  before the app does, and take the letter back (`shows_query` in `combobox.rs`).
 - **Caret**: `onCaretMove` reports where the caret is, for what opens at it (an `@` mention's suggestions):
   `bounds`, a `Bounds` in the input (its border box: padding, border and the input's own scrolling applied), as wide
   as the platform draws the caret and as tall as its line, at the selection's `end` (on Windows, GPUI and Linux,

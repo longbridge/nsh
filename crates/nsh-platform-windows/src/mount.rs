@@ -867,7 +867,7 @@ impl Mounter {
             // mounter again while a batch is applied.
             Command::AccessibilityFocus => {
                 if let Some(view) = view {
-                    crate::access::focus(surface, view);
+                    crate::access::focus(surface, view, crate::access::FocusedBy::App);
                 }
             }
             Command::OpenEditMenu { bounds, actions } => {

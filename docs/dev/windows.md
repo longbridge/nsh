@@ -198,7 +198,8 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   (`nsh-ui`, 8 MiB of stack for deep trees) and joins it: the devices, font faces and bitmaps cached in that thread's
   thread-locals are released at a plain thread exit. Released by the main thread's thread-local destructors instead,
   they would run inside `ExitProcess`, after the graphics DLLs are gone, and the process would end with a stray exit
-  code. The UI thread sets per-monitor DPI awareness and `OleInitialize`s (clipboard, drag and drop, WIC). The executables carry a manifest (`windows.manifest`) with the same awareness and the Common-Controls 6.0 dependency, so system dialogs are themed and the awareness holds before any code runs: the development host links it as a `.res` (`build.rs`, MSVC; `/MANIFESTINPUT` would make a libxml2-less `lld-link`, the one `cargo xwin` uses, run `mt.exe`), `nsh package` embeds it in the runner with the resource update API unless the executable has a manifest of its own.
+  code. A cache that keeps a COM object on the UI thread is emptied in `gfx::release_thread_resources`, which the
+  last surface runs before `OleUninitialize`. The UI thread sets per-monitor DPI awareness and `OleInitialize`s (clipboard, drag and drop, WIC). The executables carry a manifest (`windows.manifest`) with the same awareness and the Common-Controls 6.0 dependency, so system dialogs are themed and the awareness holds before any code runs: the development host links it as a `.res` (`build.rs`, MSVC; `/MANIFESTINPUT` would make a libxml2-less `lld-link`, the one `cargo xwin` uses, run `mt.exe`), `nsh package` embeds it in the runner with the resource update API unless the executable has a manifest of its own.
   The app host is made and never shown: the windows the app declares with `<Window>` are what shows, and a launch
   shows no window until the app opens one. nsh.json `window.defaultVisible` is ignored with a build warning. A
   development host opens the app root as the runner does; an error still reports through the app, and a reload
@@ -744,6 +745,12 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   `UIA_AutomationFocusChangedEventId` when the resolved item changes or clears,
   without moving native or RichEdit keyboard focus
   (`Environment::reads_active_descendants: true`).
+  `GetFocus` names what got the focus last. A client's `SetFocus` on a link or
+  an element the keyboard cannot reach holds until the keyboard focus moves or
+  is asked for again, or a key other than a modifier reaches the control that
+  has it, and then comes back to that control (`access::key_pressed`).
+  `SetFocus`, like every action of a client, refuses disabled elements and those
+  a modal covers (`Target::accepts_actions`).
   `Table` and `Grid` views expose `Table` and `DataGrid` control types with
   the Grid and Table patterns; `Row`, `Cell`, and `ColumnHeader` expose
   `DataItem` (rows localized as `"row"`) and `HeaderItem`, with GridItem and

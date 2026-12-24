@@ -205,12 +205,19 @@ pub(crate) fn lost() {
     let _ = TRIMMED.try_with(|t| t.set(false));
 }
 
-/// Drops this UI thread's cached Direct2D / Direct3D resources and its
-/// backdrops' compositor once its last surface closes, so main-thread callers
+/// Drops every COM object this UI thread's caches keep (Direct2D / Direct3D
+/// resources, DirectWrite formats and fonts, WebView2 environments, the
+/// backdrops' compositor) once its last surface closes, so main-thread callers
 /// never release COM objects inside `ExitProcess` TLS destructors or after
-/// `OleUninitialize`.
+/// `OleUninitialize`. A new `thread_local!` that keeps one on the UI thread is
+/// cleared here too. The exception is `web::WATCHES`: a running download is
+/// kept until it ends.
 pub(crate) fn release_thread_resources() {
     clear_device_caches();
+    crate::chrome::clear_thread_cache();
+    crate::fps::clear_thread_cache();
+    crate::text::clear_presentation_fonts();
+    crate::text_input::clear_thread_cache();
     crate::native::clear_thread_cache();
     crate::backdrop::clear_thread_cache();
     let _ = GFX.try_with(|g| g.borrow_mut().take());

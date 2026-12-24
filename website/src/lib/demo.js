@@ -61,10 +61,15 @@ export function demoState() {
 }
 
 let highlighter;
+const shiki = () => (highlighter ??= createHighlighter({ themes: [themes.light, themes.dark], langs: ['tsx', 'sh'] }));
+
+/** The lines of `code`, each a list of tokens with the light theme's color. */
+export async function highlightTokens(code, lang = 'tsx') {
+  return (await shiki()).codeToTokensBase(code, { lang, theme: themes.light.name });
+}
 
 export async function highlight(code, lang = 'tsx') {
-  highlighter ??= createHighlighter({ themes: [themes.light, themes.dark], langs: ['tsx', 'sh'] });
-  const html = (await highlighter).codeToHtml(code, {
+  const html = (await shiki()).codeToHtml(code, {
     lang,
     themes: { light: themes.light.name, dark: themes.dark.name },
     defaultColor: 'light',

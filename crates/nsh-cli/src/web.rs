@@ -2241,8 +2241,9 @@ pub(crate) type Files = Vec<(String, Vec<u8>)>;
 /// one when its Rust code changes (the session starts again), and a page
 /// that reconnects to a server with another one loads again.
 /// `rust`: a Rust app's runtime (`nsh.json` `"root"`), whose page runs its
-/// root rather than the bundles the server sends. The page still names its
-/// host module as `{{host}}`: [`with_page_host`] fills it in for an app.
+/// root rather than the bundles the server sends. The page still names what
+/// `nsh.json` sets (`{{host}}`, `{{history}}`, `{{icon}}`):
+/// [`with_page_host`] fills them in for an app.
 pub(crate) fn dev_host(runtime: &WebRuntime, rust: bool) -> anyhow::Result<(String, Files)> {
     let read = |path: &Path| fs::read(path).with_context(|| format!("read {}", path.display()));
     let ui_sets = serde_json::to_string(&ui_sets())?;
@@ -2313,13 +2314,29 @@ pub(crate) fn dev_host(runtime: &WebRuntime, rust: bool) -> anyhow::Result<(Stri
 
 /// The dev host's page and files ([`dev_host`]) for the app at `entry`:
 /// with its page's host module (`nsh.json` `web.host`) as `nsh-host.js`,
-/// read now (a change takes another session), or none, and its
-/// `web.history`.
+/// or none, its `web.history` and its icon. Files are read now: a change
+/// takes another session.
 pub(crate) fn with_page_host(
     (page, mut files): (String, Files),
     entry: &Path,
 ) -> anyhow::Result<(String, Files)> {
-    let web = crate::package::read_config(entry)?.web;
+    let config = crate::package::read_config(entry)?;
+    let icon = match page_icon(&config) {
+        Ok(Some((name, bytes))) => {
+            let link = format!("<link rel=\"icon\" href=\"./{name}\">");
+            files.push((name, bytes));
+            link
+        }
+        Ok(None) => String::new(),
+        // The app runs without its icon. Said once: `nsh test` serves a
+        // page for each app its tests open.
+        Err(err) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| ui::warn(format!("nsh.json icon, for the web page: {err:#}")));
+            String::new()
+        }
+    };
+    let web = config.web;
     let history = match web.history {
         Some(history) => history.to_string(),
         None => "null".to_owned(),
@@ -2340,9 +2357,31 @@ pub(crate) fn with_page_host(
     };
     Ok((
         page.replace("{{host}}", &host)
-            .replace("{{history}}", &history),
+            .replace("{{history}}", &history)
+            .replace("{{icon}}", &icon),
         files,
     ))
+}
+
+/// The app's icon as the dev host's page shows it, with its name on the
+/// server: the PNG or SVG as it is, which browsers scale, where a package
+/// has it at each size ([`Icons`]). The name has a digest, as browsers keep
+/// a site's icon by its URL and apps are served at the same port in turn.
+/// `None`: no icon, or an Icon Composer document, which only Apple's
+/// platforms take.
+fn page_icon(config: &AppConfig) -> anyhow::Result<Option<(String, Vec<u8>)>> {
+    let Some(icon) = config
+        .icon(crate::package::PackageTarget::Web)
+        .filter(|path| !crate::package::is_composer_icon(path))
+    else {
+        return Ok(None);
+    };
+    let bytes = fs::read(icon).with_context(|| format!("read {}", icon.display()))?;
+    let ext = match icon.extension() {
+        Some(ext) if ext.eq_ignore_ascii_case("svg") => "svg",
+        _ => "png",
+    };
+    Ok(Some((hashed_name(&format!("icon.{ext}"), &bytes), bytes)))
 }
 
 /// Where the dev host serves the page's host module ([`with_page_host`]).
@@ -3631,6 +3670,50 @@ mod tests {
             host.eval_script("check.js", "(0, bootstrapThis)() === undefined")
                 .unwrap()
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_dev_page_has_the_apps_icon() {
+        let dir = std::env::temp_dir().join(format!("nsh-web-dev-icon-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        let served = |config: &str| {
+            fs::write(dir.join("nsh.json"), config).unwrap();
+            with_page_host((DEV_PAGE.to_owned(), Files::new()), &entry).unwrap()
+        };
+        let link = |name: &str| format!("<link rel=\"icon\" href=\"./{name}\">");
+        fs::write(dir.join("icon.png"), "one").unwrap();
+        fs::write(dir.join("Web.SVG"), "<svg/>").unwrap();
+
+        let (page, files) = served(r#"{ "icon": "icon.png" }"#);
+        let name = hashed_name("icon.png", b"one");
+        assert!(page.contains(&link(&name)), "{page}");
+        assert_eq!(files, [(name.clone(), b"one".to_vec())]);
+
+        // Another image has another URL: browsers keep icons by theirs.
+        fs::write(dir.join("icon.png"), "two").unwrap();
+        assert_ne!(served(r#"{ "icon": "icon.png" }"#).1[0].0, name);
+
+        // The web's own, an SVG as it is.
+        let (page, files) = served(r#"{ "icon": { "macos": "icon.png", "web": "Web.SVG" } }"#);
+        let name = hashed_name("icon.svg", b"<svg/>");
+        assert!(page.contains(&link(&name)), "{page}");
+        assert_eq!(files, [(name, b"<svg/>".to_vec())]);
+
+        // None for the web, one only Apple's platforms take, or one that is
+        // not there: the page has no icon, and the app still runs.
+        for config in [
+            "{}",
+            r#"{ "icon": { "macos": "icon.png" } }"#,
+            r#"{ "icon": "App.icon" }"#,
+            r#"{ "icon": "missing.png" }"#,
+        ] {
+            let (page, files) = served(config);
+            assert!(!page.contains("rel=\"icon\""), "{config}: {page}");
+            assert!(!page.contains("{{icon}}"), "{config}: {page}");
+            assert!(files.is_empty(), "{config}");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -4944,11 +5027,12 @@ mod tests {
             page.contains(&format!("const RUNTIME = \"{first}\";")),
             "{page}"
         );
-        // The page's host is the app's (`with_page_host`).
+        // The rest is the app's (`with_page_host`).
         assert!(
             !page
                 .replace("{{host}}", "")
                 .replace("{{history}}", "")
+                .replace("{{icon}}", "")
                 .contains("{{"),
             "{page}"
         );

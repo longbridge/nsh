@@ -23,12 +23,12 @@ use super::{
     components::{Classes, Expanded, Instance, NewChild, Part, Placement},
 };
 use crate::{
-    NodeId, Op, Tag, TextEngine,
+    NodeId, Op, Prop, Tag, TextEngine,
     element::{
-        Attrs, BoundListConfig, ElNode, ListConfig, Owner, SharedString, StyleRefinement,
+        Attrs, BoundListConfig, ElNode, JsEvent, ListConfig, Owner, SharedString, StyleRefinement,
         builder::BoundAttrs,
         flow::{PlaceholderReplacement, Region, RegionElement, ReplacePlaceholders},
-        reactive::render_effect,
+        reactive::{Node, computed, render_effect},
     },
 };
 
@@ -118,6 +118,8 @@ pub(super) struct BoundNode {
     pub(super) classes: Classes,
     /// Its text's content and raw text node.
     pub(super) text: Option<(SharedString, NodeId)>,
+    /// The computation of an input's bound text ([`BoundAttrs::Value`]).
+    pub(super) value: Option<Node>,
 }
 
 /// A region of a parent's children.
@@ -254,9 +256,17 @@ impl<M: TextEngine> Core<M> {
     /// Binds the bound parts of node `id` (of `host`'s view) under the
     /// current owner and puts what they read now into `el`, whose parts are
     /// then applied together; their later runs queue patches against what
-    /// [`Self::keep_bound`] records.
-    pub(super) fn bind_parts(&mut self, host: NodeId, id: NodeId, bound: Bound, el: &mut ElNode) {
+    /// [`Self::keep_bound`] records. The computation of an input's text, if
+    /// it is bound.
+    pub(super) fn bind_parts(
+        &mut self,
+        host: NodeId,
+        id: NodeId,
+        bound: Bound,
+        el: &mut ElNode,
+    ) -> Option<Node> {
         let patches = self.components.patches.clone();
+        let mut value = None;
         if let Some(text) = bound.text {
             let patches = patches.clone();
             let (runs, first) = Runs::new();
@@ -271,13 +281,21 @@ impl<M: TextEngine> Core<M> {
         }
         if !bound.attrs.is_empty() {
             let base = el.attrs.clone();
-            let parts = bound.attrs;
+            let mut parts = bound.attrs;
+            for part in &mut parts {
+                if let BoundAttrs::Value(text) = part {
+                    let text = text.clone();
+                    let text = computed(move || text());
+                    value = Some(text.node());
+                    *part = BoundAttrs::Value(Rc::new(move || text.get()));
+                }
+            }
             let patches = patches.clone();
             let (runs, first) = Runs::new();
             render_effect(move || {
                 let mut attrs = base.clone();
                 for part in &parts {
-                    part(&mut attrs);
+                    part.apply(&mut attrs);
                 }
                 runs.run(attrs, |attrs| {
                     patches.borrow_mut().push(Patch::Attrs {
@@ -309,6 +327,7 @@ impl<M: TextEngine> Core<M> {
                 *c = config;
             }
         }
+        value
     }
 
     /// Records what was applied to node `id` of a view with bindings (its
@@ -321,6 +340,7 @@ impl<M: TextEngine> Core<M> {
         style: &StyleRefinement,
         classes: Classes,
         text: Option<(SharedString, NodeId)>,
+        value: Option<Node>,
     ) {
         inst.bound.insert(
             id,
@@ -329,8 +349,45 @@ impl<M: TextEngine> Core<M> {
                 style: style.clone(),
                 classes,
                 text,
+                value,
             }),
         );
+    }
+
+    /// The user typed into input `id`: when a Rust view binds its text, a
+    /// write to what the text depends on puts it back, one that changes
+    /// nothing too ([`crate::reactive::Graph::edited`]).
+    pub(super) fn typed_over(&mut self, id: NodeId) {
+        let Some(host) = self.host_of(id) else {
+            return;
+        };
+        // A host's node is its view's root, which its bindings name as the
+        // host they are of.
+        let id = if self.is_host(id) { host } else { id };
+        let value = self
+            .components
+            .instances
+            .get(&host)
+            .and_then(|inst| inst.bound.get(&id))
+            .and_then(|node| node.value);
+        let Some(value) = value else {
+            return;
+        };
+        self.components.runtime.edited(value, id);
+        // What the text depends on may be a prop of the component JS placed,
+        // the outermost around the input: only JS knows what it is written.
+        let mut host = host;
+        while let Some(&above) = self.components.owners.get(&host) {
+            host = above;
+        }
+        let given = self
+            .components
+            .instances
+            .get(&host)
+            .is_some_and(|inst| inst.js_props);
+        if given && self.components.runtime.is_listened(host) {
+            self.events.push(JsEvent::Typed { host });
+        }
     }
 
     /// Binds the styles a view gives nested component `host` under the
@@ -365,7 +422,7 @@ impl<M: TextEngine> Core<M> {
         render_effect(move || {
             let mut attrs = resolve.clone();
             for part in &parts {
-                part(&mut attrs);
+                part.apply(&mut attrs);
             }
             runs.run(attrs, |attrs| {
                 patches.borrow_mut().push(Patch::NestedAttrs {
@@ -580,7 +637,8 @@ impl<M: TextEngine> Core<M> {
             }
             let emits = self.components.runtime.take_emits();
             let patches = std::mem::take(&mut *self.components.patches.borrow_mut());
-            if emits.is_empty() && patches.is_empty() {
+            let rewritten = self.components.runtime.take_rewritten();
+            if emits.is_empty() && patches.is_empty() && rewritten.is_empty() {
                 return any;
             }
             any = true;
@@ -593,6 +651,12 @@ impl<M: TextEngine> Core<M> {
                     continue;
                 }
                 self.apply_patch(patch);
+            }
+            // The binding's patches found the text as they gave it before
+            // and sent nothing; the core compares it with what was typed.
+            for (id, text) in rewritten {
+                let prop = Prop::Value(text);
+                let _ = self.apply_op(Op::SetProp { id, prop });
             }
             // No event or next round of bindings can observe the released
             // records. Clean each affected host once, after all regions in

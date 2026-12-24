@@ -285,6 +285,10 @@ const ENTER_LATE_MS = 250;
  * (a connection that went dead without the browser noticing, a proxy that
  * holds the response) would otherwise hold every later load of the module. */
 const SIDE_STALL_MS = 10_000;
+/** How long a shader's picture stays as it is before its canvas goes
+ * (`dropStillPictures`): longer than the pauses of content that keeps
+ * changing, whose canvas is drawn again in place. */
+const STILL_PICTURE_MS = 1000;
 
 /** A side module download's progress (`compileSide`): when it last
  * progressed (`at`), whether it still waits on the network (`waiting`), and
@@ -385,6 +389,25 @@ const ZOOMS = globalThis.CSS?.supports?.("zoom", "0.5") ?? true;
  * 1 for an SVG, whose size is in points (`Natural::points`). */
 function pixelsPerPoint(uri) {
   return uri && !/\.svg(?:[?#]|$)/i.test(uri) ? imageDensity(uri) : 1;
+}
+
+/**
+ * A computed `object-position`'s two axes, each a `share` of the room left in
+ * the box and a `length` in px: `"25% 10px"`, `"calc(100% - 10px) 50%"`.
+ * The center without one.
+ */
+function objectPosition(position) {
+  const axes = position?.match(/calc\([^)]*\)|\S+/g) ?? [];
+  return [0, 1].map((i) => {
+    if (axes[i] == null) return { share: 0.5, length: 0 };
+    const axis = { share: 0, length: 0 };
+    for (const [, sign, number, unit] of axes[i].matchAll(/([+-]?)\s*(\d*\.?\d+(?:e[+-]?\d+)?)(px|%)/g)) {
+      const n = sign === "-" ? -number : +number;
+      if (unit === "%") axis.share += n / 100;
+      else axis.length += n;
+    }
+    return axis;
+  });
 }
 
 /**
@@ -6696,6 +6719,7 @@ class Player {
       measured: el.classList.contains("nsh-run") ? runFont(el.classList[1]) : null,
       color: cs.color,
       objectFit: cs.objectFit,
+      objectPosition: cs.objectPosition,
       transform: paintTransform(cs, el),
       zoom: zoomIn(cs),
     };
@@ -6739,6 +6763,7 @@ class Player {
     }
     cx.setTransform(ratio, 0, 0, ratio, m * ratio, m * ratio);
     s.fresh[input] = true;
+    c._paintedAt = performance.now();
     return { canvas: c, cx };
   }
 
@@ -6795,11 +6820,21 @@ class Player {
       this._backdropMark = () => mark();
       this.root.addEventListener("scroll", this._backdropMark, true);
       this.root.addEventListener("load", this._backdropMark, true);
+      // A CSS transition (an image's fade in) changes no attribute as it ends:
+      // what is behind would keep its first moment. An effect's children are
+      // painted without theirs (`paintHost`), and one of their opacity also
+      // runs each time a picture hides them again: marking for it would
+      // take pictures without end.
+      this._backdropEnd = (e) => {
+        if (e.propertyName !== "opacity" || !e.target.parentElement?.classList.contains("nsh-fx")) mark();
+      };
+      this.root.addEventListener("transitionend", this._backdropEnd, true);
     } else if (!wanted && this._backdropObserver) {
       this._backdropObserver.disconnect();
       this.root.removeEventListener("scroll", this._backdropMark, true);
       this.root.removeEventListener("load", this._backdropMark, true);
-      this._backdropObserver = this._backdropMark = null;
+      this.root.removeEventListener("transitionend", this._backdropEnd, true);
+      this._backdropObserver = this._backdropMark = this._backdropEnd = null;
     }
   }
 
@@ -7147,10 +7182,11 @@ class Player {
     }
   }
 
-  /** An image in its box, fitted as its `object-fit` says. */
+  /** An image in its box, fitted and placed as its `object-fit` and `object-position` say. */
   paintImage(cx, img, cs, x, y, w, h, radii) {
-    // In points, as `imageClass` shows it.
-    const density = img._density ?? 1;
+    // In points, as `imageClass` shows it: where it zooms the image out, the
+    // box and the position's lengths are in the file's pixels already.
+    const density = (cs.zoom ?? 1) === 1 ? img._density ?? 1 : 1;
     const iw = img.naturalWidth / density, ih = img.naturalHeight / density;
     let dw = w, dh = h;
     const fit = cs.objectFit;
@@ -7166,7 +7202,13 @@ class Player {
     cx.beginPath();
     cx.roundRect(x, y, w, h, radii);
     cx.clip();
-    cx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+    const [px, py] = objectPosition(cs.objectPosition);
+    cx.drawImage(
+      img,
+      x + (w - dw) * px.share + px.length,
+      y + (h - dh) * py.share + py.length,
+      dw, dh,
+    );
     cx.restore();
   }
 
@@ -7555,6 +7597,12 @@ class Player {
   /** The texture of picture `input` (transparent without one), uploaded again after a paint. */
   shaderTexture(gl, s, input) {
     const picture = s.pictures[input];
+    // Its canvas went (`dropStillPictures`): the texture still shows it.
+    const kept = !picture && !s.fresh[input] && s.textures[input];
+    if (kept) {
+      gl.bindTexture(gl.TEXTURE_2D, kept);
+      return kept;
+    }
     if (!picture) {
       if (!this._emptyTexture) {
         this._emptyTexture = gl.createTexture();
@@ -7581,8 +7629,38 @@ class Player {
       for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) {
         gl.texParameteri(gl.TEXTURE_2D, k, v);
       }
+      if (input < 2) this.stillPicturesTimer ??= setTimeout(() => this.dropStillPictures(), STILL_PICTURE_MS);
     }
     return t;
+  }
+
+  /**
+   * Lets go of the canvases of pictures that have not changed for
+   * `STILL_PICTURE_MS`: their textures show them from then on, and a
+   * change paints a new canvas. Only what a view holds and what is behind
+   * it: a transition's pictures go with it (`endTransition`).
+   */
+  dropStillPictures() {
+    this.stillPicturesTimer = null;
+    const now = performance.now();
+    let next = Infinity;
+    for (const { _shader: s } of this.shaderViews) {
+      if (!s) continue;
+      for (const input of [0, 1]) {
+        const c = s.pictures[input];
+        // One not uploaded yet is all there is of it.
+        if (!c || s.fresh[input] || !s.textures[input]) continue;
+        const left = c._paintedAt + STILL_PICTURE_MS - now;
+        if (left > 0) {
+          next = Math.min(next, left);
+          continue;
+        }
+        // Frees its pixels now, not when it is collected.
+        c.width = c.height = 0;
+        s.pictures[input] = null;
+      }
+    }
+    if (next < Infinity) this.stillPicturesTimer = setTimeout(() => this.dropStillPictures(), Math.ceil(next));
   }
 
   /**

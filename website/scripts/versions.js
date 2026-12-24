@@ -26,6 +26,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { builtEffects, missingMedia } from '../src/lib/effects.ts';
 import { fetchAllReleases, releasesDigest } from '../src/lib/releases.js';
 import { builtFiles, pagesOf, supersededBy, writeRedirects } from './superseded.js';
 
@@ -82,6 +83,22 @@ const versions = ['main', ...listed].map((id) => ({ id, label: id }));
 // A replaced patch stands for the one it redirects to.
 const only = process.env.NSH_SITE_VERSIONS?.split(',').filter(Boolean).map((id) => superseded.get(id) ?? id);
 
+// The Effects pages' stills and loops, which are not in the repository
+// (README "Effects"). They are published once, at the root, for the pages of
+// every version (`mediaHref`); the pages leave out a file that is not there,
+// so another set of files rebuilds them. A deployment has to have them all.
+const media = join(website, 'public', 'effects');
+const effectsMedia = existsSync(media) ? readdirSync(media).filter((file) => /\.(webp|mp4)$/.test(file)).sort() : [];
+const missing = missingMedia(builtEffects(website), website);
+if (missing.length > 0) {
+  const text = `${missing.length} files of the Effects pages are not in website/public/effects: ${missing.slice(0, 6).join(', ')}${missing.length > 6 ? ', …' : ''}`;
+  if (process.env.NSH_REQUIRE_EFFECTS_MEDIA) {
+    console.error(`[versions] ${text}`);
+    process.exit(1);
+  }
+  console.warn(`[versions] ${text}; their tiles show the names alone`);
+}
+
 // The site's own files (all but the content and what is built) and the
 // version menu: a change to them, or a new release, rebuilds every release's
 // pages (never its player).
@@ -90,7 +107,7 @@ const siteDigest = (() => {
     .split('\n')
     .filter((file) => file && !CONTENT.some((dir) => file.startsWith(`website/${dir}/`)))
     .sort();
-  const hash = createHash('sha256').update(JSON.stringify({ latest, versions }));
+  const hash = createHash('sha256').update(JSON.stringify({ latest, versions, effectsMedia }));
   for (const file of files) {
     const path = join(root, file);
     if (existsSync(path)) hash.update(file).update(readFileSync(path));
@@ -129,6 +146,9 @@ process.on('exit', () => {
   rmSync(work, { recursive: true, force: true });
   spawnSync('git', ['-C', root, 'worktree', 'prune']);
 });
+
+/** Whether a built version has the Effects pages: its demos may be from before them. */
+const hasEffects = (out) => existsSync(join(out, 'effects', 'index.html'));
 
 /**
  * A copy of this checkout's site to build one version in, at
@@ -257,6 +277,9 @@ function build(version, copy, out) {
   if (version !== latest) {
     for (const dir of LATEST_ONLY) rmSync(join(out, dir), { recursive: true, force: true });
   }
+  // Its pages were built knowing which files there are; the root has them.
+  for (const file of effectsMedia) rmSync(join(out, 'effects', file), { force: true });
+  if (!hasEffects(out)) rmSync(join(out, 'effects'), { recursive: true, force: true });
   run('bunx', ['pagefind', '--site', out]);
 }
 
@@ -325,4 +348,12 @@ for (const [tag, newest] of superseded) {
       if (entry !== 'play') rmSync(join(cache, tag, entry), { recursive: true, force: true });
     }
   }
+}
+
+// Last, so that no version's cached build holds them, and only for a site
+// with an Effects page.
+const published = order.filter((version) => !only || only.includes(version)).map((version) => (version === latest ? dist : join(dist, 'versions', version)));
+if (effectsMedia.length > 0 && published.some(hasEffects)) {
+  mkdirSync(join(dist, 'effects'), { recursive: true });
+  for (const file of effectsMedia) cpSync(join(media, file), join(dist, 'effects', file));
 }

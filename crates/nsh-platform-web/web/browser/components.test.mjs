@@ -76,7 +76,7 @@ function componentsRuntime() {
     if (op === 303 && args[1] !== "component") sets.push(args.slice(1));
   };
   const reactive = {
-    getOwner: () => null, signal: () => () => false, cleanup() {}, computed: fn => fn, untracked: fn => fn(),
+    getOwner: () => null, signal: () => () => false, cleanup() {}, computed: fn => fn, untracked: fn => fn(), sharedReads: fn => fn(),
     runWithOwner: (_, fn) => fn(), renderEffect: fn => { runs.push(fn); fn(); },
   };
   const dom = createDom(invoke, values, reactive, () => true, () => {});

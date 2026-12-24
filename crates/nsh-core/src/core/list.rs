@@ -1587,6 +1587,30 @@ impl ListState {
         std::mem::take(&mut self.splice_anchor)
     }
 
+    /// A platform clamps the offset as the viewport grows or the content
+    /// shrinks, and reports where it went only later (Android at its next
+    /// layout, and step by step while the resize animates). A list that
+    /// follows its end is no further than the end it last anchored to:
+    /// scrolling on from the offset before the clamp would count it twice.
+    /// Bottom-aligned lists scroll to the nearer end themselves, and a list
+    /// without a height does not anchor its end.
+    pub(super) fn clamp_to_anchored_end(&mut self) {
+        if self.follow_end.is_none()
+            || self.parent
+            || self.inverted
+            || self.bottom()
+            || self.viewport <= 0.0
+            || self.user_owns_scroll()
+        {
+            return;
+        }
+        // A splice moved the offset already, not yet the platform.
+        let past = self.offset - self.splice_anchor - self.anchored_end;
+        if past > 0.0 {
+            self.offset -= past;
+        }
+    }
+
     /// Records a `ScrollBy` sent to the platform.
     pub(super) fn issue_scroll_by(&mut self, delta: f32) {
         self.issued += 1;
