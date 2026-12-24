@@ -121,13 +121,12 @@ they are. `rulers` are 1 point lines at columns a space wide (`State::ruler_xs`)
 
 The line numbers are the buffer's lines from 1, or the texts of the app's function (`lineNumbers`, `line_numbers.rs`).
 A function is asked for the lines of the rows made, the first and the last, never for each line of the text: a scroll
-asks again when the window of rows moves. What the function reads makes its texts again: a Rust function runs in a
-memo; a JS function is asked in the next JS turn with `Callback::call_tracked` (`components.md`, "Callbacks"), one
-question for the lines that came into the window (`Questions`). A line that leaves is let go: its text is dropped, a
-later answer for it is ignored, and it is asked again as it comes back. So a line has one question, and a question is
-followed only while it has a line. A change asks one new question about the whole window, as another function does; a
-line keeps its text until the answer. A line a JS function throws for has no text, and the log says why, once per
-question.
+asks about the lines that came. A Rust function runs in a memo, so what it reads makes its texts again. A JS function is
+asked in the next JS turn with `Callback::call_async`, untracked as every function prop's calls are (`Calendar`'s
+`disabledMatcher`): as with Monaco's `lineNumbers`, other texts take another function (`lineNumbers={relative(caret())}`),
+which is asked about the whole window while each line keeps its text until the answer. A line that leaves is let go: its
+text is dropped, a later answer for it is ignored, and it is asked again as it comes back. A line a JS function throws
+for has no text, and the log says why, once per batch of lines.
 
 The gutter is as wide as the widest text the function gave (`Widest`), or the digits of the line count without one. That
 width only grows while the function is the same, the text has as many lines and they keep their texts. It must not follow the lines asked: with

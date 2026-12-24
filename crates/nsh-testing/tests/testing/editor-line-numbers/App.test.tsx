@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 
-test("a line number function follows what the lines in view read", async () => {
+test("a line number function's texts stand beside the lines in view", async () => {
   const app = await open("./App.tsx");
   const asked = async () => {
     await app.press("id:count");
@@ -23,20 +23,16 @@ test("a line number function follows what the lines in view read", async () => {
   aligned("6500");
   await app.wait(100);
 
-  // The lines that read this one are gone: nothing asks again.
   const before = await asked();
-  await app.press("id:mark-3");
-  await app.wait(100);
-  expect(await asked()).toBe(before);
-
-  await app.press("id:mark-6");
+  await app.press("id:mark");
   await app.waitFor("6500/1");
   aligned("6500");
   // The lines around the view, not the 9 999 of the text.
   expect((await asked()) - before).toBeLessThan(300);
 
-  // Back where the value changed meanwhile.
+  // Back where the function was another one.
   await app.press("id:to-3500");
   await app.waitFor("3500/1");
+  aligned("3500");
   app.dispose();
 });

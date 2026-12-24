@@ -25,8 +25,8 @@ use super::controller::{Ed, text_width};
 ///
 /// The function takes the line as the editor counts it, from 0
 /// (`onLineNumberPress`), and is called for the lines in and around the
-/// view, the first and the last, and again when a signal it read changes. It
-/// only reads: one that writes a signal it reads is asked again and again.
+/// view, the first and the last. Set another function for other texts; a
+/// Rust one also runs again when a signal it read changes, so it only reads.
 #[derive(Clone, Default)]
 #[non_exhaustive]
 pub enum EditorLineNumbers {
@@ -363,85 +363,48 @@ impl Answers {
     }
 }
 
-/// Which question asks about each line wanted. A line has one: the question
-/// it came with. It is asked again when it comes back, so there are never
-/// more questions than lines.
-#[derive(Default)]
-struct Questions {
-    count: usize,
-    of: HashMap<u32, usize>,
-}
-
-impl Questions {
-    /// The lines wanted are `lines` now: the number of a new question, and
-    /// its lines (none: nothing to ask).
-    fn want(&mut self, lines: &[u32]) -> (usize, Vec<u32>) {
-        self.count += 1;
-        let before = std::mem::take(&mut self.of);
-        let mut new = Vec::new();
-        for &line in lines {
-            let question = before.get(&line).copied().unwrap_or_else(|| {
-                new.push(line);
-                self.count
-            });
-            self.of.insert(line, question);
-        }
-        (self.count, new)
-    }
-
-    /// The questions that still ask about a line.
-    fn open(&self) -> HashSet<usize> {
-        self.of.values().copied().collect()
-    }
-}
-
 /// Asks the app's JS function about the lines it was not asked about yet,
-/// all in the next JS turn, and follows what it reads for the lines wanted:
-/// another value, as another function, asks about all of them again. A line
-/// keeps the text it has until its answer comes.
+/// all in the next JS turn: a scroll asks only the lines that came. What it
+/// reads is not tracked (`Calendar`'s `disabledMatcher`): its answers stay
+/// while it does, and another function is asked about all of them. A line
+/// keeps the text it has until its answer comes, and loses it as it leaves.
 fn ask_js(numbers: Prop<EditorLineNumbers>, lines: Memo<Vec<u32>>) -> Answers {
     let answers = Answers {
         texts: stored(HashMap::new()),
         came: signal_with((), SignalEquals::Never),
     };
-    // Set when what the function read changes.
-    let stale = signal_with((), SignalEquals::Never);
     effect(move || {
-        stale.get();
         let EditorLineNumbers::Js(f) = numbers.get() else {
             answers.texts.with(HashMap::clear);
             return;
         };
-        let questions = stored(Questions::default());
-        let tasks = stored(HashMap::<usize, Spawned<()>>::new());
-        // A question outlives this run of the effect below.
+        // The lines wanted, which this function was asked about.
+        let asked = stored(HashSet::<u32>::new());
+        // Its answers come in even once other lines are wanted.
         let owner = Owner::current();
         effect(move || {
-            let (question, new) = lines.with(|lines| questions.with(|q| q.want(lines)));
-            let gone: Vec<_> = questions.with(|questions| {
-                // A line that left has no text to come back with.
-                let wanted = |line: &u32| questions.of.contains_key(line);
-                answers.texts.with(|t| t.retain(|line, _| wanted(line)));
-                let open = questions.open();
-                tasks.with(|tasks| tasks.extract_if(|q, _| !open.contains(q)).collect())
+            let wanted: HashSet<u32> = lines.with(|lines| lines.iter().copied().collect());
+            answers
+                .texts
+                .with(|texts| texts.retain(|line, _| wanted.contains(line)));
+            let before = asked.replace(wanted);
+            let new: Vec<u32> = lines.with(|lines| {
+                let new = lines.iter().filter(|line| !before.contains(line));
+                new.copied().collect()
             });
-            for (_, task) in gone {
-                task.cancel();
-            }
             if new.is_empty() {
                 return;
             }
-            let mut calls = f.call_tracked(new.iter().copied());
-            let task = owner.run(|| {
+            let results: Vec<_> = new.iter().map(|&line| f.call_async(line)).collect();
+            owner.run(|| {
                 spawn(async move {
-                    let results = calls.results().await;
                     let mut failed = None;
-                    for (line, text) in new.into_iter().zip(results) {
-                        let text = text.unwrap_or_else(|error| {
+                    for (line, result) in new.into_iter().zip(results) {
+                        let text = result.await.unwrap_or_else(|error| {
                             failed.get_or_insert((line, error));
                             SharedString::default()
                         });
-                        if questions.with(|q| q.of.get(&line) == Some(&question)) {
+                        if asked.with(|asked| asked.contains(&line)) {
                             answers.texts.with(|texts| texts.insert(line, text));
                         }
                     }
@@ -451,44 +414,9 @@ fn ask_js(numbers: Prop<EditorLineNumbers>, lines: Memo<Vec<u32>>) -> Answers {
                         log::error!(target: "js", "`lineNumbers` of line {line}: {error}");
                     }
                     answers.came.set(());
-                    calls.changed().await;
-                    stale.set(());
-                })
+                });
             });
-            tasks.with(|tasks| tasks.insert(question, task));
         });
     });
     answers
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Folding hides a few lines at a time and showing them asks again: the
-    /// questions before keep some of their lines, but not those that came
-    /// back, so they go as the last of theirs has.
-    #[test]
-    fn there_are_never_more_questions_than_lines() {
-        let all: Vec<u32> = (0..41).collect();
-        let mut questions = Questions::default();
-        assert_eq!(questions.want(&all), (1, all.clone()));
-        for a in (1..41).step_by(2) {
-            for b in (a + 2..41).step_by(2) {
-                let shown: Vec<u32> = all.iter().copied().filter(|&l| l != a && l != b).collect();
-                assert_eq!(questions.want(&shown).1, Vec::<u32>::new());
-                assert_eq!(questions.want(&all).1, [a, b]);
-                assert!(questions.open().len() <= all.len());
-            }
-        }
-    }
-
-    #[test]
-    fn a_line_that_comes_back_is_the_new_questions() {
-        let mut questions = Questions::default();
-        questions.want(&[0, 1, 2, 9]);
-        assert_eq!(questions.want(&[0, 2, 3, 9]), (2, vec![3]));
-        assert_eq!(questions.want(&[0, 1, 2, 9]), (3, vec![1]));
-        assert_eq!(questions.open(), HashSet::from([1, 3]));
-    }
 }

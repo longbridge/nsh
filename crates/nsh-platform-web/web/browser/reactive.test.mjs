@@ -190,7 +190,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom, () => {});
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), takePumps: () => { const asked = pumps; pumps = 0; return asked; }, hasPendingOps: () => wasm.nsh_browser_test_has_pending_ops() !== 0, edit: (id, text) => values.with([text], ([text]) => wasm.nsh_browser_test_edit(id, text)), typed: host => wasm.nsh_browser_test_typed(host), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), runPosted: () => wasm.nsh_browser_test_run_posted(), nodes: () => wasm.nsh_browser_test_nodes(), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), takePumps: () => { const asked = pumps; pumps = 0; return asked; }, hasPendingOps: () => wasm.nsh_browser_test_has_pending_ops() !== 0, edit: (id, text) => values.with([text], ([text]) => wasm.nsh_browser_test_edit(id, text)), typed: host => wasm.nsh_browser_test_typed(host), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), runPosted: () => wasm.nsh_browser_test_run_posted(), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -215,115 +215,6 @@ test("browser closures run on the shared Wasm reactive scheduler", { skip: !path
   assert.deepEqual(seen, [6, "disposed"]);
   close();
   assert.throws(() => count(), /disposed/);
-});
-
-test("tracked calls say once when what they read changes, and stop with their asker", { skip: !path }, async () => {
-  const f = await fixture();
-  const { api } = f;
-  const Box = f.modules().exports.get("test/browser").CallbackBox;
-  const by = api.signal(1), high = api.signal(0);
-  const over = api.computed(() => high() > 10);
-  const before = f.nodes();
-  let made = 0;
-  Box.follow(n => { made++; return over() ? 0 : n * by(); }, [1, 2, 3]);
-  assert.equal(made, 0, "not before the next turn");
-  f.runPosted();
-  assert.equal(f.nodes(), before + 1, "one effect for the calls");
-  assert.deepEqual(Box.results(), [1, 2, 3]);
-  by.set(1); high.set(3);
-  assert.equal(Box.changed(), false, "the values are the same");
-  by.set(4); by.set(5);
-  assert.equal(Box.changed(), true);
-  high.set(11);
-  assert.equal(Box.changed(), false, "said once");
-  assert.equal(made, 3, "asking again is the caller's");
-  Box.unfollow();
-  f.runPosted();
-  assert.equal(f.nodes(), before);
-
-  Box.follow(n => {
-    if (n === 2) throw new Error("no " + by());
-    return n === 4 ? new Promise(() => {}) : n;
-  }, [1, 2, 3, 4]);
-  f.runPosted();
-  assert.deepEqual(Box.results(), [1, -1, 3, -1], "a promise is no number");
-  Box.unfollow();
-  f.runPosted();
-  assert.equal(f.nodes(), before);
-
-  // Let go before the turn that would make the calls: none is made.
-  Box.follow(n => { made++; return n * by(); }, [1]);
-  Box.unfollow();
-  f.runPosted();
-  assert.equal(made, 3);
-  assert.equal(f.nodes(), before);
-
-  // Let go by a call: the ones after are not made, and the effect ends.
-  Box.follow(n => { made++; Box.unfollow(); return n * by(); }, [1, 2]);
-  f.runPosted();
-  assert.equal(made, 4);
-  f.runPosted();
-  assert.equal(f.nodes(), before);
-
-  // One still followed as the app goes, let go after.
-  Box.follow(n => n * by(), [1]);
-  f.runPosted();
-  f.close();
-  const next = f.restart();
-  next.modules().exports.get("test/browser").CallbackBox.unfollow();
-  next.runPosted();
-  next.close();
-});
-
-test("tracked calls own what the function makes", { skip: !path }, async () => {
-  const f = await fixture();
-  const { api } = f;
-  const Box = f.modules().exports.get("test/browser").CallbackBox;
-  const by = api.signal(1);
-  let ran = 0, cleaned = 0;
-  const numbers = n => { api.cleanup(() => cleaned++); return api.computed(() => { ran++; return n * by(); })(); };
-  Box.follow(numbers, [1, 2]);
-  f.runPosted();
-  assert.equal(ran, 2);
-  by.set(2);
-  assert.equal(Box.changed(), true);
-  assert.equal(cleaned, 2);
-  Box.unfollow();
-  f.runPosted();
-
-  ran = cleaned = 0;
-  Box.follow(numbers, [1, 2]);
-  f.runPosted();
-  Box.unfollow();
-  f.runPosted();
-  assert.deepEqual([ran, cleaned], [2, 2]);
-  by.set(3);
-  assert.equal(ran, 2, "nothing runs any more");
-  f.close();
-});
-
-test("a cleanup that throws leaves the turn to the others", { skip: !path }, async () => {
-  const f = await fixture();
-  const { api } = f;
-  const Box = f.modules().exports.get("test/browser").CallbackBox;
-  const by = api.signal(1);
-  let cleaned = 0, asked = 0;
-  const reported = [];
-  f.values.report = error => reported.push(error.message);
-  const before = f.nodes();
-  Box.follow(n => { api.cleanup(() => cleaned++); return n * by(); }, [1]);
-  // Let go of first.
-  Box.follow(n => { api.cleanup(() => { throw new Error("cleanup"); }); return n * by(); }, [1]);
-  f.runPosted();
-  Box.unfollow();
-  Box.unfollow();
-  Box.ask(() => { asked++; return 0; });
-  f.runPosted();
-  assert.deepEqual([cleaned, asked], [1, 1]);
-  assert.deepEqual(reported, ["cleanup"]);
-  assert.equal(f.nodes(), before);
-  assert.equal(by(), 1, "the next read does not throw it");
-  f.close();
 });
 
 test("what a posted call throws goes to its reply only", { skip: !path }, async () => {

@@ -1609,23 +1609,6 @@ pub(crate) fn render_effect_node(cx: *mut JsContext, func: JsValue) -> u32 {
     r::effect(Js::new(cx), Kind::Effect, func, UNDEFINED)
 }
 
-/// Makes a render effect running `func` (owned) that nothing owns, called
-/// between computations, and runs it; its handle, for [`stop_effect`].
-pub(crate) fn start_effect(cx: *mut JsContext, func: JsValue) -> (u32, u32) {
-    let id = render_effect_node(cx, func);
-    // SAFETY: a short borrow.
-    (id, unsafe { graph(cx) }.generation(id))
-}
-
-/// Ends the effect of handle (`id`, `generation`) ([`start_effect`]), with
-/// what it owns.
-pub(crate) fn stop_effect(cx: *mut JsContext, (id, generation): (u32, u32)) {
-    // SAFETY: a short borrow.
-    if unsafe { graph(cx) }.live(id, generation, u32::MAX) {
-        dispose_owner(cx, id);
-    }
-}
-
 /// Makes a user effect (`createEffect`) running `func` (owned) under the
 /// current owner, after the render; `func` gets the value its last run
 /// returned (`undefined` at first).

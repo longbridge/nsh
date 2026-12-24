@@ -557,13 +557,12 @@ file, or for relative line numbers. The function takes a line from 0, the same l
 returns the text to show:
 
 ```tsx tabs
-// Runs again when `caret` changes.
 const caret = signal(0);
-const relative = (line: number) => `${line === caret() ? line + 1 : Math.abs(line - caret())}`;
+const relative = (at: number) => (line: number) => `${line === at ? line + 1 : Math.abs(line - at)}`;
 
 <Editor
   value={source()}
-  lineNumbers={relative}
+  lineNumbers={relative(caret())}
   onSelectionChange={({ selections }) => caret.set(selections.at(-1)!.head.line)}
 />
 ```
@@ -584,8 +583,9 @@ editor()
     })
 ```
 
-- **Updates.** The function runs again when a signal it read changes. It must only read signals, not write them, and
-  return the same text for the same line until one changes.
+- **Updates.** In TSX, pass another function to show other texts. Read the signal where you set the prop, as
+  `relative(caret())` does. A signal read inside the function does not run it again. A Rust function runs again when a
+  signal it read changes; it must not write signals.
 - **Calls.** The editor calls the function for the lines in and near the view, the first line and the last line. It
   never calls it for every line of a long text.
 - **Width.** The gutter fits the widest text it has shown, and at least two digits, in the editor's font. It gets wider

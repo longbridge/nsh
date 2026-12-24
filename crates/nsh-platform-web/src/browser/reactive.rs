@@ -224,32 +224,6 @@ impl Runtime {
     pub(super) fn dispose(&self, owner: u32) {
         r::dispose_owner(self.host(), owner);
     }
-    /// Makes a render effect running `func` that nothing owns, called
-    /// between computations, and runs it; its handle, for
-    /// [`Runtime::stop_effect`].
-    pub(super) fn start_effect(&self, func: Value) -> (u32, u32) {
-        let id = r::effect(self.host(), Kind::Effect, func, Value(0));
-        (id, unsafe { self.host().graph() }.generation(id))
-    }
-    /// Ends the effect of handle (`id`, `generation`), with what it owns.
-    pub(super) fn stop_effect(&self, (id, generation): (u32, u32)) {
-        if unsafe { self.host().graph() }.live(id, generation, u32::MAX) {
-            self.dispose(id);
-        }
-    }
-    /// The error a run kept, if any.
-    pub(super) fn take_error(&self) -> Option<PropError> {
-        unsafe { self.host().graph() }
-            .data
-            .error
-            .take()
-            .map(PropError)
-    }
-    /// The nodes in use (tests).
-    #[cfg(feature = "browser-tests")]
-    pub(super) fn nodes(&self) -> usize {
-        unsafe { self.host().graph() }.slots().0
-    }
     /// The running effect, as what gives a text.
     pub(super) fn text_binding(&self) -> TextBinding {
         let graph = unsafe { self.host().graph() };

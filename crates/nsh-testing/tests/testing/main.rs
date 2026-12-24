@@ -1447,7 +1447,7 @@ fn a_rust_components_event_handler_runs_in_one_batch() {
 }
 
 #[test]
-fn an_editors_line_number_function_follows_what_the_lines_in_view_read() {
+fn an_editors_line_number_texts_stand_beside_the_lines_in_view() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],
         compile: compiler(vec![nsh_base::registry()]),

@@ -8220,7 +8220,7 @@ fn an_editors_js_line_numbers_show_and_follow_a_new_function() {
     assert!((1..300).contains(&asked), "asked {asked} times");
 }
 
-const BASE_EDITOR_TRACKED_LINE_NUMBERS: &str = r##"import { mount, signal, Text, View } from "nsh";
+const BASE_EDITOR_RELATIVE_LINE_NUMBERS: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { Editor } from "nsh/base";
 
 let asked = 0;
@@ -8230,15 +8230,15 @@ function App() {
   const other = signal(0);
   const count = signal(0);
   const shown = signal(true);
-  const relative = (line: number) => {
+  const relative = (at: number) => (line: number) => {
     asked += 1;
-    return line === caret() ? `at ${line}` : `${Math.abs(line - caret())} off`;
+    return line === at ? `at ${line}` : `${Math.abs(line - at)} off`;
   };
   return (
     <View>
       <If when={shown()}>
         <View style={{ width: 400, height: 200 }}>
-          <Editor value={"one\ntwo\nthree\nfour"} lineNumbers={relative} style={{ flex: 1 }} />
+          <Editor value={"one\ntwo\nthree\nfour"} lineNumbers={relative(caret())} style={{ flex: 1 }} />
         </View>
       </If>
       <View testID="move" onPress={() => caret.update((at) => at + 1)} />
@@ -8254,12 +8254,12 @@ function App() {
 mount(App);
 "##;
 
-/// A TSX `lineNumbers` function is asked again when a signal it reads
-/// changes, each line once, as a Rust one is; not for another signal, nor
-/// once the editor is gone.
+/// A TSX `lineNumbers` made from a signal is another function as it changes,
+/// asked once about each line; not for another signal, nor once the editor
+/// is gone.
 #[test]
-fn an_editors_js_line_numbers_follow_the_signals_they_read() {
-    let (engine, rx) = start(BASE_EDITOR_TRACKED_LINE_NUMBERS);
+fn an_editors_js_line_numbers_made_from_a_signal_follow_it() {
+    let (engine, rx) = start(BASE_EDITOR_RELATIVE_LINE_NUMBERS);
     let mut all = until(&rx, |b| shows(b, "at 0") && shows(b, "3 off"));
     all.extend(settle(&rx));
     let press = |all: &mut Vec<MountBatch>, name: &str| {
@@ -8302,48 +8302,6 @@ fn an_editors_js_line_numbers_follow_the_signals_they_read() {
         None,
         "nobody asks for an editor that is gone"
     );
-}
-
-const BASE_EDITOR_FOLDED_LINE_NUMBERS: &str = r##"import { mount, signal, View } from "nsh";
-import { Editor, type EditorRef } from "nsh/base";
-
-const marks = [0, 0, 0].map(() => signal("old"));
-let editor!: EditorRef;
-
-mount(() => (
-  <View>
-    <View style={{ width: 400, height: 200 }}>
-      <Editor ref={r => (editor = r)} value={"one\ntwo\nthree"} lineNumbers={line => `${line} ${marks[line]()}`} style={{ flex: 1 }} />
-    </View>
-    <View testID="fold" onPress={() => editor.setFolds([{ startLine: 0, endLine: 1 }])} />
-    <View testID="open" onPress={() => editor.setFolds([])} />
-    <View testID="mark" onPress={() => marks[1].set("new")} />
-  </View>
-));
-"##;
-
-/// A line that comes back shows no text from before it left, which nobody
-/// followed meanwhile.
-#[test]
-fn an_editors_js_line_number_is_asked_again_as_its_line_comes_back() {
-    let (engine, rx) = start(BASE_EDITOR_FOLDED_LINE_NUMBERS);
-    let mut all = until(&rx, |b| shows(b, "1 old"));
-    all.extend(settle(&rx));
-    let press = |name: &str| {
-        let id = test_view(&all, name);
-        engine
-            .control()
-            .dispatch_event(id, EventKind::Press, EventPayload::None);
-        settle(&rx)
-    };
-    press("fold");
-    // Asked on its own now, and let go of on its own.
-    assert!(press("open").iter().any(|b| shows(b, "1 old")));
-    press("fold");
-    assert!(press("mark").is_empty(), "nothing on screen shows it");
-    let back = press("open");
-    assert!(back.iter().any(|b| shows(b, "1 new")));
-    assert!(!back.iter().any(|b| shows(b, "1 old")));
 }
 
 /// A line the function throws for has no text, and the log says why.

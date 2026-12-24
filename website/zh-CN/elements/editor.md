@@ -450,13 +450,12 @@ const folded = new Map<string, EditorFoldRange[]>();
 传入函数可以自定义每一行显示的文字，适合保留原文件行号的代码片段，或者相对行号。函数的参数是从 0 开始的行，与 `onLineNumberPress` 报告的一致，返回值就是要显示的文字：
 
 ```tsx tabs
-// `caret` 变化时会再次运行。
 const caret = signal(0);
-const relative = (line: number) => `${line === caret() ? line + 1 : Math.abs(line - caret())}`;
+const relative = (at: number) => (line: number) => `${line === at ? line + 1 : Math.abs(line - at)}`;
 
 <Editor
   value={source()}
-  lineNumbers={relative}
+  lineNumbers={relative(caret())}
   onSelectionChange={({ selections }) => caret.set(selections.at(-1)!.head.line)}
 />
 ```
@@ -477,7 +476,7 @@ editor()
     })
 ```
 
-- **更新**：函数读取的 signal 变化时，会自动再次运行。函数只能读取 signal，不能写入；只要 signal 没变，同一行就应返回相同的文字。
+- **更新**：在 TSX 中，要显示不同的文字，就传入另一个函数。像 `relative(caret())` 这样，在设置属性的地方读取 signal；在函数内部读取的 signal 变化时，函数不会再次运行。Rust 函数读取的 signal 变化时会自动再次运行，但不能在函数里写入 signal。
 - **调用**：编辑器只为视口内和附近的行、第一行和最后一行调用函数。文本再长，也不会逐行调用。
 - **宽度**：行号栏能容纳显示过的最宽的文字，至少两位数字宽，按编辑器的字体计算。更宽的文字滚动到视口内时，行号栏会变宽；滚出视口后宽度不变。只有文字、函数或行数变化时才会变窄。
 - **首次显示**：Rust 函数的文字从第一帧就有。TSX 函数的文字在编辑器刚显示后才到，行号栏这时可能变宽一次，正文随之右移。
