@@ -7617,7 +7617,8 @@ impl Mounter {
     /// vertical bar) on the side the picture is nearest. A transform going
     /// back to the identity starts no layout pass, so the bar would stay
     /// there, and the stack's safe area with what it was measured through
-    /// the transform, until something else lays it out.
+    /// the transform, until something else lays it out. The scroll
+    /// indicators of its pages are left behind too ([`replace_indicators`]).
     fn lay_out_untransformed(&mut self) {
         if self.untransformed.is_empty() {
             return;
@@ -7630,17 +7631,30 @@ impl Mounter {
             nav.viewIfLoaded()
                 .is_some_and(|v| views.iter().any(|t| v.isDescendantOfView(t)))
         };
+        let mut stacks = Vec::new();
         for (_, slot) in self.views.iter() {
             if let Native::Stack(stack) = &slot.native
                 && inside(&stack.nav)
             {
                 crate::navigation::lay_out_in_place(&stack.nav);
+                stacks.extend(stack.nav.viewIfLoaded());
             }
         }
         // A collapsed split's pages are in its compact stack.
         for split in self.splits.values() {
             if inside(&split.compact.nav) {
                 crate::navigation::lay_out_in_place(&split.compact.nav);
+                stacks.extend(split.compact.nav.viewIfLoaded());
+            }
+        }
+        if stacks.is_empty() {
+            return;
+        }
+        for (_, slot) in self.views.iter() {
+            if let Native::Scroll(scroll) = &slot.native
+                && stacks.iter().any(|stack| scroll.isDescendantOfView(stack))
+            {
+                replace_indicators(scroll);
             }
         }
     }
@@ -7789,6 +7803,31 @@ pub(crate) fn first_scroll_view(view: &UIView) -> Option<Retained<UIScrollView>>
         queue = next;
     }
     None
+}
+
+/// Has UIKit work out again how far the indicators of `scroll` keep from its
+/// edges.
+///
+/// For a scroll view that fills a stack's page, UIKit takes that distance
+/// from where the transforms around the stack show it, and keeps it: while a
+/// push drawer has the stack aside, the part past the window's edge counts
+/// as covered, by as much as the stack was moved (`safeAreaInsets` stays as
+/// it was). The next change of traits, such as those for the app switcher's
+/// pictures, puts the indicators there. The transform going back does not
+/// take it away, nor does a layout pass or scrolling: a change of the
+/// indicators' own insets does.
+fn replace_indicators(scroll: &UIScrollView) {
+    let nudged = |mut insets: objc2_ui_kit::UIEdgeInsets| {
+        insets.right += 1.0;
+        insets.bottom += 1.0;
+        insets
+    };
+    let vertical = scroll.verticalScrollIndicatorInsets();
+    scroll.setVerticalScrollIndicatorInsets(nudged(vertical));
+    scroll.setVerticalScrollIndicatorInsets(vertical);
+    let horizontal = scroll.horizontalScrollIndicatorInsets();
+    scroll.setHorizontalScrollIndicatorInsets(nudged(horizontal));
+    scroll.setHorizontalScrollIndicatorInsets(horizontal);
 }
 
 /// Adds or removes a gesture recognizer.
