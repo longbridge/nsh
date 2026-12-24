@@ -9,8 +9,12 @@ inputs:
   cache:
     description: >
       The cache's name, one per job (and matrix entry) that builds a different
-      set of dependencies, so jobs never overwrite each other's caches.
-    required: true
+      set of dependencies, so jobs never overwrite each other's caches. None
+      for a job few pull requests run: GitHub keeps 10 GB of caches for the
+      repository and drops the least recently used ones past that, so every
+      cache kept here is one a job every pull request runs may miss.
+    required: false
+    default: ""
   lockfiles:
     description: >
       The lockfiles of the workspaces the job builds (a `hashFiles` pattern):
@@ -19,6 +23,14 @@ inputs:
       every job save its cache again.
     required: false
     default: Cargo.lock
+
+outputs:
+  key:
+    description: The key main saves the job's cache under.
+    value: ${{ steps.key.outputs.prefix }}${{ hashFiles(inputs.lockfiles) }}
+  saved:
+    description: '"true" when main had saved it already.'
+    value: ${{ steps.cache.outputs.cache-hit }}
 
 runs:
   using: composite
@@ -92,8 +104,14 @@ runs:
     # that take minutes.
     # A self-hosted runner keeps its own: the fork's builds stay on the
     # machine between jobs, which the cache would only download again.
+    # Main restores no other lockfile's cache (no `restore-keys`): it would
+    # save what that one held along with its own, and each cache would grow
+    # with every change to the lockfile until it pushed out the others.
+    # `actions/cache` saves only when its job succeeds: a long job saves at
+    # its end itself, from the outputs above (linux.yml, windows.yml).
     - name: Cache dependencies
-      if: github.ref == 'refs/heads/main' && runner.environment == 'github-hosted'
+      id: cache
+      if: inputs.cache != '' && github.ref == 'refs/heads/main' && runner.environment == 'github-hosted'
       uses: actions/cache@v4
       with:
         path: |
@@ -101,9 +119,8 @@ runs:
           ~/.cargo/git/db/
           ~/.cargo/targets/shared-deps/
         key: ${{ steps.key.outputs.prefix }}${{ hashFiles(inputs.lockfiles) }}
-        restore-keys: ${{ steps.key.outputs.prefix }}
     - name: Restore dependencies
-      if: github.ref != 'refs/heads/main' && runner.environment == 'github-hosted'
+      if: inputs.cache != '' && github.ref != 'refs/heads/main' && runner.environment == 'github-hosted'
       uses: actions/cache/restore@v4
       with:
         path: |

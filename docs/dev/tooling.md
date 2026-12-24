@@ -1619,11 +1619,9 @@ Some checks run on the organization's self-hosted runners, which keep their buil
 `runs-on` says where it runs. On a self-hosted runner a job installs its toolchain without making it the machine's
 default (`RUSTUP_TOOLCHAIN` picks it) and skips the dependency caches. The Linux ones (`public`, `Linux`, `X64`) take
 one job each and run a job more slowly than GitHub's runners, but a pull request's job waits less for them: they take
-the Linux runs of Core, Compat, Examples, TUI, Rust application's `check` and GPUI. Linux's `check` and
-`gpui-gallery` stay on GitHub's runners: the examples' tests in windows run in real time, and on the slower machines
-they time out waiting for what they press. The `examples` jobs run the TSX examples' tests beside the lints and unit
-tests, in a job of their own, because they spend minutes building what they run; the two examples with Rust crates
-stay in `check`, where those steps already built their hosts. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
+the Linux runs of Core, Compat, Examples, TUI, Rust application's `check` and GPUI. Linux's and Windows' `check` stay
+on GitHub's runners: the examples' tests in windows run in real time, and on the slower machines they time out waiting
+for what they press. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
 on `main` run every check on GitHub's runners.
 
 Distribution and crate publication use GitHub-hosted runners in native-shell/publisher.
