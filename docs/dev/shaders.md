@@ -298,8 +298,8 @@ are `Restrict`, so out-of-range indices read in range as they do under wgpu. `ns
 encodes the layer for `nsh.js`'s `op_sh` as JSON: the program's key (its hash), both shaders, the block names, the
 words, the slots as `[word, kind]`, `animated`, `paused` and the optional `frameRate` of a fill.
 
-`nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on an `OffscreenCanvas` where there is
-one), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
+`nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on a `<canvas>` outside the
+document: Firefox copies an `OffscreenCanvas` through main memory), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
 corner of the shared canvas at its size times the device pixel ratio and zoom (at most 4096 a side), and the picture
 is copied on the GPU into the view's own `<canvas class="nsh-shader">` (`drawImage` of that corner), which is inserted
 first among the view's children and inherits its `border-radius`. The shared canvas fits the largest view that draws
