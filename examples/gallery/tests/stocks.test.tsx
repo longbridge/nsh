@@ -202,3 +202,29 @@ test("the candles of earlier sessions add up to their days", () => {
     }
   }
 });
+
+test("every period shows the same earlier session, however long the market has run", () => {
+  for (const stock of createMarket().stocks) {
+    const minutes = sessionsBefore(stock, 1, 60);
+    stock.anchor *= 1.01;
+    const fives = sessionsBefore(stock, 1, 300);
+    expect(fives.map((c) => c.c)).toEqual(minutes.filter((_, i) => i % 5 === 4).map((c) => c.c));
+  }
+});
+
+test("ten sessions of every stock have a price in every minute", () => {
+  for (const stock of createMarket().stocks) {
+    expect(sessionsBefore(stock, 10, 60).every((c) => c.l > 0 && c.h >= c.l && c.v > 0)).toBe(true);
+  }
+});
+
+test("another period lets go of the candle under the pointer", async () => {
+  const app = await start(desktop);
+  await app.press("label:Kelpwise Foods");
+  await app.press("1m");
+  await app.hover("label:KLPW 1m chart");
+  await app.press("1D");
+  await app.waitFor("label:KLPW 1D chart");
+  await app.hover("label:KLPW 1D chart");
+  expect(app.texts().some((t) => t.includes("NaN"))).toBe(false);
+});

@@ -276,7 +276,8 @@ export function sessionsBefore(stock: Stock, count: number, span: number): Candl
 /** The minutes of the session `day` days before today: a walk from the day's open to its close, stretched to its high and its low. */
 function sessionOf(stock: Stock, day: number): Candle[] {
   const d = stock.days[stock.days.length - day];
-  const rand = random(day * 104729 + Math.round(stock.anchor * 1000));
+  // Seeded by the day alone, so every period shows the same session whenever it is opened.
+  const rand = random(day * 104729 + Math.round(d.o * 1000) + Math.round(d.c * 7919));
   const walk = [0];
   for (let i = 1; i <= SESSION; i++) walk.push(walk[i - 1] + gauss(rand));
   const drift = walk[SESSION] / SESSION;
@@ -288,7 +289,8 @@ function sessionOf(stock: Stock, day: number): Candle[] {
     else if (walk[i] < 0) down = Math.min(down, (d.l - line(i)) / walk[i]);
   }
   walk[SESSION] = 0;
-  const at = (i: number) => round(line(i) + walk[i] * (walk[i] > 0 ? up : down), stock.tick);
+  // A walk that stays on one side leaves the other's stretch infinite: a zero is no step at all.
+  const at = (i: number) => round(line(i) + (walk[i] ? walk[i] * (walk[i] > 0 ? up : down) : 0), stock.tick);
   const out: Candle[] = [];
   for (let i = 0; i < SESSION; i++) {
     const o = at(i), c = at(i + 1);
@@ -297,6 +299,9 @@ function sessionOf(stock: Stock, day: number): Candle[] {
     const busy = 0.6 + 1.2 * ((2 * i) / SESSION - 1) ** 2;
     out.push({ t: OPEN + i * 60, day, o, c, h: round(Math.min(d.h, Math.max(o, c) + wick()), stock.tick), l: round(Math.max(d.l, Math.min(o, c) - wick()), stock.tick), v: (d.v / SESSION) * busy * (0.6 + rand() * 0.8), a: c });
   }
+  // Such a walk has not been to the day's high or low: its nearest minute's wick has.
+  out.reduce((a, b) => (b.h > a.h ? b : a)).h = d.h;
+  out.reduce((a, b) => (b.l < a.l ? b : a)).l = d.l;
   return out;
 }
 

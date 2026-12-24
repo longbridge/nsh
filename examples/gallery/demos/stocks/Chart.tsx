@@ -163,21 +163,26 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
     // The drawing this causes puts the crosshair in place.
     cursor.set(i);
   };
+  /** The candle the pointer reads: the oldest shown once its own has scrolled away. */
+  const pointed = () => {
+    const i = cursor();
+    return i === null ? null : Math.max(view().first, Math.min(data().length - 1, i));
+  };
   const focus = () => {
     const d = data();
-    return d[cursor() ?? d.length - 1];
+    return d[pointed() ?? d.length - 1];
   };
   const p = (v: number) => price(v, props.stock);
   const prevClose = () => props.stock.quote().prevClose;
   /** What the readout's change is from: the previous close, or a candle's from the one before it. */
   const from = () => {
     if (intraday()) return prevClose();
-    const d = data(), i = cursor() ?? d.length - 1;
+    const d = data(), i = pointed() ?? d.length - 1;
     return i > 0 ? d[i - 1].c : d[i].o;
   };
   /** The readout's left edge: beside the cursor, flipped near the right. */
   const readoutLeft = () => {
-    const i = cursor();
+    const i = pointed();
     if (i === null) return 0;
     const x = X(i);
     return x > width() / 2 ? Math.max(0, x - READOUT - 10) : Math.min(width() - READOUT, x + 10);
@@ -203,7 +208,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
     for (let i = f.first; i < end; i++) {
       const c = d[i];
       const h = Math.max(1, (c.v / (most || 1)) * f.volH);
-      cx.fillStyle = alpha(c.c >= c.o ? colors.up : colors.down, cursor() === i ? 0.95 : 0.45);
+      cx.fillStyle = alpha(c.c >= c.o ? colors.up : colors.down, pointed() === i ? 0.95 : 0.45);
       cx.beginPath();
       cx.roundRect(X(i) - bar / 2, f.volTop + f.volH - h, bar, h, [r, r, 0, 0]);
       cx.fill();
@@ -240,7 +245,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
       cx.lineTo(x, f.volTop + f.volH);
       cx.stroke();
       // The crosshair's pill takes the place of a label it would touch.
-      const at = cursor();
+      const at = pointed();
       if (at !== null && Math.abs(X(at) - x) < PILL / 2 + half + 4) continue;
       cx.fillStyle = colors.faint;
       cx.textAlign = "center";
@@ -372,7 +377,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
         else={
           <Each of={averages}>
             {(a) => {
-              const v = () => average(data(), cursor() ?? data().length - 1, a().n);
+              const v = () => average(data(), pointed() ?? data().length - 1, a().n);
               return <Legend color={a().color} label={`MA${a().n}`} value={v() === null ? "–" : p(v()!)} />;
             }}
           </Each>
@@ -391,7 +396,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
         <>
           {/* As wide as its labels beside the legend; across a phone's row. */}
           <View style={{ flexShrink: 0, flexGrow: props.height ? 0 : 1, marginStart: -5 }}>
-            <Segmented options={periods} value={period()} onChange={(v) => period.set(v)} size="small" fill={!props.height} />
+            <Segmented options={periods} value={period()} onChange={(v) => { pick(null); period.set(v); }} size="small" fill={!props.height} />
           </View>
           <If when={props.height}>
             <View style={{ flex: 1 }} />
@@ -441,7 +446,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
             cx.textBaseline = "middle";
             cx.textAlign = "left";
             cx.lineWidth = 1;
-            const at = cursor();
+            const at = pointed();
             const cross = at !== null && at < d.length ? Y(d[at].c) : null;
             const unit = intraday() ? prevClose() / 100 : 1;
             const zero = intraday() ? prevClose() : 0;
@@ -548,7 +553,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
               translate: [centerX, cy],
             }}
           />
-          <If when={cursor() !== null}>
+          <If when={pointed() !== null}>
             {/* Its price and its time, on the axes. */}
             <View style={{ position: "absolute", top: -9, right: 0, width: pad.right - 2, height: 18, borderRadius: 5, alignItems: "center", justifyContent: "center", backgroundColor: colors.text, translate: [0, cy] }}>
               <Text style={{ fontSize: 11, fontWeight: "600", color: colors.surface, fontVariant: ["tabular-nums"] }}>{p(focus().c)}</Text>
@@ -558,7 +563,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
             </View>
           </If>
           {/* A phone's intraday line is as small as the card: the legend and the axes read it out. */}
-          <If when={cursor() !== null && (props.height || !intraday())}>
+          <If when={pointed() !== null && (props.height || !intraday())}>
             <View
               style={{
                 position: "absolute",

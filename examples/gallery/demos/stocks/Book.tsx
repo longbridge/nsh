@@ -50,8 +50,10 @@ export function Depth(props: { market: Market; stock: Stock }) {
     const b = book();
     if (!b.bids.length || !b.asks.length) return null;
     const mid = (b.bids[0].price + b.asks[0].price) / 2;
-    const target = mid + (at * 2 - 1) * SPAN * props.stock.tick;
-    const bid = target <= mid;
+    const pointed = mid + (at * 2 - 1) * SPAN * props.stock.tick;
+    const bid = pointed <= mid;
+    // Between the two sides, the nearest one's best price.
+    const target = bid ? Math.min(pointed, b.bids[0].price) : Math.max(pointed, b.asks[0].price);
     const levels = bid ? b.bids : b.asks;
     let total = 0;
     for (const l of levels) if (bid ? l.price >= target : l.price <= target) total += l.size;
