@@ -99,6 +99,10 @@ pub(crate) struct InputIvars {
     /// The whole text is selected when the input takes the focus
     /// (`selectTextOnFocus`).
     select_on_focus: Cell<bool>,
+    /// The focus the input has selects its text (`began_editing`): `false`
+    /// until it did, `None` without `selectTextOnFocus` and once a press
+    /// passed on to the input came after it ([`Input::place_caret`]).
+    focus_selected: Cell<Option<bool>>,
     /// `autoFocus` was asked for while the view had no window, where UIKit
     /// answers `false` to `becomeFirstResponder`: taken once it is in one.
     focus_when_shown: Cell<bool>,
@@ -173,6 +177,7 @@ impl Default for InputIvars {
             edit_menu: RefCell::new(None),
             edit_interaction: RefCell::new(None),
             select_on_focus: Cell::new(false),
+            focus_selected: Cell::new(None),
             focus_when_shown: Cell::new(false),
             focus_reported: Cell::new(false),
             editable_changing: Cell::new(false),
@@ -2127,6 +2132,17 @@ pub(crate) fn selection(view: &UIView) -> Option<(u32, u32)> {
     }
 }
 
+/// Whether an input view's text is selected, all of it.
+fn selects_all(view: &UIView) -> bool {
+    // SAFETY: UITextField and UITextView adopt UITextInput.
+    let length: isize = unsafe {
+        let begin: Retained<AnyObject> = msg_send![view, beginningOfDocument];
+        let end: Retained<AnyObject> = msg_send![view, endOfDocument];
+        msg_send![view, offsetFromPosition: &*begin, toPosition: &*end]
+    };
+    length > 0 && selection(view) == Some((0, length as u32))
+}
+
 /// The caret at the end of the selection of an input view, in the input's
 /// coordinates (its container), drawn or not.
 pub(crate) fn caret(view: &UIView) -> Option<Bounds<Points>> {
@@ -2185,7 +2201,14 @@ pub(crate) fn text_view_focused(target: &EventTarget, view: &UITextView, focused
 /// drag, a Shift-click) is the user's and stays.
 pub(crate) fn began_editing(view: &UIView) {
     // Not when the focus is only taken back after a change of `readOnly`.
-    if !ivars_of(view).is_some_and(|i| i.select_on_focus.get() && !i.editable_changing.get()) {
+    let Some(ivars) = ivars_of(view) else { return };
+    if ivars.editable_changing.get() {
+        return;
+    }
+    ivars
+        .focus_selected
+        .set(ivars.select_on_focus.get().then_some(false));
+    if !ivars.select_on_focus.get() {
         return;
     }
     let began = selection(view);
@@ -2196,8 +2219,10 @@ pub(crate) fn began_editing(view: &UIView) {
         let Some(view) = weak.into_inner(mtm).load() else {
             return;
         };
+        let Some(ivars) = ivars_of(&view) else { return };
+        let asked = ivars.focus_selected.take();
         // Blurred meanwhile, or the prop was turned off.
-        if !view.isFirstResponder() || !ivars_of(&view).is_some_and(|i| i.select_on_focus.get()) {
+        if !view.isFirstResponder() || !ivars.select_on_focus.get() {
             return;
         }
         let now = selection(&view);
@@ -2206,6 +2231,7 @@ pub(crate) fn began_editing(view: &UIView) {
         }
         // Reported as any other selection change, by the delegate.
         set_selection(&view, 0, u32::MAX);
+        ivars.focus_selected.set(asked.map(|_| true));
     });
 }
 
@@ -2556,6 +2582,35 @@ impl Input {
     /// Selects `start..end` of the text.
     pub(crate) fn select(&self, start: u32, end: u32) {
         set_selection(self.editor_view(), start, end);
+    }
+
+    /// Puts the caret where a tap at `at` (the input's coordinates) would
+    /// (`Command::SetSelectionAt`, after the focus a press passed on to the
+    /// input gave it): nothing while it is not edited, nor over the text
+    /// that focus selects (`selectTextOnFocus`), as a tap's.
+    pub(crate) fn place_caret(&self, at: nsh_core::geometry::Point<Points>) {
+        let view = self.editor_view();
+        if !view.isFirstResponder() {
+            return;
+        }
+        // Selected on a later turn ([`began_editing`]), or already: taking
+        // the focus can run that turn.
+        match ivars_of(view).and_then(|i| i.focus_selected.take()) {
+            Some(false) => return,
+            Some(true) if selects_all(view) => return,
+            _ => {}
+        }
+        let point = CGPoint::new(at.x.0.into(), at.y.0.into());
+        let point = view.convertPoint_fromView(point, Some(&self.container));
+        // SAFETY: UITextField and UITextView adopt UITextInput.
+        unsafe {
+            let position: Option<Retained<AnyObject>> =
+                msg_send![view, closestPositionToPoint: point];
+            let Some(position) = position else { return };
+            let caret: Option<Retained<AnyObject>> =
+                msg_send![view, textRangeFromPosition: &*position, toPosition: &*position];
+            let _: () = msg_send![view, setSelectedTextRange: caret.as_deref()];
+        }
     }
 
     /// Applies a configuration; switching `multiline` swaps the editor.

@@ -110,6 +110,19 @@ const WATCHER_DEFER: Duration = Duration::from_millis(200);
 const FADE_IN: f64 = 150.0;
 const FADE_OUT: f64 = 120.0;
 
+/// The priority of the style sheets NSH draws its own widgets with: over the
+/// user's `~/.config/gtk-4.0/gtk.css`, where many GTK themes are installed.
+/// Of two sheets GTK takes the one of the higher priority, however specific
+/// the other's selectors are, so a theme's `textview > text` or `.background`
+/// would paint over what the app chose. The sheets of GTK's menus and window
+/// buttons ([`crate::menu_style`]) and of the development overlays stay
+/// below the user's.
+///
+/// Sheets that go over others take the next ones: [`UNCOMPOSITED_CSS`] and an
+/// input's own `+ 1`, its animated color and a popup's reset `+ 2`, a popup's
+/// shadow `+ 3`.
+pub(crate) const STYLE_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_USER + 1;
+
 const CSS: &str = "
 window.nsh-transparent { background: none; }
 window.nsh-no-shadow, window.nsh-no-shadow.csd { box-shadow: none; }
@@ -123,7 +136,7 @@ window.nsh-no-shadow, window.nsh-no-shadow.csd { box-shadow: none; }
 }
 .nsh-dark .nsh-dialog-card { background-color: #171717; color: #fafafa; border-color: #262626; }
 .nsh-dialog-card.sheet { padding: 6px; }
-.nsh-dialog-title { font-size: 17px; font-weight: 600; }
+.nsh-dialog-title { font-size: 17px; font-weight: 600; color: inherit; }
 .nsh-dialog-message { font-size: 14px; color: #737373; }
 .nsh-dark .nsh-dialog-message { color: #a3a3a3; }
 .nsh-dialog-card.sheet .nsh-dialog-title { font-size: 13px; color: #737373; }
@@ -134,6 +147,7 @@ button.nsh-dialog-button {
   background-image: none; background-color: #ffffff; color: #0a0a0a;
   box-shadow: none; font-size: 14px; font-weight: 500;
 }
+button.nsh-dialog-button > label { color: inherit; }
 button.nsh-dialog-button:hover { background-color: #f5f5f5; }
 button.nsh-dialog-button:active { background-color: #e5e5e5; }
 .nsh-dark button.nsh-dialog-button { background-color: #171717; color: #fafafa; border-color: #262626; }
@@ -367,11 +381,7 @@ pub(crate) fn install() {
     };
     let provider = gtk::CssProvider::new();
     provider.load_from_string(CSS);
-    gtk::style_context_add_provider_for_display(
-        &display,
-        &provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
+    gtk::style_context_add_provider_for_display(&display, &provider, STYLE_PRIORITY);
     let menus = gtk::CssProvider::new();
     menus.load_from_string(&crate::menu_style::css(&Default::default()));
     gtk::style_context_add_provider_for_display(
@@ -708,11 +718,7 @@ fn sync_composited(display: &gdk::Display) {
     });
     if let Some(provider) = toggle {
         if want {
-            gtk::style_context_add_provider_for_display(
-                display,
-                &provider,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-            );
+            gtk::style_context_add_provider_for_display(display, &provider, STYLE_PRIORITY + 1);
         } else {
             gtk::style_context_remove_provider_for_display(display, &provider);
         }
@@ -1205,8 +1211,6 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
-        // The caret stays where the focus before it put it.
-        | Command::SetSelectionAt(_)
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
@@ -2381,6 +2385,33 @@ mod tests {
             });
             provider.load_from_string(UNCOMPOSITED_CSS);
             assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
+        });
+    }
+
+    /// A theme in the user's `gtk.css` gives every window a ground, which
+    /// would fill a transparent one outside what the app draws.
+    #[test]
+    fn a_user_theme_leaves_a_transparent_window_clear() {
+        crate::gtk_test::run(|| {
+            install();
+            let ground = |transparent: bool| {
+                let window = gtk::Window::new();
+                window.set_decorated(false);
+                window.set_default_size(40, 40);
+                if transparent {
+                    window.add_css_class("nsh-transparent");
+                }
+                window.present();
+                assert!(crate::gtk_test::wait_until(|| window.width() > 0));
+                let pixels = crate::gtk_test::pixels(&window);
+                window.destroy();
+                pixels.iter().any(|p| *p != [0; 4])
+            };
+            let _theme = crate::gtk_test::UserTheme::new(
+                "window, .background { background-color: #ff0000; }",
+            );
+            assert!(ground(false), "the theme applies");
+            assert!(!ground(true), "a transparent window has no ground");
         });
     }
 

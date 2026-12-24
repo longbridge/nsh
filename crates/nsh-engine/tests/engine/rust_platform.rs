@@ -98,6 +98,7 @@ where
         frames: frames.clone(),
     };
     let engine = Engine::start(config, || ApproxTextEngine, sink).unwrap();
+    crate::wait_until(|| !rx.is_empty());
     (engine, rx, frames)
 }
 
