@@ -210,7 +210,8 @@ pub(crate) fn lost() {
 /// backdrops' compositor) once its last surface closes, so main-thread callers
 /// never release COM objects inside `ExitProcess` TLS destructors or after
 /// `OleUninitialize`. A new `thread_local!` that keeps one on the UI thread is
-/// cleared here too.
+/// cleared here too. The exception is `web::WATCHES`: a running download is
+/// kept until it ends.
 pub(crate) fn release_thread_resources() {
     clear_device_caches();
     crate::chrome::clear_thread_cache();
