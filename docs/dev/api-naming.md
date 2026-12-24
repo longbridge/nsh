@@ -1170,6 +1170,13 @@ It uses the same name and unit as animation timing options and the same upper li
 Like MetalKit's `preferredFramesPerSecond` and Android's `Surface.setFrameRate`, it takes one rate in Hz.
 The shader skips submissions locally so other views keep their own timing.
 
+## Test ids in Rust
+
+`Interactive::bind_test_id` and `ComponentBuilder::bind_test_id` bind the existing `testID` prop, as a TSX
+expression does. They take `IntoReactive<SharedString>` like `label` and `copy_text`. Keeping `test_id(&str)`
+separate preserves borrowed ids, including `&SharedString` and `&String` that coerce to `&str` at a call site.
+The `bind_` prefix distinguishes the binding from the fixed id on the same element.
+
 ## Test drag timing
 
 `nsh/test` uses `DragOptions.hold` for the total rest before movement, matching the existing native agent's

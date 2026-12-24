@@ -595,6 +595,9 @@ scroll id:page 0 5000
 expect Row 120
 origin id:row-120 0 5100
 absent Row 160
+# A recycled cell's test id selects the row it now shows.
+tap id:row-120
+log Pressed row 120
 covers [props] viewport
 
 # props-list-prefetch

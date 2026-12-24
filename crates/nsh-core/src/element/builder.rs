@@ -2798,6 +2798,16 @@ pub trait Interactive: Element {
         self
     }
 
+    /// Updates this element's test id whenever the bound value changes.
+    /// In a recycled list cell, `.bind_test_id(move || format!("row-{}", at.index()))`
+    /// follows the row index.
+    fn bind_test_id(mut self, id: impl IntoReactive<SharedString>) -> Self {
+        super::host::bind_prop(self.node(), id, |id: SharedString| {
+            Prop::TestId(Some(id.to_arc()))
+        });
+        self
+    }
+
     /// The HTML element the web draws the view as (a paragraph, a
     /// landmark, a list), for search engines and readers of the page's
     /// markup, where `role` cannot say it: headings are
@@ -4005,6 +4015,13 @@ pub trait ComponentBuilder: Element {
     /// component), as [`Interactive::test_id`] names a view.
     fn test_id(mut self, id: &str) -> Self {
         super::host::set(self.node(), Prop::TestId(Some(id.into())));
+        self
+    }
+
+    /// Binds the test id of this component's root, overriding the root's own
+    /// id as [`Self::test_id`] does.
+    fn bind_test_id(mut self, id: impl IntoReactive<SharedString>) -> Self {
+        give_host(self.node(), |n| n.bind_test_id(id));
         self
     }
 

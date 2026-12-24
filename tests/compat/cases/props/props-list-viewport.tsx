@@ -15,7 +15,7 @@ function App() {
       </View>
       <List viewport="parent" testID="rows" each={range(200)} estimatedItemSize={40} stickyHeaderIndices={[0, 50]}>
         {(item) => (
-          <View testID={`row-${item()}`} style={{ height: 40 }}>
+          <View testID={`row-${item()}`} style={{ height: 40 }} onPress={() => console.log(`Pressed row ${item()}`)}>
             <Text>Row {item()}</Text>
           </View>
         )}

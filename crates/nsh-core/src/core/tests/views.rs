@@ -2088,6 +2088,7 @@ impl Component for Mailbox {
                     move |at| {
                         view()
                             .h(px(40.0))
+                            .bind_test_id(move || format!("mail-{}", at.index()))
                             .on_press(move |_: &()| {
                                 rows.update(|r| {
                                     r.remove(at.index());
@@ -2322,13 +2323,16 @@ fn a_views_list_cells_show_other_rows_through_their_bindings() {
         .expect("a list");
     c.set_scroll_offset(list, point(px(0.0), px(10_000.0)), u32::MAX);
     c.commit().unwrap();
-    // Scrolling on: the cells are reused and their content stays; only
-    // the texts change.
+    // The cells are reused. Each row's test id follows its text.
     c.set_scroll_offset(list, point(px(0.0), px(20_000.0)), u32::MAX);
     let batch = c.commit().unwrap();
     assert_eq!(creates(&batch), 0, "{:?}", batch.items);
-    let shown = texts(&batch);
-    assert!(shown.contains(&"mail 500".to_owned()), "{shown:?}");
+    let row = native_parent(&c, text_node(&batch, "mail 500")).unwrap();
+    assert_eq!(named_nodes(&batch, "mail-500"), [row]);
+    // Removing it moves the next message to the same index in its own cell.
+    let next = native_parent(&c, text_node(&batch, "mail 501")).unwrap();
+    assert!(c.component_event(row, EventKind::Press, &EventPayload::None));
+    assert_eq!(named_nodes(&c.commit().unwrap(), "mail-500"), [next]);
 }
 
 #[test]
@@ -3264,21 +3268,25 @@ impl Component for OwnId {
     }
 }
 
+fn named_nodes(batch: &MountBatch, name: &str) -> Vec<NodeId> {
+    batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(name) => {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn a_nested_components_test_id_is_on_its_root() {
     let mut c = core();
     c.mount_root(&Root::new::<NamedKey>(|| NamedKeyProps {}));
     let batch = c.commit().unwrap();
-    let named: Vec<NodeId> = batch
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("save") => {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .collect();
+    let named = named_nodes(&batch, "save");
     assert_eq!(named.len(), 1, "{:?}", batch.items);
     // The key's root: the view that hears presses.
     assert!(c.component_event(named[0], EventKind::Press, &EventPayload::None));
@@ -3292,6 +3300,31 @@ fn a_nested_components_test_id_is_on_its_root() {
         })
         .collect();
     assert!(ids.contains(&"given") && !ids.contains(&"own"), "{ids:?}");
+}
+
+#[component]
+fn BoundId() -> impl IntoElement {
+    let id = signal(SharedString::from("first"));
+    view()
+        .child(
+            view()
+                .test_id("next")
+                .on_press(move || id.set("second".into())),
+        )
+        .child(OwnId::element(OwnIdProps {}).bind_test_id(id))
+}
+
+#[test]
+fn a_bound_test_id_updates_the_same_component_root() {
+    let mut c = core();
+    c.mount_root(&Root::new::<BoundId>(|| ()));
+    let first = c.commit().unwrap();
+    let root = named_nodes(&first, "first")[0];
+    let next = named_nodes(&first, "next")[0];
+    assert!(c.component_event(next, EventKind::Press, &EventPayload::None));
+    let batch = c.commit().unwrap();
+    assert_eq!(named_nodes(&batch, "second"), [root]);
+    assert!(named_nodes(&batch, "own").is_empty());
 }
 
 /// [`OwnId`] given `"a"`, then `"b"`, then no id: a step per press of

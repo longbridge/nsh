@@ -988,6 +988,10 @@ view()
 `accessibilityLabel`（参见[无障碍](./accessibility.md)）。在 `--trace` 的输出中，它出现在视图的 `ViewProps` item 里，
 形如 `test_id: Some("add-to-cart")`。
 
+Rust [列表](./lists.md)复用单元格时，`.test_id(..)` 设置的 ID 会跟着单元格走。
+要按行号定位，可以给视图或组件加上 `.bind_test_id(move || format!("row-{}", at.index()))`。
+滚动后，只要索引为 3 的行已挂载，`id:row-3` 就能找到它。
+
 ## 另请参阅
 
 - [性能](./performance.md)：这些数字里该关注什么

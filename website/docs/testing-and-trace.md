@@ -1117,6 +1117,10 @@ names the component's root), and `testID` a prop of every element and of every R
 say; use `accessibilityLabel` for that (see [Accessibility](./accessibility.md)). In `--trace` output it appears in
 the view's `ViewProps` item as `test_id: Some("add-to-cart")`.
 
+In a Rust [list](./lists.md), `.test_id(..)` stays with the cell when it shows another row.
+Use `.bind_test_id(move || format!("row-{}", at.index()))` on a view or component to follow the row index.
+After scrolling, `id:row-3` still finds the row at index 3 whenever it is mounted.
+
 ## See also
 
 - [Performance](./performance.md): what to look for in these numbers

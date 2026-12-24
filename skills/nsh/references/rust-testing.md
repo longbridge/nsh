@@ -113,8 +113,8 @@ The selector syntax is in `crates/nsh-testing/src/selector.rs`.
 
 A word and a colon at the start is taken as a prefix, and an unknown prefix is an error. So a text such as `Total: 5` is
 written `text:Total: 5`. Prefer `.test_id(..)` for repeated or translated things, and a label or text for what a user
-reads, which also tests that it is there. `.test_id` takes a `&str` fixed at build time, so in a recycled cell it stays with
-the cell. Select by text there.
+reads, which also tests that it is there. A fixed `.test_id(..)` stays with a recycled cell. To select the row at the
+current index, use `.bind_test_id(move || format!("row-{}", at.index()))` on the view or component.
 
 ### Steps
 

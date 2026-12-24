@@ -861,7 +861,7 @@ destination, and hears the mouse, only where the app listens. A component's own 
 takes its place (`ComponentSpec::host_props`: JS sets the rest on the host, in QuickJS and in the browser, and its
 declaration omits it from `ComponentHostProps`): `DataTable`'s and `Editor`'s `onContextMenu` report a row and column
 or a text position. A Rust view gives a nested component's element the
-same through `ComponentBuilder` (`test_id`, `tooltip`, `focusable`, `accessibility_label`, `accessibility_description`,
+same through `ComponentBuilder` (`test_id`, `bind_test_id`, `tooltip`, `focusable`, `accessibility_label`, `accessibility_description`,
 `accessibility_value`, `accessibility_actions`, `accessibility_active_descendant`, `accessibility_controls`,
 `on_accessibility_action`, `on_layout`, `on_mouse_*`, `on_context_menu`, `on_file_*`; the listeners kept as the
 instance's `given_handlers` and run by the view that gave them). Rust takes the part of `ComponentHostProps` that says
@@ -1033,6 +1033,8 @@ what changed.
   of them runs first, a binding never reads the new rows at a cell's old index: a change runs only the bindings of the
   rows that changed and never shows a row with another row's data, not even for a moment in a memo. With keys, a row that stays keeps its cell and size wherever it
   moves, and rows removed or inserted before others leave the others alone. A cell past the end (the list shrank) disposes its content until the list binds it again.
+  A row's `.test_id(..)` stays with the cell. On a view or a component, `.bind_test_id(move || format!("row-{}", at.index()))`
+  follows the position through the same host prop binding as other attributes.
   The header, footer and empty view are part of the view (their `CellSlot`s), outside the recycling; a separator
   goes into each row's cell, after the row (before it, inverted), while the row is not the last.
 - Another component's rows (`ComponentElement::items(list(..))`): the list is content of the nested
