@@ -114,6 +114,8 @@ let wall: (View & { y: number }) | undefined;
 let move: Move | undefined;
 /** Tells apart what was asked for last. */
 let turn = 0;
+/** While a wall is on its way, which stands for nothing until it is there: what has faded round the stage. */
+let leaving: Animation[] | undefined;
 
 const scripts = (doc: Document) => [...doc.querySelectorAll<HTMLScriptElement>('script[type="module"][src]')].map((script) => script.getAttribute('src')).sort().join();
 const shellLinks = (doc: Document) => [...doc.querySelectorAll('.site-nav a, .site-nav ~ footer a')];
@@ -256,7 +258,11 @@ function motion() {
     running.push(animation);
     return animation;
   };
-  const fade = (element: Element, to: 0 | 1, duration = FADE, delay = 0) => animate(element, [{ opacity: 1 - to }, { opacity: to }], { duration, delay, easing: 'ease-out' });
+  const fade = (element: Element, to: 0 | 1, duration = FADE, delay = 0) => {
+    // What had faded while a wall was on its way does not come up again.
+    const from = to ? 0 : getComputedStyle(element).opacity;
+    return animate(element, [{ opacity: from }, { opacity: to }], { duration, delay, easing: 'ease-out' });
+  };
   let coming: Promise<unknown> | undefined;
   /** Moves a stage between two boxes, over it the picture of `tile` on its way out (0) or in (1). */
   const fly = (stage: HTMLElement, a: Box, b: Box, tile?: HTMLElement, to: 0 | 1 = 0) => {
@@ -561,12 +567,14 @@ let key: string | undefined;
 /** Goes to the wall or an effect's page at `path`; `back` to one that was open, at the place it was left. */
 async function go(path: string, back: boolean) {
   const mine = ++turn;
+  // The address is of a wall that did not come: where this page was scrolled to is not its place.
+  if (!leaving) place(key);
+  leaving = undefined;
   rehearsal = void rehearsal?.remove();
   const id = effectAt(path);
   const what = opens.get(path);
   // Nothing is known of its stage: as any other link.
-  if (id && !what) return location.assign(path);
-  place(key);
+  if (id && !what) return back ? location.reload() : location.assign(path);
   if (wall === now || !effectAt(now.path)) wall = { ...now, y: scrollY };
   if (!back) history.pushState({ effects: (key = Math.random().toString(36).slice(2)) }, '', path);
   else key = keyOf();
@@ -584,9 +592,10 @@ async function go(path: string, back: boolean) {
     } else if (wall?.path === path) next = wall;
     else {
       if (!page || page instanceof Promise) {
-        [...now.root.children].filter((child) => !child.matches('.effect__stage, style')).forEach((child) => child.animate([{ opacity: 0 }], { duration: FADE, fill: 'both' }));
+        leaving = [...now.root.children].filter((child) => !child.matches('.effect__stage, style')).map((child) => child.animate([{ opacity: 0 }], { duration: FADE, fill: 'both' }));
         page = await pageAt(path);
         if (mine !== turn) return;
+        leaving = undefined;
       }
       next = { path, root: page.view.cloneNode(true) as HTMLElement };
       know(next.root);
@@ -641,7 +650,7 @@ export function initPages() {
   key = keyOf();
   if (key) scrollTo(0, placed(key));
   else history.replaceState({ ...history.state, effects: (key = Math.random().toString(36).slice(2)) }, '');
-  addEventListener('pagehide', () => place(key));
+  addEventListener('pagehide', () => void (leaving || place(key)));
   if (effectAt(now.path) && !saveData()) {
     // So that the way back to the wall is as short as the one from it.
     const back = root.querySelector<HTMLAnchorElement>('.effect__bar a')!;
@@ -666,11 +675,21 @@ export function initPages() {
     event.preventDefault();
     tile = link.matches('.effect-tile');
     // One that is on its way out is not pressed any more.
-    if (path !== now.path && now.root.contains(link)) void go(path, false);
+    // Nor is one whose page is on its way already: Back would find it twice.
+    if (path !== pathOf(location.href) && now.root.contains(link)) void go(path, false);
   });
   addEventListener('popstate', () => {
     const path = pathOf(location.href);
-    if (path === now.path) return;
+    if (path === now.path) {
+      // Back while the wall was on its way: it is not wanted any more.
+      if (leaving) {
+        turn++;
+        leaving.forEach((animation) => animation.cancel());
+        leaving = undefined;
+        key = keyOf();
+      }
+      return;
+    }
     if (effectAt(path) === null) location.reload();
     else void go(path, true);
   });
