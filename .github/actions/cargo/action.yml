@@ -9,8 +9,12 @@ inputs:
   cache:
     description: >
       The cache's name, one per job (and matrix entry) that builds a different
-      set of dependencies, so jobs never overwrite each other's caches.
-    required: true
+      set of dependencies, so jobs never overwrite each other's caches. None
+      for a job few pull requests run: GitHub keeps 10 GB of caches for the
+      repository and drops the least recently used ones past that, so every
+      cache kept here is one a job every pull request runs may miss.
+    required: false
+    default: ""
   lockfiles:
     description: >
       The lockfiles of the workspaces the job builds (a `hashFiles` pattern):
@@ -19,6 +23,14 @@ inputs:
       every job save its cache again.
     required: false
     default: Cargo.lock
+
+outputs:
+  key:
+    description: The key main saves the job's cache under.
+    value: ${{ steps.key.outputs.key }}
+  saved:
+    description: '"true" when main had saved it already.'
+    value: ${{ steps.cache.outputs.cache-hit }}
 
 runs:
   using: composite
@@ -70,6 +82,8 @@ runs:
     - name: Check cargo and name the cache
       id: key
       shell: bash
+      env:
+        LOCKFILES: ${{ hashFiles(inputs.lockfiles) }}
       run: |
         command -v cargo
         version=$(cargo -V)
@@ -82,7 +96,9 @@ runs:
           if [[ "$RUNNER_OS" == Windows ]]; then cargo_home=$(cygpath -aw "$cargo_home"); fi
           echo "CARGO_HOME=$cargo_home" >> "$GITHUB_ENV"
         fi
-        echo "prefix=cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache }}-${rustc:0:12}-" >> "$GITHUB_OUTPUT"
+        prefix="cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache }}-${rustc:0:12}-"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "key=$prefix$LOCKFILES" >> "$GITHUB_OUTPUT"
 
     # The registry's index and the fork's builds of the dependencies
     # (`~/.cargo/targets/shared-deps`, shared by every workspace on the
@@ -92,23 +108,29 @@ runs:
     # that take minutes.
     # A self-hosted runner keeps its own: the fork's builds stay on the
     # machine between jobs, which the cache would only download again.
+    # Main restores no other lockfile's cache (no `restore-keys`): it would
+    # save what that one held along with its own, and each cache would grow
+    # with every change to the lockfile until it pushed out the others.
+    # `actions/cache` saves only when its job succeeds: a job with many tests
+    # that can fail saves itself then, from the outputs above (linux.yml,
+    # windows.yml).
     - name: Cache dependencies
-      if: github.ref == 'refs/heads/main' && runner.environment == 'github-hosted'
+      id: cache
+      if: inputs.cache != '' && github.ref == 'refs/heads/main' && runner.environment == 'github-hosted'
       uses: actions/cache@v4
       with:
         path: |
           ~/.cargo/registry/index/
           ~/.cargo/git/db/
           ~/.cargo/targets/shared-deps/
-        key: ${{ steps.key.outputs.prefix }}${{ hashFiles(inputs.lockfiles) }}
-        restore-keys: ${{ steps.key.outputs.prefix }}
+        key: ${{ steps.key.outputs.key }}
     - name: Restore dependencies
-      if: github.ref != 'refs/heads/main' && runner.environment == 'github-hosted'
+      if: inputs.cache != '' && github.ref != 'refs/heads/main' && runner.environment == 'github-hosted'
       uses: actions/cache/restore@v4
       with:
         path: |
           ~/.cargo/registry/index/
           ~/.cargo/git/db/
           ~/.cargo/targets/shared-deps/
-        key: ${{ steps.key.outputs.prefix }}${{ hashFiles(inputs.lockfiles) }}
+        key: ${{ steps.key.outputs.key }}
         restore-keys: ${{ steps.key.outputs.prefix }}

@@ -32,7 +32,8 @@ permissions:
 
 concurrency:
   group: examples-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Main's runs finish: with hours of queue, each would cancel the last.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
   # CI builds each crate once: no incremental state and no debug info
@@ -89,13 +90,11 @@ jobs:
           rustup toolchain install stable --profile minimal -c clippy
           echo "$bin" >> "$GITHUB_PATH"
 
-      # huacnlee/cargo, and the dependencies' builds: on GitHub's runners
-      # main's runs save them and pull requests restore them; the
-      # self-hosted runners keep their own and skip the caches.
+      # huacnlee/cargo; the self-hosted runners keep the dependencies'
+      # builds. No cache on GitHub's, as few pull requests run this workflow
+      # (the action's `cache`).
       - name: Cargo
         uses: ./.github/actions/cargo
-        with:
-          cache: examples
 
       - name: Find the Rust examples
         id: crates

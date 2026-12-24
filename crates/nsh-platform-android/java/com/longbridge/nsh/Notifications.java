@@ -139,6 +139,8 @@ final class Notifications {
             foreign(intent);
             return;
         }
+        // Recents opens a finished app again with the intent its task started with, which was reported then.
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         // Once: an activity recreated with the same intent has not been pressed again.
         intent.removeExtra(EXTRA);
         pressed(id);
