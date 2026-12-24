@@ -10,6 +10,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
 import android.net.Uri;
@@ -22,12 +25,14 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.WeakHashMap;
+import java.util.function.Consumer;
 
 /**
  * {@code Notifications} of {@code nsh}: the system's notifications. They show in one channel; a press opens the app's
@@ -64,6 +69,11 @@ final class Notifications {
     private static int badge;
     /** The permission requests waiting for the prompt showing: their mounters and ids. UI thread. */
     private static final List<Object[]> waiting = new ArrayList<>();
+    /**
+     * The request that shows each notification waiting for its icon, by its id: one shown again or closed since is not
+     * shown once its icon arrives. UI thread.
+     */
+    private static final Map<String, Object> iconWaits = new HashMap<>();
     /** The intents {@link #foreign} looked at, by identity, for as long as their activities keep them. UI thread. */
     private static final Set<Intent> foreignHandled = Collections.newSetFromMap(new WeakHashMap<>());
 
@@ -97,12 +107,27 @@ final class Notifications {
                 for (int i = 0; i < actions.length; i++) {
                     actions[i] = new String[] {(String) objects[b.getInt()], (String) objects[b.getInt()]};
                 }
-                boolean shown = show(context, id, title, body, silent, sound, actions);
-                mounter.eventMap(1, Native.NOTIFICATION, new String[] {"id", "shown"}, new Object[] {(double) request, shown});
+                String icon = (String) objects[b.getInt()];
+                boolean pixels = b.getInt() != 0;
+                if (icon.isEmpty()) {
+                    iconWaits.remove(id);
+                    answerShown(mounter, request, show(context, id, title, body, silent, sound, actions, null));
+                    return;
+                }
+                Object wait = new Object();
+                iconWaits.put(id, wait);
+                loadIcon(mounter, icon, pixels, bitmap -> {
+                    // Shown again or closed since: it counts as shown and replaced.
+                    boolean shown = !iconWaits.remove(id, wait)
+                            || show(context, id, title, body, silent, sound, actions, bitmap);
+                    answerShown(mounter, request, shown);
+                });
                 return;
             }
             case 2: {
-                manager(context).cancel((String) objects[b.getInt()], NOTIFICATION_ID);
+                String id = (String) objects[b.getInt()];
+                iconWaits.remove(id);
+                manager(context).cancel(id, NOTIFICATION_ID);
                 return;
             }
             case 3: {
@@ -117,6 +142,7 @@ final class Notifications {
                 return;
             }
             case 5: {
+                iconWaits.clear();
                 // NSH's own, those an earlier run left included; an embedding app's notifications stay.
                 NotificationManager manager = manager(context);
                 for (StatusBarNotification n : manager.getActiveNotifications()) {
@@ -238,6 +264,43 @@ final class Notifications {
                 new Object[] {(double) request, permission(mounter.context)});
     }
 
+    private static void answerShown(Mounter mounter, int request, boolean shown) {
+        mounter.eventMap(1, Native.NOTIFICATION, new String[] {"id", "shown"}, new Object[] {(double) request, shown});
+    }
+
+    /**
+     * Loads the image {@code uri} at the size of a large icon for {@code done}, which gets null when it does not load
+     * and may run before this returns. UI thread.
+     */
+    private static void loadIcon(Mounter mounter, String uri, boolean pixels, Consumer<Bitmap> done) {
+        int side = mounter.context.getResources().getDimensionPixelSize(android.R.dimen.notification_large_icon_width);
+        Images.Image cached = mounter.images.request(uri, side, 0, 0, 0, pixels, (image, error) -> {
+            if (image == null) Log.w(TAG, "a notification shows without its icon " + uri + ": " + error);
+            done.accept(image == null ? null : bitmap(image, side));
+        });
+        if (cached != null) done.accept(bitmap(cached, side));
+    }
+
+    /**
+     * {@code image} as a bitmap at most {@code side} pixels long, an animation's first frame: the system takes a copy
+     * of its pixels through a transaction of limited size.
+     */
+    private static Bitmap bitmap(Images.Image image, int side) {
+        boolean still = image.content instanceof Bitmap;
+        Bitmap bitmap = still ? (Bitmap) image.content : null;
+        Drawable drawable = still ? null : (Drawable) image.content;
+        int width = still ? bitmap.getWidth() : drawable.getIntrinsicWidth();
+        int height = still ? bitmap.getHeight() : drawable.getIntrinsicHeight();
+        float scale = Math.min(1, side / (float) Math.max(1, Math.max(width, height)));
+        if (still && scale == 1) return bitmap;
+        int w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
+        if (still) return Bitmap.createScaledBitmap(bitmap, w, h, true);
+        Bitmap frame = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        drawable.setBounds(0, 0, w, h);
+        drawable.draw(new Canvas(frame));
+        return frame;
+    }
+
     private static NotificationManager manager(Context context) {
         return (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
     }
@@ -258,7 +321,7 @@ final class Notifications {
 
     @SuppressWarnings("deprecation")
     private static boolean show(Context context, String id, String title, String body, boolean silent, String sound,
-            String[][] actions) {
+            String[][] actions, Bitmap largeIcon) {
         if (!permission(context).equals("granted")) return false;
         NotificationManager manager = manager(context);
         // The app's sound, a raw resource `nsh package` added; none found plays the default.
@@ -312,6 +375,7 @@ final class Notifications {
             // Without the style the text is cut after a line or two, also when the user expands the notification.
             builder.setContentText(body).setStyle(new Notification.BigTextStyle().bigText(body));
         }
+        if (largeIcon != null) builder.setLargeIcon(largeIcon);
         if (badge > 0) builder.setNumber(badge);
         PendingIntent press = pressIntent(context, id, null, id.hashCode());
         if (press != null) builder.setContentIntent(press);
