@@ -625,9 +625,14 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
   meanwhile (another key typed first).
 - `editor.setDecorations(key, decorations)`: inline attributes, node attributes and [components in the
   text](#components-in-the-text), drawn without changing the document. They follow every change until set again.
+  The attributes are `class` and, as in ProseMirror, `style`: CSS declarations (`"color: #f00; font-size: 20px"`) of the
+  properties an element's `style` has, applied over the classes.
 - `filterTransaction(hook)` and `appendTransaction(hook)` see the transactions the app's own calls make (`run`,
   `dispatch`, `setContent`, …) in that call: `filterTransaction` may drop one, `appendTransaction` may return one
-  more to apply with it. `on("revision", …)` hears every change, typing included.
+  more to apply with it. Both may read the editor (`editor.selection`, `editor.getJSON()`, …), which holds the state from
+  before the transaction until they answered. To change it, return a transaction from `appendTransaction`: a call that
+  changes the editor from inside either hook is refused (`run`, `insertContent`, `pasteText` and `pasteHTML` return
+  `false`; `dispatch`, `setContent` and `setDecorations` throw). `on("revision", …)` hears every change, typing included.
 
 #### Components in the text
 

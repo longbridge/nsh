@@ -60,6 +60,9 @@ impl Host for Runtime {
     }
     fn take_ops(&self) -> nsh_core::TakenOps {
         self.dom.flush_releases();
+        if let Err(error) = self.dom.rewrite_texts(&self.modules) {
+            invoke(42, 0, error.0.as_ptr() as u32, error.0.len() as u32, 0.0);
+        }
         let mut taken = nsh_core::TakenOps::default();
         self.bindings
             .prop_runs
@@ -69,6 +72,11 @@ impl Host for Runtime {
         taken
     }
     fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
+        // Before its handler, whose writes answer this edit, and without one:
+        // any write after the edit counts.
+        if event == EventKind::ChangeText {
+            self.dom.edited(id);
+        }
         self.event(
             "event",
             (|| {
@@ -194,6 +202,10 @@ impl Host for Runtime {
             // Only for a lazy `<Each>`, which the web's renderer never is
             // (it culls no content).
             JsEvent::Rows(_) => {}
+            JsEvent::Typed { host } => {
+                self.notify("typed", [Value::number(host.into())]);
+                self.dom.edited(host);
+            }
             JsEvent::Unrender { host, prop, key } => self.event(
                 "unrender",
                 (|| {
@@ -237,7 +249,7 @@ impl Host for Runtime {
         self.bindings.posts.borrow().has_calls()
     }
     fn has_pending_ops(&self) -> bool {
-        !self.bindings.ops.borrow().is_empty()
+        !self.bindings.ops.borrow().is_empty() || self.reactive.has_rewritten()
     }
     fn set_environment(&self, e: &Environment) {
         super::set_apple_keyboard(e.apple_keyboard);

@@ -137,6 +137,8 @@ final class ScrollBox extends FrameLayout implements Node {
     String hostKey;
     /** It was deleted, or its app stopped. */
     boolean unmounted;
+    /** Deleted, and only its removal animation still shows it: touches go to the views below. */
+    boolean retired;
     /** Hear every offset and content size change. */
     final java.util.List<NshScrollListener> hostListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     /** A transparent navigation header following this scroll view (`headerBackgroundOnScroll`). */
@@ -313,6 +315,7 @@ final class ScrollBox extends FrameLayout implements Node {
             content.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
             content.layout(0, 0, w, h);
             content.requestLayout();
+            if (height < oldHeight) oweShrinking();
         }
         if (width != oldWidth || height != oldHeight) {
             for (NshScrollListener l : hostListeners) l.onContentSizeChange(hostContentWidth(), hostContentHeight());
@@ -1370,6 +1373,8 @@ final class ScrollBox extends FrameLayout implements Node {
      * scrolls.
      */
     private int owedX, owedY;
+    /** Some of it is a {@code scrollToPx}'s, which may wait for content to come. */
+    private boolean owedToCommand;
 
     void scrollByPx(int dx, int dy) {
         applied++;
@@ -1378,11 +1383,13 @@ final class ScrollBox extends FrameLayout implements Node {
             rescaledY += dy;
             return;
         }
+        if (owedX == 0 && owedY == 0) owedToCommand = false;
         int fromX = scroller.getScrollX(), fromY = scroller.getScrollY();
         int x = fromX + dx + owedX, y = fromY + dy + owedY;
         scroller.scrollTo(x, y);
         owedX = x - scroller.getScrollX();
         owedY = y - scroller.getScrollY();
+        capOwed();
         // A fling in flight moves with the view: its next frame continues from here
         if (scroller instanceof VScroll) ((VScroll) scroller).glide.shift(scroller.getScrollY() - fromY);
         else if (scroller instanceof HScroll) ((HScroll) scroller).glide.shift(scroller.getScrollX() - fromX);
@@ -1509,6 +1516,39 @@ final class ScrollBox extends FrameLayout implements Node {
         }
     }
 
+    /** The end of the vertical scroll range once the view's layout animation ends. */
+    private int laidOutEnd() {
+        int view = scroller.getHeight() - scroller.getPaddingTop() - scroller.getPaddingBottom();
+        return Math.max(0, content.contentHeight - view + getHeight() - Mounter.laidOutHeight(this));
+    }
+
+    /**
+     * The core sends the content before a {@code ScrollBy} that needs it: only the view, still moving to its layout,
+     * can keep one from its place. What goes past the end there would move the view as content comes later.
+     */
+    private void capOwed() {
+        if (owedToCommand || owedY <= 0 || scroller instanceof ZScroll) return;
+        owedY = Math.max(0, Math.min(owedY, laidOutEnd() - scroller.getScrollY()));
+    }
+
+    /**
+     * The content got shorter while a layout animation still holds the view
+     * taller than its layout: the scroll view clamps to the end it has at
+     * that height, short of the one it will have. What lies between is owed
+     * and paid as the view shrinks.
+     */
+    private void oweShrinking() {
+        if (rescaling || getHeight() <= Mounter.laidOutHeight(this)) return;
+        if (owedX == 0 && owedY == 0) owedToCommand = false;
+        int view = scroller.getHeight() - scroller.getPaddingTop() - scroller.getPaddingBottom();
+        int end = Math.max(0, content.contentHeight - view);
+        int past = scroller.getScrollY() + owedY - end;
+        if (past <= 0) return;
+        scroller.scrollTo(scroller.getScrollX(), end);
+        owedY = past;
+        capOwed();
+    }
+
     /** Pays what clamping kept back, as far as the current size allows. */
     private void payOwed() {
         if (rescaling || (owedX == 0 && owedY == 0)) return;
@@ -1516,6 +1556,7 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.scrollTo(x, y);
         owedX = x - scroller.getScrollX();
         owedY = y - scroller.getScrollY();
+        capOwed();
     }
 
     void scrollToPx(int x, int y, boolean animated) {
@@ -1537,6 +1578,7 @@ final class ScrollBox extends FrameLayout implements Node {
         int toX = Math.max(0, Math.min(x, maxX)), toY = Math.max(0, Math.min(y, maxY));
         owedX = x - toX;
         owedY = y - toY;
+        owedToCommand = true;
         // A glide in flight (a fling, an earlier command) gives way to the command.
         Glide glide = scroller instanceof VScroll ? ((VScroll) scroller).glide
                 : scroller instanceof HScroll ? ((HScroll) scroller).glide : null;
@@ -2200,6 +2242,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
+        if (retired) return false;
         int action = e.getActionMasked();
         // Where its clip path cuts it away, the touch goes to the views below.
         if (action == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) return false;

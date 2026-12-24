@@ -47,7 +47,10 @@ export function createComponents(invoke, values, reactive, dom, wake) {
     const node = rt.element("view");
     rt.prop(node, "component", spec.name);
     const owner = reactive.getOwner();
-    const state = { node, props, owner, renders: new Map(), lazy: reactive.signal(false) };
+    // The values the props' effect sent last, and the props with an effect of
+    // their own (`typed`).
+    const previous = new Map(), followed = new Set();
+    const state = { spec, node, props, owner, sent: previous, followed, renders: new Map(), lazy: reactive.signal(false) };
     states.set(node, state);
     if (spec.events.length || spec.lazy || spec.props.some(p => p.kind === "renderer")) write(305, [node, "onNativeEvent", true]);
     // The core's presence record (`Scope::has_listeners`) must see TSX
@@ -75,7 +78,7 @@ export function createComponents(invoke, values, reactive, dom, wake) {
       rt.append(node, holder);
       anchor ??= holder;
     }
-    const previous = new Map(), bound = new Set();
+    const bound = new Set();
     reactive.renderEffect(() => {
       let failed;
       const update = (name, set) => {
@@ -131,6 +134,25 @@ export function createComponents(invoke, values, reactive, dom, wake) {
       });
     },
     children(id, wanted) { state(id)?.lazy.set(wanted); },
+    // The user typed into an input in the component (`JsEvent::Typed`): from
+    // here on, a write of what a text or a number the app gives it reads
+    // gives it to the component again, one that changes nothing too, as an
+    // input is given its `value` again (`Dom::edited` in `dom.rs`). One effect
+    // reads all the props and cannot tell which of them a write was for, so
+    // each of these gets an effect of its own, the first time the user types
+    // with it given. Others are not read again: that could make elements.
+    typed(id) {
+      const current = state(id);
+      if (!current) return;
+      const { spec, node, props, owner, sent, followed } = current;
+      reactive.runWithOwner(owner, () => {
+        for (const { name, kind } of spec.props) {
+          if (kind !== "value" || followed.has(name) || !["string", "number"].includes(typeof sent.get(name))) continue;
+          followed.add(name);
+          reactive.renderEffect(() => { invoke(318, [spec.id, node, name]); return props[name]; });
+        }
+      });
+    },
     // `func`: a function the component holds itself, called once per key
     // with props reading the latest value, which later renders set in place.
     // `spread`: the value (an array) is the function's arguments (an `InContext`'s).

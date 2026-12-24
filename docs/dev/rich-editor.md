@@ -183,8 +183,9 @@ placeholder and the caret. The scroll view is `flex: 1 1 auto` in the root, so t
 auto`: without a height it is the content's height (the core lays the blocks' texts out in the same commit as the
 edit), a `max-height` shrinks the scroll view, which scrolls from then on, and a set height or flex size is filled
 as before. A block is a view keyed by id whose classes and styles are its node's
-part (`classes.nodes` / `styles.nodes` by type name, then `type[attr=value]`), node decorations' `class` and the
-`selectedNode` part. Containers hold their children's views; the children of a node whose spec's `extra.listMarker`
+part (`classes.nodes` / `styles.nodes` by type name, then `type[attr=value]`), node decorations' `class` and `style` (CSS,
+`parts::css_style`) and the `selectedNode` part; a decoration's `style`, as every declared style, wins over
+classes, the `selectedNode` part's included. Containers hold their children's views; the children of a node whose spec's `extra.listMarker`
 is `"bullet"` or `"ordered"` (the starter's lists) carry a marker the view draws in the `bulletMarker` or `orderedMarker` part, absolutely
 placed in the indent before the item (`•`, `◦`, `▪` by bulleted depth, or the number from the list's
 `extra.listMarkerStart` attribute, `order` by default), as TextView places its markers; it is not in the document and
@@ -208,7 +209,10 @@ Long documents (`render.rs`, `doc_blocks`): past 300 top-level blocks the view m
 spacers whose heights come from the blocks' last measured frames (the measured average where a block was never
 mounted). Shorter documents mount every block. The window follows document changes, the selection, the scroll offset,
 and the viewport. It takes new top-level frames and the content inset together after layout (`doc_frames_rev`).
-Gap estimates use adjacent mounted blocks, whose frames share the same spacers.
+Each block's height and its distance to the next (`Geometry::measure_blocks`) are kept while it is not mounted. One that
+changes by no more than a device pixel keeps its old value: frames are rounded to device pixels where they are, the
+spacers decide where that is, and following the rounding never comes to rest. The upper spacer leaves out the space
+above the first mounted block (its margin and the gap), which stands there already.
 
 Geometry (`geometry.rs`): maps document positions to laid-out coordinates and back by querying each textblock's
 `TextGeometry` (`Text::on_text_layout`, which translates UTF-16 offsets across synthetic span-padding spacers
@@ -236,6 +240,9 @@ and `scroll_to_position` queues a document position. Both use the same post-layo
 `scroll_to_position` uses the line or node's bounds. Outside the render window it starts with the top-level block's
 estimated bounds and corrects the alignment after layout. The internal estimate uses the virtual spacers' pitches
 and the document wrapper's inset. At a shared block boundary, a position jump targets the next block's start.
+A mounted block far from the viewport can have no layout either: the core renders and lays out what a scroll view holds
+as it comes near (`unlaid_rect`). Both requests then go to an estimate first, a few times at most, and to the exact
+place once the text is laid out; after a second without a layout the request is dropped, so it cannot move the view later.
 Selection reveal uses the preceding block's end, where a node selection's head can fall.
 
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
@@ -519,7 +526,8 @@ editor.dispatchTransaction = (tr) => editor.applyTransaction(tr);
   `dispatchTransaction` may commit the transaction later) beside the JSON the hooks see, and the plugin maps them
   natively; `filterTransaction` / `appendTransaction` are called
   with `Callback::call` only inside the app's own synchronous calls (`CallGuard`), so the platform's input never
-  waits for JS. `dispatchTransaction` is called in the app's calls and posted for input; the Rust transaction waits
+  waits for JS. They run outside the session's lock, so they may read the editor (the state from before the
+  transaction); a dispatch from inside one is refused (`StateError::DispatchInHook`). `dispatchTransaction` is called in the app's calls and posted for input; the Rust transaction waits
   under its `id` until `applyTransaction` takes it, keeping its Rust metadata (history).
 - Methods that may run JS hooks (`run`, `dispatch`, `setContent`, ...) take `this: Instance<Self>` rather than a
   borrow, so a hook calling the editor again (`applyTransaction` from `dispatchTransaction`) is not re-entrant.

@@ -79,6 +79,7 @@ const SHADER_INPUT: i32 = 37;
 const NAV_SHADER: i32 = 38;
 const GPU_VIEW: i32 = 39;
 const FRAME_CONTENT: i32 = 40;
+const FRAME_FROM: i32 = 41;
 
 /// An entry of the object table.
 pub(crate) enum Obj {
@@ -198,6 +199,19 @@ pub(crate) fn encode(
                     frame.size.height.0,
                 ] {
                     e.float(v);
+                }
+            }
+            MountItem::FrameFrom { id, from, by } => {
+                e.int(FRAME_FROM);
+                e.int(id as i32);
+                e.int(from as i32);
+                e.int(match by.side {
+                    None => 0,
+                    Some(nsh_core::geometry::Axis::Horizontal) => 1,
+                    Some(nsh_core::geometry::Axis::Vertical) => 2,
+                });
+                for rate in by.rates {
+                    e.float(rate);
                 }
             }
             MountItem::FrameContent { id, resize, size } => {
@@ -1977,9 +1991,6 @@ fn role_index(role: AccessibilityRole) -> i32 {
     }
 }
 
-/// The intervals a physical spring's progress is sampled in for Java's interpolator.
-const SPRING_SAMPLES: usize = 64;
-
 fn layout_transition(e: &mut Encoded, t: Option<LayoutTransition>) {
     let Some(t) = t else {
         return e.int(0);
@@ -1998,15 +2009,9 @@ fn layout_transition(e: &mut Encoded, t: Option<LayoutTransition>) {
     e.int(curve);
     e.float(damping);
     if let LayoutCurve::Spring(spring) = t.curve {
-        // The spring's progress, sampled evenly over the time it settles in: Java draws it
-        // piecewise linear (`Mounter.Transition`), so the physics stays in Rust.
-        e.int(SPRING_SAMPLES as i32 + 1);
-        for i in 0..=SPRING_SAMPLES {
-            e.float(if i == SPRING_SAMPLES {
-                1.0
-            } else {
-                spring.progress(spring.settle_ms() * i as f32 / SPRING_SAMPLES as f32)
-            });
+        // Java's `Spring` of the same physics.
+        for v in [spring.stiffness, spring.damping, spring.mass] {
+            e.float(v);
         }
     }
     if let LayoutCurve::Bezier(points) = t.curve {
@@ -2548,6 +2553,36 @@ mod tests {
             assert!(floats[7].is_nan() && floats[8].is_nan());
             assert_eq!(floats.len(), 9);
         }
+    }
+
+    /// The move a view goes on with reaches Java in its own words
+    /// (`Mounter.java` `FRAME_FROM`).
+    #[test]
+    fn a_carried_frame_goes_to_java() {
+        let e = encode(
+            MountBatch {
+                items: vec![MountItem::FrameFrom {
+                    id: 7,
+                    from: 5,
+                    by: nsh_core::FrameCarry {
+                        side: Some(nsh_core::geometry::Axis::Vertical),
+                        rates: [0.5, 1.0, -2.0, 0.0],
+                    },
+                }],
+            },
+            0,
+            &mut FxHashSet::default(),
+        );
+        let words: Vec<u32> = e
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(&words[..4], &[FRAME_FROM as u32, 7, 5, 2]);
+        let rates: Vec<f32> = words[4..].iter().map(|w| f32::from_bits(*w)).collect();
+        assert_eq!(rates, [0.5, 1.0, -2.0, 0.0]);
     }
 
     /// How a shared element's content follows its frame reaches Java in

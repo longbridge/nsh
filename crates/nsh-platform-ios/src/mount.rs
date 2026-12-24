@@ -24,11 +24,14 @@ use nsh_core::{
 };
 use nsh_engine::EngineControl;
 use objc2::{
-    ClassType, MainThreadMarker, MainThreadOnly, Message, rc::Retained, runtime::ProtocolObject,
+    ClassType, MainThreadMarker, MainThreadOnly, Message,
+    rc::Retained,
+    runtime::{AnyObject, ProtocolObject},
     sel,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize, CGVector};
-use objc2_quartz_core::{CAAnimation, CALayer, CAMediaTiming, CATransform3D};
+use objc2_foundation::{NSCopying, NSString, NSValue, ns_string};
+use objc2_quartz_core::{CAAnimation, CABasicAnimation, CALayer, CAMediaTiming, CATransform3D};
 use objc2_ui_kit::{
     UIActivityIndicatorView, UIActivityIndicatorViewStyle, UIControlEvents,
     UICubicTimingParameters, UIDevice, UIGestureRecognizer, UIGestureRecognizerState,
@@ -819,6 +822,9 @@ pub(crate) struct Mounter {
     /// (`MountItem::FrameContent`): the view, the mode and the size its
     /// children are laid out at.
     frame_content: Option<(NodeId, nsh_core::SharedResize, nsh_core::Size<Points>)>,
+    /// What the views that go on with another's move
+    /// (`MountItem::FrameFrom`) start their next frames in the batch with.
+    carried: Vec<(NodeId, Carried)>,
     /// Numbers the moves whose content follows them, so the end of one
     /// leaves a later one running ([`Mounter::content_followed`]).
     follow_runs: Cell<u64>,
@@ -1035,6 +1041,7 @@ impl Mounter {
             keyboard_pending: false,
             layout_animation: None,
             frame_content: None,
+            carried: Vec::new(),
             follow_runs: Cell::new(0),
             batch_motion: 0.0,
             created: Vec::new(),
@@ -1140,6 +1147,7 @@ impl Mounter {
             self.animate_appearing(&animation);
         }
         self.frame_content = None;
+        self.carried.clear();
         self.created.clear();
         self.stale_values.clear();
         self.finish_navigation();
@@ -1770,7 +1778,46 @@ impl Mounter {
             MountItem::FrameContent { id, resize, size } => {
                 self.frame_content = Some((id, resize, size));
             }
-            MountItem::Frame { id, frame } => {
+            MountItem::FrameFrom { id, from, by } => {
+                if let Some(s) = self.slot(from)
+                    && let Some(mut next) = Carried::of(s.native.view(), &by)
+                {
+                    match self.carried.iter_mut().find(|(v, _)| *v == id) {
+                        Some((_, carried)) => {
+                            carried
+                                .off
+                                .iter_mut()
+                                .zip(next.off)
+                                .for_each(|(s, o)| *s += o);
+                            carried.moves.append(&mut next.moves);
+                        }
+                        None => self.carried.push((id, next)),
+                    }
+                }
+            }
+            MountItem::Frame { id, mut frame } => {
+                // It takes the place of a view on its way: it starts where
+                // that one shows.
+                if !self.carried.is_empty()
+                    && let Some(at) = self.carried.iter().position(|&(v, _)| v == id)
+                {
+                    let (_, Carried { off, moves }) = self.carried.swap_remove(at);
+                    frame.origin.x.0 += off[0];
+                    frame.origin.y.0 += off[1];
+                    frame.size.width.0 = (frame.size.width.0 + off[2]).max(0.0);
+                    frame.size.height.0 = (frame.size.height.0 + off[3]).max(0.0);
+                    if let Some(s) = self.slot(id) {
+                        let view = s.native.view();
+                        // Of its own move (the old view of a `sharedBounds`
+                        // pair): UIKit would add what is left of it to the
+                        // new place.
+                        end_frame_animations(view);
+                        for (i, a) in moves.iter().enumerate() {
+                            let key = NSString::from_str(&format!("{CARRIED}{i}"));
+                            view.layer().addAnimation_forKey(a, Some(&key));
+                        }
+                    }
+                }
                 // What `FrameContent` said holds for this frame alone.
                 let content = self.frame_content.take_if(|(v, ..)| *v == id);
                 self.frames_applied = true;
@@ -7783,6 +7830,161 @@ fn opaque_backdrop(frame: CGRect, viewport: CGSize, color: Color) -> Option<Colo
         .then_some(color)
 }
 
+/// The keys of the animations a view goes on with from another's
+/// ([`Carried::moves`]) start with this.
+const CARRIED: &str = "nsh.carried.";
+
+/// What a view starts a move with that goes on with another view's, itself
+/// possibly (`MountItem::FrameFrom`).
+struct Carried {
+    /// How far its frame starts from its place: `x`, `y`, width, height.
+    off: [f32; 4],
+    /// The other view's moves, as moves of this one's center. UIKit adds
+    /// what a new move goes to what the running ones still do, so with them
+    /// the view goes on at the speed it has, as one moved twice does. A size
+    /// starts at rest: the layers drawn at it move from where they start.
+    moves: Vec<Retained<CABasicAnimation>>,
+}
+
+impl Carried {
+    /// `None` when `view` does not move.
+    fn of(view: &UIView, by: &nsh_core::FrameCarry) -> Option<Self> {
+        let mut off = by.carry(shown_off(view)?);
+        // A view in the other's content is where that one's size puts it.
+        let moves = by
+            .side
+            .is_none()
+            .then(|| center_moves(&view.layer(), by))
+            .flatten();
+        if moves.is_some() {
+            // The moves have the center where it shows: only the size is off.
+            off[0] = -off[2] / 2.0;
+            off[1] = -off[3] / 2.0;
+        }
+        Some(Self {
+            off,
+            moves: moves.unwrap_or_default(),
+        })
+    }
+}
+
+/// The animations of `layer`'s frame, as `by` carries them over to the center
+/// of another view. `None` when one is not of the kind UIKit makes: what is
+/// left of the way, added to the place it goes to.
+fn center_moves(
+    layer: &CALayer,
+    by: &nsh_core::FrameCarry,
+) -> Option<Vec<Retained<CABasicAnimation>>> {
+    let mut moves = Vec::new();
+    for key in layer.animationKeys()?.iter() {
+        // SAFETY: a key the layer just listed.
+        let Some(a) = (unsafe { layer.animationForKey(&key) }) else {
+            continue;
+        };
+        let Ok(a) = a.downcast::<CABasicAnimation>() else {
+            continue;
+        };
+        let sized = match a.keyPath().map(|k| k.to_string()).as_deref() {
+            Some("position") => false,
+            Some("bounds.size") => true,
+            Some("bounds" | "position.x" | "position.y") => return None,
+            _ => continue,
+        };
+        if !a.isAdditive() {
+            return None;
+        }
+        let center = |value: Option<Retained<AnyObject>>| {
+            let value = value?;
+            let [x, y] = pair(&value)?.map(|v| v as f32);
+            // The center stays where it is as the size changes.
+            let frame = if sized {
+                [-x / 2.0, -y / 2.0, x, y]
+            } else {
+                [x, y, 0.0, 0.0]
+            };
+            let [x, y, width, height] = by.carry(frame);
+            let at = CGPoint::new((x + width / 2.0) as CGFloat, (y + height / 2.0) as CGFloat);
+            Some((at, NSValue::new(at)))
+        };
+        let ((from, from_value), (to, to_value)) = (center(a.fromValue())?, center(a.toValue())?);
+        if from == CGPoint::ZERO && to == CGPoint::ZERO {
+            continue;
+        }
+        // The timing with it, so far as it has run. UIKit counts the ends of
+        // its own by their delegate, and a property animator takes them away
+        // there: the copy goes by itself.
+        let moved = a.copy();
+        moved.setDelegate(None);
+        moved.setRemovedOnCompletion(true);
+        moved.setKeyPath(Some(ns_string!("position")));
+        // SAFETY: a `position` takes points.
+        unsafe {
+            moved.setFromValue(Some(&from_value));
+            moved.setToValue(Some(&to_value));
+        }
+        moves.push(moved);
+    }
+    Some(moves)
+}
+
+/// The two numbers of a point or a size an animation has as its value.
+fn pair(value: &AnyObject) -> Option<[CGFloat; 2]> {
+    let value = value.downcast_ref::<NSValue>()?;
+    if value.contains_encoding::<CGPoint>() {
+        // SAFETY: a `CGPoint`, as just checked.
+        let at = unsafe { value.get::<CGPoint>() };
+        Some([at.x, at.y])
+    } else if value.contains_encoding::<CGSize>() {
+        // SAFETY: a `CGSize`, as just checked.
+        let size = unsafe { value.get::<CGSize>() };
+        Some([size.width, size.height])
+    } else {
+        None
+    }
+}
+
+/// How far `view` shows from where its frame's animation goes, as the core
+/// has frames (without its transform): `x`, `y`, width, height. `None` when
+/// it does not move.
+fn shown_off(view: &UIView) -> Option<[f32; 4]> {
+    let layer = view.layer();
+    layer.animationKeys()?;
+    // SAFETY: the presentation copy is only read.
+    let shown = unsafe { layer.presentationLayer() }?;
+    let ((at, size), (to, to_size)) = (
+        (shown.position(), shown.bounds().size),
+        (layer.position(), layer.bounds().size),
+    );
+    let (width, height) = (size.width - to_size.width, size.height - to_size.height);
+    // The position is that of the center.
+    Some(
+        [
+            at.x - to.x - width / 2.0,
+            at.y - to.y - height / 2.0,
+            width,
+            height,
+        ]
+        .map(|v| v as f32),
+    )
+}
+
+/// Ends the animations UIKit runs of `view`'s frame (`set_frame`).
+fn end_frame_animations(view: &UIView) {
+    let layer = view.layer();
+    let Some(keys) = layer.animationKeys() else {
+        return;
+    };
+    for key in keys.iter() {
+        let name = key.to_string();
+        if ["position", "bounds.size", CARRIED]
+            .iter()
+            .any(|k| name.starts_with(k))
+        {
+            layer.removeAnimationForKey(&key);
+        }
+    }
+}
+
 /// Sets a frame through `bounds` + `center`: `frame` is undefined for
 /// transformed views, and a scroll view's bounds origin is its scroll
 /// offset, which must be kept.
@@ -9181,5 +9383,83 @@ mod tests {
         assert_eq!(before, Some(3), "the shared canvas and the view's two");
         assert_eq!(mounting, Some(3), "a borrowed mounter keeps its canvases");
         assert_eq!(after, Some(0));
+    }
+
+    /// What UIKit still has to run of a view's frame goes on as moves of the
+    /// center of the view that takes its place: with the same timing, at the
+    /// rate the core gives, a change of size as far as it moves the origin.
+    #[test]
+    fn a_running_frame_goes_on_as_moves_of_another_center() {
+        use objc2_quartz_core::CASpringAnimation;
+
+        let spring = |key: &str, from: &NSValue, to: &NSValue, additive: bool| {
+            let a = CASpringAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));
+            a.setStiffness(380.0);
+            a.setDamping(39.0);
+            a.setDuration(a.settlingDuration());
+            a.setAdditive(additive);
+            // As a property animator's are.
+            a.setRemovedOnCompletion(false);
+            // SAFETY: the types `key` takes.
+            unsafe {
+                a.setFromValue(Some(from));
+                a.setToValue(Some(to));
+            }
+            a
+        };
+        let at = |x: CGFloat, y: CGFloat| NSValue::new(CGPoint::new(x, y));
+        let sized = |w: CGFloat, h: CGFloat| NSValue::new(CGSize::new(w, h));
+        let layer = CALayer::new();
+        let add = |a: &CASpringAnimation, key: &str| {
+            layer.addAnimation_forKey(a, Some(&NSString::from_str(key)));
+        };
+        let carried = |rates: [f32; 4]| {
+            let by = nsh_core::FrameCarry { side: None, rates };
+            center_moves(&layer, &by).map(|moves| {
+                moves
+                    .iter()
+                    .map(|a| {
+                        assert_eq!(
+                            a.keyPath().map(|k| k.to_string()).as_deref(),
+                            Some("position")
+                        );
+                        assert!(a.isAdditive());
+                        assert!(a.isRemovedOnCompletion(), "nothing else removes it");
+                        let a = a.downcast_ref::<CASpringAnimation>().expect("a spring");
+                        assert_eq!((a.stiffness(), a.damping()), (380.0, 39.0));
+                        (
+                            pair(&a.fromValue().expect("from")).expect("a point"),
+                            pair(&a.toValue().expect("to")).expect("a point"),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        assert_eq!(carried([1.0; 4]), None, "nothing runs");
+        add(
+            &spring("position", &at(-300.0, 20.0), &at(0.0, 0.0), true),
+            "position",
+        );
+        add(
+            &spring("bounds.size", &sized(-100.0, 40.0), &sized(0.0, 0.0), true),
+            "bounds.size",
+        );
+        // Of the same element: its center moves as the old one's.
+        assert_eq!(carried([0.5; 4]), Some(vec![([-150.0, 10.0], [0.0, 0.0])]));
+        // Of a view around it, taken off: as that one's origin moves.
+        assert_eq!(
+            carried([-1.0, -1.0, 0.0, 0.0]),
+            Some(vec![
+                ([300.0, -20.0], [0.0, 0.0]),
+                ([-50.0, 20.0], [0.0, 0.0])
+            ])
+        );
+        // One that sets the place itself says nothing about what is left.
+        add(
+            &spring("position", &at(1.0, 1.0), &at(9.0, 9.0), false),
+            "other",
+        );
+        assert_eq!(carried([1.0; 4]), None);
     }
 }

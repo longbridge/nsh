@@ -28,6 +28,9 @@ pub(crate) struct Mounter {
         nsh_core::SharedResize,
         nsh_core::Size<nsh_core::Points>,
     )>,
+    /// The moves views go on with (`MountItem::FrameFrom`), until their next
+    /// frames.
+    carried: nsh_core::transition::CarriedFrames,
     /// The surface lays out right to left.
     pub(crate) rtl: bool,
     /// The inputs whose value from JS this batch dropped as stale: a
@@ -48,6 +51,7 @@ impl Mounter {
             root,
             layout_animation: None,
             frame_content: None,
+            carried: Default::default(),
             rtl: false,
             stale_values: Vec::new(),
             dirty_sticky: FxHashSet::default(),
@@ -71,6 +75,7 @@ impl Mounter {
         self.views.insert(ROOT_ID, root);
         self.layout_animation = None;
         self.frame_content = None;
+        self.carried.clear();
         self.dirty_sticky.clear();
     }
 
@@ -85,6 +90,7 @@ impl Mounter {
         }
         self.layout_animation = None;
         self.frame_content = None;
+        self.carried.clear();
         self.stale_values.clear();
         crate::access::end_batch(surface, &self.views);
         crate::navigation::end_batch(surface);
@@ -225,9 +231,16 @@ impl Mounter {
             MountItem::FrameContent { id, resize, size } => {
                 self.frame_content = Some((*id, *resize, *size));
             }
+            MountItem::FrameFrom { id, from, by } => {
+                if let Some(view) = self.views.get(from) {
+                    let s = view.state();
+                    self.carried.carry(*id, *by, s.frame, s.live.as_deref());
+                }
+            }
             MountItem::Frame { id, frame } => {
                 // What `FrameContent` said holds for this frame alone.
                 let content = self.frame_content.take_if(|(v, ..)| v == id);
+                let carried = self.carried.take(*id);
                 let Some(view) = self.get(*id) else { return };
                 // A window's size is the window's (it reports it with
                 // `set_root_size`).
@@ -241,12 +254,21 @@ impl Mounter {
                     let old = view.state().frame;
                     (frame.origin.x.0, frame.origin.y.0) = (old.origin.x.0, old.origin.y.0);
                 }
+                let start = frame;
+                if let Some(carried) = &carried {
+                    frame = carried.shown(start);
+                }
                 let frame = &frame;
                 // Compared with where a running layout animation is headed,
                 // not with the in-between frame it shows: a frame set back
                 // to the shown one must still stop the animation.
                 let target = crate::transition::frame_target(view);
-                if target.unwrap_or(view.state().frame) == *frame {
+                if carried.is_none() && target.unwrap_or(view.state().frame) == *frame {
+                    // It goes on with the move it took over, its content
+                    // following as the batch says.
+                    if let Some((_, resize, size)) = content {
+                        crate::transition::follow_content(view, resize, size);
+                    }
                     return;
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
@@ -263,6 +285,9 @@ impl Mounter {
                     old,
                     self.layout_animation.as_ref(),
                 );
+                if let Some(carried) = carried {
+                    crate::transition::resume_frame(surface, view, carried, start);
+                }
                 if let Some((_, resize, size)) = content {
                     crate::transition::follow_content(view, resize, size);
                 }

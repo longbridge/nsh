@@ -861,6 +861,8 @@ impl RichEditorSession {
     ) -> Result<(), String> {
         let tr = this.with(|e| e.take_transaction(&tr))?;
         let (session, _) = Self::handles(&this);
+        // From a hook of a transaction `dispatch` is applying.
+        session.check_not_applying().map_err(|e| e.to_string())?;
         let _guard = CallGuard::enter();
         let (state, applied) = session
             .state()
@@ -965,7 +967,8 @@ impl RichEditorSession {
     /// paste steps (links, character limits). What a `handlePaste` calls
     /// with HTML it cleaned up; the plugins' `transformPasted` and
     /// `handlePaste` are not asked again. Whether it pasted: HTML that
-    /// parses to nothing, or HTML into a code block, pastes nothing.
+    /// parses to nothing, or HTML into a code block, pastes nothing, nor
+    /// does a call from inside a plugin's transaction hook.
     #[allow(non_snake_case)]
     pub(crate) fn pasteHTML(&self, html: String) -> bool {
         let _guard = CallGuard::enter();
@@ -975,7 +978,8 @@ impl RichEditorSession {
     /// Pastes `text` at the selection as a paste of plain text would go in
     /// (ProseMirror's `pasteText`): a paragraph per line, through the
     /// editor's own paste steps; the plugins' `transformPasted` and
-    /// `handlePaste` are not asked again. Whether it pasted.
+    /// `handlePaste` are not asked again. Whether it pasted: a call from
+    /// inside a plugin's transaction hook does not.
     pub(crate) fn paste_text(&self, text: String) -> bool {
         let _guard = CallGuard::enter();
         self.session.paste_text(&text)

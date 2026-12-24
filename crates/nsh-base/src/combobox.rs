@@ -732,8 +732,22 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             })
         })
     };
+    // Whether it shows the query. It does while the two are the same too,
+    // so the first letter typed writes nothing the input's text reads: that
+    // would put the input back to its text at once (`docs/dev/elements.md`,
+    // "Controlled inputs"), and an app that sets `query` may answer the
+    // letter later, or never. Written only when it changes, as that too
+    // counts as a write.
+    let by_query = move || props.multiple.get() || typed.get() || chosen_title() == lb.query();
+    let shows_query = signal(untracked(by_query));
+    effect(move || {
+        let now = by_query();
+        if shows_query.get_untracked() != now {
+            shows_query.set(now);
+        }
+    });
     let shown_text = move || {
-        if typed.get() || props.multiple.get() {
+        if shows_query.get() {
             lb.query()
         } else {
             chosen_title()
