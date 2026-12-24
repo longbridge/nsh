@@ -22,6 +22,13 @@
 //! app's or all notifications off in Settings, which is what `denied` is, so
 //! the permission is never `default` and asking asks nothing.
 //!
+//! A notification's icon ([`Notification::icon`]) is the toast's
+//! `appLogoOverride` image, which toasts name by a file. The system reads it
+//! whenever it draws the toast, also from the notification center after the
+//! app ended, so it stays in the app's directory of icons ([`icon_dir`])
+//! until the toast is replaced or closed here, or is older than the system
+//! keeps toasts ([`ICON_LIFE`]).
+//!
 //! [`Activator`] delivers presses on the UI thread that owns the listener,
 //! running directly when COM calls on that thread and posting otherwise.
 //! The class is registered with COM on every start ([`start`]), before the
@@ -34,14 +41,14 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::OnceLock,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use nsh_core::{
-    EventKind, EventPayload, PayloadValue, ROOT_ID,
+    EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
     notifications::{
         Notification, NotificationCommand, NotificationEvent, NotificationPermission,
-        NotificationPress, windows_registry,
+        NotificationPress, WaitingIcons, windows_registry,
     },
 };
 use windows::{
@@ -98,6 +105,11 @@ const ACTIVATED_ARG: &str = "-ToastActivated";
 const FRONT_LIFETIME: Duration = Duration::from_secs(30);
 /// The largest count the overlay icon has room for.
 const MAX_BADGE: u32 = 99;
+/// The scale an icon is loaded at, over a menu icon's side: 144 pixels, the
+/// 48 a toast shows it at on a 300 % screen.
+const ICON_SCALE: f32 = 9.0;
+/// How long the notification center keeps a toast.
+const ICON_LIFE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 
 thread_local! {
     /// The app's id and name, when the process is an app of its own.
@@ -106,6 +118,8 @@ thread_local! {
     static ICON: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     /// The id is registered ([`register`]).
     static REGISTERED: Cell<bool> = const { Cell::new(false) };
+    /// The notifications waiting for their icons.
+    static WAITING: RefCell<WaitingIcons> = RefCell::default();
     /// The surface that listens to presses, once the app does.
     static LISTENER: RefCell<Option<Weak<Surface>>> = const { RefCell::new(None) };
     /// Presses before the app listens.
@@ -175,19 +189,21 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &NotificationCommand) {
         NotificationCommand::Permission { id, ask: _ } => {
             answer_permission(surface, *id, permission());
         }
-        NotificationCommand::Show { id, notification } => {
-            let shown = show(notification);
-            if let Err(err) = &shown {
-                log::warn!("notifications: not shown: {err}");
+        NotificationCommand::Show { id, notification } => match &notification.icon {
+            Some(source) => show_with_icon(surface, *id, notification, source),
+            None => {
+                WAITING.with_borrow_mut(|w| w.forget(&notification.id));
+                show_now(surface, *id, notification, None);
             }
-            answer_shown(surface, *id, shown.unwrap_or(false));
-        }
+        },
         NotificationCommand::Close(id) => {
+            WAITING.with_borrow_mut(|w| w.forget(id));
             if let Err(err) = close(id) {
                 log::warn!("notifications: cannot close: {err}");
             }
         }
         NotificationCommand::CloseAll => {
+            WAITING.with_borrow_mut(WaitingIcons::clear);
             if let Err(err) = close_all() {
                 log::warn!("notifications: cannot close them: {err}");
             }
@@ -289,6 +305,7 @@ fn register(id: &str, name: &str) -> Result<()> {
 /// `run_app` does it for [`windows_registry::UNREGISTER_ARG`], the argument
 /// an installer's uninstall step passes. Keys already gone are fine.
 pub(crate) fn unregister(id: &str) {
+    let _ = std::fs::remove_dir_all(icon_dir(id));
     for key in [
         windows_registry::app_key(id),
         windows_registry::class_registry_key(id),
@@ -352,8 +369,75 @@ fn setting(notifier: &ToastNotifier) -> Result<NotificationSetting> {
     }
 }
 
-/// Whether the system took `notification`.
-fn show(notification: &Notification) -> Result<bool> {
+/// Shows `notification` once its icon is loaded and written, and without it
+/// when that fails. One the app has shown again or closed meanwhile is not
+/// shown: it counts as shown and replaced.
+fn show_with_icon(
+    surface: &Rc<Surface>,
+    request: u32,
+    notification: &Notification,
+    source: &ImageSource,
+) {
+    let load = WAITING.with_borrow_mut(|w| w.wait(&notification.id));
+    let file = app().map(|(app, _)| icon_file(&app, &notification.id, stamp()));
+    let (weak, notification) = (Rc::downgrade(surface), notification.clone());
+    let (name, uri) = (notification.id.clone(), source.uri.clone());
+    let ready = move |file: std::result::Result<PathBuf, String>| {
+        let current = WAITING.with_borrow_mut(|w| w.take(&notification.id, load));
+        let Some(surface) = weak.upgrade().filter(|_| current) else {
+            if let Ok(file) = file {
+                remove_file(file);
+            }
+            if let Some(surface) = weak.upgrade() {
+                answer_shown(&surface, request, true);
+            }
+            return;
+        };
+        let file = file
+            .inspect_err(|e| log::warn!("notifications: the icon {uri} is not shown: {e}"))
+            .ok();
+        show_now(&surface, request, &notification, file.as_deref());
+    };
+    let loading = crate::image::load_menu_icon(surface, source, ICON_SCALE, move |icon| {
+        match (icon, file) {
+            // Closed meanwhile: nothing of it is written.
+            _ if !WAITING.with_borrow(|w| w.is_waiting(&name, load)) => {
+                ready(Err("it no longer waits".to_owned()));
+            }
+            (Ok(icon), Some(file)) => {
+                let (_, written) = crate::image::on_main(ready);
+                std::thread::spawn(move || written(write_icon(&icon.frame, file)));
+            }
+            (Err(e), _) => ready(Err(e)),
+            (Ok(_), None) => ready(Err("the app has no notifications of its own".to_owned())),
+        }
+    });
+    // The notification waits for it, not a view: the load runs to its end.
+    if let Some(loading) = loading {
+        loading.detach();
+    }
+}
+
+/// Shows `notification` now, with the image file `icon`, and answers
+/// `request`.
+fn show_now(surface: &Surface, request: u32, notification: &Notification, icon: Option<&Path>) {
+    let shown = show(notification, icon);
+    if let Err(err) = &shown {
+        log::warn!("notifications: not shown: {err}");
+    }
+    let shown = shown.unwrap_or(false);
+    if shown {
+        // The toast it replaced needs its image no more.
+        let before = icon.and_then(icon_stamp).unwrap_or_else(stamp);
+        remove_icons(Some(&notification.id), before);
+    } else if let Some(icon) = icon {
+        remove_file(icon.to_owned());
+    }
+    answer_shown(surface, request, shown);
+}
+
+/// Whether the system took `notification`, with the image file `icon`.
+fn show(notification: &Notification, icon: Option<&Path>) -> Result<bool> {
     let Some(notifier) = notifier() else {
         return Ok(false);
     };
@@ -362,7 +446,7 @@ fn show(notification: &Notification) -> Result<bool> {
         return Ok(false);
     }
     let document = XmlDocument::new()?;
-    document.LoadXml(&HSTRING::from(toast_xml(notification)))?;
+    document.LoadXml(&HSTRING::from(toast_xml(notification, icon)))?;
     let toast = ToastNotification::CreateToastNotification(&document)?;
     toast.SetTag(&HSTRING::from(tag(&notification.id)))?;
     toast.SetGroup(&HSTRING::from(GROUP))?;
@@ -372,10 +456,115 @@ fn show(notification: &Notification) -> Result<bool> {
     Ok(true)
 }
 
+/// Now, as the names of icon files have it: nanoseconds since 1970.
+fn stamp() -> u128 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+/// Where the images of the app's toasts are, each app's its own.
+fn icon_dir(app: &str) -> PathBuf {
+    std::env::temp_dir()
+        .join("nsh-notifications")
+        .join(format!("{:032x}", hash(app)))
+}
+
+/// The image file of the notification `id` shown at `stamp`: a file of its
+/// own each time, as the toast it replaces still shows the one before.
+fn icon_file(app: &str, id: &str, stamp: u128) -> PathBuf {
+    icon_dir(app).join(format!("{:032x}-{stamp}.png", hash(id)))
+}
+
+/// When the toast of `file` ([`icon_file`]) was shown.
+fn icon_stamp(file: &Path) -> Option<u128> {
+    let (_, stamp) = file.file_stem()?.to_str()?.split_once('-')?;
+    stamp.parse().ok()
+}
+
+/// Writes `icon` to `file`. On a worker thread.
+fn write_icon(icon: &crate::image::Frame, file: PathBuf) -> std::result::Result<PathBuf, String> {
+    let (width, height) = icon.size();
+    let png = nsh_core::image::rgba_png(width, height, &straight_rgba(icon.data()));
+    let written = match file.parent() {
+        Some(dir) => std::fs::create_dir_all(dir),
+        None => Ok(()),
+    };
+    written
+        .and_then(|()| std::fs::write(&file, png))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(file)
+}
+
+/// Removes an icon no toast shows, on a worker thread.
+fn remove_file(file: PathBuf) {
+    std::thread::spawn(move || {
+        let _ = std::fs::remove_file(file);
+    });
+}
+
+/// Premultiplied BGRA pixels as straight RGBA.
+fn straight_rgba(bgra: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bgra.len());
+    for &[b, g, r, a] in bgra.as_chunks::<4>().0 {
+        let un = |c: u8| match a {
+            0 => 0,
+            _ => ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8,
+        };
+        out.extend_from_slice(&[un(r), un(g), un(b), a]);
+    }
+    out
+}
+
+/// Removes, on a worker thread, the images of the toasts called `id` (`None`:
+/// of all of them) shown before `before`, and those of toasts the system no
+/// longer keeps, which an earlier run of the app may have left.
+fn remove_icons(id: Option<&str>, before: u128) {
+    let Some((app, _)) = app() else { return };
+    let dir = icon_dir(&app);
+    if !dir.exists() {
+        return;
+    }
+    let name = id.map(|id| format!("{:032x}-", hash(id)));
+    let expired = stamp().saturating_sub(ICON_LIFE.as_nanos());
+    std::thread::spawn(move || {
+        for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = file.path();
+            let Some(stamp) = icon_stamp(&path) else {
+                continue;
+            };
+            let named = name
+                .as_ref()
+                .is_none_or(|name| file.file_name().to_string_lossy().starts_with(name));
+            if (named && stamp < before) || stamp < expired {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    });
+}
+
+/// `path` as the `file:` URL a toast names its image by.
+fn file_url(path: &Path) -> String {
+    use std::fmt::Write;
+    let mut url = "file:///".to_owned();
+    for b in path.to_string_lossy().bytes() {
+        match b {
+            b'\\' => url.push('/'),
+            b if b.is_ascii_alphanumeric() || b"-._~/:".contains(&b) => url.push(b as char),
+            b => {
+                let _ = write!(url, "%{b:02X}");
+            }
+        }
+    }
+    url
+}
+
 fn close(id: &str) -> Result<()> {
     let Some((app, _)) = app() else {
         return Ok(());
     };
+    remove_icons(Some(id), stamp());
     ToastNotificationManager::History()?.RemoveGroupedTagWithId(
         &HSTRING::from(tag(id)),
         &HSTRING::from(GROUP),
@@ -389,16 +578,23 @@ fn close_all() -> Result<()> {
     let Some((app, _)) = app() else {
         return Ok(());
     };
+    remove_icons(None, stamp());
     ToastNotificationManager::History()?
         .RemoveGroupWithId(&HSTRING::from(GROUP), &HSTRING::from(app))
 }
 
 /// The toast showing `notification`. A press hands back its `launch`, or its
 /// button's `arguments`, exactly: [`press_arguments`].
-fn toast_xml(notification: &Notification) -> String {
+fn toast_xml(notification: &Notification, icon: Option<&Path>) -> String {
     let mut lines = format!("<text>{}</text>", escape(&notification.title));
     if !notification.body.is_empty() {
         lines += &format!("<text>{}</text>", escape(&notification.body));
+    }
+    if let Some(icon) = icon {
+        lines += &format!(
+            "<image placement=\"appLogoOverride\" src=\"{}\"/>",
+            file_url(icon)
+        );
     }
     let audio = if notification.silent {
         "<audio silent=\"true\"/>"
@@ -780,13 +976,13 @@ mod tests {
 
     #[test]
     fn the_toast_escapes_text_and_omits_an_empty_body() {
-        let xml = toast_xml(&Notification::new("a", "<T> & \u{1}x", ""));
+        let xml = toast_xml(&Notification::new("a", "<T> & \u{1}x", ""), None);
         assert_eq!(
             xml,
             "<toast launch=\"61\"><visual><binding template=\"ToastGeneric\">\
              <text>&lt;T&gt; &amp; x</text></binding></visual></toast>"
         );
-        assert!(toast_xml(&Notification::new("a", "T", "B")).contains("<text>B</text>"));
+        assert!(toast_xml(&Notification::new("a", "T", "B"), None).contains("<text>B</text>"));
     }
 
     #[test]
@@ -795,6 +991,7 @@ mod tests {
             &Notification::new("a", "T", "")
                 .action("reply", "Say \"hi\"")
                 .action("mute", "Mute"),
+            None,
         );
         assert!(
             xml.ends_with(
@@ -807,18 +1004,54 @@ mod tests {
         let many = (0..7).fold(Notification::new("a", "T", ""), |n, i| {
             n.action(i.to_string(), "Label")
         });
-        assert_eq!(toast_xml(&many).matches("<action ").count(), MAX_ACTIONS);
-        assert!(!toast_xml(&Notification::new("a", "T", "")).contains("<actions>"));
+        assert_eq!(
+            toast_xml(&many, None).matches("<action ").count(),
+            MAX_ACTIONS
+        );
+        assert!(!toast_xml(&Notification::new("a", "T", ""), None).contains("<actions>"));
     }
 
     #[test]
     fn a_silent_toast_plays_no_sound() {
-        let xml = toast_xml(&Notification::new("a", "T", "").silent(true));
+        let xml = toast_xml(&Notification::new("a", "T", "").silent(true), None);
         assert!(
             xml.ends_with("</visual><audio silent=\"true\"/></toast>"),
             "{xml}"
         );
-        assert!(!toast_xml(&Notification::new("a", "T", "")).contains("<audio"));
+        assert!(!toast_xml(&Notification::new("a", "T", ""), None).contains("<audio"));
+    }
+
+    #[test]
+    fn an_icon_is_the_toast_s_logo() {
+        let icon = Path::new(r"C:\Users\José & co\1a-2.png");
+        let xml = toast_xml(&Notification::new("a", "T", ""), Some(icon));
+        assert!(
+            xml.contains(
+                "<text>T</text><image placement=\"appLogoOverride\" \
+                 src=\"file:///C:/Users/Jos%C3%A9%20%26%20co/1a-2.png\"/></binding>"
+            ),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn an_icon_file_says_when_its_toast_was_shown() {
+        let file = icon_file("com.example.app", "chat:42", 7);
+        assert_eq!(icon_stamp(&file), Some(7));
+        assert_ne!(file, icon_file("com.example.app", "chat:42", 8));
+        assert_ne!(
+            icon_file("com.example.app", "a", 7).parent(),
+            icon_file("com.example.other", "a", 7).parent()
+        );
+        assert_eq!(icon_stamp(Path::new("other.png")), None);
+    }
+
+    #[test]
+    fn an_icon_is_written_with_straight_alpha() {
+        assert_eq!(
+            straight_rgba(&[0, 64, 128, 128, 3, 2, 1, 255, 0, 0, 0, 0]),
+            [255, 128, 0, 128, 1, 2, 3, 255, 0, 0, 0, 0]
+        );
     }
 
     #[test]
@@ -840,7 +1073,10 @@ mod tests {
                 .action("a\"b", "\"Reply\" & <more>\n");
             let document = XmlDocument::new().unwrap();
             document
-                .LoadXml(&HSTRING::from(toast_xml(&notification)))
+                .LoadXml(&HSTRING::from(toast_xml(
+                    &notification,
+                    Some(Path::new(r"C:\a b.png")),
+                )))
                 .unwrap();
             ToastNotification::CreateToastNotification(&document).unwrap();
         }

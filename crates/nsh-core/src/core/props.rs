@@ -171,16 +171,37 @@ impl<M: TextEngine> Core<M> {
 
     /// `icon` as the app may load it; one it may not is dropped.
     fn check_menu_icon(&mut self, icon: &mut Option<crate::ImageSource>) {
+        self.check_icon("the menu icon", icon);
+    }
+
+    /// `icon`, which messages call `what`, as the app may load it; one it
+    /// may not is dropped.
+    fn check_icon(&mut self, what: &str, icon: &mut Option<crate::ImageSource>) {
         let Some(source) = icon else { return };
         match self.media_source(&source.uri) {
             Some(Some(url)) => source.uri = url,
             Some(None) => {}
             None => {
-                let message =
-                    media_not_granted("the menu icon", &source.uri, self.base_url.as_deref());
+                let message = media_not_granted(what, &source.uri, self.base_url.as_deref());
                 *icon = None;
                 self.deny(message);
             }
+        }
+    }
+
+    /// `notification`'s icon as the platform loads it: what the check
+    /// granted, the file for the screen's density. One the app may not load
+    /// is dropped, and the notification shows without it.
+    pub(super) fn resolve_notification_icon(
+        &mut self,
+        notification: &mut crate::notifications::Notification,
+    ) {
+        if !self.access.is_unrestricted() {
+            self.check_icon("the notification's icon", &mut notification.icon);
+        }
+        let ratio = self.pixel_ratio();
+        if let Some(icon) = &mut notification.icon {
+            *icon = icon.resolved(ratio);
         }
     }
 
