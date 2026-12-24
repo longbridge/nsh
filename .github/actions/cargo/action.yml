@@ -27,7 +27,7 @@ inputs:
 outputs:
   key:
     description: The key main saves the job's cache under.
-    value: ${{ steps.key.outputs.prefix }}${{ hashFiles(inputs.lockfiles) }}
+    value: ${{ steps.key.outputs.key }}
   saved:
     description: '"true" when main had saved it already.'
     value: ${{ steps.cache.outputs.cache-hit }}
@@ -82,6 +82,8 @@ runs:
     - name: Check cargo and name the cache
       id: key
       shell: bash
+      env:
+        LOCKFILES: ${{ hashFiles(inputs.lockfiles) }}
       run: |
         command -v cargo
         version=$(cargo -V)
@@ -94,7 +96,9 @@ runs:
           if [[ "$RUNNER_OS" == Windows ]]; then cargo_home=$(cygpath -aw "$cargo_home"); fi
           echo "CARGO_HOME=$cargo_home" >> "$GITHUB_ENV"
         fi
-        echo "prefix=cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache }}-${rustc:0:12}-" >> "$GITHUB_OUTPUT"
+        prefix="cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache }}-${rustc:0:12}-"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "key=$prefix$LOCKFILES" >> "$GITHUB_OUTPUT"
 
     # The registry's index and the fork's builds of the dependencies
     # (`~/.cargo/targets/shared-deps`, shared by every workspace on the
@@ -118,7 +122,7 @@ runs:
           ~/.cargo/registry/index/
           ~/.cargo/git/db/
           ~/.cargo/targets/shared-deps/
-        key: ${{ steps.key.outputs.prefix }}${{ hashFiles(inputs.lockfiles) }}
+        key: ${{ steps.key.outputs.key }}
     - name: Restore dependencies
       if: inputs.cache != '' && github.ref != 'refs/heads/main' && runner.environment == 'github-hosted'
       uses: actions/cache/restore@v4
@@ -127,5 +131,5 @@ runs:
           ~/.cargo/registry/index/
           ~/.cargo/git/db/
           ~/.cargo/targets/shared-deps/
-        key: ${{ steps.key.outputs.prefix }}${{ hashFiles(inputs.lockfiles) }}
+        key: ${{ steps.key.outputs.key }}
         restore-keys: ${{ steps.key.outputs.prefix }}
