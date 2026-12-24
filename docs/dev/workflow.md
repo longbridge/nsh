@@ -90,8 +90,8 @@ hours of queue each scheduled run cancelled the last before it saved its cache.
 One job per system does all its workflow has to do there (Linux's and Windows' `check`): lints, unit tests and the tests
 in windows run one after another with the command line `cargo test` linked. Jobs side by side each set up the machine
 and built NSH's crates again, 3 to 7 minutes a job, while the runners they took were what everyone waited for. The steps
-that were jobs of their own run `if: !cancelled()`, so a failing lint does not hide a failing window test, and the job
-stays shorter than the longest one (Rust application's `web`). Core, Compat and Windows' gnullvm tests build with
+that were jobs of their own run `if: !cancelled()`, so a failing lint does not hide a failing window test. The job takes
+about as long as the longest one (Rust application's `web`). Core, Compat and Windows' gnullvm tests build with
 `CARGO_PROFILE_DEV_OPT_LEVEL=1`, since their tests run longer than they compile; debug assertions and overflow checks
 stay on.
 CI builds with huacnlee/cargo, as developers do: `.github/actions/cargo` installs a pinned release after the toolchain

@@ -111,8 +111,9 @@ runs:
     # Main restores no other lockfile's cache (no `restore-keys`): it would
     # save what that one held along with its own, and each cache would grow
     # with every change to the lockfile until it pushed out the others.
-    # `actions/cache` saves only when its job succeeds: a long job saves at
-    # its end itself, from the outputs above (linux.yml, windows.yml).
+    # `actions/cache` saves only when its job succeeds: a job with many tests
+    # that can fail saves itself then, from the outputs above (linux.yml,
+    # windows.yml).
     - name: Cache dependencies
       id: cache
       if: inputs.cache != '' && github.ref == 'refs/heads/main' && runner.environment == 'github-hosted'

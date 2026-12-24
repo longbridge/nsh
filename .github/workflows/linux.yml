@@ -90,7 +90,8 @@ jobs:
     # tests in windows run even when an earlier step failed.
     # 24.04 has GTK 4.14 and Pango 1.52+, what `nsh-platform-linux` needs.
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # Without a cache: a new lockfile or compiler builds every dependency.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v6
 
@@ -176,6 +177,7 @@ jobs:
       # display opens: the second run has a virtual one, with a session bus
       # of its own, as the examples' tests below.
       - name: Test
+        id: test
         run: >
           cargo test -p nsh-platform-linux -p nsh-cli -p nsh-dev
           && dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --features webview
@@ -203,7 +205,7 @@ jobs:
       # features, Cargo would build NSH's crates again.
       - name: Take the command line the tests built
         id: cli
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
         run: '[[ -x target/debug/nsh ]] || cargo build -p nsh-cli'
 
       # The apps with Rust crates build a host of their own.
@@ -238,6 +240,7 @@ jobs:
       # to window model v2, docs/dev/gpui.md). No allowed failures: each
       # invocation must pass, and Bash stops at the first failing suite.
       - name: Run the gallery's tests in GPUI windows
+        id: gpui
         if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
         env:
           # Wry embeds GTK 3 web views in X11 child windows.
@@ -261,9 +264,11 @@ jobs:
           run crates/nsh-testing/tests/testing/input-target/gpui/Press.test.tsx
           run crates/nsh-testing/tests/testing/input-target/gpui/PressBlur.test.tsx
 
-      # The action saves them only when the whole job succeeds.
+      # The action saves them when the whole job succeeds. This does when only
+      # tests in windows failed: every step that builds dependencies ran, and
+      # a cache missing some would stay until its key changes.
       - name: Save the dependencies' builds
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cli.outcome == 'success' && steps.cargo.outputs.saved != 'true' }}
+        if: ${{ failure() && github.ref == 'refs/heads/main' && steps.test.outcome == 'success' && steps.gpui.outcome == 'success' && steps.cargo.outputs.saved != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: |

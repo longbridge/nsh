@@ -148,7 +148,10 @@ jobs:
         uses: ./nsh/.github/actions/cargo
         with:
           cache: compat
-          lockfiles: nsh/Cargo.lock
+          # And this file: a cache is saved once, with the profile set above.
+          lockfiles: |
+            nsh/Cargo.lock
+            nsh/.github/workflows/compat.yml
 
       - name: Build nsh
         if: steps.run.outputs.check == 'true'

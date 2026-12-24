@@ -89,7 +89,8 @@ jobs:
     # (docs/dev/workflow.md "CI"). The tests in windows and gnullvm's run
     # even when an earlier step failed.
     runs-on: windows-latest
-    timeout-minutes: 120
+    # Without a cache: a new lockfile or compiler builds every dependency.
+    timeout-minutes: 180
     env:
       # QuickJS is C: bindgen needs libclang, which the image's LLVM has.
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
@@ -143,6 +144,7 @@ jobs:
 
       # Tests need no display: they open no window.
       - name: Test
+        id: test
         run: cargo test -p nsh-platform-windows -p nsh-windows-host -p nsh-windows-app -p nsh-cli -p nsh-dev -p xtask
 
       # The tests above linked it already, for the ones that run it
@@ -150,7 +152,7 @@ jobs:
       # features, Cargo would build NSH's crates again.
       - name: Take the command line the tests built
         id: cli
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
         shell: bash
         run: '[[ -x target/debug/nsh.exe ]] || cargo build -p nsh-cli'
 
@@ -198,7 +200,7 @@ jobs:
       # given mingw's.
       - name: Set up llvm-mingw
         id: mingw
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.cargo.outcome == 'success' }}
         shell: bash
         run: |
           curl -sSfL -o "$RUNNER_TEMP/llvm-mingw.zip" \
@@ -227,6 +229,7 @@ jobs:
         run: cargo test -p nsh-base --target x86_64-pc-windows-gnullvm
 
       - name: Package the counter from the runner's link kit
+        id: package
         if: ${{ !cancelled() && steps.mingw.outcome == 'success' && steps.cli.outcome == 'success' }}
         shell: bash
         env:
@@ -245,9 +248,11 @@ jobs:
           echo "runner $full bytes, the counter's $app bytes"
           (( app < full * 9 / 10 ))
 
-      # The action saves them only when the whole job succeeds.
+      # The action saves them when the whole job succeeds. This does when only
+      # tests in windows failed: every step that builds dependencies ran, and
+      # a cache missing some would stay until its key changes.
       - name: Save the dependencies' builds
-        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cli.outcome == 'success' && steps.cargo.outputs.saved != 'true' }}
+        if: ${{ failure() && github.ref == 'refs/heads/main' && steps.test.outcome == 'success' && steps.package.outcome == 'success' && steps.cargo.outputs.saved != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: |
