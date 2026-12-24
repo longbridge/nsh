@@ -509,6 +509,9 @@ struct ScrollState {
     /// `issued` (moved by the `ScrollBy`s after it), until a report shows
     /// it applied: `reveal` starts from there.
     target: Option<(u32, (f32, f32))>,
+    /// Where the last `ScrollTo` lands, kept for a view that listens to
+    /// `onScrollEnd` ([`Core::scroll_landed`]).
+    landing: Option<Box<parent_viewport::Landing>>,
     /// The lists virtualized against this scroll view (`viewport="parent"`;
     /// empty for nearly every scroll view).
     dependents: Vec<Key>,
@@ -552,6 +555,7 @@ impl Default for ScrollState {
             step: (0.0, 0.0),
             issued: 0,
             target: None,
+            landing: None,
             dependents: Vec::new(),
             pending: Vec::new(),
             asked: None,
