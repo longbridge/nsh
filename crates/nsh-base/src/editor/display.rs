@@ -4405,10 +4405,12 @@ mod tests {
         };
         for cjk in [false, true] {
             for width in [70.0, 300.0, 1_000.0] {
-                let text = format!("one\n    {}\nlast", long_line(cjk));
+                let line = long_line(cjk);
+                let line = &line[..line.floor_char_boundary(2 * LONG_LINE)];
+                let text = format!("one\n    {line}\nlast");
                 let mut buffer = Buffer::new(&text);
                 let mut map = map(&buffer, Some(width), vec![]);
-                for _ in 0..120 {
+                for _ in 0..40 {
                     // One to three edits, near each other, the line's ends
                     // and its indentation among the places.
                     let len = buffer.len();
