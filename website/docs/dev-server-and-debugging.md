@@ -163,6 +163,10 @@ What happens to your app:
   instances render again with the new code; components whose code did not change keep their instances, and with them
   their signals and state. Edit a button's style and the
   screen stays where it was, with the same input text and scroll position.
+- **The field you type in keeps the focus.** When its component renders again, the field stays focused with the caret
+  where it was, and a phone's keyboard stays up. Text kept in a signal outside the component stays too. An `Editor` or
+  `RichEditor` keeps the focus but not the caret, and in a browser the field keeps the focus only while the browser's
+  window is the active one.
 - **Modules that changed run again**, and so do the modules importing a changed module that cannot take the update
   by itself, up to the entry. Module-level code therefore runs again, except for what keeps its state:
 - **Top-level signals and navigation stacks keep their state**: a `const` made by `signal(…)` or `createNavStack(…)` at the
@@ -265,6 +269,10 @@ console shows them while Xcode runs it, also with `OS_ACTIVITY_MODE=disable` in 
 
 Android apps log to logcat (`adb logcat -s nsh`), Windows apps to the debugger's output (`OutputDebugString`, which
 DebugView and Visual Studio show) and Linux apps to their standard error.
+
+An app can collect these lines itself: a `log` logger its own crate installs in its `#[native_module]` entry
+(`log::set_logger`) takes the place of NSH's in the app, with the level it sets, and also gets the app's uncaught
+exceptions and unhandled rejections. This works on macOS, iOS, Windows, Linux and Android.
 
 #### Log files and levels on the desktop
 

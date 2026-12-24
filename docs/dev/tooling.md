@@ -260,7 +260,10 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   `android::Reverse`) and removes that rule, and only that one (`adb reverse --remove tcp:<port>`), however the run
   ends: normally, by an error, by Ctrl-C or SIGTERM, or for a restart of an app with a Rust crate (`rust_app::Restart`;
   the next run sets it again). Otherwise a host left on the device keeps reaching whatever dev server listens on that port
-  next, of any app. Ctrl-C reaches the run through `element::Stoppable`: while one is held, the signal handler records
+  next, of any app. Host-process Android runtimes (`apksim` / `droidsim`, identified by `ro.droidsim=1`) share this
+  machine's `127.0.0.1` directly (`DevRoute::HostLoopback`) and skip `adb reverse`; the run still holds
+  `ui::Stoppable`, so Ctrl-C or SIGTERM stops the host app before exiting. Ctrl-C reaches the run through
+  `element::Stoppable`: while one is held, the signal handler records
   SIGINT / SIGTERM instead of ending the process, the dev session's watch loop returns, the command undoes what it set
   up, and `main` then ends the process by the same signal; a second signal ends it at once. `nsh dev --server-only` serves hosts started separately. Mobile targets
   use an explicit `--target ios` or `--target android`.
@@ -330,7 +333,14 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
     and of the modules importing it up to the ones made only of components;
   - a navigator made at the top of a module keeps its routes, so a stack rendered again shows the same screens (the
     screens' contents render anew); a top-level signal keeps its value;
-  - a changed `mount` call (another component, props) mounts the app again.
+  - a changed `mount` call (another component, props) mounts the app again;
+  - the input being typed in keeps the focus and the caret, though rendering its component again makes another input:
+    the runtime sends `Op::HotUpdate` ahead of the update's ops, the core notes the inputs then and, once the commit
+    made the new ones, focuses the one in the same place in the batch that removes the old one, so a phone's keyboard
+    stays up (`nsh-core` `core/hot_focus.rs`). An input the new code no longer has gives its focus to no other,
+    unless the two cannot be told apart (both empty, without an id, a label or a placeholder). The platform
+    alone knows the caret: inputs of a development bundle (`Op::TakeHotUpdates`) report their selection whether or not
+    the app listens, those of a released app do not.
   `crates/nsh-engine/tests/engine/hot.rs` covers each case. A component that throws reports the error and renders
   nothing until the fix. A patch that throws shows the error and the next save recovers; a patch that cannot be applied (`false`)
   makes the host reload. Verified on the iOS simulator, the Android emulator and Mac Catalyst.
@@ -1060,8 +1070,10 @@ the header's back button (the bar button carrying the back chevron's mask); dial
 The system's appearance is the simulator's: the CLI switches it (`simctl ui appearance`) and restores it after the
 app; the screen keeps its device's size. Android (`nsh-platform-android`, feature `dev`; `TestAgent.java`;
 `nsh-cli/src/test_android.rs`): the CLI installs the host on the device `--device` or `ANDROID_SERIAL` names, else the
-first one `adb devices` lists (`android::device`). Local Android Emulator tests (`emulator-<port>`) reach the
-loopback server at `10.0.2.2` for the test WebSocket and HTTP assets. Other devices use `adb reverse` and
+first one `adb devices` lists (`android::device`). Host-process runtimes (`apksim` / `droidsim`, `ro.droidsim=1`)
+share this machine's `127.0.0.1` directly without `adb reverse`, even when their `adbd` serial is `emulator-<port>`,
+and use the same `"loopback"` cleartext stamp as `adb reverse` devices. Local Android Emulator tests (`emulator-<port>`)
+reach the loopback server at `10.0.2.2` for the test WebSocket and HTTP assets. Other devices use `adb reverse` and
 `127.0.0.1`. The route selects the test APK's network security configuration and is part of its build stamp.
 Each `open` starts the host with a data directory of its own in the host's cache
 (`dataDir`, emptied as it starts and kept when Android restores the activity after killing its process). As `nsh run --target android` does for a TSX app, it passes the variables of its
@@ -1619,11 +1631,9 @@ Some checks run on the organization's self-hosted runners, which keep their buil
 `runs-on` says where it runs. On a self-hosted runner a job installs its toolchain without making it the machine's
 default (`RUSTUP_TOOLCHAIN` picks it) and skips the dependency caches. The Linux ones (`public`, `Linux`, `X64`) take
 one job each and run a job more slowly than GitHub's runners, but a pull request's job waits less for them: they take
-the Linux runs of Core, Compat, Examples, TUI, Rust application's `check` and GPUI. Linux's `check` and
-`gpui-gallery` stay on GitHub's runners: the examples' tests in windows run in real time, and on the slower machines
-they time out waiting for what they press. The `examples` jobs run the TSX examples' tests beside the lints and unit
-tests, in a job of their own, because they spend minutes building what they run; the two examples with Rust crates
-stay in `check`, where those steps already built their hosts. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
+the Linux runs of Core, Compat, Examples, TUI, Rust application's `check` and GPUI. Linux's and Windows' `check` stay
+on GitHub's runners: the examples' tests in windows run in real time, and on the slower machines they time out waiting
+for what they press. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
 on `main` run every check on GitHub's runners.
 
 Distribution and crate publication use GitHub-hosted runners in native-shell/publisher.

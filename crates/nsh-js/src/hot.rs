@@ -313,6 +313,7 @@ native! {
             h.entry = Some(entry.clone());
             h.natives = V::dup(cx, args.get(1));
         });
+        crate::dom::push_op(cx, nsh_core::Op::TakeHotUpdates).map_err(|_| js::Throw)?;
         load(cx, &entry)?;
         Ok(ready(cx, &entry).unwrap_or_else(V::undefined))
     }
@@ -340,6 +341,9 @@ native! {
         let Some(order) = with(cx, |h| affected(h, changed)) else {
             return Ok(V::bool(false));
         };
+        // The input being typed in keeps the focus (the core's
+        // `hot_focus.rs`).
+        crate::dom::push_op(cx, nsh_core::Op::HotUpdate).map_err(|_| js::Throw)?;
         // A module that awaits runs the rest later: what fails then is
         // reported (the update was applied).
         if let Some(rest) = rerun(cx, Rc::from(order), 0, Rc::new(defined))? {
@@ -812,7 +816,7 @@ native! {
         let proxy = {
             let key = key.clone();
             closure(cx, vec![version.clone_ref()], move |cx, captures, args| {
-                render(cx, &key, captures[0].raw(), args.get(0))
+                render(cx, &key, captures[0].raw(), &args)
             })?
         };
         let name = js::to_string(cx, args.get(1))?;
@@ -833,28 +837,29 @@ native! {
 }
 
 /// A proxy's render: a memo of the component's implementation now, run
-/// again when its version changes.
-fn render(cx: Ctx, key: &str, version: Raw, props: Raw) -> R<V> {
+/// again when its version changes. It gets every argument of the call: a
+/// helper with a component's name may be called directly, with more than
+/// its props.
+fn render(cx: Ctx, key: &str, version: Raw, args: &Args<'_>) -> R<V> {
     let key = key.to_owned();
-    let run = closure(
-        cx,
-        vec![V::dup(cx, version), V::dup(cx, props)],
-        move |cx, captures, _| {
-            js::call(cx, captures[0].raw(), UNDEFINED, &[])?;
-            let Some(fun) = with(cx, |h| h.components.get(&key).map(|c| c.fun.clone_ref())) else {
-                return Ok(V::undefined());
-            };
-            let out = crate::reactive::untracked_with(cx, || {
-                js::call(cx, fun.raw(), UNDEFINED, &[captures[1].raw()])
-            });
-            // A component that throws reports the error and renders
-            // nothing, ready for the fix.
-            Ok(out.unwrap_or_else(|_| {
-                js::report_exception(cx);
-                V::undefined()
-            }))
-        },
-    )?;
+    let captures = std::iter::once(version)
+        .chain((0..args.len()).map(|i| args.get(i)))
+        .map(|value| V::dup(cx, value))
+        .collect();
+    let run = closure(cx, captures, move |cx, captures, _| {
+        js::call(cx, captures[0].raw(), UNDEFINED, &[])?;
+        let Some(fun) = with(cx, |h| h.components.get(&key).map(|c| c.fun.clone_ref())) else {
+            return Ok(V::undefined());
+        };
+        let args: Vec<Raw> = captures[1..].iter().map(V::raw).collect();
+        let out = crate::reactive::untracked_with(cx, || js::call(cx, fun.raw(), UNDEFINED, &args));
+        // A component that throws reports the error and renders
+        // nothing, ready for the fix.
+        Ok(out.unwrap_or_else(|_| {
+            js::report_exception(cx);
+            V::undefined()
+        }))
+    })?;
     let memo = crate::reactive::memo(cx, run.take(), false);
     V::checked(cx, crate::reactive::finish_value(cx, memo))
 }

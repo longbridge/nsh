@@ -8470,6 +8470,13 @@ impl<M: TextEngine> Core<M> {
         // handlers were registered on: only this dispatch can make one.
         let _target = matches!(kind, EventKind::DownloadPending | EventKind::Download)
             .then(|| crate::element::download_target(id, Rc::downgrade(&self.components.executor)));
+        // Only the core knows how far it moved a scroll on its way.
+        let _landed = match payload {
+            EventPayload::Scroll(offset) if kind == EventKind::ScrollEnd => Some(
+                crate::element::with_scroll_landed(self.scroll_landed(id, *offset)),
+            ),
+            _ => None,
+        };
         // A list that follows its end tracks the scroll lifecycle for
         // itself (`SCROLL_OWNERSHIP_EVENTS` are mounted for it): JS still
         // hears the event when it subscribed to it, but it is never the
@@ -9271,6 +9278,8 @@ impl<M: TextEngine> Core<M> {
             Action::Locale(locale) => self.components.locale_request = Some(locale),
             Action::FontScale(scale) => self.components.font_scale_request = Some(scale),
             Action::MainThread(task) => self.components.main_thread.push(task),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::VideoWritten(written) => self.video_written(written),
             Action::BuiltInScrollbars(source, theme) => {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))
             }
