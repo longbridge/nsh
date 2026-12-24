@@ -545,6 +545,8 @@ void main(){
     const scale = Math.min(devicePixelRatio, 2);
     canvas.width = Math.round(entry.contentRect.width * scale); canvas.height = Math.round(entry.contentRect.height * scale);
     gl.viewport(0, 0, canvas.width, canvas.height); print();
+    // setting the size wiped the canvas: draw before this frame is shown, or the word flashes
+    cancelAnimationFrame(frame); draw();
   }).observe(canvas);
   document.fonts.load("700 100px 'Figtree Variable'").then(print);
   new IntersectionObserver(([entry]) => { seen = entry.isIntersecting; if (seen) wake(); }).observe(canvas);
