@@ -169,8 +169,8 @@ export function initSource(root: HTMLElement): () => Promise<string> {
   };
 }
 
-/** A shader that does not draw holds the still no longer than this after the app's first views. */
-const LONGEST_WAIT = 2500;
+/** A shader that does not draw, or a picture that does not come, holds the still no longer than this after the app's first views. */
+const LONGEST_WAIT = 5000;
 const SETTLE_FRAMES = 10;
 /** A player that still says "Loading…" this long after its page came is shown saying so. */
 const LONGEST_LOAD = 30_000;
@@ -245,11 +245,13 @@ export function initStage(stage: HTMLElement) {
     if (!view || doc.defaultView!.getComputedStyle(view).visibility === 'hidden') return false;
     since ||= now;
     if (now - since > LONGEST_WAIT) return true;
-    return [...app.querySelectorAll<HTMLCanvasElement>(SHADERS)].every((canvas) => {
-      const box = canvas.getBoundingClientRect();
-      const seen = box.width > 0 && box.height > 0 && box.bottom > 0 && box.top < doc.documentElement.clientHeight;
-      return !seen || drawn(canvas);
-    });
+    const seen = (element: Element) => {
+      const box = element.getBoundingClientRect();
+      return box.width > 0 && box.height > 0 && box.bottom > 0 && box.top < doc.documentElement.clientHeight;
+    };
+    // `complete` is also true of a picture that failed, which shows nothing more.
+    const pictures = [...app.querySelectorAll('img')].every((picture) => picture.complete || !seen(picture));
+    return pictures && [...app.querySelectorAll<HTMLCanvasElement>(SHADERS)].every((canvas) => drawn(canvas) || !seen(canvas));
   };
   let frames = 0;
   const look = (now: number) => {

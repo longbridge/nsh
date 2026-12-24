@@ -66,10 +66,13 @@ function canvasAt(top: number) {
   return canvas;
 }
 
+/** A picture of an app, which has not come yet. */
+const pictureAt = (top: number) => ({ complete: false, getBoundingClientRect: () => ({ width: 100, height: 100, top, bottom: top + 100 }) });
+
 /** A stage whose app shows the shaders of `canvases`, and one `Canvas` with nothing on it; `run` lets the page draw for some time and says whether the still is gone. */
-function stage(canvases: ReturnType<typeof canvasAt>[]) {
+function stage(canvases: ReturnType<typeof canvasAt>[], pictures: ReturnType<typeof pictureAt>[] = []) {
   globalThis.requestAnimationFrame = ((frame: (now: number) => void) => frames.push(frame)) as never;
-  const app = { querySelector: () => ({}), querySelectorAll: (what: string) => (what === 'canvas' ? [canvasAt(0), ...canvases] : canvases) };
+  const app = { querySelector: () => ({}), querySelectorAll: (what: string) => (what === 'img' ? pictures : what === 'canvas' ? [canvasAt(0), ...canvases] : canvases) };
   const status = { textContent: '', style: { display: 'none' } };
   const page = {
     URL: 'http://localhost/play/index.html',
@@ -102,8 +105,18 @@ test('the still goes once every shader in sight is drawn', () => {
 
 test('a shader that is never drawn does not hold the still for good', () => {
   const run = stage([canvasAt(0)]);
-  expect(run(2000)).toBe(false);
+  expect(run(4500)).toBe(false);
   expect(run(1000)).toBe(true);
+});
+
+test('the still waits for the pictures in sight, however late, but not for good', () => {
+  const [shore, below] = [pictureAt(0), pictureAt(900)];
+  const run = stage([], [shore, below]);
+  expect(run(3000)).toBe(false);
+  // One that failed is complete too: there is nothing more to wait for.
+  shore.complete = true;
+  expect(run(300)).toBe(true);
+  expect(stage([], [pictureAt(0)])(5500)).toBe(true);
 });
 
 test('the demo starts after the tile has grown into the stage, and the page says that it loads', async () => {
