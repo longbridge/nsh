@@ -9268,6 +9268,8 @@ impl<M: TextEngine> Core<M> {
             Action::Locale(locale) => self.components.locale_request = Some(locale),
             Action::FontScale(scale) => self.components.font_scale_request = Some(scale),
             Action::MainThread(task) => self.components.main_thread.push(task),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::VideoWritten(written) => self.video_written(written),
             Action::BuiltInScrollbars(source, theme) => {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))
             }
