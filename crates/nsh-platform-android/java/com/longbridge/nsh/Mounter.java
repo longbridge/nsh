@@ -435,6 +435,14 @@ final class Mounter {
     private final java.util.HashSet<Integer> staleValues = new java.util.HashSet<>();
     /** Running frame / disappearance animations, by view. */
     private final SparseArray<Animator> layoutAnimators = new SparseArray<>();
+    /** Running appearances ({@link #appear}), by view. */
+    private final SparseArray<Animator> appearing = new SparseArray<>();
+    /**
+     * Views whose removal animates, each with those deleted in it since, itself among them: they stay in place, drawing
+     * as they were, until it ends ({@link #left}). JS releases what it removes at once, so the batch that starts the
+     * animation usually deletes the whole subtree too.
+     */
+    private final java.util.HashMap<View, java.util.ArrayList<View>> leaving = new java.util.HashMap<>();
     private InputBox focused;
 
     /** The focused input, if any. */
@@ -1311,7 +1319,7 @@ final class Mounter {
         if (running != null && !sliding) {
             running.cancel();
             Dynamic d = statics.get(childId);
-            if (d != null) applyDynamic(child, d);
+            applyDynamic(child, d != null ? d : new Dynamic());
         }
         // Moved with the focus inside (the views of a layout-only parent that gets an Android view, #5929):
         // removing it gives the focus to the window's root, and the keys typed next with it. The focus is
@@ -1382,6 +1390,10 @@ final class Mounter {
             detach(v);
             return;
         }
+        if (leaving.containsKey(v)) return;
+        // It goes from where its appearance got to.
+        Animator in = appearing.get(id);
+        if (in != null) in.cancel();
         ValueAnimator a = ValueAnimator.ofFloat(0, 1);
         a.setDuration(t.duration);
         a.setStartDelay(t.delay);
@@ -1410,13 +1422,65 @@ final class Mounter {
                 if (layoutAnimators.get(id) == animation) layoutAnimators.remove(id);
                 if (!cancelled) {
                     detach(v);
+                    // The app may put it back.
                     Dynamic d = statics.get(id);
-                    if (d != null) applyDynamic(v, d);
+                    if (views.get(id) == v) applyDynamic(v, d != null ? d : new Dynamic());
                 }
+                left(v);
             }
         });
         layoutAnimators.put(id, a);
+        leaving.put(v, new java.util.ArrayList<>());
         start(a, t);
+    }
+
+    /** The removal of {@code v} ended, or it is back: the views deleted in it meanwhile go. */
+    private void left(View v) {
+        java.util.ArrayList<View> deleted = leaving.remove(v);
+        if (deleted == null) return;
+        for (int i = 0; i < deleted.size(); i++) {
+            View going = deleted.get(i);
+            if (!keep(going)) takeDown(going);
+        }
+    }
+
+    /** The views deleted in the one around {@code v}, or {@code v} itself, whose removal animates; null: none does. */
+    private java.util.ArrayList<View> leavingWith(View v) {
+        if (leaving.isEmpty()) return null;
+        for (View p = v; p != null; p = p.getParent() instanceof View ? (View) p.getParent() : null) {
+            java.util.ArrayList<View> deleted = leaving.get(p);
+            if (deleted != null) return deleted;
+        }
+        return null;
+    }
+
+    /** Keeps the deleted {@code v} in place while what holds it still shows leaving; false: it can go now. */
+    private boolean keep(View v) {
+        if (v == null || v.getParent() == null) return false;
+        java.util.ArrayList<View> with = leavingWith(v);
+        if (with != null) {
+            with.add(v);
+            return true;
+        }
+        if (!inKeptPage(v)) return false;
+        keptDeleted.add(v);
+        return true;
+    }
+
+    /** {@code v} is deleted and only its removal animation still shows it: nothing reaches it any more. */
+    private static void retire(View v) {
+        // A touch in it ends, as when a view leaves the window.
+        long now = android.os.SystemClock.uptimeMillis();
+        android.view.MotionEvent cancel = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_CANCEL, 0, 0, 0);
+        v.dispatchTouchEvent(cancel);
+        cancel.recycle();
+        if (v instanceof Box) ((Box) v).pointerEvents = 1;
+        else if (v instanceof TextBox) ((TextBox) v).pointerEvents = 1;
+        else if (v instanceof ImageBox) ((ImageBox) v).pointerEvents = 1;
+        else if (v instanceof InputBox) ((InputBox) v).pointerEvents = 1;
+        else if (v instanceof ScrollBox) ((ScrollBox) v).retired = true;
+        else if (v instanceof StackBox) ((StackBox) v).retired = true;
+        v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
     }
 
     /** Fades or grows in the views a layout animation created. */
@@ -1452,6 +1516,13 @@ final class Mounter {
                     v.setAlpha(look.alpha(alpha) * f);
                 }
             });
+            a.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (appearing.get(id) == animation) appearing.remove(id);
+                }
+            });
+            appearing.put(id, a);
             start(a, t);
         }
     }
@@ -1474,8 +1545,8 @@ final class Mounter {
      */
     private final java.util.ArrayList<View> keptDeleted = new java.util.ArrayList<>();
     /**
-     * The web views and components this batch deleted in a page that still shows leaving: they stop as it ends
-     * ({@link #freezeDeleted}), the stills of the batch shared out at once.
+     * The web views and components this batch deleted in a page or a view that still shows leaving: they stop as it
+     * ends ({@link #freezeDeleted}), the stills of the batch shared out at once.
      */
     private final java.util.ArrayList<Box> freezing = new java.util.ArrayList<>();
     /**
@@ -1494,7 +1565,7 @@ final class Mounter {
     }
 
     /**
-     * Stops the web views and components the batch deleted in a page that still shows leaving, each with a still of
+     * Stops the web views and components the batch deleted in what still shows leaving, each with a still of
      * what it showed in its place, as the frame's budget allows, or none. Still within the batch: none plays on.
      */
     private void freezeDeleted() {
@@ -1584,7 +1655,9 @@ final class Mounter {
             v.setOnFocusChangeListener(focusChange);
             releaseFocus(v);
         }
-        removeHosted(id);
+        // A page or a header item in a view that animates out stays where it shows.
+        if (leavingWith(v) != null) hosts.delete(id);
+        else removeHosted(id);
         ModalHost modal = modals.get(id);
         if (modal != null) {
             modal.dismiss();
@@ -1603,20 +1676,24 @@ final class Mounter {
         scrollFollowScreens.remove(id);
         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).detachScroll();
         navShaders.delete(id);
+        boolean fades = leaving.containsKey(v);
         Animator running = layoutAnimators.get(id);
-        if (running != null) running.cancel();
+        // Its removal goes on without the app.
+        if (running != null && !fades) running.cancel();
         stopEffects(id);
         // Ids are never reused, so nothing overwrites these entries later (#6028).
         effects.remove(id);
         stickyHosts.remove(id);
         forgetStickyOffset(id);
         if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
-        if (v != null && v.getParent() != null && inKeptPage(v)) {
-            keptDeleted.add(v);
+        if (fades) retire(v);
+        if (keep(v)) {
+            // Without a page that leaves ({@link #hideKeyboardIn}), the focus goes as if the view had left the window.
+            if (v.hasFocus() && !inKeptPage(v)) releaseFocus(v);
             // It still shows, but the app is done with it: media stop and nothing more reaches the app.
             if (v instanceof VideoBox) ((VideoBox) v).silence();
-            // A web view or a component stops as the batch ends, a still of what it showed in its place until the
-            // page is gone.
+            // A web view or a component stops as the batch ends, a still of what it showed in its place until what
+            // holds it is gone.
             if (v instanceof WebBox || v instanceof ComponentBox) freezing.add((Box) v);
         } else {
             takeDown(v);
@@ -2076,6 +2153,8 @@ final class Mounter {
         heldKeyframes.clear();
         motions.clear();
         for (Animator a : running) a.cancel();
+        // Of a view that animated out in a page that leaves too.
+        dropAllKept();
     }
 
     /** Starts (or stops) the keyframe animation of `v`. */
@@ -5431,7 +5510,9 @@ final class Mounter {
     private void collectFocusStops(View view, java.util.ArrayList<View> stops, View mark) {
         if (view == null || view == host || view.getVisibility() != View.VISIBLE || !view.isShown()) return;
         if (view instanceof InputBox) {
-            if (keyEnabled(((InputBox) view).nodeId())) stops.add(view);
+            int id = ((InputBox) view).nodeId();
+            // A deleted one still shows while what holds it leaves.
+            if (views.get(id) == view && keyEnabled(id)) stops.add(view);
             return;
         }
         // Hosted native content owns its internal focus; a `focusable`
