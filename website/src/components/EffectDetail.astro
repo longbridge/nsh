@@ -161,12 +161,15 @@ const external = arrow('M7 7h10v10M7 17 17 7');
     border-radius: var(--radius-card);
     background: var(--background);
   }
+  /* On a tablet held upright it is not higher than wide, and has a little more of the width. */
+  @media (min-width: 641px) and (max-width: 800px) {
+    .effect { width: calc(100% - 2rem); }
+    .effect__stage:not([data-stage="phone"]) { max-height: calc(100vw - 2.25rem); }
+  }
   .effect__device { position: relative; height: 100%; }
   /* Over the demo until it has drawn; without JavaScript it stays. */
   .effect__still { position: absolute; inset: 0; overflow: hidden; background: var(--background); pointer-events: none; }
   .effect__still img { display: block; width: 100%; height: 100%; object-fit: contain; }
-  /* On a phone's own screen the app has the stage's width, not a phone's. */
-  [data-stage="phone"] .effect__still img { object-fit: cover; object-position: top; }
   /* The openings, for a stage wider than high and for one higher than wide,
      and some for one between: each fills the stage, so its scene has the size
      the demo gives it there. */
@@ -276,8 +279,20 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   }
   @media (max-width: 640px) {
     .effect { width: calc(100% - 2rem); }
-    /* Room beside and below to scroll the page past the demo. */
-    .effect__stage, .effect__stage[data-stage="phone"] { height: 45rem; }
+    /* As high for its width on every phone, so a scene has one shape there and falls on its still.
+       Room beside and below to scroll the page past the demo. */
+    .effect__stage, .effect__stage[data-stage="phone"] { height: auto; max-height: 50rem; aspect-ratio: 358 / 720; }
+    /* On a phone's own screen the app has a phone's width as well, scaled to the stage's. */
+    [data-stage="phone"] .effect__device { container-type: size; }
+    [data-stage="phone"] :is(iframe, .effect__still) {
+      --scale: tan(atan2(100cqw, 390px));
+      width: 390px;
+      height: calc(100cqh / var(--scale));
+      transform: scale(var(--scale));
+      transform-origin: 0 0;
+    }
+    [data-stage="phone"] .effect__still { inset: 0 auto auto 0; }
+    [data-stage="phone"] .effect__still img { object-fit: cover; object-position: top; }
     .effect__about { flex-direction: column; }
     .effect__more > div { grid-template-columns: minmax(0, 1fr); }
   }
