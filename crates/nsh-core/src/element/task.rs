@@ -73,6 +73,10 @@ pub(crate) enum Action {
         takes: bool,
     },
     Command(NodeId, Command),
+    /// The temporary file of a video's `blob:` or `data:` source is written,
+    /// or could not be.
+    #[cfg(not(target_arch = "wasm32"))]
+    VideoWritten(crate::core::VideoWritten),
     /// The keyboard focus back to node `to` as `from` closes, unless the
     /// commit it goes out with moves it anywhere out of `from`
     /// ([`super::ElementRef::focus_back`]). With `past`, to the stop after

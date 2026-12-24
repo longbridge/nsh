@@ -1745,6 +1745,9 @@ final class Decor extends Drawable {
         return outlineProviderPath;
     }
 
+    /** Whether {@link #clip} clips its view. */
+    private boolean clips;
+
     /**
      * Clips `view` to the rounded shape (outline clipping where possible).
      * A box with continuous corners does not clip by outline: their outline
@@ -1753,8 +1756,7 @@ final class Decor extends Drawable {
      * (`Box.drawChildren` clips its children instead).
      */
     void clip(View view, boolean clip) {
-        boolean byLayer = continuous && view instanceof Box;
-        view.setClipToOutline(clip && !byLayer && (uniformRadius() || Build.VERSION.SDK_INT >= 33));
+        clips = clip;
         view.setOutlineProvider(new ViewOutlineProvider() {
             @Override
             public void getOutline(View v, Outline outline) {
@@ -1777,6 +1779,16 @@ final class Decor extends Drawable {
                 }
             }
         });
+        cornersChanged(view);
+    }
+
+    /**
+     * The corners are others than when `view`, which it decorates, last built its outline: what clips to
+     * it and the Material shadow follow. The system asks for the outline again only when the size changes.
+     */
+    void cornersChanged(View view) {
+        boolean byLayer = continuous && view instanceof Box;
+        view.setClipToOutline(clips && !byLayer && (uniformRadius() || Build.VERSION.SDK_INT >= 33));
         view.invalidateOutline();
     }
 

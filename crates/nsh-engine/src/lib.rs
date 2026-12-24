@@ -5556,17 +5556,21 @@ impl Net {
             self.asset(who, request);
             return Ok(());
         }
-        if self.access.is_unrestricted() {
-            self.start(who, request, None);
-            return Ok(());
+        let unrestricted = self.access.is_unrestricted();
+        if !unrestricted {
+            // The request goes out with the URL the check granted: Rust's and
+            // `registerFont`'s URLs come as written, `fetch`'s already parsed.
+            match self.access.http_url(&request.method, &request.url) {
+                Some(url) => request.url = url.into_owned(),
+                None => return Err(access::refused(&request.method, &request.url)),
+            }
         }
-        // The request goes out with the URL the check granted: Rust's and
-        // `registerFont`'s URLs come as written, `fetch`'s already parsed.
-        match self.access.http_url(&request.method, &request.url) {
-            Some(url) => request.url = url.into_owned(),
-            None => return Err(access::refused(&request.method, &request.url)),
-        }
-        if request.follow_redirects {
+        // Followed here, by the same rules on every platform: their stacks
+        // disagree on methods, bodies and credentials. A browser follows as
+        // Fetch says and hides the redirects it does not follow, so on the
+        // web only hops to check are followed here.
+        let browser_follows = unrestricted && cfg!(target_arch = "wasm32");
+        if request.follow_redirects && !browser_follows {
             let hop = access::hop(&request);
             let followed = access::Followed { request, hops: 0 };
             self.start(who, hop, Some(followed));
@@ -5779,7 +5783,11 @@ impl Net {
                     return Some(Ok(FetchEvent::Head(head)));
                 };
                 match access::next(&self.access, followed, head) {
-                    access::Next::Done(head) => Some(Ok(FetchEvent::Head(head))),
+                    access::Next::Done(head) => {
+                        // Frees the request's body while the response's comes.
+                        inflight.followed = None;
+                        Some(Ok(FetchEvent::Head(head)))
+                    }
                     access::Next::Fail(message) => {
                         if let Some(i) = self.inflight.remove(&id) {
                             i.task.cancel();
@@ -6321,6 +6329,7 @@ impl<M: TextEngine> State<M> {
                 break;
             }
         }
+        self.core.end_hot_update();
         self.leftover_turns = if self.work_left_over(script) {
             self.leftover_turns.saturating_add(1)
         } else {
@@ -6907,6 +6916,7 @@ fn handle<M: TextEngine>(
             // the runtime the keys of its lists' items; rows of other
             // lists go by their index.
             if event == EventKind::SelectionChange {
+                state.core.input_selected(id, &payload);
                 state.core.locate_selection(id, &mut payload);
                 state.core.name_selection_ends(&mut payload, |list, index| {
                     script.map_or(nsh_core::selection::ListItemKey::NotMine, |s| {

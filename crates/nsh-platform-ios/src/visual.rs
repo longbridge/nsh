@@ -720,7 +720,7 @@ impl Visual {
             h.setZPosition(INSET_Z);
             (h, Vec::new())
         });
-        ensure_parent(layer, &holder);
+        ensure_parent(layer, holder);
         // Inside the padding box.
         let padding = inset(local, border as CGFloat);
         let inner_radii = radii.inset(px(border));
@@ -771,7 +771,7 @@ impl Visual {
         let shared = radii.shared().map(|r| r.0);
         // CSS order is top first.
         for (g, gradient) in self.gradients.iter().zip(gradients.iter().rev()) {
-            ensure_parent(layer, &g);
+            ensure_parent(layer, g);
             g.setFrame(local);
             match shared {
                 Some(r) => {

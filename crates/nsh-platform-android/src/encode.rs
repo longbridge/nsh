@@ -79,6 +79,7 @@ const SHADER_INPUT: i32 = 37;
 const NAV_SHADER: i32 = 38;
 const GPU_VIEW: i32 = 39;
 const FRAME_CONTENT: i32 = 40;
+const FRAME_FROM: i32 = 41;
 
 /// An entry of the object table.
 pub(crate) enum Obj {
@@ -198,6 +199,19 @@ pub(crate) fn encode(
                     frame.size.height.0,
                 ] {
                     e.float(v);
+                }
+            }
+            MountItem::FrameFrom { id, from, by } => {
+                e.int(FRAME_FROM);
+                e.int(id as i32);
+                e.int(from as i32);
+                e.int(match by.side {
+                    None => 0,
+                    Some(nsh_core::geometry::Axis::Horizontal) => 1,
+                    Some(nsh_core::geometry::Axis::Vertical) => 2,
+                });
+                for rate in by.rates {
+                    e.float(rate);
                 }
             }
             MountItem::FrameContent { id, resize, size } => {
@@ -749,6 +763,12 @@ pub(crate) fn encode(
                         e.int(start as i32);
                         e.int(end as i32);
                     }
+                    // `InputBox.placeCaret`: the point in the input.
+                    Command::SetSelectionAt(at) => {
+                        e.int(76);
+                        e.float(at.x.0);
+                        e.float(at.y.0);
+                    }
                     Command::Announce(text) => {
                         e.int(17);
                         e.string(text);
@@ -903,8 +923,6 @@ pub(crate) fn encode(
                     Command::LayoutAnimation(_)
                     | Command::SetStatusBar(_)
                     | Command::CancelPress
-                    // The caret stays where the focus before it put it.
-                    | Command::SetSelectionAt(_)
                     | Command::ScrollToIndex { .. }
                     | Command::Reveal(_)
                     | Command::Measure { .. }
@@ -1978,9 +1996,6 @@ fn role_index(role: AccessibilityRole) -> i32 {
     }
 }
 
-/// The intervals a physical spring's progress is sampled in for Java's interpolator.
-const SPRING_SAMPLES: usize = 64;
-
 fn layout_transition(e: &mut Encoded, t: Option<LayoutTransition>) {
     let Some(t) = t else {
         return e.int(0);
@@ -1999,15 +2014,9 @@ fn layout_transition(e: &mut Encoded, t: Option<LayoutTransition>) {
     e.int(curve);
     e.float(damping);
     if let LayoutCurve::Spring(spring) = t.curve {
-        // The spring's progress, sampled evenly over the time it settles in: Java draws it
-        // piecewise linear (`Mounter.Transition`), so the physics stays in Rust.
-        e.int(SPRING_SAMPLES as i32 + 1);
-        for i in 0..=SPRING_SAMPLES {
-            e.float(if i == SPRING_SAMPLES {
-                1.0
-            } else {
-                spring.progress(spring.settle_ms() * i as f32 / SPRING_SAMPLES as f32)
-            });
+        // Java's `Spring` of the same physics.
+        for v in [spring.stiffness, spring.damping, spring.mass] {
+            e.float(v);
         }
     }
     if let LayoutCurve::Bezier(points) = t.curve {
@@ -2551,6 +2560,36 @@ mod tests {
         }
     }
 
+    /// The move a view goes on with reaches Java in its own words
+    /// (`Mounter.java` `FRAME_FROM`).
+    #[test]
+    fn a_carried_frame_goes_to_java() {
+        let e = encode(
+            MountBatch {
+                items: vec![MountItem::FrameFrom {
+                    id: 7,
+                    from: 5,
+                    by: nsh_core::FrameCarry {
+                        side: Some(nsh_core::geometry::Axis::Vertical),
+                        rates: [0.5, 1.0, -2.0, 0.0],
+                    },
+                }],
+            },
+            0,
+            &mut FxHashSet::default(),
+        );
+        let words: Vec<u32> = e
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(&words[..4], &[FRAME_FROM as u32, 7, 5, 2]);
+        let rates: Vec<f32> = words[4..].iter().map(|w| f32::from_bits(*w)).collect();
+        assert_eq!(rates, [0.5, 1.0, -2.0, 0.0]);
+    }
+
     /// How a shared element's content follows its frame reaches Java in
     /// its own words (`Mounter.java` `FRAME_CONTENT`), before the frame.
     #[test]
@@ -2713,6 +2752,31 @@ mod tests {
         };
         assert_eq!(ints(Command::Focus), vec![COMMAND, 3, 0]);
         assert_eq!(ints(Command::FocusInPlace), vec![COMMAND, 3, 72]);
+    }
+
+    #[test]
+    fn a_press_passed_on_to_an_input_carries_its_point() {
+        use nsh_core::geometry::{point, px};
+
+        // `Mounter.command`: op 76, the point in the input.
+        let batch = MountBatch {
+            items: vec![MountItem::Command {
+                id: 3,
+                command: Command::SetSelectionAt(point(px(20.5), px(5.0))),
+            }],
+        };
+        let bytes = encode(batch, 0, &mut Default::default()).bytes;
+        let words: Vec<_> = bytes.as_chunks::<4>().0.to_vec();
+        assert_eq!(
+            words,
+            [
+                COMMAND.to_le_bytes(),
+                3i32.to_le_bytes(),
+                76i32.to_le_bytes(),
+                20.5f32.to_le_bytes(),
+                5f32.to_le_bytes(),
+            ]
+        );
     }
 
     #[test]
