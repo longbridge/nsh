@@ -2169,3 +2169,95 @@ fn document_keys_leave_a_later_relative_key_in_place_on_a_short_scroll() {
         assert!(page_scrolls(&batch).is_empty());
     }
 }
+
+/// An input disabled with the keyboard focus, or in a view that is, gives
+/// the focus up, as does a disabled one the focus comes to: macOS and the
+/// phones leave the native field editing (#7828). An input disabled without
+/// the focus, or as the focus moves to an input that takes it, is told
+/// nothing.
+#[test]
+fn a_disabled_input_gives_up_the_focus() {
+    use crate::tailwind::state::FOCUSED;
+    let disable = |id, on| Op::SetProp {
+        id,
+        prop: Prop::Native(NativeProp::Disabled(on)),
+    };
+    let focus = |id| Op::Command {
+        id,
+        command: Command::Focus,
+    };
+    // Input 3 is in view 2, input 6 in an overlay in it; 4 is an input and
+    // 5 a view beside them.
+    let setup = |focused| {
+        let mut c = core();
+        let mut ops = vec![];
+        for (id, parent, tag) in [
+            (2, ROOT_ID, Tag::View),
+            (3, 2, Tag::Input),
+            (4, ROOT_ID, Tag::Input),
+            (5, ROOT_ID, Tag::View),
+            (7, 2, Tag::Overlay),
+            (6, 7, Tag::Input),
+        ] {
+            ops.push(Op::Create { id, tag });
+            ops.push(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        c.set_states(focused, FOCUSED);
+        c.commit();
+        c
+    };
+    // The focus and blur commands of a commit, in order.
+    let moves = |c: &mut Core<FakeEngine>| -> Vec<(NodeId, bool)> {
+        let items = c.commit().map(|b| b.items).unwrap_or_default();
+        items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Command { id, command } => match command {
+                    Command::Focus => Some((*id, true)),
+                    Command::Blur => Some((*id, false)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    // The input itself, and the view around it.
+    for id in [3, 2] {
+        let mut c = setup(3);
+        c.apply(disable(id, true)).unwrap();
+        assert_eq!(moves(&mut c), [(3, false)], "{id} disabled");
+        c.set_states(3, 0);
+        assert_eq!(moves(&mut c), [], "told once");
+        // The focus comes to it after all (a dialog that closes).
+        c.set_states(3, FOCUSED);
+        assert_eq!(moves(&mut c), [(3, false)], "{id} is disabled");
+        c.set_states(3, 0);
+        c.apply(disable(id, false)).unwrap();
+        c.set_states(3, FOCUSED);
+        assert_eq!(moves(&mut c), [], "{id} enabled again");
+    }
+    // Another input, and one whose popup has the focus.
+    for (focused, disabled) in [(3, 4), (6, 2)] {
+        let mut c = setup(focused);
+        c.apply(disable(disabled, true)).unwrap();
+        assert_eq!(moves(&mut c), [], "{disabled} disabled");
+    }
+    // A focus of the same commit: one to an input that takes it moves it;
+    // before any other, the blur. The disabled input takes none.
+    for (to, expected) in [
+        (4, vec![(4, true)]),
+        (3, vec![(3, false)]),
+        (5, vec![(3, false), (5, true)]),
+    ] {
+        let mut c = setup(3);
+        c.apply(disable(3, true)).unwrap();
+        c.apply(focus(to)).unwrap();
+        assert_eq!(moves(&mut c), expected, "focus({to})");
+    }
+}

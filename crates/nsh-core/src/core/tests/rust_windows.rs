@@ -2650,6 +2650,42 @@ fn a_dialog_passes_over_a_disabled_auto_focus_field() {
     }
 }
 
+thread_local! {
+    static DISABLED_FIELD: Cell<Option<crate::element::ElementRef>> = const { Cell::new(None) };
+}
+
+/// A dialog whose first field is disabled, before an enabled button.
+#[component]
+fn DisabledFieldDialog() -> impl IntoElement {
+    let field = element_ref();
+    DISABLED_FIELD.with(|f| f.set(Some(field)));
+    view().child(
+        modal()
+            .child(input().element_ref(&field).disabled(true))
+            .child(view().on_press(|| {}).child(text("ok"))),
+    )
+}
+
+/// The app's `focus()` of a disabled field goes nowhere, so the dialog's
+/// first control takes the focus as if it had not asked.
+#[test]
+fn a_dialog_passes_over_a_disabled_field_the_app_focuses() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_viewport(size(px(800.0), px(600.0)));
+    c.mount_root(&Root::of::<DisabledFieldDialog>());
+    {
+        let _entered = c.components.runtime.enter();
+        DISABLED_FIELD.with(Cell::get).unwrap().focus();
+    }
+    let batch = c.commit().unwrap();
+    let ok = text_parent(&batch, "ok").expect("the ok button");
+    assert_eq!(focus_commands(&batch), [ok]);
+}
+
 #[test]
 fn a_dialog_passes_over_an_unfocusable_auto_focus_field() {
     let batch = dialog_focus_batch(&Root::of::<UnfocusableAutoFocusDialog>());
