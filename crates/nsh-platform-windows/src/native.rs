@@ -4281,6 +4281,193 @@ mod tests {
         }
     }
 
+    /// A waiting second host takes over a panel holding a web view: on
+    /// the holder letting go it is woken, its bind nests the panel, and
+    /// the web portal is arranged in the nested tree (the remount path
+    /// through the waiting registration).
+    #[cfg(feature = "webview")]
+    #[test]
+    fn a_waiting_host_takes_over_a_panel_with_a_web_view() {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let host_a = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (300, 200),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let child = crate::app::AppView::new(
+            Some(host_a.hwnd()),
+            crate::app::AppOptions {
+                size: (120, 80),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let child_surface = child.surface().clone();
+        let child_hwnd = child.hwnd();
+        child_surface.start(nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<EmptyHost>(|| ()),
+        )));
+        crate::window::fit_content(child_hwnd, (120, 80));
+        let (w, h) = child_surface.size();
+        child_surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+        child_surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 70,
+                    kind: ViewKind::WebView,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 70,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 70,
+                    frame: crate::geom::rect(0.0, 0.0, 120.0, 80.0),
+                },
+            ],
+        });
+        child_surface.paint();
+        assert!(child_surface.composition().is_some(), "the web view bound");
+
+        let mount = |id, name: &str| MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(20.0, 20.0, 120.0, 80.0),
+                },
+                MountItem::Component {
+                    id,
+                    name: name.into(),
+                },
+            ],
+        };
+        let at = panel_placement();
+
+        host_a.register_component(
+            "test/waitweb-a",
+            Rc::new(move |_| Box::new(EmbeddedWindow(child_hwnd))),
+        );
+        let surface_a = host_a.surface();
+        surface_a.start(nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<EmptyHost>(|| ()),
+        )));
+        let (w, h) = surface_a.size();
+        surface_a.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+        surface_a.apply(&mount(60, "test/waitweb-a"));
+        assert!(
+            component_item(surface_a, 60)
+                .unwrap()
+                .compose_at_in(host_a.hwnd(), Some(&at), &[]),
+            "the first host binds"
+        );
+        assert!(child_surface.is_embedded());
+
+        let host_b = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (300, 200),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hwnd_b = host_b.hwnd();
+        host_b.register_component(
+            "test/waitweb-b",
+            Rc::new(move |_| Box::new(EmbeddedWindow(child_hwnd))),
+        );
+        let surface_b = host_b.surface();
+        surface_b.start(nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<EmptyHost>(|| ()),
+        )));
+        let (w, h) = surface_b.size();
+        surface_b.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+        surface_b.apply(&mount(61, "test/waitweb-b"));
+        let item_b = component_item(surface_b, 61).unwrap();
+        assert!(
+            !item_b.compose_at_in(hwnd_b, Some(&at), &[]),
+            "held by the first host"
+        );
+        for _ in 0..5 {
+            if !surface_b.has_damage() {
+                break;
+            }
+            surface_b.paint();
+            pump_messages();
+        }
+        assert!(!surface_b.has_damage());
+
+        surface_a.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 60 }],
+        });
+        assert!(!child_surface.is_embedded(), "let go");
+        assert!(
+            surface_b.has_damage(),
+            "the letting-go transplant woke the waiting host"
+        );
+        assert!(
+            item_b.compose_at_in(hwnd_b, Some(&at), &[]),
+            "the waiting host binds"
+        );
+        assert!(child_surface.is_embedded());
+        assert!(
+            child_surface.composition().is_some(),
+            "restored for the web view at takeover"
+        );
+        for _ in 0..5 {
+            child_surface.paint();
+            let nested = child_surface
+                .base
+                .borrow()
+                .clone()
+                .expect("the nested tree");
+            if nested.arranged_count() >= 1 {
+                break;
+            }
+            pump_messages();
+        }
+        let nested = child_surface
+            .base
+            .borrow()
+            .clone()
+            .expect("the nested tree");
+        assert!(
+            nested.arranged_count() >= 1,
+            "the web portal is arranged in the nested tree"
+        );
+
+        surface_b.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 61 }],
+        });
+        host_b.stop();
+        host_a.stop();
+        child.stop();
+        // SAFETY: destroying this test's own windows; the child window's
+        // parent is the second host's by now.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_b);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host_a.hwnd());
+        }
+    }
+
     /// Same batch, create-first: a new view takes the same child in the
     /// batch that deletes the old view. The old view's detach lets the
     /// child go, and the new view's bind nests it (not stranded as a
