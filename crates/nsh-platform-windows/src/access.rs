@@ -846,14 +846,27 @@ thread_local! {
     /// and goes when that moves ([`focus_changed`]), is asked for again
     /// ([`keyboard_focus_kept`]) or gets a key ([`key_pressed`]).
     static FOCUS: RefCell<FxHashMap<(u64, NodeId), (Focused, FocusedBy)>> = RefCell::default();
-    /// The effective UIA focus node last reported for `(surface key, window
-    /// root id)`, used to emit `UIA_AutomationFocusChangedEventId` when a
-    /// focused element's resolved `accessibilityActiveDescendant` changes.
+    /// What `GetFocus` answered when a focus event was last raised, by
+    /// `(surface key, window root id)`: the end of a batch raises
+    /// `UIA_AutomationFocusChangedEventId` when a focused element's resolved
+    /// `accessibilityActiveDescendant` differs from it. An element the app
+    /// marks inside the control with the keyboard is not on record here, though
+    /// its event names it ([`focus`]).
     static REPORTED_FOCUS: RefCell<FxHashMap<(u64, NodeId), NodeId>> = RefCell::default();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test acts as if a client listened, on a machine without one.
+    static LISTENING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// True when an assistive technology listens to UIA events.
 fn clients_listening() -> bool {
+    #[cfg(test)]
+    if LISTENING.get() {
+        return true;
+    }
     // SAFETY: plain call.
     unsafe { windows::Win32::UI::Accessibility::UiaClientsAreListening() }.as_bool()
 }
@@ -1343,14 +1356,18 @@ fn keyboard_focus_owner_in(surface: &Surface, window: NodeId) -> Option<NshView>
 fn focus_owner_in(surface: &Surface, window: NodeId) -> Option<FocusedItem> {
     let keyboard = keyboard_focus_owner_in(surface, window);
     match (explicit_focus_in(surface, window), keyboard) {
-        (Some((FocusedItem::View(view), FocusedBy::App)), Some(owner))
-            if uia::is_within(&owner, &view) =>
-        {
+        (Some((FocusedItem::View(view), by)), Some(owner)) if is_mark_inside(&owner, &view, by) => {
             Some(FocusedItem::View(owner))
         }
         (Some((item, _)), _) => Some(item),
         (None, keyboard) => keyboard.map(FocusedItem::View),
     }
+}
+
+/// Whether `view`, focused `by` the app, only marks a part of `owner`, the
+/// control with the keyboard.
+fn is_mark_inside(owner: &NshView, view: &NshView, by: FocusedBy) -> bool {
+    by == FocusedBy::App && uia::is_within(owner, view)
 }
 
 /// The element or inline text span of [`FOCUS`] in `window`, while it is
@@ -1447,7 +1464,9 @@ fn collect_active_descendant_focus_changes(surface: &Surface) -> Vec<NshView> {
 }
 
 /// `AccessibilityFocus` or a client's `SetFocus`: the view gets the
-/// accessibility focus.
+/// accessibility focus. A mark inside the control with the keyboard is
+/// announced too, but that control stays on record as the focus: with the mark
+/// there, the end of the batch would announce the whole control over it.
 pub(crate) fn focus(surface: &Rc<Surface>, view: &NshView, by: FocusedBy) {
     let element = match exposed(view) {
         Ok(Some(e)) => e,
@@ -1457,9 +1476,11 @@ pub(crate) fn focus(surface: &Rc<Surface>, view: &NshView, by: FocusedBy) {
     let window = crate::app_window::window_of(surface, &element);
     FOCUS.with_borrow_mut(|f| f.insert((surface.key(), window), (Focused::View(id), by)));
     if clients_listening() && !uia::is_behind_modal(surface, &element) {
-        let target = effective_focus(surface, &element);
-        record_reported_focus(surface, window, target.id());
-        uia::focus_changed(surface, &target);
+        let owner = keyboard_focus_owner_in(surface, window)
+            .filter(|owner| is_mark_inside(owner, &element, by));
+        let now = effective_focus(surface, owner.as_ref().unwrap_or(&element));
+        record_reported_focus(surface, window, now.id());
+        uia::focus_changed(surface, &effective_focus(surface, &element));
     }
 }
 
