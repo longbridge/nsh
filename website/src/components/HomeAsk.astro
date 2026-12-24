@@ -1,6 +1,7 @@
 ---
 // A chat, drawn as blanks: one screen on a phone, and with its list of chats beside it on a desktop.
 import { icon } from '../home/icons';
+import cove from '../home/photos/cove.webp';
 interface Props { wide?: boolean }
 const { wide = false } = Astro.props;
 const bar = (width: number) => `width:${width}px`;
@@ -8,7 +9,7 @@ const bar = (width: number) => `width:${width}px`;
 
 <div class:list={['f-ask', { 'f-wide': wide }]}>
   {wide && (
-    <aside>
+    <aside class="f-glass">
       <p class="f-dots"><i></i></p>
       <p class="f-new"><Fragment set:html={icon('plus', 14)} /><var style={bar(52)} /></p>
       <small><var style={bar(30)} /></small>
@@ -20,9 +21,9 @@ const bar = (width: number) => `width:${width}px`;
     <h4><var style={bar(64)} /></h4>
     <p class="mine"><var style={bar(116)} /></p>
     <div>
-      {[188, 172, 196, 124].map((width) => <p><var style={bar(width)} /></p>)}
-      <span>{[36, 48].map((width) => <em><var style={bar(width)} /></em>)}</span>
+      {[188, 172, 124].map((width) => <p><var style={bar(width)} /></p>)}
+      <img src={cove.src} alt="" loading="lazy" />
     </div>
-    <footer><var style={bar(72)} /><b set:html={icon('up', 16)} /></footer>
+    <footer class="f-glass" data-lens="11,16,1.5"><var style={bar(72)} /><b set:html={icon('up', 16)} /></footer>
   </section>
 </div>

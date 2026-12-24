@@ -114,6 +114,10 @@ The values below are the dark theme's.
   translucent fill (`--glass-fill`), a lit rim (`--glass-edge`: top light,
   bottom dark) and backdrop blur where content passes under them, with an
   opaque fallback. Cards and reading surfaces stay calm.
+- **The home page's pictures of apps** (`features.css`) are built as today's systems build them: content runs
+  under floating glass (`.f-glass`): the keyboard, menus, tab bar, toolbar buttons and sidebar. Glass needs
+  something to bend, so a photo or coloured lines lie behind it, never an empty grey ground; text on it keeps
+  its contrast. Corners are concentric, and photos come from `src/home/photos` (credits in its README).
 - Diagrams are never upscaled (at most their 880px viewBox width, centred);
   in docs they scroll inside `.diagram-scroll` rather than shrink below
   640px.

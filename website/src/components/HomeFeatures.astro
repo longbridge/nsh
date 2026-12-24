@@ -10,6 +10,10 @@ import HomeMaker from './HomeMaker.astro';
 import HomeParts from './HomeParts.astro';
 import HomeTrade from './HomeTrade.astro';
 import { paint } from '../home/paint';
+import cove from '../home/photos/cove.webp';
+import flower from '../home/photos/flower.webp';
+import lighthouse from '../home/photos/lighthouse.webp';
+import shapes from '../home/photos/shapes.webp';
 import { stocks, type homeCopy } from '../lib/home';
 
 interface Props {
@@ -28,19 +32,29 @@ const rest = [
 ].map((c, i) => ({ ...cards[i], ...c }));
 // The definition beside the two layouts it gives.
 const styles = paint(`<View class="flex-1 md:flex-row">
-  <Chats class="hidden w-40 p-2
-    bg-zinc-50 md:flex" />
-  <View class="flex-1 gap-2.5 p-4">
+  <Chats class="hidden m-2 w-40
+    rounded-xl glass md:flex" />
+  <View class="flex-1 gap-2.5 px-4">
     <Title class="font-semibold" />
     <Text class="self-end rounded-full
       bg-lime-200 px-3 py-1.5">
       {question}
     </Text>
     <Answer points={points} />
-    <Composer class="mt-auto h-10
-      rounded-full bg-zinc-100" />
+    <Composer class="absolute h-10
+      inset-x-3 bottom-3
+      rounded-full glass" />
   </View>
 </View>`);
+const covers = [cove, flower, shapes].map((photo) => photo.src);
+// A day's line for each stock, down or up as its change is.
+const spark = (change: string, i: number) => {
+  const fall = change[0] !== '+';
+  return Array.from({ length: 15 }, (_, x) => {
+    const way = x / 14, y = 9 + (fall ? 1 : -1) * (way - 0.5) * 11 + Math.sin(x * 1.7 + i * 2.1) * 2 + Math.sin(x * 0.8 + i) * 1.6;
+    return `${x ? 'L' : 'M'}${x * 4} ${y.toFixed(1)}`;
+  }).join('');
+};
 // "letters: candidates" for each key pressed in the typing sample
 const typing = show.type.steps.split(' / ').map((step) => step.split(': ')).map(([letters, picks]) => [letters, picks.split(' ')] as [string, string[]]);
 ---
@@ -53,12 +67,12 @@ const typing = show.type.steps.split(' / ').map((step) => step.split(': ')).map(
         {natives.map((n) => (
           <div>
             <div class={`f-tile f-t-${n.id}`} aria-hidden="true">
-              {n.id === 'type' && <div class="f-chat" data-steps={JSON.stringify(typing)}><p class="mine"><var style="width:112px" /></p><div class="f-field"><span>{show.type.typed}<u>{typing.at(-1)![0]}</u><i></i></span><b set:html={icon('up', 14)} /></div><div class="f-keys"><ol>{typing.at(-1)![1].map((w, i) => <li class:list={[{ on: i === 0 }]}>{w}</li>)}</ol>{['qwertyuiop', 'asdfghjkl', 'zxcvbnm'].map((row, i) => <p>{i === 2 && <kbd class="wide" set:html={icon('shift', 15)} />}{[...row].map((key) => <kbd data-key={key}>{key}</kbd>)}{i === 2 && <kbd class="wide" set:html={icon('erase', 16)} />}</p>)}</div></div>}
-              {n.id === 'select' && <div class="f-note" data-pick={show.select.pick}><h4><var style="width:92px" /></h4><p><var style="width:204px" /></p><p>{show.select.line}</p><p><var style="width:148px" /></p><div class="f-mark"></div><div class="f-loupe f-glass"><p></p><i></i></div><div class="f-edit f-glass" data-lens="10,12,3">{show.select.menu.map((m) => <span>{m}</span>)}</div></div>}
-              {n.id === 'scroll' && <div class="f-phone"><div class="f-roll">{stocks.map(([ticker, name, price, change]) => <p><b>{ticker}</b><b>{price}</b><small>{name}</small><small class={change[0] === '+' ? 'up' : 'down'}>{change}</small></p>)}</div><s></s></div>}
-              {n.id === 'menu' && <div class="f-mail"><p><var style="width:84px" /><var style="width:188px" /></p><div class="f-menu">{show.menu.map((m, i) => <p class:list={[{ on: i === 0 }]}><Fragment set:html={icon((['reply', 'forward', 'mail', 'trash'] as const)[i], 16)} /><span>{m}</span><kbd>{['⌘R', '⇧⌘F', '⇧⌘U', '⌫'][i]}</kbd></p>)}</div></div>}
-              {n.id === 'back' && <div class="f-phone f-music"><div class="f-under"><h4>{show.back.list}</h4>{show.back.albums.map(([name, by], i) => <p><i class={`f-cover f-cover-${i}`} /><span>{name}<small>{by}</small></span></p>)}</div><div class="f-page"><b set:html={icon('back', 18)} /><header><i class="f-cover f-cover-0" /><span><strong>{show.back.albums[0][0]}</strong><small>{show.back.albums[0][1]}</small><em><svg width="12" height="12" viewBox="0 0 12 12"><path d="M3 1.600v8.800L10.200 6z" fill="currentColor" /></svg>{show.back.play}</em></span></header>{show.back.songs.map(([song, time], i) => <p class:list={[{ on: i === 0 }]}><u>{i === 0 ? <><i /><i /><i /></> : i + 1}</u>{song}<small>{time}</small></p>)}</div></div>}
-              {n.id === 'read' && <div class="f-set"><h4><var style="width:76px" /></h4><div><p class="on"><span>{show.read.row}<small><var style="width:118px" /></small></span><i></i></p><p><span><var style="width:84px" /><small><var style="width:132px" /></small></span><i></i></p></div><q>{show.read.spoken}</q></div>}
+              {n.id === 'type' && <div class="f-chat" data-steps={JSON.stringify(typing)}><img src={lighthouse.src} alt="" loading="lazy" /><div class="f-write"><b class="f-glass" data-lens="9,10,1.5" set:html={icon('plus', 16)} /><div class="f-field f-glass" data-lens="10,14,1.5"><span>{show.type.typed}<u>{typing.at(-1)![0]}</u><i></i></span><b set:html={icon('up', 14)} /></div></div><div class="f-keys f-glass" data-lens="12,16,5"><ol>{typing.at(-1)![1].map((w, i) => <li class:list={[{ on: i === 0 }]}>{w}</li>)}</ol>{['qwertyuiop', 'asdfghjkl', 'zxcvbnm'].map((row, i) => <p>{i === 2 && <kbd class="wide" set:html={icon('shift', 15)} />}{[...row].map((key) => <kbd data-key={key}>{key}</kbd>)}{i === 2 && <kbd class="wide" set:html={icon('erase', 16)} />}</p>)}</div></div>}
+              {n.id === 'select' && <div class="f-note" data-pick={show.select.pick}><img src={cove.src} alt="" loading="lazy" /><p>{show.select.line}</p><p><var style="width:204px" /></p><p><var style="width:148px" /></p><div class="f-mark"></div><div class="f-loupe f-glass"><p></p><i></i></div><div class="f-edit f-glass" data-lens="10,14,2">{show.select.menu.map((m) => <span>{m}</span>)}</div></div>}
+              {n.id === 'scroll' && <div class="f-phone f-stocks"><div class="f-roll">{stocks.map(([ticker, name, price, change], i) => <p><span><b>{ticker}</b><small>{name}</small></span><svg class={change[0] === '+' ? 'up' : 'down'} width="56" height="18" viewBox="0 0 56 18"><path d={spark(change, i)} /></svg><span><b>{price}</b><small class={change[0] === '+' ? 'up' : 'down'}>{change}</small></span></p>)}</div><s></s><div class="f-tabs"><div class="f-glass" data-lens="12,8,3">{(['chart', 'star', 'bell'] as const).map((name, i) => <i class:list={[{ on: i === 0 }]} set:html={icon(name, 19)} />)}</div><b class="f-glass" data-lens="12,8,3" set:html={icon('find', 18)} /></div></div>}
+              {n.id === 'menu' && <div class="f-mail"><p><i><img src={flower.src} alt="" loading="lazy" /></i><span><var style="width:84px" /><var style="width:148px" /></span></p><img src={lighthouse.src} alt="" loading="lazy" /><div class="f-menu f-glass" data-lens="12,18,5">{show.menu.map((m, i) => <p class:list={[{ on: i === 0 }]}><Fragment set:html={icon((['reply', 'forward', 'mail', 'trash'] as const)[i], 16)} /><span>{m}</span><kbd>{['⌘R', '⇧⌘F', '⇧⌘U', '⌫'][i]}</kbd></p>)}</div></div>}
+              {n.id === 'back' && <div class="f-phone f-music"><div class="f-under"><h4>{show.back.list}</h4>{show.back.albums.map(([name, by], i) => <p><img src={covers[i]} alt="" loading="lazy" /><span>{name}<small>{by}</small></span></p>)}</div><div class="f-page"><header><img src={cove.src} alt="" loading="lazy" /><b class="f-glass" data-lens="9,12,1" set:html={icon('back', 17)} /><b class="f-glass" data-lens="9,12,1" set:html={icon('more', 17)} /><span><strong>{show.back.albums[0][0]}</strong><small>{show.back.albums[0][1]}</small></span><em class="f-glass" data-lens="9,12,1.5"><svg width="12" height="12" viewBox="0 0 12 12"><path d="M3 1.600v8.800L10.200 6z" fill="currentColor" /></svg>{show.back.play}</em></header>{show.back.songs.map(([song, time], i) => <p class:list={[{ on: i === 0 }]}><u>{i === 0 ? <><i /><i /><i /></> : i + 1}</u>{song}<small>{time}</small></p>)}</div></div>}
+              {n.id === 'read' && <div class="f-set"><div><p class="on"><b set:html={icon('bolt', 16)} /><span>{show.read.row}<small><var style="width:104px" /></small></span><i></i></p><p class="f-size"><small>A</small><u><i></i></u><strong>A</strong></p></div><q class="f-glass" data-lens="10,14,2"><Fragment set:html={icon('sound', 16)} />{show.read.spoken}</q></div>}
             </div>
             <h3>{n.title}</h3>
             <p>{n.body}</p>

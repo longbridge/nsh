@@ -11,6 +11,12 @@ const lines = {
   plus: '<path d="M5 12h14M12 5v14"/>',
   shift: '<path d="M12 4l8 8.5h-4.2V19H8.2v-6.5H4z"/>',
   erase: '<path d="M9 5.5h10a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9L3 12zM11.5 9.5l5 5M16.5 9.5l-5 5"/>',
+  more: '<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/>',
+  chart: '<path d="M4 16l5-6 4 4 7-8"/><path d="M15 6h5v5"/>',
+  star: '<path d="M12 3.5l2.600 5.300 5.900.850-4.250 4.150 1 5.850L12 16.900l-5.250 2.750 1-5.850L3.500 9.650l5.900-.850z"/>',
+  bell: '<path d="M6 10a6 6 0 0 1 12 0c0 5 2 6.500 2 6.500H4S6 15 6 10zM10 20a2.200 2.200 0 0 0 4 0"/>',
+  bolt: '<path d="M13 3L5.500 13.500H11L10 21l8-11h-5.500z"/>',
+  sound: '<path d="M4 9.500v5h3.500L12 18.500v-13L7.500 9.500zM15.500 9a4.200 4.200 0 0 1 0 6M18.200 6.500a7.800 7.800 0 0 1 0 11"/>',
   up: '<path d="M5 12l7-7 7 7M12 19V5"/>',
 };
 export const icon = (name: keyof typeof lines, size = 18) =>
