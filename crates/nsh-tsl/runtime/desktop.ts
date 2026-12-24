@@ -25,10 +25,12 @@ import {
 // The declarations' types (the module imports this one's values back).
 import type {
   ApplicationModule,
+  ApplicationSecondInstance,
   CloseReason,
   DisplayId,
   MenuItem,
   MenuModule,
+  MenuRole,
   QuitRequestOptions,
   TitleBarArea,
   TrayClickEvent,
@@ -446,6 +448,14 @@ class MenuImpl implements MenuModule {
     appFunctions = functions;
   }
 
+  setDockMenu(items: readonly (MenuItem | null | undefined | false)[] | null): void {
+    notYet("Menu.setDockMenu");
+  }
+
+  perform(role: MenuRole): void {
+    notYet("Menu.perform");
+  }
+
   setMenuBar(mode: "shown" | "autoHide"): void {
     notYet("Menu.setMenuBar");
   }
@@ -557,6 +567,11 @@ function menuEvent(e: MenuEventJson): void {
 // ----- the application -----
 
 class ApplicationImpl implements ApplicationModule {
+  launch(): ApplicationSecondInstance {
+    notYet("Application.launch");
+    return { args: [], cwd: "" };
+  }
+
   quit(): void {
     application("quit", "");
   }

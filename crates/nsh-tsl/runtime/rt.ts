@@ -58,6 +58,9 @@ export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRe
   blur(): void {
     notYet("blur()");
   }
+  commitComposition(): void {
+    notYet("commitComposition()");
+  }
   clearSelection(): void {
     notYet("clearSelection()");
   }

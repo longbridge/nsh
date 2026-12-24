@@ -75,8 +75,9 @@ export interface Tokens {}
 
 /**
  * A theme, as `nsh.json`'s `"theme"` writes it: shadcn/ui's `cssVars`, the
- * values as CSS writes them (colors, `var(--name)`, `color-mix()`, lengths in
- * `px` or `rem`, font family lists for `font-*`). `theme`'s apply in both
+ * values as CSS writes them (colors, `var(--name)`, `color-mix()`, lengths and
+ * numbers in `px` or `rem` with `var()` and `calc()`, font family lists for
+ * `font-*`). `theme`'s apply in both
  * appearances, `light`'s in the light one and in the dark one where `dark`
  * leaves them out, `dark`'s in the dark one.
  */
@@ -194,6 +195,22 @@ export interface HostCallOptions {
   /** How long the call waits for the host's answer, in milliseconds, before it rejects (`ETIMEDOUT`): 30000 unless set; 0, or one so large the clock never gets there, waits as long as the host takes; a negative or non-finite one rejects the call (a `RangeError`). */
   timeout?: number | null;
 }
+
+/** What the app plays (`nsh`'s `MediaSession.metadata`, `set_media_metadata`(crate::prelude::set_media_metadata)). */
+export interface MediaMetadata {
+  /** Its title. */
+  title: string;
+  /** Its artist. */
+  artist?: string | null;
+  /** Its album. */
+  album?: string | null;
+}
+
+/** A transport control the user pressed in the system's media controls (`nsh`'s `MediaSession.setActionHandler`, `set_media_action_handler`(crate::prelude::set_media_action_handler)). */
+export type MediaSessionAction = "play" | "pause" | "stop";
+
+/** How the app's playback stands (`nsh`'s `MediaSession.playbackState`, `set_media_playback_state`(crate::prelude::set_media_playback_state)). */
+export type MediaSessionPlaybackState = "none" | "playing" | "paused";
 
 /** Whether the user lets the app show notifications. */
 export type NotificationPermission = "default" | "granted" | "denied" | "unavailable";
@@ -362,9 +379,9 @@ export interface ClipboardModule {
   readText(): Promise<string>;
   /** Whether the clipboard holds text, without reading it (no paste notice). */
   hasText(): Promise<boolean>;
-  /** Puts the image of `src`, a base64 `data:` URL or the `url` `readImage` gave, on the clipboard, replacing what it holds. Rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where the clipboard holds text only (Android). */
+  /** Puts the image of `src`, a base64 `data:` URL or the `url` `readImage` gave, on the clipboard, replacing what it holds. Rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where the platform has no images on the clipboard. */
   writeImage(src: string): Promise<void>;
-  /** The clipboard's image, `null` when it holds none: `url` is a URL that an `Image` shows and `fetch` reads, `size` the image's size in pixels. Rejects with `ERR_NSH_QUOTA_EXCEEDED` for an image over 48 MB encoded, more than the app's memory may hold, and with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where the clipboard holds text only (Android). On iOS, reading it may show the system's paste notice. */
+  /** The clipboard's image, `null` when it holds none: `url` is a URL that an `Image` shows and `fetch` reads, `size` the image's size in pixels. Rejects with `ERR_NSH_QUOTA_EXCEEDED` for an image over 48 MB encoded, more than the app's memory may hold, and with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` where the platform has no images on the clipboard. On iOS, reading it may show the system's paste notice. */
   readImage(): Promise<ClipboardImage | null>;
   /** Whether the clipboard holds an image, without reading it (no paste notice); `false` where the clipboard holds text only. */
   hasImage(): Promise<boolean>;
@@ -381,7 +398,7 @@ export declare function openUrl(url: string): Promise<OpenUrlResult>;
 /** Registers a font while the app runs and resolves to `{ family }`, its family name, for `fontFamily`: a font the app downloaded or made, as TrueType, OpenType, WOFF or WOFF2 data, or the URL of one (a file of the app's, `asset:/...`, or one on the network, read as `fetch` reads it: the `network` capability applies). Text that names the family is laid out with it from then on, text shown before again. Rejects with `ERR_ACCESS_DENIED` (`permission` `"network"`, `resource` the URL) when the capabilities do not grant the URL or a redirect of it, and with an `Error` when the URL does not load or the data is no font. */
 export declare function registerFont(source: string | Uint8Array): Promise<RegisteredFont>;
 
-/** Turns the performance monitor on or off: a panel at the top right of the app on macOS, one `nsh::fps` log line a second on iOS, Windows, Linux and GPUI, a status line in the terminal. Platforms without a monitor ignore it; `fpsEnabled()` follows what the platform did. */
+/** Turns the performance monitor on or off: a panel at the top right of the app on macOS, one `nsh::fps` log line a second on iOS, Android, Windows, Linux and GPUI, a status line in the terminal. Platforms without a monitor ignore it; `fpsEnabled()` follows what the platform did. */
 export declare function setFpsEnabled(enabled: boolean): void;
 
 /** How the performance monitor shows, now and whenever it shows later: `"expanded"` (its whole panel, the default), `"collapsed"` (a pill with the frame rate, colored by the frame budget) or `"hidden"` (nothing on screen while it still measures). A click on the panel switches between the first two. macOS's panel takes it; platforms without a panel ignore it. */
@@ -403,6 +420,19 @@ export interface KeyboardModule {
 
 /** The software keyboard. */
 export declare const Keyboard: KeyboardModule;
+
+/** System media controls: Now Playing / Control Center, the notification shade, SMTC, MPRIS, `navigator.mediaSession` and headset transport keys. */
+export interface MediaSessionModule {
+  /** What the app plays (`{ title, artist?, album? }`), or `null` when cleared. Setting it throws `ERR_ACCESS_DENIED` when the `mediaSession` capability is not granted. */
+  metadata: MediaMetadata | null;
+  /** How playback stands: `"playing"`, `"paused"` or `"none"`. Setting it throws `ERR_ACCESS_DENIED` when the `mediaSession` capability is not granted. */
+  playbackState: MediaSessionPlaybackState;
+  /** Sets or clears (`null`) the handler for transport `action` (`"play"`, `"pause"` or `"stop"`). Calling it again for the same action replaces the previous handler. Throws `ERR_ACCESS_DENIED` when the `mediaSession` capability is not granted. */
+  setActionHandler(action: MediaSessionAction, handler: (() => void) | null): void;
+}
+
+/** System media controls: Now Playing / Control Center, the notification shade, SMTC, MPRIS, `navigator.mediaSession` and headset transport keys. */
+export declare const MediaSession: MediaSessionModule;
 
 /** System notifications and the app's badge. */
 export interface NotificationsModule {
@@ -472,7 +502,7 @@ export declare const UrlScheme: UrlSchemeModule;
 
 /** A web page. */
 export interface WebViewModule {
-  /** Resolves with whether a web view's ref gives its page trusted input here (`sendInput`): the platform delivers it (macOS) and the app's capabilities grant `webview.input` (`"webview": { "input": true }` in nsh.json, also when it declares none). Where it resolves `false`, `sendInput` does nothing. */
+  /** Resolves with whether a web view's ref gives its page trusted input here (`sendInput`): the platform delivers it (macOS, Windows, Android) and the app's capabilities grant `webview.input` (`"webview": { "input": true }` in nsh.json, also when it declares none). Where it resolves `false`, `sendInput` does nothing. */
   inputAvailable(): Promise<boolean>;
   /** Resolves with whether a web view's ref runs scripts and resolves with their results here (`evaluate`): the platform has it and the app's capabilities grant `webview`. Where it resolves `false`, `evaluate` rejects with `code` `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`. */
   evaluateAvailable(): Promise<boolean>;
@@ -584,11 +614,22 @@ export declare function token<K extends keyof Tokens>(name: K): Tokens[K];
  * at once, and classes naming tokens, `nsh/base` and Rust components'
  * `theme()` follow with the next frame. An embedding app's theme overrides
  * still win. `null` gives back the theme the app was built with. The theme
- * is read whole: a value NSH cannot read (a color it does not know, a value
- * that is no color in one appearance where the other's is) throws a
- * `TypeError` naming it, and the theme shown stays.
+ * is read whole: a value NSH cannot read (a color it does not know, a `var()`
+ * that names no color or number, an unreadable `calc()`, or a value that is
+ * no color in one appearance where the other's is) throws a `TypeError`
+ * naming it, and the theme shown stays.
  */
 export declare function setTheme(theme: Theme | null): void;
+
+/**
+ * Sets the distance, in points, that every overlay without a `margin` of its
+ * own (menus and their submenus, popovers, tooltips, hover cards, popups)
+ * keeps from the edges of the window's safe area: it is placed, flipped and
+ * shrunk within it, so none touches the window's edge. The default is 8;
+ * `0` lets them reach the edges. A `TypeError` for a negative or non-finite
+ * number.
+ */
+export declare function setSnapToWindowMargin(points: number): void;
 
 /**
  * The app as it was built: its id, name, version and build number
@@ -606,8 +647,22 @@ export declare function appInfo(): AppInfo;
 export declare function signal<T>(value: T, options?: SignalOptions<T>): Signal<T>;
 export declare function signal<T = undefined>(): Signal<T | undefined>;
 
-/** A value derived from signals, computed again when they change (and read). */
+/**
+ * A value derived from signals, computed again when they change (and read). An `async`
+ * `fn` makes a resource: what it reads before its first `await` loads it again when it
+ * changes, only the latest run counts (the one it supersedes is aborted, `info.signal`),
+ * and the value stays while loading again, as `resource` does.
+ */
+export declare function computed<T = never>(fn: ((previous: T | undefined) => (0 extends 1 & T ? unknown : NoInfer<T>) & (string | number | bigint | boolean | symbol | null | undefined | void | (object & { then?: never }))) & ([T] extends [never] ? never : unknown), options?: SignalOptions<T>): Accessor<T>;
+export declare function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options: ResourceOptions<T> & { initialValue: T }): InitializedResource<T>;
+export declare function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>;
 export declare function computed<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>;
+
+/**
+ * A signal whose value is `fn()`, computed again when what `fn` reads changes, that can
+ * also be set: a value set holds until the source changes again.
+ */
+export declare function linkedSignal<T>(fn: () => T, options?: SignalOptions<T>): Signal<T>;
 
 /**
  * Runs `fn` after rendering, and again when what it read changes. A function `fn`
@@ -641,8 +696,8 @@ export declare function context<T>(defaultValue: T): Context<T>;
 
 /**
  * Renders `app` as the app root. On the desktops `app` declares its windows with
- * `<Window>` (a plain root or no window is an error); off them it renders the app's one
- * surface. Returns a function that removes it.
+ * `<Window>`; a plain root (no `<Window>`) renders in the implicit first window `main`.
+ * Off them it renders the app's one surface. Returns a function that removes it.
  */
 export declare function mount<P extends object>(app: Component<P>, props?: P): () => void;
 
@@ -660,6 +715,14 @@ export declare function split<T extends object, K extends readonly (keyof T)[]>(
  * the boundary above.
  */
 export declare function ErrorBoundary(props: { fallback: JSX.Element | ((error: unknown, reset: () => void) => JSX.Element); children?: JSX.Element }): JSX.Element;
+
+/**
+ * Its children, or `fallback` while a resource made under them loads its first value.
+ * The children are built at once (their resources start loading) and shown once every
+ * first load ended (loaded or failed); loading again later keeps them shown. A resource
+ * waits for the nearest `<Loading>` above it.
+ */
+export declare function Loading(props: { fallback?: JSX.Element | (() => JSX.Element); children?: JSX.Element }): JSX.Element;
 
 /**
  * A view: the box layout, styles, touches and accessibility work on
@@ -745,6 +808,19 @@ export declare const Image: ((props: ImageProps) => JSX.Element) & ImageModule;
 /** A component (`Header`) or an element (`<Header />`). */
 export type ListSlot = (() => JSX.Element) | JSX.Element;
 
+/** An immutable indexed snapshot. Replace its identity to change its rows or
+ * length (an integer in `[0, 4194304]`, matching `nsh-core`'s dense per-row
+ * geometry budget). Only rendered or viewable rows are read; snapshots are
+ * never scanned to compare keys. `at(index)` is called only for indices inside
+ * `[0, length)`. */
+export interface ReadonlyListSource<T> {
+  readonly length: number;
+  at(index: number): T;
+  /** The changed span in a prior non-empty snapshot, or `undefined` to replace
+   * that snapshot. Validated as a function when present on any snapshot. */
+  spliceFrom?(previous: readonly T[] | ReadonlyListSource<T>): readonly [at: number, removed: number, inserted: number] | undefined;
+}
+
 /** An item that became viewable or stopped being viewable. */
 export interface ViewToken<T> {
   item: T;
@@ -766,7 +842,7 @@ export interface ViewabilityConfig {
  * id, accessibility, classes, touch and layout events, ...), which it
  * passes on as they are. */
 export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, ScrollingHostProps, ListHostProps {
-  each: readonly T[];
+  each: readonly T[] | ReadonlyListSource<T>;
   /** Above the items, scrolling with them. */
   header?: ListSlot;
   /** Below the items, scrolling with them. */
@@ -799,6 +875,12 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
   onLoadMoreAtStart?: () => void;
   /** How close to the start (in viewports) `onLoadMoreAtStart` fires; default 1. */
   loadMoreAtStartThreshold?: number;
+  /** Rows came within a few rows past those the list renders, in the direction it
+   * scrolls: items `first` to `last` (inclusive) are next, so warm their images
+   * (`Image.prefetch`) or parse their text now. Each row once as it enters the
+   * lookahead; one that leaves and comes back is reported again, and a change of the
+   * items starts over. An idle list reports nothing. */
+  onPrefetch?: (e: { first: number; last: number }) => void;
   ref?: ListRef | ((node: ListRef) => void);
   /** Renders one row. Called once per recycled cell; `item` and `index`
    * change when the cell is reused for another item. */
@@ -808,7 +890,7 @@ export interface ListProps<T> extends Omit<ViewProps, "children" | "ref">, Scrol
 /** What an app passes to a Rust component that lays out a list of rows
  * (an `Items` prop): the data and the rows; the component decides the
  * layout. */
-export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "header" | "footer" | "empty">;
+export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExtractor" | "estimatedItemSize" | "stickyHeaderIndices" | "initialScrollIndex" | "initialScrollAtEnd" | "onViewableItemsChange" | "viewabilityConfig" | "refreshing" | "onRefresh" | "onLoadMore" | "loadMoreThreshold" | "onLoadMoreAtStart" | "loadMoreAtStartThreshold" | "header" | "footer" | "empty">;
 
 /**
  * A virtualized, recycling list on a native scroll view (or, with
@@ -819,6 +901,7 @@ export type ListItemsProps<T> = Pick<ListProps<T>, "each" | "children" | "keyExt
  * Rows are recycled: keep per-item state in your data (keyed by id), not in
  * signals created inside the row.
  */
+export declare function List<T>(props: Omit<ListProps<T>, "each"> & { each: readonly T[] }): JSX.Element;
 export declare function List<T>(props: ListProps<T>): JSX.Element;
 
 
@@ -1200,6 +1283,14 @@ export interface LocaleSettings {
    * them. `TimeField`'s and `DatePicker`'s `hourCycle` is `"h12"` for
    * `"h11"` and `"h12"`, `"h23"` for the others. */
   readonly hourCycle: "h11" | "h12" | "h23" | "h24";
+  /** How the user writes a short date, as an ICU / CLDR date pattern
+   * (Unicode TR 35's field letters: `"M/d/yy"`, `"dd.MM.y"`, `"y-MM-dd"`;
+   * text in single quotes is literal). The system's short date format with
+   * the user's change to it, on macOS, iOS, Windows and Android; the
+   * region's elsewhere (CLDR's for common languages, else `"y-MM-dd"`).
+   * Use it to write dates in the order and form the user set, which
+   * `Intl`'s `dateStyle: "short"` (the locale's own) does not follow. */
+  readonly shortDatePattern: string;
   /** The day weeks start on, as ISO 8601 numbers days (and `Intl.Locale`'s
    * `firstDay`): 1 for Monday to 7 for Sunday. A calendar's first column.
    * The system's setting, else the region's (7 in the US, 1 in Germany).
@@ -1277,6 +1368,15 @@ export declare const windowSize: Accessor<Size>;
 export declare const colorScheme: Accessor<"light" | "dark">;
 
 /**
+ * The accent color the user chose in the system's settings, as `#RRGGBB`
+ * in the shade of the appearance shown (reactive): macOS's accent color,
+ * Windows' accent color, the desktop portal's `accent-color`, Android's
+ * dynamic colors, a browser's `AccentColor`. `null` where the system has
+ * none (iOS, the terminal) or does not say.
+ */
+export declare const accentColor: Accessor<string | null>;
+
+/**
  * Shows the app in `scheme` whatever the system's appearance, at once:
  * `colorScheme()`, `dark:` classes, the components' theme and the
  * platform's controls (alerts, the status bar's default style) follow it;
@@ -1299,10 +1399,36 @@ export declare const fpsEnabled: Accessor<boolean>;
 export declare const perfStats: Accessor<PerfStats | null>;
 
 /**
+ * What the user last gave the surface input with (reactive): `"keyboard"`
+ * after a key that is not a modifier alone, `"pointer"` after a mouse
+ * button, a pen or a finger went down, `null` before either; the input
+ * `focus-visible:` follows. The platform reports each input before it acts
+ * on it, so a handler reads the input that caused its event: a menu that
+ * closes on a choice gives the focus back to its trigger when the keyboard
+ * chose, and where the app wants it when a pointer did. On phones and
+ * tablets a finger is a pointer and a hardware keyboard's keys are the
+ * keyboard; whether an on-screen keyboard's keys count is the platform's
+ * (a browser counts every `keydown`).
+ */
+export declare const inputModality: Accessor<"keyboard" | "pointer" | null>;
+
+/**
  * The user's preferred text size relative to the default (reactive):
- * the system's, unless the embedding app set its own.
+ * the system's, unless the embedding app set its own; the app's own while
+ * it sets one (`setFontScale`).
  */
 export declare const fontScale: Accessor<number>;
+
+/**
+ * Shows the app's text at `scale` times its size whatever the user's text
+ * size, at once: `fontScale()` reads it and every text that allows font
+ * scaling is laid out again, as when the user changes the setting; lengths
+ * and `rem` stay as they are. It holds when the system's setting changes
+ * and over an embedding app's text size; `"system"` follows them again.
+ * A desktop app gives its users a text size of its own with it. A scale
+ * that is not a finite number above 0 throws a `TypeError`.
+ */
+export declare function setFontScale(scale: number | "system"): void;
 
 /**
  * Device pixels per point (reactive): it changes when the window moves to
@@ -1314,7 +1440,10 @@ export declare const pixelRatio: Accessor<number>;
 /**
  * The user's locale as a BCP 47 tag (`"en-US"`, `"zh-Hans-CN"`), which
  * `Intl` formats for by default (reactive): the system's, unless the
- * embedding app set its own.
+ * embedding app set its own. `Intl` formats a language other than English
+ * only when the app carries its data (`nsh.json` `locales`, or its
+ * translations); otherwise it falls back to `en-US`, and
+ * `resolvedOptions().locale` tells which one it used.
  */
 export declare const locale: Accessor<string>;
 
@@ -1382,7 +1511,7 @@ export declare const shadersAvailable: Accessor<boolean>;
 /** Whether the user asked for less motion (reactive; also `motion-reduce:`). */
 export declare const reduceMotion: Accessor<boolean>;
 
-/** Whether a screen reader (VoiceOver, TalkBack) runs (reactive). */
+/** Whether a screen reader (VoiceOver, TalkBack, Narrator, NVDA) runs (reactive). On Windows it follows the system's screen reader flag (`SPI_GETSCREENREADER`), which Narrator, NVDA and JAWS set; an assistive tool that only reads UI Automation without setting it is not counted. */
 export declare const screenReaderEnabled: Accessor<boolean>;
 
 
@@ -1471,7 +1600,7 @@ export interface PanResponderCallbacks {
   onPanResponderRelease?: PanHandler;
   onPanResponderTerminate?: PanHandler;
   onPanResponderTerminationRequest?: PanHandler<boolean>;
-  /** Keep native scroll views from taking the touches (default true). */
+  /** Keep native scroll views and pans around it from taking the touches (default true). */
   onShouldBlockNativeResponder?: PanHandler<boolean>;
 }
 
@@ -2083,6 +2212,24 @@ export interface Host {
 export declare const host: Host & hostModule & HostEvents;
 
 
+/** A section of a keymap table (`keymap.load`). */
+export interface KeymapSection {
+  /** The focus chain predicate (`"Editor"`, `"Select && open"`); none: the root. */
+  context?: string;
+  /** Keystrokes and the action each runs: a name, `[name, args]`, or `null` to unbind. */
+  bindings: Record<string, string | [string, unknown] | null>;
+}
+
+/** What an action handler gets. */
+export interface ActionEvent {
+  /** The action's name (`"editor::Rename"`). */
+  action: string;
+  /** Its arguments from the keymap, if any. */
+  args?: any;
+  /** The keystroke that ran it. */
+  keystroke: string;
+}
+
 export interface KeyBindingOptions {
   /** When the binding fires while a text input (or a web view) has the
    * keyboard focus. By default it does unless the input uses the keystroke
@@ -2158,6 +2305,27 @@ export interface Keymap {
   /** Binds each keystroke of `bindings` to its handler, which gets
    * `{ keystroke }` as written; returns a function that removes them all. */
   bind(bindings: Record<string, (e: { keystroke: string }) => void>, options?: KeyBindingOptions): () => void;
+  /** Binds `keystroke` to the named action (`"editor::Rename"`) over the
+   * defaults and the tables loaded before; `null` unbinds it. `context` is a
+   * predicate on the focus chain (`"Editor"`, `"Editor && !read_only"`); none
+   * binds it at the root. */
+  bind(keystroke: string, action: string | null, options?: { context?: string }): void;
+  /** Loads a keymap table (an array, or its JSON text) over the platform's
+   * defaults and the tables loaded before: `[{ context?: "Editor",
+   * bindings: { "mod+shift+r": "editor::Rename", "mod+]": ["editor::Indent", { levels: 1
+   * }], "mod+shift+z": null } }]`. The same keystroke in the same context
+   * rebinds it, `null` unbinds it. Throws on an invalid table, keeping none of it. */
+  load(table: string | KeymapSection[]): void;
+  /** Runs `handler` when a key runs the action `name`; returns a function
+   * that removes it. A handler added while a component renders is removed
+   * with the component; the newest handler of an action runs. */
+  onAction(name: string, handler: (e: ActionEvent) => void): () => void;
+  /** The keystrokes that run the action `name` (at the root, as `onAction`
+   * handles it), in the order they were bound, as `ActionEvent.keystroke`
+   * writes them (`"cmd+shift+k"`): the platform's defaults, the tables
+   * loaded and the `bind` calls, an empty array when no key runs it. Pass
+   * one to `label` to show it. */
+  keystrokesFor(name: string): string[];
   /** `keystroke` as menus and hints show it where the app runs: `"⇧⌘L"` on
    * Apple platforms (and in a browser on one), `"Ctrl+Shift+L"` elsewhere,
    * for `"mod+shift+l"`; `"⌃⇧L"` in a macOS terminal that cannot report
