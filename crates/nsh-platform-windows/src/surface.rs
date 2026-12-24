@@ -1452,9 +1452,8 @@ impl Surface {
 
     /// The change stamp of the last request to draw the whole window
     /// ([`Surface::invalidate`]). What such a request redraws may have
-    /// changed without a view saying so (a video's frame, a native
-    /// component, the theme): a shader's picture of its children taken
-    /// before it is taken again.
+    /// changed without a view saying so (the theme, say): a shader's
+    /// picture of its children taken before it is taken again.
     pub(crate) fn whole_change(&self) -> u64 {
         self.whole_change.get()
     }

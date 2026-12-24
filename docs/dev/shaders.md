@@ -397,7 +397,7 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   read back (`render::Readback`) only once a view in them changed since the last picture (`NshView::changed` stamps
   the view and every view it is in, `NshView::changes`, and a `ShaderInput` item stamps the shader's view; a shader's
   own frame only `redraw`s, which stamps the views it is in) or the whole window was asked to draw again
-  (`Surface::whole_change`: a video's frame, a native component, the theme), and given to the shader when their pixels
+  (`Surface::whole_change`: the theme, say), and given to the shader when their pixels
   changed. A shader reading `nsh.time` over still children reads them once
   (`shader.rs`'s `an_effect_reads_its_children_back_only_after_a_change`). The target and the CPU-readable bitmap
   they are read through, and the pixels, are kept while the size, the scale and the device stay; Direct2D maps the
