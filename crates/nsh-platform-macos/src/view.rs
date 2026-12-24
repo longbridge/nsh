@@ -2379,10 +2379,16 @@ define_class!(
 
         #[unsafe(method(viewDidChangeBackingProperties))]
         fn view_did_change_backing_properties(&self) {
-            NshView(self.retain()).rescale();
-            NshView(self.retain()).rescale_children();
+            let view = NshView(self.retain());
+            view.rescale();
+            view.rescale_children();
+            // Decoded for the density of the screen it was on.
+            crate::image::resume(&view);
             if let Some(surface) = self.surface() {
                 crate::system::window_changed(&surface);
+            } else if let Some(surface) = self.ivars().upgrade_window() {
+                // The app's primary window may be this one.
+                surface.window_environment();
             }
         }
     }
