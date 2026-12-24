@@ -41,6 +41,7 @@ final class StackBox extends FrameLayout implements Node {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (retired) return false;
         // Under a sibling that takes touches there, the touch is that one's (Box.covered).
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
@@ -58,6 +59,8 @@ final class StackBox extends FrameLayout implements Node {
         return !decor.hasOuterShadows();
     }
 
+    /** Deleted, and only its removal animation still shows it: touches go to the views below. */
+    boolean retired;
     /** The app's screens, bottom to top. */
     final List<Integer> screens = new ArrayList<>();
     /** Screens the user popped natively, until the app removes them. */
