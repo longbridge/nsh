@@ -1383,8 +1383,8 @@ impl ComponentItem {
             // ask for a redraw to retry, bounded; then fall back to the
             // plain window placement for this owner.
             if self.embed_retries.get() < EMBED_RETRIES {
-                self.embed_retries.set(self.embed_retries.get() + 1);
                 if !self.closed.get() {
+                    self.embed_retries.set(self.embed_retries.get() + 1);
                     view.changed();
                 }
             } else if !self.closed.get() {
