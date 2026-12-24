@@ -795,7 +795,8 @@ environment that the app declares in `capabilities.process.env` reach the app in
 
 On Android, the apps run in the development host on a device or emulator: the one `--device` names (by its serial),
 else the one `ANDROID_SERIAL` names, else the first one `adb devices` lists, with storage
-of their own. On a local Android Emulator (`emulator-<port>`), the test host connects to the development machine
+of their own. Host-process runtimes such as `apksim` (`droidsim`) connect to `127.0.0.1` directly without
+`adb reverse`. On a local Android Emulator (`emulator-<port>`), the test host connects to the development machine
 at `10.0.2.2` for test steps and assets. Other devices use `adb reverse`. Installation and launch still need ADB.
 The steps are a finger's touches and a keyboard's keys, as the app's views get them from the device;
 `back` is the system's back. `setColorScheme` switches the device's dark theme, which `nsh test` sets back after the
