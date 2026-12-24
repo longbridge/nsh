@@ -1,6 +1,6 @@
 ---
 // An effect's page: the demo running on a big stage, what it is and where it
-// helps, its source, and the effects next to it. The stage is the site's demo
+// helps, its source, and the effects after it. The stage is the site's demo
 // player (`play/index.html#<demo>`), live. A `wide` effect fills it and sees the
 // reader's own device; a `phone` one runs as on a phone, in a drawn frame, and
 // on a phone's screen fills the stage without it. The effect's still covers the
@@ -10,7 +10,7 @@ import Badge from './ui/Badge.astro';
 import Button from './ui/Button.astro';
 import { hasPlayer } from '../lib/demo.js';
 import { sourceParts } from '../lib/effect-source';
-import { CREDITED, effectMedia, mediaHref, relatedEffects, slugOf, sourcesOf, type Effect } from '../lib/effects';
+import { CREDITED, effectSource, mediaHref, photographers, moreEffects, sourcesOf, type Effect } from '../lib/effects';
 import { BASE, url } from '../lib/site';
 
 export interface Props {
@@ -22,16 +22,14 @@ export interface Props {
 const { effect, effects } = Astro.props;
 const at = effects.findIndex((other) => other.id === effect.id);
 const around = (step: number) => effects[(at + step + effects.length) % effects.length];
-const related = relatedEffects(effect, effects);
+const more = moreEffects(effect, effects);
 const player = `${BASE}play/index.html?theme=dark#${effect.demo}`;
 const framed = effect.stage === 'phone';
 const staged = framed ? player.replace('?', '?idiom=phone&') : player;
-const media = effectMedia(effect.id);
 // A phone's still is the demo's own screen; any other is the tile's, whole.
-const still = (framed && media.stage) || media.poster;
-const file = `${effect.demo}.tsx`;
+const still = (framed && effect.media.stage) || effect.media.poster;
 const markdown = url(`effects/${effect.id}.md`);
-const code = await sourceParts(effect.demo);
+const code = await sourceParts(effectSource(effect.id) ?? '');
 const arrow = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
 const external = arrow('M7 7h10v10M7 17 17 7');
 ---
@@ -61,7 +59,8 @@ const external = arrow('M7 7h10v10M7 17 17 7');
       ? <div class="effect__device"><iframe src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
           {still && <div class="effect__still"><img src={mediaHref(still)} alt="" fetchpriority="high" draggable="false" /></div>}
         </div>
-      : <p>Run it on a simulator or device: <code>nsh run website/demos/{file}</code></p>}
+      : <p>Run it on a simulator or device: <code>nsh run effects/{effect.id}/App.tsx</code></p>}
+    {hasPlayer() && effect.shaders && <p class="effect__needs" role="status" data-text="This effect needs WebGL 2 to run." hidden></p>}
   </div>
 
   <header class="effect__about">
@@ -72,9 +71,9 @@ const external = arrow('M7 7h10v10M7 17 17 7');
       <p class="effect__good">{effect.goodFor}</p>
     </div>
     <div class="effect__actions">
-      <Button variant="secondary" href={url(`playground#demo=${effect.demo}`)}>Playground</Button>
+      <Button href={url(`playground#demo=${effect.demo}`)}>Playground</Button>
       {hasPlayer() && (
-        <Button variant="outline" size="icon" href={player} target="_blank" rel="noopener" aria-label="Open in new tab" title="Open in new tab">
+        <Button variant="secondary" size="icon" href={player} target="_blank" rel="noopener" aria-label="Open in new tab" title="Open in new tab">
           <Fragment set:html={external} />
         </Button>
       )}
@@ -83,13 +82,9 @@ const external = arrow('M7 7h10v10M7 17 17 7');
 
   <div class="effect__body">
     <section aria-labelledby="effect-source">
-      <div class="effect__head">
-        <h2 id="effect-source">Source</h2>
-        <code>{file}</code>
-        <Button variant="secondary" size="sm" data-copy><span aria-live="polite">Copy</span></Button>
-      </div>
-      <div class="effect__code" data-code data-rest={code.rest ? url(`effects/${effect.id}/source.json`) : undefined}>
-        <pre class="astro-code" tabindex="0"><code set:html={code.first} /></pre>
+      <h2 id="effect-source">Source</h2>
+      <div class="effect__code doc-content" data-code data-rest={code.rest ? url(`effects/${effect.id}/source.json`) : undefined}>
+        <pre class="astro-code" data-language="tsx"><code tabindex="0" set:html={code.first} /></pre>
         {code.rest && <p hidden><a href={markdown}>The whole source</a></p>}
         {code.rest && <noscript><p><a href={markdown}>The whole source</a></p></noscript>}
       </div>
@@ -98,50 +93,45 @@ const external = arrow('M7 7h10v10M7 17 17 7');
       <div>
         <dt>Techniques</dt>
         <dd class="effect__techniques">
-          {effect.techniques.map((name) => <Badge variant="outline" href={url(`effects?technique=${slugOf(name)}`)}>{name}</Badge>)}
+          {effect.techniques.map((name) => <Badge variant="outline">{name}</Badge>)}
         </dd>
       </div>
       <div>
         <dt>Platforms</dt>
         <dd>{effect.platforms.join(', ')}</dd>
       </div>
+      {effect.photos.length > 0 && (
+        <div>
+          <dt>Photographs</dt>
+          <dd>
+            <ul class="effect__photos">
+              {photographers(effect.photos).map(({ name, pages }) => pages.length === 1
+                ? <li><a href={pages[0]} target="_blank" rel="noopener noreferrer">{name}</a></li>
+                : <li>{name}: {pages.map((page, i) => <Fragment>{i > 0 && ', '}<a href={page} target="_blank" rel="noopener noreferrer" aria-label={`Photograph ${i + 1} by ${name}`}>{i + 1}</a></Fragment>)}</li>)}
+            </ul>
+            {[...new Set(effect.photos.map((photo) => photo.licence))].join(', ')}
+          </dd>
+        </div>
+      )}
     </dl>
   </div>
 
-  {related.length > 0 && (
-    <section class="effect__related" aria-labelledby="effect-related">
-      <h2 id="effect-related">Related effects</h2>
-      <div>{related.map((other) => <EffectTile effect={other} />)}</div>
+  {more.length > 0 && (
+    <section class="effect__more" aria-labelledby="effect-more">
+      <h2 id="effect-more">More effects</h2>
+      <div>{more.map((other) => <EffectTile effect={other} />)}</div>
     </section>
   )}
 </div>
 
-<noscript><style>.effect__head button { display: none !important; }</style></noscript>
 <script>
+  import { addCopyButton } from '../lib/code-copy';
   import { initSource, initStage } from '../lib/effects-client';
-  import { playSound } from '../lib/sound';
 
   for (const root of document.querySelectorAll<HTMLElement>('.effect')) {
     initStage(root.querySelector<HTMLElement>('.effect__stage')!);
-    const source = initSource(root.querySelector<HTMLElement>('[data-code]')!);
-    const button = root.querySelector<HTMLButtonElement>('[data-copy]')!;
-    const label = button.querySelector('span')!;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const say = (text: string) => {
-      label.textContent = text;
-      clearTimeout(timer);
-      timer = setTimeout(() => (label.textContent = 'Copy'), 1600);
-    };
-    button.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(await source());
-      } catch {
-        say('Copy failed');
-        return;
-      }
-      playSound('success', 0.3);
-      say('Copied');
-    });
+    const source = root.querySelector<HTMLElement>('[data-code]')!;
+    addCopyButton(source.querySelector('pre')!, initSource(source));
   }
 </script>
 
@@ -154,10 +144,11 @@ const external = arrow('M7 7h10v10M7 17 17 7');
      name shows under it on the first screen. `svh`: a phone's address bar
      coming and going does not resize the app. */
   .effect__stage {
+    position: relative;
     height: clamp(38rem, 100svh - var(--nav-height) - 11rem, 48rem);
     overflow: hidden;
     border: 1px solid var(--border);
-    border-radius: 14px;
+    border-radius: var(--radius-card);
     background: var(--background);
   }
   .effect__device { position: relative; height: 100%; }
@@ -167,6 +158,20 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   .effect__still[data-drawn] { visibility: hidden; opacity: 0; }
   @media (prefers-reduced-motion: no-preference) {
     .effect__still { transition: opacity 180ms ease, visibility 180ms; }
+  }
+  .effect__stage .effect__needs:not([hidden]) {
+    position: absolute;
+    inset: auto 0 1rem;
+    display: block;
+    width: fit-content;
+    max-width: calc(100% - 2rem);
+    height: auto;
+    margin-inline: auto;
+    padding: 0.4rem 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-surface);
+    background: var(--background);
+    color: var(--foreground);
   }
   .effect__stage iframe { display: block; width: 100%; height: 100%; border: 0; color-scheme: dark; }
   .effect__stage p { display: grid; place-content: center; gap: 0.5rem; height: 100%; margin: 0; padding: 1rem; color: var(--muted-foreground); font-size: 0.875rem; text-align: center; }
@@ -186,8 +191,8 @@ const external = arrow('M7 7h10v10M7 17 17 7');
       overflow: hidden;
       border: 1px solid var(--border-hover);
       border-radius: calc(53px * var(--scale));
-      background: #050607;
-      box-shadow: 0 24px 60px rgb(0 0 0 / 0.45);
+      background: var(--card);
+      box-shadow: var(--shadow-window);
     }
     /* The still is scaled as the demo is, so both fall on the same pixels. */
     [data-stage="phone"] :is(iframe, .effect__still) {
@@ -201,21 +206,20 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   }
 
   .effect__about { display: flex; align-items: start; justify-content: space-between; gap: 1rem 2rem; padding-block: 1.5rem 2.5rem; }
-  .effect__about h1 { margin: 0; font-size: clamp(1.9rem, 3vw, 2.4rem); font-weight: 600; line-height: 1.1; letter-spacing: -0.03em; }
-  .effect__about p { max-width: 40rem; margin: 0.6rem 0 0; font-size: 1.05rem; line-height: 1.6; }
+  .effect__about h1 { margin: 0; font-size: clamp(2rem, 4vw, 3rem); font-weight: 660; line-height: 1.15; letter-spacing: -0.035em; }
+  .effect__about p { max-width: 46rem; margin: 0.6rem 0 0; font-size: 1.1rem; line-height: 1.7; }
   .effect__about .effect__good { margin-top: 0.15rem; color: var(--muted-foreground); }
-  .effect__credit { color: var(--muted-foreground); }
-  .effect__credit a { color: var(--foreground); text-decoration: underline; text-decoration-color: var(--border-hover); text-underline-offset: 4px; }
-  .effect__credit a:hover { text-decoration-color: currentColor; }
+  .effect__about .effect__credit { margin-top: 0.25rem; color: var(--muted-foreground); font-size: 0.9rem; }
+  /* As a link in the docs' prose. */
+  .effect :is(.effect__credit, .effect__photos) a { color: var(--doc-link); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-decoration-thickness: 1px; text-underline-offset: 0.18em; }
+  .effect :is(.effect__credit, .effect__photos) a:hover { text-decoration-color: currentColor; }
   .effect__actions { display: flex; flex-shrink: 0; gap: 0.5rem; padding-top: 0.25rem; }
 
   .effect__body { display: grid; grid-template-columns: minmax(0, 1fr) 17rem; gap: 2.5rem 3rem; align-items: start; }
-  .effect h2 { margin: 0; font-size: 1.125rem; font-weight: 600; line-height: 1.3; }
-  .effect__head { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 0.75rem; }
-  .effect__head code { overflow: hidden; color: var(--muted-foreground); font: 0.75rem/1.4 var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
-  .effect__head button { min-width: 4.75rem; margin-inline-start: auto; }
-  .effect__code pre { max-height: 36rem; margin: 0; padding: 1rem 1.25rem; overflow: auto; border: 1px solid var(--border); border-radius: 14px; font: 0.8125rem/1.65 var(--font-mono); overscroll-behavior: auto; }
-  .effect__code p { margin: 0.75rem 0 0; font-size: 0.875rem; }
+  .effect h2 { margin: 0; font-size: 1.5rem; font-weight: 620; line-height: 1.3; }
+  .effect__code { margin-top: 0.75rem; }
+  .effect__code pre { margin: 0; }
+  .effect__code pre code { max-height: 36rem; overflow: auto; }
   /* `lib/effect-source.ts` writes these classes for the site's code colors. */
   .effect__code .k { color: var(--code-keyword) !important; }
   .effect__code .s { color: var(--code-string) !important; }
@@ -230,11 +234,11 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   .effect__facts dt { margin-bottom: 0.5rem; color: var(--foreground); font-weight: 600; }
   .effect__facts dd { margin: 0; color: var(--muted-foreground); }
   .effect__techniques { display: flex; flex-wrap: wrap; gap: 0.4rem; }
-  .effect__techniques a:hover { border-color: var(--border-hover); color: var(--foreground); }
 
-  .effect__related { margin-top: 3.5rem; }
-  .effect__related > div { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 0.75rem; }
-  .effect__related .effect-tile { aspect-ratio: 4 / 3; }
+  .effect__photos { display: grid; gap: 0.25rem; margin: 0 0 0.5rem; padding: 0; list-style: none; }
+
+  .effect__more { margin-top: 3.5rem; }
+  .effect__more > div { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.5rem; margin-top: 0.75rem; }
 
   @media (max-width: 860px) {
     .effect__body { grid-template-columns: minmax(0, 1fr); }
@@ -242,13 +246,9 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   }
   @media (max-width: 640px) {
     .effect { width: calc(100% - 2rem); }
-    .effect__bar :is(a) { min-height: 2.75rem; }
     /* Room beside and below to scroll the page past the demo. */
     .effect__stage, .effect__stage[data-stage="phone"] { height: 45rem; }
     .effect__about { flex-direction: column; }
-    .effect__actions [data-slot="button"] { min-height: 2.75rem; }
-    .effect__actions [data-size="icon"] { min-width: 2.75rem; }
-    .effect__techniques a { min-height: 2.25rem; padding-inline: 0.75rem; }
-    .effect__related > div { grid-template-columns: minmax(0, 1fr); }
+    .effect__more > div { grid-template-columns: minmax(0, 1fr); }
   }
 </style>

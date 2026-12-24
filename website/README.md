@@ -188,9 +188,9 @@ into `.versions/<tag>/play`, so a release's WebAssembly is built only once.
 Without it, the script builds the player with the tag's own xtask, on the
 toolchain's own Cargo (`rustup which cargo`): those up to v0.4.0 read the
 playground from the `--target-dir` they pass, which huacnlee/cargo ignores. Releases' builds are kept in `.versions/` (cached in CI) and
-rebuilt only when the site's own files change or, for the latest, the catalog's
-commit. Versions other than the latest are not indexed (their canonical link is
-the latest's page) and link to the latest's App Stories. The Release workflow's completion deploys the site, so
+rebuilt only when the site's own files change or, for the latest, the commit
+of the App Stories or the effects. Versions other than the latest are not indexed (their canonical link is
+the latest's page) and link to the latest's App Stories and Effects. The Release workflow's completion deploys the site, so
 a new release moves to the root. `NSH_SITE_VERSIONS=main,v0.3.0` limits a
 local run to those versions.
 
@@ -198,8 +198,6 @@ GitHub Pages takes a deployment of up to 1 GB, compressed, and each minor
 release adds about 42 MB (a patch takes the place of the one before it). So the script leaves out what the site never serves or already has:
 the `.br` and `.gz` copies in a player (Pages compresses responses itself), and
 an earlier release's own `public/brand` (its Brand page shows the root's files).
-The Effects pages' stills and loops are at the root alone, for every version that
-has the pages.
 
 ## App Stories
 
@@ -235,44 +233,49 @@ and the catalog's workflow dispatches
 ## Effects
 
 `/effects` (`src/components/EffectsWall.astro`, `EffectDetail.astro`) shows motion
-and visual effects, each a demo in `demos/fx-<id>.tsx`. To add one, write the demo
-and give it an entry in `src/lib/effects.ts`, with the `credit` its page shows under the
-name (the demo's opening comment has the same line; an `own` one has none); an entry whose demo is missing is left
-out, and so is the nav's link when a version has none. `stage` is `wide` for a demo
-that fills the page's stage and `phone` for one shown in a phone's frame; both run
-live. A `product` pattern has a `category`; a `showpiece` has none and is listed under
-Showpieces. The wall shows the entries in their order in the file: the strongest first,
-and light and dark, phone and wide in turn. `platforms` lists only the
-platforms the effect has been run on. The pages' text is English: the wall is also at
-`/zh-CN/effects`, under the Chinese header, and its tiles lead to the English pages.
-A page holds the first lines of its source and takes the rest (`source.json`) when the
-reader comes to it. The Playground's list leaves the effects out; `#demo=fx-<id>` opens one.
-
-The wall's stills and loops are recorded from the running demos into
-`public/effects/<id>.webp` and `<id>.mp4`; without them a tile shows its name.
-That folder is their one place, and it is not in the repository. Record what you work
-on to see it; a pull request needs none of them. The deployment has to put all of them
-there before `scripts/versions.js` runs: with `NSH_REQUIRE_EFFECTS_MEDIA=1`, which CI
-sets for it, a missing file fails the build instead of publishing empty tiles. The
-script publishes them once, at `/effects/` of the site's root, and the pages of every
-version read them there, so keep an effect's files while a published version shows it.
-Record an effect again after changing its demo, and give a new one a scene in the
-script: what to press and drag, ending as it began. `hand.tell()` marks its most telling
-moment, which is the still and where the loop is entered; `hand.begin()` leaves out what
-only prepares the scene. A loop whose end differs from its beginning gets a short
-dissolve. `WIDER` lists the wide demos that need more than 640 points:
+and visual effects from the catalog in
+[`longbridge/nsh-effects`](https://github.com/longbridge/nsh-effects): one folder per
+effect with its source (`App.tsx`), what its page says (`effect.json`) and its media,
+the wall's order (`order.json`) and the photographs the effects share. What an effect
+has to have is described and checked there; its README tells how to add one.
+`src/lib/effects.ts` reads the catalog. For a local preview, clone it next to this
+repository, or set `EFFECTS_DIR`:
 
 ```sh
-bun run play                                # the player and the demos
-python3 scripts/effects-media.py [id ...]   # Chrome, ffmpeg, Python's playwright and Pillow
+git clone https://github.com/longbridge/nsh-effects ../nsh-effects
 ```
 
-A still takes at most 40 kB and a loop 400 kB (`MEDIA_BUDGET` in `effects.ts`): the
-script lowers its quality to stay within them, and a test fails for a larger file.
-A detail page covers its demo until that has drawn (`initStage`): a phone effect with
-`<id>-stage.webp`, the demo's own 390 by 844 screen, any other with the tile's still. `use` tells a `showpiece` from a pattern for a `product`.
+`cargo xtask web` builds each `effects/<id>/App.tsx` for the player as the demo
+`fx-<id>`. An effect that does not build is named in the log and left out of the pages.
+Without the catalog, or with one whose `order.json` or `photos/photos.json` cannot be read,
+the site has no Effects pages and no link to them, and the log says why. The catalog never
+stops a deployment: when it cannot be fetched or read, `website.yml` takes the last good
+copy, which it keeps in CI's cache by commit. A push to the catalog's `main` starts a
+deployment. To try a checkout's effects, or to record them there:
 
-`src/lib/masonry.ts` places the tiles, at build time and again when a filter changes.
+```sh
+bun run dev                                             # the pages, each effect built when it is opened
+EFFECTS_DIR=/path/to/nsh-effects bun run play           # the player and every effect, into public/play
+python3 /path/to/nsh-effects/scripts/record.py <id> --play public/play
+```
+
+The pages are the latest release's and main's; other versions link to the latest's. The
+latest's effects are built by that release's own command line (`takeEffects` in
+`scripts/versions.js`), and an effect whose `since` is newer than the release is main's
+alone. The site's root serves the files for both, from its own build
+(`src/pages/effects/[id]/[file].ts`): `/effects/<id>/still.webp`, `loop.mp4` and
+`stage.webp`, and the photographs at `/effects/photos/<name>.webp`. The effects' sources
+hold those addresses in full: a shader cannot read a picture from another origin. An
+effect's page names the photographers it finds by them.
+
+The pages' text is English: the wall is also at `/zh-CN/effects`, under the Chinese
+header, and its tiles lead to the English pages. A page holds the first lines of its
+source and takes the rest (`source.json`) when the reader comes to it. It covers the
+running effect with its still until that has drawn (`initStage`); in a browser without
+WebGL 2 the still stays, with a line that says so. On touch, the wall's loops load once the
+page has, for the tile in view, and not when the visitor saves data. The Playground's list
+leaves the effects out; `#demo=fx-<id>` opens one, from `/effects/<id>/source.txt`.
+`src/lib/mosaic.ts` places the tiles when the page is built.
 
 ## Playground
 
@@ -375,7 +378,7 @@ player, or editing a demo, invalidates Astro's content cache automatically
 | `src/lib/code-tabs-client.ts` | Switches code tabs, page-wide, and remembers the choice |
 | `src/lib/demo.js` | Demo sources, the demo frame and the demo panel markup |
 | `src/lib/showcases.ts`, `showcase-browser.ts` | App Stories: the catalog, its READMEs and media; search, sorting and pages |
-| `src/lib/effects.ts`, `masonry.ts`, `effects-client.ts`, `effects-markdown.ts` | Effects: the list, the wall's layout, playing and filtering, the Markdown |
+| `src/lib/effects.ts`, `mosaic.ts`, `effects-client.ts`, `effects-markdown.ts` | Effects: the catalog, the wall's layout, playing, the Markdown |
 | `src/lib/markdown-endpoint.ts`, `llms.ts` | `<page>.md`, `llms.txt`, `llms-full.txt` |
 | `src/pages/[section]/[...slug].astro` | Content pages (and `zh-CN/`); `[section].md.ts` / `[...slug].md.ts` the Markdown |
 | `src/components/Home.astro` | The home page in both languages |

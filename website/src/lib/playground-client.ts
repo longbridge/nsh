@@ -10,6 +10,7 @@ import { syntaxHighlighting } from '@codemirror/language';
 import { classHighlighter } from '@lezer/highlight';
 import { onThemeChange, siteTheme } from './demo-client';
 import { inlineGalleryUi } from './inline-gallery-ui';
+import { BASE } from './site';
 import { mountSelect } from './ui/select';
 
 // Each demo's source, loaded when picked.
@@ -44,7 +45,11 @@ type Copy = Record<string, string>;
 
 async function demoSource(name: string): Promise<string | null> {
   const load = DEMOS[`/demos/${name}.tsx`];
-  return load ? load() : null;
+  if (load) return load();
+  // An effect is not in the list: its page's link opens it.
+  const effect = /^fx-([a-z0-9-]+)$/.exec(name)?.[1];
+  const answer = effect && (await fetch(`${BASE}effects/${effect}/source.txt`).catch(() => null));
+  return answer && answer.ok ? answer.text() : null;
 }
 
 function toBase64Url(bytes: Uint8Array): string {
@@ -145,15 +150,15 @@ export async function mountPlayground(root: HTMLElement) {
     }
   }
   const named = hash.get('demo');
-  if (!initial && named && (await demoSource(named)) !== null) {
-    choose(named);
+  if (!initial && named) {
     initial = await demoSource(named);
+    if (initial !== null) choose(named);
   }
   if (!initial) {
     const store = storage();
     initial = store?.getItem(STORAGE_KEY) ?? null;
     const example = initial && store?.getItem(EXAMPLE_KEY);
-    if (example && DEMOS[`/demos/${example}.tsx`]) choose(example);
+    if (example && (DEMOS[`/demos/${example}.tsx`] || example.startsWith('fx-'))) choose(example);
   }
   if (!initial) initial = (await demoSource(select.value)) ?? '';
 

@@ -1,93 +1,98 @@
-import { expect, test } from 'bun:test';
+import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { CATEGORIES, CREDITED, EFFECTS, MEDIA_BUDGET, TILE_WIDTH, builtEffects, mediaHref, mediaOverBudget, missingMedia, relatedEffects, slugOf, sourcesOf, type Effect } from '../src/lib/effects';
+import { builtEffects, effectSource, hasSince, loadEffects, mediaFiles, mediaHref, moreEffects, photographers, type Effect } from '../src/lib/effects';
 import { lineHtml, sourceParts } from '../src/lib/effect-source';
-import { COLUMNS, masonry, wallStyles } from '../src/lib/masonry';
+import { COLUMNS, mosaic } from '../src/lib/mosaic';
 
 const website = join(import.meta.dir, '..');
-const ratios = EFFECTS.map((effect) => effect.height / TILE_WIDTH);
+const play = join(website, 'public/play');
 
-test('every effect has its own address and a demo named after it', () => {
-  expect(new Set(EFFECTS.map((effect) => effect.id)).size).toBe(EFFECTS.length);
-  for (const effect of EFFECTS) {
-    expect(effect.id).toBe(slugOf(effect.id));
-    expect(effect.demo).toBe(`fx-${effect.id}`);
-    expect(effect.techniques.length).toBeGreaterThan(0);
-    expect(effect.platforms.length).toBeGreaterThan(0);
-  }
+let root: string;
+const put = (path: string, content: string | object) => {
+  const file = join(root, path);
+  mkdirSync(join(file, '..'), { recursive: true });
+  writeFileSync(file, typeof content === 'string' ? content : JSON.stringify(content));
+};
+const about = { name: 'Name', description: 'It moves.', goodFor: 'Good for tests.', use: 'showpiece', techniques: ['Drag'], stage: 'wide', height: 320, platforms: ['Web'], credit: { kind: 'own' } };
+const by = (photographer: string, page: string) => ({ photographer, page, licence: 'A licence' });
+
+beforeAll(() => {
+  root = mkdtempSync(join(tmpdir(), 'nsh-effects-'));
+  put('order.json', ['b', 'broken', 'a', 'gone', 'unsaid', 'uncredited', 'undated', 'a', 7, '../a']);
+  put('photos/photos.json', { shore: { of: [by('Someone', 'https://example.com/1')] }, sheet: { of: [by('Someone', 'https://example.com/1'), by('Other', 'https://example.com/2'), by('Someone', 'https://example.com/3')] } });
+  put('effects/a/App.tsx', '<Image src="/effects/photos/shore-small.webp" /> <Image src="/effects/photos/sheet.webp" />');
+  put('effects/a/effect.json', { ...about, stage: 'phone' });
+  for (const file of ['still.webp', 'loop.mp4', 'stage.webp']) put(`effects/a/${file}`, '');
+  put('effects/b/App.tsx', '');
+  put('effects/b/effect.json', { ...about, since: '0.12.0' });
+  put('effects/broken/App.tsx', '');
+  put('effects/broken/effect.json', '{');
+  put('effects/unsaid/App.tsx', '');
+  put('effects/unsaid/effect.json', { ...about, techniques: undefined });
+  put('effects/undated/App.tsx', '');
+  put('effects/undated/effect.json', { ...about, since: 12 });
+  put('effects/uncredited/App.tsx', '');
+  put('effects/uncredited/effect.json', { ...about, credit: { kind: 'inspired', title: 'Work' } });
+});
+afterAll(() => rmSync(root, { recursive: true }));
+
+test('the catalog is read in its order, without an effect that cannot be read or lacks what its page needs', () => {
+  const [b, a, ...more] = loadEffects(root);
+  expect(more).toEqual([]);
+  expect(b).toMatchObject({ id: 'b', demo: 'fx-b', since: '0.12.0', photos: [], media: {} });
+  expect(a.media).toEqual({ poster: 'effects/a/still.webp', loop: 'effects/a/loop.mp4', stage: 'effects/a/stage.webp' });
+  expect(mediaHref(a.media.poster!)).toBe('/effects/a/still.webp');
 });
 
-test('filters have addresses of their own', () => {
-  expect(CATEGORIES.map(slugOf)).toEqual(['input', 'menus-search', 'lists-sheets', 'data', 'cards']);
-});
-
-test('every effect credits its source, on its page and in its demo', () => {
-  for (const { credit } of EFFECTS) {
-    expect(Object.keys(CREDITED)).toContain(credit.kind);
-    expect(sourcesOf(credit).length === 0).toBe(credit.kind === 'own');
-    for (const source of sourcesOf(credit)) {
-      expect(source.title.trim()).not.toBe('');
-      expect(source.creator.trim()).not.toBe('');
-      expect(source.url).toMatch(/^https:\/\/\S+$/);
+test('a catalog whose order or photographs cannot be read has no effects, and the log says so', () => {
+  const warn = spyOn(console, 'warn').mockImplementation(() => {});
+  const good = { 'order.json': readFileSync(join(root, 'order.json'), 'utf8'), 'photos/photos.json': readFileSync(join(root, 'photos/photos.json'), 'utf8') };
+  try {
+    for (const [file, content] of Object.entries(good)) {
+      for (const broken of ['{', 'null', undefined]) {
+        if (broken === undefined) rmSync(join(root, file));
+        else put(file, broken);
+        warn.mockClear();
+        expect([file, broken, loadEffects(root)]).toEqual([file, broken, []]);
+        expect(warn.mock.calls.flat().join()).toContain('no Effects pages');
+      }
+      put(file, content);
     }
-  }
-  for (const { demo, credit } of builtEffects(website)) {
-    const source = readFileSync(join(website, 'demos', `${demo}.tsx`), 'utf8');
-    if (credit.kind === 'own') expect(source).not.toMatch(/^\/\/ (Inspired by|Our own idea)/m);
-    else expect(source).toMatch(new RegExp(`^// ${CREDITED[credit.kind]} `, 'm'));
-    for (const { title, creator, url } of sourcesOf(credit)) expect(source).toContain(`${title} by ${creator}: ${url}`);
-  }
-});
-
-test('a showpiece has a filter of its own, every other effect a category', () => {
-  for (const { use, category } of EFFECTS) expect(category === undefined).toBe(use === 'showpiece');
-});
-
-test('an effect without its demo is left out', () => {
-  const root = mkdtempSync(join(tmpdir(), 'nsh-effects-'));
-  try {
-    expect(builtEffects(root)).toEqual([]);
-    mkdirSync(join(root, 'demos'));
-    writeFileSync(join(root, 'demos/fx-mini-player.tsx'), '');
-    expect(builtEffects(root).map((effect) => effect.id)).toEqual(['mini-player']);
+    expect(loadEffects(root)).toHaveLength(2);
   } finally {
-    rmSync(root, { recursive: true });
+    warn.mockRestore();
   }
 });
 
-test('no still or loop is over its budget', () => {
-  expect(mediaOverBudget(website)).toEqual([]);
+test('an effect credits each photograph it shows once, by photographer', () => {
+  expect(photographers(loadEffects(root)[1].photos)).toEqual([
+    { name: 'Someone', pages: ['https://example.com/1', 'https://example.com/3'] },
+    { name: 'Other', pages: ['https://example.com/2'] },
+  ]);
+});
 
-  const root = mkdtempSync(join(tmpdir(), 'nsh-effects-'));
-  try {
-    expect(mediaOverBudget(root)).toEqual([]);
-    const folder = join(root, 'public/effects');
-    mkdirSync(folder, { recursive: true });
-    for (const [type, most] of Object.entries(MEDIA_BUDGET)) {
-      writeFileSync(join(folder, `fits${type}`), Buffer.alloc(most));
-      writeFileSync(join(folder, `large${type}`), Buffer.alloc(most + 1));
-    }
-    expect(mediaOverBudget(root).map((line) => line.split(':')[0]).sort()).toEqual(['large.mp4', 'large.webp']);
-  } finally {
-    rmSync(root, { recursive: true });
+test('a version has the effects of its own release and earlier ones, main all', () => {
+  for (const [version, since, has] of [['main', '9.0.0', true], ['v0.11.0', undefined, true], ['v0.11.0', '0.11.0', true], ['v0.11.0', '0.11.1', false], ['v0.11.0', '0.12.0', false], ['v0.12.1', '0.12.0', true], ['v1.0.0', '0.12.0', true]] as const) {
+    expect([version, since, hasSince(version, since)]).toEqual([version, since, has]);
   }
 });
 
-test('a published site needs every still and loop, and a phone effect its screen', () => {
-  const root = mkdtempSync(join(tmpdir(), 'nsh-effects-'));
-  const effects = [{ ...EFFECTS[0], id: 'a', stage: 'phone' as const }, { ...EFFECTS[0], id: 'b', stage: 'wide' as const }];
+test('an effect the player has no bundle of is left out', () => {
+  const effects = loadEffects(root);
+  const folder = mkdtempSync(join(tmpdir(), 'nsh-play-'));
   try {
-    expect(missingMedia(effects, root)).toEqual(['a.webp', 'a.mp4', 'a-stage.webp', 'b.webp', 'b.mp4']);
-    const folder = join(root, 'public/effects');
-    mkdirSync(folder, { recursive: true });
-    for (const file of ['a.webp', 'a.mp4', 'a-stage.webp', 'b.webp']) writeFileSync(join(folder, file), '');
-    expect(missingMedia(effects, root)).toEqual(['b.mp4']);
+    // Without a player the pages show the sources alone.
+    expect(builtEffects(folder, effects)).toEqual(effects);
+    mkdirSync(join(folder, 'demos'));
+    writeFileSync(join(folder, 'index.html'), '');
+    expect(builtEffects(folder, effects)).toEqual([]);
+    for (const { demo } of effects.slice(0, 1)) writeFileSync(join(folder, 'demos', `${demo}.js`), '');
+    expect(builtEffects(folder, effects)).toEqual(effects.slice(0, 1));
   } finally {
-    rmSync(root, { recursive: true });
+    rmSync(folder, { recursive: true });
   }
-  expect(mediaHref('effects/a.webp')).toBe('/effects/a.webp');
 });
 
 test("a source's lines keep their text, with one element for neighbors of a color", async () => {
@@ -95,48 +100,59 @@ test("a source's lines keep their text, with one element for neighbors of a colo
   expect(lineHtml(line)).toBe('<span class="k">if else</span> a&lt;b&amp;c');
 
   const text = (html: string) => html.replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&amp;/g, '&');
-  for (const { demo } of builtEffects(website).slice(0, 3)) {
-    const { first, rest } = await sourceParts(demo);
-    expect(text(first + rest)).toBe(readFileSync(join(website, 'demos', `${demo}.tsx`), 'utf8').trimEnd());
-    expect(first).toContain('<span class="k">');
+  const code = 'import { mount } from "nsh";\nmount(() => <View />, 1 < 2 && 3);';
+  // The page's part may be a comment alone.
+  for (const source of ['', code, `${'// What it is.\n'.repeat(60)}${code}`]) {
+    const { first, rest } = await sourceParts(source);
+    expect(text(first + rest)).toBe(source);
+    expect(first.split('\n').length).toBeLessThanOrEqual(40);
+    expect(rest !== '').toBe(source.length > 200);
+  }
+  expect((await sourceParts(code)).first).toContain('<span class="k">');
+});
+
+test('more effects are the next on the wall, around its end, without the page itself', () => {
+  const [first] = loadEffects(root);
+  const all = ['a', 'b', 'c', 'd', 'e'].map((id): Effect => ({ ...first, id }));
+  const after = (at: number, of = all) => moreEffects(of[at], of).map((effect) => effect.id);
+  expect(after(0)).toEqual(['b', 'c', 'd']);
+  expect(after(3)).toEqual(['e', 'a', 'b']);
+  expect(after(1, all.slice(0, 2))).toEqual(['a']);
+  expect(after(0, all.slice(0, 1))).toEqual([]);
+});
+
+test('the mosaic fills whole rows, whatever the number of effects', () => {
+  for (let count = 0; count <= 20; count++) {
+    const places = mosaic(count);
+    expect(places).toHaveLength(count);
+    const cells = places.flatMap(({ column: [from, to], row, rows }) =>
+      Array.from({ length: (to - from) * rows }, (_, i) => `${row + Math.floor(i / (to - from))}:${from + (i % (to - from))}`));
+    // No two tiles overlap and no cell stays empty.
+    expect(new Set(cells).size).toBe(cells.length);
+    const last = Math.max(0, ...places.map(({ row, rows }) => row + rows - 1));
+    expect(cells.length).toBe(last * COLUMNS);
+    // Every row has a tile that gives it its height.
+    for (let row = 1; row <= last; row++) expect(places.some((place) => place.sets && place.row === row)).toBe(true);
   }
 });
 
-test('related effects start with the same category and never repeat the page', () => {
-  const [first] = EFFECTS;
-  const like = (id: string, category: Effect['category']): Effect => ({ ...first, id, category });
-  const page = like('page', 'Data');
-  const all = [page, like('a', 'Cards'), like('b', 'Input'), like('c', 'Data'), like('d', 'Cards')];
-  expect(relatedEffects(page, all).map((effect) => effect.id)).toEqual(['c', 'a', 'b']);
-  expect(relatedEffects(page, [page])).toEqual([]);
-});
-
-test('each tile goes to the shortest column, in order', () => {
-  const { tiles, columns } = masonry([3, 1, 1, 1], 2, 0);
-  expect(tiles.map((tile) => tile.column)).toEqual([0, 1, 1, 1]);
-  expect(tiles.map((tile) => tile.above)).toEqual([0, 0, 1, 2]);
-  expect(columns.map((column) => column.above)).toEqual([3, 3]);
-});
-
-test('the wall has a layout for every number of columns, and none without tiles breaks it', () => {
-  for (const n of COLUMNS) {
-    const { tiles } = masonry(ratios, n);
-    expect(tiles.slice(0, n).map((tile) => tile.column)).toEqual(Array.from({ length: Math.min(n, ratios.length) }, (_, i) => i));
-  }
-  const { wall, tiles } = wallStyles(ratios);
-  expect(Object.keys(wall)).toEqual(COLUMNS.map((n) => `--height-${n}`));
-  expect(tiles).toHaveLength(ratios.length);
-  expect(wallStyles([]).tiles).toEqual([]);
+test('eight effects: a large one beside two, the same turned round, and a pair', () => {
+  expect(mosaic(8).map(({ column: [from, to], row, rows }) => [from, to, row, rows])).toEqual([
+    [1, 8, 1, 2], [8, 13, 1, 1], [8, 13, 2, 1],
+    [1, 6, 3, 1], [1, 6, 4, 1], [6, 13, 3, 2],
+    [1, 8, 5, 1], [8, 13, 5, 1],
+  ]);
 });
 
 test('the built pages, sitemap and llms.txt list the same effects', () => {
   const dist = join(website, process.env.SITE_TEST_DIST ?? 'dist');
+  // What the catalog says is compared as text: a page writes `'` and `&` as entities.
+  const plain = (html: string) => html.replace(/&(?:#(\d+)|(lt|gt|quot|apos));/g, (_, code, name) => (code ? String.fromCharCode(Number(code)) : { lt: '<', gt: '>', quot: '"', apos: "'" }[name as 'lt']!)).replace(/&amp;/g, '&');
   const read = (file: string) => readFileSync(join(dist, file), 'utf8');
-  const effects = builtEffects(website);
+  const effects = builtEffects(play);
   for (const file of ['effects/index.html', 'zh-CN/effects/index.html', 'effects.md']) expect(existsSync(join(dist, file))).toBe(effects.length > 0);
-  for (const { id } of effects) {
+  for (const { id, photos } of effects) {
     const page = read(`effects/${id}/index.html`);
-    expect(page).toContain('data-theme-only="dark"');
     expect(page).toContain('class="effect__credit"');
     // A page that holds only the first lines links the rest where no script brings it.
     const code = page.slice(page.indexOf('data-code'));
@@ -148,5 +164,11 @@ test('the built pages, sitemap and llms.txt list the same effects', () => {
     expect(read('sitemap.xml')).not.toContain(`/zh-CN/effects/${id}`);
     expect(read('llms.txt')).toContain(`/effects/${id}.md)`);
     expect(read(`effects/${id}.md`)).toContain('## Source');
+    expect(read(`effects/${id}/source.txt`)).toBe(`${effectSource(id)}\n`);
+    for (const { name, pages } of photographers(photos)) {
+      expect(plain(page)).toContain(name);
+      for (const href of pages) expect(plain(page)).toContain(`href="${href}"`);
+    }
   }
+  for (const { id, file } of mediaFiles()) expect(existsSync(join(dist, 'effects', id, file))).toBe(true);
 });

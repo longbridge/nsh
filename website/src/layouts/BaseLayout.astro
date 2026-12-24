@@ -17,11 +17,9 @@ export interface Props {
   /** Routes (without the base) of this page in each locale, for hreflang. */
   alternates?: Record<string, string | undefined>;
   robots?: string;
-  /** Keeps the page in one theme, whatever the reader chose for the site. */
-  theme?: 'dark';
 }
 
-const { title, description = SITE_DESCRIPTION, lang = 'en', dir = 'ltr', alternates, robots: robotsProp, theme } = Astro.props;
+const { title, description = SITE_DESCRIPTION, lang = 'en', dir = 'ltr', alternates, robots: robotsProp } = Astro.props;
 // Other versions are not indexed: their canonical is the same page of the latest.
 const robots = robotsProp ?? (isLatestVersion ? undefined : 'noindex');
 
@@ -37,20 +35,19 @@ const abs = (route: string) => new URL(`${BASE.replace(/\/$/, '')}${route}`, SIT
 ---
 
 <!doctype html>
-<html lang={lang} dir={dir === 'rtl' ? 'rtl' : undefined} class="dark" data-theme-pref="system" data-theme-only={theme}>
+<html lang={lang} dir={dir === 'rtl' ? 'rtl' : undefined} class="dark" data-theme-pref="system">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{pageTitle}</title>
     <meta name="description" content={description} />
     {robots && <meta name="robots" content={robots} />}
-    <meta name="color-scheme" content={theme ?? 'dark light'} />
+    <meta name="color-scheme" content="dark light" />
     <!-- The site's ground, `--background` in global.css. -->
     <meta name="theme-color" content="#0e1016" media="(prefers-color-scheme: dark)" />
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
     <!-- Before first paint: `theme` in localStorage is "light" or "dark";
-         absent follows the system. <html> gets `dark` or `light`; a page of
-         one theme (`data-theme-only`) keeps its own. -->
+         absent follows the system. <html> gets `dark` or `light`. -->
     <script is:inline>
       (function () {
         var stored = null;
@@ -63,7 +60,7 @@ const abs = (route: string) => new URL(`${BASE.replace(/\/$/, '')}${route}`, SIT
         var lightColor = themeColors[1].content;
         var apply = function () {
           var p = root.dataset.themePref;
-          var dark = root.dataset.themeOnly === 'dark' || p === 'dark' || (p === 'system' && media.matches);
+          var dark = p === 'dark' || (p === 'system' && media.matches);
           root.classList.toggle('dark', dark);
           root.classList.toggle('light', !dark);
           themeColors[0].content = themeColors[1].content = dark ? darkColor : lightColor;

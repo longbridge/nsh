@@ -1,7 +1,7 @@
 // An effect's source, colored as every code block of the site. The page holds
 // its first lines; the rest, up to 3,000 lines, is a file of its own that the
 // page takes when the reader comes to it (`initSource`).
-import { demoSource, highlightTokens } from './demo.js';
+import { highlightTokens } from './demo.js';
 
 /** More than the source's box shows before it is scrolled. */
 const FIRST_LINES = 40;
@@ -33,9 +33,9 @@ export function lineHtml(tokens: { content: string; color?: string }[]): string 
   return runs.map(({ name, text }) => (name ? `<span class="${name}">${escape(text)}</span>` : escape(text))).join('');
 }
 
-/** The demo's source as the page's part and the rest, empty for a short one. */
-export async function sourceParts(demo: string): Promise<{ first: string; rest: string }> {
-  const lines = (await highlightTokens(demoSource(demo) ?? '')).map(lineHtml);
+/** An effect's source as the page's part and the rest, empty for a short one. */
+export async function sourceParts(source: string): Promise<{ first: string; rest: string }> {
+  const lines = (await highlightTokens(source)).map(lineHtml);
   const rest = lines.slice(FIRST_LINES);
   return { first: lines.slice(0, FIRST_LINES).join('\n'), rest: rest.length > 0 ? `\n${rest.join('\n')}` : '' };
 }

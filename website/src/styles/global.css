@@ -1,7 +1,5 @@
 @import "tailwindcss";
 @import "./ui.css";
-/* The effects' demos run in the player, which has their styles. */
-@source not "../../demos/fx-*.tsx";
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ====================================================================
@@ -1016,10 +1014,11 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
     opacity: 0.75;
     transition: opacity 150ms ease, color 150ms ease, background-color 150ms ease;
   }
-  pre:hover .doc-code-copy, pre:focus-within .doc-code-copy, .doc-code-copy[data-copied] { opacity: 1; }
+  pre:hover .doc-code-copy, pre:focus-within .doc-code-copy, .doc-code-copy:is([data-copied], [data-failed]) { opacity: 1; }
   .doc-code-copy:hover { background: color-mix(in srgb, var(--accent) 60%, transparent); }
   .doc-code-copy:hover, .doc-code-copy[data-copied] { color: var(--foreground); }
   .doc-code-copy[data-copied] { color: var(--success); }
+  .doc-code-copy[data-failed] { width: auto; padding-inline: 0.4rem; color: var(--destructive); font: 500 0.75rem/1 var(--font-sans); }
   .doc-code-copy svg { width: 0.85rem; height: 0.85rem; }
 
   /* Code tabs (remark-code-tabs.js): the same card as a code block, its

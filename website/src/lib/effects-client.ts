@@ -1,7 +1,5 @@
-// The Effects pages in the browser: which tile plays, the wall's filter, and
-// the still that covers a detail page's demo while it loads.
-import { styleText, wallStyles } from './masonry';
-import { playSelect } from './sound';
+// The Effects pages in the browser: which tile plays, and the
+// still that covers a detail page's demo while it loads.
 
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const touch = matchMedia('(hover: none)');
@@ -34,7 +32,11 @@ function stop(tile: HTMLElement) {
 
 let started = false;
 
-/** Every tile on the page plays while it is pointed at or focused; on touch, the one nearest the middle does. */
+/**
+ * Every tile on the page plays while it is pointed at or focused; on touch, the
+ * one nearest the middle does, of those at least half on the screen, and only
+ * once the page itself has loaded: a loop is as large as all of the stills.
+ */
 export function initTiles() {
   if (started) return;
   started = true;
@@ -51,13 +53,14 @@ export function initTiles() {
   let frame = 0;
   const nearest = () => {
     frame = 0;
-    if (!touch.matches) return;
+    if (!touch.matches || document.readyState !== 'complete') return;
     const middle = innerHeight / 2;
     let best: HTMLElement | undefined;
     let least = Infinity;
     for (const tile of tiles) {
       const box = tile.getBoundingClientRect();
-      if (box.height === 0 || box.bottom <= 0 || box.top >= innerHeight) continue;
+      const seen = Math.min(box.bottom, innerHeight) - Math.max(box.top, 0);
+      if (box.height === 0 || seen < Math.min(box.height, innerHeight) / 2) continue;
       const distance = Math.hypot((box.top + box.bottom) / 2 - middle, (box.left + box.right) / 2 - innerWidth / 2);
       if (distance < least) [best, least] = [tile, distance];
     }
@@ -67,7 +70,6 @@ export function initTiles() {
   const schedule = () => (frame ||= requestAnimationFrame(nearest));
   addEventListener('scroll', schedule, { passive: true });
   addEventListener('resize', schedule);
-  document.addEventListener('effects-filter', schedule);
   touch.addEventListener('change', () => {
     tiles.forEach(stop);
     schedule();
@@ -76,76 +78,8 @@ export function initTiles() {
     if (reducedMotion.matches) tiles.forEach(stop);
     else schedule();
   });
+  addEventListener('load', schedule);
   schedule();
-}
-
-/** The wall's categories, and the technique a detail page's link asked for. */
-export function initWall(root: HTMLElement) {
-  const wall = root.querySelector<HTMLElement>('[data-wall]')!;
-  const tiles = [...wall.querySelectorAll<HTMLElement>('.effect-tile')];
-  const ratios = tiles.map((tile) => Number(tile.style.getPropertyValue('--ratio')));
-  const buttons = [...root.querySelectorAll<HTMLButtonElement>('button[data-filter]')];
-  const chip = root.querySelector<HTMLButtonElement>('[data-technique]')!;
-  const status = root.querySelector<HTMLElement>('[data-status]')!;
-  const names = JSON.parse(chip.dataset.names!) as Record<string, string>;
-
-  let category = '';
-  let technique = '';
-  const apply = () => {
-    const shown = tiles.filter(
-      (tile) =>
-        (!category || tile.dataset.filter === category) &&
-        (!technique || tile.dataset.techniques!.split(' ').includes(technique)),
-    );
-    const layout = wallStyles(shown.map((tile) => ratios[tiles.indexOf(tile)]));
-    wall.style.cssText = styleText(layout.wall);
-    for (const tile of tiles) tile.hidden = true;
-    shown.forEach((tile, i) => {
-      tile.hidden = false;
-      tile.style.cssText = styleText(layout.tiles[i]);
-    });
-    for (const button of buttons) button.setAttribute('aria-pressed', String(button.dataset.filter === category));
-    chip.hidden = !technique;
-    chip.querySelector('span')!.textContent = names[technique] ?? '';
-    chip.setAttribute('aria-label', `Remove filter: ${names[technique] ?? ''}`);
-    document.dispatchEvent(new Event('effects-filter'));
-    return shown.length;
-  };
-  const read = () => {
-    const query = new URLSearchParams(location.search);
-    const wanted = query.get('category') ?? '';
-    category = buttons.some((button) => button.dataset.filter === wanted) ? wanted : '';
-    technique = Object.hasOwn(names, query.get('technique') ?? '') ? query.get('technique')! : '';
-  };
-  const choose = () => {
-    const query = new URLSearchParams();
-    if (category) query.set('category', category);
-    if (technique) query.set('technique', technique);
-    // The address holds the filter, so Back from an effect returns to it.
-    history.replaceState(null, '', `${location.pathname}${query.size ? `?${query}` : ''}`);
-    const count = apply();
-    status.textContent = `${count} ${count === 1 ? 'effect' : 'effects'}`;
-  };
-
-  for (const button of buttons) {
-    button.addEventListener('click', () => {
-      if (category === button.dataset.filter && !technique) return;
-      playSelect();
-      // A category is a new choice: it does not narrow a technique further.
-      category = button.dataset.filter!;
-      technique = '';
-      choose();
-    });
-  }
-  chip.addEventListener('click', () => {
-    technique = '';
-    choose();
-    buttons.find((button) => button.dataset.filter === category)?.focus();
-  });
-
-  read();
-  if (category || technique) apply();
-  delete root.dataset.pending;
 }
 
 /**
@@ -213,6 +147,14 @@ export function initStage(stage: HTMLElement) {
   const frame = stage.querySelector('iframe');
   const still = stage.querySelector<HTMLElement>('.effect__still');
   if (!frame || !still) return;
+  // Without WebGL 2 the demo would show its views on nothing: the still stays, and a line says why.
+  const needs = stage.querySelector<HTMLElement>('.effect__needs');
+  if (needs && !document.createElement('canvas').getContext('webgl2')) {
+    needs.hidden = false;
+    needs.textContent = needs.dataset.text!;
+    frame.remove();
+    return;
+  }
   let since = 0;
   let loading = 0;
   let page: Document | undefined;

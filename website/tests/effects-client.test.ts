@@ -79,7 +79,7 @@ function stage(canvases: ReturnType<typeof canvasAt>[]) {
     getElementById: (id: string) => (id === 'app' ? app : status),
   };
   const still = { dataset: {} as Record<string, string> };
-  client.initStage({ dataset: { stage: 'desktop' }, querySelector: (what: string) => (what === 'iframe' ? { contentDocument: page } : still) } as never);
+  client.initStage({ dataset: { stage: 'desktop' }, querySelector: (what: string) => (what === 'iframe' ? { contentDocument: page } : what === '.effect__still' ? still : null) } as never);
   let now = 0;
   return (ms: number) => {
     for (const end = now + ms; now < end; ) {
@@ -104,4 +104,22 @@ test('a shader that is never drawn does not hold the still for good', () => {
   const run = stage([canvasAt(0)]);
   expect(run(2000)).toBe(false);
   expect(run(1000)).toBe(true);
+});
+
+test('without WebGL 2 the still stays, with a line that says why', () => {
+  const asked = globalThis.document;
+  try {
+    for (const webgl of [true, false]) {
+      globalThis.document = { createElement: () => ({ getContext: () => (webgl ? {} : null) }) } as never;
+      globalThis.requestAnimationFrame = ((frame: (now: number) => void) => frames.push(frame)) as never;
+      frames = [];
+      const frame = { removed: false, remove: () => void (frame.removed = true) };
+      const needs = { hidden: true, textContent: '', dataset: { text: 'It needs WebGL 2.' } };
+      const parts: Record<string, unknown> = { iframe: frame, '.effect__still': { dataset: {} }, '.effect__needs': needs };
+      client.initStage({ dataset: { stage: 'wide' }, querySelector: (what: string) => parts[what] } as never);
+      expect([webgl, frame.removed, needs.hidden, needs.textContent, frames.length]).toEqual(webgl ? [true, false, true, '', 1] : [false, true, false, 'It needs WebGL 2.', 0]);
+    }
+  } finally {
+    globalThis.document = asked;
+  }
 });

@@ -7,7 +7,7 @@ import SiteFooter from '../../components/SiteFooter.astro';
 import { builtEffects } from '../../lib/effects';
 import { url } from '../../lib/site';
 
-// One route for the wall and the effects: a build without the demos (an older
+// One route for the wall and the effects: a build without the effects (an older
 // version's) has neither.
 export function getStaticPaths() {
   const effects = builtEffects();
@@ -24,7 +24,6 @@ const route = effect ? `effects/${effect.id}` : 'effects';
 
 <BaseLayout
   lang="en"
-  theme="dark"
   title={effect ? `${effect.name} · Effects` : 'Effects'}
   description={effect ? `${effect.description} Built with Native Shell, with its source.` : 'Motion and visual effects built with Native Shell, each running live with its source: gestures, springs and shaders in the screens apps ship.'}
   alternates={{ en: `/${route}`, 'zh-CN': effect ? undefined : '/zh-CN/effects' }}

@@ -16,7 +16,8 @@
 // alone: a release is built once, and again only when the site changes. The
 // latest's is also kept under the catalog's commit and a digest of the release
 // notes, since only it has App Stories and the notes, which change apart from
-// releases.
+// releases. The Effects pages are the latest's and main's: the latest's player
+// gets the effects built by that release's own command line.
 //
 //   bun scripts/play.js && bun scripts/versions.js     (`bun run build:versions`)
 //
@@ -26,7 +27,6 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { builtEffects, missingMedia } from '../src/lib/effects.ts';
 import { fetchAllReleases, releasesDigest } from '../src/lib/releases.js';
 import { builtFiles, pagesOf, supersededBy, writeRedirects } from './superseded.js';
 
@@ -35,6 +35,7 @@ const root = resolve(website, '..');
 const dist = join(website, 'dist');
 const cache = process.env.NSH_SITE_VERSION_CACHE ?? join(website, '.versions');
 const showcases = process.env.SHOWCASES_DIR ?? resolve(root, '..', 'nsh-showcases');
+const effects = process.env.EFFECTS_DIR ?? resolve(root, '..', 'nsh-effects');
 
 /** What a release takes from its tag; everything else is this checkout's. */
 const CONTENT = ['docs', 'elements', 'modules', 'zh-CN', 'demos'];
@@ -83,22 +84,6 @@ const versions = ['main', ...listed].map((id) => ({ id, label: id }));
 // A replaced patch stands for the one it redirects to.
 const only = process.env.NSH_SITE_VERSIONS?.split(',').filter(Boolean).map((id) => superseded.get(id) ?? id);
 
-// The Effects pages' stills and loops, which are not in the repository
-// (README "Effects"). They are published once, at the root, for the pages of
-// every version (`mediaHref`); the pages leave out a file that is not there,
-// so another set of files rebuilds them. A deployment has to have them all.
-const media = join(website, 'public', 'effects');
-const effectsMedia = existsSync(media) ? readdirSync(media).filter((file) => /\.(webp|mp4)$/.test(file)).sort() : [];
-const missing = missingMedia(builtEffects(website), website);
-if (missing.length > 0) {
-  const text = `${missing.length} files of the Effects pages are not in website/public/effects: ${missing.slice(0, 6).join(', ')}${missing.length > 6 ? ', …' : ''}`;
-  if (process.env.NSH_REQUIRE_EFFECTS_MEDIA) {
-    console.error(`[versions] ${text}`);
-    process.exit(1);
-  }
-  console.warn(`[versions] ${text}; their tiles show the names alone`);
-}
-
 // The site's own files (all but the content and what is built) and the
 // version menu: a change to them, or a new release, rebuilds every release's
 // pages (never its player).
@@ -107,7 +92,7 @@ const siteDigest = (() => {
     .split('\n')
     .filter((file) => file && !CONTENT.some((dir) => file.startsWith(`website/${dir}/`)))
     .sort();
-  const hash = createHash('sha256').update(JSON.stringify({ latest, versions, effectsMedia }));
+  const hash = createHash('sha256').update(JSON.stringify({ latest, versions }));
   for (const file of files) {
     const path = join(root, file);
     if (existsSync(path)) hash.update(file).update(readFileSync(path));
@@ -115,12 +100,15 @@ const siteDigest = (() => {
   return hash.digest('hex').slice(0, 16);
 })();
 
-// The catalog's commit: a merged app has to reach the root's App Stories.
-const catalog = spawnSync('git', ['-C', showcases, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout?.trim() ?? '';
-if (!catalog && process.env.NSH_REQUIRE_SHOWCASES) {
+// The catalogs' commits: a merged app or effect has to reach the root's pages.
+const commit = (dir) => spawnSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout?.trim() ?? '';
+const catalog = `${commit(showcases)}-${commit(effects)}`;
+if (!commit(showcases) && process.env.NSH_REQUIRE_SHOWCASES) {
   console.error(`[versions] no App Stories catalog commit at ${showcases}`);
   process.exit(1);
 }
+// Without the effects the site is published without their pages (`effects.ts`).
+if (!commit(effects)) console.warn(`[versions] no effects at ${effects}`);
 
 // The release notes: an edited note has to reach the root's page too.
 const notes = releasesDigest((await fetchAllReleases()).filter((item) => !item.draft));
@@ -146,9 +134,6 @@ process.on('exit', () => {
   rmSync(work, { recursive: true, force: true });
   spawnSync('git', ['-C', root, 'worktree', 'prune']);
 });
-
-/** Whether a built version has the Effects pages: its demos may be from before them. */
-const hasEffects = (out) => existsSync(join(out, 'effects', 'index.html'));
 
 /**
  * A copy of this checkout's site to build one version in, at
@@ -257,6 +242,47 @@ function publishedPlayer(tag, dir) {
   return true;
 }
 
+/** The tag's command line: the published one, else built here; null when neither works. It only builds the effects. */
+function releaseCli(tag) {
+  const dir = join(work, `cli-${tag}`);
+  mkdirSync(dir, { recursive: true });
+  const archive = `nsh-${process.platform === 'darwin' ? 'macos' : 'linux'}-${process.arch === 'arm64' ? 'arm64' : 'x86_64'}.tar.gz`;
+  const repo = process.env.GITHUB_REPOSITORY ?? 'longbridge/nsh';
+  const got = spawnSync('gh', ['release', 'download', tag, '-R', repo, '-p', archive, '-D', dir], { stdio: 'inherit' });
+  const works = (command, args, options) => spawnSync(command, args, { stdio: 'inherit', ...options }).status === 0;
+  if (got.status === 0 && works('tar', ['-xzf', join(dir, archive), '-C', dir])) return join(dir, 'nsh', 'bin', 'nsh');
+  const checkout = join(work, `checkout-cli-${tag}`);
+  if (!works('git', ['-C', root, 'worktree', 'add', '--detach', checkout, tag])) return null;
+  console.log(`[versions] building the command line of ${tag}`);
+  const target = join(dir, 'target');
+  const built = works(toolchainCargo(checkout), ['build', '--release', '-p', 'nsh-cli', '--target-dir', target], { cwd: checkout });
+  works('git', ['-C', root, 'worktree', 'remove', '--force', checkout]);
+  return built ? join(target, 'release', 'nsh') : null;
+}
+
+/**
+ * Builds the effects for the tag's player in `copy`, as `cargo xtask web` does
+ * for main's. One that does not build is left out of the pages. False when none
+ * could be tried: the version is built without them, and again by the next run.
+ */
+function takeEffects(copy, tag) {
+  const dir = join(effects, 'effects');
+  if (!existsSync(dir)) return true;
+  const nsh = releaseCli(tag);
+  if (!nsh) {
+    console.warn(`[versions] ${tag} is built without the effects: no command line of it`);
+    return false;
+  }
+  const out = join(work, 'effect');
+  for (const id of readdirSync(dir)) {
+    if (!existsSync(join(dir, id, 'App.tsx'))) continue;
+    const built = spawnSync(nsh, ['build', '--release', '-o', out, join(dir, id, 'App.tsx')], { encoding: 'utf8' });
+    if (built.status === 0) cpSync(join(out, 'bundle.js'), join(copy, 'public', 'play', 'demos', `fx-${id}.js`));
+    else console.warn(`[versions] left out the effect ${id}, which ${tag} does not build:\n${built.stderr || built.stdout || built.error}`);
+  }
+  return true;
+}
+
 function build(version, copy, out) {
   const base = version === latest ? '/' : `/versions/${version}/`;
   console.log(`[versions] building ${version} at ${base}`);
@@ -270,6 +296,7 @@ function build(version, copy, out) {
       PUBLIC_SITE_VERSIONS: JSON.stringify(versions),
       SITE_OUT_DIR: out,
       SHOWCASES_DIR: showcases,
+      EFFECTS_DIR: effects,
       // Each version builds in a copy of the site: they share one cache.
       NSH_SHOWCASES_WEBP_CACHE: join(cache, 'webp'),
     },
@@ -277,9 +304,6 @@ function build(version, copy, out) {
   if (version !== latest) {
     for (const dir of LATEST_ONLY) rmSync(join(out, dir), { recursive: true, force: true });
   }
-  // Its pages were built knowing which files there are; the root has them.
-  for (const file of effectsMedia) rmSync(join(out, 'effects', file), { force: true });
-  if (!hasEffects(out)) rmSync(join(out, 'effects'), { recursive: true, force: true });
   run('bunx', ['pagefind', '--site', out]);
 }
 
@@ -296,6 +320,7 @@ for (const version of order) {
     continue;
   }
   const copy = siteCopy(version);
+  let whole = true;
   if (version !== latest) rmSync(join(copy, 'translations'), { recursive: true, force: true });
   if (version === 'main') {
     const play = join(website, 'public', 'play');
@@ -303,6 +328,7 @@ for (const version of order) {
   } else {
     takeContent(copy, version);
     takePlayer(copy, releasePlayer(version));
+    if (version === latest) whole = takeEffects(copy, version);
     // An earlier release's Brand page shows the root's files (`Brand.astro`).
     // Main keeps its own: the repository's README links to them.
     if (version !== latest) rmSync(join(copy, 'public', 'brand'), { recursive: true, force: true });
@@ -319,14 +345,14 @@ for (const version of order) {
     for (const entry of readdirSync(join(cache, version))) {
       if (entry !== 'play') rmSync(join(cache, version, entry), { recursive: true, force: true });
     }
-    cpSync(out, cached, { recursive: true });
+    if (whole) cpSync(out, cached, { recursive: true });
   }
 }
 
 // The replaced patches, once what they lead to is built. Their pages are the
 // newest patch's (the site's own are the same in both) and any only their tag has.
 const translated = join(website, 'translations');
-const rootOnly = ['versions', ...LATEST_ONLY, ...(existsSync(translated) ? readdirSync(translated) : [])];
+const rootOnly = ['versions', ...LATEST_ONLY, 'effects', 'effects.md', 'zh-CN/effects', ...(existsSync(translated) ? readdirSync(translated) : [])];
 for (const [tag, newest] of superseded) {
   if (only && !only.includes(newest)) continue;
   const target = newest === latest ? dist : join(dist, 'versions', newest);
@@ -348,12 +374,4 @@ for (const [tag, newest] of superseded) {
       if (entry !== 'play') rmSync(join(cache, tag, entry), { recursive: true, force: true });
     }
   }
-}
-
-// Last, so that no version's cached build holds them, and only for a site
-// with an Effects page.
-const published = order.filter((version) => !only || only.includes(version)).map((version) => (version === latest ? dist : join(dist, 'versions', version)));
-if (effectsMedia.length > 0 && published.some(hasEffects)) {
-  mkdirSync(join(dist, 'effects'), { recursive: true });
-  for (const file of effectsMedia) cpSync(join(media, file), join(dist, 'effects', file));
 }
