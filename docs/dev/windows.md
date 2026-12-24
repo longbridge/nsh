@@ -725,6 +725,8 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   window never reaches these events.
 - **Accessibility** (UI Automation): an input's Text pattern uses RichEdit's
   displayed rows for point queries, visible ranges and bounding rectangles.
+  `ScrollIntoView` scrolls ranges into view (top- or bottom-aligned) without
+  changing focus or selection.
   Logical line navigation still follows paragraph breaks. Rectangles respect
   the input and its clipping ancestors, without testing other windows for
   occlusion. A secure field exposes no text. An editor's keyboard sink exposes
