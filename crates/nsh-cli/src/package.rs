@@ -3206,6 +3206,11 @@ fn package_linux(
     fs::create_dir_all(&resources)?;
     fs::copy(&runner, dir.join(executable))
         .with_context(|| format!("copy {}", runner.display()))?;
+    let mut exe = fs::read(dir.join(executable))?;
+    if crate::elf::weaken_optional_versions(&mut exe) {
+        // Written over the copy, which keeps its mode.
+        fs::write(dir.join(executable), exe)?;
+    }
     if runner.starts_with(options.out) {
         let _ = fs::remove_file(&runner);
     }

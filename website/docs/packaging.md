@@ -898,10 +898,11 @@ Writes `.nsh/out/<name>_<version>_<arch>.deb` (Debian, Ubuntu) or `.nsh/out/<nam
 openSUSE), besides the directory and archive, with no other tool installed. `<name>` is the app's name in lower case;
 a pre-release version (`1.2.0-beta.1`) becomes `1.2.0~beta.1`, which both package managers sort before `1.2.0`. The
 package installs the app in `/usr/lib/<id>`, links its executable from `/usr/bin`, and installs the desktop entry, the
-256×256 icon and AppStream metainfo under `/usr/share`. It depends on GTK 4 (`libgtk-4-1`; `gtk4`), and on WebKitGTK
-6.0 (`libwebkitgtk-6.0-4`; `webkitgtk6.0`) when the app may make a web view or its `nsh.json` grants them
-([`webview`](./sandbox-and-capabilities.md#webview)); the package manager installs both with it. For a TSX app whose
-first web view may come later, in an [update over the air](./ota-updates.md), name `"webview"` in
+256×256 icon and AppStream metainfo under `/usr/share`. It depends on GTK 4.14 or later (`libgtk-4-1`; `gtk4`), on the
+glibc the runner needs (`libc6`; `glibc`), and on WebKitGTK 6.0 (`libwebkitgtk-6.0-4`; `webkitgtk6.0`) when the app
+may make a web view or its `nsh.json` grants them ([`webview`](./sandbox-and-capabilities.md#webview)); the package
+manager installs both with it. For a TSX app whose first web view may come later, in an [update over the
+air](./ota-updates.md), name `"webview"` in
 [`nsh.json`'s `features`](./project-structure.md#nshjson) if it declares no capabilities:
 
 ```sh
