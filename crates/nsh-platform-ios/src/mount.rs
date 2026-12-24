@@ -2776,8 +2776,7 @@ impl Mounter {
                 input.select(start, end)
             }
             (Command::InsertText(text), Native::Input(input)) => input.insert_text(&text),
-            // The caret stays where the focus before it put it.
-            (Command::SetSelectionAt(_), _) => {}
+            (Command::SetSelectionAt(at), Native::Input(input)) => input.place_caret(at),
             (Command::OpenEditMenu { bounds, actions }, Native::Input(input)) => {
                 let view = input.editor_view();
                 let rect = CGRect::new(
