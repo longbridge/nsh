@@ -22,7 +22,7 @@ use nsh_platform_apple::{
         TruncationGrowthCache, background_key, clamped_last_line, cuts_before_paragraph,
         decoration_key, ellipsis_key, ellipsis_reaching_past, ellipsis_token, ends_paragraph,
         fixed_line_tops, flush_factor, is_near_natural_line_height, line_ends_paragraph,
-        line_underlines, measure_last_line_deficit, placed_line_ascent, reaches_past,
+        line_metrics, line_underlines, measure_last_line_deficit, placed_line_ascent, reaches_past,
         run_visual_span, segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key,
         stroke_decoration, stroke_underline, styled_face, trimmed_line_width,
         truncated_line_growth, underline_key,
@@ -2148,6 +2148,9 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
     if prepared.max_lines > 0 {
         lines.truncate(prepared.max_lines as usize);
     }
+    // The metrics CoreText placed the last line by, and how far its ellipsis
+    // moved it down: the cut line that takes its place has its fonts' own.
+    let mut placed_by = None;
     // Text left over (cut by `numberOfLines` or the box): ellipsize the
     // last line.
     if let Some(last) = lines.last_mut() {
@@ -2171,6 +2174,7 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
             };
             let start = paragraph_start_x(&truncated, paragraph, rtl);
             last.origin.x = cut_line_x(flushed, line_width, start, width, rtl);
+            let mut moved = 0.0;
             // As `measure` grew the box for it: below the line above.
             if prepared.ellipsize != EllipsizeMode::Clip {
                 let cache = prepared.uniform_style.then_some(&mut typesetting.growth);
@@ -2185,7 +2189,9 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
                     )
                 };
                 last.origin.y -= up;
+                moved = up;
             }
+            placed_by = Some((line_metrics(&last.line), moved));
             last.line = truncated;
             last.hit_end = prepared.length;
             last.break_len = 0;
@@ -2196,55 +2202,57 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
     // move such a line down to the strut's baseline; a taller span or
     // attachment already reaches at least that far and is left as laid out.
     if let Some(strut_up) = prepared.strut_up {
-        let align_line = |line: &mut LaidLine, (ascent, descent, leading), line_top| {
+        let count = lines.len();
+        // Line `i`'s metrics as CoreText placed it, its move since, and
+        // the metrics it has now.
+        let placed = |i: usize, line: &LaidLine| {
+            let now = line_metrics(&line.line);
+            match placed_by {
+                Some((by, moved)) if i + 1 == count => (by, moved, now),
+                _ => (now, 0.0, now),
+            }
+        };
+        let align_line = |line: &mut LaidLine, (metrics, moved, now), line_top| {
+            let (ascent, descent, leading) = now;
             let unexpanded = ascent + descent + leading < prepared.line_height - 0.01;
-            let placed_ascent = placed_line_ascent(
-                ascent,
-                descent,
-                leading,
-                line_top,
-                line.origin.y,
-                prepared.line_height,
-            );
-            let truncated = line.hit_end > line.range.location + line.range.length;
-            if placed_ascent < strut_up
-                && !truncated
-                && !reaches_past_strut(&line.line, prepared.strut_size)
-            {
+            let (ascent, descent, leading) = metrics;
+            let placed_ascent = moved
+                + placed_line_ascent(
+                    ascent,
+                    descent,
+                    leading,
+                    line_top,
+                    line.origin.y + moved,
+                    prepared.line_height,
+                );
+            if placed_ascent < strut_up && !reaches_past_strut(&line.line, prepared.strut_size) {
                 line.origin.y -= strut_up - placed_ascent;
                 line.strut_ascent = Some(strut_up);
             } else if unexpanded {
                 // CoreText took its natural-line-height fast path and left
-                // `typographic_bounds` unexpanded; record the placed ascent so
-                // `lines()` and `LineBox::of()` still report a full-height box.
+                // `typographic_bounds` unexpanded (as a cut line's are);
+                // record the placed ascent so that the boxes of `lines()`
+                // still have the full height.
                 line.strut_ascent = Some(placed_ascent);
             }
         };
         if prepared.max_line_height <= prepared.line_height + 1e-4 {
             for (i, line) in lines.iter_mut().enumerate() {
-                let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
-                // SAFETY: a valid line and out pointers.
-                unsafe {
-                    line.line
-                        .typographic_bounds(&mut ascent, &mut descent, &mut leading)
-                };
                 let line_top = height - i as CGFloat * prepared.line_height;
-                align_line(line, (ascent, descent, leading), line_top);
+                align_line(line, placed(i, line), line_top);
             }
         } else {
-            let origins_y: Vec<CGFloat> = lines.iter().map(|l| l.origin.y).collect();
-            let bounds: Vec<(CGFloat, CGFloat, CGFloat)> = lines
+            let placed: Vec<_> = lines
                 .iter()
-                .map(|l| {
-                    let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
-                    // SAFETY: a valid line and out pointers.
-                    unsafe {
-                        l.line
-                            .typographic_bounds(&mut ascent, &mut descent, &mut leading)
-                    };
-                    (ascent, descent, leading)
-                })
+                .enumerate()
+                .map(|(i, l)| placed(i, l))
                 .collect();
+            let origins_y: Vec<CGFloat> = lines
+                .iter()
+                .zip(&placed)
+                .map(|(l, (_, moved, _))| l.origin.y + moved)
+                .collect();
+            let bounds: Vec<_> = placed.iter().map(|&(metrics, ..)| metrics).collect();
             let line_tops = fixed_line_tops(
                 height,
                 prepared.line_height,
@@ -2252,8 +2260,8 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
                 &origins_y,
                 &bounds,
             );
-            for ((line, &b), line_top) in lines.iter_mut().zip(&bounds).zip(line_tops) {
-                align_line(line, b, line_top);
+            for ((line, &by), line_top) in lines.iter_mut().zip(&placed).zip(line_tops) {
+                align_line(line, by, line_top);
             }
         }
     }
@@ -7060,6 +7068,48 @@ mod first_baseline {
         );
         let (large, _) = baseline(24.0);
         assert!(large > small * 1.5, "{small} {large}");
+    }
+
+    /// A line cut with an ellipsis sits on the baseline of one that fits:
+    /// texts of one style side by side stay level when one is cut.
+    #[test]
+    fn a_cut_line_keeps_the_baseline_of_one_that_fits() {
+        let engine = CoreTextEngine::default();
+        let mut moved = Vec::new();
+        for size in 10..=20 {
+            for extra in [2.0, 3.0, 4.0, 5.5, 6.0, 8.0, 10.0] {
+                for (fits, long) in [
+                    ("Hxg", "Hxg the subject contains an invoice number"),
+                    ("H中文", "H主题包含发票并且发件人在合作伙伴名单里面"),
+                ] {
+                    let baseline = |content: &str| {
+                        let style = ResolvedTextStyle {
+                            font_size: Points(size as f32),
+                            line_height: Points(size as f32 + extra),
+                            ..Default::default()
+                        };
+                        let mut text = AttributedText {
+                            paragraph_strut: Some(style),
+                            max_lines: 1,
+                            ellipsize: nsh_core::EllipsizeMode::Tail,
+                            ..Default::default()
+                        };
+                        text.push(content, style);
+                        let prepared = engine.prepare(&text);
+                        let measured = engine.measure(&prepared, Some(Points(120.0)));
+                        let layout = engine.layout(&prepared, measured);
+                        let core = layout.downcast::<CoreTextLayout>().expect("layout");
+                        assert_eq!(core.lines.len(), 1);
+                        core.height - core.lines[0].origin.y
+                    };
+                    let (fits_at, cut_at) = (baseline(fits), baseline(long));
+                    if (fits_at - cut_at).abs() > 0.01 {
+                        moved.push(format!("{size}/+{extra} {fits}: {fits_at} -> {cut_at}"));
+                    }
+                }
+            }
+        }
+        assert!(moved.is_empty(), "{moved:#?}");
     }
 
     /// The paragraph's fixed line height is the root strut's, not whatever
