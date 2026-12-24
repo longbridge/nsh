@@ -102,7 +102,8 @@ module:
   Components are called untracked with a props object whose changing props are getters; spreads go through `merge`.
   A spread that changes by the same rule (`{...props()}`, `{...p.inner}`) is passed as a function, alone too, which
   `merge` reads through on every access (its keys too) and a host element's `spread` calls in its effect, as Solid's
-  `mergeProps` does; a name or a literal is passed as it is.
+  `mergeProps` does; a name or a literal is passed as it is. That effect follows every prop of the spread but an
+  element (`tooltip`, `dragPreview`), which gets a binding of its own (`docs/dev/elements.md`).
   `ref={…}` sets a signal, calls a function or assigns a `let` variable or field; anything else is an error saying
   what to write.
 - **Static subtrees**: a view or text whose props are literals (strings, numbers, booleans, `null`, and arrays and
@@ -145,6 +146,8 @@ module:
   handler, touches to the responder system (`touch.rs`).
 - Dynamic children are reconciled natively: a node that comes again is moved, never remade, and a change in one
   `<If>`, `<Each>` or expression among siblings re-runs only that part (an input beside it keeps its text and focus).
+  Each function among them gets a memo (`memoize_items`; `memoize` in the browser's `dom.js`), those in nested arrays
+  too: components beside each other that return fragments share one insert, whose effect reads the memos of them all.
 - `each` keys rows (`key(item, index)`, the index for `key="index"`, else the item; objects by identity, primitives by
   value) and updates the item and index of kept rows (rows get accessors: `item()`, `index()`); each row has its own
   owner, and a function the row renders (an `<If>` whose branch is an expression, each one in a fragment) gets a memo

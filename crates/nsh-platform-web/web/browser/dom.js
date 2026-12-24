@@ -1,9 +1,15 @@
 // The JSX facade delegates node ownership, value reconciliation, prop
 // decoding and layout operations to Rust.
 const PLATFORM_PROPS = new Set(["ios", "android", "macos", "windows", "desktop", "web"]);
-// The element props a function may give (a development bundle's component
-// is its hot proxy's memo): followed as bound props.
-const FOLLOWED = new Set(["tooltip", "dragPreview"]);
+// The props whose value is an element (`ELEMENT_PROPS` in nsh-js' `dom.rs`).
+// A function may give one (a development bundle's component is its hot
+// proxy's memo): followed as a bound prop. Reading one builds the element
+// (`tooltip={<Tooltip>…</Tooltip>}` is a getter in a props object), so what
+// reads a whole props object in one effect (a component's props, a list's, a
+// spread) leaves these to effects of their own (`bindElement`): read with
+// the others, the element would be built again each time any of them
+// changed, and a `Tooltip` on screen would go with the one replaced.
+export const FOLLOWED = new Set(["tooltip", "dragPreview"]);
 
 export function createDom(invoke, values, reactive, live, wake) {
   const handlers = new WeakMap(), owners = new WeakMap(), heldProps = new WeakMap(), platformKeys = new WeakMap();
@@ -83,6 +89,12 @@ export function createDom(invoke, values, reactive, live, wake) {
     wake();
     return result;
   };
+  const inputs = new WeakSet();
+  const element = tag => {
+    const node = call(300, [tag]);
+    if (tag === "input") inputs.add(node);
+    return node;
+  };
   const ref = (target, node, name) => {
     if (values.signals.has(target)) { target.set(node); return true; }
     if (values.memos.has(target)) throw new TypeError("a ref cannot be a memo, which is read-only");
@@ -90,7 +102,9 @@ export function createDom(invoke, values, reactive, live, wake) {
     if (typeof name === "string") throw new TypeError(`ref={${name}}: binding cannot be assigned and is neither a signal nor a function`);
     return false;
   };
-  const prop = (node, name, value) => {
+  // `bound`: the running effect sets it alone, and sets it again when what
+  // it reads changes.
+  const prop = (node, name, value, bound = false) => {
     if (name === "children") return;
     // A write of a name a platform prop set: the platform prop sets it
     // again even when unchanged (`platformProps` marks its own writes fresh).
@@ -113,7 +127,9 @@ export function createDom(invoke, values, reactive, live, wake) {
     // The browser keeps its own selection menu.
     if (name === "contextMenu") return;
     if (PLATFORM_PROPS.has(name)) { platformProps(node, name, value); return; }
-    call(303, [node, name, value]);
+    // Rust sets an input's bound text again after a write that changes
+    // nothing, for which no effect runs (`Dom::edited` in `dom.rs`).
+    call(303, bound && name === "value" ? [node, name, value, true] : [node, name, value]);
     hold(node, name, value);
   };
   const hold = (node, name, value) => {
@@ -197,7 +213,7 @@ export function createDom(invoke, values, reactive, live, wake) {
     if (values.nodeIds.has(child)) call(302, [parent, child, null]);
     else insert(parent, child);
   };
-  const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read()));
+  const bindProp = (node, name, read) => reactive.renderEffect(() => prop(node, name, read(), true));
   // A static subtree the compiler packed, `[tag, props, ...children]` (a
   // child a nested array or raw text), made node by node as `element`,
   // `prop`, `text` and `append` make it: QuickJS' renderer sends each
@@ -244,14 +260,14 @@ export function createDom(invoke, values, reactive, live, wake) {
   // The object a spread's source gives: itself, or what a function (a spread
   // that changes, `{...props()}`) returns. What is no object (`{...undefined}`,
   // `{...(on && props)}`) gives none.
-  const given = source => {
-    const value = typeof source === "function" ? source() : source;
-    return typeof value === "object" && value !== null ? value : undefined;
-  };
+  const object = value => typeof value === "object" && value !== null ? value : undefined;
+  const given = source => object(typeof source === "function" ? source() : source);
+  // The same for merged props, which call a function for each prop that is read.
+  const givenOne = source => object(typeof source === "function" ? reactive.sharedReads(source) : source);
   // The source whose `name` the merged props have: the last that has one.
   const sourceOf = (sources, name) => {
     for (let i = sources.length - 1; i >= 0; i--) {
-      const source = given(sources[i]);
+      const source = givenOne(sources[i]);
       if (source !== undefined && name in source) return source;
     }
   };
@@ -266,7 +282,7 @@ export function createDom(invoke, values, reactive, live, wake) {
       // `"children" in props` (components with a children slot) asks the
       // sources, not the target.
       has: (_, name) => sourceOf(sources, name) !== undefined,
-      ownKeys: () => [...new Set(sources.flatMap(source => Reflect.ownKeys(given(source) ?? {})))],
+      ownKeys: () => [...new Set(sources.flatMap(source => Reflect.ownKeys(givenOne(source) ?? {})))],
       getOwnPropertyDescriptor(_, name) {
         const source = sourceOf(sources, name);
         const property = source && Object.getOwnPropertyDescriptor(source, name);
@@ -284,18 +300,42 @@ export function createDom(invoke, values, reactive, live, wake) {
     });
     return props;
   };
+  // Has element prop `name` of `node` follow `props`' in an effect of its own,
+  // which owns the element it reads: once (`bound` has the names the calling
+  // effect did so for), the first time `props` have it (they may gain it
+  // later: `{...props()}`). The new effect is the view's owner's, not the
+  // calling one's: that one runs again for the other props, which must leave
+  // the element as it is.
+  const bindElement = (bound, node, name, props, read = () => props[name]) => {
+    if (bound.has(name) || !(name in props)) return;
+    bound.add(name);
+    reactive.runWithOwner(owners.get(node), () => bindProp(node, name, read));
+  };
   // A function's props are read in the effect, which follows what it reads.
   // `skip` has as keys the attributes written after the spread (the compiler
   // passes them), which win over it: they are left out, or a run after theirs
   // would set the spread's values over them.
   const spread = (node, source, skip = {}) => {
     let keys = [];
+    const bound = new Set();
+    // An element is left to an effect of its own. Not one a function gives as
+    // a plain value: that is of this call of it, as the handlers beside it
+    // are, and the effect would call it again.
+    const apart = (props, key) => FOLLOWED.has(key) && (typeof source !== "function" || bound.has(key) || Object.getOwnPropertyDescriptor(props, key)?.get !== undefined);
     reactive.renderEffect(() => {
       const props = given(source) ?? {};
       const next = Object.keys(props).filter(key => !Object.hasOwn(skip, key));
-      for (const key of keys) if (!next.includes(key)) prop(node, key, undefined);
-      // `children` builds the content, which the element's own children render.
-      for (const key of next) if (key !== "children") prop(node, key, props[key]);
+      // The effect of an element that is gone reads that it is.
+      for (const key of keys) if (!next.includes(key) && !bound.has(key)) prop(node, key, undefined);
+      for (const key of next) {
+        // `children` builds the content, which the element's own children render.
+        if (key === "children") continue;
+        // An input's text is followed by itself: set with the other props, it
+        // would go over what the user types whenever one of them changed.
+        if (key === "value" && inputs.has(node)) bindProp(node, key, () => props[key]);
+        else if (apart(props, key)) bindElement(bound, node, key, props, () => given(source)?.[key]);
+        else prop(node, key, props[key]);
+      }
       keys = next;
     });
   };
@@ -316,7 +356,9 @@ export function createDom(invoke, values, reactive, live, wake) {
       if (typeof value === "function") events.set(name, value); else events.delete(name);
       call(309, [node, name, typeof value === "function"]);
     },
-    rt: { element: tag => call(300, [tag]), text: value => call(301, [String(value)]),
+    takesElement: name => FOLLOWED.has(name),
+    bindElement,
+    rt: { element, text: value => call(301, [String(value)]),
       prop, bindProp, insert, append, component, cond, each, merge, spread,
       metaUrl: path => new URL(path, base ?? document.baseURI).href,
       ref, template, clone,

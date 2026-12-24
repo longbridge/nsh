@@ -591,6 +591,8 @@ editor()
 - **Width.** The gutter fits the widest text it has shown, and at least two digits, in the editor's font. It gets wider
   when a wider text scrolls into view, and stays that wide when the text scrolls away. It gets narrower only when the
   texts, the function or the number of lines change.
+- **First texts.** A Rust function's texts are there from the first frame. A TSX function's come just after the editor
+  first shows, so the gutter can widen once then and move the text to the right.
 - **Errors.** If a TSX function throws for a line, that line shows no text. The first error is logged.
 - **Wrapped lines.** Only the first row of a wrapped line shows its text.
 

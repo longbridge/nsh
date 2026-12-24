@@ -33,15 +33,14 @@ pub(crate) fn start_with(
     config: Option<&str>,
 ) -> (Engine, Receiver<MountBatch>) {
     let (tx, rx) = crossbeam_channel::unbounded();
-    (
-        Engine::start(
-            app_config(app, environment, capabilities, config),
-            || ApproxTextEngine,
-            ChannelSink(tx),
-        )
-        .unwrap(),
-        rx,
+    let engine = Engine::start(
+        app_config(app, environment, capabilities, config),
+        || ApproxTextEngine,
+        ChannelSink(tx),
     )
+    .unwrap();
+    crate::wait_until(|| !rx.is_empty());
+    (engine, rx)
 }
 
 /// The engine's configuration of [`start_with`]'s app.

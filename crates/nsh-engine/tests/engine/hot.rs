@@ -200,6 +200,7 @@ fn edits_replace_modules_and_keep_unrelated_state() {
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let control = engine.control();
     let mut screen = Screen::default();
     drain(&rx, &mut screen);
@@ -365,6 +366,7 @@ fn entry_edits_keep_navigation_and_state() {
             ChannelSink(tx, failed_tx, errors_tx),
         )
         .unwrap();
+        crate::wait_until(|| !rx.is_empty());
         let control = engine.control();
         let mut screen = Screen::default();
         drain(&rx, &mut screen);
@@ -513,6 +515,7 @@ fn nested_hot_components_render_the_stacks_screen() {
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let mut kinds = std::collections::HashMap::new();
     let mut parents = std::collections::HashMap::new();
     let mut screen = Screen::default();
@@ -639,6 +642,7 @@ fn modules_awaiting_at_the_top_level_start_and_update() {
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let control = engine.control();
     let mut screen = Screen::default();
     drain(&rx, &mut screen);
@@ -748,6 +752,8 @@ fn start_hot(
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    // A bundle that fails reports it and may mount nothing.
+    crate::wait_until(|| !rx.is_empty() || !errors.is_empty());
     let mut screen = Screen::default();
     drain(&rx, &mut screen);
     let _ = std::fs::remove_dir_all(&dir);
@@ -775,4 +781,130 @@ fn a_failing_import_in_a_cycle_reports_its_failure() {
     assert!(screen.texts().is_empty(), "{:?}", screen.texts());
     let error = errors.try_recv().expect("the failure is reported");
     assert!(error.contains("store failed"), "{error}");
+}
+
+/// The windows an app's entry declares: the first and another.
+const WINDOWS: &str = r#"<>
+    <Window id="main"><View><Text>one</Text></View></Window>
+    <Window id="aside" title="Aside"><Text>aside</Text></Window>
+  </>"#;
+
+/// What a window opens with.
+#[derive(Debug, PartialEq)]
+struct Opened {
+    id: String,
+    title: Option<String>,
+    title_bar: Option<nsh_core::desktop::TitleBarStyle>,
+    size: Option<Size<nsh_core::Points>>,
+}
+
+/// The windows `batches` open.
+fn opened(batches: &[MountBatch]) -> Vec<Opened> {
+    batches
+        .iter()
+        .flat_map(|batch| &batch.items)
+        .filter_map(|item| match item {
+            MountItem::Command {
+                command: nsh_core::Command::Desktop(command),
+                ..
+            } => match &**command {
+                nsh_core::desktop::DesktopCommand::OpenWindow(open) => {
+                    let options = &open.options;
+                    Some(Opened {
+                        id: options.id.clone(),
+                        title: options.attributes.title.clone(),
+                        title_bar: options.attributes.title_bar.as_ref().map(|bar| bar.style),
+                        size: options.default_size,
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// An update that runs the entry again opens its windows anew: the first
+/// one still has `nsh.json`'s `"window"` defaults, the others open as they
+/// ask (nsh#7620).
+#[test]
+fn entry_edits_keep_the_first_windows_launch_defaults() {
+    use nsh_core::{
+        desktop::TitleBarStyle,
+        platform::{Idiom, Os},
+    };
+    // The first renders its component again in place, the second undoes the
+    // earlier `mount` and mounts anew.
+    for (n, mount) in [
+        format!("function App() {{ return {WINDOWS}; }}\nmount(App);"),
+        format!("mount(() => {WINDOWS});"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let app = format!(
+            "import {{ mount, Text, View }} from \"nsh\";\nimport {{ Window }} from \"nsh/desktop\";\n{mount}\n"
+        );
+        let dir = std::env::temp_dir().join(format!("nsh-hot-windows-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("App.tsx"), &app).unwrap();
+        let mut bundle =
+            nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
+        let (code, map) = bundle.script();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (failed_tx, _failed) = crossbeam_channel::unbounded();
+        let (errors_tx, errors) = crossbeam_channel::unbounded();
+        let mut config = EngineConfig {
+            viewport: Size::new(px(720.0), px(540.0)),
+            ..EngineConfig::new(nsh_engine::App::Js(
+                Bundle::source(code)
+                    .with_source_map(map.unwrap())
+                    .with_main_window(Some(
+                        r#"{"title":"Notes","defaultSize":{"width":900,"height":600},"titleBar":{"style":"hidden","height":44}}"#,
+                    )),
+            ))
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let engine = Engine::start(
+            config,
+            || ApproxTextEngine,
+            ChannelSink(tx, failed_tx, errors_tx),
+        )
+        .unwrap();
+        crate::wait_until(|| !rx.is_empty());
+        let batches = || {
+            let mut batches = Vec::new();
+            while let Ok(batch) = rx.recv_timeout(Duration::from_millis(300)) {
+                batches.push(batch);
+            }
+            batches
+        };
+        let expected = [
+            Opened {
+                id: "main".into(),
+                title: Some("Notes".into()),
+                title_bar: Some(TitleBarStyle::Hidden),
+                size: Some(Size::new(px(900.0), px(600.0))),
+            },
+            Opened {
+                id: "aside".into(),
+                title: Some("Aside".into()),
+                title_bar: Some(TitleBarStyle::Default),
+                size: None,
+            },
+        ];
+        assert_eq!(opened(&batches()), expected, "{mount}");
+        // Twice: the window that replaced the first is replaced in turn.
+        for (edit, text) in [(1, "two"), (2, "three")] {
+            std::fs::write(dir.join("App.tsx"), app.replace("one", text)).unwrap();
+            engine
+                .control()
+                .hot_update(update(&dir, &mut bundle, edit).unwrap());
+            assert_eq!(opened(&batches()), expected, "{mount} update {edit}");
+        }
+        assert_eq!(errors.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

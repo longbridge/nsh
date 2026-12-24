@@ -1168,6 +1168,141 @@ fn find_next_and_previous_step_through_zero_length_regex_matches() {
     }
 }
 
+#[component]
+fn ScopedSearchLimitHarness() -> impl IntoElement {
+    let lines = 12_000u32;
+    let source = "x\n".repeat(lines as usize);
+    let expected = format!("{}{}", "x\n".repeat(11_000), "y\n".repeat(1_000));
+    let selections = signal(String::from("0:0"));
+    let matches = signal(String::from("-"));
+    let replaced = signal(String::from("-"));
+    let verified = signal(String::from("-"));
+    let search = signal(None::<EditorSearch>);
+    let ed = component_ref::<Editor>();
+    let api = move |f: &dyn Fn(&EditorApi)| {
+        if let Some(api) = ed.api::<EditorApi>() {
+            f(&api);
+        }
+    };
+    let button = move |id: &str, f: Box<dyn Fn(&EditorApi)>| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || api(&*f))
+    };
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                editor()
+                    .default_value(source)
+                    .search(move || search.get())
+                    .on_selection_change(move |all: &Vec<EditorSelection>| {
+                        selections.set(selections_text(all));
+                    })
+                    .on_search_change(move |r: &EditorSearchResult| {
+                        let current = r.current.map_or("-".to_string(), |c| c.to_string());
+                        matches.set(format!("{} {current}", r.count));
+                    })
+                    .component_ref(&ed)
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Sel {}", selections.get())))
+        .child(text(move || format!("Matches {}", matches.get())))
+        .child(text(move || format!("Replaced {}", replaced.get())))
+        .child(text(move || format!("Verified {}", verified.get())))
+        .child(
+            view()
+                .flex_row()
+                .child(
+                    view()
+                        .test_id("search-all")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || search.set(Some(EditorSearch::new("x")))),
+                )
+                .child(button(
+                    "select-last-1000",
+                    Box::new(move |a| {
+                        a.set_selections(vec![EditorSelection::new(
+                            EditorPosition::new(11_000, 0),
+                            EditorPosition::new(lines, 0),
+                        )]);
+                    }),
+                ))
+                .child(
+                    view()
+                        .test_id("search-selection")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            let mut s = EditorSearch::new("x");
+                            s.in_selection = true;
+                            search.set(Some(s));
+                        }),
+                )
+                .child(button(
+                    "find-next",
+                    Box::new(|a| a.run(EditorCommand::FindNext)),
+                ))
+                .child(button(
+                    "find-prev",
+                    Box::new(|a| a.run(EditorCommand::FindPrevious)),
+                ))
+                .child(button(
+                    "replace-all",
+                    Box::new(move |a| {
+                        let count = a.replace_all("y".into()).count;
+                        replaced.set(count.to_string());
+                        verified.set(if a.value() == expected { "ok" } else { "bad" }.into());
+                    }),
+                )),
+        )
+}
+
+#[test]
+fn search_in_selection_applies_match_limit_inside_the_selection() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ScopedSearchLimitHarness>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Matches 0 -").unwrap();
+
+    // Unscoped search still stops at the 10,000-match cap.
+    app.press("id:search-all").unwrap();
+    see(&mut app, "Matches 10000 -");
+
+    // Selecting only the last 1,000 lines counts, finds, wraps, and replaces
+    // all 1,000 matches while leaving lines outside the selection unchanged.
+    app.press("id:select-last-1000").unwrap();
+    see(&mut app, "Sel 11000:0-12000:0");
+    app.press("id:search-selection").unwrap();
+    see(&mut app, "Matches 1000 -");
+
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Matches 1000 0");
+    see(&mut app, "Sel 11000:0-11000:1");
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Matches 1000 1");
+    see(&mut app, "Sel 11001:0-11001:1");
+
+    app.press("id:find-prev").unwrap();
+    see(&mut app, "Matches 1000 0");
+    see(&mut app, "Sel 11000:0-11000:1");
+    app.press("id:find-prev").unwrap();
+    see(&mut app, "Matches 1000 999");
+    see(&mut app, "Sel 11999:0-11999:1");
+
+    app.press("id:replace-all").unwrap();
+    see(&mut app, "Replaced 1000");
+    see(&mut app, "Verified ok");
+    see(&mut app, "Matches 0 -");
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct ReplaceProps {
     text: String,
@@ -2412,6 +2547,28 @@ fn a_press_under_the_text_of_a_min_rows_editor_focuses_it() {
         .unwrap();
     see(&mut app, "Focused 1");
     see(&mut app, "Sel 0:5");
+}
+
+/// A press elsewhere ends what an input method composes where it was typed,
+/// as in a native text field, then puts the caret at the press.
+#[test]
+fn a_press_elsewhere_commits_the_composition_where_it_was_typed() {
+    let mut app = start(props("alpha\ngamma"));
+    app.press_at("text:gamma", point(px(500.0), px(5.0)))
+        .unwrap();
+    see(&mut app, "Sel 1:5");
+    app.compose("id:editor", "ni").unwrap();
+    see(&mut app, &value("alpha\ngamma"));
+    app.press_at("text:alpha", point(px(1.0), px(5.0))).unwrap();
+    see(&mut app, &value("alpha\ngammani"));
+    see(&mut app, "Sel 0:0");
+    app.compose("id:editor", "h").unwrap();
+    // In the line composed in, past what is composed.
+    app.wait(Duration::from_secs(1)).unwrap();
+    app.press_at("text:halpha", point(px(500.0), px(5.0)))
+        .unwrap();
+    see(&mut app, &value("halpha\ngammani"));
+    see(&mut app, "Sel 0:6");
 }
 
 /// A text color as a Rust app types it (`StyleRefinement`), not as

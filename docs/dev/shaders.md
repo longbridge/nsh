@@ -258,7 +258,9 @@ clipped by its ancestors that clip, with its shadow, meets the box and `overflow
 and after it), or a shader's frame showed there; one with the pixels of the last is not given to the shader again
 (`picture_hash`). A view that comes back into sight takes the pictures that fell due while it was out of it (`shown`).
 What pictures cost on the main thread is in [macos.md](macos.md) "Shader pictures". `renderInContext:` draws no video or
-web page, nor backdrop blur or glass. The pictures of views AppKit has just shown again (navigation hides the screens
+web page, nor backdrop blur or glass. Every picture is drawn through
+`nsh_platform_apple::layer_picture`, which leaves out the layers that would erase the rest of it (tinted glass has
+one). The pictures of views AppKit has just shown again (navigation hides the screens
 under the top one) wait for the next display frame: until AppKit displays the window their layers are out of the tree,
 where they draw y up.
 
@@ -272,7 +274,8 @@ its program reads (`reads_children`: a screen effect that never calls `sample_co
 when a view in it changes; one already due takes no `isDescendantOfView` look at the view that changed); a transition
 pictures its children (or its running frame) as its `from` when it starts and takes `to` again as its children change.
 Each picture draws into a bitmap context it keeps (`Canvas`), made again only when its size changes.
-`renderInContext:` draws no video or web page, nor backdrop blur or glass. A shader view
+`renderInContext:` draws no video or web page, nor backdrop blur or glass; as on macOS, `layer_picture` leaves out the
+layers that would erase the rest of the picture. A shader view
 outside any window keeps its pictures due and takes them once a page shows again or the surface moves to a window
 (`Shaders::revisit`). The app usually releases a page or a dialog it removes in the same batch: the mounter keeps the
 page's shader and animation and the picture of what showed from the removal on (`Mounter::remove_hosted`), and a
@@ -298,14 +301,15 @@ are `Restrict`, so out-of-range indices read in range as they do under wgpu. `ns
 encodes the layer for `nsh.js`'s `op_sh` as JSON: the program's key (its hash), both shaders, the block names, the
 words, the slots as `[word, kind]`, `animated`, `paused` and the optional `frameRate` of a fill.
 
-`nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on an `OffscreenCanvas` where there is
-one), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
+`nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on a `<canvas>` outside the
+document: Firefox copies an `OffscreenCanvas` through main memory), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
 corner of the shared canvas at its size times the device pixel ratio and zoom (at most 4096 a side), and the picture
 is copied on the GPU into the view's own `<canvas class="nsh-shader">` (`drawImage` of that corner), which is inserted
 first among the view's children and inherits its `border-radius`. The shared canvas fits the largest view that draws
 (`sharedCanvas`): setting a canvas's size reallocates its drawing buffer, and a canvas resized to each view in turn
 (a screen effect drawn among small shaders: twice a frame) costs more than the frames. It shrinks to the views that
-drew once they have needed less for a second (`fitSharedCanvas`). `shaderFrame` draws the
+drew once they have needed less for a second (`fitSharedCanvas`). A picture a shader samples is painted into a canvas
+and uploaded to a texture; once it has not changed for a second only the texture stays (`dropStillPictures`). `shaderFrame` draws the
 views that are connected, in sight (an `IntersectionObserver`) and dirty or running, once per animation frame. It
 shares one `requestAnimationFrame` callback with the engine (`runFrame`): the player's own motions step first (an
 animated scroll, a zoom, a pull, a pan's momentum: `askStep`, never a callback of their own), then the engine's
@@ -315,6 +319,10 @@ outside that frame waits for the next one. Animated values arrive as `op_a`'s `c
 
 When only constant uniforms change, `encode::ShaderLayers` sends the changed word offsets and bits in one
 `sh` item. The DOM view updates its live buffer in place and keeps its clock, animated slots and pictures.
+
+A view's pictures are taken again after a mutation, a scroll or a load in what they show, and what is behind it also at
+the end of a CSS transition, as an image's fade in (`watchInputs`, `watchBackdrops`). A transition in progress is not
+followed frame by frame; an effect's own children are painted without theirs.
 
 ## Effects, transitions and pictures
 
@@ -402,7 +410,7 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   read back (`render::Readback`) only once a view in them changed since the last picture (`NshView::changed` stamps
   the view and every view it is in, `NshView::changes`, and a `ShaderInput` item stamps the shader's view; a shader's
   own frame only `redraw`s, which stamps the views it is in) or the whole window was asked to draw again
-  (`Surface::whole_change`: a video's frame, a native component, the theme), and given to the shader when their pixels
+  (`Surface::whole_change`: the theme, say), and given to the shader when their pixels
   changed. A shader reading `nsh.time` over still children reads them once
   (`shader.rs`'s `an_effect_reads_its_children_back_only_after_a_change`). The target and the CPU-readable bitmap
   they are read through, and the pixels, are kept while the size, the scale and the device stay; Direct2D maps the

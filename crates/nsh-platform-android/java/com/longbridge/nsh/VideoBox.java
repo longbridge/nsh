@@ -65,6 +65,9 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         this.host = host;
         noisy = new NoisyAudio(context, this::pause);
         texture = (TextureView) widget;
+        // The system draws an opaque one without blending, so where a view around it hands its opacity to what is in
+        // it (`Box.hasOverlappingRendering`: an outer shadow, an outline), the video fades to black, not to what is behind.
+        texture.setOpaque(false);
         texture.setSurfaceTextureListener(this);
         poster = new ImageView(context);
         poster.setVisibility(GONE);

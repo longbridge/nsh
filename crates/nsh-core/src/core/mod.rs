@@ -817,6 +817,10 @@ impl Positional {
     const SPACING: Self = Self(8);
     /// It is styled with the margin its parent's `space-*` gives it.
     const SPACED: Self = Self(16);
+    /// Detached from an `@container` subtree (`Core::detach`): its classes
+    /// and those under it are resolved again on the next insert
+    /// (`Core::container_moved`), not on detach.
+    const LEFT_CONTAINER: Self = Self(32);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -1201,6 +1205,11 @@ impl Node {
     /// It is styled with the margin its parent's `space-*` gives it.
     fn spaced(&self) -> bool {
         self.positional.has(Positional::SPACED)
+    }
+
+    /// Detached from an `@container` subtree (`Core::detach`).
+    fn left_container(&self) -> bool {
+        self.positional.has(Positional::LEFT_CONTAINER)
     }
 
     /// Its rare parts, the defaults while it has set none.
@@ -2198,6 +2207,9 @@ pub struct Core<M: TextEngine> {
     /// The `@container` views, with the content width their descendants'
     /// `@md:` classes were last resolved at (`Core::sync_containers`).
     containers: Vec<classes::Container>,
+    /// Detached nodes with `Node::left_container` set, so apps without
+    /// containers skip the container check on insert and detach.
+    left_containers: usize,
     /// The scroll views such lists asked to scroll in this commit.
     outer_asked: Vec<Key>,
     /// The scroll views pinned to an edge (`edge_pin.rs`).
@@ -2619,6 +2631,9 @@ pub struct Core<M: TextEngine> {
     /// The launch defaults were given to the first window that opened this
     /// run: a later window after every window closed is not the first.
     launch_defaults_applied: bool,
+    /// The open window that has the launch defaults: one replacing it under
+    /// the same id within a commit gets them too. `None` once it closed.
+    launch_window: Option<NodeId>,
     /// Content size override for the first `WindowKind::Normal` app window
     /// opened this run ([`Core::__set_first_window_size`]): set by
     /// `nsh test --target` when `open(entry, { width, height })` gave both

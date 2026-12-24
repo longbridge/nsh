@@ -6536,6 +6536,26 @@ fn fitting_text<'a>(
     clip_chars(text, (max as usize).saturating_sub(kept))
 }
 
+/// The range `start..end` of `string` without cutting a character it starts or
+/// ends in (an emoji is two UTF-16 units or more): a range takes the whole
+/// character, a caret goes before it.
+fn whole_characters(string: &NSString, start: usize, end: usize) -> (usize, usize) {
+    let around = |at: usize| {
+        if at < string.length() {
+            string.rangeOfComposedCharacterSequenceAtIndex(at)
+        } else {
+            NSRange::new(at, 0)
+        }
+    };
+    let first = around(start).location;
+    if start == end {
+        return (first, first);
+    }
+    let last = around(end);
+    let end = if last.location < end { last.end() } else { end };
+    (first, end)
+}
+
 /// Inserts text into a field that is not edited, which has neither an editor
 /// nor an undo history: over the selection the app set since, else the one it
 /// had when its editing ended, else at the end. The caret goes after the text,
@@ -6556,7 +6576,7 @@ fn insert_unedited(input: &InputState, field: &NSTextField, text: &str) {
         .or(input.left_selection.get())
         .map_or((len, len), |(start, end)| {
             let start = (start as usize).min(len);
-            (start, (end as usize).clamp(start, len))
+            whole_characters(&string, start, (end as usize).clamp(start, len))
         });
     let text = nsh_core::text_edit::pasted(text, false);
     let before = input_text(&string, NSRange::new(0, start));

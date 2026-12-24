@@ -1194,6 +1194,8 @@ fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
         if surface.anim.borrow_mut().scroll_ended(id) {
             surface.ensure_ticking();
         }
+        // A pan brought other images into sight.
+        sharpen_images(view);
     }
     let (id, x, y) = {
         let state = view.state();
@@ -3647,6 +3649,36 @@ pub(crate) fn pinch_end(surface: &Rc<Surface>, view: &NshView, at: (f32, f32)) {
 /// pictures (and back at the screen's once it is not zoomed in).
 fn sharpen(view: &NshView) {
     view.sharpen();
+    sharpen_images(view);
+}
+
+/// Decodes the images in sight in `view` at the size they show at, if it or
+/// a scroll view around it zooms, or else those in the zoomable ones in it.
+fn sharpen_images(view: &NshView) {
+    let zooms = |view: &NshView| {
+        let state = view.state();
+        state.scroll.as_ref().is_some_and(|s| s.behavior.zooms())
+    };
+    if zooms(view) || ancestors(view).any(|v| zooms(&v)) {
+        crate::image::sharpen_in(view);
+    } else if view.scroll_count() > 1 {
+        visit_nested_scrolls(view, &mut |child| {
+            if zooms(child) {
+                crate::image::sharpen_in(child);
+            }
+        });
+    }
+}
+
+/// The scale the zooms of the scroll views around `view` show it at.
+/// AppKit multiplies them as `f64` too, so its scale divided by this is the
+/// unzoomed one to the last `f32` digit.
+pub(crate) fn zoom_around(view: &NshView) -> f64 {
+    ancestors(view).map(|v| f64::from(zoom(&v))).product()
+}
+
+fn ancestors(view: &NshView) -> impl Iterator<Item = NshView> {
+    std::iter::successors(view.parent_view(), |v| v.parent_view())
 }
 
 // Pointer drags.

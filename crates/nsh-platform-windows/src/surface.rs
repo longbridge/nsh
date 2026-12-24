@@ -1457,9 +1457,8 @@ impl Surface {
 
     /// The change stamp of the last request to draw the whole window
     /// ([`Surface::invalidate`]). What such a request redraws may have
-    /// changed without a view saying so (a video's frame, a native
-    /// component, the theme): a shader's picture of its children taken
-    /// before it is taken again.
+    /// changed without a view saying so (the theme, say): a shader's
+    /// picture of its children taken before it is taken again.
     pub(crate) fn whole_change(&self) -> u64 {
         self.whole_change.get()
     }
@@ -4518,6 +4517,72 @@ mod tests {
         })
         .join()
         .expect("isolated surface lifecycle thread panicked");
+    }
+
+    #[test]
+    fn dropping_last_surface_releases_the_threads_directwrite_objects() {
+        // What each cache's first use on the UI thread makes, and whether the
+        // cache holds it.
+        type Cache = (&'static str, fn(), fn() -> bool);
+        let caches: [Cache; 5] = [
+            (
+                "the caption buttons' glyphs",
+                || drop(crate::chrome::icon_format()),
+                crate::chrome::is_cached,
+            ),
+            (
+                "the frame rate overlay's fonts",
+                || assert!(crate::fps::fonts().is_some()),
+                crate::fps::is_cached,
+            ),
+            (
+                "a native component's placeholder",
+                || assert!(crate::native::placeholder_format().is_some()),
+                crate::native::is_cached,
+            ),
+            (
+                "the emoji presentation's fonts",
+                || {
+                    let format = crate::fps::fonts().expect("formats").label();
+                    let text: Vec<u16> = "\u{2764}\u{FE0F}".encode_utf16().collect();
+                    // SAFETY: a DirectWrite call with a live format.
+                    let layout = unsafe {
+                        crate::gfx::dwrite().CreateTextLayout(&text, &format, 99.0, 99.0)
+                    }
+                    .expect("lay out an emoji");
+                    crate::text::apply_variation_selectors_for_family(
+                        &layout, &text, None, 400, false,
+                    );
+                },
+                crate::text::presentation_fonts_cached,
+            ),
+            (
+                "a text field's line height",
+                || assert!(crate::text_input::line_pitch(&Default::default()) > 0.0),
+                crate::text_input::is_cached,
+            ),
+        ];
+        std::thread::spawn(move || {
+            // Twice: a surface made after the release fills them again.
+            for _ in 0..2 {
+                let first = Surface::new(Environment::default());
+                let last = Surface::new(Environment::default());
+                for (name, fill, cached) in caches {
+                    fill();
+                    assert!(cached(), "{name} is kept");
+                }
+                drop(first);
+                for (name, _, cached) in caches {
+                    assert!(cached(), "{name} is kept while a surface is live");
+                }
+                drop(last);
+                for (name, _, cached) in caches {
+                    assert!(!cached(), "{name} outlived the last surface");
+                }
+            }
+        })
+        .join()
+        .expect("isolated DirectWrite cache thread panicked");
     }
 
     #[test]

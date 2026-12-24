@@ -346,16 +346,28 @@ fn take_exception(cx: *mut JsContext) {
     keep_error(cx, exception);
 }
 
-/// Keeps `exception` (owned) as the round's error, unless one is kept.
+/// Keeps `exception` (owned) as the round's error, unless one is kept. An
+/// interrupt replaces an app's error: it ends the round.
 fn keep_error(cx: *mut JsContext, exception: JsValue) {
     // SAFETY: no other reference to the graph is live here.
     let g = unsafe { graph(cx) };
-    if g.data.error.is_none() {
-        g.data.error = Some(exception);
-    } else {
+    let dropped = match g.data.error {
+        Some(kept) if is_interrupt(kept) || !is_interrupt(exception) => Some(exception),
+        _ => g.data.error.replace(exception),
+    };
+    if let Some(dropped) = dropped {
         // SAFETY: ours.
-        unsafe { qjs::JS_FreeValue(cx, exception) };
+        unsafe { qjs::JS_FreeValue(cx, dropped) };
     }
+}
+
+/// Whether `exception` (borrowed) is the runtime stopping the script (over
+/// its budget, or its engine closing). `catch` never sees one, so an error
+/// boundary does not either: its fallback would run in the call being
+/// stopped, and show an app that closes as one that crashed.
+fn is_interrupt(exception: JsValue) -> bool {
+    // SAFETY: a flag check of a live value.
+    unsafe { qjs::JS_IsUncatchableError(exception) }
 }
 
 /// Error boundary `boundary` (its signal, owned) caught `exception`
@@ -422,13 +434,22 @@ pub(crate) fn live_owner(cx: *mut JsContext, (owner, generation): (u32, u32)) ->
 
 /// Hands the pending exception to the error boundary of owner `owner`
 /// (from [`owner_handle`]): whether one caught it (else it stays pending).
-/// A listener's failure goes there, as one of a computation does.
+/// A listener's failure goes there, as one of a computation does; an
+/// interrupt ([`is_interrupt`]) stays pending.
 pub(crate) fn catch_pending(cx: *mut JsContext, owner: (u32, u32)) -> bool {
     let Some(boundary) = boundary_of(cx, owner) else {
         return false;
     };
     // SAFETY: an exception is pending.
     let exception = unsafe { qjs::JS_GetException(cx) };
+    if is_interrupt(exception) {
+        // SAFETY: the boundary is ours; the throw takes the exception back.
+        unsafe {
+            qjs::JS_FreeValue(cx, boundary);
+            qjs::JS_Throw(cx, exception);
+        }
+        return false;
+    }
     catch(cx, boundary, exception);
     let r = finish(cx, UNDEFINED);
     // SAFETY: inline tag check; what the delivery threw stays pending.
@@ -438,9 +459,14 @@ pub(crate) fn catch_pending(cx: *mut JsContext, owner: (u32, u32)) -> bool {
 /// Hands the pending exception of the computation `owner` (from
 /// [`owner_handle`]) runs to the error boundary above it, or keeps it as the
 /// round's error, as a computation that fails does, for one that goes on.
+/// An interrupt ([`is_interrupt`]) is always the round's.
 pub(crate) fn fail_running(cx: *mut JsContext, owner: (u32, u32)) {
     // SAFETY: an exception is pending.
     let exception = unsafe { qjs::JS_GetException(cx) };
+    if is_interrupt(exception) {
+        keep_error(cx, exception);
+        return;
+    }
     match boundary_of(cx, owner) {
         Some(boundary) => catch(cx, boundary, exception),
         None => keep_error(cx, exception),
@@ -1573,15 +1599,20 @@ fn compile_linked_signal(cx: *mut JsContext) -> JsValue {
 /// Makes a render effect running `func` (owned) under the current owner,
 /// runs it, and returns the value of that first run (owned).
 pub(crate) fn render_effect(cx: *mut JsContext, func: JsValue) -> JsValue {
-    let id = r::effect(Js::new(cx), Kind::Effect, func, UNDEFINED);
+    let id = render_effect_node(cx, func);
     // SAFETY: a dup of the node's value (a disposed node holds undefined).
     unsafe { qjs::JS_DupValue(cx, *graph(cx).value(id)) }
+}
+
+/// [`render_effect`], returning its node.
+pub(crate) fn render_effect_node(cx: *mut JsContext, func: JsValue) -> u32 {
+    r::effect(Js::new(cx), Kind::Effect, func, UNDEFINED)
 }
 
 /// Makes a render effect running `func` (owned) that nothing owns, called
 /// between computations, and runs it; its handle, for [`stop_effect`].
 pub(crate) fn start_effect(cx: *mut JsContext, func: JsValue) -> (u32, u32) {
-    let id = r::effect(Js::new(cx), Kind::Effect, func, UNDEFINED);
+    let id = render_effect_node(cx, func);
     // SAFETY: a short borrow.
     (id, unsafe { graph(cx) }.generation(id))
 }
@@ -1691,11 +1722,28 @@ pub(crate) fn untracked_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R 
     r::untracked(Js::new(cx), f)
 }
 
+/// Runs `f`, a function that gives several props, for one of them
+/// ([`r::shared_reads`]).
+pub(crate) fn shared_reads_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
+    r::shared_reads(Js::new(cx), f)
+}
+
 /// Runs `f` in a new root owner, under the current one (context passes
 /// through it); returns the root and `f`'s result. The root is disposed
 /// with [`dispose_owner`].
 pub(crate) fn with_root<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> (u32, R) {
     r::with_root(Js::new(cx), f)
+}
+
+/// [`with_root`] for a computation that tracks what `f` reads, and keeps
+/// what `f` makes past its own next run.
+pub(crate) fn with_tracked_root<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> (u32, R) {
+    // SAFETY: the context's graph; not held across `f`.
+    let root = unsafe { graph(cx) }.root();
+    let previous = unsafe { graph(cx) }.enter_owner(root);
+    let r = f();
+    unsafe { graph(cx) }.leave_owner(previous);
+    (root, r)
 }
 
 /// Runs `f` under an existing owner, without making an independent root.

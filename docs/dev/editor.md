@@ -199,6 +199,8 @@ typed text. The row keeps its tokens and decorations, and the composed span take
 Marks drawn over the row after the caret (selections, matches, brackets, whitespace, diagnostics, links) move aside by
 the composed text's width in that font, and the
 placeholder hides while a composition shows in an empty editor. The sink is emptied when the caret moves (unless a composition is under way) and once it holds 256 bytes.
+A press while an input method composes first ends the composition where it was typed, as in a native text field, and is
+made once the commit is in the text (`Ed::after_composition`).
 A paste reaches the sink as a paste event (`PasteBehavior::Report`). When the editor is not read-only, `Ed::paste_event`
 forwards the `PasteEvent` to `onPaste` through `Input::__on_paste_forward` (granting exact-path `fs/promises` read
 access for `uris` only on delivery to a listening JS handler), and then inserts `p.text` through `Editing::paste` when
@@ -413,8 +415,11 @@ alone: a look-around (`^`, `$`, `\b`, `\A`, `\z`) sees one char past either end,
 which an edit of other lines leaves as it was. The matches before the lines stay, those after them move by the edit's
 length, and when the limit had cut the matches off and fewer are left, the search goes on from the last one
 (`search::Found::edited`). A search that can match a line break, a new query, and an edit of a text the matches were
-not found in just before search the whole text again. The matches are kept before `inSelection` keeps those in its
-scope, so a change of the scope alone searches nothing.
+not found in just before search the whole text again. With `inSelection`, `search::find_all` scans only the
+normalized scope ranges so the 10 000-match limit applies inside the selection (and `replaceAll` rescans only that
+scope without the limit when the scoped search hit the cap); edits keep the same incremental line-local rescan path
+by cutting the changed lines to the carried scope (falling back to a full scan of the scope if its edges moved outside
+the edited lines).
 
 ### Diagnostics and decorations
 

@@ -2379,10 +2379,16 @@ define_class!(
 
         #[unsafe(method(viewDidChangeBackingProperties))]
         fn view_did_change_backing_properties(&self) {
-            NshView(self.retain()).rescale();
-            NshView(self.retain()).rescale_children();
+            let view = NshView(self.retain());
+            view.rescale();
+            view.rescale_children();
+            // Decoded for the density of the screen it was on.
+            crate::image::resume(&view);
             if let Some(surface) = self.surface() {
                 crate::system::window_changed(&surface);
+            } else if let Some(surface) = self.ivars().upgrade_window() {
+                // The app's primary window may be this one.
+                surface.window_environment();
             }
         }
     }
@@ -2660,17 +2666,10 @@ impl ViewObj {
     }
 
     fn pointer(&self, event: &NSEvent) {
-        // Under `nsh test --target macos` the agent's mouse is the only
-        // one: the user's (and the enters and exits AppKit derives from
-        // where it really is) would change what a test hovers with where it
-        // happens to rest, and a locked screen sends none.
         #[cfg(feature = "dev")]
         {
             let surface = self.surface().or_else(|| self.ivars().upgrade_window());
-            if surface.is_some_and(|s| s.testing())
-                && scripted_type().is_none()
-                && !crate::synth::from_agent(event)
-            {
+            if surface.is_some_and(|s| not_the_tests(&s, event)) {
                 return;
             }
         }
@@ -3229,6 +3228,22 @@ pub(crate) fn compact_gone_leaves() {
     for parent in parents {
         parent.compact_leaves();
     }
+}
+
+/// Whether mouse `event` is the user's while a test drives `surface`'s app.
+/// Under `nsh test --target macos` the agent's mouse is the only one: the
+/// user's (and the enters and exits AppKit derives from where it really is)
+/// would change what a test hovers with where it happens to rest, and a
+/// locked screen sends none.
+#[cfg(feature = "dev")]
+pub(crate) fn not_the_tests(surface: &Surface, event: &NSEvent) -> bool {
+    surface.testing() && scripted_type().is_none() && !crate::synth::from_agent(event)
+}
+
+/// No test drives an app without the development support.
+#[cfg(not(feature = "dev"))]
+pub(crate) fn not_the_tests(_: &Surface, _: &NSEvent) -> bool {
+    false
 }
 
 /// The type of the event the test agent hands its window now.
@@ -5396,7 +5411,7 @@ impl NshView {
 
     /// Whether this view (or its nearest non-leaf ancestor) is attached to a
     /// window.
-    fn in_window(&self) -> bool {
+    pub(crate) fn in_window(&self) -> bool {
         let mut at = self.clone();
         while at.is_leaf_layer() {
             let Some(parent) = at.parent_view() else {

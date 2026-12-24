@@ -285,6 +285,10 @@ const ENTER_LATE_MS = 250;
  * (a connection that went dead without the browser noticing, a proxy that
  * holds the response) would otherwise hold every later load of the module. */
 const SIDE_STALL_MS = 10_000;
+/** How long a shader's picture stays as it is before its canvas goes
+ * (`dropStillPictures`): longer than the pauses of content that keeps
+ * changing, whose canvas is drawn again in place. */
+const STILL_PICTURE_MS = 1000;
 
 /** A side module download's progress (`compileSide`): when it last
  * progressed (`at`), whether it still waits on the network (`waiting`), and
@@ -385,6 +389,25 @@ const ZOOMS = globalThis.CSS?.supports?.("zoom", "0.5") ?? true;
  * 1 for an SVG, whose size is in points (`Natural::points`). */
 function pixelsPerPoint(uri) {
   return uri && !/\.svg(?:[?#]|$)/i.test(uri) ? imageDensity(uri) : 1;
+}
+
+/**
+ * A computed `object-position`'s two axes, each a `share` of the room left in
+ * the box and a `length` in px: `"25% 10px"`, `"calc(100% - 10px) 50%"`.
+ * The center without one.
+ */
+function objectPosition(position) {
+  const axes = position?.match(/calc\([^)]*\)|\S+/g) ?? [];
+  return [0, 1].map((i) => {
+    if (axes[i] == null) return { share: 0.5, length: 0 };
+    const axis = { share: 0, length: 0 };
+    for (const [, sign, number, unit] of axes[i].matchAll(/([+-]?)\s*(\d*\.?\d+(?:e[+-]?\d+)?)(px|%)/g)) {
+      const n = sign === "-" ? -number : +number;
+      if (unit === "%") axis.share += n / 100;
+      else axis.length += n;
+    }
+    return axis;
+  });
 }
 
 /**
@@ -531,6 +554,12 @@ const KEYFRAMES = `
    each element that has it against the viewport every frame, so a long list's rows would cost more than they save. Not
    on a scroll view, which draws as before: skipped, Chromium has it report offset 0. */
 .nsh-asleep:not(.nsh-scroll) { clip-path: inset(100%) !important; content-visibility: auto; }
+/* What reads its children in the order they are on screen (\`orderReading\`); in the DOM's order in a sleeping view.
+   Chrome (seen in 151 and 159) crashes the page over a \`reading-flow\` in content that \`content-visibility: auto\`
+   skips from its first layout on, whatever puts it out of sight. Not given back while the focus is inside: the order
+   would change as Tab moves, which then passes stops over. */
+.nsh-reading { reading-flow: source-order; }
+.nsh-asleep:not(.nsh-scroll) .nsh-reading { reading-flow: normal; }
 .nsh-clip { overflow: clip; }
 /* A shared element's move clips its children to its moving bounds, whatever its \`overflow\` (\`op_fc\`). */
 .nsh-move-clip.nsh-move-clip { overflow: clip; }
@@ -1360,6 +1389,101 @@ function transitionEnd(style, prop) {
     return (parseFloat(v) || 0) * (v.endsWith("ms") ? 1 : 1000);
   };
   return Math.max(0, ms(style.transitionDuration) + ms(style.transitionDelay));
+}
+
+/** How many pieces a spring's curve is drawn in (`encode.rs` `sampled_easing`). */
+const SPRING_PIECES = 48;
+
+/**
+ * A spring of damping ratio `zeta` and natural angular frequency `omega`
+ * (per ms), `t` ms after it started: how far a value released at rest is
+ * (`p`), how far a unit of speed has carried one (`carry`), and how fast
+ * both change (`nsh_core::transition`'s `Timing::take_over`).
+ */
+function springAt([zeta, omega], t) {
+  let p;
+  let carry;
+  if (Math.abs(zeta - 1) < 1e-3) {
+    const e = Math.exp(-omega * t);
+    carry = t * e;
+    p = 1 - e - omega * carry;
+  } else if (zeta < 1) {
+    const wd = omega * Math.sqrt(1 - zeta * zeta);
+    const e = Math.exp(-zeta * omega * t);
+    carry = e * Math.sin(wd * t) / wd;
+    p = 1 - e * Math.cos(wd * t) - zeta * omega * carry;
+  } else {
+    const root = omega * Math.sqrt(zeta * zeta - 1);
+    const slow = zeta * omega - root;
+    const fast = zeta * omega + root;
+    const s = Math.exp(-slow * t);
+    const f = Math.exp(-fast * t);
+    carry = (s - f) / (fast - slow);
+    p = 1 - (fast * s - slow * f) / (fast - slow);
+  }
+  return { p, carry, pRate: omega * omega * carry, carryRate: 1 - p - 2 * zeta * omega * carry };
+}
+
+/** The easing of `spring` over `ms`, starting at `speed` (per ms, of the
+ * way it goes). */
+function springEasing(spring, ms, speed) {
+  const curve = [];
+  for (let k = 0; k < SPRING_PIECES; k++) {
+    const { p, carry } = springAt(spring, ms * k / SPRING_PIECES);
+    curve.push((p + speed * carry).toFixed(4));
+  }
+  return `linear(${curve},1)`;
+}
+
+/** The speed all numbers from `from` to `to` have in common, each as a part
+ * of its way: those of a move sent back the way it came. One easing then
+ * moves them all. Null when they differ. */
+function commonSpeed(from, to, speeds) {
+  let common = null;
+  for (const [i, v] of speeds.entries()) {
+    const way = to[i] - from[i];
+    if (way === 0 && v === 0) continue;
+    const speed = v / way;
+    common ??= speed;
+    // Not finite: it is where it goes, and moving.
+    if (!(Math.abs(speed - common) <= 1e-3 * Math.abs(common) + 1e-9)) return null;
+  }
+  return common;
+}
+
+/** The spring the style transitions of class `name` run on, as `encode.rs`
+ * `view_css` notes it in the rule: `{ spring: [zeta, omega], ms, delay }`. */
+function springOf(name) {
+  const text = name && CLASSES.texts.get(name);
+  const noted = text?.includes("/*spring ") && /\/\*spring (\S+) (\S+) (\S+) (\S+)\*\//.exec(text);
+  return noted ? { spring: [+noted[1], +noted[2]], ms: +noted[3], delay: +noted[4] } : null;
+}
+
+/** The name of CSS property `prop` in a keyframe. */
+const cssProp = (prop) => prop.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+
+/** The numbers of the computed values `a` and `b` of `prop`, when they
+ * are alike but for those (else null). */
+function alikeNumbers(prop, a, b) {
+  if (prop === "transform") {
+    // Lists of the same functions go function by function, others as matrices.
+    const kinds = (v) => v.replace(/[-+\d.e]+/g, "");
+    if (kinds(a) !== kinds(b)) {
+      try {
+        return [a, b].map((v) => [...new DOMMatrix(v).toFloat64Array()]);
+      } catch {
+        return null;
+      }
+    }
+  }
+  const NUMBER = /-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/g;
+  // Colors by their premultiplied parts, as they are interpolated; an opaque one is written without its alpha.
+  const [x, y] = [a, b].map((v) => v.replace(/rgba?\(([^)]*)\)/g, (_, parts) => {
+    const [red, green, blue, alpha = 1] = parts.split(",").map(Number);
+    return `rgba(${red * alpha}, ${green * alpha}, ${blue * alpha}, ${alpha * 255})`;
+  }));
+  if (x.replace(NUMBER, "#") !== y.replace(NUMBER, "#")) return null;
+  return [x, y].map((v) => (v.match(NUMBER) ?? []).map(Number));
 }
 
 /** Puts `el` in class `name` in place of its previous one of `slot`. */
@@ -3836,6 +3960,7 @@ class Player {
 
   apply(batch) {
     this.batchCount += 1;
+    if (this.springing && this.springing > document.timeline.currentTime) this.noteSprings(batch);
     this.measureBatchBaselines(batch);
     // The inputs whose value from JS the batch dropped as stale: a
     // selection JS set with it in the batch is stale too (its offsets are
@@ -3847,6 +3972,7 @@ class Player {
     }
     this.staleValues = null;
     this.settleMirrors();
+    if (this.sprung) this.goOnSpringing();
     this.endLayoutAnimation();
     if (this.changedStacks.size) this.reconcileStacks();
     if (this.removals.length) this.finishRemovals();
@@ -4140,7 +4266,7 @@ class Player {
         if (f && (child._id !== undefined || child._list)) kids.push(horizontal ? [f[0], f[1], child] : [f[1], f[0], child]);
       }
       kids.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-      if (host.style.readingFlow !== "source-order") host.style.readingFlow = "source-order";
+      host.classList.add("nsh-reading");
       // Each child's position along the axis is its order when those are
       // apart by a pixel or more: a cell keeps it while the list scrolls,
       // so only the cells bound to other rows are written again (the rank
@@ -4474,10 +4600,19 @@ class Player {
     // animation's frame); a new one's first frame does not animate, nor
     // does a sticky cell's (the browser keeps it in its track).
     const update = this.layoutAnimation?.update;
+    // It takes the place of a view on its way (`op_ff`): it starts where that
+    // one shows, and its next frame moves on from there.
+    const carried = this.carried?.get(id);
+    if (carried?.by) {
+      const { by } = carried;
+      [x, y, w, h] = [x + by[0], y + by[1], Math.max(0, w + by[2]), Math.max(0, h + by[3])];
+      carried.by = null;
+    } else if (carried) this.carried.delete(id);
     const from = update && el._frame && !el._track && !this.navigated(el, el.parentNode) ? this.shownFrame(el) : null;
     // What `op_fc` said holds for this frame alone.
     const content = this.frameContent?.[0] === id ? this.frameContent : null;
     if (content) this.frameContent = null;
+    const speeds = from && (carried ? carried.speeds(update) : this.frameSpeeds(el, update));
     el._frameAnimation?.cancel();
     el._frameAnimation = null;
     this.endContent(el);
@@ -4507,14 +4642,21 @@ class Player {
     if (resized && el._corners) this.placeCorners(el);
     if (from && from.some((v, i) => v !== el._frame[i])) {
       const box = (f) => ({ left: this.leftOf(el, f), top: `${f[1]}px`, width: `${f[2]}px`, height: `${f[3]}px` });
-      const a = this.animateLayout(el, [box(from), box(el._frame)], update);
+      // One curve for all its numbers, unless they go on at speeds of their own.
+      const speed = speeds && commonSpeed(from, el._frame, speeds);
+      const frames = speeds && speed === null ? this.springFrames(from, el._frame, speeds, update) : [from, el._frame];
+      const t = speeds ? { ...update, easing: speed === null ? "linear" : springEasing(update.spring, update.duration, speed) } : update;
+      const a = this.animateLayout(el, frames.map(box), t);
+      // The next frame comes one after the last, not at its start.
+      if (speeds) a.startTime = document.timeline.currentTime;
+      a._motion = { from, to: el._frame, speeds, t: update };
       a.onfinish = () => {
         if (el._frameAnimation !== a) return;
         el._frameAnimation = null;
         this.endContent(el);
       };
       el._frameAnimation = a;
-      if (content) this.followContent(el, content, from, update);
+      if (content) this.followContent(el, content, frames, t, a.startTime);
     }
     // A canvas moved keeps its pixels (rows of a table move every scroll).
     if (el._kind === "canvas" && resized) this.drawSoon(el);
@@ -4597,6 +4739,8 @@ class Player {
       if (t && t !== "none") void getComputedStyle(el).opacity;
     }
     el._styledIn = this.batchCount;
+    // A view's first style does not transition.
+    if (el._class) this.springs(el, name);
     swapClass(el, "_class", name);
     this.updateAsleep(el);
     if (el._screen) this.screenFill(el);
@@ -4808,6 +4952,7 @@ class Player {
     // What its attachments copy as (`copyText`): `[offset, text, run,
     // before]`, by where the copy puts them among the runs.
     el._copyTexts = copies?.length ? copies : null;
+    if (el._textColor && color && color !== el._textColor) this.springs(el, el._class);
     setTextColor(el, color ?? null);
     if (!this.updateRuns(el, cx, cy, runs, styles, backgrounds, links)) this.replaceRuns(el, cx, cy, runs, styles, backgrounds, links);
     el.classList.toggle("nsh-selectable", !!selectable);
@@ -5515,8 +5660,9 @@ class Player {
     if (focusable) el.tabIndex = 0;
     // Programmatic focus only for what screen-reader focus moved to; an
     // element Tab reaches without a `tabindex` (a link, `web={{ element }}`)
-    // keeps none while it has no area or is in a disabled view.
-    else if (el._a11yFocus || (native && (!seen || off))) el.tabIndex = -1;
+    // keeps none while it has no area, is hidden, is in a disabled view, or
+    // is kept out of Tab order (`focusable={false}`).
+    else if (el._a11yFocus || (native && (!seen || off || p?.focusable === false || p?.hidden))) el.tabIndex = -1;
     else if (el.hasAttribute("tabindex")) el.removeAttribute("tabindex");
     // No longer a stop with the focus on it: it leaves, as on macOS (browsers
     // move it without a `blur`, which would leave `focus:` on).
@@ -5714,6 +5860,28 @@ class Player {
     this.layoutAnimation = this.reduceMotion() ? null : { create, update, delete: del };
   }
 
+  /** View `id` goes on with the frame move of view `from`, whose place it
+   * takes (`MountItem::FrameFrom`): how far that one shows from where it
+   * goes and how fast it moves, each number times its rate, or all by its
+   * width (`side` 1) or height (2) alone. `op_f` takes it up. */
+  op_ff([, id, from, side, ...rates]) {
+    const old = this.view(from);
+    if (!old?._frameAnimation) return;
+    const carry = (v) => rates.map((rate, i) => rate * v[side ? side + 1 : i]);
+    const by = carry(this.shownFrame(old).map((v, i) => v - old._frame[i]));
+    const first = this.carried?.get(id);
+    if (first) {
+      first.by = first.by.map((v, i) => v + by[i]);
+      return;
+    }
+    const { _motion: motion, currentTime: at } = old._frameAnimation;
+    const speeds = (t) => {
+      const own = this.speedsAt(motion, at, t);
+      return own && carry(own);
+    };
+    (this.carried ??= new Map()).set(id, { by, speeds });
+  }
+
   /** How the content of view `id` follows its next frame, a shared
    * element's move (`MountItem::FrameContent`): `mode` 0 clips it, 1 also
    * scales it from `w` × `h`, the size it is laid out at. */
@@ -5721,14 +5889,14 @@ class Player {
     this.frameContent = [id, mode, w, h];
   }
 
-  /** While `el` moves from `from` to its frame with `t`, its children are
+  /** While `el` moves through the frames `boxes` with `t`, its children are
    * clipped to its moving bounds (its border drawn over them, as for a view
    * that clips), and with `mode` 1 scaled from the size they are laid out
    * at to the bounds' width, centered (`SharedResize::scale_to`). The scale
    * is linear in the bounds' size, so each child's runs from its start to
    * its end on the frame's curve: its own `translate` and `scale` over its
    * place and transform, about its transform origin. */
-  followContent(el, [, mode, w, h], from, t) {
+  followContent(el, [, mode, w, h], boxes, t, startTime) {
     el.classList.add("nsh-move-clip");
     const run = { border: false, anims: [] };
     el._contentRun = run;
@@ -5741,17 +5909,19 @@ class Player {
       const k = bw / w;
       return [k, (bw - w * k) / 2, (bh - h * k) / 2];
     };
-    const ends = [fit(from[2], from[3]), fit(el._frame[2], el._frame[3])];
+    const fits = boxes.map((f) => fit(f[2], f[3]));
     for (const c of el.children) {
       if (c._kind === undefined || !c._frame) continue;
       const [ox, oy] = getComputedStyle(c).transformOrigin.split(" ").map((v) => parseFloat(v) || 0);
       const px = c._frame[0] + ox;
       const py = c._frame[1] + oy;
-      const frames = ends.map(([k, ax, ay]) => ({
+      const frames = fits.map(([k, ax, ay]) => ({
         translate: `${(k - 1) * px + ax}px ${(k - 1) * py + ay}px`,
         scale: `${k}`,
       }));
-      run.anims.push(this.animateLayout(c, frames, t));
+      const a = this.animateLayout(c, frames, t);
+      if (startTime != null) a.startTime = startTime;
+      run.anims.push(a);
     }
   }
 
@@ -5785,6 +5955,138 @@ class Player {
     return f;
   }
 
+  /** The speeds (per ms) of the numbers of `el`'s frame on the last frame,
+   * when a move with `t` goes on at them: it is a spring, without a delay,
+   * and interrupts one. */
+  frameSpeeds(el, t) {
+    const running = el._frameAnimation;
+    return running && this.speedsAt(running._motion, running.currentTime, t);
+  }
+
+  /** `frameSpeeds` of the move `old`, `time` into its animation. */
+  speedsAt(old, time, t) {
+    if (!old?.t.spring || !t.spring || t.delay > 0) return null;
+    const at = time - old.t.delay;
+    // At its start (no frame since) it moves only at the speeds it took over.
+    if (!(old.speeds ? at >= 0 : at > 0) || at >= old.t.duration) return null;
+    const { pRate, carryRate } = springAt(old.t.spring, at);
+    return old.from.map((v, i) => (v === old.to[i] ? 0 : (old.to[i] - v) * pRate + (old.speeds?.[i] ?? 0) * carryRate));
+  }
+
+  /** The frames of a move from `from` to `to` on the spring of `t`, whose
+   * numbers start at `speeds`. One that is where it goes stays there. */
+  springFrames(from, to, speeds, t) {
+    const frames = [];
+    for (let k = 0; k < SPRING_PIECES; k++) {
+      const { p, carry } = springAt(t.spring, t.duration * k / SPRING_PIECES);
+      const f = from.map((v, i) => (v === to[i] ? v : v + (to[i] - v) * p + speeds[i] * carry));
+      frames.push([f[0], f[1], Math.max(0, f[2]), Math.max(0, f[3])]);
+    }
+    frames.push(to);
+    return frames;
+  }
+
+  /** The CSS transitions of `els` and their border and inset shadow, by
+   * element. Listed for the whole tree at once: asked element by element,
+   * each takes the browser as long as that. */
+  transitionsOf(els) {
+    const parts = new Map();
+    for (const el of els) for (const part of [el, el._border, el._inset]) if (part) parts.set(part, []);
+    for (const a of parts.size ? this.root.getAnimations({ subtree: true }) : []) {
+      if (a.transitionProperty) parts.get(a.effect.target)?.push(a);
+    }
+    return parts;
+  }
+
+  /** Before `batch` changes them: notes the spring transitions its views are
+   * on, for `goOnSpringing` to go on at their speeds. All at once, as
+   * listing them has the browser style what changed since. */
+  noteSprings(batch) {
+    const now = document.timeline.currentTime;
+    const els = new Set();
+    for (const [op, id] of batch) {
+      const el = op === "s" || op === "t" ? this.views.get(id) : null;
+      if (el?._springing > now) els.add(el);
+    }
+    const parts = this.transitionsOf(els);
+    for (const el of els) {
+      const on = springOf(el._class);
+      if (!on) continue;
+      const running = [];
+      for (const part of [el, el._border, el._inset]) {
+        for (const a of parts.get(part) ?? []) {
+          const at = a.currentTime - on.delay;
+          if (!(a._speed ? at >= 0 : at > 0)) continue;
+          const { p, carry, pRate, carryRate } = springAt(on.spring, at);
+          const speed = a._speed ?? 0;
+          const [from, to] = a.effect.getKeyframes().map((k) => k[cssProp(a.transitionProperty)]);
+          running.push({
+            old: a, part, from, to,
+            at: p + speed * carry, rate: pRate + speed * carryRate,
+            line: a._line ?? { a: from, b: to, from: 0, to: 1 },
+          });
+        }
+      }
+      if (running.length) (this.sprung ??= new Map()).set(el, running);
+    }
+  }
+
+  /** `el` changes under class `name`: a spring it then transitions on may
+   * run from now. */
+  springs(el, name) {
+    const on = springOf(name);
+    el._springing = on && document.timeline ? document.timeline.currentTime + on.delay + on.ms : 0;
+    // Until when any view's may.
+    this.springing = Math.max(this.springing ?? 0, el._springing);
+  }
+
+  /** The batch is applied: a spring transition that replaced one on its way
+   * goes on at the speed that one had. CSS has a transition follow one
+   * curve, so the speed is one number too: along the line between two
+   * values while a change goes back and forth between them, whatever they
+   * are; to a third value, how fast its numbers moved along their new way
+   * together, or none for values of another kind. */
+  goOnSpringing() {
+    const changes = [];
+    const parts = this.transitionsOf(this.sprung.keys());
+    for (const [el, running] of this.sprung) {
+      const on = springOf(el._class);
+      if (!on) continue;
+      for (const { old, part, from, to, at, rate, line } of running) {
+        const prop = old.transitionProperty;
+        const a = parts.get(part)?.find((a) => a.transitionProperty === prop);
+        // Still on its way to the same value, or at once.
+        if (!a || a === old) continue;
+        const [start, end] = a.effect.getKeyframes().map((k) => k[cssProp(prop)]);
+        let along = 0;
+        let way = 0;
+        if (end === line.a || end === line.b) {
+          const reach = line.to - line.from;
+          a._line = { ...line, from: line.from + reach * at, to: end === line.a ? 0 : 1 };
+          along = reach * rate;
+          way = a._line.to - a._line.from;
+        } else {
+          const was = alikeNumbers(prop, from, to);
+          const is = alikeNumbers(prop, start, end);
+          for (const [i, v] of was && is && was[0].length === is[0].length ? is[0].entries() : []) {
+            const d = is[1][i] - v;
+            along += d * (was[1][i] - was[0][i]) * rate;
+            way += d * d;
+          }
+        }
+        // After a delay it has stood still.
+        changes.push([a, on, way && !on.delay ? along / way : 0]);
+      }
+    }
+    this.sprung = null;
+    for (const [a, { spring, ms }, speed] of changes) {
+      a._speed = speed;
+      // CSS shortens a transition taken back, as a curve needs; not a spring.
+      a.effect.updateTiming({ duration: ms, easing: springEasing(spring, ms, speed) });
+      if (speed) a.startTime = document.timeline.currentTime;
+    }
+  }
+
   /** Runs `keyframes` on `el` with layout transition `t`. */
   animateLayout(el, keyframes, t, fill = "backwards") {
     const options = { duration: t.duration, delay: t.delay, easing: t.easing, fill };
@@ -5804,6 +6106,7 @@ class Player {
   endLayoutAnimation() {
     this.layoutAnimation = null;
     this.frameContent = null;
+    this.carried = null;
     const appearing = this.appearing;
     const disappearing = this.disappearing;
     if (appearing.length) this.appearing = [];
@@ -6690,6 +6993,7 @@ class Player {
       measured: el.classList.contains("nsh-run") ? runFont(el.classList[1]) : null,
       color: cs.color,
       objectFit: cs.objectFit,
+      objectPosition: cs.objectPosition,
       transform: paintTransform(cs, el),
       zoom: zoomIn(cs),
     };
@@ -6733,6 +7037,7 @@ class Player {
     }
     cx.setTransform(ratio, 0, 0, ratio, m * ratio, m * ratio);
     s.fresh[input] = true;
+    c._paintedAt = performance.now();
     return { canvas: c, cx };
   }
 
@@ -6789,11 +7094,21 @@ class Player {
       this._backdropMark = () => mark();
       this.root.addEventListener("scroll", this._backdropMark, true);
       this.root.addEventListener("load", this._backdropMark, true);
+      // A CSS transition (an image's fade in) changes no attribute as it ends:
+      // what is behind would keep its first moment. An effect's children are
+      // painted without theirs (`paintHost`), and one of their opacity also
+      // runs each time a picture hides them again: marking for it would
+      // take pictures without end.
+      this._backdropEnd = (e) => {
+        if (e.propertyName !== "opacity" || !e.target.parentElement?.classList.contains("nsh-fx")) mark();
+      };
+      this.root.addEventListener("transitionend", this._backdropEnd, true);
     } else if (!wanted && this._backdropObserver) {
       this._backdropObserver.disconnect();
       this.root.removeEventListener("scroll", this._backdropMark, true);
       this.root.removeEventListener("load", this._backdropMark, true);
-      this._backdropObserver = this._backdropMark = null;
+      this.root.removeEventListener("transitionend", this._backdropEnd, true);
+      this._backdropObserver = this._backdropMark = this._backdropEnd = null;
     }
   }
 
@@ -7141,10 +7456,11 @@ class Player {
     }
   }
 
-  /** An image in its box, fitted as its `object-fit` says. */
+  /** An image in its box, fitted and placed as its `object-fit` and `object-position` say. */
   paintImage(cx, img, cs, x, y, w, h, radii) {
-    // In points, as `imageClass` shows it.
-    const density = img._density ?? 1;
+    // In points, as `imageClass` shows it: where it zooms the image out, the
+    // box and the position's lengths are in the file's pixels already.
+    const density = (cs.zoom ?? 1) === 1 ? img._density ?? 1 : 1;
     const iw = img.naturalWidth / density, ih = img.naturalHeight / density;
     let dw = w, dh = h;
     const fit = cs.objectFit;
@@ -7160,7 +7476,13 @@ class Player {
     cx.beginPath();
     cx.roundRect(x, y, w, h, radii);
     cx.clip();
-    cx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+    const [px, py] = objectPosition(cs.objectPosition);
+    cx.drawImage(
+      img,
+      x + (w - dw) * px.share + px.length,
+      y + (h - dh) * py.share + py.length,
+      dw, dh,
+    );
     cx.restore();
   }
 
@@ -7369,7 +7691,10 @@ class Player {
   /** The shared WebGL 2 context; `null` where there is none (said once). */
   shaderGl() {
     if (this._shaderGl !== undefined) return this._shaderGl;
-    const canvas = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(1, 1) : document.createElement("canvas");
+    // Never in the document, but not an `OffscreenCanvas`: Firefox reads the
+    // whole of one back for each copy to a view (`drawShader`), tens of
+    // milliseconds for a large one, and copies this one on the GPU.
+    const canvas = document.createElement("canvas");
     const gl = canvas.getContext("webgl2", { premultipliedAlpha: true, antialias: false, preserveDrawingBuffer: false });
     if (!gl) {
       console.warn("[nsh] shaders: no WebGL 2; shader views draw nothing");
@@ -7546,6 +7871,12 @@ class Player {
   /** The texture of picture `input` (transparent without one), uploaded again after a paint. */
   shaderTexture(gl, s, input) {
     const picture = s.pictures[input];
+    // Its canvas went (`dropStillPictures`): the texture still shows it.
+    const kept = !picture && !s.fresh[input] && s.textures[input];
+    if (kept) {
+      gl.bindTexture(gl.TEXTURE_2D, kept);
+      return kept;
+    }
     if (!picture) {
       if (!this._emptyTexture) {
         this._emptyTexture = gl.createTexture();
@@ -7572,8 +7903,38 @@ class Player {
       for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) {
         gl.texParameteri(gl.TEXTURE_2D, k, v);
       }
+      if (input < 2) this.stillPicturesTimer ??= setTimeout(() => this.dropStillPictures(), STILL_PICTURE_MS);
     }
     return t;
+  }
+
+  /**
+   * Lets go of the canvases of pictures that have not changed for
+   * `STILL_PICTURE_MS`: their textures show them from then on, and a
+   * change paints a new canvas. Only what a view holds and what is behind
+   * it: a transition's pictures go with it (`endTransition`).
+   */
+  dropStillPictures() {
+    this.stillPicturesTimer = null;
+    const now = performance.now();
+    let next = Infinity;
+    for (const { _shader: s } of this.shaderViews) {
+      if (!s) continue;
+      for (const input of [0, 1]) {
+        const c = s.pictures[input];
+        // One not uploaded yet is all there is of it.
+        if (!c || s.fresh[input] || !s.textures[input]) continue;
+        const left = c._paintedAt + STILL_PICTURE_MS - now;
+        if (left > 0) {
+          next = Math.min(next, left);
+          continue;
+        }
+        // Frees its pixels now, not when it is collected.
+        c.width = c.height = 0;
+        s.pictures[input] = null;
+      }
+    }
+    if (next < Infinity) this.stillPicturesTimer = setTimeout(() => this.dropStillPictures(), Math.ceil(next));
   }
 
   /**
@@ -9635,6 +9996,54 @@ class Player {
     this.event(el._id, "onCaretMove", { bounds: { origin: { x, y }, size: { width, height } } });
   }
 
+  /** Puts the caret of view `el`'s field where a click at (`x`, `y`) in
+   * `el` would, after the focus a press passed on to the input gave it
+   * (`Command::SetSelectionAt`): a data table's cells lie under the layer
+   * that takes the press. Nothing while the field is not focused, nor right
+   * after a focus that selected its text (`selectTextOnFocus`), as a click's
+   * keeps that. A browser without `caretPositionFromPoint` leaves the caret
+   * where the focus put it. */
+  placeCaret(el, field, x, y) {
+    if (document.activeElement !== field || !document.caretPositionFromPoint) return;
+    const selected = field._selectOnUp;
+    field._selectOnUp = false;
+    const { length } = field.value;
+    // An email field tells no selection (null).
+    if (selected && length && !field.selectionStart && (field.selectionEnd ?? length) === length) return;
+    // In the page (`el` may be scaled), and in the field: a press beside its
+    // text, on the input's padding, takes the nearest line.
+    const outer = el.getBoundingClientRect();
+    const inner = field.getBoundingClientRect();
+    const px = outer.left + x * (outer.width / el.offsetWidth || 1);
+    const py = outer.top + y * (outer.height / el.offsetHeight || 1);
+    const left = Math.min(Math.max(px, inner.left + 1), inner.right - 1);
+    const top = Math.min(Math.max(py, inner.top + 1), inner.bottom - 1);
+    // The browser finds a caret only in what a pointer there reaches: what
+    // covers the field lets the point through meanwhile.
+    const opened = [];
+    const events = (view, value) => {
+      const { style } = view;
+      opened.push([style, style.getPropertyValue("pointer-events"), style.getPropertyPriority("pointer-events")]);
+      style.setProperty("pointer-events", value, "important");
+    };
+    let caret = null;
+    try {
+      events(field, "auto");
+      let over = document.elementFromPoint(left, top);
+      while (over && over !== field && !over.contains(field) && over.style && opened.length < 32) {
+        events(over, "none");
+        over = document.elementFromPoint(left, top);
+      }
+      if (over === field) caret = document.caretPositionFromPoint(left, top);
+    } finally {
+      for (const [style, value, priority] of opened.reverse()) style.setProperty("pointer-events", value, priority);
+    }
+    if (caret?.offsetNode !== field) return;
+    const at = Math.min(caret.offset, length);
+    setFieldSelection(field, at, at);
+    this.selectionChanged(el, field);
+  }
+
   /** The caret at the selection's end in view `el` (`[x, y, width,
    * height]`): a field tells no caret's place, so a hidden copy of it
    * (its font, box and wrapping) holds the text up to the caret and a
@@ -11648,6 +12057,9 @@ class Player {
       case "setSelection":
         if (!this.staleValues?.has(id) && el?._field) setFieldSelection(el._field, args[0], args[1]);
         break;
+      case "setSelectionAt":
+        if (el?._field) this.placeCaret(el, el._field, args[0], args[1]);
+        break;
       case "insertText": {
         // As the user's typing: the browser's undo history keeps it and
         // `input` reports it. `execCommand` edits the focused field only.
@@ -11838,7 +12250,7 @@ class Player {
           if (text) this.announce(text);
           break;
         }
-        if (!el.hasAttribute("tabindex")) {
+        if (!el.hasAttribute("tabindex") || el.tabIndex < 0) {
           el.tabIndex = -1;
           el._a11yFocus = true;
         }
@@ -14224,10 +14636,11 @@ class Player {
   }
 
   /** The Tab stops under `scope`, in DOM order (a scroll view's content
-   * in its `reading-order`, as the browser reads it, `orderReading`), with
-   * overlays placed after the view their `tabAfter` names when `placed`,
-   * as `nsh_core::input::tab_order` walks: right after it, before its
-   * children; one whose view is not met stays where it is. */
+   * in its `reading-order` where the browser reads it so: not in a
+   * sleeping view, `orderReading`), with overlays placed after the view
+   * their `tabAfter` names when `placed`, as `nsh_core::input::tab_order`
+   * walks: right after it, before its children; one whose view is not met
+   * stays where it is. */
   tabStops(scope, placed) {
     const out = [];
     const waiting = new Map();
@@ -14235,7 +14648,7 @@ class Player {
       if (el.inert) return;
       if (el.matches(TAB_STOPS) && el.tabIndex >= 0 && !el.disabled && el.getClientRects().length > 0) out.push(el);
       let children = [...el.children];
-      if (el.style?.readingFlow === "source-order") {
+      if (el.classList.contains("nsh-reading") && getComputedStyle(el).readingFlow === "source-order") {
         children.sort((a, b) => (Number(a.style?.readingOrder) || 0) - (Number(b.style?.readingOrder) || 0));
       } else if (placed && this.restacked) {
         // Views a `zIndex` moved after their siblings go back to their
