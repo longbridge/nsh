@@ -557,7 +557,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   answers itself (`view.rs`); iOS a pressed toggle carries the selected trait (UIKit's toggle
   trait is iOS 17's), mixed, `current` and `invalid` are spoken in the value (an input's `invalid` in the hint, its value
   being its text: with VoiceOver's hints turned off it is not spoken), `group` / `region` / `navigation` / `tree` /
-  `toolbar` are semantic-group containers named by their label (never one element hiding their content), no level; Android a toggle
+  `toolbar` are semantic-group containers named by their label (never one element hiding their content), and so are
+  `alert` / `status` / `table` / `grid` unless they hold no element, when a labelled one is an element itself
+  (`native_view.rs` `is_element`), no level; Android a toggle
   is a checkable `ToggleButton`, `current` and mixed go in the state description, `invalid` there too and in
   `setContentInvalid`, roles without a widget class in the
   role description, no level; Windows a toggle has the Toggle pattern (and "toggle button"), landmarks

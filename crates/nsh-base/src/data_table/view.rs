@@ -29,7 +29,8 @@ use std::{
 
 use nsh_core::{
     TouchEvent, TouchPhase,
-    element::{EventKind, EventPayload, Style},
+    element::{EventKind, EventPayload, Style, os},
+    platform::Os,
     prelude::*,
 };
 
@@ -523,6 +524,7 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                 .min_h(relative(1.0))
                                 .h(move || Length::from(px(strip_dt.geo().y.extent() as f32)))
                                 .element_ref(&hit_view)
+                                .when(voice_over(), |v| v.accessible(false))
                                 // A custom cell's own cursor (#4971).
                                 .cursor({
                                     let cursor = dt.cell_cursor;
@@ -907,6 +909,17 @@ impl Dt {
     }
 }
 
+/// VoiceOver stops at the cells of a table one by one. It passes over all
+/// that is in a view without an area or out of sight, so the views the rows
+/// and titles are placed from cover them; a view that takes presses is one
+/// element, which hides the cells in a row and makes the hit layer a button
+/// without a name. Its double tap on a cell touches the hit layer there, as
+/// a finger does. The other platforms read rows by their role, which a view
+/// that is no element loses on some.
+fn voice_over() -> bool {
+    os() == Os::Ios
+}
+
 /// The width of region `which`, as a style.
 fn region_width<E: Element>(el: E, dt: Dt, which: Region) -> E {
     match which {
@@ -924,6 +937,14 @@ fn region_width<E: Element>(el: E, dt: Dt, which: Region) -> E {
                 0.0
             }))
         }),
+    }
+}
+
+/// The width of what region `which` scrolls, from its origin: its rows'.
+fn origin_width<E: Element>(el: E, dt: Dt, which: Region, w: Windows) -> E {
+    match which {
+        Region::Scroll => el.w(move || Length::from(px(w.span.get()))),
+        _ => region_width(el, dt, which),
     }
 }
 
@@ -1061,6 +1082,7 @@ fn region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoElement {
         );
         let x_dt = content_dt.clone();
         let sel_dt = content_dt.clone();
+        let (size_dt, height_dt) = (content_dt.clone(), content_dt.clone());
         view()
             .absolute()
             .top_0()
@@ -1076,6 +1098,13 @@ fn region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoElement {
                 // cell's frame would be sent again at each scroll frame.
                 view()
                     .absolute()
+                    // The rows in view start in their chunk: at its size, the
+                    // origin meets the region wherever the table is scrolled,
+                    // and is not sized again as rows come and go.
+                    .when(voice_over(), move |v| {
+                        origin_width(v, size_dt.clone(), which, w)
+                            .h(move || Length::from(px(ROW_CHUNK as f32 * height_dt.row_height())))
+                    })
                     .top(move || {
                         let g = content_dt.geo();
                         let origin = w.row_origin.get() as f64 * g.row_height as f64;
@@ -1346,6 +1375,7 @@ fn body_row(
     let el = parts_with(
         view()
             .role(AccessibilityRole::Row)
+            .when(voice_over(), |v| v.accessible(false))
             .absolute()
             .left_0()
             .style_when(move || row.get().is_none(), |s| s.hidden())
@@ -1868,6 +1898,7 @@ fn header_region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoEl
             x_dt.clone(),
             row_dt.clone(),
         );
+        let size_dt = width_dt.clone();
         let list = match which {
             Region::Fixed => w.fixed_cols,
             Region::End => w.end_cols,
@@ -1883,6 +1914,7 @@ fn header_region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoEl
             .child(
                 view()
                     .absolute()
+                    .when(voice_over(), |v| origin_width(v, size_dt.clone(), which, w))
                     .top_0()
                     .bottom_0()
                     .left(move || match which {
