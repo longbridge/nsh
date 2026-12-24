@@ -8,9 +8,13 @@
 //! deeper content as its text ([`plain_text`]), and hold the tree in an
 //! [`Mdast`], which drops it level by level.
 
-use std::ops::{Deref, DerefMut};
+use std::{
+    ops::{Deref, DerefMut},
+    sync::OnceLock,
+};
 
 use markdown::mdast::Node;
+use regex::Regex;
 
 /// A parsed tree, dropped without recursion: a tree of thousands of levels
 /// (a degenerate reply) ran the stack out when dropped as a `Node`.
@@ -52,6 +56,17 @@ impl Drop for Mdast {
 
 fn has_children(node: &Node) -> bool {
     node.children().is_some_and(|children| !children.is_empty())
+}
+
+/// Unicode punctuation as CommonMark counts it: the general categories P
+/// (punctuation) and S (symbols).
+pub(crate) fn is_punctuation(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_punctuation();
+    }
+    static PUNCTUATION: OnceLock<Regex> = OnceLock::new();
+    let regex = PUNCTUATION.get_or_init(|| Regex::new(r"[\p{P}\p{S}]").expect("valid pattern"));
+    regex.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
 /// The text of `nodes`, as `to_string` gives it (literals' values in order,

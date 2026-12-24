@@ -75,6 +75,11 @@ function App() {
       const runs = schema.parseMarkdown(md).content?.[0].content;
       return runs?.map((run) => `${run.text}[${run.marks?.map((mark) => mark.type).sort().join(",")}]`).join("") ?? "";
     });
+    step("Unicode spaces", () => {
+      const md = schema.serialize(schema.parseMarkdown("**&#160;Plan&#12288;**"));
+      const run = schema.parseMarkdown(md).content?.[0].content?.[0];
+      return `${run?.marks?.[0]?.type} ${run?.text === "\u00a0Plan\u3000"}`;
+    });
     step("Link label", () => {
       const label = schema.parseMarkdown('[https://example.org](/guide "Guide")').content?.[0].content?.[0];
       const attrs = label?.marks?.[0].attrs;

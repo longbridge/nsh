@@ -58,6 +58,10 @@ marks and keeps schema order for ties. Closing both and reopening bold would wri
 literal asterisks on import. If a link or strikethrough splits the run, a character reference keeps an
 internal space or tab inside the reopened emphasis.
 
+The Markdown writer encodes a Unicode space just inside an emphasis or strikethrough delimiter as a
+numeric character reference. Markdown sees the reference's `&` or `;` as punctuation. If a word touches
+the other side of the delimiter, the writer encodes that word's nearest character too.
+
 ## Steps and transactions
 
 Every change is a step: it applies to a document or fails, has a `StepMap` that maps positions across it, inverts
