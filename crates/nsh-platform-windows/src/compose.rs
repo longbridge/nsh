@@ -131,8 +131,10 @@ impl Placement {
 static NEXT_COMPOSITION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The DirectComposition tree of one surface's window. Made with its first
-/// web view or composed component (a child window of an NSH host's makes
-/// one at creation, [`crate::window::create`]), gone with the last (each
+/// web view or composed component, or at creation for a transparent
+/// window and a child window of an NSH host's
+/// ([`crate::window::create`], kept with the window). A made-for-hosts
+/// tree is gone with the last web view or composed component (each
 /// [`Portal`], and each composed component's item, holds it).
 pub(crate) struct Composition {
     id: u64,

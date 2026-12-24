@@ -862,10 +862,10 @@ fn remove_script(webview: &ICoreWebView2, id: &str) {
     let _ = unsafe { webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id)) };
 }
 
-/// A web view: its visuals and, once made, its controller.
 /// Rebind attempts against one window before giving up for that move.
 const MAX_REBIND_ATTEMPTS: u8 = 3;
 
+/// A web view: its visuals and, once made, its controller.
 pub(crate) struct WebItem {
     emitter: Emitter,
     surface: Weak<Surface>,
@@ -3806,6 +3806,9 @@ impl WebItem {
         }
         // Its visuals leave the composition (gone with the last web view).
         self.portal.borrow_mut().take();
+        if let Some(surface) = self.surface.upgrade() {
+            surface.note_host_closed();
+        }
         self.invalidate();
     }
 

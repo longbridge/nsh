@@ -1475,6 +1475,9 @@ impl ComponentItem {
             return;
         }
         self.clear_binding();
+        if let Some(surface) = self.surface.upgrade() {
+            surface.note_host_closed();
+        }
         if let Some(child) = self.embedded.take() {
             // Detached without drawing: this window is hidden below and
             // the component dropped, so a frame on the child's own
@@ -1613,7 +1616,7 @@ impl Hosted for ComponentItem {
             if let Some(child) = child {
                 let pixels = (at.size.0.max(1) as u32, at.size.1.max(1) as u32);
                 if child.pixel_size() != pixels {
-                    child.resized(pixels, surface.scale());
+                    child.resized(pixels, crate::window::dpi(child.hwnd()) as f32 / 96.0);
                 }
             }
         }

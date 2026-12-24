@@ -334,14 +334,14 @@ pub(crate) fn roots(surface: &Surface) -> Vec<NshView> {
         .collect()
 }
 
-/// The window `view` shows in: the dialog root of the window of the app's
-/// own its tree is in, else `ROOT_ID` (the main window's tree, or none).
 /// Whether `view` is in `surface`'s root window (not a window of the
 /// app's own).
 pub(crate) fn is_root_window(surface: &Surface, view: &NshView) -> bool {
     window_of(surface, view) == ROOT_ID
 }
 
+/// The window `view` shows in: the dialog root of the window of the app's
+/// own its tree is in, else `ROOT_ID` (the main window's tree, or none).
 pub(crate) fn window_of(surface: &Surface, view: &NshView) -> NodeId {
     let mut top = view.clone();
     while let Some(p) = top.parent_view() {

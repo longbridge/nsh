@@ -514,8 +514,7 @@ impl<'a> DrawCx<'a> {
             && t.M12 == 0.0
             && t.M21 == 0.0
             && t.M11 != 0.0
-            && t.M22 != 0.0
-            && (t.M11.abs() == t.M22.abs() || radii.is_zero());
+            && t.M22 != 0.0;
         let (fx, fy) = if scaled {
             (t.M11.abs(), t.M22.abs())
         } else {
@@ -559,8 +558,19 @@ impl<'a> DrawCx<'a> {
             (size.0 * fx * s).round() as i32,
             (size.1 * fy * s).round() as i32,
         );
-        // Radii scale with x (a portal's corners are circular).
-        let radii_px = radii.to_array().map(|r| r.0 * fx * s);
+        // Radii scale with x: `Placement` carries one radius per
+        // corner, circular in pixels, so a non-uniform scale's y
+        // radius is approximated by its x one. A flip permutes the
+        // corners onto the AABB's.
+        let mut radii_px = radii.to_array().map(|r| r.0 * fx * s);
+        if scaled && t.M11 < 0.0 {
+            radii_px.swap(0, 1);
+            radii_px.swap(2, 3);
+        }
+        if scaled && t.M22 < 0.0 {
+            radii_px.swap(0, 3);
+            radii_px.swap(1, 2);
+        }
         let bounds = crate::compose::map_bounds(
             &matrix,
             &rect_f(0.0, 0.0, size_px.0 as f32, size_px.1 as f32),
@@ -9199,11 +9209,37 @@ mod tests {
         let Ok(gfx) = gfx::get() else {
             return;
         };
-        // (scale, expected window-rect origin): scaled about the
-        // container's centre (100, 100), the host's (20, 20)-(120, 80)
-        // box maps to (-60, -60)-(140, 60) at 2x, and to the AABB
-        // (60, 140)-(260, 260) at -2x.
-        for (scale, origin) in [(2.0f32, (-60, -60)), (-2.0f32, (60, 140))] {
+        // (transforms, expected window-rect origin, expected size,
+        // expected corner radii): scaled about the container's centre
+        // (100, 100), the host's (20, 20)-(120, 80) box maps to
+        // (-60, -60)-(140, 60) at 2x, to the AABB (60, 140)-(260, 260)
+        // at -2x (both flips: the corner radii rotate too), and to
+        // (-60, 20)-(140, 80) at scaleX 2 (radii scale with x).
+        // Host corner radii in points: [TL 4, TR 8, BR 12, BL 16].
+        for (transforms, origin, size, radii) in [
+            (
+                [(nsh_core::TransformKind::Scale, 2.0f32)].as_slice(),
+                (-60, -60),
+                (200, 120),
+                [8.0, 16.0, 24.0, 32.0],
+            ),
+            (
+                [(nsh_core::TransformKind::Scale, -2.0f32)].as_slice(),
+                (60, 140),
+                (200, 120),
+                [24.0, 32.0, 8.0, 16.0],
+            ),
+            (
+                [
+                    (nsh_core::TransformKind::ScaleX, 2.0f32),
+                    (nsh_core::TransformKind::ScaleY, 1.0f32),
+                ]
+                .as_slice(),
+                (-60, 20),
+                (200, 60),
+                [8.0, 16.0, 24.0, 32.0],
+            ),
+        ] {
             let surface = Surface::new(Default::default());
             surface.resized((400, 400), 1.0);
             surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
@@ -9215,7 +9251,9 @@ mod tests {
             );
             {
                 let mut transform = nsh_core::Transform::IDENTITY;
-                transform.push(nsh_core::TransformKind::Scale, scale);
+                for &(kind, value) in transforms {
+                    transform.push(kind, value);
+                }
                 container.state_mut().style.transform = transform;
             }
             let host = view(
@@ -9224,6 +9262,16 @@ mod tests {
                 ViewKind::Native,
                 rect(20.0, 20.0, 100.0, 60.0),
             );
+            {
+                let mut s = host.state_mut();
+                s.style.overflow_hidden = true;
+                s.style.corner_radius = nsh_core::Corners {
+                    top_left: Some(Points(4.0)),
+                    top_right: Some(Points(8.0)),
+                    bottom_right: Some(Points(12.0)),
+                    bottom_left: Some(Points(16.0)),
+                };
+            }
             let item: Rc<dyn Hosted> = Rc::new(Item);
             host.state_mut().natives.push(crate::view::Native {
                 item,
@@ -9232,22 +9280,23 @@ mod tests {
 
             let back = target(&gfx, (400, 400));
             let drawn = draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
-            assert_eq!(drawn.composed.len(), 1, "scale {scale}");
+            assert_eq!(drawn.composed.len(), 1, "transforms {transforms:?}");
             let at = &drawn.composed[0].at;
             assert_eq!(
                 (at.matrix.M11, at.matrix.M12, at.matrix.M21, at.matrix.M22),
                 (1.0, 0.0, 0.0, 1.0),
-                "scale {scale}"
+                "transforms {transforms:?}"
             );
-            assert_eq!(at.size, (200, 120), "scale {scale}");
-            assert_eq!(drawn.items.len(), 1, "scale {scale}");
+            assert_eq!(at.size, size, "transforms {transforms:?}");
+            assert_eq!(at.radii, radii, "transforms {transforms:?}");
+            assert_eq!(drawn.items.len(), 1, "transforms {transforms:?}");
             let rect = drawn.items[0].1;
             assert_eq!(
                 (rect.right - rect.left, rect.bottom - rect.top),
-                (200, 120),
-                "scale {scale}"
+                size,
+                "transforms {transforms:?}"
             );
-            assert_eq!((rect.left, rect.top), origin, "scale {scale}");
+            assert_eq!((rect.left, rect.top), origin, "transforms {transforms:?}");
         }
     }
 }

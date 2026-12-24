@@ -534,9 +534,12 @@ pub(crate) struct Surface {
     /// Host surfaces waiting for this surface to let go (see
     /// `note_host_waiting`): woken by the next transplant away.
     waiting_hosts: RefCell<Vec<Weak<Surface>>>,
-    /// A composition installed only as `composition` (no base): kept
-    /// alive here so the Weak does not die with its maker.
-    held_composition: RefCell<Option<Rc<crate::compose::Composition>>>,
+    /// `composition` was installed by a transplant restore (the surface
+    /// had one before embedding, or hosted items need one at leave)
+    /// rather than by [`Surface::compose`] for a hosted item: only the
+    /// latter is released when its last hosted item closes
+    /// ([`Surface::note_host_closed`]), so partial frames resume.
+    composition_restored: Cell<bool>,
     /// Surfaces nested in this surface's composition
     /// ([`Surface::embed_under`]), kept by `transplant` as they nest
     /// and leave.
@@ -680,7 +683,7 @@ impl Surface {
             own_composition: Cell::new(false),
             had_composition: Cell::new(false),
             waiting_hosts: RefCell::default(),
-            held_composition: RefCell::default(),
+            composition_restored: Cell::new(false),
             nested: RefCell::default(),
             composed: RefCell::default(),
             on_resized: RefCell::default(),
@@ -1832,6 +1835,7 @@ impl Surface {
         // A transparent window's own: its swap chain is already a visual.
         if let Some(c) = self.base.borrow().clone() {
             *self.composition.borrow_mut() = Rc::downgrade(&c);
+            self.composition_restored.set(false);
             return Ok(c);
         }
         let hwnd = self.hwnd();
@@ -1842,7 +1846,19 @@ impl Surface {
         }
         let c = crate::compose::Composition::new(hwnd)?;
         *self.composition.borrow_mut() = Rc::downgrade(&c);
+        self.composition_restored.set(false);
         Ok(c)
+    }
+
+    /// A hosted item closed: if none in the root window needs a
+    /// composition anymore and `composition` was installed by
+    /// [`Surface::compose`] for one (not restored by a transplant),
+    /// release it, so the window draws partial frames again instead of
+    /// whole ones for the rest of its life.
+    pub(crate) fn note_host_closed(&self) {
+        if !self.composition_restored.get() && !crate::native::has_composed_hosts(self) {
+            *self.composition.borrow_mut() = Default::default();
+        }
     }
 
     pub(crate) fn embedded_in(&self) -> Option<(Weak<Surface>, NodeId)> {
@@ -1955,6 +1971,15 @@ impl Surface {
             }
             chain = current.embedded_in().and_then(|(h, _)| h.upgrade());
         }
+        // Only a surface made composition-shown can nest: a plain Win32
+        // parent's child keeps its HWND swap chain (the recognition in
+        // `window::embedded_surface` already filters it; refused here
+        // too so the invariant holds at this seam itself).
+        if !self.own_composition.get() {
+            return Err(EmbedRefusal::Failed(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_INVALIDARG,
+            )));
+        }
         if self.painting.get() {
             return Err(EmbedRefusal::Busy);
         }
@@ -1963,7 +1988,7 @@ impl Surface {
         if !self.transplant(
             Some(nested.clone()),
             Some((Rc::downgrade(host_surface), view)),
-            had.then(|| nested.clone()),
+            had,
         ) {
             nested.detach();
             return Err(EmbedRefusal::Busy);
@@ -1975,22 +2000,18 @@ impl Surface {
     }
 
     /// Undoes [`Surface::embed_under`]: the tree goes back onto this
-    /// surface's own window — its own composition when it was made
-    /// composition-shown ([`own_composition`](Surface::own_composition)),
-    /// its HWND swap chain otherwise — its hosted items are rebound,
-    /// and it draws again there. `false` while a frame owns the surface,
-    /// or when its own composition cannot be made: the nested tree
-    /// stays (logged), so no caller proceeds as if detached.
+    /// surface's own window and its own composition (only a surface
+    /// made composition-shown can be nested), its hosted items are
+    /// rebound, and it draws again there. `false` while a frame owns
+    /// the surface, or when its own composition cannot be made: the
+    /// nested tree stays (logged), so no caller proceeds as if detached.
     pub(crate) fn leave_embedded(self: &Rc<Self>) -> bool {
         if !self.is_embedded() {
             *self.embedded_in.borrow_mut() = None;
             self.had_composition.set(false);
             return true;
         }
-        // Made composition-shown: its own composition becomes the base
-        // again. Made plain: `base` stays `None` (its HWND swap chain),
-        // while the fresh composition (the `Weak` only) rebinds the
-        // hosted items that need one.
+        // Its own composition becomes the base again.
         let own = match crate::compose::Composition::new(self.hwnd()) {
             Ok(c) => c,
             Err(err) => {
@@ -2003,9 +2024,7 @@ impl Surface {
         // setting it unconditionally would force whole frames on a
         // surface that drew partial ones.
         let install = self.had_composition.get() || crate::native::has_composed_hosts(self);
-        let next = self.own_composition.get().then(|| own.clone());
-        let composition_install = install.then(|| own.clone());
-        if !self.transplant(next, None, composition_install) {
+        if !self.transplant(Some(own.clone()), None, install) {
             log::warn!("surface: cannot leave the host composition while painting");
             return false;
         }
@@ -2029,7 +2048,7 @@ impl Surface {
             self.had_composition.set(false);
             return;
         }
-        if !self.transplant(None, None, None) {
+        if !self.transplant(None, None, false) {
             log::warn!("surface: cannot detach from the host composition while painting");
         } else {
             self.had_composition.set(false);
@@ -2037,8 +2056,8 @@ impl Surface {
     }
 
     /// Registers `host` as waiting for this surface to let go: the next
-    /// transplant away wakes it (`invalidate_main`), so its bind is
-    /// retried without polling.
+    /// transplant away wakes it ([`Surface::invalidate`], all its
+    /// windows), so its bind is retried without polling.
     pub(crate) fn note_host_waiting(&self, host: &Rc<Surface>) {
         let mut waiting = self.waiting_hosts.borrow_mut();
         if !waiting
@@ -2052,18 +2071,18 @@ impl Surface {
     /// Swaps the composition this surface's tree hangs on (`next` is the
     /// base: the nested composition while embedded, this window's own
     /// or `None` otherwise), releasing its swap chains and detaching
-    /// the old tree first. `composition_install` is installed as the
-    /// surface's composition (`composition()`), which every frame with
-    /// one draws whole: callers pass it only when the surface had a
-    /// composition before embedding or has hosted items needing one now.
-    /// `false` while a frame owns the surface or its swap chain is
-    /// borrowed: nothing is detached or released, and the caller keeps
-    /// the current tree (logged there).
+    /// the old tree first. `restore_composition` also installs `next`
+    /// as the surface's composition (`composition()`), which every
+    /// frame with one draws whole: callers pass it only when the
+    /// surface had a composition before embedding or has hosted items
+    /// needing one now. `false` while a frame owns the surface or its
+    /// swap chain is borrowed: nothing is detached or released, and
+    /// the caller keeps the current tree (logged there).
     fn transplant(
         self: &Rc<Self>,
         next: Option<Rc<crate::compose::Composition>>,
         embedded: Option<(Weak<Surface>, NodeId)>,
-        composition_install: Option<Rc<crate::compose::Composition>>,
+        restore_composition: bool,
     ) -> bool {
         if self.painting.get() || self.swap.try_borrow_mut().is_err() {
             return false;
@@ -2074,13 +2093,11 @@ impl Surface {
         }
         *self.composition.borrow_mut() = Default::default();
         *self.base.borrow_mut() = next.clone();
-        if let Some(install) = &composition_install {
-            *self.composition.borrow_mut() = Rc::downgrade(install);
+        self.composition_restored
+            .set(restore_composition && next.is_some());
+        if restore_composition && let Some(next) = &next {
+            *self.composition.borrow_mut() = Rc::downgrade(next);
         }
-        *self.held_composition.borrow_mut() = match (&next, &composition_install, &embedded) {
-            (None, Some(install), None) => Some(install.clone()),
-            _ => None,
-        };
         let previous = self.embedded_in.borrow_mut().take();
         *self.embedded_in.borrow_mut() = embedded.clone();
         if let Some((host, _)) = &previous
@@ -2090,12 +2107,12 @@ impl Surface {
                 .borrow_mut()
                 .retain(|weak| weak.upgrade().is_none_or(|s| s.key() != self.key()));
             // A view waiting to take this surface over nests at its next
-            // frame: ask its host to draw one.
-            host.invalidate_main();
+            // frame: ask its host (all its windows) to draw one.
+            host.invalidate();
         }
         for waiting in std::mem::take(&mut *self.waiting_hosts.borrow_mut()) {
             if let Some(host) = waiting.upgrade() {
-                host.invalidate_main();
+                host.invalidate();
             }
         }
         if let Some((host, _)) = &embedded
@@ -4780,6 +4797,37 @@ mod tests {
                 "detaching overlay visual must expose blue underlay at center, got RGB {detached_center:?}"
             );
         }
+    }
+
+    /// A composition installed by `compose` for a hosted item is
+    /// released when the last such item closes (partial frames
+    /// resume); one restored by a transplant stays.
+    #[test]
+    fn a_host_installed_composition_is_released_when_no_host_remains() {
+        let surface = Surface::new(Environment::default());
+        let _window = TestWindow(
+            crate::window::create(&surface, "test/host-closed", (120, 80), None, false).unwrap(),
+        );
+        pump();
+
+        // Kept alive as a hosted item would keep it, dropped as one
+        // would be when it closes.
+        let hosted = surface.compose().expect("window composition");
+        assert!(surface.composition().is_some());
+        surface.note_host_closed();
+        assert!(
+            surface.composition().is_none(),
+            "no hosted item remains: partial frames resume"
+        );
+        drop(hosted);
+
+        let restored = surface.compose().expect("window composition");
+        assert!(surface.transplant(Some(restored), None, true));
+        surface.note_host_closed();
+        assert!(
+            surface.composition().is_some(),
+            "a transplant-restored composition stays"
+        );
     }
 
     #[test]
