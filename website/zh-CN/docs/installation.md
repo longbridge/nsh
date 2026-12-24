@@ -45,6 +45,8 @@ nsh --version
 
 安装脚本会将文件放入 `~/.nsh` 并软链 `~/.local/bin/nsh`（Windows 安装到 `%LOCALAPPDATA%\nsh\bin`，请新开终端生效）。设置 `NSH_VERSION=v0.10.0` 可固定版本，设置 `NSH_INSTALL_DIR` 可指定目录。
 
+`cargo install nsh-cli` 只会构建命令本身，不包含运行应用所需的运行时，因此要使用 `nsh run` 和 `nsh package`，请选择上面任一安装方式。
+
 如需手动安装或编写脚本，每次发布均提供不含版本号的压缩包（`nsh-macos-arm64.tar.gz`、`nsh-macos-x86_64.tar.gz`、`nsh-linux-x86_64.tar.gz`、`nsh-linux-arm64.tar.gz`、`nsh-windows-x86_64.zip`、`nsh-windows-arm64.zip`，均附带 `.sha256` 校验文件），固定下载地址为 `https://github.com/longbridge/nsh/releases/latest/download/<archive>`。独立嵌入 SDK 单独提供：`nsh-embed-ios.zip` 与 `nsh-embed-android.zip`（[嵌入现有应用](./embedding.md)）。
 
 > [!NOTE]
