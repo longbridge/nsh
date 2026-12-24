@@ -124,9 +124,10 @@ The values below are the dark theme's.
   and a dark bead on the light theme). The favicon (`favicon.svg`) is the
   mark on a transparent background, its colours switching with
   `prefers-color-scheme` inside the SVG; `apple-touch-icon.png` and
-  `icon-512.png` are the light mark on a plain `#f3f3ef` square. The gallery's
-  app icon is `public/brand/nsh-app-icon-dark.png`: the mark on a top-lit
-  graphite ground.
+  `icon-512.png` are `nsh-logo-on-light-opaque.png` made smaller. Link cards
+  show them beside the site's name, so they are always the logo, never the app
+  icon: the green tile (`public/brand/nsh-app-icon-*.png`) is for apps such as
+  the gallery.
 - The brand page (`/brand`, linked from the footer): the logo, solid logos,
   app icons, README banners, social previews and link preview, downloadable
   from `public/brand/`.
@@ -150,11 +151,12 @@ marks drawn by `design/mark.js`.
   side may look heavier. Highlights sit only at the upper left, are gradients rather than flat white, and stop short of the
   outline, which stays clean and closed.
 - **On light** (`design/nsh-mark-light.png`): the arch is solid, in a deep, rich
-  green that stays clear on white, with a black glass bead. Pale green light falls through the arch onto the ground,
+  green that stays clear on white without glaring, with a black glass bead. Its bright greens are
+  a small step less bright than on dark (0.05 of OKLCH lightness, `calm` in `design/mark.js`), in the same hue. Pale green light falls through the arch onto the ground,
   short and close, so the mark stays centred; the bead's own shadow is a
   neutral grey. No dark or grey shadow around the arch.
-- **On dark** (`design/nsh-mark-dark.png`): the arch is the same green,
-  with no cast light; the bead is white glass that lets a
+- **On dark** (`design/nsh-mark-dark.png`): the arch is the same green at its
+  full brightness, with no cast light; the bead is white glass that lets a
   little of the ground through.
 - **The bead contrasts with the arch**, in the logo, in lightness, never in another hue and
   never in the arch's green. What it reflects is the arch, seen from the
