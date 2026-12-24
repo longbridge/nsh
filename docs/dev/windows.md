@@ -155,7 +155,10 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   window's background before it waits for the layout (`window::fill`; DWM never shows a window swap chain's own
   background color). Growing a normal app window with a custom caption prepares and presents a frame for the
   proposed client size in `WM_SIZING`. For a hidden title bar, NSH subtracts the system frame from the proposed
-  outer size. `WM_SIZE` reuses the frame when the actual client size and DPI match.
+  outer size. `WM_SIZE` reuses the frame when the actual client size and DPI match. The same is done for a window
+  about to maximize, in `WM_WINDOWPOSCHANGING`: every way to maximize sends it, and `WM_NCCALCSIZE` answers the client
+  area of the proposed frame. An app that lays out in more than `RESIZE_WAIT` (16 ms) still shows its last layout until
+  the new one arrives.
 - **Text is typeset on the engine thread** with DirectWrite's shared, free-threaded factory; the final layout is plain
   data (glyph runs recorded through a text renderer of NSH's own), which the main thread only draws and hit-tests
   (`text.rs`).

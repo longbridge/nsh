@@ -1085,14 +1085,61 @@ pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, mut rect: RECT, 
         rect.right -= right;
         rect.bottom -= bottom;
     }
-    let pixels = rect_pixels(rect);
+    prepare(surface, &window, rect_pixels(rect));
+}
+
+/// Presents a frame of a window that is about to maximize, before it grows:
+/// `pos` is the frame it is given (`WM_WINDOWPOSCHANGING`, which every way to
+/// maximize sends). Its style says maximized by then.
+pub(crate) fn prepare_maximized(surface: &Rc<Surface>, id: NodeId, pos: &WINDOWPOS) {
+    if pos.flags.contains(SWP_NOSIZE) {
+        return;
+    }
+    let Some(window) = get(surface, id) else {
+        return;
+    };
+    let hwnd = window.hwnd;
+    // SAFETY: querying the mode of a live window.
+    if !unsafe { IsZoomed(hwnd) }.as_bool()
+        || !window.is_opened()
+        || !crate::window::is_paintable(hwnd)
+        || crate::window::is_full_screen(hwnd)
+        // Composed (web view) windows place their own content.
+        || window.web.borrow().upgrade().is_some()
+    {
+        return;
+    }
+    // The client area the window itself will answer for that frame.
+    let mut params = NCCALCSIZE_PARAMS::default();
+    params.rgrc[0] = RECT {
+        left: pos.x,
+        top: pos.y,
+        right: pos.x + pos.cx,
+        bottom: pos.y + pos.cy,
+    };
+    // SAFETY: a synchronous message to this thread's window, whose parameters
+    // outlive it.
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_NCCALCSIZE,
+            Some(WPARAM(1)),
+            Some(LPARAM(&raw mut params as isize)),
+        );
+    }
+    prepare(surface, &window, rect_pixels(params.rgrc[0]));
+}
+
+/// Draws and presents `window` at the client size `pixels`, if that is a
+/// growth, which its next `WM_SIZE` then does not draw again.
+fn prepare(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
     let current = window.pixels.get();
     if pixels == current || pixels.0 < current.0 || pixels.1 < current.1 {
         return;
     }
     window.prepared_size.set(None);
-    resize_to(surface, &window, pixels);
-    paint(surface, &window);
+    resize_to(surface, window, pixels);
+    paint(surface, window);
     let swap = window.swap.borrow();
     if swap
         .as_ref()
@@ -1137,21 +1184,7 @@ fn prepare_growth(
         rect.right -= right;
         rect.bottom -= bottom;
     }
-    let pixels = rect_pixels(rect);
-    let current = window.pixels.get();
-    if pixels == current || pixels.0 < current.0 || pixels.1 < current.1 {
-        return;
-    }
-    window.prepared_size.set(None);
-    resize_to(surface, window, pixels);
-    paint(surface, window);
-    let swap = window.swap.borrow();
-    if swap
-        .as_ref()
-        .is_some_and(|chain| chain.size == pixels && chain.shows_a_frame())
-    {
-        window.prepared_size.set(Some(pixels));
-    }
+    prepare(surface, window, rect_pixels(rect));
 }
 
 struct PaintingGuard<'a>(&'a Cell<bool>);
