@@ -5660,8 +5660,9 @@ class Player {
     if (focusable) el.tabIndex = 0;
     // Programmatic focus only for what screen-reader focus moved to; an
     // element Tab reaches without a `tabindex` (a link, `web={{ element }}`)
-    // keeps none while it has no area or is in a disabled view.
-    else if (el._a11yFocus || (native && (!seen || off))) el.tabIndex = -1;
+    // keeps none while it has no area, is hidden, is in a disabled view, or
+    // is kept out of Tab order (`focusable={false}`).
+    else if (el._a11yFocus || (native && (!seen || off || p?.focusable === false || p?.hidden))) el.tabIndex = -1;
     else if (el.hasAttribute("tabindex")) el.removeAttribute("tabindex");
     // No longer a stop with the focus on it: it leaves, as on macOS (browsers
     // move it without a `blur`, which would leave `focus:` on).
@@ -12198,7 +12199,7 @@ class Player {
           if (text) this.announce(text);
           break;
         }
-        if (!el.hasAttribute("tabindex")) {
+        if (!el.hasAttribute("tabindex") || el.tabIndex < 0) {
           el.tabIndex = -1;
           el._a11yFocus = true;
         }

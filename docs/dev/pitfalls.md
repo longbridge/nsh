@@ -633,6 +633,10 @@ Things that were found the hard way. Read the section of the area you change bef
   content changes come from the views' common ancestor, which has no focus), refreshes through
   `notifySubtreeAccessibilityStateChanged` (merged by the framework). Sending while
   `AccessibilityManager.isEnabled()` is false throws on the main thread.
+- **Android, logger**: NSH installs its logger as the first view is made, once the app's UI sets were built, so an
+  app's own (`log::set_logger` in its `#[native_module]`) comes first. Not in `JNI_OnLoad`: that code may need the
+  `Context`, which the first `NshView` brings. An error NSH can log before then uses `logger::early_error!`; other
+  `log` lines from before, those of the app's first `#[native_module]` run included, are dropped.
 - **Android, JNI**: cache classes and method ids in `JNI_OnLoad`; wrap every call from the (permanently attached) engine thread in
   a local frame (`java::with_env`), or local references pile up.
 - **Android, the native handle and `NshView.destroy`**: `destroy` frees the handle on the UI thread, and a view still
@@ -830,7 +834,7 @@ Things that were found the hard way. Read the section of the area you change bef
   `Choreographer` callback, posted only while a request waits, not from the host's `ViewTreeObserver`: a dialog's
   content shows in the dialog's own window, whose tree the host's observer never hears from, while `Choreographer`
   frames reach every window of the thread.
-- **Android, opacity animations and outer box shadows**: at alpha < 1 with overlapping rendering (the default) HWUI composites the view into an offscreen buffer clipped to its bounds, cutting the outer box shadows the `Decor` draws outside them: the shadow vanishes for the whole animation and pops back when it ends. Decor-bearing views therefore report `hasOverlappingRendering() == false` while they carry outer shadows (the alpha then applies per draw op and the shadow fades with the content), at the cost of overlapping content inside such a view blending imprecisely while it fades.
+- **Android, opacity animations and outer box shadows**: at alpha < 1 with overlapping rendering (the default) HWUI composites the view into an offscreen buffer clipped to its bounds, cutting the outer box shadows the `Decor` draws outside them: the shadow vanishes for the whole animation and pops back when it ends. Decor-bearing views therefore report `hasOverlappingRendering() == false` while they carry outer shadows (the alpha then applies per draw op and the shadow fades with the content), at the cost of overlapping content inside such a view blending imprecisely while it fades. The alpha then reaches a `TextureView` in it directly, and the system draws an opaque one (the default) without blending, so it fades to black: `VideoBox`, like the shader and GPU views, calls `setOpaque(false)`.
 - **Android, outlines on clipped boxes**: a `Box` that clips its children and has a visible outline but no outer
   shadow leaves `clipToOutline` off and clips its children by path in `drawChildren` (`outlinePathClip`), so `Decor`
   draws the outline outside the border box without a content wrapper. Moving children into a wrapper on focus/active
@@ -1093,10 +1097,18 @@ Things that were found the hard way. Read the section of the area you change bef
   its subtree, until its accessible state is `Hidden` (`access.rs`); GTK's AT-SPI bridge then leaves out the widget
   and its subtree (`gtk_accessible_should_present`; checked with an AT-SPI client on GTK 4.14).
 - **A text view ignores CSS `line-height`**: only labels apply it. An `Input`'s lines get their height from the view's
-  `pixels-above-lines`, `pixels-below-lines` and `pixels-inside-wrap` (`text_input.rs`'s `set_line_box`), which also keep
-  the caret at the font's height. These are added to a line's own height, so a line in a taller fallback font (CJK) comes
-  out taller than `lineHeight` by the difference. In a label a fallback font moves the line's baseline down instead, so
-  a multiline placeholder is placed by its baseline (`placeholder_lift`).
+  `pixels-above-lines`, `pixels-below-lines` and `pixels-inside-wrap` (`text_input.rs`'s `LineBoxes`), which also keep
+  the caret at the font's height. These are added to a line's own height, which leaves out the font's line gap and is
+  taller in a fallback font (CJK): a tag's `line-height`, a factor of each run's height, makes up the difference. One
+  factor for a whole paragraph squeezes its lines without the fallback font, so each font has its own. Do not make it
+  depend on the wrapped line a run is on: that takes a second layout of the text for each width, which doubled the
+  time of a resize. GTK gives an input method's composition no line height (`add_preedit_attrs`), so one in a taller
+  fallback font makes its own line taller until it is committed. A tag needs a character, so the empty line at the end
+  of the text only has the view's pixels, and a paragraph's height is rounded to whole pixels. GTK 4.14 (Ubuntu 24.04)
+  hints a text view's font metrics, so a font there is up to 2 px higher than in a text: measure the line with the text
+  engine's context (`text::line_height_and_gap`), never with the view's. In a label a fallback
+  font moves the line's baseline down instead, so a multiline placeholder is placed by its baseline
+  (`placeholder_lift`).
 - **A text view draws its caret with its own node's `caret-color`**, not its `text` child's: a rule that hides the caret
   has to name `textview` as well (`nsh-composing`).
 

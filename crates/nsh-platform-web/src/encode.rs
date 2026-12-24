@@ -1374,8 +1374,10 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
             let spring = match t.curve {
                 LayoutCurve::Spring(spring) => oscillator(spring),
                 LayoutCurve::FittedSpring { damping_ratio } if t.duration_ms > 0.0 => {
-                    let (zeta, w) = fitted_spring(damping_ratio);
-                    Some([zeta, w / t.duration_ms])
+                    let spring = fitted_spring(damping_ratio);
+                    // It settles in the duration instead of in its own time.
+                    let faster = spring.settle_ms() / t.duration_ms;
+                    oscillator(spring).map(|[zeta, omega]| [zeta, omega * faster])
                 }
                 _ => None,
             };
@@ -1413,37 +1415,25 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
     }
 }
 
-/// A damped spring from 0 to 1 at `x` (the fraction of the duration), its
-/// stiffness chosen so that it settles by the end, as UIKit's
+/// A spring of the damping ratio `damping` as a CSS easing, its stiffness
+/// chosen so that it settles by the end, as UIKit's
 /// `usingSpringWithDamping` fits a spring into the given duration (the
-/// Linux backend's curve).
-fn spring(damping: f32, x: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if x >= 1.0 {
-        return 1.0;
-    }
-    let (zeta, w) = fitted_spring(damping);
-    if zeta == 1.0 {
-        return 1.0 - (1.0 + w * x) * (-w * x).exp();
-    }
-    let wd = w * (1.0 - zeta * zeta).sqrt();
-    let envelope = (-zeta * w * x).exp();
-    1.0 - envelope * ((wd * x).cos() + zeta * w / wd * (wd * x).sin())
+/// desktops' curve).
+fn spring_easing(damping: f32) -> String {
+    let spring = fitted_spring(damping);
+    sampled_easing(|x| {
+        if x >= 1.0 {
+            1.0
+        } else {
+            spring.progress(x * spring.settle_ms())
+        }
+    })
 }
 
-/// [`spring`]'s damping ratio and natural angular frequency (radians per
-/// duration), so that its envelope falls to 1/1000 by the end.
-fn fitted_spring(damping: f32) -> (f32, f32) {
-    const SETTLE: f32 = 6.907_755; // ln(1000)
-    let zeta = damping.clamp(0.05, 1.0);
-    if zeta > 0.999 {
-        // Critically damped: (1 + w x) e^(-w x) reaches 1/1000 at w = 9.23.
-        (1.0, 9.233)
-    } else {
-        (zeta, SETTLE / zeta)
-    }
+/// The spring whose curve, over the time it settles in, is fitted into a
+/// duration ([`spring_easing`]).
+fn fitted_spring(damping: f32) -> Spring {
+    Spring::from_stiffness(1.0).damping_ratio(damping.clamp(0.05, 1.0))
 }
 
 /// A physical spring's damping ratio and natural angular frequency (radians
@@ -1457,14 +1447,9 @@ fn oscillator(spring: Spring) -> Option<[f32; 2]> {
     })
 }
 
-/// Samples of the spring as a CSS `linear()` easing (piecewise linear,
-/// enough points that the overshoot keeps its shape).
-fn spring_easing(damping: f32) -> String {
-    sampled_easing(|x| spring(damping, x))
-}
-
-/// Samples of `curve` (progress at a fraction of the duration, from 0 to
-/// 1) as a CSS `linear()` easing.
+/// Samples of `curve` (progress, from 0 to 1, at a fraction of the
+/// duration) as a CSS `linear()` easing: piecewise linear, with enough
+/// points that an overshoot keeps its shape.
 fn sampled_easing(curve: impl Fn(f32) -> f32) -> String {
     const SAMPLES: usize = 48;
     let mut out = String::from("linear(0");
@@ -2633,12 +2618,18 @@ mod tests {
         let layout = |curve| transition_json(&Some(LayoutTransition::new(curve, 300.0)));
         assert!(layout(LayoutCurve::Spring(physical)).ends_with(",\"spring\":[0.5,0.02]}"));
         assert!(layout(LayoutCurve::EaseIn).ends_with(",\"spring\":null}"));
-        let fitted = layout(LayoutCurve::FittedSpring { damping_ratio: 1.0 });
-        let omega = 9.233_f32 / 300.0;
-        assert!(
-            fitted.ends_with(&format!(",\"spring\":[1,{omega}]}}")),
-            "{fitted}"
-        );
+        // Fitted into 300 ms, the curve is the spring's own over the time it
+        // settles in, also just under critical damping, where that is longer.
+        for damping_ratio in [0.5, 0.98, 1.0] {
+            let fitted = layout(LayoutCurve::FittedSpring { damping_ratio });
+            let omega: f32 = fitted
+                .strip_suffix("]}")
+                .and_then(|json| json.rsplit(',').next()?.parse().ok())
+                .unwrap_or_else(|| panic!("{fitted}"));
+            let own = Spring::from_stiffness(1.0).damping_ratio(damping_ratio);
+            let settles = own.settle_ms() / 1000.0;
+            assert!((omega * 300.0 - settles).abs() < 1e-4 * settles, "{fitted}");
+        }
 
         let mut transition = Transition::default();
         transition.spring = Some(physical);

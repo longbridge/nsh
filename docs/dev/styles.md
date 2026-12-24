@@ -63,7 +63,7 @@
   `@container/name`; `Condition::container`, `deps::CONTAINER`: the nearest ancestor `@container`'s content width as last
   laid out, `Core::container_width`; `Core::containers` lists the containers with the width their subtree was
   resolved at, and `Core::sync_containers` restyles a subtree whose container's width changed after a layout, in
-  another commit round; an insert into a container restyles what it brings, `container_moved`; a width a container
+  another commit round; moving a node into, out of, or between containers restyles what it brings, `container_moved`; a width a container
   comes back to in one commit stops it, the cycle rule; resolved uncached), `portrait:` /
   `landscape:`, `ios:` / `android:` / `web:`, `terminal:`, `pointer-fine:` / `pointer-coarse:` (CSS's `pointer` media
   feature: fine on the desktops, a desktop browser and a terminal (`Environment::desktop()`), coarse on touch), `rtl:` / `ltr:`, `motion-safe:` / `motion-reduce:`, `active:` / `hover:` /

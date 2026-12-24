@@ -908,16 +908,13 @@ fn spring(damping: f32, x: f32) -> f32 {
 }
 
 /// [`spring`]'s damping ratio and its natural angular frequency (radians
-/// per duration), so that its envelope falls to 1/1000 by the end.
+/// per duration), so that it settles by the end.
 fn fitted_spring(damping: f32) -> (f32, f32) {
-    const SETTLE: f32 = 6.907_755; // ln(1000)
     let zeta = damping.clamp(0.05, 1.0);
-    if zeta > 0.999 {
-        // Critically damped: (1 + w x) e^(-w x) reaches 1/1000 at w = 9.23.
-        (1.0, 9.233)
-    } else {
-        (zeta, SETTLE / zeta)
-    }
+    let zeta = if zeta > 0.999 { 1.0 } else { zeta };
+    // At 1 radian per second, as many radians as it takes seconds.
+    let unit = crate::element::Spring::from_stiffness(1.0).damping_ratio(zeta);
+    (zeta, unit.settle_ms() / 1000.0)
 }
 
 /// When a change runs and how it eases.
@@ -2092,6 +2089,65 @@ mod tests {
             let earlier =
                 (0..100).any(|i| (spring.progress(settle * 0.7 + i as f32) - 1.0).abs() > 1e-3);
             assert!(earlier, "{spring:?} settled long before {settle} ms");
+        }
+    }
+
+    /// How far a move along `curve` is from its target just before it ends:
+    /// what it jumps on its last step.
+    fn last_step(curve: LayoutCurve) -> f32 {
+        let transition = LayoutTransition::new(curve, 300.0);
+        let mut t = Timing::layout(&transition);
+        t.at(0.0);
+        let (value, done) = t.at(f64::from(transition.run_ms()) - 0.01).unwrap();
+        assert!(!done, "{curve:?}");
+        (value - 1.0).abs()
+    }
+
+    #[test]
+    fn a_spring_comes_to_rest_without_a_jump() {
+        // The default spring (its damping ratio is 0.997), which jumped 0.75%.
+        let jump = last_step(LayoutCurve::Spring(Spring::default()));
+        assert!(jump < 1.05e-3, "{jump}");
+        // Whatever the damping: 0.05 to 3.
+        for i in 5..300 {
+            let damping_ratio = i as f32 / 100.0;
+            let spring = Spring::from_stiffness(170.0).damping_ratio(damping_ratio);
+            let jump = last_step(LayoutCurve::Spring(spring));
+            assert!(jump < 2e-3, "{damping_ratio}: {jump}");
+            let jump = last_step(LayoutCurve::FittedSpring { damping_ratio });
+            assert!(jump < 2e-3, "{damping_ratio}, fitted: {jump}");
+        }
+        // Close to 1, where the overshoot is too small to see: a thousandth.
+        for i in 950..1000 {
+            let damping_ratio = i as f32 / 1000.0;
+            let spring = Spring::from_stiffness(170.0).damping_ratio(damping_ratio);
+            let jump = last_step(LayoutCurve::Spring(spring));
+            assert!(jump < 1.05e-3, "{damping_ratio}: {jump}");
+        }
+    }
+
+    #[test]
+    fn a_spring_does_not_outlast_its_motion() {
+        // Damping ratio, and the settling time at a natural frequency of 1 rad/s.
+        for (damping_ratio, seconds) in [
+            // ln(1000) / ζ, with the overshoot in it.
+            (0.3, 23.026),
+            (0.6, 11.513),
+            (0.85, 8.127),
+            (0.9, 7.675),
+            // When it comes within a thousandth, past which it overshoots by less.
+            (0.95, 7.613),
+            (0.97, 8.308),
+            (0.99, 8.942),
+            (0.997, 9.147),
+            (1.0, 9.233),
+            // The slow root.
+            (1.1, 11.591),
+            (2.0, 26.058),
+        ] {
+            let spring = Spring::from_stiffness(1.0).damping_ratio(damping_ratio);
+            let off = spring.settle_ms() / 1000.0 / seconds;
+            assert!((0.995..1.02).contains(&off), "{damping_ratio}: {off}");
         }
     }
 
