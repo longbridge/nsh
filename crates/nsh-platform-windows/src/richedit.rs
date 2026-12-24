@@ -1804,6 +1804,63 @@ impl Editor {
         Some(rect)
     }
 
+    /// Forces RichEdit to finish line breaking before reading scroll limits
+    /// or off-screen line positions.
+    pub(crate) fn ensure_layout(&self) {
+        self.send(windows::Win32::UI::Controls::EM_GETLINECOUNT, 0, 0);
+    }
+
+    /// The current scroll offset in RichEdit client pixels.
+    pub(crate) fn scroll_pos(&self) -> POINT {
+        let mut scroll = POINT::default();
+        self.send(EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
+        scroll
+    }
+
+    /// Sets the scroll offset in RichEdit client pixels and returns the
+    /// clamped position RichEdit settled on.
+    pub(crate) fn set_scroll_pos(&self, mut pos: POINT) -> POINT {
+        self.send(EM_SETSCROLLPOS, 0, &mut pos as *mut _ as isize);
+        self.scroll_pos()
+    }
+
+    /// Vertical bounds `(top, bottom)` of the display line containing `at`,
+    /// in RichEdit client pixels, without clipping off-screen lines.
+    pub(crate) fn point_vertical_bounds(&self, at: u32) -> Option<(i32, i32)> {
+        use windows::Win32::{
+            Graphics::Gdi::{TA_BOTTOM, TA_TOP},
+            UI::Controls::RichEdit::{
+                ITextDocument, tomAllowOffClient, tomClientCoord, tomConstants, tomStart,
+            },
+        };
+        let doc = self.services.cast::<ITextDocument>().ok()?;
+        let pos = at.try_into().ok()?;
+        let span = tom_range(&doc, pos, pos)?;
+        let get_y = |edge: i32| -> Option<i32> {
+            let flags = tomConstants(tomClientCoord.0 | tomAllowOffClient.0 | tomStart.0 | edge);
+            let (mut x, mut y) = (0, 0);
+            // SAFETY: temporary range on this thread's live document, with
+            // distinct out parameters. This never changes the selection.
+            let hr = unsafe {
+                guarded_vtable!(
+                    "ITextRange::GetPoint",
+                    Interface::vtable(&span).GetPoint,
+                    (
+                        this: *mut c_void = span.as_raw(),
+                        flags: tomConstants = flags,
+                        x: *mut i32 = &mut x,
+                        y: *mut i32 = &mut y,
+                    ) -> HRESULT,
+                )
+            }?;
+            hr.ok().ok()?;
+            Some(y)
+        };
+        let top = get_y(TA_TOP.0 as i32)?;
+        let bottom = get_y(TA_BOTTOM.0 as i32)?;
+        (bottom > top).then_some((top, bottom))
+    }
+
     /// The top left of the character at `at` (UTF-16; the text's length:
     /// its end), in client pixels.
     pub(crate) fn position(&self, at: u32) -> POINT {

@@ -105,7 +105,8 @@ The values below are the dark theme's.
   in line with the code; a thin line slides under the chosen one. A demo's bar is the same.
   Inline code is a soft chip without an edge.
 - **Tables lie on the page**, without a box or a filled head: quiet 13px labels over a hairline, hairlines
-  between rows, the first column in line with the text.
+  between rows, the first column in line with the text. A reference table (four columns or more) keeps its
+  first column in place while the others scroll.
 - **Callouts** are a soft tint without an edge.
 - **The columns beside an article** have no rules. In the sidebar the names stand on the nav's left edge and the
   current page's plain grey fill hangs out past it; group titles are quiet. In "On this page" the section

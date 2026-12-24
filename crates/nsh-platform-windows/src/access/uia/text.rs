@@ -458,7 +458,9 @@ impl ITextRangeProvider_Impl for Range_Impl {
         Err(not_supported())
     }
 
-    fn ScrollIntoView(&self, _top: BOOL) -> Result<()> {
+    fn ScrollIntoView(&self, top: BOOL) -> Result<()> {
+        let (t, w) = self.text()?;
+        geometry::scroll_into_view(&t, &w, self.start.get()..self.end.get(), top.as_bool());
         Ok(())
     }
 

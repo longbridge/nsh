@@ -69,8 +69,9 @@ set (`language` is every file's). A patch's texts are excerpts, so reverting and
 
 Files (`files.rs`): each file's texts are diffed on their own, then joined into the view's two texts, so the rows,
 cells and ref work as for one file. A patch is compared block by block (`FilePatch::blocks`: a run of changed lines
-between context lines, ended also by lines the headers show the patch skips); `ignoreWhitespace` compares the whole
-texts, and applies to each file's diff the same way: a hunk that changes
+between context lines, ended also by lines the headers show the patch skips); `ignoreWhitespace` compares each
+contiguous run of hunks between header gaps (`FilePatch::runs`, context lines included), so lines that only changed
+indentation can match across context lines while skipped lines between hunks keep them apart, and a hunk that changes
 only whitespace shows its header and lines with no change counted. Indexes stay coherent this way:
 
 - **Lines.** File `i`'s lines start at its `old_at` / `new_at` in the joined texts; each file's text ends with a line

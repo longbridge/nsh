@@ -826,7 +826,10 @@ screenshots are still the window server's pictures of the test's windows (checke
 locked), and frames the display link no longer gives come from the surface's deadline timer, which a test's app runs as it would on screen (`Surface::keep_deadline`). The agent finds a locked screen, or a
 session that is not the console's, with `CGSessionCopyCurrentDictionary` (`system::screen_locked`): with
 `--foreground` it does not wait for the app's activation then (the system never gives it), and the app's
-`lifecycle()` does not turn `background` because the lock covers its windows. A left button press into a web view
+`lifecycle()` does not turn `background` because the lock covers its windows. A web view's
+page stays visible too when the lock or another window covers the test's (`native.rs` `show_covered_in_tests` turns off
+WebKit's own occlusion detection): WebKit would report it hidden, stop its frames and, about two seconds after it
+loaded, drop its picture, so screenshots showed it blank (`tests/host/WebCovered.test.tsx`). A left button press into a web view
 while the app is not active (`--background`, the default, or a locked screen) goes to the `WKWebView` directly,
 with its drags and release (`agent::mouse`): AppKit gives an inactive window's first click only to a view that
 accepts the first mouse, which WebKit's does not for a click. The agent looks for that web view in the window

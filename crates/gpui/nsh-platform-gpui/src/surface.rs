@@ -922,7 +922,8 @@ impl Surface {
                 return true;
             }
             let Some(parent) = cur.parent_view() else {
-                return false;
+                // App-window roots leave the shared tree when they open.
+                return crate::window::is_root(self, cur.id());
             };
             cur = parent;
         }
