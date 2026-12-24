@@ -13,7 +13,8 @@ import {
   track,
   write,
 } from "nsh-reactive";
-import { bindProp, element, insert, prop, rootNode, spread } from "nsh:rt";
+import { ViewNode, bindProp, element, insert, prop, rootNode, spread } from "nsh:rt";
+import { beginMainWindow, openMainWindow, windowsSupported } from "native:nsh-desktop";
 import {
   appInfoJson,
   colorScheme as colorSchemeName,
@@ -204,26 +205,49 @@ export function provideContext<T>(ctx: Context<T>, value: T): void {
 /** Renders `app` as the app root; returns a function that removes it. */
 export function mount(app: (props: any) => unknown, props?: unknown): () => void {
   return root((dispose: () => void): (() => void) => {
+    // On a desktop the app's content goes in the implicit first window, a
+    // modal in the root the platform opens as the main window (nsh-js's
+    // `begin_implicit` / `finish_implicit`); elsewhere in the root itself.
+    // (What the app sets and asks of the main window while it renders goes
+    // with the window's opening.)
+    const win: ViewNode | null = windowsSupported() ? element("modal") : null;
+    if (win !== null) {
+      beginMainWindow(win.id);
+      insert(rootNode, win);
+    }
     const out: any = untrackedFn((): unknown => app(props === undefined ? {} : props));
-    insert(rootNode, out);
+    if (win === null) {
+      insert(rootNode, out);
+    } else {
+      insert(win, out);
+      openMainWindow(win.id);
+    }
     return dispose;
   });
 }
 
 // The primitives: compiled in place by the JSX compiler (`nsh-jsx`); their
-// signatures type the elements' props.
+// signatures type the elements' props. Called as functions (`View(props)`,
+// nsh's gallery helpers) they make the same host element.
+function hostElement(tag: string, props: any): JSX.Element {
+  const node = element(tag);
+  spread(node, props);
+  // (Read once, in the insert: a getter's children are made each read.)
+  insert(node, (): any => props.children);
+  return node;
+}
 export function View(props: ViewProps): JSX.Element {
-  return undefined;
+  return hostElement("view", props);
 }
 export function Text(props: TextProps): JSX.Element {
-  return undefined;
+  return hostElement("text", props);
 }
 export function Scroll(props: ScrollProps): JSX.Element {
-  return undefined;
+  return hostElement("scroll", props);
 }
 /** `Image`, with `Image.getSize` / `Image.prefetch` (nsh's Rust module). */
 function imageComponent(): ((props: ImageProps) => JSX.Element) & ImageModule {
-  const component = (props: ImageProps): JSX.Element => undefined;
+  const component = (props: ImageProps): JSX.Element => hostElement("image", props);
   component.getSize = (src: string | ImageAsset): Promise<PixelSize> => imageModule.getSize(src);
   component.prefetch = (src: string | ImageAsset): Promise<void> => imageModule.prefetch(src);
   return component;
@@ -231,7 +255,7 @@ function imageComponent(): ((props: ImageProps) => JSX.Element) & ImageModule {
 export const Image: ((props: ImageProps) => JSX.Element) & ImageModule = imageComponent();
 /** `WebView`, with `WebView.available()` and the rest of nsh's Rust module. */
 function webViewComponent(): ((props: WebViewProps) => JSX.Element) & WebViewModule {
-  const component = (props: WebViewProps): JSX.Element => undefined;
+  const component = (props: WebViewProps): JSX.Element => hostElement("webview", props);
   component.inputAvailable = (): Promise<boolean> => webViewModule.inputAvailable();
   component.evaluateAvailable = (): Promise<boolean> => webViewModule.evaluateAvailable();
   component.available = (): Promise<boolean> => webViewModule.available();
@@ -239,28 +263,28 @@ function webViewComponent(): ((props: WebViewProps) => JSX.Element) & WebViewMod
 }
 export const WebView: ((props: WebViewProps) => JSX.Element) & WebViewModule = webViewComponent();
 export function Video(props: VideoProps): JSX.Element {
-  return undefined;
+  return hostElement("video", props);
 }
 export function Overlay(props: OverlayProps): JSX.Element {
-  return undefined;
+  return hostElement("overlay", props);
 }
 export function List(props: any): any {
   return undefined;
 }
 export function Shader(props: ShaderProps): JSX.Element {
-  return undefined;
+  return hostElement("shader", props);
 }
 export function ShaderEffect(props: ShaderEffectProps): JSX.Element {
-  return undefined;
+  return hostElement("shadereffect", props);
 }
 export function ShaderTransition(props: ShaderTransitionProps): JSX.Element {
-  return undefined;
+  return hostElement("shadertransition", props);
 }
 export function ScreenEffect(props: ScreenEffectProps): JSX.Element {
-  return undefined;
+  return hostElement("screeneffect", props);
 }
 export function ScreenTransition(props: ScreenTransitionProps): JSX.Element {
-  return undefined;
+  return hostElement("screentransition", props);
 }
 
 /** `PanResponder`: the responder events are not delivered on ts-lite yet

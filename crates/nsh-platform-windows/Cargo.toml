@@ -17,6 +17,9 @@ default = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot"
 # JS apps (bundles, signed packages); without it, the library only runs a
 # Rust app and links no QuickJS.
 js = ["nsh-engine/js-core"]
+# Apps compiled from TypeScript by ts-lite (`nsh-tsl`, an experiment) in place
+# of QuickJS; turn `js` off with it (`examples/tsl_run.rs`).
+tsl = ["nsh-engine/tsl"]
 # Development support: dev server client, log forwarding, error overlay.
 dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "dep:nsh-dev", "dep:nsh-testing", "svg", "net", "webview", "media", "webp"]
 # Web views with WebView2 (webview2-com). Without it a web view fails at
@@ -100,3 +103,10 @@ nsh-testing = { workspace = true, features = ["agent"], optional = true }
 [target.'cfg(windows)'.dev-dependencies]
 # A GPU view's renderer (`src/gpu_view.rs`'s tests).
 nsh-gpu.workspace = true
+env_logger.workspace = true
+
+# A TypeScript app on ts-lite: `--no-default-features --features tsl,...`.
+[[example]]
+name = "tsl_run"
+required-features = ["tsl"]
+test = false

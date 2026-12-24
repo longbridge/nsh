@@ -77,10 +77,23 @@ fn choose(app: &mut nsh_tsl::App, id: u32) {
     menu_event(app, vec![("id", PayloadValue::Number(f64::from(id)))]);
 }
 
-fn requested(ops: &[Op], request: &WindowRequest) -> bool {
+/// The node of the implicit first window `mount` opens around the app.
+fn main_window(ops: &[Op]) -> NodeId {
+    commands(ops)
+        .into_iter()
+        .find_map(|(id, c)| match c {
+            DesktopCommand::OpenWindow(open) if open.implicit && open.options.id == "main" => {
+                Some(id)
+            }
+            _ => None,
+        })
+        .expect("the main window")
+}
+
+fn requested(ops: &[Op], main: NodeId, request: &WindowRequest) -> bool {
     commands(ops)
         .iter()
-        .any(|(id, c)| *id == ROOT_ID && matches!(c, DesktopCommand::Request(r) if r == request))
+        .any(|(id, c)| *id == main && matches!(c, DesktopCommand::Request(r) if r == request))
 }
 
 fn last_tray(ops: &[Op]) -> Option<Tray> {
@@ -95,17 +108,23 @@ fn desktop_sets_its_window_and_menus() {
     let mut app = start("desktop/App.tsx", &desktop());
     let ops = take(&mut app);
     let commands = commands(&ops);
-    // `win.set({ title })` and the title bar the effect sets, on the main
-    // window (the root).
+    // `win.set({ title })` while the app renders: with the implicit main
+    // window's opening; the title bar the effect sets after, on its node.
+    let main = main_window(&ops);
     assert!(
-        commands.iter().any(|(id, c)| *id == ROOT_ID
-            && matches!(c, DesktopCommand::SetAttributes(a) if a.title.as_deref() == Some("nsh desktop"))),
+        commands.iter().any(|(id, c)| *id == main
+            && matches!(c, DesktopCommand::OpenWindow(o)
+                if o.options.attributes.title.as_deref() == Some("nsh desktop"))),
         "{commands:#?}"
     );
     assert!(
         commands
             .iter()
-            .any(|(_, c)| matches!(c, DesktopCommand::SetAttributes(a) if a.title_bar.is_some())),
+            .any(|(id, c)| matches!(c, DesktopCommand::SetAttributes(a)
+            if a.title_bar.is_some())
+                || (*id == main
+                    && matches!(c, DesktopCommand::OpenWindow(o)
+                    if o.options.attributes.title_bar.is_some()))),
         "{commands:#?}"
     );
     assert!(
@@ -197,6 +216,7 @@ fn desktop_follows_the_title_bar() {
 fn tray_sets_its_icon_and_answers() {
     let mut app = start("tray/App.tsx", &desktop());
     let ops = take(&mut app);
+    let main = main_window(&ops);
     let tray = last_tray(&ops).expect("the tray");
     assert_eq!(tray.tooltip, "Focus");
     assert!(tray.icon.is_some(), "{tray:#?}");
@@ -205,21 +225,21 @@ fn tray_sets_its_icon_and_answers() {
     let show = action(&tray.menu, "Show Focus").expect("Show Focus");
     // The close button hides the window (`closePress`).
     app.dispatch_event(
-        ROOT_ID,
+        main,
         EventKind::Window,
         &EventPayload::Window(Box::new(WindowEvent::ClosePress {
             reason: CloseReason::CloseButton,
         })),
     );
-    assert!(requested(&take(&mut app), &WindowRequest::Hide));
+    assert!(requested(&take(&mut app), main, &WindowRequest::Hide));
     // The menu's item and the icon's click focus it.
     choose(&mut app, show.id);
-    assert!(requested(&take(&mut app), &WindowRequest::Focus));
+    assert!(requested(&take(&mut app), main, &WindowRequest::Focus));
     menu_event(
         &mut app,
         vec![("id", PayloadValue::Number(f64::from(tray.click)))],
     );
-    assert!(requested(&take(&mut app), &WindowRequest::Focus));
+    assert!(requested(&take(&mut app), main, &WindowRequest::Focus));
     // The window shows: the menu follows `state()`.
     let mut env = desktop();
     let mut state = WindowState::default();

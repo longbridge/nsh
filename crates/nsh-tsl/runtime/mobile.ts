@@ -21,7 +21,7 @@ export function InputAccessoryView(props: InputAccessoryViewProps): JSX.Element 
   if (platform.os !== "ios") return null;
   const node = element("inputaccessory");
   spread(node, props);
-  if (props.children !== undefined) insert(node, (): JSX.Element => props.children);
+  insert(node, (): JSX.Element => props.children);
   return node;
 }
 

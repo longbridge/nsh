@@ -1,0 +1,67 @@
+//! A TypeScript app run by ts-lite (`nsh-tsl`) in a native window, in place
+//! of QuickJS: the entry module (`App.tsx`) is compiled from its sources on
+//! disk, with no `nsh build` bundle.
+//!
+//! ```sh
+//! cargo run -p nsh-platform-windows --no-default-features \
+//!     --features tsl,shader,editor,rich-editor,plot,term,highlight,math,emoji-picker,svg,net,webview,media,webp \
+//!     --example tsl_run -- examples/gallery/App.tsx
+//! ```
+//!
+//! The app's assets are its directory's `assets` (when there is one).
+//! `RUST_LOG` filters the log (`console.*` is target `nsh::console`).
+
+#![cfg_attr(target_os = "windows", windows_subsystem = "console")]
+
+#[cfg(target_os = "windows")]
+fn main() -> std::process::ExitCode {
+    use nsh_platform_windows::{AppOptions, AppSource, AssetBase, Bundle, run_app};
+
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,cranelift_jit=warn,cranelift=warn"),
+    )
+    .init();
+    nsh_platform_windows::set_ui_sets(vec![nsh_base::registry()]);
+
+    let Some(arg) = std::env::args().nth(1) else {
+        eprintln!("usage: tsl_run <App.tsx>");
+        return std::process::ExitCode::FAILURE;
+    };
+    let path = match std::fs::canonicalize(&arg) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("{arg}: {err}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let source = match std::fs::read_to_string(&path) {
+        Ok(source) => source,
+        Err(err) => {
+            eprintln!("{}: {err}", path.display());
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    // (Without the `\\?\` prefix `canonicalize` gives on Windows.)
+    let shown = path.display().to_string();
+    let shown = shown
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&shown)
+        .replace('\\', "/");
+    let assets = path
+        .parent()
+        .map(|dir| dir.join("assets"))
+        .filter(|dir| dir.is_dir());
+    let options = AppOptions {
+        title: format!(
+            "{} (ts-lite)",
+            path.file_name()
+                .map_or(String::new(), |n| { n.to_string_lossy().into_owned() })
+        ),
+        asset_base: assets.map(AssetBase::Directory),
+        ..AppOptions::default()
+    };
+    run_app(AppSource::Bundle(Bundle::ts_lite(shown, source)), options)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn main() {}

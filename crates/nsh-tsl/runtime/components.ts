@@ -43,6 +43,12 @@ export function componentAsync<R>(name: string, method: string, node: ViewNode, 
   return later<R>((): any => JSON.parse(componentCall(name, method, node.id, JSON.stringify(encode(args)), true)));
 }
 
+/** Whether `props` has `key`, without reading it (a getter's elements are
+ * made each read). */
+export function hasProp(props: any, key: string): boolean {
+  return Object.keys(props).includes(key);
+}
+
 export function rustComponent(name: string, props: any, makeRef?: (node: ViewNode) => unknown): ViewNode {
   const spec: any = specOf(name);
   const node = element("view");
@@ -50,7 +56,7 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
   let anchor: ViewNode | undefined = undefined;
   const slots: string[] = spec.slots;
   for (const slot of slots) {
-    if (props[slot] === undefined) continue;
+    if (!hasProp(props, slot)) continue;
     const holder = element("view");
     prop(holder, "componentSlot", slot);
     insert(holder, (): any => props[slot]);
@@ -93,10 +99,13 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
     const methods: any[] = spec.methods;
     const target: any = methods.length === 0 ? node : makeRef !== undefined ? makeRef(node) : { node: node };
     untracked((): void => {
-      props.ref(target);
+      // (Read, then called: a merged props object's `ref` is a property,
+      // not a method.)
+      const ref: any = props.ref;
+      ref(target);
     });
   }
-  if (spec.children && props.children !== undefined) {
+  if (spec.children && hasProp(props, "children")) {
     insert(node, (): any => props.children, anchor);
   }
   return node;
@@ -108,7 +117,7 @@ export function hostComponent<P>(tag: string, children: boolean): (props: P) => 
     const props: any = p;
     const node = element(tag);
     spread(node, props);
-    if (children && props.children !== undefined) {
+    if (children && hasProp(props, "children")) {
       insert(node, (): any => props.children);
     }
     return node;

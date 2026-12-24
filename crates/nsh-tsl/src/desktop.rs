@@ -7,18 +7,21 @@
 //! keyed by the ids the menus carry; the platform's choices come back as
 //! the root's [`EventKind::Menu`], given to the runtime's listener.
 //!
-//! One window (`docs/nsh-integration.md`): the app's root surface is the
-//! main window, whose commands go to the root node and whose state and
-//! title bar are the environment's.
+//! One window (`docs/nsh-integration.md`): on a desktop, `mount` opens the
+//! implicit first window around the app (nsh-js's `begin_implicit` /
+//! `finish_implicit`: a modal node in the root, `OpenWindow` with
+//! `implicit`), the main window, whose commands go to its node; elsewhere
+//! (and before it opens) the root surface is the main window. Its state
+//! and title bar are the environment's.
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
     Command, EventKind, EventPayload, ImageSource, NodeId, Op, PayloadValue, ROOT_ID,
     desktop::{
-        CloseReason, DesktopCommand, MenuAction, MenuItem, MenuRole, QuitMode, QuitRequestOptions,
-        Shortcut, Tray, TrayTitlePlacement, TrayTitleRun, WindowAttributes, WindowEvent,
-        WindowMode, WindowPlacement, WindowRequest, WindowState,
+        CloseReason, DesktopCommand, MenuAction, MenuItem, MenuRole, OpenWindow, QuitMode,
+        QuitRequestOptions, Shortcut, Tray, TrayTitlePlacement, TrayTitleRun, WindowAttributes,
+        WindowEvent, WindowMode, WindowOptions, WindowPlacement, WindowRequest, WindowState,
     },
     element::{from_json, to_json},
     geometry::{Bounds, Edges, Points, point},
@@ -42,6 +45,11 @@ pub(crate) struct Desktop {
     listener: Option<Root<Listener>>,
     /// The root listens to [`EventKind::Menu`].
     listening: bool,
+    /// The node of the implicit first window, from `mount`'s start.
+    main: Option<NodeId>,
+    /// While `mount` renders into it: what the app set and asked of it,
+    /// sent with its `OpenWindow` (nsh-js's `pending`).
+    pending: Option<(WindowAttributes, Vec<WindowRequest>)>,
 }
 
 /// The most items a menu has, submenus counted together (nsh-js's
@@ -84,6 +92,45 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     });
     let s = shared.clone();
     let module = module.func("isDesktop", move || s.borrow().env.os.is_desktop());
+    // The implicit first window around the app's root content, node `id`
+    // (a modal in the root), where there are windows: `mount` begins it
+    // before it renders (what the app sets and asks of the main window
+    // meanwhile is kept) and opens it after. `false` elsewhere, where the
+    // content stays in the root surface.
+    let s = shared.clone();
+    let module = module.func("beginMainWindow", move |id: f64| -> bool {
+        let mut s = s.borrow_mut();
+        if !windows_supported(&s.env) {
+            return false;
+        }
+        s.desktop.main = Some(id as NodeId);
+        s.desktop.pending = Some((WindowAttributes::default(), Vec::new()));
+        true
+    });
+    let s = shared.clone();
+    let module = module.func("openMainWindow", move |id: f64| {
+        let mut s = s.borrow_mut();
+        let Some((attributes, requests)) = s.desktop.pending.take() else {
+            return;
+        };
+        let mut options = WindowOptions::default();
+        options.id = "main".to_owned();
+        options.attributes = attributes;
+        let mut open = OpenWindow::default();
+        open.implicit = true;
+        open.options = options;
+        let id = id as NodeId;
+        s.ops
+            .push(command(id, DesktopCommand::OpenWindow(Box::new(open))));
+        for request in requests {
+            s.ops.push(command(id, DesktopCommand::Request(request)));
+        }
+    });
+    // The main window's node: the implicit window's, or the root's.
+    let s = shared.clone();
+    let module = module.func("mainWindowNode", move || {
+        f64::from(s.borrow().desktop.main.unwrap_or(ROOT_ID))
+    });
     let s = shared.clone();
     let module = module.func("windowStateJson", move || {
         state_value(s.borrow().env.window_state.as_ref()).to_string()
@@ -97,8 +144,14 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         "setAttributes",
         move |id: f64, json: String| -> Result<(), HostError> {
             let attributes: WindowAttributes = decode("WindowRef.set", &json)?;
+            let mut s = s.borrow_mut();
+            let opening = s.desktop.main == Some(id as NodeId);
+            if let (true, Some((pending, _))) = (opening, s.desktop.pending.as_mut()) {
+                pending.merge(&attributes);
+                return Ok(());
+            }
             if !attributes.is_empty() {
-                s.borrow_mut().ops.push(command(
+                s.ops.push(command(
                     id as NodeId,
                     DesktopCommand::SetAttributes(Box::new(attributes)),
                 ));
@@ -111,8 +164,13 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         "request",
         move |id: f64, name: String, json: String| -> Result<(), HostError> {
             let request = window_request(&name, &json)?;
-            s.borrow_mut()
-                .ops
+            let mut s = s.borrow_mut();
+            let opening = s.desktop.main == Some(id as NodeId);
+            if let (true, Some((_, requests))) = (opening, s.desktop.pending.as_mut()) {
+                requests.push(request);
+                return Ok(());
+            }
+            s.ops
                 .push(command(id as NodeId, DesktopCommand::Request(request)));
             Ok(())
         },

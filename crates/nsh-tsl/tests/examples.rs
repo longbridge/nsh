@@ -159,6 +159,19 @@ fn brief(ops: &[Op]) -> String {
         .collect()
 }
 
+/// The node of the implicit first window `mount` opens on a desktop.
+fn implicit_window(ops: &[Op]) -> Option<u32> {
+    ops.iter().find_map(|op| match op {
+        Op::Command {
+            id,
+            command: nsh_core::Command::Desktop(c),
+        } if matches!(&**c, nsh_core::desktop::DesktopCommand::OpenWindow(o) if o.implicit) => {
+            Some(*id)
+        }
+        _ => None,
+    })
+}
+
 #[test]
 fn navigation_pushes_pops_and_closes() {
     let mut app = start("../crates/nsh-tsl/tests/fixtures/nav.tsx");
@@ -198,7 +211,12 @@ fn navigation_pushes_pops_and_closes() {
         brief(&ops)
     );
     // The page and the dialog listen to their dismissal.
-    let modal = created(&ops, nsh_core::Tag::Modal);
+    // (Besides the implicit first window around the app.)
+    let main = implicit_window(&ops);
+    let modal: Vec<_> = created(&ops, nsh_core::Tag::Modal)
+        .into_iter()
+        .filter(|m| Some(*m) != main)
+        .collect();
     assert_eq!(modal.len(), 1, "{}", brief(&ops));
     let dismissals = listened(&ops, EventKind::Dismiss);
     assert!(
@@ -366,8 +384,55 @@ fn survey_website_demos() {
             Ok(mut app) => {
                 let mut ops = Vec::new();
                 app.take_ops(&mut ops);
+                let first = ops.len();
+                if std::env::var_os("NSH_DEMO_OPS").is_some() {
+                    let mut kinds: std::collections::BTreeMap<String, usize> = Default::default();
+                    for op in &ops {
+                        let d = format!("{op:?}");
+                        let key: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
+                        let key = if key == "SetProp" {
+                            let p = d.split("prop: ").nth(1).unwrap_or("");
+                            format!(
+                                "SetProp {}",
+                                p.chars()
+                                    .take_while(|c| c.is_alphanumeric())
+                                    .collect::<String>()
+                            )
+                        } else {
+                            key
+                        };
+                        *kinds.entry(key).or_default() += 1;
+                    }
+                    println!("      {kinds:?}");
+                }
+                // Lays out the views listening (what waits for its size
+                // renders then), a few rounds as new ones appear.
+                let frame = nsh_core::geometry::Bounds {
+                    origin: nsh_core::geometry::point(nsh_core::Points(0.0), nsh_core::Points(0.0)),
+                    size: nsh_core::geometry::size(
+                        nsh_core::Points(900.0),
+                        nsh_core::Points(700.0),
+                    ),
+                };
+                let mut laid = std::collections::HashSet::new();
+                let mut total = first;
+                for _ in 0..3 {
+                    let ids: Vec<_> = listened(&ops, EventKind::Layout)
+                        .into_iter()
+                        .filter(|id| laid.insert(*id))
+                        .collect();
+                    if ids.is_empty() {
+                        break;
+                    }
+                    for id in ids {
+                        app.dispatch_event(id, EventKind::Layout, &EventPayload::Layout(frame));
+                    }
+                    ops.clear();
+                    app.take_ops(&mut ops);
+                    total += ops.len();
+                }
                 started += 1;
-                println!("ok    {path} ({} ops)", ops.len());
+                println!("ok    {path} ({first} ops, {total} laid out)");
             }
             Err(e) => {
                 let mut first: Vec<_> =

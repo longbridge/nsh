@@ -4749,6 +4749,7 @@ version = "0.11.0"
 dependencies = [
  "cc",
  "crossbeam-channel",
+ "env_logger",
  "image",
  "log",
  "nsh-base",

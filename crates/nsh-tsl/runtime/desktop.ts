@@ -12,6 +12,7 @@ import { Cell, batch, currentOwner, onCleanup, track, untracked, write } from "n
 import {
   application,
   isDesktop,
+  mainWindowNode,
   popupMenu,
   request,
   setAttributes,
@@ -184,7 +185,7 @@ class MainWindow implements WindowRef {
 
   set(attributes: Partial<WindowAttributes>): void {
     if (!isAvailable) return;
-    setAttributes(ROOT, json(attributes));
+    setAttributes(mainWindowNode(), json(attributes));
   }
 
   show(): void {
@@ -255,7 +256,7 @@ class MainWindow implements WindowRef {
   /** Request `name` of the window. */
   ask(name: string, argument: string): void {
     if (!isAvailable) return;
-    request(ROOT, name, argument);
+    request(mainWindowNode(), name, argument);
   }
 
   /** Calls the listeners of `event` with `payload`. */
@@ -621,7 +622,9 @@ setDesktopListener((what: string, id: number, payload: string): void => {
     menuEvent(menu);
     return;
   }
-  if (id !== ROOT) return;
+  // (The root's: the environment's state and title bar; the implicit
+  // window's: its events.)
+  if (id !== ROOT && id !== mainWindowNode()) return;
   if (what === "state") {
     mainWindow.report(parseState(payload));
     return;
