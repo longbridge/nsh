@@ -1127,14 +1127,26 @@ pub(crate) fn prepare_maximized(surface: &Rc<Surface>, id: NodeId, pos: &WINDOWP
             Some(LPARAM(&raw mut params as isize)),
         );
     }
-    prepare(surface, &window, rect_pixels(params.rgrc[0]));
+    let pixels = rect_pixels(params.rgrc[0]);
+    if !grows(&window, pixels) {
+        return;
+    }
+    // Before its size, so that the frame shows what the app draws in this
+    // mode. The window's new place follows with its `WM_SIZE`.
+    report_now(surface, &window);
+    prepare(surface, &window, pixels);
+}
+
+/// Whether the client size `pixels` leaves no part of `window` smaller.
+fn grows(window: &AppWindow, pixels: (u32, u32)) -> bool {
+    let current = window.pixels.get();
+    pixels != current && pixels.0 >= current.0 && pixels.1 >= current.1
 }
 
 /// Draws and presents `window` at the client size `pixels`, if that is a
 /// growth, which its next `WM_SIZE` then does not draw again.
 fn prepare(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
-    let current = window.pixels.get();
-    if pixels == current || pixels.0 < current.0 || pixels.1 < current.1 {
+    if !grows(window, pixels) {
         return;
     }
     window.prepared_size.set(None);
@@ -1567,6 +1579,9 @@ pub(crate) fn handle(
                     && window.scale.get() == crate::window::dpi(hwnd) as f32 / 96.0
                 {
                     surface.visibility_changed();
+                    if wparam.0 == SIZE_MAXIMIZED as usize {
+                        report_now(surface, window);
+                    }
                     return Some(Some(LRESULT(0)));
                 }
                 // What DWM shows past the last frame meanwhile, as the main
