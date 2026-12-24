@@ -411,16 +411,13 @@ html:not(.light) .f-s-same[data-said="bg-amber-200"] .mine { background: #75420c
 .f-trade main { display: flex; flex-direction: column; justify-content: space-between; min-width: 0; padding: 14px 16px 14px 14px; background: color-mix(in srgb, var(--well) 45%, var(--page)); }
 .f-blank { display: flex; gap: 10px; }
 .f-blank i { height: 10px; border-radius: 99px; background: var(--blank); }
+.f-blank:first-child { justify-content: flex-end; }
 .f-blank:last-child i { height: 20px; border-radius: 7px; }
 .f-trade figure { position: relative; margin: 0 -4px; padding: 12px 14px 10px; border-radius: 16px; background: var(--page); box-shadow: 0 0 0 1px rgb(14 24 20 / 7%), 0 1px 2px rgb(14 24 20 / 5%), 0 16px 32px -14px rgb(14 40 24 / 30%); }
 html:not(.light) .f-trade figure { background: #202625; box-shadow: inset 0 .5px 0 rgb(255 255 255 / 20%), 0 0 0 1px rgb(255 255 255 / 7%), 0 18px 34px -14px #000; }
 .f-trade figcaption { display: flex; align-items: baseline; gap: 7px; margin-bottom: 10px; }
 .f-trade figcaption :is(b, strong) { font-size: 16px; line-height: 20px; font-weight: 600; }
-.f-trade mark { position: absolute; top: -9px; right: 14px; padding: 0 8px; border-radius: 99px; background: var(--text); color: var(--page); font-size: 10px; font-weight: 500; line-height: 17px; }
-/* the update lands: a band of light goes over the view, and over nothing else */
-.f-trade figure::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: linear-gradient(100deg, transparent 35%, color-mix(in srgb, var(--leaf) 34%, transparent) 50%, transparent 65%) 130% 0 / 250% 100% no-repeat; pointer-events: none; }
-.f-trade figure.fresh::after { animation: f-land 800ms cubic-bezier(.4, 0, .2, 1); }
-@keyframes f-land { to { background-position: -30% 0; } }
+.f-trade mark { position: absolute; top: -9px; left: 14px; padding: 0 8px; border-radius: 99px; background: var(--text); color: var(--page); font-size: 10px; font-weight: 500; line-height: 17px; }
 /* one of a few, the chosen one on a pill that slides */
 .f-pick { position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; padding: 2px; border-radius: 99px; background: var(--well); color: var(--soft); font-size: 11px; line-height: 16px; --at: 0; }
 .f-pick::before { content: ""; position: absolute; inset: 2px auto 2px 2px; width: calc((100% - 4px) / var(--of)); border-radius: 99px; background: var(--page); box-shadow: 0 0 0 .5px var(--rule), 0 1px 2px rgb(14 24 20 / 14%); translate: calc(100% * var(--at)); transition: translate 320ms cubic-bezier(.3, 1.25, .5, 1); }
@@ -519,7 +516,7 @@ html:not(.light) .f-pick::before { background: #3a4240; }
 }
 @media (prefers-reduced-motion: reduce) {
   .f-field i, .f-roll, .f-phone s, .f-page, .f-page u i, .f-under { animation: none; }
-  .f-line .pulse, .f-trade figure::after { display: none; }
+  .f-line .pulse { display: none; }
   .f-s-same *, .f-s-same pre::before, .f-maker *, .f-maker *::after, .f-pick::before { transition: none !important; animation: none !important; }
   .f-parts *, .f-parts *::after { transition: none !important; animation: none !important; }
   .p-progress em::after { display: none; }

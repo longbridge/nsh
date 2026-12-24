@@ -300,11 +300,11 @@
     first.observe(maker);
   }
 
-  // The price chart plays the afternoon of a real day as if it were now: the line or, after the view's update, the
+  // The price chart plays the afternoon of a real day as if it were now: the line or the
   // candles grow with each trade. A range of the last hours moves along with the time.
   {
     const chart = document.querySelector(".f-line"), figure = chart.closest("figure"), day = chart.dataset.day.split(",").map((moment) => moment.split(" ").map(Number)), moment = figure.querySelector("output"), W = 318, H = 108, OPEN = 180, END = 390, CLOSE = Number(chart.dataset.close);
-    const spans = [...figure.querySelectorAll(".f-spans button")], versions = [...figure.querySelectorAll("figcaption button")], quote = figure.querySelector("strong"), change = quote.nextElementSibling;
+    const spans = [...figure.querySelectorAll(".f-spans button")], looks = [...figure.querySelectorAll("figcaption button")], quote = figure.querySelector("strong"), change = quote.nextElementSibling;
     const ease = (k) => (k < 0.5 ? 4 * k ** 3 : 1 - (2 - 2 * k) ** 3 / 2), f = (n) => n.toFixed(1), clock = (minute) => `${Math.floor((570 + minute) / 60)}:${String(Math.floor(570 + minute) % 60).padStart(2, "0")}`;
     // the day's prices are three minutes apart; between two of them the trades waver a little
     const trade = (minute) => {
@@ -353,18 +353,18 @@
       chart.querySelector(".pulse").style.display = pointed === null ? "" : "none";
     }
     function print() {
-      const off = (asked - CLOSE) / CLOSE * 100, text = asked.toFixed(2);
-      if (quote.textContent !== text && !calm.matches) quote.animate([{ color: `var(--${asked > Number(quote.textContent) ? "up" : "down"})` }, {}], { duration: 450, easing: "ease-in" });
+      const off = Math.round((asked - CLOSE) / CLOSE * 1e4) / 100, text = asked.toFixed(2);
+      if (quote.textContent !== text && !calm.matches) quote.animate([{ color: `var(--${asked > Number(quote.textContent) ? "up" : "down"})` }, {}], { duration: 320, easing: "ease-in" });
       quote.textContent = text; change.textContent = `${off < 0 ? "−" : "+"}${Math.abs(off).toFixed(2)}%`; change.className = off < 0 ? "down" : "up";
       figure.classList.toggle("lower", off < 0);
     }
     function step(now) {
       const gone = Math.min(0.05, Math.max(0, (now - last) / 1000)); last = now;
       if (!calm.matches) {
-        // three minutes a second; the day closes, rests, and the afternoon is played again
-        if (time < END) time = Math.min(END, time + gone * 3);
+        // eight minutes a second; the day closes, rests, and the afternoon is played again
+        if (time < END) time = Math.min(END, time + gone * 8);
         else if ((back += gone) > 4) { back = 0; time = OPEN; was = view; begun = now; asked = tip = trade(time); print(); }
-        if (now - traded > 700) { traded = now; asked = trade(time); print(); }
+        if (now - traded > 400) { traded = now; asked = trade(time); print(); }
         tip += (asked - tip) * (1 - Math.exp(-gone * 14));
       }
       const goal = range(), k = was && !calm.matches ? Math.min(1, Math.max(0, now - begun) / 620) : 1, e = ease(k);
@@ -378,10 +378,9 @@
     const wake = () => { if (!frame) { last = performance.now(); frame = requestAnimationFrame(step); } };
     const choose = (buttons, one) => { buttons.forEach((button) => { button.ariaPressed = String(button === one); }); one.parentNode.style.setProperty("--at", buttons.indexOf(one)); was = view; begun = performance.now(); wake(); };
     spans.forEach((button) => { button.onclick = () => { span = Number(button.dataset.span); choose(spans, button); }; });
-    versions.forEach((button, i) => { button.onclick = () => {
+    looks.forEach((button, i) => { button.onclick = () => {
       if (candles === i) return;
-      candles = i; choose(versions, button);
-      figure.classList.remove("fresh"); void figure.offsetWidth; figure.classList.add("fresh");
+      candles = i; choose(looks, button);
     }; });
     chart.addEventListener("pointermove", (e) => {
       const box = chart.getBoundingClientRect();

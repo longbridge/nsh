@@ -161,11 +161,11 @@
           "2H",
           "1H"
         ],
-        "versions": [
-          "Before",
-          "After"
+        "looks": [
+          "Line",
+          "Candles"
         ],
-        "note": "NSH view"
+        "note": "Built with NSH"
       },
       "ask": {
         "chat": [
