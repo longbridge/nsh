@@ -844,7 +844,8 @@ thread_local! {
     /// UIA's `SetFocus`) since the keyboard focus last moved in its window, by
     /// `(surface key, window root id)`: it comes before the keyboard focus,
     /// and goes when that moves ([`focus_changed`]), is asked for again
-    /// ([`keyboard_focus_kept`]) or gets a key ([`key_pressed`]).
+    /// ([`keyboard_focus_kept`]) or gets a key ([`key_pressed`]). What the app
+    /// marks inside the control with the keyboard stays through the last two.
     static FOCUS: RefCell<FxHashMap<(u64, NodeId), (Focused, FocusedBy)>> = RefCell::default();
     /// The effective UIA focus node last reported for `(surface key, window
     /// root id)`, used to emit `UIA_AutomationFocusChangedEventId` when a
@@ -1504,12 +1505,18 @@ pub(crate) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
 }
 
 /// `view` was given the keyboard focus it already has (a press, `focus()`): the
-/// accessibility focus comes back to it from an element outside it.
+/// accessibility focus comes back to it, unless it is there already, as while
+/// the app marks an element inside `view` (a tree's current row), which keeps
+/// its mark. An element that got the focus and shows no more loses it for good.
 pub(crate) fn keyboard_focus_kept(surface: &Rc<Surface>, view: &NshView) {
     let window = crate::app_window::window_of(surface, view);
-    if FOCUS.with_borrow(|f| f.contains_key(&(surface.key(), window))) {
-        focus_changed(surface, view);
+    if FOCUS.with_borrow(|f| !f.contains_key(&(surface.key(), window)))
+        || explicit_focus_in(surface, window).is_some()
+            && matches!(focus_owner_in(surface, window), Some(FocusedItem::View(v)) if v == *view)
+    {
+        return;
     }
+    focus_changed(surface, view);
 }
 
 /// A key other than a modifier went to the window with the input: the control
