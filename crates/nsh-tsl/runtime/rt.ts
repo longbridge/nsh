@@ -254,19 +254,29 @@ function isHandler(name: string): boolean {
 }
 
 function setHandler(node: ViewNode, name: string, value: any): void {
-  let map = handlers.get(node.id);
+  setHandlerOf(node.id, name, value);
+}
+
+/** A handler of the root (id 1: `onBackPress`, `onBackProgress`), or none
+ * (`undefined`). */
+export function setRootHandler(name: string, value: any): void {
+  setHandlerOf(1, name, value);
+}
+
+function setHandlerOf(id: number, name: string, value: any): void {
+  let map = handlers.get(id);
   const had = map !== undefined && map.has(name);
   const has = typeof value === "function";
   if (has) {
     if (map === undefined) {
       map = new Map<string, any>();
-      handlers.set(node.id, map);
+      handlers.set(id, map);
     }
     map.set(name, value);
   } else if (map !== undefined) {
     map.delete(name);
   }
-  if (had !== has) listen(node.id, name, has);
+  if (had !== has) listen(id, name, has);
 }
 
 function json(v: any): string {

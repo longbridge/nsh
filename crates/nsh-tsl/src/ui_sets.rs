@@ -125,7 +125,21 @@ pub(crate) fn modules(
         let decl_name = format!("{specifier}:decl.d.ts");
         let impl_name = format!("{specifier}:impl");
         let dts = with_imports(&nsh_core::element::declarations(set, &[]), known);
-        let implementation = implementation(set, &dts, &decl_name);
+        let mut implementation = implementation(set, &dts, &decl_name);
+        let mut dts = dts;
+        for ext in EXTENSIONS.iter().filter(|e| e.specifier == specifier) {
+            let object = format!("export const {0}: {0}Module = {{", ext.export);
+            implementation = implementation.replacen(
+                &object,
+                &format!(
+                    "export const {0}: {0}Module & {1} = {{\n  {2},",
+                    ext.export, ext.ty, ext.members
+                ),
+                1,
+            );
+            implementation = format!("{}\n{implementation}", ext.import);
+            dts.push_str(&format!("\n{}\n", ext.types));
+        }
         let implemented = crate::stubs::exported_names(&implementation);
         let mut decl = crate::stubs::declarations(&dts, &impl_name, &implemented, IMPORTS);
         // Values the declarations mention without declaring them
@@ -166,6 +180,31 @@ pub(crate) fn modules(
     }
     out
 }
+
+/// Hand-written members of a module object of a registry (nsh-js's
+/// `BackHandler.on` over `nsh/mobile`'s `BackHandler`).
+struct Extension {
+    specifier: &'static str,
+    /// The module object (`BackHandler`, of type `BackHandlerModule`).
+    export: &'static str,
+    /// The type of the members.
+    ty: &'static str,
+    /// The members, in the object literal.
+    members: &'static str,
+    /// What the implementation imports for them.
+    import: &'static str,
+    /// What the declarations export for them.
+    types: &'static str,
+}
+
+const EXTENSIONS: &[Extension] = &[Extension {
+    specifier: "nsh/mobile",
+    export: "BackHandler",
+    ty: "BackListeners",
+    members: "on: backOn",
+    import: "import { backOn, type BackListeners } from \"nsh:back\";",
+    types: "export type { BackListeners, BackProgressEvent } from \"nsh:back\";",
+}];
 
 /// `dts` with imports of the names it mentions of the `known` modules
 /// (and does not declare itself).
