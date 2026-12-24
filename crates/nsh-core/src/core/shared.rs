@@ -923,6 +923,24 @@ impl<M: TextEngine> Core<M> {
         movers
     }
 
+    /// [`Core::movers`] that still move `key` once the batch is applied: a
+    /// frame it gives one without an animation ends that one's move.
+    fn movers_after(&self, key: Key) -> Movers {
+        let mut movers = self.movers(key);
+        if movers.is_empty() {
+            return movers;
+        }
+        let mut animated = false;
+        for m in &self.mount {
+            match m {
+                MountItem::LayoutAnimation(a) => animated = a.update.is_some(),
+                MountItem::Frame { id, .. } if !animated => movers.retain(|(v, _)| v != id),
+                _ => {}
+            }
+        }
+        movers
+    }
+
     /// How deep `key` is in the tree.
     fn root_depth_of(&self, key: Key) -> u32 {
         let mut depth = 0;
@@ -1006,7 +1024,7 @@ impl<M: TextEngine> Core<M> {
         // carrying it starts off by what moved that one's old view.
         let around = match carrier {
             Some(carrier) => moving.movers.get(&carrier).cloned().unwrap_or_default(),
-            None => self.movers(parent),
+            None => self.movers_after(parent),
         };
         let into = transform.outer_zoom * transform.zoom;
         let before = moving.carried.len();
@@ -1809,7 +1827,7 @@ impl<M: TextEngine> Core<M> {
         }
         // On its way, it goes on from where it shows in there: with what
         // moves it that does not move the view holding it.
-        let around = self.movers(host.key);
+        let around = self.movers_after(host.key);
         let into = transform.outer_zoom * transform.zoom;
         carry_on(&mut moving.carried, old.id, old, &old.movers, &around, into);
         // Its content, laid out at the size it moves to, moves there from

@@ -7850,7 +7850,7 @@ fn end_frame_animations(view: &UIView) {
     };
     for key in keys.iter() {
         let name = key.to_string();
-        if name.starts_with("position") || name.starts_with("bounds") {
+        if name.starts_with("position") || name.starts_with("bounds.size") {
             layer.removeAnimationForKey(&key);
         }
     }

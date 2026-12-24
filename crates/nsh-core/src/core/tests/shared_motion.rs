@@ -445,3 +445,40 @@ fn a_shared_element_put_in_one_on_its_way_starts_where_it_shows() {
         [(36, 32, by([1.0; 4])), (38, 34, by([1.0; 4]))]
     );
 }
+
+/// The view it comes into jumps to its end in the same batch: nothing is
+/// left of that one's move to take off.
+#[test]
+fn a_shared_element_put_in_one_whose_move_ends_starts_where_it_shows() {
+    for resized in [false, true] {
+        let mut c = core();
+        let card = |x: f32, h: f32| at(x, 0.0, 100.0, h);
+        let mut ops = shared_view(20, ROOT_ID, &card(0.0, 100.0), "card", false);
+        ops.extend(shared_view(
+            22,
+            ROOT_ID,
+            &at(200.0, 0.0, 20.0, 20.0),
+            "face",
+            false,
+        ));
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        replace_shared(
+            &mut c,
+            20,
+            ROOT_ID,
+            30,
+            ROOT_ID,
+            &card(100.0, 100.0),
+            "card",
+        );
+        let small = at(10.0, 10.0, 20.0, 20.0);
+        let mut ops = replacement_ops(22, ROOT_ID, 34, 30, &small, "face", false);
+        if resized {
+            ops.push(style_op(30, &card(100.0, 140.0)));
+        }
+        apply(&mut c, ops);
+        let carried = carries(&c.commit().unwrap());
+        assert_eq!(carried.len(), usize::from(!resized), "{carried:?}");
+    }
+}
