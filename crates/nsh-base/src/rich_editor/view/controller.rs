@@ -5822,6 +5822,191 @@ fn same_caret_text(old: &EditorState, state: &EditorState) -> bool {
     }
 }
 
+fn focused_blocks_in(
+    doc: &Node,
+    tree: &Tree,
+    from: usize,
+    to: usize,
+    mode: Option<&str>,
+    out: &mut FxHashSet<u64>,
+) {
+    if from == to {
+        if let Ok(rp) = doc.resolve(from) {
+            let deepest = rp.depth.max(1);
+            for d in 1..=rp.depth {
+                let keep = match mode {
+                    Some("shallowest") => d == 1,
+                    Some("deepest") => d == deepest,
+                    _ => true,
+                };
+                if keep && let Some(id) = tree.id_at(rp.before(d)) {
+                    out.insert(id);
+                }
+            }
+        }
+    } else {
+        let from_depth = if mode == Some("deepest") {
+            doc.resolve(from).map(|r| r.depth).unwrap_or(0).max(1)
+        } else {
+            1
+        };
+        let mut by_pos_idx = None;
+        collect_focused_blocks(
+            doc,
+            0,
+            0,
+            from,
+            to,
+            mode,
+            from_depth,
+            &tree.by_pos,
+            &mut by_pos_idx,
+            out,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments, reason = "recursive tree walk state")]
+fn collect_focused_blocks(
+    node: &Node,
+    node_start: usize,
+    depth: usize,
+    from: usize,
+    to: usize,
+    mode: Option<&str>,
+    from_depth: usize,
+    by_pos: &[(usize, u64)],
+    by_pos_idx: &mut Option<usize>,
+    out: &mut FxHashSet<u64>,
+) {
+    if node.is_leaf() || node.is_textblock() {
+        return;
+    }
+    let content = node.content();
+    let child_count = content.child_count();
+    if child_count == 0 {
+        return;
+    }
+    let rel_from = from.saturating_sub(node_start);
+    let (mut i, mut off) = if rel_from > 0 {
+        content.find_index(rel_from, -1)
+    } else {
+        (0, 0)
+    };
+    let keep_level = match mode {
+        Some("shallowest") => depth == 0,
+        Some("deepest") => depth + 1 == from_depth,
+        _ => true,
+    };
+    let descend = match mode {
+        Some("shallowest") => false,
+        Some("deepest") => depth + 1 < from_depth,
+        _ => true,
+    };
+    while i < child_count {
+        let child = content.child(i);
+        let pos = node_start + off;
+        if pos >= to {
+            break;
+        }
+        let size = child.node_size();
+        let end = pos + size;
+        if end > from && !child.is_inline() {
+            if keep_level {
+                let idx = match *by_pos_idx {
+                    Some(idx) if by_pos.get(idx).is_some_and(|&(p, _)| p <= pos) => idx,
+                    _ => by_pos.partition_point(|&(p, _)| p < pos),
+                };
+                let mut cur = idx;
+                while cur < by_pos.len() && by_pos[cur].0 < pos {
+                    cur += 1;
+                }
+                *by_pos_idx = Some(cur);
+                if let Some(&(p, id)) = by_pos.get(cur)
+                    && p == pos
+                {
+                    out.insert(id);
+                }
+            }
+            if descend {
+                collect_focused_blocks(
+                    child,
+                    pos + 1,
+                    depth + 1,
+                    from,
+                    to,
+                    mode,
+                    from_depth,
+                    by_pos,
+                    by_pos_idx,
+                    out,
+                );
+            }
+        }
+        off += size;
+        i += 1;
+    }
+}
+
+/// A wake-up that any thread or call may signal and one task awaits:
+/// several signals before the task runs count as one.
+#[derive(Clone, Default)]
+struct Wake(Arc<std::sync::Mutex<(bool, Option<std::task::Waker>)>>);
+
+impl Wake {
+    fn wake(&self) {
+        let waker = {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            inner.0 = true;
+            inner.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    async fn wait(&self) {
+        std::future::poll_fn(|cx| {
+            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if std::mem::take(&mut inner.0) {
+                std::task::Poll::Ready(())
+            } else {
+                inner.1 = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
+/// The box of the node at `pos` in the content box: a block's, else an
+/// inline leaf's (image, node view, mention) on its line.
+pub(super) fn node_box(
+    tree: &Tree,
+    geo: &Geometry,
+    state: &EditorState,
+    pos: usize,
+) -> Option<Bounds<Points>> {
+    let Some(id) = tree.id_at(pos) else {
+        let node = state.doc().node_at(pos)?;
+        if !node.is_inline() || node.is_text() {
+            return None;
+        }
+        return geo.inline_rect(pos);
+    };
+    let origin = geo.origin(id)?;
+    let (_, frame) = geo.frames.get(&id)?;
+    Some(Bounds::new(origin, frame.size))
+}
+
+/// What a paste hook of the app's answered, or `None` (logged) when it
+/// threw or answered something else.
+fn answer<T>(result: Result<T, String>, hook: &str) -> Option<T> {
+    result
+        .map_err(|e| log::warn!("RichEditor: {hook} threw or answered wrong: {e}"))
+        .ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7238,189 +7423,4 @@ mod tests {
             assert_eq!(all, reference(0, size, mode), "all mode={mode:?}");
         }
     }
-}
-
-fn focused_blocks_in(
-    doc: &Node,
-    tree: &Tree,
-    from: usize,
-    to: usize,
-    mode: Option<&str>,
-    out: &mut FxHashSet<u64>,
-) {
-    if from == to {
-        if let Ok(rp) = doc.resolve(from) {
-            let deepest = rp.depth.max(1);
-            for d in 1..=rp.depth {
-                let keep = match mode {
-                    Some("shallowest") => d == 1,
-                    Some("deepest") => d == deepest,
-                    _ => true,
-                };
-                if keep && let Some(id) = tree.id_at(rp.before(d)) {
-                    out.insert(id);
-                }
-            }
-        }
-    } else {
-        let from_depth = if mode == Some("deepest") {
-            doc.resolve(from).map(|r| r.depth).unwrap_or(0).max(1)
-        } else {
-            1
-        };
-        let mut by_pos_idx = None;
-        collect_focused_blocks(
-            doc,
-            0,
-            0,
-            from,
-            to,
-            mode,
-            from_depth,
-            &tree.by_pos,
-            &mut by_pos_idx,
-            out,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments, reason = "recursive tree walk state")]
-fn collect_focused_blocks(
-    node: &Node,
-    node_start: usize,
-    depth: usize,
-    from: usize,
-    to: usize,
-    mode: Option<&str>,
-    from_depth: usize,
-    by_pos: &[(usize, u64)],
-    by_pos_idx: &mut Option<usize>,
-    out: &mut FxHashSet<u64>,
-) {
-    if node.is_leaf() || node.is_textblock() {
-        return;
-    }
-    let content = node.content();
-    let child_count = content.child_count();
-    if child_count == 0 {
-        return;
-    }
-    let rel_from = from.saturating_sub(node_start);
-    let (mut i, mut off) = if rel_from > 0 {
-        content.find_index(rel_from, -1)
-    } else {
-        (0, 0)
-    };
-    let keep_level = match mode {
-        Some("shallowest") => depth == 0,
-        Some("deepest") => depth + 1 == from_depth,
-        _ => true,
-    };
-    let descend = match mode {
-        Some("shallowest") => false,
-        Some("deepest") => depth + 1 < from_depth,
-        _ => true,
-    };
-    while i < child_count {
-        let child = content.child(i);
-        let pos = node_start + off;
-        if pos >= to {
-            break;
-        }
-        let size = child.node_size();
-        let end = pos + size;
-        if end > from && !child.is_inline() {
-            if keep_level {
-                let idx = match *by_pos_idx {
-                    Some(idx) if by_pos.get(idx).is_some_and(|&(p, _)| p <= pos) => idx,
-                    _ => by_pos.partition_point(|&(p, _)| p < pos),
-                };
-                let mut cur = idx;
-                while cur < by_pos.len() && by_pos[cur].0 < pos {
-                    cur += 1;
-                }
-                *by_pos_idx = Some(cur);
-                if let Some(&(p, id)) = by_pos.get(cur)
-                    && p == pos
-                {
-                    out.insert(id);
-                }
-            }
-            if descend {
-                collect_focused_blocks(
-                    child,
-                    pos + 1,
-                    depth + 1,
-                    from,
-                    to,
-                    mode,
-                    from_depth,
-                    by_pos,
-                    by_pos_idx,
-                    out,
-                );
-            }
-        }
-        off += size;
-        i += 1;
-    }
-}
-
-/// A wake-up that any thread or call may signal and one task awaits:
-/// several signals before the task runs count as one.
-#[derive(Clone, Default)]
-struct Wake(Arc<std::sync::Mutex<(bool, Option<std::task::Waker>)>>);
-
-impl Wake {
-    fn wake(&self) {
-        let waker = {
-            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            inner.0 = true;
-            inner.1.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-
-    async fn wait(&self) {
-        std::future::poll_fn(|cx| {
-            let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if std::mem::take(&mut inner.0) {
-                std::task::Poll::Ready(())
-            } else {
-                inner.1 = Some(cx.waker().clone());
-                std::task::Poll::Pending
-            }
-        })
-        .await;
-    }
-}
-
-/// The box of the node at `pos` in the content box: a block's, else an
-/// inline leaf's (image, node view, mention) on its line.
-pub(super) fn node_box(
-    tree: &Tree,
-    geo: &Geometry,
-    state: &EditorState,
-    pos: usize,
-) -> Option<Bounds<Points>> {
-    let Some(id) = tree.id_at(pos) else {
-        let node = state.doc().node_at(pos)?;
-        if !node.is_inline() || node.is_text() {
-            return None;
-        }
-        return geo.inline_rect(pos);
-    };
-    let origin = geo.origin(id)?;
-    let (_, frame) = geo.frames.get(&id)?;
-    Some(Bounds::new(origin, frame.size))
-}
-
-/// What a paste hook of the app's answered, or `None` (logged) when it
-/// threw or answered something else.
-fn answer<T>(result: Result<T, String>, hook: &str) -> Option<T> {
-    result
-        .map_err(|e| log::warn!("RichEditor: {hook} threw or answered wrong: {e}"))
-        .ok()
 }

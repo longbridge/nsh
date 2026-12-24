@@ -1983,7 +1983,7 @@ fn a_delay_wakes_the_last_waker_it_was_polled_with() {
     let _entered = c.components.runtime.enter();
     let first = Arc::new(Probe::default());
     let second = Arc::new(Probe::default());
-    let mut delay = Box::pin(timer(std::time::Duration::from_secs(60)));
+    let mut delay = std::pin::pin!(timer(std::time::Duration::from_secs(60)));
     for probe in [&first, &second] {
         let waker = std::task::Waker::from(probe.clone());
         assert!(
