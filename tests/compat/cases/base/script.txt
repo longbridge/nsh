@@ -5098,6 +5098,14 @@ expect Tabbed: "\t"
 # Moving the caret down keeps two rows below it in view.
 tap id:surround
 expect Read: scroll 160
+# A function gives the line numbers' texts, and gives them again as what
+# it reads changes; the press still reports the editor's line.
+expect here 0
+expect away 2
+tap text:away 2
+expect here 2
+expect away 2
+absent here 0
 covers [props] Editor.fontFamily
 covers [props] Editor.fontSize
 covers [props] Editor.lineHeight

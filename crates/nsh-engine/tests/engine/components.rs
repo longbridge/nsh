@@ -8119,6 +8119,260 @@ fn a_calendars_js_matcher_is_asked_once_per_date() {
     );
 }
 
+const BASE_EDITOR_LINE_NUMBERS: &str = r##"import { computed, mount, signal, Text, View } from "nsh";
+import { Editor } from "nsh/base";
+
+let asked = 0;
+const names = ["north", "east", "south"];
+
+function App() {
+  const caret = signal(0);
+  const count = signal(0);
+  const text = signal("one\ntwo\nthree");
+  const numbers = computed(() => {
+    const at = caret();
+    return (line: number) => (line === at ? "here" : names[line]);
+  });
+  const long = (line: number) => {
+    asked += 1;
+    return `no. ${line}`;
+  };
+  return (
+    <View>
+      <View style={{ width: 400, height: 100 }}>
+        <Editor value={text()} lineNumbers={numbers()} style={{ flex: 1 }} />
+      </View>
+      <View style={{ width: 400, height: 100 }}>
+        <Editor value={text()} lineNumbers={(line) => (line === 2 ? "a wide text" : `${"ab"[line]}.`)} style={{ flex: 1 }} />
+      </View>
+      <View style={{ width: 400, height: 100 }}>
+        <Editor defaultValue={"line\n".repeat(9999)} lineNumbers={long} style={{ flex: 1 }} />
+      </View>
+      <View testID="move" onPress={() => caret.set(2)} />
+      <View testID="shorten" onPress={() => text.set("one\ntwo")} />
+      <View testID="count" onPress={() => count.set(asked)} />
+      <Text>{`Asked: ${count()}`}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"##;
+
+/// `Editor`'s JS `lineNumbers` function gives the texts of the lines in and
+/// around the view, not of each line. A function a `computed` makes again
+/// as the caret moves is asked again, its texts replacing the last one's,
+/// and a line that goes no longer holds the gutter wide.
+#[test]
+fn an_editors_js_line_numbers_show_and_follow_a_new_function() {
+    let (engine, rx) = start(BASE_EDITOR_LINE_NUMBERS);
+    let press = |id| {
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+    };
+    // The gutter's texts, whichever batch each came in.
+    let texts = |batches: &[MountBatch]| {
+        let mut texts = std::collections::HashMap::new();
+        for item in batches.iter().flat_map(|b| b.items.iter()) {
+            match item {
+                MountItem::Text { id, text, .. } => {
+                    texts.insert(*id, text.text.to_string());
+                }
+                MountItem::Delete { id, .. } => {
+                    texts.remove(id);
+                }
+                _ => {}
+            }
+        }
+        texts
+    };
+    let named = |batches: &[MountBatch]| {
+        let mut texts: Vec<String> = texts(batches).into_values().collect();
+        texts.retain(|t| ["here", "north", "east", "south"].contains(&t.as_str()));
+        texts.sort();
+        texts
+    };
+    let mut all = until(&rx, |b| shows(b, "no. 2"));
+    all.extend(settle(&rx));
+    assert_eq!(named(&all), ["east", "here", "south"]);
+    press(test_view(&all, "move"));
+    all.extend(until(&rx, |b| shows(b, "north")));
+    all.extend(settle(&rx));
+    assert_eq!(named(&all), ["east", "here", "north"]);
+
+    let width = |batches: &[MountBatch], text: &str| {
+        let texts = texts(batches);
+        let id = texts.iter().find(|(_, t)| *t == text).expect(text).0;
+        frame_of(batches, *id).expect("a frame").size.width
+    };
+    let wide = width(&all, "a.");
+    press(test_view(&all, "shorten"));
+    all.extend(settle(&rx));
+    let narrow = width(&all, "a.");
+    assert!(narrow < wide / 3.0, "{narrow:?} of {wide:?}");
+
+    press(test_view(&all, "count"));
+    let counted = settle(&rx);
+    let asked = texts(&counted)
+        .into_values()
+        .find_map(|t| t.strip_prefix("Asked: ")?.parse::<u32>().ok())
+        .expect("a count");
+    assert!((1..300).contains(&asked), "asked {asked} times");
+}
+
+const BASE_EDITOR_TRACKED_LINE_NUMBERS: &str = r##"import { mount, signal, Text, View } from "nsh";
+import { Editor } from "nsh/base";
+
+let asked = 0;
+
+function App() {
+  const caret = signal(0);
+  const other = signal(0);
+  const count = signal(0);
+  const shown = signal(true);
+  const relative = (line: number) => {
+    asked += 1;
+    return line === caret() ? `at ${line}` : `${Math.abs(line - caret())} off`;
+  };
+  return (
+    <View>
+      <If when={shown()}>
+        <View style={{ width: 400, height: 200 }}>
+          <Editor value={"one\ntwo\nthree\nfour"} lineNumbers={relative} style={{ flex: 1 }} />
+        </View>
+      </If>
+      <View testID="move" onPress={() => caret.update((at) => at + 1)} />
+      <View testID="other" onPress={() => other.update((n) => n + 1)} />
+      <View testID="hide" onPress={() => shown.set(false)} />
+      <View testID="count" onPress={() => count.set(asked)} />
+      <Text>{`Asked: ${count()}`}</Text>
+      <Text>{`Other: ${other()}`}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"##;
+
+/// A TSX `lineNumbers` function is asked again when a signal it reads
+/// changes, each line once, as a Rust one is; not for another signal, nor
+/// once the editor is gone.
+#[test]
+fn an_editors_js_line_numbers_follow_the_signals_they_read() {
+    let (engine, rx) = start(BASE_EDITOR_TRACKED_LINE_NUMBERS);
+    let mut all = until(&rx, |b| shows(b, "at 0") && shows(b, "3 off"));
+    all.extend(settle(&rx));
+    let press = |all: &mut Vec<MountBatch>, name: &str| {
+        let id = test_view(all, name);
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+        let before = all.len();
+        all.extend(settle(&rx));
+        let mut texts: Vec<String> = all[before..]
+            .iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.to_string()),
+                _ => None,
+            })
+            .collect();
+        texts.sort();
+        texts
+    };
+    let asked = |all: &mut Vec<MountBatch>| {
+        press(all, "count")
+            .iter()
+            .find_map(|t| t.strip_prefix("Asked: ")?.parse::<u32>().ok())
+    };
+    assert_eq!(asked(&mut all), Some(4), "each line once");
+    // Lines 0, 1 and 3 have other texts; line 2 is one off again, not two.
+    let moved = press(&mut all, "move");
+    assert_eq!(moved, ["1 off", "1 off", "2 off", "at 1"]);
+    assert_eq!(asked(&mut all), Some(8), "each line once more");
+    let moved = press(&mut all, "move");
+    assert_eq!(moved, ["1 off", "1 off", "2 off", "at 2"]);
+    assert_eq!(asked(&mut all), Some(12));
+    assert_eq!(press(&mut all, "other"), ["Other: 1"]);
+    assert_eq!(asked(&mut all), None, "the count is as it was");
+    press(&mut all, "hide");
+    press(&mut all, "move");
+    assert_eq!(
+        asked(&mut all),
+        None,
+        "nobody asks for an editor that is gone"
+    );
+}
+
+const BASE_EDITOR_FOLDED_LINE_NUMBERS: &str = r##"import { mount, signal, View } from "nsh";
+import { Editor, type EditorRef } from "nsh/base";
+
+const marks = [0, 0, 0].map(() => signal("old"));
+let editor!: EditorRef;
+
+mount(() => (
+  <View>
+    <View style={{ width: 400, height: 200 }}>
+      <Editor ref={r => (editor = r)} value={"one\ntwo\nthree"} lineNumbers={line => `${line} ${marks[line]()}`} style={{ flex: 1 }} />
+    </View>
+    <View testID="fold" onPress={() => editor.setFolds([{ startLine: 0, endLine: 1 }])} />
+    <View testID="open" onPress={() => editor.setFolds([])} />
+    <View testID="mark" onPress={() => marks[1].set("new")} />
+  </View>
+));
+"##;
+
+/// A line that comes back shows no text from before it left, which nobody
+/// followed meanwhile.
+#[test]
+fn an_editors_js_line_number_is_asked_again_as_its_line_comes_back() {
+    let (engine, rx) = start(BASE_EDITOR_FOLDED_LINE_NUMBERS);
+    let mut all = until(&rx, |b| shows(b, "1 old"));
+    all.extend(settle(&rx));
+    let press = |name: &str| {
+        let id = test_view(&all, name);
+        engine
+            .control()
+            .dispatch_event(id, EventKind::Press, EventPayload::None);
+        settle(&rx)
+    };
+    press("fold");
+    // Asked on its own now, and let go of on its own.
+    assert!(press("open").iter().any(|b| shows(b, "1 old")));
+    press("fold");
+    assert!(press("mark").is_empty(), "nothing on screen shows it");
+    let back = press("open");
+    assert!(back.iter().any(|b| shows(b, "1 new")));
+    assert!(!back.iter().any(|b| shows(b, "1 old")));
+}
+
+/// A line the function throws for has no text, and the log says why.
+#[test]
+fn an_editors_js_line_numbers_that_throw_are_logged() {
+    crate::logs::capture();
+    let (_engine, rx) = start(
+        r#"import { mount, View } from "nsh";
+import { Editor } from "nsh/base";
+
+function numbers(line: number) {
+  if (line === 1) throw new Error("no second line");
+  return `no. ${line}`;
+}
+
+mount(() => (
+  <View style={{ width: 400, height: 100 }}>
+    <Editor defaultValue={"one\ntwo\nthree"} lineNumbers={numbers} style={{ flex: 1 }} />
+  </View>
+));
+"#,
+    );
+    until(&rx, |b| shows(b, "no. 0") && shows(b, "no. 2"));
+    let logged = crate::logs::wait_for("no second line");
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("line 1"), "{logged:?}");
+}
+
 const BASE_SELECT_DESKTOP: &str = r##"import { mount, Text, View } from "nsh";
 import { Select } from "nsh/base";
 import { Window } from "nsh/desktop";

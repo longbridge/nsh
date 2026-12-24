@@ -22,8 +22,10 @@ use nsh_core::{
 };
 
 use super::{
-    EditorBlock, EditorDecoration, EditorDiagnosticSeverity, EditorPart, EditorProps,
+    EditorBlock, EditorDecoration, EditorDiagnosticSeverity, EditorLineNumbers, EditorPart,
+    EditorProps,
     controller::Ed,
+    line_numbers::LineNumbers,
     state::{
         GutterMark, GutterPlace, RowContent, RulerMark, ShownBlock, SpanFont, SpanLabel, SpanTags,
     },
@@ -183,26 +185,11 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
         });
         move || width.get()
     };
-    let shown = move || props.line_numbers.get() || props.folding.get() || strip_width() > px(0.0);
     // Memos: every row reads them, and an edit would measure the digit
     // again for each.
-    let number_width = {
-        let ed = ed.clone();
-        let width = computed(move || {
-            ed.text_rev.get();
-            if !props.line_numbers.get() {
-                return px(0.0);
-            }
-            let st = ed.st.borrow();
-            let digits = st.buffer.line_count().max(1).ilog10() as usize + 1;
-            let zero = super::controller::text_width(&st.font.css(), "0");
-            // Whole points: the text engines of AppKit, UIKit and Win32 round
-            // a measured width up, so a number laid out in the exact width
-            // of its digits is a fraction too wide and shows as "…".
-            (zero * digits.max(2) as f32).ceil()
-        });
-        move || width.get()
-    };
+    let numbers = LineNumbers::new(&ed);
+    let number_width = move || numbers.width.get();
+    let shown = move || number_width() > px(0.0) || props.folding.get() || strip_width() > px(0.0);
     let fold_width = {
         let ed = ed.clone();
         let width = computed(move || {
@@ -214,6 +201,12 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
         });
         move || width.get()
     };
+    // The rows move sideways as the gutter's width changes.
+    let place_ed = ed.clone();
+    effect(move || {
+        let _ = (strip_width(), numbers.width.get(), fold_width());
+        place_ed.measure_place();
+    });
     let height = {
         let ed = ed.clone();
         move || rows_height(&ed)
@@ -238,7 +231,7 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
                         paint_ed.clone(),
                         slot,
                         strip_width,
-                        number_width,
+                        numbers,
                         fold_width,
                         pointer,
                     )
@@ -255,7 +248,7 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
             .on(EventKind::Press, move |p: &EventPayload| {
                 let EventPayload::Press(e) = p else { return };
                 let x = e.position.x - strip_width();
-                if !props.line_numbers.get_untracked() || x < px(0.0) || x >= number_width() {
+                if x < px(0.0) || x >= numbers.width.get_untracked() {
                     return;
                 }
                 let row = {
@@ -512,14 +505,7 @@ fn fold_hit(
             };
             view()
                 .absolute()
-                .left(move || {
-                    let numbers = if props.line_numbers.get() {
-                        number_width()
-                    } else {
-                        px(0.0)
-                    };
-                    Length::from(strip_width() + numbers)
-                })
+                .left(move || Length::from(strip_width() + number_width()))
                 .top(move || Length::from(place.get().0))
                 .w(move || Length::from(fold_width()))
                 .h(move || Length::from(place.get().1))
@@ -551,7 +537,7 @@ fn gutter_row(
     ed: Ed,
     slot: ReadSignal<(usize, usize)>,
     strip_width: impl Fn() -> Points + Clone + 'static,
-    number_width: impl Fn() -> Points + Clone + 'static,
+    numbers: LineNumbers,
     fold_width: impl Fn() -> Points + Clone + 'static,
     pointer: GutterPointer,
 ) -> impl IntoElement {
@@ -586,12 +572,13 @@ fn gutter_row(
         .pl(move || Length::from(pad()))
         .child(gutter_marks(marks_ed, slot, strip_width))
         .child(when(
-            move || props.line_numbers.get(),
+            move || props.line_numbers.with(EditorLineNumbers::shown),
             move || {
-                let info = info;
-                let number = move || info.get().number.map(|n| n.to_string()).unwrap_or_default();
+                let number = move || {
+                    let number = info.get().number;
+                    number.map(|n| numbers.text(n)).unwrap_or_default()
+                };
                 let ed = press_ed.clone();
-                let number_width = number_width.clone();
                 // The row's number changes with each edit above it: the
                 // text follows it, the element is made again only for
                 // another part.
@@ -599,7 +586,7 @@ fn gutter_row(
                 dynamic(move || {
                     let active = active.get();
                     let el = text(number)
-                        .w(Length::from(number_width()))
+                        .w(move || Length::from(numbers.width.get()))
                         .text_right()
                         .text_color(move || {
                             if active {

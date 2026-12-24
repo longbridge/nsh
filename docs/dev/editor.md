@@ -21,6 +21,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | `definition.rs` | Go to definition and code actions: `onDefinitionRequest` (Mod over a word, Mod-click, F12), the link the app's answer underlines (`presentDefinitionLink`) and what hides it, `onCodeActionRequest` (Mod+.) |
 | `hooks.rs` | What language features are built on: hovers (`onHover` / `onHoverEnd`), `onTextPress`, the ref's geometry and scrolling (`caretBounds`, `rangeBounds`, `revealPosition`, `goToLine`, ...), where the editor is in the root view |
 | `layout.rs` | Sizing and scrolling: `EditorScrollBeyond`, the height of an editor growing with its text, the margin around the caret, scrolling while a drag is past the edges |
+| `line_numbers.rs` | The gutter's line numbers: `EditorLineNumbers` (`true`, `false` or a function), the texts a function gave for the lines made, the width that holds them |
 | `touch.rs` | Touch selection: taps, double taps and long presses, the range a touch made, its handles and their drags, the edit menu's `onContextMenu` (`EditorRect`) |
 | `buffer.rs` | The text: a `ropey::Rope`, edits as change lists, undo / redo with grouping, UTF-16 positions, the lines each change touched (`LineSpan`) |
 | `types.rs` | `Point`, `Selection`, `Selections` (the primary one, the newest, kept apart), the trait `RowLayout` the moves use |
@@ -117,6 +118,24 @@ rows on another step would land on the Cell grid unevenly, a blank row every few
 `showWhitespaces` draws a `·` per space and a `→` per tab over the rows in view: one `Text` per run of spaces and per
 tab, placed and sized by the display map (`DisplayMap::whitespace`), so the row's own text and its measuring stay as
 they are. `rulers` are 1 point lines at columns a space wide (`State::ruler_xs`), the rows' box's height.
+
+The line numbers are the buffer's lines from 1, or the texts of the app's function (`lineNumbers`, `line_numbers.rs`).
+A function is asked for the lines of the rows made, the first and the last, never for each line of the text: a scroll
+asks again when the window of rows moves. What the function reads makes its texts again: a Rust function runs in a
+memo; a JS function is asked in the next JS turn with `Callback::call_tracked` (`components.md`, "Callbacks"), one
+question for the lines that came into the window (`Questions`). A line that leaves is let go: its text is dropped, a
+later answer for it is ignored, and it is asked again as it comes back. So a line has one question, and a question is
+followed only while it has a line. A change asks one new question about the whole window, as another function does; a
+line keeps its text until the answer. A line a JS function throws for has no text, and the log says why, once per
+question.
+
+The gutter is as wide as the widest text the function gave (`Widest`), or the digits of the line count without one. That
+width only grows while the function is the same, the text has as many lines and they keep their texts. It must not follow the lines asked: with
+soft wrap, a wider gutter wraps the lines sooner, which moves the wide text out of the rows made, and a gutter narrowing
+for that brings it back, without end. In a monospaced font a text's width is its characters times a digit's (`Ruler`);
+other fonts and characters are measured, the widths kept by text. The font is the editor's: a `styles.lineNumber` with
+a larger one does not fit, as with the editor's own numbers. Without soft wrap the text keeps its layout as the gutter's
+width changes (`follow_props`: only a new wrap width lays it out again).
 
 ### Sizing and scrolling
 
@@ -520,7 +539,7 @@ The defaults are the theme's tokens (`crate::theme()`), so a theme and the dark 
 |---|---|
 | root | `foreground` text in the editor's font: `fontFamily` (default the theme's `font-mono`, else the system's `monospace`), 13 points, rows of 20 points |
 | `gutter` | 12 points before the numbers, 4 after the markers |
-| `lineNumber` | Right-aligned, as wide as the widest number (at least 2 digits), `muted-foreground` |
+| `lineNumber` | Right-aligned, as wide as the widest number or text of `lineNumbers` (at least 2 digits), `muted-foreground` |
 | `activeLineNumber` | `foreground` |
 | `foldMarker` | `⌄` (open) or `›` (folded), a row's height wide, `muted-foreground` |
 | `content` | 4 points before the text |

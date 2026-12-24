@@ -1427,6 +1427,20 @@ fn a_rust_components_event_handler_runs_in_one_batch() {
 }
 
 #[test]
+fn an_editors_line_number_function_follows_what_the_lines_in_view_read() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/editor-line-numbers");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 1);
+}
+
+#[test]
 fn a_sheet_opened_from_tsx_focuses_its_first_control() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],

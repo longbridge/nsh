@@ -432,12 +432,16 @@ impl Ed {
             }
         });
         let ed = self.clone();
-        effect(move || {
-            let wrap = ed.props.soft_wrap.get();
+        // Lines that do not wrap keep their layout at any width.
+        let wrap_width = computed(move || {
             let width = ed.text_width.get();
+            (ed.props.soft_wrap.get() && width.0 > 0.0).then_some(width)
+        });
+        let ed = self.clone();
+        effect(move || {
+            let wrap_width = wrap_width.get();
             let mut st = ed.st.borrow_mut();
             let st = &mut *st;
-            let wrap_width = (wrap && width.0 > 0.0).then_some(width);
             st.display.set_wrap_width(wrap_width);
             st.display.rebuild(&st.buffer);
             ed.bump_text();

@@ -21,7 +21,7 @@ mod marks_clipboard_history;
 mod node_view_presses;
 mod outer_scroll;
 mod selection;
-mod sizing;
+pub(crate) mod sizing;
 mod structure;
 mod tables;
 mod tiptap;
