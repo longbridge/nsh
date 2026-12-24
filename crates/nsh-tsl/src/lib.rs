@@ -780,6 +780,19 @@ impl App {
         }
     }
 
+    /// When the first of the app's timers (`setTimeout`, `setInterval`) is
+    /// due; `None` without timers.
+    pub fn next_timer(&mut self) -> Option<std::time::Instant> {
+        self.vm.next_timer()
+    }
+
+    /// Runs the timers due at `now`, with the microtasks they queue.
+    pub fn run_timers(&mut self, now: std::time::Instant) {
+        if let Err(e) = self.vm.run_timers(now) {
+            log::error!(target: "js", "uncaught: {e}");
+        }
+    }
+
     /// Whether calls of TypeScript functions are waiting
     /// ([`App::run_posted`]).
     pub fn has_posted(&self) -> bool {

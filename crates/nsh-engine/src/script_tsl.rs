@@ -1,7 +1,8 @@
 //! The VM of a TypeScript app run by ts-lite (`nsh-tsl`, feature `tsl`), in
 //! place of QuickJS's ([`crate::script`]). An experiment: the app renders
-//! and gets its events, and `fetch` goes through the engine's network;
-//! timers, chunks, hot updates and the rest are not there yet
+//! and gets its events, `fetch` goes through the engine's network and its
+//! timers run in the engine's loop; chunks, hot updates and the rest are
+//! not there yet
 //! (docs/nsh-integration.md in the ts-lite repository).
 
 use std::{
@@ -134,10 +135,12 @@ impl Script {
     }
 
     pub(crate) fn next_timer(&self) -> Option<Instant> {
-        None
+        self.app.borrow_mut().next_timer()
     }
 
-    pub(crate) fn run_timers(&self, _: Instant) {}
+    pub(crate) fn run_timers(&self, now: Instant) {
+        self.app.borrow_mut().run_timers(now);
+    }
 
     pub(crate) fn run_system(&self) {}
 

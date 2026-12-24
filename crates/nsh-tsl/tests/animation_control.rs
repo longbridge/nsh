@@ -184,16 +184,14 @@ fn values_composites_motions_and_layout_animations_are_controlled() {
     assert!(shown.contains("reduce false"), "{shown}");
     assert!(!shown.contains("layout done"), "{shown}");
 
-    // The layout animation's end: at the first frame once its 1.5 s
-    // passed.
-    assert!(app.wants_frame());
-    app.run_frame(std::time::Duration::ZERO);
+    // The layout animation's end: a timer of its 1.5 s.
+    let now = std::time::Instant::now();
+    assert!(app.next_timer().is_some());
+    app.run_timers(now);
     assert!(!log(&take(&mut app)).contains("layout done"));
-    std::thread::sleep(std::time::Duration::from_millis(1600));
-    assert!(app.wants_frame());
-    app.run_frame(std::time::Duration::ZERO);
+    app.run_timers(now + std::time::Duration::from_millis(1600));
     assert!(log(&take(&mut app)).contains("layout done"));
-    assert!(!app.wants_frame());
+    assert!(app.next_timer().is_none());
 
     // The native component's prop: bound to the value, then unbound
     // before it takes a number.

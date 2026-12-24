@@ -664,20 +664,9 @@ export function createMotion(options?: MotionOptions): Motion {
 
 // ----- LayoutAnimation -----
 
-/** Calls `f` once `ms` passed, counted in display frames (ts-lite's
- * runtime has no timers yet). */
-function after(ms: number, f: () => void): void {
-  const start = performance.now();
-  const tick = (time: number): void => {
-    if (performance.now() - start >= ms) f();
-    else requestAnimationFrame(tick);
-  };
-  requestAnimationFrame(tick);
-}
-
 function configureNext(config: LayoutAnimationConfig, onEnd?: () => void): void {
   const ms = configureLayout(json(config));
-  if (typeof onEnd === "function") after(ms, onEnd);
+  if (typeof onEnd === "function") setTimeout(onEnd, ms);
 }
 
 /** Animates the layout changes of the next render natively. */

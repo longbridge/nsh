@@ -8,7 +8,8 @@
 //!     --example tsl_run -- examples/gallery/App.tsx
 //! ```
 //!
-//! The app's assets are its directory's `assets` (when there is one).
+//! The app's assets are read where they are, under the entry's directory
+//! (the `asset:/` URLs of its imports are paths from there).
 //! `RUST_LOG` filters the log (`console.*` is target `nsh::console`).
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "console")]
@@ -47,18 +48,43 @@ fn main() -> std::process::ExitCode {
         .strip_prefix(r"\\?\")
         .unwrap_or(&shown)
         .replace('\\', "/");
-    let assets = path
+    // Asset imports are `asset:/` URLs of their paths from the app's root
+    // (nsh-tsl's `assets.rs`): the entry's directory.
+    let assets = std::path::Path::new(&shown)
         .parent()
-        .map(|dir| dir.join("assets"))
-        .filter(|dir| dir.is_dir());
-    let options = AppOptions {
-        title: format!(
-            "{} (ts-lite)",
+        .map(std::path::Path::to_path_buf);
+    // The window `nsh.json` describes beside the entry (its title, default
+    // size and id), as `nsh dev` opens it.
+    let manifest: serde_json::Value = assets
+        .as_ref()
+        .and_then(|dir| std::fs::read_to_string(dir.join("nsh.json")).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let window = &manifest["window"];
+    let name = window["title"]
+        .as_str()
+        .or(manifest["name"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
             path.file_name()
-                .map_or(String::new(), |n| { n.to_string_lossy().into_owned() })
-        ),
+                .map_or(String::new(), |n| n.to_string_lossy().into_owned())
+        });
+    let defaults = AppOptions::default();
+    let size = match (
+        window["defaultSize"]["width"].as_f64(),
+        window["defaultSize"]["height"].as_f64(),
+    ) {
+        (Some(w), Some(h)) => (w as i32, h as i32),
+        _ => defaults.size,
+    };
+    let options = AppOptions {
+        title: format!("{name} (ts-lite)"),
+        app_id: manifest["id"]
+            .as_str()
+            .map_or(defaults.app_id.clone(), str::to_owned),
+        size,
         asset_base: assets.map(AssetBase::Directory),
-        ..AppOptions::default()
+        ..defaults
     };
     run_app(AppSource::Bundle(Bundle::ts_lite(shown, source)), options)
 }
