@@ -1138,17 +1138,30 @@ fn shown(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
     crate::interaction::value(presented.as_deref().unwrap_or(layer), key)
 }
 
-/// The animation UIKit just gave `layer`'s frame (the last one added): its
-/// timing is what the layers drawn at the view's size move with.
+/// The animation UIKit just gave `layer`'s frame: its timing is what the
+/// layers drawn at the view's size move with. An interrupted one runs on
+/// beside it, and UIKit lists the newer one first, so they are told apart by
+/// when they begin: one just added has no begin time until it is committed.
 fn frame_animation(layer: &CALayer) -> Option<Retained<CABasicAnimation>> {
+    let begin = |a: &CABasicAnimation| match a.beginTime() {
+        0.0 => f64::INFINITY,
+        begin => begin,
+    };
     let keys = layer.animationKeys()?.to_vec();
-    keys.iter().rev().find_map(|key| {
+    let frames = keys.iter().filter_map(|key| {
         if !(key.hasPrefix(ns_string!("bounds")) || key.hasPrefix(ns_string!("position"))) {
             return None;
         }
         // SAFETY: a plain getter.
         let a = unsafe { layer.animationForKey(key) }?;
         a.downcast::<CABasicAnimation>().ok()
+    });
+    frames.reduce(|newest, a| {
+        if begin(&a) > begin(&newest) {
+            a
+        } else {
+            newest
+        }
     })
 }
 
@@ -1903,6 +1916,15 @@ mod tests {
         view.setBounds(CGRect::new(CGPoint::ZERO, old));
         view.layer()
             .addAnimation_forKey(&spring, Some(ns_string!("bounds.size-2")));
+        // The interrupted one runs on, listed after the new one as UIKit's.
+        // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+        let under_way: Retained<CASpringAnimation> = unsafe { msg_send![&*spring, copy] };
+        under_way.setBeginTime(CACurrentMediaTime() - 0.4);
+        under_way.setDuration(5.0);
+        view.layer()
+            .removeAnimationForKey(ns_string!("bounds.size"));
+        view.layer()
+            .addAnimation_forKey(&under_way, Some(ns_string!("bounds.size")));
         decor.apply_along(&view, Kind::View, &style, Color::TRANSPARENT, mtm);
         for (layer, key) in [
             (&*shadow, ns_string!("shadowPath")),
