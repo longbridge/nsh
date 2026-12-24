@@ -1560,6 +1560,12 @@ impl<C> LayoutTree<C> {
 /// were measured at (#927), and a column inside a row that doesn't stretch
 /// it ends up shorter than its items, which paint past it (#1614). The
 /// container's main size is its max-content size, up to that space.
+///
+/// Nor does Taffy hold a base to the item's maximum there: a column around a
+/// `maxHeight` came out taller than the row it is in had been measured with
+/// (#7750). Where an item has one, the bases count up to the max-content
+/// size, which does. Taffy takes the margins of an item that grows or
+/// shrinks out of its maximum there, so such a container is left as it was.
 fn compute_flex_layout<C, M>(
     view: &mut View<'_, C, M>,
     node: NodeId,
@@ -1636,11 +1642,36 @@ where
     } else {
         (inputs.known_dimensions.width, inputs.available_space.width)
     };
-    if let (None, AvailableSpace::Definite(space)) = (known, available)
+    let (mut grows, mut limited, mut loses_margins) = (false, false, false);
+    if known.is_none()
+        && matches!(available, AvailableSpace::Definite(_))
         && n.style.flex_wrap == FlexWrap::NoWrap
-        && view
-            .child_ids(node)
-            .any(|child| view.node(child).style.flex_grow > 0.0)
+    {
+        for child in view.child_ids(node) {
+            let style = &view.node(child).style;
+            grows |= style.flex_grow > 0.0;
+            if style.display == Display::None || style.position.is_out_of_flow() {
+                continue;
+            }
+            let (max, margin) = (style.max_size, style.margin);
+            let (main, cross, margins) = if vertical {
+                (max.height, max.width, [margin.top, margin.bottom])
+            } else {
+                (max.width, max.height, [margin.left, margin.right])
+            };
+            // An `aspectRatio` carries a maximum over to the other side.
+            if !main.is_auto() || (style.aspect_ratio.is_some() && !cross.is_auto()) {
+                limited = true;
+                loses_margins |= (style.flex_grow > 0.0 || style.flex_shrink > 0.0)
+                    && margins
+                        .iter()
+                        .any(|m| !m.is_auto() && *m != LengthPercentageAuto::length(0.0));
+            }
+        }
+        limited &= !loses_margins;
+    }
+    if let AvailableSpace::Definite(space) = available
+        && (grows || limited)
     {
         let measuring = LayoutInput {
             run_mode: RunMode::ComputeSize,
@@ -1652,7 +1683,6 @@ where
             ..inputs
         };
         let main = |size: Size<f32>| if vertical { size.height } else { size.width };
-        let bases = main(compute_flexbox_layout(view, node, measuring).size);
         let mut content_space = inputs.available_space;
         if vertical {
             content_space.height = AvailableSpace::MaxContent;
@@ -1670,10 +1700,20 @@ where
             )
             .size,
         );
-        let size = Some(bases.max(content.min(space)));
+        // The bases count where they come to more than the content, or the
+        // content to more than the space.
+        let size = if limited && content <= space {
+            content
+        } else {
+            let bases = main(compute_flexbox_layout(view, node, measuring).size);
+            let bases = if limited { bases.min(content) } else { bases };
+            bases.max(content.min(space))
+        };
+        let size = Some(size);
         if vertical {
             inputs.known_dimensions.height = size;
-            inputs.known_dimensions_are_definite.height = true;
+            // Percentages have nothing to be of in a height the content gives.
+            inputs.known_dimensions_are_definite.height = grows;
         } else {
             inputs.known_dimensions.width = size;
             inputs.known_dimensions_are_definite.width = true;
