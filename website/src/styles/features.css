@@ -491,7 +491,10 @@ html:not(.light) .f-pick::before { background: #3a4240; }
 .f-todo :checked + span { color: var(--soft); background-size: 100% 1px; }
 .f-todo > p { display: flex; flex: none; align-items: center; gap: 8px; height: 32px; margin-top: 6px; padding: 0 10px; border-radius: 9px; background: var(--well); color: var(--soft); }
 .f-todo [name="task"] { flex: 1; min-width: 0; padding: 0; border: 0; outline: 0; background: none; color: var(--text); font: inherit; }
-.f-todo [name="task"]:focus-visible { outline: 0; box-shadow: none; }
+/* the figures have a focus ring of their own, without the page's green halo around it */
+:is(.f-tile, .f-show) { --focus-halo: transparent; }
+/* a field shows the focus on its frame, not on the text inside it as well */
+:is(.p-field :is(input, select), .f-todo [name="task"]):focus-visible { outline: 0; box-shadow: none; }
 .f-todo [name="task"]::placeholder { color: var(--soft); opacity: 1; }
 .f-todo > p:focus-within, .f-todo [type="checkbox"]:focus-visible, :is(.f-pick, .f-maker footer, .f-show pre) button:focus-visible { outline: 2px solid color-mix(in srgb, var(--sys) 45%, transparent); outline-offset: 1px; }
 
