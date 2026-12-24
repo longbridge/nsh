@@ -816,6 +816,11 @@ Things that were found the hard way. Read the section of the area you change bef
   outline changes would drop input focus and cancel touches. Because `clipToOutline` is also off for `onDraw` and
   `dispatchDraw`, a `CanvasBox` picture and a `drawFrame` effect/transition frame clip to `decor.shape` themselves
   when `outlinePathClip` is true.
+- **Android, an outline is a snapshot**: the system asks a view's `ViewOutlineProvider` again only when its size
+  changes or on `invalidateOutline`, though `Decor`'s reads the current corners. A transition that moved the corners
+  drew the background with them while the clip of `overflow: hidden` (and the Material shadow) kept the ones at its
+  end. Whatever changes `Decor.radii` calls `cornersChanged` (`Box`'s also hands them to the content wrapper of a
+  clipped box with a shadow); `tests/clip-corners/run.py` reads the clip off the screen.
 - **Android, JNI event maps intern their keys from a fixed list** (`Java_com_longbridge_nsh_Native_eventMap`): a new payload key must be
   added there or it is dropped silently.
 - **Android, inputs' `pointerEvents`**: `InputBox` is a `FrameLayout`, not a `Box`: it keeps `pointerEvents` itself and

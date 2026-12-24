@@ -1924,9 +1924,16 @@ final class Mounter {
                     filled(v);
                 }
                 if (shape) {
+                    boolean corners = false;
                     for (int i = 0; i < 4; i++) {
-                        decor.radii[i] = Math.max(0, tween.value(RADII + i));
+                        float radius = Math.max(0, tween.value(RADII + i));
+                        corners |= radius != decor.radii[i];
+                        decor.radii[i] = radius;
                         decor.borderWidths[i] = Decor.snapWidth(Math.max(0, tween.value(WIDTHS + i)));
+                    }
+                    if (corners) {
+                        if (v instanceof Box) ((Box) v).cornersChanged();
+                        else decor.cornersChanged(v);
                     }
                     // Same as above: the ripple's cached mask must follow the
                     // animated shape (e.g. the press corner morph).

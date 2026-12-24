@@ -1301,6 +1301,16 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         invalidate();
     }
 
+    /** A transition moved the corners of its decoration: what clips its children follows. */
+    void cornersChanged() {
+        decor.cornersChanged(this);
+        if (content == null) return;
+        System.arraycopy(decor.radii, 0, content.decor.radii, 0, 4);
+        content.decor.cornersChanged(content);
+        // Where it clips by path, that is in what it recorded.
+        content.invalidate();
+    }
+
     /**
      * Whether an `overflow: hidden` (or move-clipped) box that draws a visible outline and no
      * outer shadow clips its children and self-drawn content by path while its render node stays
