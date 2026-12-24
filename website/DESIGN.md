@@ -343,36 +343,6 @@ in the room `--arch-room` keeps.
 - Code shown as "a file you wrote" uses the macOS window frame
   (`.code-window`): traffic lights, centred title.
 
-## Effects
-
-`/effects` is a wall of pictures, and `/effects/<id>` one effect on a big
-stage. Both are always dark: `BaseLayout`'s `theme="dark"` keeps the dark
-tokens whatever the reader chose, and the nav's theme switch stays in place,
-disabled on Dark.
-
-- The wall shows no title (its `h1` is for screen readers) and no copy: one
-  row of categories, then tiles 8px apart with 6px corners, in 4, 3, 2 or 1
-  columns by the wall's width. Each tile goes to the shortest column, in order;
-  the page is laid out when it is built, so nothing moves as it loads.
-- A tile is a still, taken in the middle of the action, not at rest. Neighbours
-  differ in tone. A short silent loop plays while it is pointed at or
-  focused, and on touch in the tile nearest the middle; reduced motion and data
-  saving keep the still. The player never runs in a tile.
-- The name is a glass chip at the lower start corner, shown on hover and focus,
-  and always on touch.
-- The stage's height follows the screen, not the demo, with the effect's name
-  in view below it. An effect in the style of a website or desktop app
-  (`stage: 'wide'`) fills it, unframed. One in the style of a phone app
-  (`stage: 'phone'`) runs in a plain, drawn, dark phone of 390 by 844 points,
-  scaled to fit; on a phone's screen it fills the stage without the frame.
-- Whose work an effect goes back to stands right under its name, linked:
-  "Inspired by". The idea may be another's, the design is always ours. One
-  without a source says "Our own idea."
-- Until the demo has drawn its first frame, shaders included, a still covers
-  it, sharp and whole, then fades out in 180ms (at once with reduced motion).
-  In the phone frame it is the demo's own first screen; elsewhere the tile's
-  still. Without JavaScript it stays.
-
 ## Motion
 
 Entrances: `rise` 620ms `cubic-bezier(.16, 1, .3, 1)`, staggered 70ms,

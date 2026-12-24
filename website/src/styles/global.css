@@ -1,7 +1,5 @@
 @import "tailwindcss";
 @import "./ui.css";
-/* The effects' demos run in the player, which has their styles. */
-@source not "../../demos/fx-*.tsx";
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ====================================================================

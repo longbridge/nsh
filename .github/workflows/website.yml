@@ -304,9 +304,6 @@ jobs:
           SHOWCASES_DIR: ${{ github.workspace }}/.showcases
           AR_wasm32_unknown_unknown: llvm-ar
           NSH_REQUIRE_RELEASES: "1"
-          # The Effects pages' stills and loops have to be in
-          # website/public/effects by now (website/README.md "Effects").
-          NSH_REQUIRE_EFFECTS_MEDIA: "1"
           GITHUB_TOKEN: ${{ github.token }}
         run: bun scripts/versions.js
 
