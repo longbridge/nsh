@@ -455,6 +455,7 @@ module, which has everything.
 - Rows are made again only when their value changes (`Each` with the position and kind as the key, the row's item as
   the value), and render functions only when their value changes.
 - A disclosure makes its content only while open.
+- Complete non-streaming Markdown documents without Rust plugins (`cache.rs`) share a bounded LRU parse cache (256 entries / 8 MiB estimated retained-memory cap, `Arc<Block>`-backed) keyed by `(source, options, extensions)`. Entries are stored when a `TextView` unmounts so live-editing a non-streaming document does not flush cached documents, and `TextView.parse` reads from the cache on hits.
 - Typeset formulas (`math.rs`) cache RaTeX's em-space display lists (and rejected TeX fragments) in a bounded 512-entry LRU cache keyed by `(tex, display)`, so streaming chunks in an open paragraph or quote, recycled list rows, and theme or size changes skip re-parsing and re-laying out unchanged formulas.
 - Images default to their natural size (one `image_size` read each), at most the width of the text. An app's
   `renderImage` element on its own (a paragraph or a cell of images) sits in a view as wide as the text, so its own
