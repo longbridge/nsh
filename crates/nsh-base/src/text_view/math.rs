@@ -348,6 +348,7 @@ fn render(formula: &Formula, display: bool) -> AnyElement {
     let painter = draw(list, REFERENCE_SIZE, top, view_box);
     canvas(painter)
         .scale_by_font_size(px(REFERENCE_SIZE))
+        .self_center()
         .flex_none()
         .into_element()
 }

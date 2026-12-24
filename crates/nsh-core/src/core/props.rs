@@ -1842,9 +1842,12 @@ impl<M: TextEngine> Core<M> {
                     if was != next {
                         node.set_rare(next, |r| &mut r.canvas_font_size);
                         if next.is_some() && was.is_none() {
-                            self.font_sized_canvases.push(key);
+                            self.font_sized_readers += 1;
                         } else if next.is_none() && was.is_some() {
-                            self.font_sized_canvases.retain(|&k| k != key);
+                            self.font_sized_readers -= 1;
+                        }
+                        if next.is_some() {
+                            self.font_sized_pending.push(key);
                         }
                         if let Some(drawing) = self.nodes[key as usize].rare().drawing.clone()
                             && self.sync_canvas_natural_size(key, &drawing)

@@ -4437,3 +4437,107 @@ fn formulas_scale_with_their_surrounding_text_and_part_styles() {
         "display default is 1.1x body",
     );
 }
+
+#[cfg(feature = "math")]
+#[test]
+fn styled_math_part_boxes_do_not_stretch_or_distort_formulas() {
+    #[component]
+    fn StyledMathBoxes() -> impl IntoElement {
+        let classes = |math: &'static str| TextViewClasses {
+            math: Some(math.into()),
+            ..Default::default()
+        };
+        view()
+            .w(px(600.0))
+            .child(text_view().markdown("Base $x$"))
+            .child(text_view().markdown("Fixed $x$").classes(classes("h-10")))
+            .child(
+                text_view()
+                    .markdown("Min $x$")
+                    .classes(classes("min-h-10 px-2")),
+            )
+            .child(
+                text_view()
+                    .markdown("Col $x$")
+                    .classes(classes("flex-col w-20")),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        StyledMathBoxes,
+    >()))
+    .unwrap();
+    let sel = |i| format!("label:x >> nth={i}");
+    app.wait_for(&sel(3)).unwrap();
+
+    let nodes = app.screen().layout_nodes();
+    let part_and_canvas = |i: usize| {
+        let part_id = app.screen().id(&sel(i)).unwrap();
+        let part = nodes.iter().find(|n| n.id == part_id).unwrap();
+        let canvas = nodes
+            .iter()
+            .find(|n| n.parent == part_id && n.kind == nsh_core::ViewKind::Canvas)
+            .unwrap();
+        (part, canvas)
+    };
+
+    let (_, base_canvas) = part_and_canvas(0);
+    let base_size = base_canvas.bounds.size;
+    // Taffy rounds each view's edges to whole points independently, so a
+    // centered box can differ in width or height by up to 1 pt.
+    let assert_close = |a: Points, b: Points, context: &str| {
+        assert!(
+            (a.0 - b.0).abs() <= 1.0,
+            "{context}: expected ~{b:?}, got {a:?}"
+        );
+    };
+    let assert_close_size = |actual: Size<Points>, expected: Size<Points>, context: &str| {
+        assert_close(actual.width, expected.width, context);
+        assert_close(actual.height, expected.height, context);
+    };
+
+    let (fixed_part, fixed_canvas) = part_and_canvas(1);
+    assert_eq!(fixed_part.bounds.size.height, px(40.0));
+    assert_close(
+        fixed_part.bounds.size.width,
+        base_size.width,
+        "h-10 part width",
+    );
+    assert_close_size(fixed_canvas.bounds.size, base_size, "h-10 canvas");
+    let fixed_top = fixed_canvas.bounds.origin.y.0 - fixed_part.bounds.origin.y.0;
+    assert!(
+        (fixed_top - (40.0 - base_size.height.0) * 0.5).abs() <= 1.0,
+        "h-10 canvas not centered vertically: {fixed_top} vs {}",
+        (40.0 - base_size.height.0) * 0.5
+    );
+
+    let (min_part, min_canvas) = part_and_canvas(2);
+    assert_eq!(min_part.bounds.size.height, px(40.0));
+    assert_close(
+        min_part.bounds.size.width,
+        px(base_size.width.0 + 16.0),
+        "min-h-10 px-2 part width",
+    );
+    assert_close_size(min_canvas.bounds.size, base_size, "min-h-10 px-2 canvas");
+    let min_top = min_canvas.bounds.origin.y.0 - min_part.bounds.origin.y.0;
+    assert!(
+        (min_top - (40.0 - base_size.height.0) * 0.5).abs() <= 1.0,
+        "min-h-10 px-2 canvas not centered vertically: {min_top} vs {}",
+        (40.0 - base_size.height.0) * 0.5
+    );
+
+    let (col_part, col_canvas) = part_and_canvas(3);
+    assert_eq!(col_part.bounds.size.width, px(80.0));
+    assert_close(
+        col_part.bounds.size.height,
+        base_size.height,
+        "flex-col w-20 part height",
+    );
+    assert_close_size(col_canvas.bounds.size, base_size, "flex-col w-20 canvas");
+    let col_left = col_canvas.bounds.origin.x.0 - col_part.bounds.origin.x.0;
+    assert!(
+        (col_left - (80.0 - base_size.width.0) * 0.5).abs() <= 1.0,
+        "flex-col w-20 canvas not centered horizontally: {col_left} vs {}",
+        (80.0 - base_size.width.0) * 0.5
+    );
+}

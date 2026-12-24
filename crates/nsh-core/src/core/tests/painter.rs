@@ -525,13 +525,26 @@ fn font_sized_fitted_canvas_scales_with_enclosing_text_and_font_scale() {
     #[component]
     fn FontSizedFormula() -> impl IntoElement {
         let font_size = signal(27.0_f32);
+        let span_scale = signal(1.0_f32);
         let allow_scaling = signal(true);
         let show = signal(true);
+        let count = signal(0_u32);
         view()
+            .child(
+                view()
+                    .test_id("tick")
+                    .on_press(move || count.update(|n| *n += 1))
+                    .child(text(move || format!("count: {}", count.get()))),
+            )
             .child(
                 view()
                     .test_id("bump-size")
                     .on_press(move || font_size.set(30.0)),
+            )
+            .child(
+                view()
+                    .test_id("bump-span")
+                    .on_press(move || span_scale.set(1.2)),
             )
             .child(
                 view()
@@ -544,18 +557,23 @@ fn font_sized_fitted_canvas_scales_with_enclosing_text_and_font_scale() {
                     .text_size(move || px(font_size.get()))
                     .allow_font_scaling(move || allow_scaling.get())
                     .child(
-                        view().child(
-                            canvas(
-                                Painter::new()
-                                    .fit_view_box(Bounds::new(
-                                        Point::default(),
-                                        size(px(30.0), px(15.0)),
-                                    ))
-                                    .fill_rect(0.0, 0.0, 30.0, 15.0),
-                            )
-                            .scale_by_font_size(px(15.0))
-                            .flex_none(),
-                        ),
+                        text("")
+                            .text_size(move || relative(span_scale.get()))
+                            .child(
+                                view().child(
+                                    canvas(
+                                        Painter::new()
+                                            .fit_view_box(Bounds::new(
+                                                Point::default(),
+                                                size(px(30.0), px(15.0)),
+                                            ))
+                                            .fill_rect(0.0, 0.0, 30.0, 15.0),
+                                    )
+                                    .scale_by_font_size(px(15.0))
+                                    .self_center()
+                                    .flex_none(),
+                                ),
+                            ),
                     )
             }))
     }
@@ -597,7 +615,8 @@ fn font_sized_fitted_canvas_scales_with_enclosing_text_and_font_scale() {
         );
     };
     assert_scale(&batch, 27.0 / 15.0);
-    assert_eq!(c.font_sized_canvases.len(), 1);
+    assert_eq!(c.font_sized_readers, 1);
+    assert!(c.font_sized_pending.is_empty());
 
     let press = |c: &mut Core<FakeEngine>, test_id: &str| {
         let key = c
@@ -612,6 +631,11 @@ fn font_sized_fitted_canvas_scales_with_enclosing_text_and_font_scale() {
         c.commit().unwrap()
     };
 
+    let batch = press(&mut c, "tick");
+    assert!(c.font_sized_pending.is_empty());
+    assert!(last_frame(&batch).is_none());
+    assert!(last_transform(&batch).is_none());
+
     let batch = press(&mut c, "bump-size");
     assert_scale(&batch, 2.0);
     assert!(
@@ -622,13 +646,170 @@ fn font_sized_fitted_canvas_scales_with_enclosing_text_and_font_scale() {
         "enclosing text rebuilds with updated attachment size"
     );
 
+    let batch = press(&mut c, "bump-span");
+    assert_scale(&batch, 2.4);
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Text { .. })),
+        "enclosing text rebuilds with updated inline span size"
+    );
+
     c.set_font_scale(1.5);
     let batch = c.commit().unwrap();
-    assert_scale(&batch, 3.0);
+    assert_scale(&batch, 3.6);
 
     let batch = press(&mut c, "disallow-scaling");
-    assert_scale(&batch, 2.0);
+    assert_scale(&batch, 2.4);
 
     let _ = press(&mut c, "hide");
-    assert!(c.font_sized_canvases.is_empty());
+    assert_eq!(c.font_sized_readers, 0);
+    assert!(c.font_sized_pending.is_empty());
+}
+
+#[test]
+fn fit_view_box_preserves_aspect_ratio_and_centers_in_non_matching_box() {
+    #[component]
+    fn NonMatchingBox() -> impl IntoElement {
+        canvas(
+            Painter::new()
+                .fit_view_box(Bounds::new(Point::default(), size(px(30.0), px(15.0))))
+                .fill_rect(0.0, 0.0, 30.0, 15.0),
+        )
+        .w(px(30.0))
+        .h(px(60.0))
+    }
+
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<NonMatchingBox>(|| ()));
+    let batch = c.commit().unwrap();
+    let op = batch
+        .items
+        .iter()
+        .rev()
+        .find_map(|i| match i {
+            MountItem::Canvas { drawing, .. } => drawing.ops.first().cloned(),
+            _ => None,
+        })
+        .expect("canvas transform");
+    assert_eq!(
+        op,
+        CanvasOp::Transform([1.0, 0.0, 0.0, 1.0, 0.0, 22.5].map(Num::Const))
+    );
+}
+
+/// `cargo test --release -p nsh-core --lib bench_font_sized_unrelated_commit -- --ignored --nocapture`:
+/// unrelated signal commits with 0 vs 500 font-sized formula canvases
+/// mounted inside text attachments, plus live root font-size updates.
+#[test]
+#[ignore = "a benchmark; run it in release with --ignored --nocapture"]
+fn bench_font_sized_unrelated_commit() {
+    use std::{hint::black_box, time::Instant};
+
+    fn make_tree(formulas: usize) -> (Core<FakeEngine>, NodeId, NodeId) {
+        fn build(formulas: usize) -> impl IntoElement {
+            let count = signal(0_u32);
+            let root_size = signal(15.0_f32);
+            let mut body = view().text_size(move || px(root_size.get()));
+            body = body.child(
+                view()
+                    .test_id("tick")
+                    .on_press(move || count.update(|n| *n += 1))
+                    .child(text(move || format!("count: {}", count.get()))),
+            );
+            body =
+                body.child(view().test_id("resize").on_press(move || {
+                    root_size.update(|s| *s = if *s == 15.0 { 18.0 } else { 15.0 })
+                }));
+            for _ in 0..formulas {
+                body = body.child(
+                    text("").child(
+                        view().flex_row().child(
+                            canvas(
+                                Painter::new()
+                                    .fit_view_box(Bounds::new(
+                                        Point::default(),
+                                        size(px(30.0), px(15.0)),
+                                    ))
+                                    .fill_rect(0.0, 0.0, 30.0, 15.0),
+                            )
+                            .scale_by_font_size(px(15.0))
+                            .self_center()
+                            .flex_none(),
+                        ),
+                    ),
+                );
+            }
+            body
+        }
+        #[component]
+        fn BenchZero() -> impl IntoElement {
+            build(0)
+        }
+        #[component]
+        fn Bench500() -> impl IntoElement {
+            build(500)
+        }
+        let mut c = core();
+        match formulas {
+            0 => c.mount_root(&crate::element::Root::new::<BenchZero>(|| ())),
+            500 => c.mount_root(&crate::element::Root::new::<Bench500>(|| ())),
+            _ => unreachable!("unexpected formula count"),
+        }
+        let _ = c.commit().unwrap();
+        let node_id = |c: &Core<FakeEngine>, test_id: &str| {
+            c.nodes
+                .iter()
+                .find_map(|(k, n)| {
+                    (n.props.as_deref().and_then(|p| p.test_id.as_deref()) == Some(test_id))
+                        .then_some(c.nodes[k].id)
+                })
+                .unwrap()
+        };
+        let tick_id = node_id(&c, "tick");
+        let resize_id = node_id(&c, "resize");
+        (c, tick_id, resize_id)
+    }
+
+    fn summarize_us(mut samples: Vec<f64>) -> (f64, f64, f64) {
+        samples.sort_by(f64::total_cmp);
+        let total_ms: f64 = samples.iter().sum::<f64>() / 1_000.0;
+        let best = samples[0];
+        let median = samples[samples.len() / 2];
+        (median, best, total_ms)
+    }
+
+    for formulas in [0, 500] {
+        let (mut c, tick_id, resize_id) = make_tree(formulas);
+        for _ in 0..32 {
+            c.component_event(tick_id, EventKind::Press, &EventPayload::None);
+            black_box(c.commit());
+        }
+        let mut tick_samples = Vec::with_capacity(1_000);
+        for _ in 0..1_000 {
+            let start = Instant::now();
+            c.component_event(tick_id, EventKind::Press, &EventPayload::None);
+            black_box(c.commit());
+            tick_samples.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        let (median, best, total_ms) = summarize_us(tick_samples);
+        println!(
+            "unrelated tick ({formulas} formulas): median {median:.2} µs/commit, best {best:.2} µs/commit, total {total_ms:.2} ms (1000 commits)"
+        );
+
+        if formulas > 0 {
+            let mut resize_samples = Vec::with_capacity(50);
+            for _ in 0..50 {
+                let start = Instant::now();
+                c.component_event(resize_id, EventKind::Press, &EventPayload::None);
+                black_box(c.commit());
+                resize_samples.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+            let (median, best, total_ms) = summarize_us(resize_samples);
+            println!(
+                "root font-size toggle ({formulas} formulas): median {median:.2} µs/commit, best {best:.2} µs/commit, total {total_ms:.2} ms (50 commits)"
+            );
+        }
+    }
 }

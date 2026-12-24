@@ -2247,9 +2247,12 @@ pub struct Core<M: TextEngine> {
     /// ([`crate::canvas::ViewPaint::Fit`]) to send once this round's
     /// layout gave them their size ([`Core::send_fitted`]).
     fitted_pending: Vec<Key>,
-    /// Canvases whose fitted natural size scales with their resolved font
-    /// size ([`Prop::CanvasFontSize`]).
-    font_sized_canvases: Vec<Key>,
+    /// Font-sized canvases ([`Prop::CanvasFontSize`]) whose resolved font
+    /// size or enclosing text multiplier may have changed since the last
+    /// commit round ([`Core::sync_font_sized_canvases`]).
+    font_sized_pending: Vec<Key>,
+    /// Live canvases with [`Rare::canvas_font_size`] set.
+    font_sized_readers: usize,
     /// Scroll views and lists that show a built-in bar.
     decorated: Vec<Key>,
     /// Sticky views came, went or moved: their ranges are worked out

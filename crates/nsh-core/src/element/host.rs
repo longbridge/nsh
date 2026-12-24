@@ -2843,15 +2843,15 @@ impl Painter {
     }
 
     /// Fits `view_box` into the canvas's laid-out box ([`ViewPaint::Fit`]),
-    /// laying the canvas out at `view_box.size` where its style sets no
-    /// size. Record it before the operations drawn in `view_box`'s
-    /// coordinates.
+    /// centered with its aspect ratio kept, and lays the canvas out at
+    /// `view_box.size` where its style sets no size. Record it before the
+    /// operations drawn in `view_box`'s coordinates.
     #[doc(hidden)]
     pub fn fit_view_box(self, view_box: Bounds<Points>) -> Self {
         self.view_paint(
             ViewPaint::Fit(crate::canvas::ViewBoxFit {
                 view_box,
-                align: None,
+                align: Some((Percentage(0.5), Percentage(0.5))),
                 slice: false,
                 size: view_box.size,
             }),

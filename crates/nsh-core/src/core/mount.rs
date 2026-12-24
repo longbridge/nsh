@@ -50,6 +50,7 @@ impl<M: TextEngine> Core<M> {
                 self.mark(key, dirty::TEXT_BUILD);
             }
             self.invalidate_parent_column(key);
+            self.font_sized_changed(key);
         }
         self.sync_reclaim_self(key);
         // Other elements inside text are not supported; they are ignored. A

@@ -500,7 +500,11 @@ impl<M: TextEngine> Core<M> {
                 // natural size, as an image.
                 self.sync_canvas_natural_size(key, &drawing);
                 let node = &mut self.nodes[key as usize];
+                let font_sized = node.rare().canvas_font_size.is_some();
                 node.set_rare(Some(drawing), |r| &mut r.drawing);
+                if font_sized {
+                    self.font_sized_pending.push(key);
+                }
                 let flags = dirty::CANVAS
                     | if slots_changed { dirty::ANIMATION } else { 0 }
                     | if background_moved { dirty::VIEW } else { 0 };
