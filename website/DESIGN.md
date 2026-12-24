@@ -115,8 +115,8 @@ The values below are the dark theme's.
   bottom dark) and backdrop blur where content passes under them, with an
   opaque fallback. Cards and reading surfaces stay calm.
 - **The home page's pictures of apps** (`features.css`) are each an app of its own, with its own colours, type
-  and controls, since an interface made with NSH looks the way its maker wants. No two share a look. They hold
-  the app's real content, never a photo or wallpaper as decoration, and glass is on one of them only.
+  and controls, since an interface made with NSH looks the way its maker wants. They share proportions and finish, not a look. They hold
+  the app's real content, never a photo or wallpaper as decoration. Most float on solid pieces (`.f-raised`); glass is on two only.
 - Diagrams are never upscaled (at most their 880px viewBox width, centred);
   in docs they scroll inside `.diagram-scroll` rather than shrink below
   640px.

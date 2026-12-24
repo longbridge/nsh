@@ -23,6 +23,6 @@ const bar = (width: number) => `width:${width}px`;
       {[188, 144].map((width) => <p><var style={bar(width)} /></p>)}
       <figure><figcaption>8,462<small>+12%</small></figcaption><span>{[46, 58, 52, 66, 61, 74, 70, 82, 88, 100].map((tall, i) => <i class:list={[{ on: i === 9 }]} style={`height:${tall}%`} />)}</span></figure>
     </div>
-    <footer><var style={bar(72)} /><b set:html={icon('up', 16)} /></footer>
+    <footer class="f-raised"><var style={bar(72)} /><b set:html={icon('up', 16)} /></footer>
   </section>
 </div>
