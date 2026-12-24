@@ -5,8 +5,8 @@
 
 export const COLUMNS = 12;
 
-/** `big` is as high as two small ones with their names, and so are `tall` and `full`. */
-export type Tile = 'big' | 'tall' | 'small' | 'full';
+/** `big` and `tall` are as high as two small ones with their names. A `half` has a small one's shape. */
+export type Tile = 'big' | 'tall' | 'small' | 'half' | 'full';
 
 export interface Place {
   tile: Tile;
@@ -20,17 +20,17 @@ export interface Place {
 
 /** One group of the pattern: its tiles, each with its first column, the row within the group and its rows. */
 type Group = [tile: Tile, start: number, row: number, rows: 1 | 2, across: boolean][];
-const SPAN: Record<Tile, number> = { big: 8, tall: 4, small: 4, full: COLUMNS };
+const SPAN: Record<Tile, number> = { big: 8, tall: 4, small: 4, half: 6, full: COLUMNS };
 
 const PATTERN: Group[] = [
   [['big', 1, 0, 2, true], ['small', 9, 0, 1, false], ['small', 9, 1, 1, false]],
   [['tall', 1, 0, 2, false], ['big', 5, 0, 2, true]],
-  [['small', 1, 0, 1, false], ['small', 5, 0, 1, false], ['small', 9, 0, 1, true]],
 ];
-const PAIR = PATTERN[1];
+/** What is left for less than a group: two side by side, or one across the row. */
+const PAIR: Group = [['half', 1, 0, 1, false], ['half', 7, 0, 1, false]];
 const LAST: Group = [['full', 1, 0, 1, true]];
 
-/** Places `count` tiles in order. What is left for less than a whole group is a pair, or one across the row. */
+/** Places `count` tiles in order. */
 export function mosaic(count: number): Place[] {
   const places: Place[] = [];
   let row = 1;
@@ -38,8 +38,8 @@ export function mosaic(count: number): Place[] {
     const left = count - places.length;
     const next = PATTERN[step % PATTERN.length];
     const group = next.length <= left ? next : left === 2 ? PAIR : LAST;
-    // Without three small ones after it, a tall one has nothing to stand beside in two columns.
-    const alone = group === PAIR && left < PAIR.length + 3;
+    // Without two tiles of a small one's shape after its group, a tall one has nothing to stand beside in two columns.
+    const alone = left < next.length + 2;
     for (const [tile, start, at, rows, across] of group) {
       places.push({ tile, column: [start, start + SPAN[tile]], row: row + at, rows, across: across || (tile === 'tall' && alone) });
     }

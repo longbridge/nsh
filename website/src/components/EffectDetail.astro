@@ -62,7 +62,7 @@ const external = arrow('M7 7h10v10M7 17 17 7');
     {hasPlayer()
       ? <div class="effect__device"><iframe src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
           {still && (
-            <div class="effect__still">
+            <div class="effect__still" data-scene={effect.scene}>
               {openings
                 ? Object.entries(openings).map(([shape, src]) => <img data-opening={shape} src={mediaHref(src)} alt="" loading="lazy" fetchpriority="high" draggable="false" />)
                 : <img src={mediaHref(still)} alt="" fetchpriority="high" draggable="false" />}
@@ -166,6 +166,10 @@ const external = arrow('M7 7h10v10M7 17 17 7');
     .effect { width: calc(100% - 2rem); }
     .effect__stage:not([data-stage="phone"]) { max-height: calc(100vw - 2.25rem); }
   }
+  /* Nor higher for its width than the wide pictures are, on one held across. */
+  @media (min-width: 900px) {
+    .effect__stage:not([data-stage="phone"], :has([data-scene="fixed"])) { max-height: calc((100vw - 3rem) * 0.597); }
+  }
   .effect__device { position: relative; height: 100%; }
   /* Over the demo until it has drawn; without JavaScript it stays. */
   .effect__still { position: absolute; inset: 0; overflow: hidden; background: var(--background); pointer-events: none; }
@@ -176,6 +180,8 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   .effect__still:has([data-opening]) { container-type: size; }
   .effect__still [data-opening] { object-fit: cover; }
   .effect__still :is([data-opening="tall"], [data-opening="square"]) { display: none; }
+  /* A scene that keeps its size beyond a phone's width: its picture keeps its own too, 1280 by 768 points. */
+  [data-scene="fixed"] [data-opening="wide"] { position: absolute; top: calc(50% - 384px); left: calc(50% - 640px); width: 1280px; max-width: none; height: 768px; }
   @container (max-aspect-ratio: 1/1) {
     .effect__still:not(:has([data-opening="square"])) [data-opening="wide"] { display: none; }
     .effect__still:not(:has([data-opening="square"])) [data-opening="tall"] { display: block; }

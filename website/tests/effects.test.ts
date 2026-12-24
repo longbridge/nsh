@@ -33,7 +33,7 @@ beforeAll(() => {
   put('effects/unsaid/App.tsx', '');
   put('effects/unsaid/effect.json', { ...about, techniques: undefined });
   put('effects/undated/App.tsx', '');
-  put('effects/undated/effect.json', { ...about, since: 12 });
+  put('effects/undated/effect.json', { ...about, since: 12, scene: 'large' });
   put('effects/uncredited/App.tsx', '');
   put('effects/uncredited/effect.json', { ...about, credit: { kind: 'inspired', title: 'Work' } });
 });
@@ -137,21 +137,20 @@ test('the mosaic fills whole rows, whatever the number of effects', () => {
   }
 });
 
-test('the pattern: a big one beside two small, a tall beside a big, three small, and one more across', () => {
-  const nine = mosaic(9).map(({ tile, column: [from, to], row, rows }) => [tile, from, to, row, rows]);
-  expect(nine).toEqual([
+test('the pattern: a big one beside two small, a tall beside a big, and two or one for the rest', () => {
+  const tiles = (count: number) => mosaic(count).map(({ tile, column: [from, to], row, rows }) => [tile, from, to, row, rows]);
+  const five = [
     ['big', 1, 9, 1, 2], ['small', 9, 13, 1, 1], ['small', 9, 13, 2, 1],
     ['tall', 1, 5, 3, 2], ['big', 5, 13, 3, 2],
-    ['small', 1, 5, 5, 1], ['small', 5, 9, 5, 1], ['small', 9, 13, 5, 1],
-    ['full', 1, 13, 6, 1],
-  ]);
-  // The others stay where they are when one is added after whole groups, and the pattern begins again.
-  expect(mosaic(8)).toEqual(mosaic(9).slice(0, 8));
-  expect(mosaic(11).slice(8).map(({ tile, row }) => [tile, row])).toEqual([['big', 6], ['small', 6], ['small', 7]]);
-  // What is left for less than a group.
-  expect(mosaic(2).map(({ tile, across }) => [tile, across])).toEqual([['tall', true], ['big', true]]);
-  expect(mosaic(7).slice(5).map(({ tile }) => tile)).toEqual(['tall', 'big']);
-  expect(mosaic(4)[3].tile).toBe('full');
+  ];
+  expect(tiles(5)).toEqual(five);
+  expect(tiles(6)).toEqual([...five, ['full', 1, 13, 5, 1]]);
+  expect(tiles(7)).toEqual([...five, ['half', 1, 7, 5, 1], ['half', 7, 13, 5, 1]]);
+  expect(tiles(8)).toEqual([...five, ['big', 1, 9, 5, 2], ['small', 9, 13, 5, 1], ['small', 9, 13, 6, 1]]);
+  expect(tiles(4)[3]).toEqual(['full', 1, 13, 3, 1]);
+  expect(tiles(2)).toEqual([['half', 1, 7, 1, 1], ['half', 7, 13, 1, 1]]);
+  // In two columns a tall one stands beside two small ones, when there are two after it.
+  expect([5, 6, 7, 8].map((count) => mosaic(count)[3].across)).toEqual([true, true, false, false]);
 });
 
 test('the built pages, sitemap and llms.txt list the same effects', () => {

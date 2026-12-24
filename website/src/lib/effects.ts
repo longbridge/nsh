@@ -47,6 +47,8 @@ export interface Effect {
   demo: string;
   /** `phone` for an effect in the style of a phone app, `wide` for one of a website or desktop app. */
   stage: StageKind;
+  /** A scene that has one size on every stage from a tablet's up. Without it the scene follows the stage. */
+  scene?: 'fixed';
   /** What it does, in one line. */
   description: string;
   /** Where it is useful, in one line. */
@@ -86,6 +88,7 @@ const NEEDED: Record<string, (value: any) => boolean> = {
   techniques: texts,
   platforms: texts,
   stage: (value) => value === 'wide' || value === 'phone',
+  scene: (value) => value === undefined || value === 'fixed',
   since: (value) => value === undefined || (typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value)),
   credit: (value) => value?.kind === 'own' || (value?.kind === 'inspired' && [value, ...(value.also ?? [])].every((source) => text(source?.title) && text(source.creator) && text(source.url))),
 };

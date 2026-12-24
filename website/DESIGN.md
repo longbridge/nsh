@@ -352,8 +352,8 @@ ground it was made on, inside its tile or its stage.
 - The wall opens with the inner pages' head, a title and one line, then a
   mosaic of 12 columns, 20px apart, from a pattern that repeats
   (`src/lib/mosaic.ts`): a big tile of 8 columns beside two small ones of 4; a
-  tall one of 4 beside a big one; three small ones. A last one has the row to
-  itself. Outer edges are flush and rows end together. Every picture is made in
+  tall one of 4 beside a big one. Of what is left, two share a row and one has
+  it to itself. Outer edges are flush and rows end together. Every picture is made in
   its tile's shape, so none is cut. Narrower screens have two columns, with the big
   ones across and the tall one beside two small ones, and a phone one. There are
   few effects, chosen: no filter.

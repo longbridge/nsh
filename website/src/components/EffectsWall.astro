@@ -1,15 +1,18 @@
 ---
 // The Effects wall: the page's head, then the tiles in a mosaic
 // (`lib/mosaic.ts`), laid out when the page is built.
+import Button from './ui/Button.astro';
 import EffectTile from './EffectTile.astro';
 import type { Effect } from '../lib/effects';
 import { mosaic } from '../lib/mosaic';
+import { EFFECTS_URL } from '../lib/site';
 
 export interface Props {
   effects: Effect[];
 }
 
 const { effects } = Astro.props;
+const submitUrl = `${EFFECTS_URL}/blob/main/CONTRIBUTING.md#adding-one`;
 const places = mosaic(effects.length).map(({ tile, column, row, rows, across }) => ({
   style: `--column:${column.join('/')};--row:${row}/span ${rows}`,
   'data-tile': tile,
@@ -21,6 +24,9 @@ const places = mosaic(effects.length).map(({ tile, column, row, rows, across }) 
   <div class="effects__head page-head">
     <h1>Effects</h1>
     <p class="page-head__lead">Glass, liquid and light, made with Native Shell. Open one to try it and read its source.</p>
+    <div class="effects__actions">
+      <Button href={submitUrl} size="sm" target="_blank" rel="noopener noreferrer">Submit an effect</Button>
+    </div>
   </div>
   <div class="effects__columns">
     <div class="effects__wall">
@@ -37,6 +43,7 @@ const places = mosaic(effects.length).map(({ tile, column, row, rows, across }) 
   }
   .effects__head { margin-bottom: 2.5rem; }
   .effects__head p { margin: 1rem 0 0; }
+  .effects__actions { margin-top: 1.25rem; }
 
   .effects__columns { container-type: inline-size; }
   .effects__wall { display: grid; gap: 1.25rem; }
@@ -44,7 +51,7 @@ const places = mosaic(effects.length).map(({ tile, column, row, rows, across }) 
   .effects__wall > .effect-tile { --picture: 15 / 8; }
   .effects__wall > [data-tile="big"] { --picture: 847 / 494; }
   .effects__wall > [data-tile="tall"] { --picture: 413 / 494; }
-  /* Two columns: the big ones across, and the tall one beside the two small ones after it. */
+  /* Two columns: the big ones across, and the tall one beside the next two small ones. */
   @container (min-width: 568px) and (max-width: 975.98px) {
     .effects__wall { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: dense; }
     .effects__wall > [data-across] { grid-column: 1 / -1; }
