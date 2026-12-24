@@ -65,7 +65,7 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   }`} />}
   <div class="effect__stage" data-stage={effect.stage}>
     {hasEffectsPlayer()
-      ? <div class="effect__device"><iframe data-src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
+      ? <div class="effect__clip"><div class="effect__device"><iframe data-src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
           {stills.length > 0 && (
             <div class="effect__still">
               {/* Lazy, for the browser then loads only the one it shows. */}
@@ -74,7 +74,7 @@ const external = arrow('M7 7h10v10M7 17 17 7');
                 : <img src={stills[0][1]} alt="" decoding="sync" fetchpriority="high" draggable="false" />}
             </div>
           )}
-        </div>
+        </div></div>
       : <p>Run it on a simulator or device: <code>nsh run effects/{effect.id}/App.tsx</code></p>}
     {hasEffectsPlayer() && effect.shaders && <p class="effect__needs" role="status" data-text="This effect needs WebGL 2 to run." hidden></p>}
   </div>

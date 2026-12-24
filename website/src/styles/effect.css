@@ -26,6 +26,8 @@
 @media (min-width: 900px) {
   .effect__stage:not([data-stage="phone"]) { max-height: min((100vw - 3rem) * 0.597, var(--seen)); }
 }
+/* Its own box while the stage moves (`flight` in `lib/effects-pages.ts`). */
+.effect__clip { position: relative; height: 100%; }
 .effect__device { position: relative; height: 100%; }
 /* Over the demo until it has drawn; without JavaScript it stays. */
 .effect__still { position: absolute; inset: 0; overflow: hidden; background: var(--background); pointer-events: none; }
@@ -100,7 +102,8 @@
    the app keeps its layout. `tan(atan2(a, b))` is a / b without its unit. */
 .effect__stage[data-stage="phone"] { height: clamp(38rem, 100svh - var(--nav-height) - 11rem, 57rem); }
 @media (min-width: 641px) {
-  .effect__stage[data-stage="phone"] { display: grid; place-items: center; container-type: size; background: var(--muted); }
+  .effect__stage[data-stage="phone"] { container-type: size; background: var(--muted); }
+  [data-stage="phone"] .effect__clip { display: grid; place-items: center; }
   [data-stage="phone"] .effect__device {
     --scale: min(1, tan(atan2(100cqh - 2.5rem, 864px)));
     box-sizing: content-box;
@@ -183,3 +186,6 @@
   .effect__about { flex-direction: column; }
   .effect__more > div { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* `rehearse` in `lib/effects-pages.ts`: drawn, one part after another, but fainter than a screen can show. */
+.effects-rehearsal { position: fixed; inset: 0; overflow: hidden; visibility: hidden; opacity: 0.002; pointer-events: none; }

@@ -6,6 +6,10 @@ import type { Opens, Shape } from './effects';
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const touch = matchMedia('(hover: none)');
 
+/** What is done with a loop that can play, before it is shown (`rehearseLoop` in `effects-pages.ts`). */
+let ready: (tile: HTMLElement) => Promise<void> = async () => {};
+export const beforeLoops = (step: typeof ready) => void (ready = step);
+
 /** Shows a tile's loop over its still. The file loads the first time it plays. */
 function play(tile: HTMLElement) {
   const video = tile.querySelector('video');
@@ -15,15 +19,17 @@ function play(tile: HTMLElement) {
   if (!video.src) {
     video.src = video.dataset.src!;
     // Shown from its first frame on, which is the still: nothing jumps.
-    video.addEventListener('playing', () => {
-      if (tile.dataset.active !== undefined) video.dataset.playing = '';
+    video.addEventListener('playing', async () => {
+      await ready(tile);
+      if (tile.dataset.active !== undefined && !video.paused) video.dataset.playing = '';
     });
   }
   // Refused in a power-saving mode, or stopped before it started: the still stays.
   video.play().catch(() => {});
 }
 
-function stop(tile: HTMLElement) {
+/** Puts a tile's still back over its loop. */
+export function stop(tile: HTMLElement) {
   const video = tile.querySelector('video');
   if (!video || tile.dataset.active === undefined) return;
   delete tile.dataset.active;
@@ -128,7 +134,7 @@ export function initTiles(root: ParentNode) {
   addEventListener('load', schedule);
 }
 
-const shownTiles = () => [...document.querySelectorAll<HTMLElement>('.effect-tile')];
+const shownTiles = () => [...document.querySelectorAll<HTMLElement>('.effect-tile:not([inert] *)')];
 let frame = 0;
 const schedule = () => (frame ||= requestAnimationFrame(nearest));
 function nearest() {

@@ -5,7 +5,7 @@
 // that stays, and the way back starts as fast. The addresses are real: each is a
 // page of its own when it is loaded, opened in a tab or without scripts.
 import { addCopyButton } from './code-copy';
-import { askAgain, inBuild, initSource, initStage, initTiles, loadRuntime, openEarly, saveData, shapeIn } from './effects-client';
+import { askAgain, beforeLoops, inBuild, initSource, initStage, initTiles, loadRuntime, openEarly, saveData, shapeIn, stop } from './effects-client';
 import type { Opens } from './effects';
 
 /** How long the picture moves, and how long everything else fades, in milliseconds. */
@@ -76,30 +76,33 @@ export function ease(t: number) {
 }
 
 /**
- * The frames that show an element laid out at `rest` as the box between `from`
- * and `to`, and, for a child of it at `child` (from the corner of `rest`), those
- * that fill that box with `whole` (the child's surroundings) without stretching
- * it. Transforms alone, so that the picture moves on while the page works.
+ * The frames that show a stage laid out at `rest` as the box between `from` and
+ * `to`, filled and not stretched. One even scale of the stage, and moves: a
+ * browser that is told of more scales within each other draws the demo's text
+ * and shapes anew for the largest they could come to. What is cut off is cut
+ * by two boxes, the stage and the one in it (`clip`), each with its corners,
+ * which are moved apart over what they show (`inner`). `over` fills the same
+ * box with a picture of the size `tile`.
  */
-export function flight(rest: Box, from: Box, to: Box, inner: { child: { x: number; y: number }; whole: { width: number; height: number } }[], steps = 40) {
-  const outer: string[] = [];
-  const inners: string[][] = inner.map(() => []);
-  const scales: [number, number][] = [];
+export function flight(rest: Box, from: Box, to: Box, tile?: { width: number; height: number }, steps = 40) {
+  const frames = { stage: [] as string[], clip: [] as string[], inner: [] as string[], over: [] as string[], scale: [] as number[] };
   for (let i = 0; i <= steps; i++) {
     const k = ease(i / steps);
     const at = (key: keyof Box) => from[key] + (to[key] - from[key]) * k;
-    const [width, height] = [at('width'), at('height')];
-    const [sx, sy] = [width / rest.width, height / rest.height];
-    scales.push([sx, sy]);
-    outer.push(`translate(${at('x') - rest.x}px, ${at('y') - rest.y}px) scale(${sx}, ${sy})`);
-    inner.forEach(({ child, whole }, n) => {
-      const cover = Math.max(width / whole.width, height / whole.height);
-      const x = (width - cover * whole.width) / 2 + cover * child.x;
-      const y = (height - cover * whole.height) / 2 + cover * child.y;
-      inners[n].push(`translate(${x / sx - child.x}px, ${y / sy - child.y}px) scale(${cover / sx}, ${cover / sy})`);
-    });
+    const scale = Math.max(at('width') / rest.width, at('height') / rest.height);
+    const [width, height] = [at('width') / scale, at('height') / scale];
+    // As much is cut off at both ends, and only of the width or of the height.
+    const [x, y] = [(rest.width - width) / 2, (rest.height - height) / 2];
+    frames.scale.push(scale);
+    frames.stage.push(`translate(${at('x') - 2 * scale * x - rest.x}px, ${at('y') - 2 * scale * y - rest.y}px) scale(${scale})`);
+    frames.clip.push(`translate(${2 * x}px, ${2 * y}px)`);
+    frames.inner.push(`translate(${-x}px, ${-y}px)`);
+    if (!tile) continue;
+    const cover = Math.max(width / tile.width, height / tile.height);
+    // The stage's border is outside of what lies in it.
+    frames.over.push(`translate(${(width - cover * tile.width) / 2 - 1}px, ${(height - cover * tile.height) / 2 - 1}px) scale(${cover})`);
   }
-  return { outer, inners, scales };
+  return frames;
 }
 
 const pages = new Map<string, Page | Promise<Page>>();
@@ -174,7 +177,7 @@ function layOut(path: string, { stage, stills, squareTo }: Opens): View {
   root.lang = 'en';
   // Below it is the ground alone until the page is there.
   root.style.minHeight = '120vh';
-  root.innerHTML = '<div class="effect__bar"></div><div class="effect__stage"><div class="effect__device"><div class="effect__still"><img alt="" decoding="sync" fetchpriority="high" draggable="false"></div></div></div>';
+  root.innerHTML = '<div class="effect__bar"></div><div class="effect__stage"><div class="effect__clip"><div class="effect__device"><div class="effect__still"><img alt="" decoding="sync" fetchpriority="high" draggable="false"></div></div></div></div>';
   root.querySelector<HTMLElement>('.effect__stage')!.dataset.stage = stage;
   const picture = root.querySelector('img')!;
   // `wide` is the one that no rule hides; more than one: they fill the stage.
@@ -218,29 +221,106 @@ const boxOf = (element: Element): Box => {
   return { x, y, width, height };
 };
 
-/** The tile's picture as it is seen now, its loop included. */
-function pictureNow(tile: HTMLElement): HTMLElement {
+/**
+ * The tile's picture as it is seen now. `loop`, the one that plays, comes along
+ * itself: a copy of its frame is drawn in a way of its own, which takes a
+ * browser that does it for the first time a tenth of a second.
+ */
+function pictureNow(tile: HTMLElement, loop: HTMLVideoElement | null): HTMLElement {
   const layer = document.createElement('div');
   const { width, height } = boxOf(tile);
   layer.style.cssText = `position:absolute;inset:0 auto auto 0;width:${width}px;height:${height}px;pointer-events:none`;
-  const [image, video] = [tile.querySelector('img'), tile.querySelector('video')];
   const add = (picture: HTMLElement) => {
     picture.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover';
     layer.append(picture);
   };
+  const image = tile.querySelector('img');
   if (image) {
     const copy = image.cloneNode() as HTMLImageElement;
     copy.decoding = 'sync';
     copy.loading = 'eager';
     add(copy);
   }
-  if (video?.dataset.playing !== undefined && video.videoWidth) {
-    const canvas = document.createElement('canvas');
-    [canvas.width, canvas.height] = [video.videoWidth, video.videoHeight];
-    canvas.getContext('2d')?.drawImage(video, 0, 0);
-    add(canvas);
-  }
+  if (loop) add(loop);
   return layer;
+}
+
+/** What moves and fades on one way, and how it is all undone. */
+function motion() {
+  const running: Animation[] = [];
+  const undo: (() => void)[] = [];
+  const animate = (element: Element, frames: Keyframe[], options: KeyframeAnimationOptions) => {
+    const animation = element.animate(frames, { fill: 'both', ...options });
+    // The first picture after the press has moved already.
+    animation.currentTime = 16;
+    running.push(animation);
+    return animation;
+  };
+  const fade = (element: Element, to: 0 | 1, duration = FADE, delay = 0) => animate(element, [{ opacity: 1 - to }, { opacity: to }], { duration, delay, easing: 'ease-out' });
+  let coming: Promise<unknown> | undefined;
+  /** Moves a stage between two boxes, over it the picture of `tile` on its way out (0) or in (1). */
+  const fly = (stage: HTMLElement, a: Box, b: Box, tile?: HTMLElement, to: 0 | 1 = 0) => {
+    const clip = stage.querySelector<HTMLElement>('.effect__clip')!;
+    const inner = clip.firstElementChild as HTMLElement;
+    const { background, borderTopLeftRadius } = getComputedStyle(stage);
+    const frames = flight(boxOf(stage), a, b, tile && boxOf(tile));
+    const parts: [HTMLElement, string[]][] = [[stage, frames.stage], [clip, frames.clip], [inner, frames.inner]];
+    if (tile) {
+      const loop = to ? null : tile.querySelector<HTMLVideoElement>('video[data-playing]');
+      loop?.pause();
+      const over = pictureNow(tile, loop);
+      clip.append(over);
+      parts.push([over, frames.over]);
+      tile.style.visibility = 'hidden';
+      undo.push(() => {
+        if (loop) {
+          loop.style.cssText = '';
+          tile.append(loop);
+          stop(tile.parentElement!);
+        }
+        over.remove();
+        tile.style.visibility = '';
+      });
+      if (to) fade(over, 1, CROSS, MOVE - CROSS);
+      else {
+        // The stage's own picture may still be on its way: the tile's stands for it.
+        const own = stage.querySelector('img');
+        const gone = () => void (over.isConnected && fade(over, 0, CROSS));
+        if (!own || own.complete) gone();
+        else own.decode().then(gone, () => {});
+        coming = own && !own.complete ? own.decode().then(() => new Promise((done) => setTimeout(done, CROSS))).catch(() => {}) : undefined;
+      }
+    }
+    // Where the two boxes do not lie on each other, the stage has nothing of its own to show.
+    clip.style.cssText = `overflow:hidden;background:${background}`;
+    stage.style.background = 'none';
+    // Its box is larger than what is seen of it, and lies over the bar.
+    stage.style.pointerEvents = 'none';
+    stage.style.borderColor = 'transparent';
+    for (const [part, transforms] of parts) {
+      part.style.transformOrigin = '0 0';
+      animate(part, transforms.map((transform) => ({ transform })), { duration: MOVE });
+    }
+    const [r, s] = [parseFloat(borderTopLeftRadius) || 0, tile ? parseFloat(getComputedStyle(tile).borderTopLeftRadius) || 0 : 0];
+    const corners = frames.scale.map((scale, i) => {
+      const k = Math.abs(ease(i / (frames.scale.length - 1)) - (to ? 1 : 0));
+      return (tile ? s + (r - s) * k : r) / scale;
+    });
+    animate(stage, corners.map((corner) => ({ borderRadius: `${corner}px` })), { duration: MOVE });
+    animate(clip, corners.map((corner) => ({ borderRadius: `${Math.max(corner - 1, 0)}px` })), { duration: MOVE });
+    undo.push(() => {
+      clip.style.cssText = stage.style.pointerEvents = stage.style.background = stage.style.borderColor = stage.style.transformOrigin = inner.style.transformOrigin = '';
+    });
+    /** What is seen of it: what both boxes show. */
+    return () => {
+      const [one, two] = [boxOf(stage), boxOf(clip)];
+      const [x, y] = [Math.max(one.x, two.x), Math.max(one.y, two.y)];
+      return { x, y, width: Math.min(one.x + one.width, two.x + two.width) - x, height: Math.min(one.y + one.height, two.y + two.height) - y };
+    };
+  };
+  /** The stage's own picture, while it is still on its way. */
+  const late = () => coming;
+  return { running, undo, animate, fade, fly, late };
 }
 
 /**
@@ -271,69 +351,12 @@ async function show(next: View, y: number, seek: boolean): Promise<boolean> {
   if (seek && target && !inSight(boxOf(target))) target.scrollIntoView({ block: 'center' });
   style.top = `${top - boxOf(last.root).y}px`;
 
-  const running: Animation[] = [];
-  const undo: (() => void)[] = [];
-  const animate = (element: Element, frames: Keyframe[], options: KeyframeAnimationOptions) => {
-    const animation = element.animate(frames, { fill: 'both', ...options });
-    // The first picture after the press has moved already.
-    animation.currentTime = 16;
-    running.push(animation);
-    return animation;
-  };
-  const fade = (element: Element, to: 0 | 1, duration = FADE, delay = 0) => animate(element, [{ opacity: 1 - to }, { opacity: to }], { duration, delay, easing: 'ease-out' });
+  const { running, undo, fade, fly, late } = motion();
   const layer = (view: View, z: number) => {
     view.root.style.zIndex = `${z}`;
     if (!view.root.style.position) view.root.style.position = 'relative';
     undo.push(() => ((view.root.style.zIndex = ''), (view.root.style.position = '')));
   };
-  /** Moves a stage between two boxes, over it the picture of `tile` on its way out (0) or in (1). */
-  const fly = (stage: HTMLElement, a: Box, b: Box, tile?: HTMLElement, to: 0 | 1 = 0) => {
-    const rest = boxOf(stage);
-    const device = stage.firstElementChild as HTMLElement;
-    const parts: [HTMLElement, { child: { x: number; y: number }; whole: { width: number; height: number } }][] = [];
-    const inside = boxOf(device);
-    parts.push([device, { child: { x: inside.x - rest.x, y: inside.y - rest.y }, whole: rest }]);
-    if (tile) {
-      const over = pictureNow(tile);
-      stage.append(over);
-      const { width, height } = boxOf(tile);
-      // The stage's border is outside of what lies in it.
-      parts.push([over, { child: { x: 1, y: 1 }, whole: { width, height } }]);
-      tile.style.visibility = 'hidden';
-      undo.push(() => (over.remove(), (tile.style.visibility = '')));
-      if (to) fade(over, 1, CROSS, MOVE - CROSS);
-      else {
-        // The stage's own picture may still be on its way: the tile's stands for it.
-        const own = stage.querySelector('img');
-        const gone = () => void (over.isConnected && fade(over, 0, CROSS));
-        if (!own || own.complete) gone();
-        else own.decode().then(gone, () => {});
-        late = own && !own.complete ? own.decode().then(() => new Promise((done) => setTimeout(done, CROSS))).catch(() => {}) : undefined;
-      }
-    }
-    const { outer, inners, scales } = flight(rest, a, b, parts.map(([, inner]) => inner));
-    const options = { duration: MOVE };
-    stage.style.transformOrigin = '0 0';
-    const together = [animate(stage, outer.map((transform) => ({ transform })), options)];
-    parts.forEach(([part], i) => {
-      part.style.transformOrigin = '0 0';
-      together.push(animate(part, inners[i].map((transform) => ({ transform })), options));
-    });
-    const [r, s] = [parseFloat(getComputedStyle(stage).borderTopLeftRadius) || 0, tile ? parseFloat(getComputedStyle(tile).borderTopLeftRadius) || 0 : 0];
-    const small = to ? b : a;
-    // The corners stay round while their box is scaled.
-    animate(stage, scales.map(([sx, sy], i) => {
-      const k = Math.abs(ease(i / (scales.length - 1)) - (to ? 1 : 0));
-      const radius = tile && small ? s + (r - s) * k : r;
-      return { borderRadius: `${radius / sx}px / ${radius / sy}px` };
-    }), options);
-    undo.push(() => {
-      stage.style.transformOrigin = '';
-      for (const [part] of parts) part.style.transformOrigin = '';
-    });
-    return () => boxOf(stage);
-  };
-  let late: Promise<unknown> | undefined;
   const nextStage = stageOf(next);
   const others = (view: View) => [...view.root.children].filter((child) => !child.matches('.effect__stage, style'));
   const way: Move = { end: () => {} };
@@ -382,13 +405,140 @@ async function show(next: View, y: number, seek: boolean): Promise<boolean> {
   if (over) return false;
   // In its place, the tile's picture stays until the stage's own has come; the line says that it loads.
   const still = nextStage?.querySelector<HTMLElement>('.effect__still');
-  if (late && still) {
+  if (late() && still) {
     still.dataset.loading = '';
-    await late;
+    await late();
     if (over) return false;
   }
   way.end();
   return true;
+}
+
+/** The reader did something this long ago at the latest, or a rehearsal waits. */
+const QUIET = 250;
+/** Between two steps of a rehearsal: what one draws for the first time is drawn before the next. */
+const STEP = 60;
+/** A loop is kept waiting no longer than this: one who scrolls all the time sees them play as well. */
+const PATIENCE = 2500;
+const atMost = (waits: Promise<unknown>) => Promise.race([waits, new Promise((done) => setTimeout(done, PATIENCE))]);
+let touched = 0;
+let rehearsal: HTMLElement | undefined;
+
+/** Resolves when the reader has been still for a moment. */
+async function quiet() {
+  for (let left = 1; left > 0; ) {
+    left = touched + QUIET - performance.now();
+    if (left > 0 || document.hidden) await new Promise((done) => setTimeout(done, Math.max(left, QUIET)));
+  }
+  await new Promise((done) => (globalThis.requestIdleCallback ?? setTimeout)(done));
+}
+
+/** A room over the page that is drawn and cannot be seen, for `parts`. */
+function open(...parts: HTMLElement[]) {
+  const room = document.createElement('div');
+  room.className = 'effects-rehearsal';
+  room.inert = true;
+  room.setAttribute('aria-hidden', 'true');
+  for (const part of parts) part.style.cssText = 'position:absolute;left:0;right:0;top:0';
+  room.append(...parts);
+  main.append(room);
+  return (rehearsal = room);
+}
+
+/**
+ * Shows `part` of what moves in `room` as it is `at` so many milliseconds, for as long as it takes to be drawn; false
+ * when the reader has gone on.
+ */
+async function draw(room: HTMLElement, part: HTMLElement, moving: Animation[], at: number) {
+  if (rehearsal !== room) return false;
+  part.hidden = false;
+  part.style.visibility = 'visible';
+  for (const animation of moving) animation.currentTime = at;
+  await new Promise((done) => setTimeout(done, STEP));
+  return rehearsal === room;
+}
+
+/** On the way back a demo runs in the stage: this stands for it, and needs no player. */
+const STANDIN = `<!doctype html><style>
+body { margin: 0; background: #222; color: #fff; font: 600 15px system-ui; }
+canvas, div { position: absolute; }
+canvas { width: 100%; height: 100%; }
+div { left: 40%; top: 40%; padding: 8px 14px; border: 1px solid #fff2; border-radius: 10px; background: #333e; box-shadow: 0 1px 0 #0005; }
+</style><canvas></canvas><div style="transform: rotate(-2.6deg)">Aa</div><div style="top: 60%; opacity: .9">Aa</div>
+<script>document.querySelector('canvas').getContext('2d').fillRect(9, 9, 99, 99)</script>`;
+
+/**
+ * Goes once from the page that is open to an effect's. The first time a
+ * browser draws something it compiles how, on the thread that draws
+ * everything: 0.3 s in the middle of the first way, were it not for this. One
+ * thing after another, each while the reader does nothing, so that none of
+ * them is in the way of a scroll or a pointer.
+ */
+async function rehearse() {
+  const link = now.root.querySelector<HTMLAnchorElement>('.effect-tile[data-opens]');
+  if (!link || saveData() || calm.matches) return;
+  const path = pathOf(link.href);
+  const page = await pageAt(path);
+  await quiet();
+  if (turn) return;
+  const next = layOut(path, opens.get(path)!);
+  fill(next, page);
+  const old = now.root.cloneNode(true) as HTMLElement;
+  const room = open(old, next.root);
+  room.querySelectorAll('iframe, video, .effect__stage .effect__needs, .effect:first-child .effect__body').forEach((part) => part.remove());
+  const stage = stageOf(next)!;
+  const demo = document.createElement('iframe');
+  demo.srcdoc = STANDIN;
+  stage.querySelector('.effect__device')!.prepend(demo);
+  const tile = pictureOf(old.querySelector('.effect-tile'))!;
+  old.style.top = `${innerHeight / 3 - boxOf(tile).y}px`;
+  const [small, large] = [boxOf(tile), boxOf(stage)];
+  const others = [...next.root.children].filter((part) => part !== stage) as HTMLElement[];
+  const all = [old, ...old.querySelectorAll<HTMLElement>('*')];
+  let on = true;
+  for (const to of [0, 1] as const) {
+    const { running, undo, fade, fly } = motion();
+    if (to) stage.querySelector('.effect__still')?.remove();
+    if (to) fly(stage, large, small, tile, 1);
+    else fly(stage, small, large, tile);
+    for (const part of [stage, ...stage.querySelectorAll('*'), tile.parentElement!, old.firstElementChild!, ...others, old] as HTMLElement[]) {
+      await quiet();
+      if (part === old) for (const each of all) if (each !== tile) each.style.visibility = 'visible';
+      if (part === old || others.includes(part)) fade(part, part === old ? to : to ? 0 : 1);
+      if (!(on = on && (await draw(room, part, running, to ? MOVE - CROSS / 2 : CROSS / 2)))) break;
+    }
+    undo.forEach((step) => step());
+    if (!on) break;
+  }
+  room.remove();
+  if (rehearsal === room) rehearsal = undefined;
+}
+
+/** The same for a loop that moves: the first one that plays does it before it is shown. */
+async function rehearseLoop(tile: HTMLElement) {
+  const video = tile.querySelector('video')!;
+  const link = tile.closest<HTMLAnchorElement>('[data-opens]');
+  await atMost(quiet());
+  if (performance.now() - touched < QUIET || rehearsal) return;
+  if (!link || turn || calm.matches || !video.isConnected || video.paused) return;
+  const next = layOut(pathOf(link.href), opens.get(pathOf(link.href))!);
+  const copy = tile.cloneNode(true) as HTMLElement;
+  const room = open(copy, next.root);
+  const { running, undo, fly } = motion();
+  const [stage, picture] = [stageOf(next)!, pictureOf(copy)!];
+  const from = boxOf(pictureOf(tile)!);
+  // The loop itself; it is not seen in its tile yet.
+  picture.querySelector('video')!.replaceWith(video);
+  video.dataset.playing = '';
+  fly(stage, from, boxOf(stage), picture);
+  for (const part of [stage, ...stage.querySelectorAll('*')] as HTMLElement[]) part.style.visibility = 'visible';
+  await draw(room, stage, running, CROSS / 2);
+  undo.forEach((step) => step());
+  delete video.dataset.playing;
+  pictureOf(tile)!.append(video);
+  room.remove();
+  if (rehearsal === room) rehearsal = undefined;
+  if (tile.dataset.active !== undefined) await video.play().catch(() => {});
 }
 
 const keyOf = () => (history.state as { effects?: string } | null)?.effects;
@@ -409,6 +559,7 @@ let key: string | undefined;
 /** Goes to the wall or an effect's page at `path`; `back` to one that was open, at the place it was left. */
 async function go(path: string, back: boolean) {
   const mine = ++turn;
+  rehearsal = void rehearsal?.remove();
   const id = effectAt(path);
   const what = opens.get(path);
   // Nothing is known of its stage: as any other link.
@@ -431,7 +582,7 @@ async function go(path: string, back: boolean) {
     } else if (wall?.path === path) next = wall;
     else {
       if (!page || page instanceof Promise) {
-        for (const child of now.root.children) if (!child.matches('.effect__stage, style')) child.animate([{ opacity: 0 }], { duration: FADE, fill: 'both' });
+        [...now.root.children].filter((child) => !child.matches('.effect__stage, style')).forEach((child) => child.animate([{ opacity: 0 }], { duration: FADE, fill: 'both' }));
         page = await pageAt(path);
         if (mine !== turn) return;
       }
@@ -443,12 +594,13 @@ async function go(path: string, back: boolean) {
     const from = now.path;
     const stands = show(next, back ? placed(key) : id ? 0 : (wall?.y ?? 0), !back);
     const known = await pageAt(path);
-    if (mine === turn) tell(known);
     if (id && mine === turn && next.root.dataset.filled === undefined) {
       fill(next, known);
       if (!calm.matches) for (const child of next.root.children) if (!child.matches('.effect__stage, style')) child.animate([{ opacity: 0 }, { opacity: 1 }], FADE);
     }
     if (!(await stands) || mine !== turn) return;
+    // Not before: the browser draws a new title as well, on the thread that draws the page.
+    tell(known);
     // The site was deployed since: this page's script does not know the new one.
     if (known.scripts !== scripts(document)) return location.replace(path);
     if (id) {
@@ -492,6 +644,12 @@ export function initPages() {
     const back = root.querySelector<HTMLAnchorElement>('.effect__bar a')!;
     (globalThis.requestIdleCallback ?? setTimeout)(() => Promise.resolve(pageAt(pathOf(back.href))).catch(() => {}));
   }
+
+  for (const event of ['pointermove', 'pointerdown', 'wheel', 'touchmove', 'scroll', 'keydown']) addEventListener(event, () => (touched = performance.now()), { passive: true, capture: true });
+  const loaded = new Promise((done) => (document.readyState === 'complete' ? done(0) : addEventListener('load', done)));
+  const rehearsed = loaded.then(rehearse).catch(() => {});
+  let loop: Promise<void> | undefined;
+  beforeLoops((tile) => (loop ??= atMost(rehearsed).then(() => rehearseLoop(tile)).catch(() => {})));
 
   let tile = false;
   document.addEventListener('click', (event) => {

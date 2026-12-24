@@ -280,6 +280,10 @@ to an effect, between effects and back is a change within the document
 (`src/lib/effects-pages.ts`): at the press a stage is laid out from what the tile's
 `data-opens` says and the picture moves into it, while the page is fetched; its parts are
 then put round the stage and the demo starts. The wall stays in memory as it was left.
+What a browser draws for the first time it compiles first, on the thread that draws
+everything. So the wall goes the way to an effect and back once unseen while the reader does
+nothing (`rehearse`), with a stand-in for the demo and without its player, and the stage moves
+by one even scale (`flight`), which draws nothing in the demo anew.
 Each address is a page of its own when it is loaded, in a new tab or without JavaScript,
 and all of them have the same scripts and styles (`EffectsPages.astro`). A page that does
 not come, or that is of a newer deployment, is loaded as any other. A page holds the first lines of its
