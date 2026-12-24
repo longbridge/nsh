@@ -1111,7 +1111,7 @@ pub fn pick_files(
 pub fn notification_permission() -> Answer<crate::notifications::NotificationPermission> {
     let (answer, slot) = Answer::new();
     act(Action::Notification(
-        super::NotificationAction::Permission {
+        super::NotificationRequest::Permission {
             ask: false,
             answer: slot,
         },
@@ -1125,7 +1125,7 @@ pub fn notification_permission() -> Answer<crate::notifications::NotificationPer
 pub fn request_notification_permission() -> Answer<crate::notifications::NotificationPermission> {
     let (answer, slot) = Answer::new();
     act(Action::Notification(
-        super::NotificationAction::Permission {
+        super::NotificationRequest::Permission {
             ask: true,
             answer: slot,
         },
@@ -1137,7 +1137,7 @@ pub fn request_notification_permission() -> Answer<crate::notifications::Notific
 /// system took it: not without the permission. To await in a task.
 pub fn show_notification(notification: crate::notifications::Notification) -> Answer<bool> {
     let (answer, slot) = Answer::new();
-    act(Action::Notification(super::NotificationAction::Show {
+    act(Action::Notification(super::NotificationRequest::Show {
         notification,
         answer: slot,
     }));
@@ -1147,7 +1147,7 @@ pub fn show_notification(notification: crate::notifications::Notification) -> An
 /// Removes the notification called `id`, shown or waiting to show (TS:
 /// `Notifications.close`).
 pub fn close_notification(id: impl Into<String>) {
-    act(Action::Notification(super::NotificationAction::Close(
+    act(Action::Notification(super::NotificationRequest::Close(
         id.into(),
     )));
 }
@@ -1156,22 +1156,22 @@ pub fn close_notification(id: impl Into<String>) {
 /// an earlier run of the app left included where the platform can reach
 /// them (TS: `Notifications.closeAll`): what signing out clears.
 pub fn close_all_notifications() {
-    act(Action::Notification(super::NotificationAction::CloseAll));
+    act(Action::Notification(super::NotificationRequest::CloseAll));
 }
 
 /// Shows `count` on the app's icon, 0 clears it (TS: `Notifications.setBadge`).
 pub fn set_badge(count: u32) {
-    act(Action::Notification(super::NotificationAction::SetBadge(
+    act(Action::Notification(super::NotificationRequest::SetBadge(
         count,
     )));
 }
 
-/// The id of the next notification the user presses (TS:
+/// The next press of a notification or of one of its buttons (TS:
 /// `Notifications.on("press", ...)`), those that started the app first. To
 /// await in a task.
-pub fn next_notification_press() -> Answer<String> {
+pub fn next_notification_press() -> Answer<crate::notifications::NotificationPress> {
     let (answer, slot) = Answer::new();
-    act(Action::Notification(super::NotificationAction::NextPress(
+    act(Action::Notification(super::NotificationRequest::NextPress(
         slot,
     )));
     answer

@@ -129,7 +129,7 @@ pub(crate) use self::{
     system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
-        MediaSessionRequest, NotificationAction,
+        MediaSessionRequest, NotificationRequest,
     },
 };
 pub use self::{
