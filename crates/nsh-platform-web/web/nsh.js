@@ -1401,6 +1401,33 @@ function springAt([zeta, omega], t) {
   return { p, carry, pRate: omega * omega * carry, carryRate: 1 - p - 2 * zeta * omega * carry };
 }
 
+/** The easing of `spring` over `ms`, starting at `speed` (per ms, of the
+ * way it goes). */
+function springEasing(spring, ms, speed) {
+  const curve = [];
+  for (let k = 0; k < SPRING_PIECES; k++) {
+    const { p, carry } = springAt(spring, ms * k / SPRING_PIECES);
+    curve.push((p + speed * carry).toFixed(4));
+  }
+  return `linear(${curve},1)`;
+}
+
+/** The speed all numbers from `from` to `to` have in common, each as a part
+ * of its way: those of a move sent back the way it came. One easing then
+ * moves them all. Null when they differ. */
+function commonSpeed(from, to, speeds) {
+  let common = null;
+  for (const [i, v] of speeds.entries()) {
+    const way = to[i] - from[i];
+    if (way === 0 && v === 0) continue;
+    const speed = v / way;
+    common ??= speed;
+    // Not finite: it is where it goes, and moving.
+    if (!(Math.abs(speed - common) <= 1e-3 * Math.abs(common) + 1e-9)) return null;
+  }
+  return common;
+}
+
 /** The spring the style transitions of class `name` run on, as `encode.rs`
  * `view_css` notes it in the rule: `{ spring: [zeta, omega], ms, delay }`. */
 function springOf(name) {
@@ -4585,8 +4612,9 @@ class Player {
     if (from && from.some((v, i) => v !== el._frame[i])) {
       const box = (f) => ({ left: this.leftOf(el, f), top: `${f[1]}px`, width: `${f[2]}px`, height: `${f[3]}px` });
       // One curve for all its numbers, unless they go on at speeds of their own.
-      const frames = speeds ? this.springFrames(from, el._frame, speeds, update) : [from, el._frame];
-      const t = speeds ? { ...update, easing: "linear" } : update;
+      const speed = speeds && commonSpeed(from, el._frame, speeds);
+      const frames = speeds && speed === null ? this.springFrames(from, el._frame, speeds, update) : [from, el._frame];
+      const t = speeds ? { ...update, easing: speed === null ? "linear" : springEasing(update.spring, update.duration, speed) } : update;
       const a = this.animateLayout(el, frames.map(box), t);
       // The next frame comes one after the last, not at its start.
       if (speeds) a.startTime = document.timeline.currentTime;
@@ -5994,14 +6022,9 @@ class Player {
     }
     this.sprung = null;
     for (const [a, { spring, ms }, speed] of changes) {
-      const curve = [];
-      for (let k = 0; k < SPRING_PIECES; k++) {
-        const { p, carry } = springAt(spring, ms * k / SPRING_PIECES);
-        curve.push((p + speed * carry).toFixed(4));
-      }
       a._speed = speed;
       // CSS shortens a transition taken back, as a curve needs; not a spring.
-      a.effect.updateTiming({ duration: ms, easing: `linear(${curve},1)` });
+      a.effect.updateTiming({ duration: ms, easing: springEasing(spring, ms, speed) });
       if (speed) a.startTime = document.timeline.currentTime;
     }
   }

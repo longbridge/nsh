@@ -1405,7 +1405,9 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
                 t.delay_ms,
                 json_str(&easing),
                 json_str(&kebab(&format!("{:?}", t.property))),
-                spring.map_or("null".to_owned(), |[zeta, omega]| format!("[{zeta},{omega}]"))
+                spring.map_or("null".to_owned(), |[zeta, omega]| format!(
+                    "[{zeta},{omega}]"
+                ))
             )
         }
     }
@@ -2605,7 +2607,10 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::desktop::{DesktopCommand, WindowAttributes, WindowRequest};
+    use nsh_core::{
+        Transition,
+        desktop::{DesktopCommand, WindowAttributes, WindowRequest},
+    };
 
     use super::*;
 
@@ -2618,18 +2623,24 @@ mod tests {
         assert!(layout(LayoutCurve::Spring(physical)).ends_with(",\"spring\":[0.5,0.02]}"));
         assert!(layout(LayoutCurve::EaseIn).ends_with(",\"spring\":null}"));
         let fitted = layout(LayoutCurve::FittedSpring { damping_ratio: 1.0 });
-        let omega = 9.233 / 300.0;
-        assert!(fitted.ends_with(&format!(",\"spring\":[1,{omega}]}}")));
+        let omega = 9.233_f32 / 300.0;
+        assert!(
+            fitted.ends_with(&format!(",\"spring\":[1,{omega}]}}")),
+            "{fitted}"
+        );
 
+        let mut transition = Transition::default();
+        transition.spring = Some(physical);
         let mut style = ViewStyle {
-            transition: Some(Transition {
-                spring: Some(physical),
-                ..Transition::default()
-            }),
+            transition: Some(transition),
             ..ViewStyle::default()
         };
         let ms = physical.settle_ms();
-        assert!(view_css(&style).0.contains(&format!("/*spring 0.5 0.02 {ms} 0*/")));
+        assert!(
+            view_css(&style)
+                .0
+                .contains(&format!("/*spring 0.5 0.02 {ms} 0*/"))
+        );
         style.transition = Some(Transition::default());
         assert!(!view_css(&style).0.contains("spring"));
     }
