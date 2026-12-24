@@ -1691,6 +1691,58 @@ test("a lazy component's children follow what their expression reads while shown
   close();
 });
 
+// `user.set(null)` closes `<Sheet open={user() !== null}>{card(user()!)}</Sheet>`:
+// its child is not read again on its way out, only when it opens again.
+test("a lazy component's children stay as they are while it closes", { skip: !path }, async () => {
+  const { api, values, components, close } = await fixture();
+  const spec = { name: "Fixture", id: 0, props: [{ name: "children", kind: "children" }], events: ["openChange"], methods: [], hostProps: [], lazy: true };
+  const Component = components.make(spec, () => {});
+  const mount = make => {
+    const result = { made: [], cleaned: [], user: undefined };
+    api.root(dispose => {
+      result.dispose = dispose;
+      result.user = api.signal({ name: "Ann" });
+      const children = () => {
+        const { name } = result.user();
+        result.made.push(name);
+        api.cleanup(() => result.cleaned.push(name));
+        return name;
+      };
+      result.id = values.nodeIds.get(Component(make(result, children)));
+    });
+    components.children(result.id, true);
+    return result;
+  };
+
+  const controlled = mount(({ user }, children) => ({ get open() { return user() !== null; }, get children() { return children(); } }));
+  controlled.user.set(null);
+  assert.deepEqual([controlled.made, controlled.cleaned], [["Ann"], []]);
+  controlled.user.set({ name: "Bob" });
+  assert.deepEqual([controlled.made, controlled.cleaned], [["Ann", "Bob"], ["Ann"]]);
+  controlled.user.set(null);
+  components.children(controlled.id, false);
+  assert.deepEqual([controlled.made, controlled.cleaned], [["Ann", "Bob"], ["Ann", "Bob"]]);
+  controlled.dispose();
+
+  // Closed by its trigger: the app clears the user as it hears of it.
+  const own = mount(({ user }, children) => ({ onOpenChange({ open }) { user.set(open ? { name: "Cid" } : null); }, get children() { return children(); } }));
+  components.component(own.id, "openChange", { open: false });
+  assert.deepEqual([own.made, own.cleaned], [["Ann"], []]);
+  components.component(own.id, "openChange", { open: true });
+  assert.deepEqual([own.made, own.cleaned], [["Ann", "Cid"], ["Ann"]]);
+  own.dispose();
+  assert.deepEqual(own.cleaned, ["Ann", "Cid"]);
+
+  // Nothing its children read changed: they are kept as it opens again.
+  let shown;
+  const kept = mount((_, children) => { shown = api.signal(true); return { get open() { return shown(); }, get children() { return children(); } }; });
+  shown.set(false);
+  shown.set(true);
+  assert.deepEqual([kept.made, kept.cleaned], [["Ann"], []]);
+  kept.dispose();
+  close();
+});
+
 test("Rust renderer getters retain their error boundary owner", { skip: !path }, async () => {
   const { api, values, components, close } = await fixture();
   const Component = components.make({ name: "Fixture", id: 0, props: [], events: [], methods: [], hostProps: [] }, () => {});

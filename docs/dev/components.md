@@ -1041,10 +1041,13 @@ what changed.
   so the list's own are left out). Each cell is then the placing component's row wrapper (`Inner::Row`) around a
   node showing the row (`Inner::VirtualRow`), so each part's handlers run with its own component.
 - Lazy children (`#[prop(lazy)] children: Children`, a sheet's: fresh content on each opening): the JS face makes the app's children only while the
-  view places them, under a `cond` on a signal that reads the children's getter tracked (`cond_prop`; one memo on the web), so an open
+  view places them, in a memo that reads the children's getter tracked (`lazy_children`; `lazyChildren` on the web), so an open
   component's lone child expression (`{items().map(..)}`) is read again as what it reads changes; the core tells it in its events (`JsEvent::Children`, `true` /
   `false`) when the view starts or stops placing them (`ComponentSpec::lazy_children`), so they are made again on each
-  opening and released after. Until they are made, `Children::is_empty()` is true. The content a Rust view passes
+  opening and released after. On its way out (its `open` prop is false; without one, its last `openChange` said so) they
+  are not read again but stay as they are, since what closes a component often clears what its child reads
+  (`<Sheet open={user() !== null}>{card(user()!)}</Sheet>`); they are read again if it opens again before it is gone and
+  something they read changed. Until they are made, `Children::is_empty()` is true. The content a Rust view passes
   such a component (`drawer().child(..)`) is lazy the same way: the core keeps it in a region of a signal it
   sets when the nested component starts or stops placing its children (slots and rows stay), instead of telling JS.
 - Content that comes and goes with a reveal (`Collapsible`'s `reveal`, `gpui-base`'s `MotionReveal`): the view puts
