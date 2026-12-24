@@ -399,7 +399,10 @@ ground it was made on, inside its tile or its stage.
   without a source says "Our own idea." The photographers are named beside the source.
 - Until the demo has drawn its first frame, shaders included, a still covers
   it, sharp and whole, then fades out in 200ms (at once with reduced motion).
-  A thin line runs along the stage's foot when that takes more than 600ms.
+  Where the player is still on its way, the tile's loop plays on over it in the
+  stage until then, unless its shape is another than the stage's and words would be cut off. After about a second "Loading the effect…" stands at the
+  stage's foot, small, with a dot that breathes, and is spoken once; on a fast
+  line it never shows. No bar, no percentage.
   In the phone frame it is the demo's own first screen; elsewhere the tile's
   still, or, where the tile shows the demo at another size, one of its own
   openings, by the shape of the stage: wide, tall or between, and where the demo
@@ -408,7 +411,7 @@ ground it was made on, inside its tile or its stage.
 - An effect opens out of its tile, at the press: the picture grows into the stage
   in 340ms, `cubic-bezier(.2, 0, 0, 1)`, whatever the network does, and has gone
   over into the stage's own after 110ms; everything else fades in 180ms. When the
-  page is late the picture stands in its place, with the thin line. Back is the
+  page is late the picture stands in its place, with the same line. Back is the
   same way, into the tile, at the place the reader left. The tiles below the
   source move the same way; Previous and Next cross over in place, in 180ms. The
   demo starts when nothing moves any more. A pressed tile gives a little. With

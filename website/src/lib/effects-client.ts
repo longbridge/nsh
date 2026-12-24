@@ -40,6 +40,8 @@ export function stop(tile: HTMLElement) {
 
 export const saveData = () => (navigator as { connection?: { saveData?: boolean } }).connection?.saveData === true;
 const asked = new Set<string>();
+/** What has come of them. */
+const here = new Set<string>();
 
 /** Loads `address` into the browser's cache, once, for the page that will ask for it. */
 async function early(file: string, signal?: AbortSignal) {
@@ -50,6 +52,7 @@ async function early(file: string, signal?: AbortSignal) {
     const answer = await fetch(address, { priority: signal ? 'auto' : 'low', signal } as RequestInit);
     // Read to its end, or the cache does not keep it; kept nowhere, as the runtime is large.
     await answer.body?.pipeTo(new WritableStream());
+    if (answer.ok) here.add(file);
   } catch {
     asked.delete(address);
   }
@@ -158,6 +161,8 @@ function nearest() {
 
 /** The runtime's files, as the wall names them. */
 let player: string[] = [];
+/** Whether an effect that is opened now starts at once: its runtime is in the browser's cache. */
+export const runtimeHere = () => player.length > 0 && player.every((file) => here.has(file));
 
 /**
  * Loads the runtime at the touch on a tile. A touch that turns out to scroll
@@ -233,8 +238,21 @@ export function initSource(root: HTMLElement): () => Promise<string> {
 /** A shader that does not draw, or a picture that does not come, holds the still no longer than this after the app's first views. */
 const LONGEST_WAIT = 5000;
 const SETTLE_FRAMES = 10;
-/** A player that still says "Loading…" this long after its page came is shown saying so. */
-const LONGEST_LOAD = 30_000;
+/** A player that still says "Loading…" this long after its page came is shown saying so: half a minute is not much on a slow line. */
+const LONGEST_LOAD = 180_000;
+/** The line that a demo loads comes this long after its picture stands, about a second after the press; none on a fast line. */
+const SIGN_AFTER = 700;
+
+/** Says that a stage waits, seen and spoken, if it still does in a moment. */
+export function waits(stage: HTMLElement) {
+  const still = stage.querySelector<HTMLElement>('.effect__still');
+  const sign = stage.querySelector<HTMLElement>('.effect__loading');
+  if (!still || still.dataset.loading !== undefined) return;
+  still.dataset.loading = '';
+  setTimeout(() => {
+    if (sign && still.dataset.loading !== undefined) sign.textContent = 'Loading the effect…';
+  }, SIGN_AFTER);
+}
 
 /**
  * What draws some time after the app's views: shaders, once they are compiled.
@@ -251,8 +269,15 @@ const drawn = (canvas: HTMLCanvasElement) => canvas.hasAttribute('width');
 /** A phone shows no scrollbar at rest, as a browser with a mouse does. */
 const NO_SCROLLBARS = '.nsh-scroll { scrollbar-width: none !important; } .nsh-scroll::-webkit-scrollbar { display: none; }';
 
-/** Uncovers the demo once it has drawn its first frame, its shaders included, or has an error to show. */
-export function initStage(stage: HTMLElement) {
+/** It is there, or the reader leaves it. */
+export function waitsNoMore(stage: HTMLElement) {
+  delete stage.querySelector<HTMLElement>('.effect__still')?.dataset.loading;
+  const sign = stage.querySelector('.effect__loading');
+  if (sign) sign.textContent = '';
+}
+
+/** Uncovers the demo once it has drawn its first frame, its shaders included, or has an error to show; `shown` is told then. */
+export function initStage(stage: HTMLElement, shown = () => {}) {
   const frame = stage.querySelector('iframe');
   const still = stage.querySelector<HTMLElement>('.effect__still');
   if (!frame || !still) return;
@@ -262,9 +287,10 @@ export function initStage(stage: HTMLElement) {
     needs.hidden = false;
     needs.textContent = needs.dataset.text!;
     frame.remove();
+    shown();
     return;
   }
-  still.dataset.loading = '';
+  waits(stage);
   const address = inBuild(frame.dataset.src!);
   // Starting it blocks the page for some frames, so nothing may be moving: `effects-pages.ts` calls this once the tile has grown.
   address.then((src) => (frame.src = src));
@@ -318,7 +344,8 @@ export function initStage(stage: HTMLElement) {
     if (frames > 0 || ready(now)) frames++;
     if (frames > SETTLE_FRAMES) {
       still.dataset.drawn = '';
-      delete still.dataset.loading;
+      waitsNoMore(stage);
+      shown();
     } else requestAnimationFrame(look);
   };
   requestAnimationFrame(look);

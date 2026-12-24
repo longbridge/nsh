@@ -5,7 +5,7 @@
 // that stays, and the way back starts as fast. The addresses are real: each is a
 // page of its own when it is loaded, opened in a tab or without scripts.
 import { addCopyButton } from './code-copy';
-import { askAgain, beforeLoops, inBuild, initSource, initStage, initTiles, loadRuntime, openEarly, saveData, schedule, shapeIn, stop, touchRuntime } from './effects-client';
+import { askAgain, beforeLoops, inBuild, initSource, initStage, initTiles, loadRuntime, openEarly, runtimeHere, saveData, schedule, shapeIn, stop, touchRuntime, waits, waitsNoMore } from './effects-client';
 import type { Opens } from './effects';
 
 /** How long the picture moves, and how long everything else fades, in milliseconds. */
@@ -113,6 +113,8 @@ let now: View;
 /** The wall, once it has been open: kept as it was left. */
 let wall: (View & { y: number }) | undefined;
 let move: Move | undefined;
+/** A tile's loop that plays on in the stage, over its still, while the runtime is on its way. */
+let lingers: { stage: HTMLElement; over: HTMLElement; rest: string; end: (fades?: boolean) => void } | undefined;
 /** Tells apart what was asked for last. */
 let turn = 0;
 /** While a wall is on its way, which stands for nothing until it is there: what has faded round the stage. */
@@ -154,7 +156,7 @@ function start({ root }: View) {
   loadRuntime(root);
   const stage = root.querySelector<HTMLElement>('.effect__stage');
   if (!stage) return;
-  initStage(stage);
+  initStage(stage, () => lingers?.stage === stage && lingers.end(true));
   const source = root.querySelector<HTMLElement>('[data-code]')!;
   addCopyButton(source.querySelector('pre')!, initSource(source));
 }
@@ -182,7 +184,7 @@ function layOut(path: string, { stage, stills, squareTo }: Opens): View {
   root.lang = 'en';
   // Below it is the ground alone until the page is there.
   root.style.minHeight = '120vh';
-  root.innerHTML = '<div class="effect__bar"></div><div class="effect__stage"><div class="effect__clip"><div class="effect__device"><div class="effect__still"><img alt="" decoding="sync" fetchpriority="high" draggable="false"></div></div></div></div>';
+  root.innerHTML = '<div class="effect__bar"></div><div class="effect__stage"><div class="effect__clip"><div class="effect__device"><div class="effect__still"><img alt="" decoding="sync" fetchpriority="high" draggable="false"></div></div></div><p class="effect__loading" role="status"></p></div>';
   root.querySelector<HTMLElement>('.effect__stage')!.dataset.stage = stage;
   const picture = root.querySelector('img')!;
   // `wide` is the one that no rule hides; more than one: they fill the stage.
@@ -250,8 +252,19 @@ function pictureNow(tile: HTMLElement, loop: HTMLVideoElement | null): HTMLEleme
   return layer;
 }
 
-/** What moves and fades on one way, and how it is all undone. */
-function motion() {
+/**
+ * Whether a loop of the size `one` can stand for an effect in a stage of the
+ * size `other`, which it fills: of one that is as clearly wide or high as the
+ * stage a good half is enough, of any other little may be cut off.
+ */
+export const suits = (one: Pick<Box, 'width' | 'height'>, other: Pick<Box, 'width' | 'height'>) => {
+  const [a, b] = [one.width / one.height, other.width / other.height];
+  const alike = (a > 1.1 && b > 1.1) || (a < 0.9 && b < 0.9);
+  return Math.min(a / b, b / a) > (alike ? 0.55 : 0.7);
+};
+
+/** What moves and fades on one way, and how it is all undone. With `keeps` a loop plays on in the stage when the runtime is not here yet, unless too much of it is cut off there (`suits`). */
+function motion(keeps = false) {
   const running: Animation[] = [];
   const undo: (() => void)[] = [];
   const animate = (element: Element, frames: Keyframe[], options: KeyframeAnimationOptions) => {
@@ -267,6 +280,7 @@ function motion() {
     return animate(element, [{ opacity: from }, { opacity: to }], { duration, delay, easing: 'ease-out' });
   };
   let coming: Promise<unknown> | undefined;
+  let stood = false;
   /** Moves a stage between two boxes, over it the picture of `tile` on its way out (0) or in (1). */
   const fly = (stage: HTMLElement, a: Box, b: Box, tile?: HTMLElement, to: 0 | 1 = 0) => {
     const clip = stage.querySelector<HTMLElement>('.effect__clip')!;
@@ -279,19 +293,37 @@ function motion() {
       loop?.pause();
       const over = pictureNow(tile, loop);
       clip.append(over);
+      const playsOn = keeps && loop && !runtimeHere() && suits(boxOf(tile), b);
+      if (playsOn) loop.play().catch(() => {});
       parts.push([over, frames.over]);
       tile.style.visibility = 'hidden';
-      undo.push(() => {
+      const putBack = () => {
         if (loop) {
           loop.style.cssText = '';
           tile.append(loop);
           stop(tile.parentElement!);
         }
         over.remove();
+      };
+      undo.push(() => {
         tile.style.visibility = '';
+        if (!playsOn || !stood) return putBack();
+        const rest = frames.over.at(-1)!;
+        over.style.transform = rest;
+        lingers = {
+          stage,
+          over,
+          rest,
+          end: (fades) => {
+            lingers = undefined;
+            if (!fades) return putBack();
+            const gone = over.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 200, fill: 'both' });
+            gone.onfinish = putBack;
+          },
+        };
       });
       if (to) fade(over, 1, CROSS, MOVE - CROSS);
-      else {
+      else if (!playsOn) {
         // The stage's own picture may still be on its way: the tile's stands for it.
         const own = stage.querySelector('img');
         const gone = () => void (over.isConnected && fade(over, 0, CROSS));
@@ -300,6 +332,8 @@ function motion() {
         coming = own && !own.complete ? own.decode().then(() => new Promise((done) => setTimeout(done, CROSS))).catch(() => {}) : undefined;
       }
     }
+    // A loop that still plays in this stage goes with its demo.
+    if (lingers?.stage === stage) parts.push([lingers.over, frames.inner.map((inner) => `${inner} ${lingers!.rest}`)]);
     // Where the two boxes do not lie on each other, the stage has nothing of its own to show.
     clip.style.cssText = `overflow:hidden;background:${background}`;
     stage.style.background = 'none';
@@ -329,7 +363,9 @@ function motion() {
   };
   /** The stage's own picture, while it is still on its way. */
   const late = () => coming;
-  return { running, undo, animate, fade, fly, late };
+  /** All has come to rest: what is undone now stays as it stands. */
+  const stand = () => void (stood = true);
+  return { running, undo, animate, fade, fly, late, stand };
 }
 
 /**
@@ -350,6 +386,7 @@ async function show(next: View, y: number, seek: boolean): Promise<boolean> {
   for (const below of belowIn(last)) if (!inSight(boxOf(below))) below.hidden = true;
   before?.end();
   now = next;
+  if (lastStage) waitsNoMore(lastStage);
 
   // Both lie in the document while one goes: a reader who scrolls moves both.
   const { style } = last.root;
@@ -360,7 +397,7 @@ async function show(next: View, y: number, seek: boolean): Promise<boolean> {
   if (seek && target && !inSight(boxOf(target))) target.scrollIntoView({ block: 'center' });
   style.top = `${top - boxOf(last.root).y}px`;
 
-  const { running, undo, fade, fly, late } = motion();
+  const { running, undo, fade, fly, late, stand } = motion(true);
   const layer = (view: View, z: number) => {
     view.root.style.zIndex = `${z}`;
     if (!view.root.style.position) view.root.style.position = 'relative';
@@ -404,6 +441,7 @@ async function show(next: View, y: number, seek: boolean): Promise<boolean> {
   way.end = () => {
     if (over) return;
     over = true;
+    if (lingers && last.root.contains(lingers.stage)) lingers.end();
     undo.forEach((step) => step());
     running.forEach((animation) => animation.cancel());
     // Out of the page the browser stops them, and they would come back as they were.
@@ -415,12 +453,12 @@ async function show(next: View, y: number, seek: boolean): Promise<boolean> {
   await Promise.all(running.map((animation) => animation.finished)).catch(() => {});
   if (over) return false;
   // In its place, the tile's picture stays until the stage's own has come; the line says that it loads.
-  const still = nextStage?.querySelector<HTMLElement>('.effect__still');
-  if (late() && still) {
-    still.dataset.loading = '';
+  if (late() && nextStage) {
+    waits(nextStage);
     await late();
     if (over) return false;
   }
+  stand();
   way.end();
   return true;
 }
@@ -667,6 +705,9 @@ export function initPages() {
   const rehearsed = loaded.then(rehearse).catch(() => {});
   let loop: Promise<void> | undefined;
   beforeLoops((tile) => (loop ??= atMost(rehearsed).then(() => rehearseLoop(tile)).catch(() => {})));
+
+  // It has the size of the stage it came to.
+  addEventListener('resize', () => lingers?.end(true));
 
   let tile = false;
   document.addEventListener('click', (event) => {

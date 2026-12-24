@@ -71,6 +71,13 @@ test('the stage goes from the box of the tile to its own, evenly scaled, filled 
   }
 });
 
+test('a loop plays on in a stage of about its shape', () => {
+  const [tall, wide] = [{ width: 358, height: 427 }, { width: 358, height: 210 }];
+  const stages = { phone: { width: 358, height: 716 }, tablet: { width: 788, height: 784 }, desktop: { width: 1280, height: 664 } };
+  const plays = (tile: typeof tall) => Object.entries(stages).filter(([, stage]) => pages.suits(tile, stage)).map(([name]) => name);
+  expect([plays(tall), plays(wide)]).toEqual([['phone', 'tablet'], ['desktop']]);
+});
+
 // The page that is open shows the others with its own scripts and styles.
 const dist = join(import.meta.dir, '..', process.env.SITE_TEST_DIST ?? 'dist');
 test.skipIf(!existsSync(join(dist, 'effects/index.html')))('every Effects page has the same scripts and styles', () => {

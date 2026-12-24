@@ -76,6 +76,7 @@ const external = arrow('M7 7h10v10M7 17 17 7');
           )}
         </div></div>
       : <p>Run it on a simulator or device: <code>nsh run effects/{effect.id}/App.tsx</code></p>}
+    {hasEffectsPlayer() && <p class="effect__loading" role="status"></p>}
     {hasEffectsPlayer() && effect.shaders && <p class="effect__needs" role="status" data-text="This effect needs WebGL 2 to run." hidden></p>}
   </div>
 
