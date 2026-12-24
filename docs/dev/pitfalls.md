@@ -1027,7 +1027,11 @@ Things that were found the hard way. Read the section of the area you change bef
   unfocused view only hears it through `View.addOnUnhandledKeyEventListener` (API 28+, called by the decor view between
   the two, whatever has focus). A listener that takes the down gets the press's repeats and its release directly, before
   any view (`ViewRootImpl`'s `UnhandledKeyManager`), so the focus path never sees them: `NshView` hands them to
-  `KeyDispatch` for the raw `onKeyUp`.
+  `KeyDispatch` for the raw `onKeyUp`. From Android 13 a back gesture comes as a down and an up the window queues at once
+  (`ViewRootImpl.sendBackKeyEvent`, twice), and the up clears the listener's view before the down, which waits for the
+  input method, has set it: the next press would go to that view alone. `NshView.forgetBackKey` sends a second, cancelled
+  up through a `BaseInputConnection` to clear it. Keys sent from outside (`adb shell input keyevent`) never do this, a swipe
+  does: `tests/back-key/run.py`.
 - **Android, the back key with `OnBackInvokedCallback`** (13 and later, the packaged manifest's default): the window turns
   the release into `onBackInvoked` / `onBackCancelled` before any view (`ViewRootImpl`'s `doOnBackKeyEvent`). Android 13
   to 15 send the views neither the down nor the up; from Android 15 QPR1 the window sends the down on and, after the
