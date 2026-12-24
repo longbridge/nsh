@@ -553,6 +553,54 @@ const folded = new Map<string, EditorFoldRange[]>();
 Call `setFolds(ranges)` right after setting `value` to restore folds in the new text’s first frame.
 Pass an empty array to clear the folds. Call `revealLineAtTop(line)` to restore the top line.
 
+## Line numbers
+
+`lineNumbers={false}` hides the line numbers.
+
+Pass a function to show your own text for each line instead. Use it for an excerpt that keeps the line numbers of its
+file, or for relative line numbers. The function takes a line from 0, the same line `onLineNumberPress` reports, and
+returns the text to show:
+
+```tsx tabs
+const caret = signal(0);
+const relative = (at: number) => (line: number) => `${line === at ? line + 1 : Math.abs(line - at)}`;
+
+<Editor
+  value={source()}
+  lineNumbers={relative(caret())}
+  onSelectionChange={({ selections }) => caret.set(selections.at(-1)!.head.line)}
+/>
+```
+
+```rust tabs
+// Runs again when `caret` changes.
+let caret = signal(0u32);
+let relative = EditorLineNumbers::from_fn(move |line| match caret.get() {
+    at if at == line => (line + 1).to_string(),
+    at => at.abs_diff(line).to_string(),
+});
+
+editor()
+    .value(move || Some(source.get()))
+    .line_numbers(relative)
+    .on_selection_change(move |all: &Vec<EditorSelection>| {
+        caret.set(all.last().map_or(0, |s| s.head.line));
+    })
+```
+
+- **Updates.** In TSX, pass another function to show other texts. Read the signal where you set the prop, as
+  `relative(caret())` does. A signal read inside the function does not run it again. A Rust function runs again when a
+  signal it read changes; it must not write signals.
+- **Calls.** The editor calls the function for the lines in and near the view, the first line and the last line. It
+  never calls it for every line of a long text.
+- **Width.** The gutter fits the widest text it has shown, and at least two digits, in the editor's font. It gets wider
+  when a wider text scrolls into view, and stays that wide when the text scrolls away. It gets narrower only when the
+  texts, the function or the number of lines change.
+- **First texts.** A Rust function's texts are there from the first frame. A TSX function's come just after the editor
+  first shows, so the gutter can widen once then and move the text to the right.
+- **Errors.** If a TSX function throws for a line, that line shows no text and the error is logged.
+- **Wrapped lines.** Only the first row of a wrapped line shows its text.
+
 ## Breakpoints and context menus
 
 A press on a line number reports `onLineNumberPress({ line })`, the place for a breakpoint the app draws as a decoration.
@@ -965,7 +1013,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `placeholder` | `.placeholder(..)` | `string` | | Shown while the text is empty. |
 | `readOnly` | `.read_only(..)` | `boolean` | `false` | The text is selected and copied, not changed. |
 | `autoFocus` | `.auto_focus(..)` | `boolean` | `false` | Takes the focus when it appears. |
-| `lineNumbers` | `.line_numbers(..)` | `boolean` | `true` | The gutter's line numbers. |
+| `lineNumbers` | `.line_numbers(..)` | `boolean \| ((line: number) => string)` | `true` | The gutter's line numbers. A function returns the text of each line, from 0 ([Line numbers](#line-numbers)). |
 | `softWrap` | `.soft_wrap(..)` | `boolean` | `false` | Long lines wrap at the editor's width. |
 | `tabSize` | `.tab_size(..)` | `number` | the language's | The columns of a tab and of an indentation level. |
 | `hardTabs` | `.hard_tabs(..)` | `boolean` | the language's | Indents with tabs. |

@@ -1699,7 +1699,7 @@ pub struct Transition {
     /// ([`Spring::settle_ms`](crate::element::Spring::settle_ms)), so
     /// `duration` is not used, nor the spring's `velocity` and
     /// `frame_rate`. A change that arrives mid-way starts again from what
-    /// is on screen, at the speed it moves at (on iOS at rest).
+    /// is on screen, at the speed it moves at.
     pub spring: Option<crate::element::Spring>,
 }
 

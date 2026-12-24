@@ -443,6 +443,48 @@ const folded = new Map<string, EditorFoldRange[]>();
 
 在设置 `value` 后立即调用 `setFolds(ranges)`，即可在新文本的首帧恢复折叠。传入空数组可清除折叠。调用 `revealLineAtTop(line)` 可恢复顶部行。
 
+<a id="line-numbers"></a>
+
+## 行号
+
+`lineNumbers={false}` 隐藏行号。
+
+传入函数可以自定义每一行显示的文字，适合保留原文件行号的代码片段，或者相对行号。函数的参数是从 0 开始的行，与 `onLineNumberPress` 报告的一致，返回值就是要显示的文字：
+
+```tsx tabs
+const caret = signal(0);
+const relative = (at: number) => (line: number) => `${line === at ? line + 1 : Math.abs(line - at)}`;
+
+<Editor
+  value={source()}
+  lineNumbers={relative(caret())}
+  onSelectionChange={({ selections }) => caret.set(selections.at(-1)!.head.line)}
+/>
+```
+
+```rust tabs
+// `caret` 变化时会再次运行。
+let caret = signal(0u32);
+let relative = EditorLineNumbers::from_fn(move |line| match caret.get() {
+    at if at == line => (line + 1).to_string(),
+    at => at.abs_diff(line).to_string(),
+});
+
+editor()
+    .value(move || Some(source.get()))
+    .line_numbers(relative)
+    .on_selection_change(move |all: &Vec<EditorSelection>| {
+        caret.set(all.last().map_or(0, |s| s.head.line));
+    })
+```
+
+- **更新**：在 TSX 中，要显示不同的文字，就传入另一个函数。像 `relative(caret())` 这样，在设置属性的地方读取 signal；在函数内部读取的 signal 变化时，函数不会再次运行。Rust 函数读取的 signal 变化时会自动再次运行，但不能在函数里写入 signal。
+- **调用**：编辑器只为视口内和附近的行、第一行和最后一行调用函数。文本再长，也不会逐行调用。
+- **宽度**：行号栏能容纳显示过的最宽的文字，至少两位数字宽，按编辑器的字体计算。更宽的文字滚动到视口内时，行号栏会变宽；滚出视口后宽度不变。只有文字、函数或行数变化时才会变窄。
+- **首次显示**：Rust 函数的文字从第一帧就有。TSX 函数的文字在编辑器刚显示后才到，行号栏这时可能变宽一次，正文随之右移。
+- **出错**：TSX 函数在某一行抛出错误时，该行不显示文字，错误会写入日志。
+- **自动换行**：一行自动换行成多行显示时，只有第一行有文字。
+
 <a id="breakpoints-and-context-menus"></a>
 
 ## 断点和上下文菜单
@@ -794,7 +836,7 @@ let editor!: EditorRef;
 | `placeholder` | `.placeholder(..)` | `string` | | 文本为空时显示。 |
 | `readOnly` | `.read_only(..)` | `boolean` | `false` | 文本可以选择和复制，不能修改。 |
 | `autoFocus` | `.auto_focus(..)` | `boolean` | `false` | 出现时获得焦点。 |
-| `lineNumbers` | `.line_numbers(..)` | `boolean` | `true` | 行号栏中的行号。 |
+| `lineNumbers` | `.line_numbers(..)` | `boolean \| ((line: number) => string)` | `true` | 行号栏中的行号。传入函数时，由它返回每一行的文字，行从 0 开始（[行号](#line-numbers)）。 |
 | `softWrap` | `.soft_wrap(..)` | `boolean` | `false` | 长行在编辑器的宽度处换行。 |
 | `tabSize` | `.tab_size(..)` | `number` | 语言的设置 | 一个制表符和一级缩进的列数。 |
 | `hardTabs` | `.hard_tabs(..)` | `boolean` | 语言的设置 | 用制表符缩进。 |

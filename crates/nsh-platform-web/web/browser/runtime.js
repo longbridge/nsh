@@ -261,7 +261,7 @@ export function createBrowserHost(player) {
         const reactive = createReactive(call, active, values);
         const dom = createDom(call, values, reactive, active, requestPump);
         dom.setBase(player.baseURL);
-        const hot = app.hot = createHot(reactive, report);
+        const hot = app.hot = createHot(reactive, report, { takeHotUpdates: () => call(411, []), hotUpdate: () => call(412, []) });
         dom.setHot(hot);
         const env = createEnvironment(reactive, call, dom, requestPump);
         dom.setPlatform(env.api.platform);

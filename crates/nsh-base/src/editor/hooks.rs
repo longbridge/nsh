@@ -363,8 +363,7 @@ pub(crate) fn rows_in_view(
 
 impl Ed {
     /// Follows what ends a hover: an edit or a new layout of the text, and
-    /// scrolling (the text moves from under the pointer); and keeps where
-    /// the rows are in the editor as the gutter changes width.
+    /// scrolling (the text moves from under the pointer).
     pub(crate) fn follow_hooks(&self) {
         let ed = self.clone();
         effect(move || {
@@ -382,23 +381,6 @@ impl Ed {
             if !first.replace(false) {
                 untracked(|| ed.scroll_x.set(px(0.0)));
             }
-        });
-        let ed = self.clone();
-        let gutter = computed(move || {
-            ed.text_rev.get();
-            let st = ed.st.borrow();
-            let digits = st.buffer.line_count().max(1).ilog10();
-            (
-                ed.props.line_numbers.get(),
-                ed.props.folding.get(),
-                st.has_gutter_marks(),
-                digits,
-            )
-        });
-        let ed = self.clone();
-        effect(move || {
-            gutter.get();
-            ed.measure_place();
         });
         // The editor can move in its root view without a layout of its own
         // (an ancestor scroll view or an animated view around it), and its
