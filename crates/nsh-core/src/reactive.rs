@@ -227,6 +227,8 @@ struct Node<H: Host> {
     orphaned: bool,
     /// Some of what it reads is read for other props too ([`shared_reads`]).
     shares_reads: bool,
+    /// Stopped until it is read ([`park`]).
+    parked: bool,
 }
 
 impl<H: Host> Node<H> {
@@ -254,6 +256,7 @@ impl<H: Host> Node<H> {
             last_run: 0,
             orphaned: false,
             shares_reads: false,
+            parked: false,
         }
     }
 
@@ -718,6 +721,11 @@ impl<H: Host> Graph<H> {
         }
     }
 
+    /// Node `id`'s function, if it has one.
+    pub fn func(&self, id: u32) -> Option<&H::Func> {
+        self.slot(id)?.func.as_ref()
+    }
+
     /// Node `id`'s custom comparison, if it has one.
     pub fn custom_equals(&self, id: u32) -> Option<&H::Equals> {
         match &self.slot(id)?.equals {
@@ -744,22 +752,23 @@ impl<H: Host> Graph<H> {
     }
 
     /// Whether node `id`'s handle owns what the node holds: it is freed with
-    /// the handle ([`Self::drop_handle`]), as a signal or a disposed
-    /// computation is. A live computation belongs to its owner and outlives
-    /// its handle, so what it holds is not the handle's (a garbage collector
-    /// must not count it among the handle's children); so does one being
-    /// disposed, until that ends ([`dispose`] frees it then).
+    /// the handle ([`Self::drop_handle`]), as a signal, a parked memo
+    /// ([`park`]) or a disposed computation is. Any other live computation
+    /// belongs to its owner and outlives its handle, so what it holds is not
+    /// the handle's (a garbage collector must not count it among the
+    /// handle's children); so does one being disposed, until that ends
+    /// ([`dispose`] frees it then).
     pub fn held_by_handle(&self, id: u32) -> bool {
         self.slot(id).is_some_and(|n| match n.lifecycle {
-            Lifecycle::Live => n.kind == Kind::Signal,
+            Lifecycle::Live => n.kind == Kind::Signal || n.parked,
             Lifecycle::Disposed => true,
             Lifecycle::Disposing | Lifecycle::Free => false,
         })
     }
 
-    /// The handle of node `id` went: a signal, or a disposed computation,
-    /// is freed now (what it held comes back, to free once the graph is no
-    /// longer borrowed).
+    /// The handle of node `id` went: what it owns ([`Self::held_by_handle`])
+    /// is freed now (what the node held comes back, to free once the graph is
+    /// no longer borrowed).
     pub fn drop_handle(&mut self, id: u32) -> Option<Held<H>> {
         let n = self.slot_mut(id)?;
         if n.is_free() || !n.handle {
@@ -1578,6 +1587,7 @@ pub fn update_computation<H: Host>(h: H, id: u32) {
         let slot = SlotRef::new(id, n.generation);
         n.failed = false;
         n.orphaned = false;
+        n.parked = false;
         slot
     };
     clean_node(h, id);
@@ -2062,6 +2072,41 @@ pub fn dispose<H: Host>(h: H, id: u32) {
         }
         drop(context);
     }
+}
+
+/// Stops memo `id` if nothing follows it, and returns whether it did: for a
+/// memo that was replaced, but that some code may still read.
+///
+/// A parked memo reacts to nothing. Reading it runs it again, so its reader
+/// gets the current value, and it goes on from there. Until then its handle
+/// owns it, as it owns a signal; one without a handle cannot be read any
+/// more, and is disposed.
+///
+/// A memo that made a computation or a cleanup of its own goes on: they
+/// would end with it, and may be in use although nothing follows the memo.
+pub fn park<H: Host>(h: H, id: u32) -> bool {
+    let graph = g(h);
+    let Some(n) = graph.slot(id) else {
+        return false;
+    };
+    let idle = n.kind == Kind::Memo
+        && n.is_live()
+        && !n.parked
+        && n.observers.is_empty()
+        && n.owned.is_empty()
+        && n.cleanups.is_empty();
+    if !idle {
+        return false;
+    }
+    if n.handle {
+        graph.unlink_sources(id);
+        let n = &mut graph.nodes[id as usize];
+        n.state = DirtyState::Stale;
+        n.parked = true;
+    } else {
+        dispose(h, id);
+    }
+    true
 }
 
 /// Makes a memo of `func` under the current owner and runs it at once

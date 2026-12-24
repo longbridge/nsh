@@ -20,9 +20,13 @@
 //! components whose code changed render again, and a navigator keeps its
 //! screens. Other `mount` calls of a module that runs again are undone, from
 //! the first one that differs, and made anew.
+//!
+//! The effects a module's top-level code made are disposed before it runs
+//! again (`undo_on_rerun`), its computeds and resources stopped once nothing
+//! follows them (`park_on_rerun`).
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::CString,
     rc::Rc,
@@ -78,6 +82,11 @@ struct Inner {
     /// Module id -> functions undoing what its top-level code did
     /// (`undo_on_rerun`), called before it runs again.
     undo: HashMap<String, Vec<V>>,
+    /// Module id -> the memos its last run made at its top level
+    /// (`park_on_rerun`).
+    memos: HashMap<String, Vec<Memo>>,
+    /// Those of the runs before (`park_superseded`).
+    superseded: Vec<Memo>,
     /// Module id -> what its `mount` calls mounted.
     renders: HashMap<String, Vec<Render>>,
     /// Module id -> the renders of its previous run, while it runs again:
@@ -93,6 +102,15 @@ struct Inner {
     forced: bool,
     /// Components to render again once the update ran.
     stale: Vec<String>,
+}
+
+/// A memo a module's top-level code made: a `computed`, or what runs a
+/// `resource`.
+pub(crate) struct Memo {
+    pub(crate) id: u32,
+    pub(crate) generation: u32,
+    /// The root of a resource's loads, which goes when the memo is parked.
+    pub(crate) loads: Option<Rc<Cell<u32>>>,
 }
 
 /// A `mount` call.
@@ -213,6 +231,35 @@ pub(crate) fn undo_on_rerun(cx: Ctx, f: V) {
         }
         None => Some(f),
     });
+}
+
+/// `memo` was made by the module running now, at its top level. Once the
+/// module ran again, the memo goes on only while something follows it: a
+/// component whose code did not change still shows what the old code computes,
+/// and a signal kept with its value may hold the memo.
+pub(crate) fn park_on_rerun(cx: Ctx, memo: Memo) {
+    with(cx, |h| {
+        if let Some(id) = h.current.clone() {
+            h.memos.entry(id).or_default().push(memo);
+        }
+    });
+}
+
+/// Parks the memos of earlier runs that nothing follows, once the stale
+/// components follow the new ones. What still reads a parked one (a timer, a
+/// press) gets its current value.
+fn park_superseded(cx: Ctx) {
+    let mut memos = with(cx, |h| std::mem::take(&mut h.superseded));
+    memos.retain(|memo| crate::reactive::is_live(cx, memo));
+    // One that parks may be all that followed another, made before it. Each
+    // parks once: a load that ends may read its resource, which starts it.
+    let mut going: Vec<&Memo> = memos.iter().rev().collect();
+    let mut before = usize::MAX;
+    while going.len() < before {
+        before = going.len();
+        going.retain(|memo| !crate::reactive::park(cx, memo));
+    }
+    with(cx, |h| h.superseded.append(&mut memos));
 }
 
 /// Whether a module's top-level code runs now (in a development bundle).
@@ -385,6 +432,7 @@ fn rerun(cx: Ctx, order: Rc<[String]>, from: usize, defined: Rc<BTreeSet<String>
             crate::reactive::set_signal(cx, version.raw(), qjs::JS_NewFloat64(n + 1.0));
         }
     });
+    park_superseded(cx);
     Ok(None)
 }
 
@@ -560,6 +608,8 @@ fn evaluate(cx: Ctx, id: &str) -> R<Option<V>> {
         // replaced by this run's `mount` calls (`reuse`).
         let previous = h.renders.remove(id).unwrap_or_default();
         h.pending.insert(id.to_owned(), previous);
+        let memos = h.memos.remove(id).unwrap_or_default();
+        h.superseded.extend(memos);
         Some((factory, module.exports.clone_ref(), h.fixed.contains(id)))
     }) else {
         return Err(type_error(cx, &format!("nsh hot: no module {id}")));

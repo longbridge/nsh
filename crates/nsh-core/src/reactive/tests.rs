@@ -1085,6 +1085,50 @@ fn handles_free_signals_and_reuse_slots_with_new_generations() {
     assert_ne!(graph().generation(b), generation);
 }
 
+/// A parked memo runs only when it is read, which gives its current value; one
+/// that something follows, or that made something of its own, goes on.
+#[test]
+fn a_parked_memo_runs_when_it_is_read() {
+    let a = signal(1);
+    let runs = Rc::new(Cell::new(0));
+    let ran = runs.clone();
+    let m = computed(move || {
+        ran.set(ran.get() + 1);
+        get(a) * 10
+    });
+    graph().set_handle(m);
+    let (follower, ()) = with_root(Test, || {
+        render_effect(move || {
+            get(m);
+        });
+    });
+    assert!(!park(Test, m));
+    dispose_owner(Test, follower);
+    assert!(park(Test, m));
+    set(a, 2);
+    assert_eq!(runs.get(), 1);
+    assert_eq!((get(m), runs.get()), (20, 2));
+    // Read, it goes on; parked again, it goes with its handle.
+    set(a, 3);
+    assert_eq!(runs.get(), 3);
+    assert!(!graph().held_by_handle(m));
+    assert!(park(Test, m));
+    graph().drop_handle(m).unwrap().free(Test);
+
+    let owner = computed(move || {
+        render_effect(move || {
+            get(a);
+        });
+        get(a)
+    });
+    assert!(!park(Test, owner));
+    // Nothing can read one that no handle names.
+    let unnamed = computed(move || get(a));
+    assert!(park(Test, unnamed));
+    assert!(graph().disposed(unnamed));
+    check_links();
+}
+
 /// The graph's links and arena invariants hold: every edge has its back edge,
 /// no edge names a freed slot, only computations have sources, `Kind::Free`
 /// matches `Lifecycle::Free`, the free list matches freed slots, and
