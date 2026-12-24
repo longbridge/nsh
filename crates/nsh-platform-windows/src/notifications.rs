@@ -34,6 +34,7 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::OnceLock,
+    time::{Duration, Instant},
 };
 
 use nsh_core::{
@@ -93,6 +94,8 @@ const MAX_APP_ID: usize = 129;
 /// What the system passes the app it starts for a press. The release runner
 /// reads no arguments.
 const ACTIVATED_ARG: &str = "-ToastActivated";
+/// How long after a press a window the app opens for it comes to the front.
+const FRONT_LIFETIME: Duration = Duration::from_secs(30);
 /// The largest count the overlay icon has room for.
 const MAX_BADGE: u32 = 99;
 
@@ -107,6 +110,9 @@ thread_local! {
     static LISTENER: RefCell<Option<Weak<Surface>>> = const { RefCell::new(None) };
     /// Presses before the app listens.
     static PRESSES: RefCell<Vec<NotificationPress>> = const { RefCell::new(Vec::new()) };
+    /// When a press found no window to bring to the front: the next one to
+    /// show takes it ([`take_front`]).
+    static FRONT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// Makes the process the app `id` ([`start`]) for an [`AppView`] that owns
@@ -553,15 +559,17 @@ impl INotificationActivationCallback_Impl for Activator_Impl {
     }
 }
 
-/// Reports a press to the app and brings it to the front, or keeps the press
-/// until the app listens.
+/// Reports a press to the app and brings it to the front, with its next
+/// window when none shows, or keeps the press until the app listens.
 fn pressed(press: NotificationPress) {
     let listener = LISTENER.with(|l| l.borrow().as_ref().and_then(Weak::upgrade));
     let Some(surface) = listener else {
+        FRONT.set(Some(Instant::now()));
         PRESSES.with(|p| p.borrow_mut().push(press));
         return;
     };
     if let Some(window) = crate::app_window::activation_target(&surface, root(&surface)) {
+        FRONT.set(None);
         // SAFETY: plain calls on the chosen window.
         unsafe {
             if IsIconic(window).as_bool() {
@@ -574,8 +582,20 @@ fn pressed(press: NotificationPress) {
             }
         }
         crate::window::set_foreground(window);
+    } else {
+        FRONT.set(Some(Instant::now()));
     }
     surface.event(ROOT_ID, EventKind::Notification, press.into_payload());
+}
+
+/// Whether the window showing at `now` comes to the front for a press, once.
+/// A press that started the app comes before its first window shows, and a
+/// process the system started for one does not get the foreground by showing
+/// a window.
+pub(crate) fn take_front(now: Instant) -> bool {
+    FRONT
+        .take()
+        .is_some_and(|pressed| now.saturating_duration_since(pressed) <= FRONT_LIFETIME)
 }
 
 fn answer_permission(surface: &Surface, id: u32, permission: NotificationPermission) {
@@ -842,6 +862,25 @@ mod tests {
         assert_eq!(from_hex("abc"), None);
         assert_eq!(from_hex("zz"), None);
         assert_eq!(from_hex("ff"), None);
+    }
+
+    #[test]
+    fn a_press_without_a_window_brings_the_next_one_to_the_front_once() {
+        let now = Instant::now;
+        assert!(!take_front(now()));
+        // Before the app listens, as when the press started it.
+        LISTENER.with(|l| *l.borrow_mut() = None);
+        pressed(NotificationPress::new("a", None));
+        assert!(take_front(now()));
+        let surface = Surface::new(nsh_engine::Environment::default());
+        LISTENER.with(|l| *l.borrow_mut() = Some(Rc::downgrade(&surface)));
+        pressed(NotificationPress::new("a", None));
+        assert!(take_front(now()));
+        assert!(!take_front(now()));
+        // The app opened nothing for it: a later window is not its.
+        pressed(NotificationPress::new("a", None));
+        assert!(!take_front(now() + FRONT_LIFETIME * 2));
+        assert!(!take_front(now()));
     }
 
     #[test]

@@ -2444,7 +2444,9 @@ notifications and those other native code scheduled go to the handler Rust code 
 only the running app: one left on screen after the app exits does nothing.
 
 On Windows, pressing a notification brings a focusable app window to the foreground, preferring an unminimized window and restoring a minimized one if none is open on screen.
-Hidden windows stay hidden, and the app still receives `press` when there is no window to activate.
+Hidden windows stay hidden, and the app still receives `press` when there is no window to activate: the window it then shows, as an app the press started does, comes to the front.
+
+On Linux, a press runs the standalone app's [`Application.on("reopen")`](./nsh-desktop.md#application) listeners before `press`: focus the app's window there, as for a second launch. Without a listener, no window comes to the front.
 
 ### Notifications.permission
 
