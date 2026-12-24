@@ -29,11 +29,14 @@ const icons = {
   import { fadeTheme } from '../lib/theme-change';
 
   const root = document.documentElement;
+  // A page of one theme (Effects): the switch keeps its place, showing that theme.
+  const only = root.dataset.themeOnly;
   for (const group of document.querySelectorAll<HTMLElement>('.theme-switch')) {
     const buttons = [...group.querySelectorAll<HTMLButtonElement>('[data-pref]')];
     const sync = () => {
       for (const b of buttons) {
-        const on = b.dataset.pref === (root.dataset.themePref ?? 'system');
+        const on = b.dataset.pref === (only ?? root.dataset.themePref ?? 'system');
+        b.disabled = only !== undefined;
         b.setAttribute('aria-checked', String(on));
         b.tabIndex = on ? 0 : -1;
       }
