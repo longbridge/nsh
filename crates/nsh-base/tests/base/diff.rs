@@ -733,6 +733,53 @@ fn ignoring_whitespace_leaves_a_patch_s_whitespace_only_change_unchanged() {
 }
 
 #[test]
+fn ignoring_whitespace_keeps_separated_patch_hunks_as_changes() {
+    let patch = "\
+--- a/m
++++ b/m
+@@ -2 +1,0 @@ head
+-move me
+@@ -5,0 +5 @@ anchor c
++move me
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ignore_whitespace: true,
+        ..texts("", "")
+    });
+    see(&mut app, "head");
+    see(&mut app, "anchor c");
+    see(&mut app, "move me");
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 1 1 2");
+}
+
+#[test]
+fn ignoring_whitespace_matches_reindented_lines_across_context() {
+    let patch = "\
+--- a/r.rs
++++ b/r.rs
+@@ -1,5 +1,6 @@
+ if ready {
+-    load();
+-    show();
++    prepare();
+ }
++load();
++show();
+ end();
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ignore_whitespace: true,
+        ..texts("", "")
+    });
+    see(&mut app, "prepare();");
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 2 1 2");
+}
+
+#[test]
 fn reverting_a_hunk_puts_its_old_lines_back_and_reports_the_texts() {
     let (old, new) = two_changes();
     let mut app = start(texts(&old, &new));

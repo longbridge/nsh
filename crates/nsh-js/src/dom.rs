@@ -2615,6 +2615,9 @@ fn set_prop(
     if let Ok(Some(Op::SetProp { prop, .. })) = &mut decoded {
         // A `blob:` URL's bytes are in this VM: they go with the source.
         crate::web::blob::resolve_image_source(cx, prop);
+        if tag == Some(nsh_core::Tag::Video) {
+            crate::web::blob::resolve_video_source(cx, prop);
+        }
     }
     // A native component's prop that was an animated value and is not any
     // more is unbound first (its new value is sent, not kept for later).
@@ -4059,34 +4062,70 @@ fn memoize_run(cx: *mut JsContext, value: JsValue) -> Option<JsValue> {
     memoize_items(cx, value, 2)
 }
 
-/// [`memoize_run`] of an array of at least `min` items.
+/// [`memoize_run`] of an array of at least `min` items. The functions of
+/// the arrays in it (a component that returns a fragment gives one) get
+/// memos too: one effect shows them all, so a function left as it is there
+/// would run again, and make its nodes again, when any other one changes.
 fn memoize_items(cx: *mut JsContext, value: JsValue, min: usize) -> Option<JsValue> {
-    // SAFETY: reads of a live value.
+    match memoize_within(cx, value, min, 0, &mut { MAX_ARRAY_ITEMS }) {
+        Ok(memos) => memos,
+        Err(()) => {
+            // Left as it is, and rendering it reports the error.
+            // SAFETY: frees the pending exception, if any.
+            unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+            None
+        }
+    }
+}
+
+/// [`memoize_items`] with `budget` array items left to read; `Err` when the
+/// arrays are too long or too deep to render.
+fn memoize_within(
+    cx: *mut JsContext,
+    value: JsValue,
+    min: usize,
+    depth: u32,
+    budget: &mut u32,
+) -> Result<Option<JsValue>, ()> {
+    // SAFETY: a type check of a live value.
     if unsafe { !qjs::JS_IsArray(value) } {
-        return None;
+        return Ok(None);
     }
-    let Some(items) = array_items(cx, value) else {
-        // Too long: left as it is, and rendering it reports the error.
-        // SAFETY: frees the pending exception.
-        unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
-        return None;
-    };
-    let functions = items.iter().filter(|&&v| needs_item_memo(cx, v)).count();
-    if items.len() < min || functions == 0 {
-        free_values(cx, items);
-        return None;
+    if depth > MAX_DEPTH {
+        return Err(());
     }
-    let items = items
-        .into_iter()
-        .map(|v| {
-            if needs_item_memo(cx, v) {
-                item_memo(cx, v)
-            } else {
-                v
+    let mut items = array_items_within(cx, value, budget).ok_or(())?;
+    // Beside another item, a function in an array has a sibling even when it
+    // is alone there.
+    let min = if items.len() > 1 { 1 } else { min };
+    let mut changed = false;
+    for i in 0..items.len() {
+        let v = items[i];
+        // SAFETY: a type check of a live value.
+        if unsafe { qjs::JS_IsArray(v) } {
+            match memoize_within(cx, v, min, depth + 1, budget) {
+                Ok(Some(memos)) => {
+                    items[i] = memos;
+                    // SAFETY: the copy holds what it needs of `v`.
+                    unsafe { qjs::JS_FreeValue(cx, v) };
+                    changed = true;
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    free_values(cx, items);
+                    return Err(());
+                }
             }
-        })
-        .collect();
-    Some(new_array(cx, items))
+        } else if items.len() >= min && needs_item_memo(cx, v) {
+            items[i] = item_memo(cx, v);
+            changed = true;
+        }
+    }
+    if !changed {
+        free_values(cx, items);
+        return Ok(None);
+    }
+    Ok(Some(new_array(cx, items)))
 }
 
 /// A memo of `func` (owned), one function of an array of children, made
@@ -4129,11 +4168,12 @@ unsafe extern "C" fn item_run(
     // branch of its own, `{cond ? a : b}{props.children}`): each gets a memo
     // too, as `insert_run` gives them, or the array's effect would call
     // them all, and make their nodes again, when any one of them changes.
+    // Even a lone one: this memo's own siblings are shown by that effect.
     // Not the outputs of an `<Each>`'s rows: the rows own memos of the
     // functions they render (`own_row_output`), which the effect reads.
     if unsafe { qjs::JS_IsArray(r) }
         && each_handle(cx, unsafe { *data }).is_null()
-        && let Some(memos) = memoize_run(cx, r)
+        && let Some(memos) = memoize_items(cx, r, 1)
     {
         // SAFETY: the copy holds what it needs of `r`.
         unsafe { qjs::JS_FreeValue(cx, r) };
@@ -4161,12 +4201,21 @@ unsafe extern "C" fn insert(
 /// `None` (an exception pending) when its length throws or is longer than
 /// [`MAX_ARRAY_ITEMS`].
 fn array_items(cx: *mut JsContext, array: JsValue) -> Option<Vec<JsValue>> {
+    array_items_within(cx, array, &mut { MAX_ARRAY_ITEMS })
+}
+
+/// [`array_items`] with `budget` array items left to read.
+fn array_items_within(
+    cx: *mut JsContext,
+    array: JsValue,
+    budget: &mut u32,
+) -> Option<Vec<JsValue>> {
     // SAFETY: a type check of a live value.
     if unsafe { !qjs::JS_IsArray(array) } {
         return Some(Vec::new());
     }
     // The length is read once: a proxy's could change between reads.
-    let len = take_len(cx, array, &mut { MAX_ARRAY_ITEMS })?;
+    let len = take_len(cx, array, budget)?;
     // SAFETY: reads of a live array.
     Some(
         (0..len)
@@ -7968,6 +8017,153 @@ mod tests {
         assert_eq!(reported(&host), [r#"["a0","b0","b1"]"#]);
     }
 
+    /// A module with computeds of `count` at its top level, for the tests of
+    /// what those of an earlier run do: `start(shown)` runs it, then
+    /// `edit(version)` runs it again.
+    const COMPUTEDS: &str = r#"
+        import "nsh:hot";
+        import { computed, mount, signal } from "nsh";
+        import { append, element, insert, text } from "nsh:rt";
+        const count = signal(0);
+        const log = [];
+        const main = (version) => () => {
+            const double = computed(() => {
+                log.push(`${version} ${count()}`);
+                return count() * 2;
+            });
+            const label = computed(() => `${version}: ${double()}`);
+            if (version === "bad") throw new Error("half-way");
+            globalThis.label ??= label;
+            // A signal at the top level keeps the value the first run gave it.
+            const kept = __nsh_hot.keep("main", "kept", "same", signal({ double }));
+            const show = (value) => () => {
+                const t = element("text");
+                insert(t, value);
+                return t;
+            };
+            const Same = __nsh_hot.component("main", "Same", show(() => `same ${double()}`), "same");
+            const Edited = __nsh_hot.component(
+                "main", "Edited", show(() => `edited ${kept().double()}`), version);
+            if (globalThis.shown) {
+                mount(Same);
+                mount(Edited);
+            }
+        };
+        globalThis.count = count;
+        globalThis.report = () => text(JSON.stringify(log.splice(0)));
+        globalThis.log = log;
+        globalThis.start = (shown) => {
+            globalThis.shown = shown;
+            __nsh_hot.define("main", main("a"), false);
+            __nsh_hot.start("main", {});
+        };
+        globalThis.edit = (version) => __nsh_hot.update({ main: main(version) });
+    "#;
+
+    /// A computed a module's top-level code made has no owner either: the
+    /// next run of the module stops it, unless something follows it.
+    #[test]
+    fn hot_updates_stop_the_computeds_a_module_made_at_its_top_level() {
+        let host = Host::new().unwrap();
+        host.eval_source(COMPUTEDS).unwrap();
+        host.eval_source(r#"start(false); try { edit("bad"); } catch {} edit("b"); report();"#)
+            .unwrap();
+        assert_eq!(reported(&host), [r#"["a 0","bad 0","b 0"]"#]);
+        host.eval_source("count.set(1); report();").unwrap();
+        assert_eq!(reported(&host), [r#"["b 1"]"#]);
+        // What still holds the first one (a timer) reads what it is now.
+        host.eval_source("log.push(label()); report();").unwrap();
+        assert_eq!(reported(&host), [r#"["a 1","a: 2"]"#]);
+    }
+
+    /// A component whose code did not change keeps the computed it reads, and
+    /// so does one that reads it from a signal kept across the update.
+    #[test]
+    fn hot_updates_keep_the_computeds_that_are_still_read() {
+        let host = Host::new().unwrap();
+        host.eval_source(COMPUTEDS).unwrap();
+        host.eval_source(r#"start(true); edit("b");"#).unwrap();
+        texts(&host);
+        host.eval_source("count.set(1);").unwrap();
+        assert_eq!(texts(&host), ["set edited 2", "set same 2"]);
+    }
+
+    /// A resource stops loading as a computed stops, and loads again when it
+    /// is read.
+    #[test]
+    fn hot_updates_stop_the_resources_a_module_made_at_its_top_level() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import "nsh:hot";
+            import {{ resource, signal }} from "nsh";
+            const id = signal(0);
+            const log = [];
+            const main = (version) => () => {{
+                const user = resource(() => id() + 1, (n, {{ signal }}) => {{
+                    log.push(version + n);
+                    signal.addEventListener("abort", () => log.push(version + n + " aborted"));
+                    return new Promise((loaded) => (globalThis.loaded = () => loaded(version + n)));
+                }});
+                globalThis.user ??= user;
+            }};
+            globalThis.id = id;
+            globalThis.log = log;
+            globalThis.report = () => report(log.splice(0));
+            globalThis.edit = (version) => __nsh_hot.update({{ main: main(version) }});
+            __nsh_hot.define("main", main("a"), false);
+            __nsh_hot.start("main", {{}});
+            "#
+        ))
+        .unwrap();
+        host.eval_source(r#"edit("b"); id.set(1); report();"#)
+            .unwrap();
+        assert_eq!(
+            reported(&host),
+            [r#"["a1","b1","a1 aborted","b1 aborted","b2"]"#]
+        );
+        host.eval_source("log.push(user.loading()); loaded();")
+            .unwrap();
+        host.eval_source("log.push(user()); report();").unwrap();
+        assert_eq!(reported(&host), [r#"["a2",true,"a2"]"#]);
+    }
+
+    /// What earlier runs computed goes with them, a store that holds its own
+    /// computeds too.
+    #[test]
+    fn hot_updates_leave_no_computeds_behind() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import "nsh:hot";
+            import { computed, resource, signal } from "nsh";
+            const count = signal(0);
+            const main = () => () => {
+                class Store {
+                    factor = signal(2);
+                    double = computed(() => count() * this.factor());
+                    items = resource(count, () => this);
+                }
+                new Store();
+            };
+            globalThis.edit = () => __nsh_hot.update({ main: main() });
+            __nsh_hot.define("main", main(), false);
+            __nsh_hot.start("main", {});
+            "#,
+        )
+        .unwrap();
+        let nodes = || {
+            host.collect_garbage();
+            // SAFETY: no JS runs meanwhile.
+            host.with_raw(|cx| unsafe { crate::reactive::graph(cx) }.slots().0)
+        };
+        host.eval_source("edit(); edit();").unwrap();
+        let before = nodes();
+        host.eval_source("for (let i = 0; i < 10; i++) edit();")
+            .unwrap();
+        assert_eq!(nodes(), before);
+    }
+
     #[test]
     fn mounting_props_events_and_text_updates() {
         let host = Host::new().unwrap();
@@ -8583,6 +8779,91 @@ mod tests {
         );
         host.eval_script("check.js", "check()").unwrap();
         assert_eq!(reported(&host), ["1"]);
+    }
+
+    /// So do dynamic children in nested arrays (components beside each other
+    /// that return fragments): a change in one fragment makes nothing of
+    /// another again, whether the fragments are among the children as they
+    /// are, given by a function there, or in a fragment of their own.
+    #[test]
+    fn dynamic_children_of_sibling_fragments_run_alone() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ cleanup, mount, signal }} from "nsh";
+            import {{ component, cond, element, insert }} from "nsh:rt";
+            const shown = signal(false);
+            const open = signal(true);
+            const log = [];
+            globalThis.toggle = () => shown.update((v) => !v);
+            globalThis.close = () => open.set(false);
+            globalThis.check = () => report(log.splice(0));
+            const Card = () => [() => cond(() => shown(), () => text("card"))];
+            const Field = (props) => {{
+                log.push(`make ${{props.name}}`);
+                cleanup(() => log.push(`drop ${{props.name}}`));
+                return text(props.name);
+            }};
+            const Ticket = (props) => [
+                () => cond(() => open(), () => component(Field, {{ name: props.name }})),
+            ];
+            const card = () => component(Card, {{}});
+            const ticket = (name) => component(Ticket, {{ name }});
+            mount(() => {{
+                const root = element("view");
+                for (const children of [
+                    [card(), ticket("plain")],
+                    [card(), () => ticket("given")],
+                    [[card(), [ticket("nested")]]],
+                ]) {{
+                    const v = element("view");
+                    insert(v, children);
+                    insert(root, v);
+                }}
+                return root;
+            }});
+            check();
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["make plain","make given","make nested"]"#)
+        );
+        host.eval_script("toggle.js", "toggle(); toggle(); toggle(); check()")
+            .unwrap();
+        assert_eq!(reported(&host).last().map(String::as_str), Some("[]"));
+        // Each still follows what it reads itself.
+        host.eval_script("close.js", "close(); check()").unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["drop plain","drop given","drop nested"]"#)
+        );
+    }
+
+    /// Children too deep or too many to read are an error, not a hang, with
+    /// a function among them as without: an array holding itself twice
+    /// doubles at each level.
+    #[test]
+    fn dynamic_children_in_an_array_holding_itself_are_an_error() {
+        let host = Host::new().unwrap();
+        let error = host
+            .eval_source(
+                r#"
+                import { mount } from "nsh";
+                import { element, insert } from "nsh:rt";
+                mount(() => {
+                    const v = element("view");
+                    const children = [() => null];
+                    children.push(children, children);
+                    insert(v, children);
+                    return v;
+                });
+                "#,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nested too deeply"), "{error}");
     }
 
     /// `contentStyle` moves a scroll view's children into a view

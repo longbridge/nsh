@@ -11,16 +11,19 @@
 //! Lifetimes: a signal lives as long as its JS object (the object's GC mark
 //! reports the value, so cycles through it are collected); memos and
 //! effects belong to the owner they were made under and are disposed with
-//! it; a memo's object keeps reading its last value after that. Nothing
-//! here holds a Rust reference across a call into JS (which may re-enter)
-//! or across freeing a JS value (which may finalize a signal or memo object,
-//! whose finalizer updates the graph): the graph is reached through the
-//! context's opaque pointer, every access is short, and values leave their
-//! node before they are freed.
+//! it; a memo's object keeps reading its last value after that. A memo a hot
+//! update parked ([`crate::hot::park_on_rerun`]) lives as long as its object,
+//! as a signal does. Nothing here holds a Rust reference across a call into
+//! JS (which may re-enter) or across freeing a JS value (which may finalize a
+//! signal or memo object, whose finalizer updates the graph): the graph is
+//! reached through the context's opaque pointer, every access is short, and
+//! values leave their node before they are freed.
 
 use std::{
+    cell::Cell,
     ffi::{CStr, c_int, c_void},
     ptr,
+    rc::Rc,
 };
 
 #[cfg(test)]
@@ -346,16 +349,28 @@ fn take_exception(cx: *mut JsContext) {
     keep_error(cx, exception);
 }
 
-/// Keeps `exception` (owned) as the round's error, unless one is kept.
+/// Keeps `exception` (owned) as the round's error, unless one is kept. An
+/// interrupt replaces an app's error: it ends the round.
 fn keep_error(cx: *mut JsContext, exception: JsValue) {
     // SAFETY: no other reference to the graph is live here.
     let g = unsafe { graph(cx) };
-    if g.data.error.is_none() {
-        g.data.error = Some(exception);
-    } else {
+    let dropped = match g.data.error {
+        Some(kept) if is_interrupt(kept) || !is_interrupt(exception) => Some(exception),
+        _ => g.data.error.replace(exception),
+    };
+    if let Some(dropped) = dropped {
         // SAFETY: ours.
-        unsafe { qjs::JS_FreeValue(cx, exception) };
+        unsafe { qjs::JS_FreeValue(cx, dropped) };
     }
+}
+
+/// Whether `exception` (borrowed) is the runtime stopping the script (over
+/// its budget, or its engine closing). `catch` never sees one, so an error
+/// boundary does not either: its fallback would run in the call being
+/// stopped, and show an app that closes as one that crashed.
+fn is_interrupt(exception: JsValue) -> bool {
+    // SAFETY: a flag check of a live value.
+    unsafe { qjs::JS_IsUncatchableError(exception) }
 }
 
 /// Error boundary `boundary` (its signal, owned) caught `exception`
@@ -422,13 +437,22 @@ pub(crate) fn live_owner(cx: *mut JsContext, (owner, generation): (u32, u32)) ->
 
 /// Hands the pending exception to the error boundary of owner `owner`
 /// (from [`owner_handle`]): whether one caught it (else it stays pending).
-/// A listener's failure goes there, as one of a computation does.
+/// A listener's failure goes there, as one of a computation does; an
+/// interrupt ([`is_interrupt`]) stays pending.
 pub(crate) fn catch_pending(cx: *mut JsContext, owner: (u32, u32)) -> bool {
     let Some(boundary) = boundary_of(cx, owner) else {
         return false;
     };
     // SAFETY: an exception is pending.
     let exception = unsafe { qjs::JS_GetException(cx) };
+    if is_interrupt(exception) {
+        // SAFETY: the boundary is ours; the throw takes the exception back.
+        unsafe {
+            qjs::JS_FreeValue(cx, boundary);
+            qjs::JS_Throw(cx, exception);
+        }
+        return false;
+    }
     catch(cx, boundary, exception);
     let r = finish(cx, UNDEFINED);
     // SAFETY: inline tag check; what the delivery threw stays pending.
@@ -438,9 +462,14 @@ pub(crate) fn catch_pending(cx: *mut JsContext, owner: (u32, u32)) -> bool {
 /// Hands the pending exception of the computation `owner` (from
 /// [`owner_handle`]) runs to the error boundary above it, or keeps it as the
 /// round's error, as a computation that fails does, for one that goes on.
+/// An interrupt ([`is_interrupt`]) is always the round's.
 pub(crate) fn fail_running(cx: *mut JsContext, owner: (u32, u32)) {
     // SAFETY: an exception is pending.
     let exception = unsafe { qjs::JS_GetException(cx) };
+    if is_interrupt(exception) {
+        keep_error(cx, exception);
+        return;
+    }
     match boundary_of(cx, owner) {
         Some(boundary) => catch(cx, boundary, exception),
         None => keep_error(cx, exception),
@@ -625,7 +654,7 @@ unsafe extern "C" fn gc_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs::J
     // a cycle through the object would free it under the graph.
     if g.live(id, generation, GENERATION_MASK) && g.held_by_handle(id) {
         unsafe { qjs::JS_MarkValue(rt, *g.value(id), mark) };
-        if let Some(f) = g.custom_equals(id) {
+        for f in [g.custom_equals(id), g.func(id)].into_iter().flatten() {
             unsafe { qjs::JS_MarkValue(rt, *f, mark) };
         }
     }
@@ -727,6 +756,7 @@ unsafe extern "C" fn create_memo(
     let id = r::memo(Js::new(cx), func, value, equals, true);
     let class = unsafe { graph(cx) }.data.classes.memo;
     let obj = object(cx, class, id);
+    park_on_rerun(cx, obj, None);
     finish(cx, obj)
 }
 
@@ -1414,21 +1444,61 @@ pub(crate) unsafe extern "C" fn effect(
     unsafe {
         let run = qjs::JS_NewCFunctionData(cx, Some(effect_run), 0, 0, 1, data.as_mut_ptr());
         let mut args = [run];
-        let r = if has_owner(cx) || !crate::hot::running(cx) {
-            create_user_effect(cx, UNDEFINED, 1, args.as_mut_ptr())
-        } else {
-            // Made by a module's top-level code, with no owner: it would
-            // outlive the module's next hot run. A root of its own goes
-            // when the module runs again.
+        let r = if at_top_level(cx) {
+            // It would outlive the module's next hot run. A root of its own
+            // goes when the module runs again.
             let (root, r) = with_root(cx, || {
                 create_user_effect(cx, UNDEFINED, 1, args.as_mut_ptr())
             });
             undo_on_rerun(cx, root);
             r
+        } else {
+            create_user_effect(cx, UNDEFINED, 1, args.as_mut_ptr())
         };
         qjs::JS_FreeValue(cx, run);
         r
     }
+}
+
+/// Whether a module's top-level code runs now, in a development bundle:
+/// what it makes has no owner to go with.
+pub(crate) fn at_top_level(cx: *mut JsContext) -> bool {
+    !has_owner(cx) && crate::hot::running(cx)
+}
+
+/// Memo object `memo` (borrowed) was just made: at a module's top level, it
+/// is parked once the module ran again and nothing follows it
+/// ([`crate::hot::park_on_rerun`]), and root `loads` disposed.
+pub(crate) fn park_on_rerun(cx: *mut JsContext, memo: JsValue, loads: Option<Rc<Cell<u32>>>) {
+    if !at_top_level(cx) {
+        return;
+    }
+    // SAFETY: short borrows.
+    let class = unsafe { graph(cx) }.data.classes.memo;
+    if let Some(id) = unsafe { node_of(cx, memo, class) } {
+        let generation = unsafe { graph(cx) }.generation(id);
+        let memo = crate::hot::Memo {
+            id,
+            generation,
+            loads,
+        };
+        crate::hot::park_on_rerun(cx, memo);
+    }
+}
+
+/// Parks `memo` if nothing follows it ([`r::park`]); whether it did.
+pub(crate) fn park(cx: *mut JsContext, memo: &crate::hot::Memo) -> bool {
+    let parked = is_live(cx, memo) && r::park(Js::new(cx), memo.id);
+    if parked && let Some(root) = &memo.loads {
+        dispose_owner(cx, root.get());
+    }
+    parked
+}
+
+/// Whether `memo` still names its node.
+pub(crate) fn is_live(cx: *mut JsContext, memo: &crate::hot::Memo) -> bool {
+    // SAFETY: a short borrow.
+    unsafe { graph(cx) }.live(memo.id, memo.generation, u32::MAX)
 }
 
 /// Disposes root `root` when the module running now runs again.

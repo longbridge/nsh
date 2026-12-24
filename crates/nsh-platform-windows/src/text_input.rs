@@ -2100,14 +2100,32 @@ fn indicator_thumb(
 /// The distance between lines of several lines in `style`, as the core
 /// measures the field ([`crate::text::DWriteTextEngine`]): its line height,
 /// else its font's natural one.
-fn line_pitch(style: &nsh_core::ResolvedTextStyle) -> f32 {
-    thread_local! {
-        static ENGINE: crate::text::DWriteTextEngine = crate::text::DWriteTextEngine::default();
-    }
+pub(crate) fn line_pitch(style: &nsh_core::ResolvedTextStyle) -> f32 {
     if style.line_height.0 > 0.0 {
         return style.line_height.0;
     }
-    ENGINE.with(|e| e.natural_line_height(style))
+    LINE_ENGINE.with_borrow_mut(|engine| {
+        engine
+            .get_or_insert_with(Default::default)
+            .natural_line_height(style)
+    })
+}
+
+thread_local! {
+    /// The engine [`line_pitch`] measures fonts with, kept from its first use.
+    static LINE_ENGINE: RefCell<Option<crate::text::DWriteTextEngine>> =
+        const { RefCell::new(None) };
+}
+
+/// Drops the engine, with its DirectWrite fonts, this UI thread measures
+/// lines with.
+pub(crate) fn clear_thread_cache() {
+    let _ = LINE_ENGINE.try_with(|engine| engine.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn is_cached() -> bool {
+    LINE_ENGINE.with_borrow(Option::is_some)
 }
 
 fn scroll_flags(config: &InputConfig) -> u32 {
@@ -2267,6 +2285,62 @@ pub(crate) fn with_accessible_layout<R>(
         input.origin.get(),
         input.scale.get(),
     ))
+}
+
+/// Scrolls a plain input's native layout for UI Automation. Returns `true`
+/// from `scroll` when the scroll position actually changed so the view
+/// redraws and reports the new scroll offset and caret position.
+/// Secure fields and editor keyboard sinks are left untouched.
+pub(crate) fn scroll_accessible(
+    view: &NshView,
+    scroll: impl FnOnce(&Editor, Bounds<Points>, (i32, i32), f32, bool) -> bool,
+) {
+    let Some(input) = input_of(view) else {
+        return;
+    };
+    let multiline = {
+        let Ok(config) = input.config.try_borrow() else {
+            return;
+        };
+        if config.secure {
+            return;
+        }
+        config.multiline
+    };
+    {
+        let Some(state) = view.try_state() else {
+            return;
+        };
+        if crate::access::is_editor_sink(&state) {
+            return;
+        }
+    }
+    let moved = {
+        let Ok(editor) = input.editor.try_borrow() else {
+            return;
+        };
+        let Some(editor) = editor.as_ref() else {
+            return;
+        };
+        let content = content_rect(view, &input);
+        scroll(
+            editor,
+            content,
+            input.origin.get(),
+            input.scale.get(),
+            multiline,
+        )
+    };
+    if moved {
+        input.with_editor(Editor::mark_visual_dirty);
+        view.changed();
+        input.report_scroll();
+        if input.focused.get()
+            && let Some(surface) = surface_of(view)
+        {
+            report_caret(&surface, view, &input);
+        }
+    }
 }
 
 /// Cached UTF-16 text and clamped selection for UI Automation's Text and
@@ -2647,6 +2721,7 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
     if old.as_ref() == view {
         if let Some(view) = view {
             crate::native::take_keyboard(surface, crate::app_window::window_of(surface, view));
+            crate::access::keyboard_focus_kept(surface, view);
         }
         return;
     }
@@ -4082,6 +4157,21 @@ pub(crate) fn focus(view: &NshView) {
     }
 }
 
+/// `Command::FocusInPlace`: `focus()`, its text left scrolled as it was
+/// ([`pointer`]): the press the focus is for lands on what shows.
+pub(crate) fn focus_in_place(view: &NshView) {
+    let Some(input) = input_of(view) else {
+        return;
+    };
+    let mut scroll = windows::Win32::Foundation::POINT::default();
+    input.send(EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
+    focus(view);
+    input.send(EM_SETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
+    if let Some(surface) = surface_of(view) {
+        report_caret(&surface, view, &input);
+    }
+}
+
 /// Focuses `view` without a press (`focus()`, `autoFocus`): with
 /// `selectTextOnFocus`, its whole text selected as the focus arrives. A
 /// press's own handling decides after it ([`pointer`]); Tab selects all
@@ -4156,6 +4246,43 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
         process(&surface, view, &input);
     }
     view.changed();
+}
+
+/// `Command::SetSelectionAt`: the caret where a click at `at` (the view's
+/// coordinates) puts it. Nothing while the input is not edited, nor over
+/// the text its focus just selected (`selectTextOnFocus`), as a click's.
+pub(crate) fn place_caret(view: &NshView, at: Point<Points>) {
+    let Some(surface) = surface_of(view) else {
+        return;
+    };
+    let Some(input) = input_of(view) else {
+        return;
+    };
+    if focused(&surface).as_ref() != Some(view) {
+        return;
+    }
+    let (start, end) = input.selection();
+    if input.config.borrow().select_text_on_focus
+        && start == 0
+        && end > 0
+        && end as usize == input.units().len()
+    {
+        return;
+    }
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        let click = ItemPointer {
+            kind,
+            x: at.x.0,
+            y: at.y.0,
+            clicks: 1,
+            modifiers: Modifiers::default(),
+            button: 0,
+            pointer: 1,
+            touch: false,
+            pen: false,
+        };
+        pointer(&surface, view, &click);
+    }
 }
 
 /// Characters typed (`WM_CHAR`, the script's `type`). Control characters
@@ -6022,6 +6149,67 @@ mod tests {
         assert_eq!(at.0, at.1);
         assert_eq!(y, 20, "the caret is not on the second line");
         assert_eq!(pressed((120.0, 140.0)), (at, y));
+    }
+
+    /// A press passed on to a field puts the caret where it lands, on the
+    /// line pressed. Not while the field is not focused, nor over the text
+    /// its focus selected.
+    #[test]
+    fn a_press_passed_on_places_the_caret() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (300.0, 60.0));
+        value(&view, "12345\n12345\n12345", 1);
+        // Between the third and the fourth character of the second line.
+        let at = 6 + 3;
+        let target = {
+            let e = editor(&input);
+            let client = input.client();
+            let p = e.position(at);
+            assert_eq!(p.y - client.top, 20);
+            Point::new(
+                Points((p.x - client.left) as f32 + 1.0),
+                Points((p.y - client.top) as f32 + 10.0),
+            )
+        };
+        let before = input.selection();
+        place_caret(&view, target);
+        assert_eq!(input.selection(), before, "placed without the focus");
+
+        focus_in_place(&view);
+        assert_eq!(focused(&surface).as_ref(), Some(&view));
+        place_caret(&view, target);
+        assert_eq!(input.selection(), (at, at));
+        assert!(!input.dragging.get(), "the press was not released");
+
+        blur(&view);
+        input.config.borrow_mut().select_text_on_focus = true;
+        focus_in_place(&view);
+        let all = (0, input.units().len() as u32);
+        assert_eq!(input.selection(), all);
+        place_caret(&view, target);
+        assert_eq!(input.selection(), all, "the text stays selected");
+        set_selection(&view, 0, 0);
+        place_caret(&view, target);
+        assert_eq!(input.selection(), (at, at));
+        destroyed(&surface);
+    }
+
+    /// The focus of a press passed on leaves the text scrolled as it was,
+    /// so the press lands on what the user saw.
+    #[test]
+    fn a_focus_in_place_leaves_the_text_where_it_is() {
+        let surface = Surface::new(Default::default());
+        let (view, input) = multiline(&surface, 20.0, (300.0, 20.0));
+        value(&view, "1\n2\n3\n4", 1);
+        input.send(EM_SETSEL, 6, 6);
+        let mut top = windows::Win32::Foundation::POINT::default();
+        input.send(EM_SETSCROLLPOS, 0, &mut top as *mut _ as isize);
+        assert_eq!(scrolled(&input), 0);
+        focus_in_place(&view);
+        assert_eq!(scrolled(&input), 0);
+        place_caret(&view, Point::new(Points(100.0), Points(10.0)));
+        assert_eq!(input.selection(), (1, 1));
+        destroyed(&surface);
     }
 
     /// End goes to the end of the caret's line as it shows, and Ctrl+End
@@ -8105,6 +8293,12 @@ mod tests {
 
     #[test]
     fn richedit_body_and_typed_text_follow_input_locale() {
+        if run_in_own_process(
+            "NSH_INPUT_LOCALE_UNDO_ALONE",
+            "text_input::tests::richedit_body_and_typed_text_follow_input_locale",
+        ) {
+            return;
+        }
         use windows::Win32::UI::Controls::RichEdit::{
             CHARFORMAT2W, EM_GETCHARFORMAT, SCF_DEFAULT, SCF_SELECTION,
         };
@@ -8771,6 +8965,12 @@ mod tests {
 
     #[test]
     fn non_empty_field_select_all_and_drag_keep_trailing_mark_out() {
+        if run_in_own_process(
+            "NSH_SELECT_ALL_UNDO_ALONE",
+            "text_input::tests::non_empty_field_select_all_and_drag_keep_trailing_mark_out",
+        ) {
+            return;
+        }
         let key_event = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
             vk,
             down: true,
@@ -9655,6 +9855,12 @@ mod tests {
     /// composition, and password inputs copy and cut nothing.
     #[test]
     fn copy_cut_and_ctrl_shift_c_are_safe_without_richedit_ole() {
+        if run_in_own_process(
+            "NSH_COPY_CUT_UNDO_ALONE",
+            "text_input::tests::copy_cut_and_ctrl_shift_c_are_safe_without_richedit_ole",
+        ) {
+            return;
+        }
         use nsh_core::desktop::MenuRole;
 
         use crate::chrome::LocalItem;

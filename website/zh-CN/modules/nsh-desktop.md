@@ -444,7 +444,7 @@ const Application: {
 | `on("openText", listener)` | `next_open_text()` | 其他应用把文本分享给了它（[分享的文本](#分享的文本)）。 |
 | `on("quit", listener)` | `on_app_quit(f)` | 应用正在退出：运行它的清理（[退出](#退出)）。 |
 | `on("quitRequest", listener)` | `on_quit_request(f)` | 用户要求退出；监听期间由应用决定何时退出（[退出](#退出)）。 |
-| `on("reopen", listener)` | `on_reopen(f)` | 系统要求应用显示自己：macOS 的 Dock/访达重新打开，或 Windows/Linux 上的再次启动。应用自己打开或聚焦想要的窗口；不会隐式显示任何窗口。 |
+| `on("reopen", listener)` | `on_reopen(f)` | 系统要求应用显示自己：macOS 的 Dock/访达重新打开，Windows/Linux 上的再次启动，或 Linux 上点击通知。应用自己打开或聚焦想要的窗口；不会隐式显示任何窗口。 |
 | `on("lastWindowClosed", listener)` | `on_last_window_closed(f)` | 应用最后一个窗口关闭，在它自己的关闭流程之后。Rust listener 同步运行、在模式生效之前；JS listener 异步投递、在决定之后运行。要在没有窗口时继续运行的应用，在启动时设置 `quitMode: "explicit"`。 |
 | `setQuitMode(quitMode)` | `set_quit_mode(QuitMode)` | 最后一个窗口关闭时何时退出：`"platform"`（macOS 留下；Windows 和 Linux 退出）、`"lastWindowClosed"`（所有平台都退出）、`"explicit"`（由应用决定）（[退出](#退出)）。 |
 
@@ -474,7 +474,7 @@ async function changeLanguage(language: string) {
 `application.quitMode` 保存启动时的同一个模式。`Application.on("lastWindowClosed")` 在最后一个窗口
 关闭后收到通知。Rust listener 在退出模式生效前同步运行；JS listener 在后续提交中、决定之后运行。
 
-macOS 的 Dock/访达重新打开，或 Windows/Linux 上的再次启动，会交给 `Application.on("reopen")`（Rust：
+macOS 的 Dock/访达重新打开，Windows/Linux 上的再次启动，或 Linux 上点击通知，会交给 `Application.on("reopen")`（Rust：
 `on_reopen`）：应用自己打开或聚焦想要的窗口。NSH 不会自己显示窗口。
 
 没有监听 `quitRequest` 时，应用菜单的 `{ role: "quit" }`

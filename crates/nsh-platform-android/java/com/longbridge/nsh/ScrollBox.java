@@ -137,6 +137,8 @@ final class ScrollBox extends FrameLayout implements Node {
     String hostKey;
     /** It was deleted, or its app stopped. */
     boolean unmounted;
+    /** Deleted, and only its removal animation still shows it: touches go to the views below. */
+    boolean retired;
     /** Hear every offset and content size change. */
     final java.util.List<NshScrollListener> hostListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     /** A transparent navigation header following this scroll view (`headerBackgroundOnScroll`). */
@@ -2240,6 +2242,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
+        if (retired) return false;
         int action = e.getActionMasked();
         // Where its clip path cuts it away, the touch goes to the views below.
         if (action == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) return false;

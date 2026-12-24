@@ -2841,6 +2841,8 @@ fn a_shared_element_replaced_at_the_same_zoomed_frame_does_not_move() {
         ],
     );
 
+    // Once it got there: on its way it goes on (`shared_motion.rs`).
+    c.settle_shared(30);
     let batch = replace_shared(&mut c, 30, 2, 32, 2, &target, "direct");
     assert_frames_close(&frames_of(&batch, 32), &[rect(20.0, 30.0, 40.0, 40.0)]);
     assert!(

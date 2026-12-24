@@ -25,9 +25,10 @@ use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGImage, CGMutablePath};
 use objc2_foundation::{NSArray, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAShapeLayer, CATransaction,
-    CATransform3D, kCACornerCurveCircular, kCACornerCurveContinuous, kCAFillRuleEvenOdd,
-    kCAFilterLinear, kCAFilterNearest, kCAGravityResize, kCALineCapRound,
+    CAAnimation, CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAShapeLayer,
+    CASpringAnimation, CATransaction, CATransform3D, kCACornerCurveCircular,
+    kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAFilterLinear, kCAFilterNearest,
+    kCAGravityResize, kCALineCapRound,
 };
 use objc2_ui_kit::{UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing};
 
@@ -532,6 +533,17 @@ impl Decor {
             // UIKit's frame animations add an offset to the model value;
             // these run from one value to the other.
             a.setAdditive(false);
+            // The view keeps its speed as UIKit's spring interrupts another,
+            // which still adds to it; these replace theirs, so they take the
+            // speed over. Not one with a begin time: they stood still through
+            // its delay, or it joins the keyboard's motion under way
+            // (`KeyboardMotion::aligned`), where a speed would count from
+            // back when that began.
+            if let Some(spring) = a.downcast_ref::<CASpringAnimation>()
+                && spring.beginTime() == 0.0
+            {
+                spring.setInitialVelocity(crate::spring::carried(&l, key, &from, &to));
+            }
             a.setRemovedOnCompletion(true);
             l.addAnimation_forKey(&a, Some(key));
         }
@@ -1127,18 +1139,54 @@ fn shown(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
     crate::interaction::value(presented.as_deref().unwrap_or(layer), key)
 }
 
-/// The animation UIKit just gave `layer`'s frame (the last one added): its
-/// timing is what the layers drawn at the view's size move with.
+/// The animation UIKit just gave `layer`'s frame: its timing is what the
+/// layers drawn at the view's size move with. An interrupted one runs on
+/// beside it, and UIKit lists the newer one first, so they are told apart by
+/// when they were added ([`dated_back`]) or else begin: one just added has no
+/// begin time until it is committed.
 fn frame_animation(layer: &CALayer) -> Option<Retained<CABasicAnimation>> {
+    let since = |a: &CABasicAnimation| {
+        // SAFETY: an animation answers `nil` for a key it does not know.
+        let added: Option<Retained<AnyObject>> = unsafe { msg_send![a, valueForKey: added_key()] };
+        let added = added.and_then(|v| v.downcast::<NSNumber>().ok());
+        match (added, a.beginTime()) {
+            (Some(added), _) => added.as_f64(),
+            (None, 0.0) => f64::INFINITY,
+            (None, begin) => begin,
+        }
+    };
     let keys = layer.animationKeys()?.to_vec();
-    keys.iter().rev().find_map(|key| {
+    let frames = keys.iter().filter_map(|key| {
         if !(key.hasPrefix(ns_string!("bounds")) || key.hasPrefix(ns_string!("position"))) {
             return None;
         }
         // SAFETY: a plain getter.
         let a = unsafe { layer.animationForKey(key) }?;
         a.downcast::<CABasicAnimation>().ok()
+    });
+    frames.reduce(|newest, a| {
+        if since(&a) > since(&newest) {
+            a
+        } else {
+            newest
+        }
     })
+}
+
+/// Lets `animation`, added to a layer at `now`, begin at `begin` before that
+/// (both in the layer's time), and still count as the newest of its frame's.
+pub(crate) fn dated_back(animation: &CAAnimation, begin: f64, now: f64) {
+    animation.setBeginTime(begin);
+    let now = NSNumber::new_f64(now);
+    // SAFETY: Core Animation keeps a value of any key with an animation.
+    unsafe {
+        let _: () = msg_send![animation, setValue: &*now, forKey: added_key()];
+    }
+}
+
+/// The key [`dated_back`] notes the time under.
+fn added_key() -> &'static NSString {
+    ns_string!("nshAdded")
 }
 
 /// `p ↦ k·p + at`, a scale of the children of a shared element's move
@@ -1506,7 +1554,7 @@ mod tests {
     use nsh_core::{BoxShadow, Effects, Style, StyleValue};
     use nsh_platform_apple::canvas_image::bitmap_context;
     use objc2_core_graphics::{CGBitmapContextGetData, CGPath};
-    use objc2_quartz_core::CASpringAnimation;
+    use objc2_quartz_core::CACurrentMediaTime;
 
     use super::*;
 
@@ -1800,6 +1848,44 @@ mod tests {
         }
     }
 
+    /// The newest animation of a frame, whatever the order and the begin
+    /// times: one that joins the keyboard's motion begins before the one it
+    /// interrupts.
+    #[test]
+    fn the_newest_frame_animation_is_the_one_added_last() {
+        let layer = CALayer::new();
+        let add = |key: &NSString, damping: f64, date: &dyn Fn(&CASpringAnimation)| {
+            let a = CASpringAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
+            a.setDamping(damping);
+            a.setDuration(100.0);
+            date(&a);
+            layer.addAnimation_forKey(&a, Some(key));
+        };
+        let newest = || {
+            let a = frame_animation(&layer).expect("an animation");
+            a.downcast::<CASpringAnimation>()
+                .expect("a spring")
+                .damping()
+        };
+        let now = CACurrentMediaTime();
+        CATransaction::begin();
+        add(ns_string!("bounds.size-2"), 2.0, &|a| {
+            a.setBeginTime(now - 0.1)
+        });
+        add(ns_string!("bounds.size"), 1.0, &|a| {
+            a.setBeginTime(now - 0.4)
+        });
+        assert_eq!(newest(), 2.0);
+        add(ns_string!("bounds.size-3"), 3.0, &|a| {
+            dated_back(a, now - 0.6, now)
+        });
+        add(ns_string!("position"), 1.0, &|a| a.setBeginTime(now - 0.4));
+        assert_eq!(newest(), 3.0);
+        add(ns_string!("bounds.size-4"), 4.0, &|_| {});
+        assert_eq!(newest(), 4.0);
+        CATransaction::commit();
+    }
+
     /// Once a layout animation resized a view (UIKit's spring on its own
     /// layer's frame), what is drawn at its size moves with it: the box
     /// shadow and its mask start from the old size on that spring. They
@@ -1875,6 +1961,47 @@ mod tests {
             };
             assert_eq!(size_of(&from, key), old, "{key} starts at the old size");
             assert_eq!(size_of(&to, key), new, "{key} ends at the new size");
+            assert_eq!(a.initialVelocity(), 0.0, "{key} starts from rest");
+            // As if it had been under way for a while, on a spring so soft
+            // that a busy machine still finds it moving.
+            // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+            let a: Retained<CASpringAnimation> = unsafe { msg_send![&*a, copy] };
+            a.setStiffness(5.0);
+            a.setDamping(4.4);
+            a.setDuration(5.0);
+            a.setBeginTime(CACurrentMediaTime() - 0.4);
+            layer.addAnimation_forKey(&a, Some(key));
+        }
+
+        // Sent back midway, the view goes on at its speed (UIKit's springs
+        // add up), and what is drawn at its size with it.
+        view.setBounds(CGRect::new(CGPoint::ZERO, old));
+        view.layer()
+            .addAnimation_forKey(&spring, Some(ns_string!("bounds.size-2")));
+        // The interrupted one runs on, listed after the new one as UIKit's.
+        // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+        let under_way: Retained<CASpringAnimation> = unsafe { msg_send![&*spring, copy] };
+        under_way.setBeginTime(CACurrentMediaTime() - 0.4);
+        under_way.setDuration(5.0);
+        view.layer()
+            .removeAnimationForKey(ns_string!("bounds.size"));
+        view.layer()
+            .addAnimation_forKey(&under_way, Some(ns_string!("bounds.size")));
+        decor.apply_along(&view, Kind::View, &style, Color::TRANSPARENT, mtm);
+        for (layer, key) in [
+            (&*shadow, ns_string!("shadowPath")),
+            (&*shadow, ns_string!("bounds")),
+            (&*mask, ns_string!("path")),
+        ] {
+            // SAFETY: a plain getter.
+            let a = unsafe { layer.animationForKey(key) }
+                .and_then(|a| a.downcast::<CASpringAnimation>().ok())
+                .unwrap_or_else(|| panic!("{key} moves back on the view's spring"));
+            let v = a.initialVelocity();
+            assert!(
+                (-10.0..-0.05).contains(&v),
+                "{key} goes on where it went: {v}"
+            );
         }
     }
 

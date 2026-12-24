@@ -34,8 +34,9 @@ dismiss a lock screen that takes no credential; one with a PIN, pattern or passw
 stops at once and says so, `nsh run` warns). For a Rust app, `nsh`
 builds the app's `libnsh.so` with your crate, installs the APK and starts it; a change to the crate's Rust code builds
 and installs it again. For a TSX app, it installs a development host APK (rebuilt only when the runtime changes) and
-forwards the dev server's port with `adb reverse`, so it works over USB without a shared network; the app updates as
-you save, with logs in the terminal. The host is installed under the app's package (its `nsh.json` `id`), with its
+forwards the dev server's port with `adb reverse`, so it works over USB without a shared network. Host-process
+runtimes such as `apksim` (`droidsim`, connected via `adbd`) share `127.0.0.1` directly, so they skip the forward.
+The app updates as you save, with logs in the terminal. The host is installed under the app's package (its `nsh.json` `id`), with its
 `name` and Android `icon` in the launcher; a new name or icon rebuilds it
 ([Development hosts](./dev-server-and-debugging.md#nsh-run)).
 
@@ -521,8 +522,8 @@ meaning: links (`ACTION_VIEW`, which reach `onLink`), shares and the system's ot
 task opened again from Recents. Each intent is handed over once, so an activity recreated with it does not report it
 again. The handler runs on the UI thread, and `set_foreign_handler` panics elsewhere. There is one handler, so the
 app's crate owns it and passes presses on to the modules it uses; a later call replaces it. An app that embeds
-`NshView` passes its activity's intents to `NshView.handleNotificationIntent` in `onCreate` and `onNewIntent`, which
-hands these presses over too.
+`NshView` passes its activity's intents to `NshView.handleNotificationIntent` in `onCreate`, when `savedInstanceState`
+is `null`, and in `onNewIntent`, which hands these presses over too.
 
 ## Limits
 

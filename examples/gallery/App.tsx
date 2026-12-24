@@ -960,6 +960,7 @@ function applicationMenu() {
   if (!desktopWindows) return;
   effect(() => AppMenu.setApplicationMenu(appMenuItems()));
   Application.on("quitRequest", () => void confirmQuit());
+  Application.on("reopen", () => Window.get("main")?.focus());
   Storage.getItem(SIDEBAR_OPEN).then((open) => {
     if (open != null) sidebarOpen.set(open === "true");
   });

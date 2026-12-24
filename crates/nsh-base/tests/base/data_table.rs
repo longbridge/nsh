@@ -372,6 +372,12 @@ fn AutoFitColumns() -> impl IntoElement {
     let loaded = signal(false);
     let seen = signal(String::new());
     let table = component_ref::<nsh_base::DataTable>();
+    on_key("f7", move |_| {
+        table
+            .api::<DataTableApi>()
+            .unwrap()
+            .set_column_width("b".into(), px(130.0));
+    });
     let fit = |key| {
         let mut c = column(key);
         c.auto_fit = true;
@@ -421,6 +427,126 @@ fn auto_fit_waits_for_content_in_each_column() {
     app.wait_for("later").unwrap();
     app.press("id:read").unwrap();
     app.wait_for("Widths [180.0, 180.0, 180.0]").unwrap();
+}
+
+#[test]
+fn auto_fit_keeps_a_width_set_before_data_arrives() {
+    let mut app = start::<AutoFitColumns>();
+    app.wait_for("first").unwrap();
+    app.press_key("f7").unwrap();
+    app.press("id:read").unwrap();
+    app.wait_for("later").unwrap();
+    app.press("id:read").unwrap();
+    assert!(
+        app.shows("Widths [180.0, 130.0, 180.0]"),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+const LATE_TEXT: &str = "A long cell below the first short one in a sparse column";
+
+#[component]
+fn SparseAutoFit() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let seen = signal(String::new());
+    on_key("f5", move |_| {
+        table
+            .api::<DataTableApi>()
+            .unwrap()
+            .scroll_to_row(510, None);
+    });
+    on_key("f6", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        api.scroll_to_row(api.visible_rows().start + 1, None);
+    });
+    on_key("f7", move |_| {
+        table
+            .api::<DataTableApi>()
+            .unwrap()
+            .set_column_width("manual".into(), px(130.0));
+    });
+    on_key("f8", move |_| {
+        table
+            .api::<DataTableApi>()
+            .unwrap()
+            .scroll_to_row(720, None);
+    });
+    on_key("f9", move |_| {
+        let widths = table.api::<DataTableApi>().unwrap().column_widths();
+        let widths: Vec<_> = widths.iter().map(|w| w.0).collect();
+        seen.set(format!("Widths {widths:?}"));
+    });
+    let fit = |key| {
+        let mut c = column(key);
+        c.auto_fit = true;
+        c.width = Some(px(100.0));
+        c.min_width = Some(px(80.0));
+        c.max_width = Some(px(180.0));
+        c
+    };
+    let mut values = vec![""; 730];
+    values[520] = "x";
+    values[550..].fill(LATE_TEXT);
+    let rows = DataTableRows::new(values.len()).texts("late", &values);
+    values[520] = "";
+    let rows = rows.texts("manual", &values);
+    values[0] = "first";
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .h(px(120.0))
+                .columns(vec![fit("late"), fit("manual"), fit("early"), fit("empty")])
+                .data(rows.texts("early", values)),
+        )
+        .child(text(move || seen.get()))
+}
+
+#[test]
+fn auto_fit_finds_sparse_text_on_scroll_without_new_data() {
+    let mut app = start::<SparseAutoFit>();
+    app.wait_for("first").unwrap();
+    app.press_key("f7").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Widths [100.0, 130.0, 80.0, 100.0]").unwrap();
+    app.press_key("f8").unwrap();
+    app.wait_for(LATE_TEXT).unwrap();
+    app.press_key("f9").unwrap();
+    assert!(
+        app.shows("Widths [180.0, 130.0, 80.0, 100.0]"),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+#[test]
+fn auto_fit_waits_for_visible_text_then_measures_the_whole_sample() {
+    let mut app = start::<SparseAutoFit>();
+    app.wait_for("first").unwrap();
+    app.press_key("f7").unwrap();
+    // The short cell enters the sample well before it enters the view.
+    for _ in 0..60 {
+        app.press_key("f6").unwrap();
+    }
+    app.press_key("f9").unwrap();
+    assert!(
+        app.shows("Widths [100.0, 130.0, 80.0, 100.0]"),
+        "{:?}",
+        app.screen().texts()
+    );
+    // Only the short cell is visible. The long ones still count for the fit.
+    app.press_key("f5").unwrap();
+    for _ in 510..520 {
+        app.press_key("f6").unwrap();
+    }
+    app.wait_for("x").unwrap();
+    app.press_key("f9").unwrap();
+    assert!(
+        app.shows("Widths [180.0, 130.0, 80.0, 100.0]"),
+        "{:?}",
+        app.screen().texts()
+    );
 }
 
 /// A table whose `last` column the app hides and shows again, with buttons
@@ -494,6 +620,55 @@ fn hiding_and_showing_a_column_keeps_its_width_and_place() {
     app.press("id:read").unwrap();
     app.wait_for("Seen [120.0, 150.0, 120.0] [\"symbol\", \"last\", \"change\"]")
         .unwrap();
+}
+
+/// Columns whose keys change while the data stays: `f5` leaves the first out,
+/// `f6` swaps the two that are left.
+#[component]
+fn ColumnsChange() -> impl IntoElement {
+    let keys = signal(vec!["symbol", "last", "change"]);
+    on_key("f5", move |_| keys.set(vec!["last", "change"]));
+    on_key("f6", move |_| keys.set(vec!["change", "last"]));
+    data_table()
+        .h(px(120.0))
+        .columns(move || keys.get().into_iter().map(column).collect::<Vec<_>>())
+        .data(
+            DataTableRows::new(1)
+                .texts("symbol", ["AAPL"])
+                .texts("last", ["231.5"])
+                .texts("change", ["1.2"]),
+        )
+}
+
+#[test]
+fn native_cells_follow_their_columns_when_only_the_columns_change() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<ColumnsChange>(),
+    ));
+    // The titles and the cells from left to right.
+    let shown = |app: &Headless| {
+        let mut texts: Vec<_> = ["symbol", "last", "change", "AAPL", "231.5", "1.2"]
+            .into_iter()
+            .filter_map(|t| {
+                let at = app
+                    .screen()
+                    .layout(&format!("text:{t}"))
+                    .ok()??
+                    .bounds
+                    .origin;
+                Some(((at.y.0 as i32, at.x.0 as i32), t))
+            })
+            .collect();
+        texts.sort_unstable();
+        texts.into_iter().map(|(_, t)| t).collect::<Vec<_>>()
+    };
+    app.wait_for("AAPL").unwrap();
+    app.press_key("f5").unwrap();
+    app.settle();
+    assert_eq!(shown(&app), ["last", "change", "231.5", "1.2"]);
+    app.press_key("f6").unwrap();
+    app.settle();
+    assert_eq!(shown(&app), ["change", "last", "1.2", "231.5"]);
 }
 
 /// [`Quotes`] in a page that `id:toggle` hides with `display: none` and
@@ -1034,6 +1209,60 @@ fn copying_a_range_over_the_row_limit_keeps_every_selected_column() {
     assert!(text.ends_with("\t\t99998\nlast copied\t\t99999"));
     // There are 99,999 row separators and one newline inside a quoted cell.
     assert_eq!(text.matches('\n').count(), 100_000);
+}
+
+#[component]
+fn CopyWindow() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    for (key, row, column) in [
+        ("f5", Some(1), None),
+        ("f6", Some(2), None),
+        ("f7", Some(4), None),
+        ("f8", None, Some(2)),
+    ] {
+        on_key(key, move |_| {
+            let api = table.api::<DataTableApi>().unwrap();
+            let mut selection = DataTableSelection::default();
+            selection.row = row;
+            selection.column = column;
+            api.select(Some(selection));
+            api.copy();
+        });
+    }
+    let mut last = column("last");
+    last.fixed = nsh_base::data_table::ColumnFixed::Right;
+    let mut hidden = column("hidden");
+    hidden.hidden = true;
+    data_table()
+        .component_ref(&table)
+        .h(px(120.0))
+        .row_selectable(true)
+        .column_selectable(true)
+        .columns(vec![last, hidden, column("first")])
+        .row_count(100_001u32)
+        .data_start(2)
+        .data(
+            DataTableRows::new(2)
+                .texts("first", ["a\t\"b\"\r\nc", "d"])
+                .texts("hidden", ["skip", "skip"])
+                .numbers("last", [1.0, 2.0]),
+        )
+}
+
+#[test]
+fn copying_rows_and_columns_keeps_raw_fields_and_gaps_outside_the_window() {
+    let mut app = start::<CopyWindow>();
+    for (key, expected) in [("f5", "\t"), ("f6", "a\t\"b\"\r\nc\t1"), ("f7", "\t")] {
+        app.set_clipboard(None);
+        app.press_key(key).unwrap();
+        assert_eq!(app.screen().clipboard(), Some(expected));
+    }
+    app.press_key("f8").unwrap();
+    let screen = app.screen();
+    let copied = screen.clipboard().unwrap();
+    let tail = copied.strip_prefix("\n\na\t\"b\"\r\nc\nd").unwrap();
+    assert_eq!(tail.len(), 100_000 - 4);
+    assert!(tail.bytes().all(|b| b == b'\n'));
 }
 
 /// Cells and ranges select; column `a` is fixed to the right, so the

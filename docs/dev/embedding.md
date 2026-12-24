@@ -445,7 +445,8 @@
   `-dead_strip` the linker only warns and keeps one of them, which the other runtime then unwinds with).
   Hiding the symbols is not always enough: an image's compact unwind table encodes at most three personality routines,
   and an app that already has the Objective-C and C++ ones plus another Rust library's (`rust_eh_personality`, which
-  NSH's local copy then adds to) fails to link with "Too many personality routines for compact unwind". `--dynamic`
+  NSH's local copy then adds to) fails to link with "Too many personality routines for compact unwind". NSH uses the
+  Objective-C one too (`nsh-platform-apple/src/sound_calls.m`), so it counts even when the app has none. `--dynamic`
   builds dynamic frameworks instead (the Swift module and the runtime object linked with `swiftc -emit-library`,
   `-dead_strip`, installed at `@rpath/NativeShell.framework/NativeShell`), which the app embeds: the runtime gets an
   image, and an unwind table, of its own.
@@ -557,7 +558,8 @@ NSH draws (`src/layers.rs`).
   (`nsh_engine::support_dir()`) on the desktops, where `AppOptions::data_dir` names one app's directory instead (the
   release runners set it from `nsh.json` `dataDir`, the development hosts from `--data-dir`), `Application Support/nsh` on iOS,
   `filesDir/nsh` on Android. `AppOptions::storage`, `NshAppView.storageDirectory` and `NshView.setStorageDirectory`
-  override one app's place from the next load. `nsh_core::prelude::data_dir()` reads the same engine data
+  override one app's place from the next load. A `StorageBackend` of the host's own whose `write` returns before the
+  change is kept implements `flush` as well: TS promises wait for it. `nsh_core::prelude::data_dir()` reads the same engine data
   directory as `process.dataDir` from the reactive runtime.
 - **Native extension files.** The engine resolves `nsh_core::data_dir()` and `nsh_core::cache_dir()` before
   evaluating app code and carries them in the per-engine context. The data path agrees with
