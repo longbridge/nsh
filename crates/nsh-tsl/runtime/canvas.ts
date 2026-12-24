@@ -30,6 +30,7 @@ import {
   CV_SVG_PATH,
 } from "nsh:canvas-ops";
 import { element, prop, spread } from "nsh:rt";
+import { AnimatedNode } from "nsh:animated";
 import { Cell, renderEffect, track, write } from "nsh-reactive";
 import type {
   CanvasContextMethods,
@@ -137,12 +138,12 @@ export class CanvasGradient {
   }
 }
 
-/** A paint as recorded: a gradient's recording, a color as it is.
- * Temporary: animated values are not recorded (docs/nsh-integration.md in
- * the ts-lite repository). */
+/** A paint as recorded: a gradient's recording, a color or an animated
+ * value (interpolating colors) as it is. */
 function paint(v: CanvasPaint): unknown {
   if (v instanceof CanvasGradient) return v.recordedValue();
   if (typeof v === "string") return v;
+  if (v instanceof AnimatedNode) return v;
   return null;
 }
 
@@ -401,9 +402,6 @@ const OWN_PROPS: Record<string, number> = { children: 1, draw: 1, onLayout: 1 };
  * A view drawn with a 2D context (HTML Canvas 2D API). `draw` runs once the
  * size is known, and again when the size or the signals it reads change;
  * the platform replays what it recorded natively.
- *
- * Temporary: animated values are not recorded (docs/nsh-integration.md in
- * the ts-lite repository).
  */
 export function Canvas(props: CanvasProps): JSX.Element {
   const node = element("canvas");

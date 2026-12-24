@@ -24,6 +24,7 @@ import {
   setEnvironmentListener,
   setHostListener,
 } from "native:nsh";
+import { reduceMotion as reduceMotionNow } from "native:nsh-animated";
 // The declarations' types (the module imports this one's values back).
 import type { GpuViewProps, NativeComponentProps, NativeComponentSpec, PlatformInfo } from "nsh:decl.d.ts";
 import type {
@@ -40,6 +41,8 @@ import type {
 export * from "nsh:types";
 // `Canvas` and its context (`runtime/canvas.ts`).
 export { Canvas, CanvasGradient, CanvasRenderingContext2D, Path2D } from "nsh:canvas";
+// Animated values, `Animated`, `Easing`, motions (`runtime/animated.ts`).
+export { Animated, AnimatedNode, AnimatedValue, createAnimatedValue, createMotion, Easing, LayoutAnimation, motions } from "nsh:animated";
 
 export type Accessor<T> = () => T;
 
@@ -198,6 +201,12 @@ setEnvironmentListener((): void => {
 export const colorScheme: Accessor<"light" | "dark"> = (): "light" | "dark" => {
   environment();
   return colorSchemeName() === "dark" ? "dark" : "light";
+};
+
+/** Whether the user asked for less motion (reactive). */
+export const reduceMotion: Accessor<boolean> = (): boolean => {
+  environment();
+  return reduceMotionNow();
 };
 
 // ----- the embedding app (`host`) -----
