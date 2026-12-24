@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use super::{
     controller::{BlockItem, Rv},
-    geometry::{COMPOSITION_SIDE, DOC, InlineMap, Run, slot_id},
+    geometry::{BlockRoom, COMPOSITION_SIDE, DOC, Geometry, InlineMap, Run, UpperSpacer, slot_id},
     node_view::{DecorationViewCx, MarkView, NodeView, NodeViewCx},
     parts::{self, Part, RichEditorStyles},
     table,
@@ -683,53 +683,68 @@ struct Window {
     below: f32,
 }
 
-/// Top-level block heights plus the estimated gap between blocks. Blocks
-/// without frames use the average height of measured blocks.
-fn block_pitches(
-    geo: &super::geometry::Geometry,
-    items: &[BlockItem],
-    mounted: (usize, usize),
-) -> (Vec<f32>, f32) {
-    // Each block's frame, looked up once.
-    let frames: Vec<Option<&Bounds<Points>>> = items
+/// The room each top-level block takes, by the last layout's frames: the
+/// average of the others for a block never laid out.
+fn block_rooms(rv: &Rv, geo: &Geometry, items: &[BlockItem]) -> Vec<BlockRoom> {
+    let (start, end) = rv.mounted_window.get();
+    let mounted = items.get(start..end.min(items.len())).unwrap_or_default();
+    geo.measure_blocks(
+        mounted,
+        start == 0,
+        WINDOW_STEP,
+        nsh_core::element::pixel_ratio(),
+    );
+    // Each block's room, looked up once.
+    let rooms = geo.block_rooms.borrow();
+    let known: Vec<Option<BlockRoom>> = items
         .iter()
-        .map(|item| {
-            geo.frames
-                .get(&item.id)
-                .filter(|(parent, _)| *parent == Some(DOC))
-                .map(|(_, b)| b)
-        })
+        .map(|item| rooms.get(&item.id).copied())
         .collect();
-    // Sample gaps only between mounted neighbours. Cached frames still give
-    // heights, but their origins come from different spacer heights.
-    let pairs = mounted.0..mounted.1.saturating_sub(1);
-    let (mut sum, mut count, mut gaps, mut gap_count) = (0.0f32, 0usize, 0.0f32, 0usize);
-    for (i, frame) in frames.iter().enumerate() {
-        if let Some(b) = frame {
-            sum += b.size.height.0;
-            count += 1;
-            if pairs.contains(&i)
-                && let Some(next) = frames.get(i + 1).copied().flatten()
-            {
-                let gap = next.origin.y.0 - (b.origin.y.0 + b.size.height.0);
-                if (0.0..200.0).contains(&gap) {
-                    gaps += gap;
-                    gap_count += 1;
-                }
-            }
-        }
+    let (mut height, mut pitch, mut count) = (0.0f32, 0.0f32, 0usize);
+    for room in known.iter().flatten() {
+        height += room.height;
+        pitch += room.pitch;
+        count += 1;
     }
-    let average = if count > 0 { sum / count as f32 } else { 24.0 };
-    let gap = if gap_count > 0 {
-        gaps / gap_count as f32
-    } else {
-        0.0
+    let average = match count {
+        0 => BlockRoom::guess(24.0, 24.0),
+        n => BlockRoom::guess(height / n as f32, pitch / n as f32),
     };
-    let pitches = frames
-        .iter()
-        .map(|frame| frame.map_or(average, |b| b.size.height.0) + gap)
-        .collect();
-    (pitches, gap)
+    known
+        .into_iter()
+        .map(|room| room.unwrap_or(average))
+        .collect()
+}
+
+/// The height of the spacer above block `start`, which puts it where it is
+/// in the whole document: `top` below the document's top. The space above
+/// the block is not the spacer's to hold, it stands there already.
+fn upper_spacer(items: &[BlockItem], rooms: &[BlockRoom], start: usize, top: f32) -> f32 {
+    if start == 0 {
+        return 0.0;
+    }
+    let lead = rooms[start].lead.unwrap_or_else(|| {
+        // Never the first one mounted: as another block of its kind, whose
+        // styles are the same, and at most the space there is. The next
+        // layout tells.
+        let node = &items[start].node;
+        let alike = |same_attrs: bool| {
+            items.iter().zip(rooms).find_map(|(item, room)| {
+                room.lead.filter(|_| {
+                    item.node.ty().name() == node.ty().name()
+                        && (!same_attrs || item.node.attrs() == node.attrs())
+                })
+            })
+        };
+        let alike = alike(true).or_else(|| alike(false));
+        let before = rooms[start - 1];
+        match (alike, before.space_below()) {
+            (Some(lead), Some(space)) => lead.min(space),
+            (Some(lead), None) => lead,
+            (None, space) => space.unwrap_or(before.pitch - before.height),
+        }
+    });
+    (top - lead).max(0.0)
 }
 
 fn block_index_at(
@@ -763,11 +778,12 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
             below: 0.0,
         };
     }
-    let (pitches, inset) = {
+    let (rooms, pitches, inset, top_lead) = {
         let geo = rv.geo.borrow();
-        let (pitches, _) = block_pitches(&geo, items, rv.mounted_window.get());
+        let rooms = block_rooms(rv, &geo, items);
+        let pitches: Vec<f32> = rooms.iter().map(|room| room.pitch).collect();
         let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
-        (pitches, inset)
+        (rooms, pitches, inset, geo.top_lead.get())
     };
     let size = rv.viewport.get();
     let resizing = rv.window_resizing(size);
@@ -779,7 +795,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     let scroll_y = (rv.scroll_y.get() - inset.y).0;
     let top = scroll_y - viewport * OVERSCAN;
     let bottom = scroll_y + viewport * (1.0 + OVERSCAN);
-    let (mut y, mut start, mut end) = (0.0f32, n, n);
+    let (mut y, mut start, mut end) = (top_lead, n, n);
     for (i, &h) in pitches.iter().enumerate() {
         if start == n && y + h >= top {
             start = i;
@@ -801,7 +817,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         let (was_start, was_end) = rv.mounted_window.get();
         let (kept_start, kept_end) = (start.max(was_start), end.min(was_end));
         if kept_start < kept_end {
-            let kept_top: f32 = pitches[..kept_start].iter().sum();
+            let kept_top = top_lead + pitches[..kept_start].iter().sum::<f32>();
             let kept_bottom: f32 = kept_top + pitches[kept_start..kept_end].iter().sum::<f32>();
             if (kept_start == 0 || kept_top <= scroll_y)
                 && (kept_end == n || kept_bottom >= scroll_y + viewport)
@@ -827,7 +843,14 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     }
     let end = end.min(n);
     rv.mounted_window.set((start, end));
-    let above = pitches[..start].iter().sum();
+    let top = top_lead + pitches[..start].iter().sum::<f32>();
+    let above = upper_spacer(items, &rooms, start, top);
+    let geo = rv.geo.borrow();
+    geo.upper_spacer.set(UpperSpacer {
+        first: items[start].id,
+        asked: above,
+        ..geo.upper_spacer.get()
+    });
     let below = pitches[end..].iter().sum();
     Window {
         start,
@@ -862,14 +885,14 @@ pub(super) fn estimate_block_rect(rv: &Rv, index: usize) -> Bounds<Points> {
     let tree = rv.tree.borrow();
     let items = &tree.children[&DOC];
     let geo = rv.geo.borrow();
-    let (pitches, gap) = block_pitches(&geo, items, rv.mounted_window.get());
+    let rooms = block_rooms(rv, &geo, items);
     let inset = geo.insets.get(&DOC).copied().unwrap_or_default();
-    let y: f32 = pitches[..index].iter().sum();
+    let y = geo.top_lead.get() + rooms[..index].iter().map(|room| room.pitch).sum::<f32>();
     Bounds::new(
         Point::new(inset.x, inset.y + px(y)),
         Size::new(
             rv.document_size.get_untracked().width,
-            px(pitches[index] - gap),
+            px(rooms[index].height),
         ),
     )
 }
@@ -905,15 +928,27 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
     });
     // A spacer is there only while it stands for blocks, so a short
     // document's box has its blocks alone, as before.
+    let spacer_rv = rv.clone();
     let spacer = move |above: bool| {
         let height = move || {
             let w = window.get();
             if above { w.above } else { w.below }
         };
         let shown = computed(move || height() > 0.0);
+        let rv = spacer_rv.clone();
         dynamic(move || {
+            let rv = rv.clone();
             shown.get().then(|| {
                 view()
+                    .on_layout(move |b: &Bounds<Points>| {
+                        if above {
+                            let geo = rv.geo.borrow();
+                            geo.upper_spacer.set(UpperSpacer {
+                                laid_out: b.size.height.0,
+                                ..geo.upper_spacer.get()
+                            });
+                        }
+                    })
                     // Keep the spacer in layout without treating it as a reading anchor.
                     .invisible()
                     .flex_shrink_0()
@@ -3347,6 +3382,9 @@ impl Rv {
             return;
         }
         let was = geo.frames.insert(id, (parent, frame));
+        if parent != Some(DOC) {
+            geo.block_rooms.get_mut().remove(&id);
+        }
         drop(geo);
         if parent == Some(DOC) || was.is_some_and(|(p, _)| p == Some(DOC)) {
             self.document_frames_changed();

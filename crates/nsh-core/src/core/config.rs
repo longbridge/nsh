@@ -103,6 +103,7 @@ impl<M: TextEngine> Core<M> {
             attachments_resized: false,
             attachments_fitted: Vec::new(),
             containers: Vec::new(),
+            left_containers: 0,
             outer_asked: Vec::new(),
             edge_pinned: Vec::new(),
             sticky_views: Vec::new(),

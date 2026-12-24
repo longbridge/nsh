@@ -515,6 +515,8 @@ final class TouchTracker {
         if (v instanceof TextBox) return ((TextBox) v).pointerEvents;
         if (v instanceof ImageBox) return ((ImageBox) v).pointerEvents;
         if (v instanceof InputBox) return ((InputBox) v).pointerEvents;
+        if (v instanceof ScrollBox) return ((ScrollBox) v).retired ? 1 : 0;
+        if (v instanceof StackBox) return ((StackBox) v).retired ? 1 : 0;
         return 0;
     }
 

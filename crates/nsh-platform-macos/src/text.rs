@@ -4030,18 +4030,34 @@ pub(crate) fn register_services(app: &objc2_app_kit::NSApplication) {
 /// selection (`validRequestorForSendType:returnType:`), and the app menu
 /// holds the Services menu ([`crate::chrome`]), so AppKit can add the
 /// selection's services (Search With Google, the Services submenu) as it
-/// shows the menu. When `area` sets `contextMenu`, the app's items replace
-/// that menu entirely (none for an empty list); otherwise the system menu
-/// is shown alone. Translate is not offered: `NSTextView`'s comes from a
-/// private framework, and the public translation UI is SwiftUI's only
+/// shows the menu. When the selectable view sets `contextMenu`, the app's
+/// items replace that menu entirely (none for an empty list); otherwise the
+/// system menu is shown alone.
+///
+/// The menu is about `clicked` only: a selection made elsewhere stays, and
+/// is not what Copy, Look Up, Share…, Speech and the services take; Select
+/// All selects all of `clicked`; and no key binding of the focused view
+/// answers for them, as one does for the Edit menu.
+///
+/// Translate is not offered: `NSTextView`'s comes from a private framework,
+/// and the public translation UI is SwiftUI's only
 /// (`translationPresentation`). Returns once the menu closed.
-pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crate::view::NshView>) {
+pub(crate) fn context_menu(surface: &crate::surface::Surface, clicked: &crate::view::NshView) {
     use nsh_core::desktop::MenuRole;
     use objc2::{MainThreadMarker, MainThreadOnly, sel};
     use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
     use objc2_foundation::NSString;
 
-    let context = area.and_then(|area| area.state().props().context_menu.clone());
+    use crate::selection_menu::SelectionMenuTarget;
+
+    // The selectable view, or a text outside one: what the menu acts on,
+    // which outlives a text of the view an update replaces meanwhile.
+    let area = crate::selectable_view::area_of(clicked);
+    let context = area
+        .as_ref()
+        .and_then(|area| area.state().props().context_menu.clone());
+    let clicked = area.as_ref().unwrap_or(clicked);
+    let selected = can_copy(surface) && selected_in(surface, clicked);
     if let Some(items) = context {
         if items.is_empty() {
             return;
@@ -4058,16 +4074,19 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
         let (menu, target) = crate::chrome::popup_menu(surface, "", &items, &mut loads);
         // Role items have no target and would go to the first responder (a
         // focused field), not the selection.
+        let roles = SelectionMenuTarget::new(mtm, selected);
         for item in menu.itemArray().iter() {
             let action = item.action();
             if action == Some(sel!(copy:)) || action == Some(sel!(selectAll:)) {
-                // SAFETY: the root view answers both actions and outlives the menu.
-                unsafe { item.setTarget(Some(root.ns())) };
+                // SAFETY: the target answers both actions and outlives the menu.
+                unsafe { item.setTarget(Some(&roles)) };
             }
         }
+        menu.setAllowsContextMenuPlugIns(selected);
         NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
         drop(loads);
         crate::chrome::dispatch_popup_choice(surface, &target);
+        run_selection_role(surface, clicked, roles.chosen());
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else {
@@ -4083,8 +4102,10 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     let root = crate::input::event_root(surface);
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
+    menu.setAllowsContextMenuPlugIns(selected);
+    let roles = SelectionMenuTarget::new(mtm, selected);
     let add = |menu: &NSMenu, title: &str, action: objc2::runtime::Sel, enabled: bool| {
-        // SAFETY: a new item with a selector the root view implements.
+        // SAFETY: a new item with a selector its target implements.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -4093,12 +4114,20 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
                 &NSString::new(),
             )
         };
-        // SAFETY: the root view answers the action and outlives the menu.
-        unsafe { item.setTarget(Some(root.ns())) };
+        if action == sel!(copy:) || action == sel!(selectAll:) {
+            // SAFETY: the target answers both actions and outlives the menu.
+            unsafe { item.setTarget(Some(&roles)) };
+        } else {
+            // SAFETY: the root view answers the action and outlives the menu.
+            unsafe { item.setTarget(Some(root.ns())) };
+        }
         item.setEnabled(enabled);
         menu.addItem(&item);
     };
-    let text = selection_text(surface).filter(|t| !t.trim().is_empty());
+    let text = selected
+        .then(|| selection_text(surface))
+        .flatten()
+        .filter(|t| !t.trim().is_empty());
     // Look Up (dictionary, Wikipedia, Siri Knowledge), the same panel as
     // Force Click / Ctrl+Cmd+D.
     if let Some(text) = &text {
@@ -4112,7 +4141,7 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     }
     for (role, action, enabled) in [
         (MenuRole::Cut, sel!(cut:), false),
-        (MenuRole::Copy, sel!(copy:), can_copy(surface)),
+        (MenuRole::Copy, sel!(copy:), selected),
         (MenuRole::Paste, sel!(paste:), false),
         (MenuRole::SelectAll, sel!(selectAll:), true),
     ] {
@@ -4156,6 +4185,47 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     menu.addItem(&holder);
     // Returns once the menu closed.
     NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
+    run_selection_role(surface, clicked, roles.chosen());
+}
+
+/// Does what was chosen in the menu of a secondary click on `target`, a
+/// selectable view or a text outside one, unless it went while the menu was
+/// open.
+fn run_selection_role(
+    surface: &crate::surface::Surface,
+    target: &crate::view::NshView,
+    role: Option<nsh_core::desktop::MenuRole>,
+) {
+    use nsh_core::desktop::MenuRole;
+    if target.try_state().is_none() || !target.in_window() {
+        return;
+    }
+    match role {
+        Some(MenuRole::Copy) if selected_in(surface, target) => {
+            copy(surface);
+        }
+        Some(MenuRole::SelectAll) if crate::selectable_view::is_area(target) => {
+            surface.selection.area.select_in(surface, target);
+        }
+        Some(MenuRole::SelectAll) => {
+            if surface.selection.get().as_ref() != Some(target) {
+                clear(surface);
+                surface.selection.set(Some(target));
+            }
+            select_all(surface);
+        }
+        _ => {}
+    }
+}
+
+/// Whether the surface's selection is that of `target`, a selectable view
+/// or a text outside one.
+fn selected_in(surface: &crate::surface::Surface, target: &crate::view::NshView) -> bool {
+    if crate::selectable_view::is_area(target) {
+        surface.selection.area.is(target)
+    } else {
+        surface.selection.get().as_ref() == Some(target)
+    }
 }
 
 /// The titles of the selection menu's items `MenuCommands` lacks, in the

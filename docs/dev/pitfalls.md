@@ -128,6 +128,21 @@ Things that were found the hard way. Read the section of the area you change bef
   and min sizes 0 (an unset or `auto` `minWidth` / `minHeight` is 0). Taffy's `auto` minimum is CSS's automatic minimum size (the
   min-content size); text has no cheap min-content and reports its natural width, so `flex: 1` text in a row could not shrink and
   overflowed instead of wrapping. Yoga has no automatic minimum.
+- **A container sized by its content works out its width first, then lays its items out at it** (`layout_tree::compute_flex_layout`), when
+  an item reads that width: a percentage in its size, limits, padding or margins, and in a row its `flexBasis` or the gap. In one pass
+  Taffy measures the height while the width is unknown, with the percentages as nothing or the content's own, and the items paint past
+  the container (`a_box_sized_by_its_content_holds_what_percentages_add`). Items that read nothing take the one pass as before,
+  and so does an image inside a box whose own width is still being worked out: its smaller height would come back as a smaller width
+  (`an_image_with_a_percentage_keeps_the_boxes_around_it`). An item of a row that has its height from its `aspectRatio` waits like an
+  image (`a_ratio_with_a_percentage_keeps_the_boxes_around_it`).
+  Such boxes nest (a thread of replies, each `maxWidth: "90%"`), and each lays out what is in it at a width of its own, so the layouts
+  would multiply with the depth (`nested_boxes_with_percentages_do_not_multiply_layouts`). Where more than `WIDTHS_IN` (3) of them are
+  inside each other, all of them take the one pass, and can be too short as above. Doing it for the innermost or the outermost three of
+  a deeper nest is no limit: their sizes then differ with the space, and the boxes around or in them are laid out again for each.
+  The boxes in a box are counted in its tree and the ones around it on the way down (`View::nest`), which is part of the cache's key.
+  Both stop at a box of a fixed size, as a change in there does not clear the caches above it
+  (`boxes_in_a_fixed_box_do_not_count_as_nested`), but not at `flex: 1`: that is a relayout boundary only in a parent of a definite
+  size.
 - **`MountItem::Insert` positions by sibling (`before`), not by index**: platforms insert their own subviews into containers
   (`UIRefreshControl` at the bottom, scroll indicators), which would shift indices.
 - **Platforms clamp scroll offsets to the content**: UIKit clamps `contentOffset` when `contentSize` shrinks, Android's
@@ -623,6 +638,10 @@ Things that were found the hard way. Read the section of the area you change bef
   content changes come from the views' common ancestor, which has no focus), refreshes through
   `notifySubtreeAccessibilityStateChanged` (merged by the framework). Sending while
   `AccessibilityManager.isEnabled()` is false throws on the main thread.
+- **Android, logger**: NSH installs its logger as the first view is made, once the app's UI sets were built, so an
+  app's own (`log::set_logger` in its `#[native_module]`) comes first. Not in `JNI_OnLoad`: that code may need the
+  `Context`, which the first `NshView` brings. An error NSH can log before then uses `logger::early_error!`; other
+  `log` lines from before, those of the app's first `#[native_module]` run included, are dropped.
 - **Android, JNI**: cache classes and method ids in `JNI_OnLoad`; wrap every call from the (permanently attached) engine thread in
   a local frame (`java::with_env`), or local references pile up.
 - **Android, the native handle and `NshView.destroy`**: `destroy` frees the handle on the UI thread, and a view still
@@ -798,6 +817,12 @@ Things that were found the hard way. Read the section of the area you change bef
   push) would otherwise cover the revealed one. A push or replace keeps the new top in front. The views' order does
   not matter to a `transitionShader`, which draws both pages itself. `tests/stack-pop-order/run.py` checks push, pop,
   a `setRoutes` two pages shorter, a pop during a push and the back button on a device or emulator.
+- **Android, a view removed under a layout animation**: JS releases what it removes at once, so the batch that starts
+  the `delete` phase's animation also deletes the view and everything in it. Deleting took each view down, which ended
+  the animation as it started: the view vanished in one frame. `Mounter.leaving` keeps the views deleted in one that
+  animates out in place, as `StackBox.keeps` does for a page (media silent, web views and components as stills), and
+  takes them down when it ends. Meanwhile it takes no touch or focus and screen readers pass over it.
+  `tests/exit-fade/run.py` checks it on a device or emulator.
 - **Android, animations out of sight**: HWUI draws the window again for any view whose properties change, seen or
   not. Native loops keep running on cards scrolled away (the gallery's Animations page: the hero's orbits, Aurora's
   drifting lights), and a still screen above them drew 120 frames a second on a Pixel 10 Pro (~4.5 ms of
@@ -814,7 +839,7 @@ Things that were found the hard way. Read the section of the area you change bef
   `Choreographer` callback, posted only while a request waits, not from the host's `ViewTreeObserver`: a dialog's
   content shows in the dialog's own window, whose tree the host's observer never hears from, while `Choreographer`
   frames reach every window of the thread.
-- **Android, opacity animations and outer box shadows**: at alpha < 1 with overlapping rendering (the default) HWUI composites the view into an offscreen buffer clipped to its bounds, cutting the outer box shadows the `Decor` draws outside them: the shadow vanishes for the whole animation and pops back when it ends. Decor-bearing views therefore report `hasOverlappingRendering() == false` while they carry outer shadows (the alpha then applies per draw op and the shadow fades with the content), at the cost of overlapping content inside such a view blending imprecisely while it fades.
+- **Android, opacity animations and outer box shadows**: at alpha < 1 with overlapping rendering (the default) HWUI composites the view into an offscreen buffer clipped to its bounds, cutting the outer box shadows the `Decor` draws outside them: the shadow vanishes for the whole animation and pops back when it ends. Decor-bearing views therefore report `hasOverlappingRendering() == false` while they carry outer shadows (the alpha then applies per draw op and the shadow fades with the content), at the cost of overlapping content inside such a view blending imprecisely while it fades. The alpha then reaches a `TextureView` in it directly, and the system draws an opaque one (the default) without blending, so it fades to black: `VideoBox`, like the shader and GPU views, calls `setOpaque(false)`.
 - **Android, outlines on clipped boxes**: a `Box` that clips its children and has a visible outline but no outer
   shadow leaves `clipToOutline` off and clips its children by path in `drawChildren` (`outlinePathClip`), so `Decor`
   draws the outline outside the border box without a content wrapper. Moving children into a wrapper on focus/active
@@ -1077,10 +1102,18 @@ Things that were found the hard way. Read the section of the area you change bef
   its subtree, until its accessible state is `Hidden` (`access.rs`); GTK's AT-SPI bridge then leaves out the widget
   and its subtree (`gtk_accessible_should_present`; checked with an AT-SPI client on GTK 4.14).
 - **A text view ignores CSS `line-height`**: only labels apply it. An `Input`'s lines get their height from the view's
-  `pixels-above-lines`, `pixels-below-lines` and `pixels-inside-wrap` (`text_input.rs`'s `set_line_box`), which also keep
-  the caret at the font's height. These are added to a line's own height, so a line in a taller fallback font (CJK) comes
-  out taller than `lineHeight` by the difference. In a label a fallback font moves the line's baseline down instead, so
-  a multiline placeholder is placed by its baseline (`placeholder_lift`).
+  `pixels-above-lines`, `pixels-below-lines` and `pixels-inside-wrap` (`text_input.rs`'s `LineBoxes`), which also keep
+  the caret at the font's height. These are added to a line's own height, which leaves out the font's line gap and is
+  taller in a fallback font (CJK): a tag's `line-height`, a factor of each run's height, makes up the difference. One
+  factor for a whole paragraph squeezes its lines without the fallback font, so each font has its own. Do not make it
+  depend on the wrapped line a run is on: that takes a second layout of the text for each width, which doubled the
+  time of a resize. GTK gives an input method's composition no line height (`add_preedit_attrs`), so one in a taller
+  fallback font makes its own line taller until it is committed. A tag needs a character, so the empty line at the end
+  of the text only has the view's pixels, and a paragraph's height is rounded to whole pixels. GTK 4.14 (Ubuntu 24.04)
+  hints a text view's font metrics, so a font there is up to 2 px higher than in a text: measure the line with the text
+  engine's context (`text::line_height_and_gap`), never with the view's. In a label a fallback
+  font moves the line's baseline down instead, so a multiline placeholder is placed by its baseline
+  (`placeholder_lift`).
 - **A text view draws its caret with its own node's `caret-color`**, not its `text` child's: a rule that hides the caret
   has to name `textview` as well (`nsh-composing`).
 
@@ -1508,6 +1541,10 @@ Things that were found the hard way. Read the section of the area you change bef
   covers namespace imports without relying on multiple import maps. Regenerate `bootstrap.js` with the command
   in `docs/dev/web.md`; a module-mode minifier removes its strict directive, so the publisher restores the
   directive before loading the result as a classic script.
+- **Bundling drops a statement that only keeps an object alive**: `resource.js` held its accessor with `void read`,
+  which neither `bootstrap.js` nor a published app has, so a collection released a resource still in use and its next
+  cleanup threw `released resource`. Register for finalization an object the code reads anyway, and test lifetimes on
+  the generated `bootstrap.js` (`resource.test.mjs`).
 - **WebKit does not hand a `<link rel=preload as=fetch>` still in flight to the `fetch` of the same URL**: the
   `fetch` downloads the file again, and only once the preload has finished does it come from the HTTP cache (iOS 26.5
   Safari: the wasm twice in 4 of 11 cold loads on Wi-Fi, each time the runtime asked before the preload was done;

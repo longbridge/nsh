@@ -1043,24 +1043,29 @@ define_class!(
                     .as_ref()
                     .map(|running| (running.window.clone(), running.view.surface().clone()))
             });
+            let minimized = app.windows().iter().any(|window| window.isMiniaturized());
             match dock_reopen(
                 running
                     .as_ref()
                     .is_some_and(|(_, surface)| surface.engine_running()),
                 running.is_some(),
-                visible,
+                visible || minimized,
                 running
                     .as_ref()
                     .is_some_and(|(_, surface)| surface.main_window.shown.get()),
             ) {
                 // The engine thread is gone. Restarting the process is what
                 // opens a window; posting `reopen` into that thread does not.
-                DockReopen::Restart => restart_app(),
+                DockReopen::Restart => {
+                    restart_app();
+                    false
+                }
                 // The window already closed and the runner stopped, but this
                 // process is still the one the Dock activates.
                 DockReopen::Relaunch => {
                     RESTART.set(true);
                     finish_running(app);
+                    false
                 }
                 DockReopen::Deliver { show_host } => {
                     let (window, surface) = running.expect("runner");
@@ -1074,9 +1079,13 @@ define_class!(
                             nsh_core::desktop::WindowEvent::Reopen,
                         )),
                     );
+                    // AppKit's own answer to the click brings a minimized
+                    // window back when no other is on screen. Without one it
+                    // would ask for an untitled document, which no app here
+                    // has.
+                    minimized
                 }
             }
-            false
         }
 
         // The Dock icon's menu the app set (`Menu.setDockMenu`), asked

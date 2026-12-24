@@ -695,7 +695,10 @@ impl Mounter {
                         }
                     }
                 }
-                MountItem::Overflow { .. } | MountItem::LayoutDirection { .. } => {}
+                // Nothing moves on its way in a terminal.
+                MountItem::Overflow { .. }
+                | MountItem::LayoutDirection { .. }
+                | MountItem::FrameFrom { .. } => {}
                 other => {
                     if self.unhandled.insert(discriminant(&other)) {
                         log::warn!("terminal: mount operation not implemented: {other:?}");
