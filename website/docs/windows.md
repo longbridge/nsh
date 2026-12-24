@@ -201,9 +201,15 @@ while the app's others stay; classes such as `bg-primary` restyle at once, and a
 (`None` gives the app its own theme back; a file that does not parse is an error and changes nothing).
 
 Native components are registered with `AppView::register_component`; see
-[Native components](./native-components.md#registering-on-windows-rust). `set_ui_sets(sets)` sets the UI sets every
-engine serves: NSH's (`nsh_base::registry()`) and your crates' (`my_app::registry()`, which `#[native_module]`
-makes), so the TSX a view loads imports your Rust components and modules too.
+[Native components](./native-components.md#registering-on-windows-rust). A component that returns an embedded `AppView`'s
+`hwnd()` from `NativeComponent::window` stacks in your window's composition in view order: your content drawn after the
+component (dialogs, menus, later siblings) covers it, and a component inside a rounded clipping parent is clipped to the
+same corners. The embedded view's own web views and composed components stack inside it. Its window stays for focus,
+IME, UI Automation and input, and yields the pointer to your window where your content covers the component. A plain
+Win32 host that places an `AppView::new(Some(parent), ..)` with `MoveWindow` keeps its child window and opaque
+background. `set_ui_sets(sets)` sets the UI sets every engine serves: NSH's (`nsh_base::registry()`) and your crates'
+(`my_app::registry()`, which `#[native_module]` makes), so the TSX a view loads imports your Rust components and modules
+too.
 
 ## Presenting from Rust
 
