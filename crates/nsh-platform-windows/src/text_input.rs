@@ -2665,6 +2665,7 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
     if old.as_ref() == view {
         if let Some(view) = view {
             crate::native::take_keyboard(surface, crate::app_window::window_of(surface, view));
+            crate::access::keyboard_focus_kept(surface, view);
         }
         return;
     }
