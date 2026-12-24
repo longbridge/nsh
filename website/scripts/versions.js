@@ -281,6 +281,9 @@ function takeEffects(copy, tag) {
   return true;
 }
 
+/** Whether the root, which is built first, has the Effects pages: the other versions' menus lead to them. */
+const rootHasEffects = () => existsSync(join(dist, 'effects', 'index.html')) || existsSync(join(dist, 'effects.html'));
+
 function build(version, copy, out) {
   const base = version === latest ? '/' : `/versions/${version}/`;
   console.log(`[versions] building ${version} at ${base}`);
@@ -292,6 +295,7 @@ function build(version, copy, out) {
       PUBLIC_SITE_VERSION: version,
       PUBLIC_SITE_LATEST_VERSION: latest,
       PUBLIC_SITE_VERSIONS: JSON.stringify(versions),
+      PUBLIC_SITE_ROOT_EFFECTS: rootHasEffects() ? '1' : '',
       SITE_OUT_DIR: out,
       SHOWCASES_DIR: showcases,
       EFFECTS_DIR: effects,
@@ -311,7 +315,7 @@ const order = [...new Set([latest, 'main', ...releases])];
 for (const version of order) {
   if (only && !only.includes(version)) continue;
   const out = version === latest ? dist : join(dist, 'versions', version);
-  const cached = join(cache, version, version === latest ? `${siteDigest}-${catalog}-${notes}-${translations}` : siteDigest);
+  const cached = join(cache, version, version === latest ? `${siteDigest}-${catalog}-${notes}-${translations}` : `${siteDigest}${rootHasEffects() ? '-effects' : ''}`);
   if (version !== 'main' && existsSync(join(cached, 'index.html'))) {
     console.log(`[versions] reusing ${version}`);
     cpSync(cached, out, { recursive: true });
