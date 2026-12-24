@@ -7,7 +7,7 @@ import { backdrop, Button, colors, finish, header, PageHeader, Sheet, TERMINAL_C
 import type { Account, Side } from "./account";
 import { Depth, OrderBook } from "./Book";
 import { Chart } from "./Chart";
-import { compact, grouped, type Market, percent, price, sectors, type Stock, signed, time, toneOf } from "./market";
+import { compact, grouped, type Market, percent, percentTone, price, sectors, type Stock, signed, time, toneOf } from "./market";
 import { Block, Cells, Delta, Head, LiveDot, Mark, sharesOf, usd, usdSigned } from "./parts";
 import { Flow, Tape } from "./Tape";
 import { Ticket } from "./Ticket";
@@ -477,7 +477,7 @@ export function StockView(props: { market: Market; account: Account; stock: Stoc
         >
           <View style={terminal ? { flexDirection: "row", gap: TERMINAL_GAP } : { width: 92, gap: 1 }}>
             <Text style={{ fontSize: 15, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>{price(props.stock.quote().last, props.stock)}</Text>
-            <Text style={{ fontSize: 12, fontVariant: ["tabular-nums"], color: toneOf(percent(props.stock.quote())) }}>{signed(percent(props.stock.quote()))}%</Text>
+            <Text style={{ fontSize: 12, fontVariant: ["tabular-nums"], color: percentTone(percent(props.stock.quote())) }}>{signed(percent(props.stock.quote()))}%</Text>
           </View>
           <View style={{ flex: 1 }}>
             <Button label="Sell" variant="secondary" onPress={() => trade("sell")} />

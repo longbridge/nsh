@@ -650,3 +650,5 @@ export const percent = (q: Quote) => ((q.last - q.prevClose) / q.prevClose) * 10
 
 /** Rising, falling and flat colors. */
 export const toneOf = (value: number) => (value > 0 ? colors.up : value < 0 ? colors.down : colors.muted);
+/** The color of a percentage as `signed` writes it: what reads "+0.00%" has no direction. */
+export const percentTone = (value: number) => toneOf(Number(value.toFixed(2)));

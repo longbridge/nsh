@@ -6,7 +6,7 @@ import { colors, desktop, focusRing, motion, paneWidth, radius, Segmented, TERMI
 import { toast } from "../toast";
 import { type Account, createAccount } from "./stocks/account";
 import { Detail, StockView } from "./stocks/Detail";
-import { createMarket, grouped, INDEX_BASE, ISSUES, type Market, percent, price, type Stock, sectors, signed, time, toneOf } from "./stocks/market";
+import { createMarket, grouped, INDEX_BASE, ISSUES, type Market, percent, percentTone, price, type Stock, sectors, signed, time } from "./stocks/market";
 import { alpha, Mark, sharesOf, SpringBar } from "./stocks/parts";
 import { AccountCard, PortfolioPage, PortfolioView } from "./stocks/Portfolio";
 import { Sparkline } from "./stocks/Sparkline";
@@ -43,7 +43,7 @@ function SectorBar(props: { label: string; change: () => number; scale: () => nu
           </View>
         </View>
       </If>
-      <Text style={{ width: 56, textAlign: "right", fontSize: 12, fontVariant: ["tabular-nums"], color: toneOf(props.change()) }}>{signed(props.change())}%</Text>
+      <Text style={{ width: 56, textAlign: "right", fontSize: 12, fontVariant: ["tabular-nums"], color: percentTone(props.change()) }}>{signed(props.change())}%</Text>
     </View>
   );
 }
@@ -119,7 +119,7 @@ function MarketStrip(props: { market: Market; clock: boolean }) {
           <Text style={{ numberOfLines: 1, fontSize: 15, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>
             {grouped(level())}
           </Text>
-          <Text style={{ fontSize: 13, fontWeight: "500", color: toneOf(change()), fontVariant: ["tabular-nums"] }}>{signed(change())}%</Text>
+          <Text style={{ fontSize: 13, fontWeight: "500", color: percentTone(change()), fontVariant: ["tabular-nums"] }}>{signed(change())}%</Text>
           <If when={!terminal}>
             <View style={{ rotate: turn.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "180deg"] }) }}>
               <Icon name="chevron-down" size={12} tint={colors.faint} />
@@ -174,7 +174,7 @@ function StockRow(props: { market: Market; stock: Stock; first: boolean; onPress
         <Text style={{ numberOfLines: 1, fontSize: props.wide ? 14 : 16, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>
           {price(q().last, props.stock)}
         </Text>
-        <Text style={{ numberOfLines: 1, fontSize: props.wide ? 12 : 13, fontWeight: "500", color: toneOf(change()), fontVariant: ["tabular-nums"] }}>
+        <Text style={{ numberOfLines: 1, fontSize: props.wide ? 12 : 13, fontWeight: "500", color: percentTone(change()), fontVariant: ["tabular-nums"] }}>
           {signed(change())}%
         </Text>
       </View>
@@ -204,7 +204,7 @@ function TerminalStockRow(props: { stock: Stock; onPress: () => void; wide?: boo
       <Text style={{ numberOfLines: 1, width: 9 * TERMINAL_COLUMN, textAlign: "right", fontSize: 16, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>
         {price(q().last, props.stock)}
       </Text>
-      <Text style={{ numberOfLines: 1, width: 7 * TERMINAL_COLUMN, textAlign: "right", fontSize: 13, fontWeight: "500", color: toneOf(change()), fontVariant: ["tabular-nums"] }}>
+      <Text style={{ numberOfLines: 1, width: 7 * TERMINAL_COLUMN, textAlign: "right", fontSize: 13, fontWeight: "500", color: percentTone(change()), fontVariant: ["tabular-nums"] }}>
         {signed(change())}%
       </Text>
     </View>

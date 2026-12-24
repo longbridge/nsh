@@ -3,7 +3,7 @@ import { NavPage } from "nsh/base";
 import { Icon, LucideIcon } from "../../icons";
 import { alpha, Badge, Button, colors, focusRing, header, hovered, PageHeader, Press, radius, Segmented, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, ToolButton } from "../../ui";
 import type { Account, Order, Position, Range } from "./account";
-import { dateOf, grouped, type Market, percent, price, type Stock, sectorColor, sectors, signed, time, toneOf } from "./market";
+import { dateOf, grouped, type Market, percent, percentTone, price, type Stock, sectorColor, sectors, signed, time, toneOf } from "./market";
 import { amountsHidden, Block, Cells, Delta, LiveDot, Mark, sharesOf, SpringBar, usd, usdShort, usdSigned } from "./parts";
 import { Sparkline } from "./Sparkline";
 import { ValueChart } from "./ValueChart";
@@ -104,7 +104,7 @@ export function AccountCard(props: { market: Market; account: Account; active: b
       <View onPress={props.onPress} role="button" accessibilityLabel="Portfolio" accessibilityState={{ selected: props.active }} style={{ height: TERMINAL_ROW, flexDirection: "row", gap: TERMINAL_GAP, paddingHorizontal: TERMINAL_COLUMN }}>
         <Text style={{ flex: 1, fontWeight: "600", color: colors.text }}>Portfolio</Text>
         <Text style={{ color: colors.text }}>{usd(props.account.value())}</Text>
-        <Text style={{ width: 7 * TERMINAL_COLUMN, textAlign: "right", color: toneOf(change()) }}>{signed(change())}%</Text>
+        <Text style={{ width: 7 * TERMINAL_COLUMN, textAlign: "right", color: percentTone(change()) }}>{signed(change())}%</Text>
       </View>
     );
   }
@@ -135,7 +135,7 @@ export function AccountCard(props: { market: Market; account: Account; active: b
         </View>
         <View style={{ alignItems: "flex-end", gap: 2 }}>
           <Text style={{ fontSize: 14, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>{usd(props.account.value())}</Text>
-          <Text style={{ fontSize: 12, fontWeight: "500", color: toneOf(change()), fontVariant: ["tabular-nums"] }}>{signed(change())}%</Text>
+          <Text style={{ fontSize: 12, fontWeight: "500", color: percentTone(change()), fontVariant: ["tabular-nums"] }}>{signed(change())}%</Text>
         </View>
       </View>
       <SliceBar slices={slices()} height={5} />
@@ -199,7 +199,7 @@ function Movers(props: { account: Account; market: Market; line?: boolean; count
                 <Mark stock={s()} size={22} />
                 <Text style={{ flex: 1, numberOfLines: 1, fontSize: 13, fontWeight: "500", color: colors.text }}>{s().code}</Text>
                 <Text style={{ fontSize: 13, color: toneOf(gain()), fontVariant: ["tabular-nums"] }}>{usdSigned(gain())}</Text>
-                <Text style={{ width: 54, textAlign: "right", fontSize: 12, fontWeight: "500", color: toneOf(share()), fontVariant: ["tabular-nums"] }}>{signed(share())}%</Text>
+                <Text style={{ width: 54, textAlign: "right", fontSize: 12, fontWeight: "500", color: percentTone(share()), fontVariant: ["tabular-nums"] }}>{signed(share())}%</Text>
               </Press>
             );
           }}
@@ -248,7 +248,7 @@ function TotalValue(props: Props) {
     return (
       <Block title="Total value" right={<Segmented options={ranges} value={range()} onChange={(r) => range.set(r)} size="small" />}>
         <Text style={{ fontWeight: "600", color: colors.text }}>
-          {usd(account.value())} <Text style={{ color: toneOf(gain()) }}>{signed((gain() / from()) * 100)}%</Text> {spans[range()]}
+          {usd(account.value())} <Text style={{ color: percentTone(gain()) }}>{signed((gain() / from()) * 100)}%</Text> {spans[range()]}
         </Text>
         <Text style={{ color: colors.muted }}>
           Stocks {usd(account.invested())} · Cash {usd(account.cash())}
@@ -435,7 +435,7 @@ function Holdings(props: Props) {
     const share = () => f().value / account.value();
     switch (id) {
       case "price": return text(() => price(f().last, p().stock));
-      case "today": return text(() => `${signed(f().todayShare)}%`, () => toneOf(f().todayShare), "500");
+      case "today": return text(() => `${signed(f().todayShare)}%`, () => percentTone(f().todayShare), "500");
       case "trend": return <Sparkline stock={p().stock} />;
       case "shares": return <>{text(() => sharesOf(p().shares))}{under(() => `avg ${price(p().cost, p().stock)}`)}</>;
       case "gain": return <>{text(() => usdSigned(f().gain, 0), () => toneOf(f().gain), "500")}{under(() => `${signed(f().gainShare)}%`, () => toneOf(f().gain))}</>;

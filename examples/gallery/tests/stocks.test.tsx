@@ -5,7 +5,7 @@
 // prices the test sets.
 import { type App, expect, open, test } from "nsh/test";
 import { createAccount, type Order } from "../demos/stocks/account";
-import { createMarket, OPEN, SESSION, sessionsBefore } from "../demos/stocks/market";
+import { createMarket, OPEN, percentTone, SESSION, sessionsBefore } from "../demos/stocks/market";
 
 const desktop = { platform: "macos", width: 1440, height: 1000, clock: {} } as const;
 const phone = { platform: "ios", width: 390, height: 844, clock: {} } as const;
@@ -230,4 +230,10 @@ test("another period lets go of the candle under the pointer", async () => {
   await app.wait(200);
   expect(app.texts().some((t) => /^O /.test(t))).toBe(true);
   expect(app.texts().some((t) => t.includes("NaN"))).toBe(false);
+});
+
+test("a change that reads as zero takes neither color", () => {
+  expect(percentTone(-0.004)).toBe(percentTone(0));
+  expect(percentTone(0.004)).toBe(percentTone(0));
+  expect(percentTone(-0.006)).not.toBe(percentTone(0));
 });
