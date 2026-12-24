@@ -3858,6 +3858,22 @@ mod tests {
         nsh_core::prelude::view()
     }
 
+    /// Drains queued window messages (retry timers, paints).
+    fn pump_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+
+        let mut msg = MSG::default();
+        // SAFETY: dispatching messages taken from this thread's queue.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
     /// The placement the embedded tests bind a panel at.
     fn panel_placement() -> crate::compose::Placement {
         crate::compose::Placement {
@@ -4305,15 +4321,17 @@ mod tests {
         });
         assert!(!child_surface.is_embedded(), "the old view let go");
         let item_b = component_item(host_surface, 61).unwrap();
-        host_surface.paint();
-        // Driven at the bind seam: after the same-batch transplant
-        // churn the hidden window's frame target can sit in retry for
-        // several paints.
-        let at = panel_placement();
-        assert!(
-            item_b.compose_at_in(host.hwnd(), Some(&at), &[]),
-            "the new view bound"
-        );
+        // Frames until the bind lands: the same-batch transplant churn
+        // can leave the hidden window's frame target retrying, and the
+        // retry timer fires only when messages are pumped.
+        for _ in 0..10 {
+            host_surface.paint();
+            if item_b.portal.borrow().is_some() {
+                break;
+            }
+            pump_messages();
+        }
+        assert!(item_b.portal.borrow().is_some(), "the new view bound");
         assert!(
             child_surface.embedded_in().is_some_and(
                 |(h, id)| id == 61 && h.upgrade().is_some_and(|s| Rc::ptr_eq(&s, host_surface))
