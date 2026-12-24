@@ -2410,7 +2410,12 @@ impl<M: TextEngine> Core<M> {
     /// The nearest ancestor of `key` that is `@container` `name` (`""`:
     /// any container).
     fn container_of(&self, key: Key, name: &str) -> Option<Key> {
-        let mut k = self.nodes[key as usize].parent;
+        self.container_from(self.nodes[key as usize].parent, name)
+    }
+
+    /// The nearest node from `k` upward (inclusive) that is `@container`
+    /// `name` (`""`: any container).
+    fn container_from(&self, mut k: Key, name: &str) -> Option<Key> {
         while k != NO_KEY {
             let node = &self.nodes[k as usize];
             if node.classes.as_ref().is_some_and(|c| {
@@ -2445,11 +2450,62 @@ impl<M: TextEngine> Core<M> {
         self.content_width(self.container_of(key, name)?)
     }
 
-    /// `key` was inserted: its classes and those under it were resolved
-    /// where it was (detached, before the insert, no container around), so
-    /// those reading a container now in an `@container` resolve again.
-    pub(super) fn container_moved(&mut self, key: Key) {
-        if self.container_of(key, "").is_none() {
+    /// Whether `k` or any ancestor of `k` is an `@container` or was detached
+    /// from one (`Node::left_container`).
+    fn has_container_or_left(&self, mut k: Key) -> bool {
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.left_container()
+                || node
+                    .classes
+                    .as_ref()
+                    .is_some_and(|c| !c.containers().is_empty())
+            {
+                return true;
+            }
+            k = node.parent;
+        }
+        false
+    }
+
+    fn set_left_container(&mut self, key: Key, on: bool) {
+        let node = &mut self.nodes[key as usize];
+        if node.left_container() != on {
+            node.positional.set(Positional::LEFT_CONTAINER, on);
+            if on {
+                self.left_containers += 1;
+            } else {
+                self.left_containers -= 1;
+            }
+        }
+    }
+
+    /// `key` was detached from `old_parent`: remember if it left an
+    /// `@container` subtree so the next insert resolves its `@*` classes
+    /// without restyling during detach, closing animations, or unmount.
+    pub(super) fn container_detached(&mut self, key: Key, old_parent: Key) {
+        if self.has_container_or_left(old_parent) {
+            self.set_left_container(key, true);
+        }
+    }
+
+    /// `key` moved from `old_parent` to its current parent: its classes and
+    /// those under it were resolved under its previous containers, so if it
+    /// was detached from a container, or either `old_parent` or its new parent
+    /// sits in an `@container`, those reading a container resolve again.
+    pub(super) fn container_moved(&mut self, key: Key, old_parent: Key) {
+        let new_parent = self.nodes[key as usize].parent;
+        if old_parent == new_parent {
+            return;
+        }
+        let left = self.nodes[key as usize].left_container();
+        if left {
+            self.set_left_container(key, false);
+        }
+        if !left
+            && !self.has_container_or_left(old_parent)
+            && self.container_from(new_parent, "").is_none()
+        {
             return;
         }
         if self.nodes[key as usize]
