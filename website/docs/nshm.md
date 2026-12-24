@@ -815,6 +815,8 @@ Why `ext/` rather than a crate at the app's root (`"rust": "."`):
 - **Each crate on its own.** It has its own `Cargo.toml`, dependencies and tests (`cargo test` in its directory), and builds once, optimized, in `~/.nsh/builds` until it changes. The app's root stays a TSX project.
 - **Small interfaces.** TSX reaches the Rust only through what `#[native_module]` registers, with declarations generated from the Rust signatures (`.nsh/types/<crate>.d.ts`), so the boundary is typed and easy to see in review.
 
+Commit the crate's `Cargo.lock` with it: the first build in a checkout starts from the versions it pins. With several crates in `ext/`, make them members of one Cargo workspace so they share one lock; crates with a lock each start from none.
+
 Add another crate with `cargo new --lib ext/<name>`, give it a `#[native_module("<name>")]`, and run `nsh add --path ext/<name>`. Keep UI in TSX and put in Rust what needs native speed, the platform, or the crates.io ecosystem; a crate exports components too when a view must be native ([A Rust nshm](#a-rust-nshm)).
 
 ## Writing an nshm

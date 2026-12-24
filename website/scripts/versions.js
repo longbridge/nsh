@@ -1,8 +1,9 @@
 // Builds the site with every version of the documentation, as GPUI Kit's
 // does: the latest release at /, `main` (this checkout) at /versions/main and
-// each earlier release at /versions/<tag>, all into website/dist. Every
-// release stays published, so its links keep working; the version menu lists
-// only main and the newest patch of each minor from v0.5 (`LISTED`).
+// each earlier release at /versions/<tag>, all into website/dist. A patch that
+// a newer one of its minor replaced is not built: its pages redirect to that
+// one's (`superseded.js`), so its links keep working. The version menu lists
+// main and each minor from v0.5 (`LISTED`).
 //
 // Every version is built with this checkout's site (layouts, components,
 // styles, the version menu); only what a release documents comes from its
@@ -27,6 +28,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { builtEffects, missingMedia } from '../src/lib/effects.ts';
 import { fetchAllReleases, releasesDigest } from '../src/lib/releases.js';
+import { builtFiles, pagesOf, supersededBy, writeRedirects } from './superseded.js';
 
 const website = fileURLToPath(new URL('..', import.meta.url));
 const root = resolve(website, '..');
@@ -36,6 +38,11 @@ const showcases = process.env.SHOWCASES_DIR ?? resolve(root, '..', 'nsh-showcase
 
 /** What a release takes from its tag; everything else is this checkout's. */
 const CONTENT = ['docs', 'elements', 'modules', 'zh-CN', 'demos'];
+/**
+ * App Stories and the release notes are the latest's alone: both change apart
+ * from a version's content, so other versions link to the root's.
+ */
+const LATEST_ONLY = ['apps', 'zh-CN/apps', 'releases', 'zh-CN/releases'];
 /** The first release whose site this one can build. */
 const FIRST = [0, 2, 0];
 /** The first minor release the version menu lists. */
@@ -53,9 +60,9 @@ function git(...args) {
   return spawnSync('git', ['-C', root, ...args], { encoding: 'utf8' }).stdout.trim();
 }
 
-// Stable releases from FIRST on, newest first: all of them are built.
+// Stable releases from FIRST on, newest first.
 spawnSync('git', ['-C', root, 'fetch', '--quiet', '--tags', 'origin'], { stdio: 'inherit' });
-const releases = git('tag', '--list', 'v*', '--sort=-version:refname')
+const tags = git('tag', '--list', 'v*', '--sort=-version:refname')
   .split('\n')
   .filter((tag) => {
     const match = /^v(\d+)\.(\d+)\.(\d+)$/.exec(tag);
@@ -64,19 +71,17 @@ const releases = git('tag', '--list', 'v*', '--sort=-version:refname')
     for (let i = 0; i < 3; i++) if (version[i] !== FIRST[i]) return version[i] > FIRST[i];
     return true;
   });
+// The newest patch of each minor is built; the ones it replaced redirect to it.
+const superseded = supersededBy(tags);
+const releases = tags.filter((tag) => !superseded.has(tag));
 const latest = releases[0] ?? 'main';
-// The menu's: from LISTED on, only the newest patch of each minor (a patch
-// replaces the one before it). The others' pages stay, out of the menu.
-const minors = new Set();
 const listed = releases.filter((tag) => {
   const [major, minor] = tag.slice(1).split('.').map(Number);
-  if (major < LISTED[0] || (major === LISTED[0] && minor < LISTED[1])) return false;
-  if (minors.has(`${major}.${minor}`)) return false;
-  minors.add(`${major}.${minor}`);
-  return true;
+  return major > LISTED[0] || (major === LISTED[0] && minor >= LISTED[1]);
 });
 const versions = ['main', ...listed].map((id) => ({ id, label: id }));
-const only = process.env.NSH_SITE_VERSIONS?.split(',').filter(Boolean);
+// A replaced patch stands for the one it redirects to.
+const only = process.env.NSH_SITE_VERSIONS?.split(',').filter(Boolean).map((id) => superseded.get(id) ?? id);
 
 // The Effects pages' stills and loops, which are not in the repository
 // (README "Effects"). They are published once, at the root, for the pages of
@@ -265,12 +270,12 @@ function build(version, copy, out) {
       PUBLIC_SITE_VERSIONS: JSON.stringify(versions),
       SITE_OUT_DIR: out,
       SHOWCASES_DIR: showcases,
+      // Each version builds in a copy of the site: they share one cache.
+      NSH_SHOWCASES_WEBP_CACHE: join(cache, 'webp'),
     },
   });
-  // App Stories and the release notes are the latest's alone: both change
-  // apart from a version's content, so other versions link to the root's.
   if (version !== latest) {
-    for (const dir of ['apps', 'zh-CN/apps', 'releases', 'zh-CN/releases']) rmSync(join(out, dir), { recursive: true, force: true });
+    for (const dir of LATEST_ONLY) rmSync(join(out, dir), { recursive: true, force: true });
   }
   // Its pages were built knowing which files there are; the root has them.
   for (const file of effectsMedia) rmSync(join(out, 'effects', file), { force: true });
@@ -315,6 +320,33 @@ for (const version of order) {
       if (entry !== 'play') rmSync(join(cache, version, entry), { recursive: true, force: true });
     }
     cpSync(out, cached, { recursive: true });
+  }
+}
+
+// The replaced patches, once what they lead to is built. Their pages are the
+// newest patch's (the site's own are the same in both) and any only their tag has.
+const translated = join(website, 'translations');
+const rootOnly = ['versions', ...LATEST_ONLY, ...(existsSync(translated) ? readdirSync(translated) : [])];
+for (const [tag, newest] of superseded) {
+  if (only && !only.includes(newest)) continue;
+  const target = newest === latest ? dist : join(dist, 'versions', newest);
+  console.log(`[versions] redirecting ${tag} to ${newest}`);
+  const sources = git('ls-tree', '-r', '--name-only', tag, '--', ...CONTENT.map((dir) => `website/${dir}`))
+    .split('\n')
+    .filter((file) => file.endsWith('.md'))
+    .map((file) => file.slice('website/'.length));
+  writeRedirects({
+    out: join(dist, 'versions', tag),
+    pages: [...pagesOf(target, newest === latest ? rootOnly : []), ...sources.flatMap(builtFiles)],
+    target,
+    base: newest === latest ? '/' : `/versions/${newest}/`,
+  });
+  // Its pages built before it was replaced go from the cache; the player stays,
+  // as the publisher would only download it again.
+  if (existsSync(join(cache, tag))) {
+    for (const entry of readdirSync(join(cache, tag))) {
+      if (entry !== 'play') rmSync(join(cache, tag, entry), { recursive: true, force: true });
+    }
   }
 }
 

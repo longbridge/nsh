@@ -1236,8 +1236,10 @@ program that describes them, builds the hosts and runners with them, and does ev
   than a build failing later on two `nsh-core`s. They build in the app's own `target/`, as a Cargo project in the app's
   directory does (`nsh init` ignores it), or in `CARGO_TARGET_DIR` when it is set (one directory several checkouts or
   CI jobs share). When the app's own crates share one Cargo workspace and their dependencies are not retargeted,
-  NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. Cargo can reuse compatible
-  versions and resolve additional host dependencies. Later changes to the app lock do not replace the generated lock.
+  NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. An app whose `"rust"` lists no
+  crate starts from the lock of the nshm it takes by path (`ext/`), on the same conditions; nshm from crates.io or Git
+  never give theirs. Cargo can reuse compatible versions and resolve additional host dependencies. Later changes to
+  the source lock do not replace the generated one. Reading an nshm's lock for this never writes one beside it.
   An app or nshm crate whose requirement accepts several NSH releases (`nsh-core = ">=0.7"`) takes the one of the
   running `nsh` in the generated lock (`nsh_lock.rs`), so the app links one `nsh-core`.
   Every crate those workspaces depend on

@@ -2092,9 +2092,9 @@ test("a native pan with a way starts only that way, and its start says where it 
   for (const [dx, started] of [[30, true], [-30, false]]) {
     const { player } = fakePlayer();
     const sent = [];
-    const pan = { _id: 12, _props: { panActivation: [null, null, null, null, "right", null] } };
+    const pan = { _id: 12, _gestures: { pan: 1 }, _props: { panActivation: [null, null, null, null, "right", null] } };
     player.pointers = new Map([[7, {
-      pan, touchPath: [], states: [], mode: null, gate: null, gateState: 0,
+      pan: null, pans: [{ el: pan, scrolls: null }], touchPath: [], states: [], mode: null, gate: null, gateState: 0,
       startX: 10, startY: 20, x: 10, y: 20, t: 0, layer: null,
     }]]);
     player.point = (e) => [e.x, e.y];
@@ -2106,8 +2106,21 @@ test("a native pan with a way starts only that way, and its start says where it 
     player.pointerMove({ pointerId: 7, x: 10 + dx, y: 20, preventDefault() {} });
     assert.equal(sent.length > 0, started);
     if (started) assert.deepEqual(sent[0], [12, 0, 0, 0, 0, 0, 10, 20]);
-    else assert.equal(player.pointers.get(7).pan, null);
+    else assert.deepEqual(player.pointers.get(7).pans, []);
   }
+});
+
+test("a responder that takes the touches while a scroll bar is held leaves the bar's drag alone", () => {
+  const { player } = fakePlayer();
+  const scroll = { _id: 3, style: {}, scrollLeft: 0, scrollTop: 40 };
+  player.pointers = new Map();
+  player.viewOf = () => scroll;
+  player.ancestors = () => [scroll];
+  player.barHit = () => true;
+  player.drive = player.scrollEvent = player.showBar = () => {};
+  assert.equal(player.grabBar({ pointerId: 7, target: scroll, clientX: 0, clientY: 10, preventDefault() {} }), true);
+  player.blockPans({ _id: 4 });
+  assert.equal(player.pointers.get(7).mode, "bar");
 });
 
 test("a pointer move maps its coalesced samples with the one root box and zoom it reads", () => {
@@ -4833,17 +4846,38 @@ test("a page shader that cannot draw leaves the change to the page's own transit
 function withLosableContext(player, f) {
   const context = { lost: false, listeners: {} };
   const gl = new Proxy({ isContextLost: () => context.lost }, { get: (gl, name) => (name in gl ? gl[name] : () => {}) });
-  const saved = [globalThis.OffscreenCanvas, console.warn];
-  globalThis.OffscreenCanvas = class {
-    getContext = () => gl;
-    addEventListener = (type, listener) => (context.listeners[type] = listener);
-  };
+  const { warn } = console;
+  const { OffscreenCanvas } = globalThis;
   console.warn = () => {};
+  // Firefox reads one back for each copy to a view.
+  globalThis.OffscreenCanvas = class {
+    constructor() {
+      assert.fail("the shared context is on an OffscreenCanvas");
+    }
+  };
   delete player.shaderGl;
+  const { shaderGl } = player;
+  // Its canvas is the first element it makes.
+  player.shaderGl = function () {
+    if (this._shaderGl !== undefined) return this._shaderGl;
+    const { document } = globalThis;
+    globalThis.document = {
+      createElement: () => ({
+        getContext: () => gl,
+        addEventListener: (type, listener) => (context.listeners[type] = listener),
+      }),
+    };
+    try {
+      return shaderGl.call(this);
+    } finally {
+      globalThis.document = document;
+    }
+  };
   try {
     f(context);
   } finally {
-    [globalThis.OffscreenCanvas, console.warn] = saved;
+    globalThis.OffscreenCanvas = OffscreenCanvas;
+    console.warn = warn;
   }
 }
 
@@ -5271,11 +5305,12 @@ test("a touch on a zoomable view stops the pan glide it lands on, ending its mom
     player.drive(view, 1);
     player.glide(view, 0, -2000);
     assert.equal(pending(), 1, "the glide's frame");
+    assert.equal(player.frameSteps.size, 1);
     player.pointerDown({
       pointerId: 1, pointerType: "touch", button: 0, isPrimary: true,
       clientX: 10, clientY: 10, target: view, preventDefault() {},
     });
-    assert.equal(pending(), 0, "the touch stops the glide's frame");
+    assert.equal(player.frameSteps.size, 0, "the touch stops the glide's frame");
     const top = view.scrollTop;
     frame(performance.now() + 16);
     assert.equal(view.scrollTop, top, "the content does not move on under the finger");
@@ -5602,6 +5637,229 @@ test("frameRate limits only time-driven shader frames", () => {
   } finally {
     [globalThis.requestAnimationFrame, globalThis.devicePixelRatio] = saved;
   }
+});
+
+/**
+ * Runs `f` with a player whose shaders draw: `mount(role, animated)` adds a
+ * view with one animated uniform, `drawn` lists each draw as `[view, uniform]`,
+ * `frames` the animation frames asked for, and `run(t)` runs those asked for
+ * before `t`, to the end of their microtasks.
+ */
+async function withShaderFrames(f) {
+  const { gl } = sizedGl();
+  const { player } = shaderPlayer({ gl, program: drawingProgram });
+  delete player.shaderDirty;
+  player.size = [200, 100];
+  const drawn = [];
+  const { drawShader } = player;
+  player.drawShader = function (el, t) {
+    drawn.push([el, new Float32Array(el._shader.words.buffer)[0]]);
+    return drawShader.call(this, el, t);
+  };
+  const mount = (role = 0, animated = false) => {
+    const el = sizedView(100, 50, role);
+    Object.assign(el, { classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, getBoundingClientRect() {} });
+    Object.assign(el._shader, { dirty: false, fresh: [], words: new Uint32Array(1) });
+    Object.assign(el._shader.layer, { animated, slots: [[0, 0]] });
+    player.shaderViews.add(el);
+    return el;
+  };
+  let frames = [];
+  const saved = [globalThis.requestAnimationFrame, globalThis.devicePixelRatio];
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  globalThis.devicePixelRatio = 1;
+  const run = async (t) => {
+    const due = frames;
+    frames = [];
+    for (const callback of due) callback(t);
+    await task();
+  };
+  try {
+    await f({ player, mount, drawn, run, asked: () => frames.length });
+  } finally {
+    [globalThis.requestAnimationFrame, globalThis.devicePixelRatio] = saved;
+  }
+}
+
+test("a shader draws what the engine's frame writes in that frame, once", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const still = mount();
+    let value = 0;
+    // A spring: it moves a uniform twice in a batch, and wants more frames.
+    player.wasm.nsh_frame = () => {
+      player.shaderSlot(still, 0, value + 0.5);
+      player.shaderSlot(still, 0, ++value);
+      if (value < 3) player.requestFrame();
+      return -1;
+    };
+    player.requestFrame();
+    for (let i = 1; i <= 3; i++) {
+      await run(i * 16);
+      assert.deepEqual(drawn.splice(0), [[still, i]], `frame ${i}`);
+    }
+    assert.equal(asked(), 0, "nothing asks for a frame at rest");
+  });
+});
+
+test("a shader that runs all the time draws once a frame, after the engine", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const runs = mount(0, true);
+    let value = 0;
+    player.wasm.nsh_frame = () => {
+      player.shaderSlot(runs, 0, ++value);
+      if (value < 3) player.requestFrame();
+      return -1;
+    };
+    // The shader asked for its frame before the animation starts.
+    player.shaderDirty(runs);
+    await run(0);
+    drawn.length = 0;
+    player.requestFrame();
+    for (let i = 1; i <= 5; i++) await run(i * 16);
+    assert.deepEqual(drawn.map(([, v]) => v), [1, 2, 3, 3, 3]);
+  });
+});
+
+test("what a view's observer marks after the engine's frame draws in that frame", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const effect = mount();
+    player.wasm.nsh_frame = () => {
+      // As a `MutationObserver` runs, once the callback is over.
+      queueMicrotask(() => player.shaderDirty(effect));
+      return -1;
+    };
+    player.requestFrame();
+    await run(16);
+    assert.equal(drawn.length, 1);
+    assert.equal(asked(), 0);
+  });
+});
+
+test("the player's own motions step before the engine and the shaders, whichever asked first", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const view = mount();
+    const order = [];
+    player.wasm.nsh_frame = () => (order.push("engine"), -1);
+    player.requestFrame();
+    const el = { scrollLeft: 0, scrollTop: 0 };
+    const step = () => {
+      order.push("step");
+      player.shaderSlot(view, 0, 7);
+      if (order.length < 4) player.askStep(el, step);
+    };
+    player.askStep(el, step);
+    player.dropStep(player.askStep(el, () => order.push("dropped")));
+    await run(16);
+    assert.deepEqual(order, ["step", "engine"]);
+    assert.deepEqual(drawn.splice(0), [[view, 7]], "drawn in the frame, once");
+    assert.equal(asked(), 1, "a step asked for in a frame runs in the next");
+    await run(32);
+    await run(48);
+    assert.deepEqual(order, ["step", "engine", "step", "step"], "without the engine");
+    assert.equal(asked(), 0, "nothing asks for a frame at rest");
+  });
+});
+
+test("a motion's offsets are read only where a shader may show them", async () => {
+  await withShaderFrames(async ({ player, mount, run }) => {
+    let reads = 0;
+    const el = { get scrollLeft() { return reads++, 0; }, get scrollTop() { return reads++, 0; } };
+    player.askStep(el, () => {});
+    await run(16);
+    assert.equal(reads, 0, "reading them may lay the page out");
+    mount();
+    player.askStep(el, () => {});
+    await run(32);
+    assert.equal(reads, 4);
+  });
+});
+
+test("a motion that throws leaves the others, the engine and the shaders their frame", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const view = mount();
+    const ran = [];
+    player.wasm.nsh_frame = () => (ran.push("engine"), -1);
+    player.requestFrame();
+    player.askStep({}, () => { throw new Error("moved wrong"); });
+    player.askStep({}, () => { ran.push("other"); player.shaderSlot(view, 0, 1); });
+    await assert.rejects(run(16), /moved wrong/);
+    await task();
+    assert.deepEqual(ran, ["other", "engine"]);
+    assert.equal(drawn.length, 1);
+    player.askStep({}, () => ran.push("later"));
+    await run(32);
+    assert.equal(ran.at(-1), "later");
+  });
+});
+
+test("an app's motions stop with it", async () => {
+  await withShaderFrames(async ({ player, run }) => {
+    let steps = 0;
+    const el = {};
+    const step = () => {
+      steps++;
+      player.askStep(el, step);
+    };
+    player.askStep(el, step);
+    await run(16);
+    player.stop();
+    await run(32);
+    assert.equal(steps, 1, "none of its steps reaches the next app");
+  });
+});
+
+test("a shader changed outside a frame waits for the next one", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run, asked }) => {
+    const view = mount();
+    // Pointer moves: several between two frames.
+    for (const v of [1, 2, 3]) player.shaderSlot(view, 0, v);
+    await task();
+    assert.deepEqual(drawn, []);
+    assert.equal(asked(), 1);
+    await run(16);
+    assert.deepEqual(drawn, [[view, 3]]);
+    // One out of sight draws nothing, and asks for nothing more.
+    view._shaderVisible = false;
+    player.shaderSlot(view, 0, 4);
+    await run(32);
+    assert.equal(drawn.length, 1);
+    assert.equal(asked(), 0);
+  });
+});
+
+test("a transition the engine's frame starts draws its first frame once", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const change = mount(2);
+    player.view = () => change;
+    player.paintInputs = (el) => (el._shader.stale = 0);
+    player.wasm.nsh_frame = () => {
+      player.op_sht(["sht", 1, 1e6]);
+      return -1;
+    };
+    player.requestFrame();
+    await run(16);
+    assert.equal(drawn.length, 1, "in the frame it starts");
+    await run(32);
+    assert.equal(drawn.length, 2, "and it goes on in the next");
+  });
+});
+
+test("an app that stops leaves the frame its shaders asked for", async () => {
+  await withShaderFrames(async ({ player, mount, drawn, run }) => {
+    const view = mount();
+    let stepped = 0;
+    player.wasm.nsh_frame = () => (stepped++, -1);
+    player.requestFrame();
+    player.shaderDirty(view);
+    // What `stop` does with the engine's.
+    player.frame = false;
+    await run(16);
+    assert.equal(stepped, 0);
+    assert.equal(drawn.length, 1);
+    player.shaderDirty(view);
+    await run(32);
+    assert.equal(drawn.length, 2, "later changes still draw");
+  });
 });
 
 test("a screen effect over an animated shader asks for one shader frame at a time", () => {
@@ -11105,7 +11363,7 @@ test("after a two-finger transform gesture ends, the remaining finger reports it
     touchPath: [2], states: [state], x: 10, y: 0, startX: 10, startY: 0,
     layer: null, t: 0, vx: 0, vy: 0, pointerType: "touch", pressure: 0.5, tiltX: 0, tiltY: 0,
     press, longPress: press, pressed: true,
-    pan, panScrolls: [scroll], scroll, scrolls: [scroll],
+    pan: null, pans: [{ el: pan, scrolls: [scroll] }], scroll, scrolls: [scroll],
     zoom: scroll, pinch: pan, gate: pan, gateScrolls: [scroll], gateState: 0, mode: null,
   };
   player.pointers = new Map([[1, a], [2, b]]);
@@ -11157,7 +11415,7 @@ test("after a two-finger pinch zoom ends, the remaining finger reports its touch
     touchPath: [2], states: [state], x: 10, y: 0, startX: 10, startY: 0,
     layer: null, t: 0, vx: 0, vy: 0, pointerType: "touch", pressure: 0.5, tiltX: 0, tiltY: 0,
     press, longPress: press, pressed: true,
-    pan, panScrolls: [scroll], scroll, scrolls: [scroll],
+    pan: null, pans: [{ el: pan, scrolls: [scroll] }], scroll, scrolls: [scroll],
     zoom: scroll, pinch: pan, gate: pan, gateScrolls: [scroll], gateState: 0, mode: null,
   };
   player.pointers = new Map([[1, a], [2, b]]);

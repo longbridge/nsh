@@ -102,7 +102,8 @@ module:
   Components are called untracked with a props object whose changing props are getters; spreads go through `merge`.
   A spread that changes by the same rule (`{...props()}`, `{...p.inner}`) is passed as a function, alone too, which
   `merge` reads through on every access (its keys too) and a host element's `spread` calls in its effect, as Solid's
-  `mergeProps` does; a name or a literal is passed as it is.
+  `mergeProps` does; a name or a literal is passed as it is. That effect follows every prop of the spread but an
+  element (`tooltip`, `dragPreview`), which gets a binding of its own (`docs/dev/elements.md`).
   `ref={…}` sets a signal, calls a function or assigns a `let` variable or field; anything else is an error saying
   what to write.
 - **Static subtrees**: a view or text whose props are literals (strings, numbers, booleans, `null`, and arrays and
