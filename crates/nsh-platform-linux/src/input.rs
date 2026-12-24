@@ -3610,10 +3610,10 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
     {
         input.latch.borrow_mut().take();
     }
-    if input.wheel_listener.borrow().taker().is_some_and(&inside) {
+    if input.wheel_listener.borrow().taker().is_some_and(inside) {
         input.wheel_listener.borrow_mut().clear();
     }
-    if input.pinch_listener.borrow().taker().is_some_and(&inside) {
+    if input.pinch_listener.borrow().taker().is_some_and(inside) {
         input.pinch_listener.borrow_mut().clear();
     }
     let keys: Vec<Key> = input
@@ -3637,7 +3637,7 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
         finish(surface, p, true);
     }
     for p in input.pointers.borrow_mut().iter_mut() {
-        if p.pinch.as_ref().is_some_and(&inside) {
+        if p.pinch.as_ref().is_some_and(inside) {
             p.pinch = None;
         }
     }

@@ -2725,7 +2725,7 @@ mod tests {
 
     #[test]
     fn a_timer_no_instant_can_hold_stays_pending() {
-        let mut delay = Box::pin(timer(Duration::MAX));
+        let mut delay = std::pin::pin!(timer(Duration::MAX));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         assert!(delay.as_mut().poll(&mut cx).is_pending());

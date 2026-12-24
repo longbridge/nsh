@@ -941,7 +941,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
                     || p.item.as_ref().is_some_and(item_inside)
                     || p.candidates.iter().any(|(v, _)| inside(v))
                     || p.pressed.iter().any(&inside)
-                    || p.pinch.as_ref().is_some_and(&inside)
+                    || p.pinch.as_ref().is_some_and(inside)
                     || (p.reporting && p.path.contains(&removed_id))
                     || match &p.mode {
                         Mode::Pan(v) | Mode::Scroll(v, _) | Mode::Thumb(v, _) => inside(v),
@@ -1021,7 +1021,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
             if p.candidates.len() != before || target_removed {
                 p.gate = None;
             }
-            if p.pinch.as_ref().is_some_and(&inside) {
+            if p.pinch.as_ref().is_some_and(inside) {
                 p.pinch = None;
             }
             let active_owner = match &p.mode {
@@ -1110,7 +1110,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
     {
         input.latch.borrow_mut().take();
     }
-    if input.wheel_listener.borrow().taker().is_some_and(&inside) {
+    if input.wheel_listener.borrow().taker().is_some_and(inside) {
         input.wheel_listener.borrow_mut().clear();
     }
     if input.hover_item.borrow().as_ref().is_some_and(item_inside) {
