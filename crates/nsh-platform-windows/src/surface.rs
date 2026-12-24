@@ -509,9 +509,12 @@ pub(crate) struct Surface {
     placed: RefCell<Vec<(Rc<dyn Hosted>, RECT)>>,
     /// The window's composition while it has web views (each holds it).
     composition: RefCell<Weak<crate::compose::Composition>>,
-    /// A transparent window's composition, made with the window and kept
-    /// with it: its swap chain is a visual at the bottom of the tree
-    /// ([`AppOptions::transparent`](crate::AppOptions::transparent)).
+    /// The composition this surface's tree hangs on: a transparent
+    /// window's own, made with the window and kept with it
+    /// ([`AppOptions::transparent`](crate::AppOptions::transparent)); the
+    /// host's nested composition while embedded; a fresh own
+    /// composition after leaving an embedding. `None`: the HWND swap
+    /// chain.
     pub(crate) base: RefCell<Option<Rc<crate::compose::Composition>>>,
     /// The host surface and component view this surface is shown in,
     /// set only while its tree is nested in that host's composition
@@ -523,8 +526,9 @@ pub(crate) struct Surface {
     pub(crate) embedded_in: RefCell<Option<(Weak<Surface>, NodeId)>>,
     /// The window was made composition-shown (`base` at creation, a
     /// transparent top-level window or an NSH host's child): leaving an
-    /// embedding restores its own composition. A plain Win32 parent's
-    /// child has none and goes back to its HWND swap chain.
+    /// embedding puts its own composition back as `base` (installed as
+    /// `composition()` only per [`Surface::had_composition`]). A plain
+    /// Win32 parent's child has none and keeps its HWND swap chain.
     pub(crate) own_composition: Cell<bool>,
     /// The surface had a composition (`composition()` was `Some`) when
     /// it was embedded: leaving restores one only then (or when hosted
@@ -585,7 +589,8 @@ pub(crate) enum EmbedRefusal {
     HeldByOther,
     /// The host chain cycles back to this surface: never.
     Cycle,
-    /// The composition could not be made.
+    /// Nesting could not be made: no portal or nested composition, or
+    /// the surface is not composition-shown.
     Failed(windows::core::Error),
 }
 
@@ -2056,10 +2061,11 @@ impl Surface {
     }
 
     /// Registers `host` as waiting for this surface to let go: the next
-    /// transplant away wakes it ([`Surface::invalidate`], all its
-    /// windows), so its bind is retried without polling.
+    /// transplant of this surface wakes it ([`Surface::invalidate`],
+    /// all its windows), so its bind is retried without polling.
     pub(crate) fn note_host_waiting(&self, host: &Rc<Surface>) {
         let mut waiting = self.waiting_hosts.borrow_mut();
+        waiting.retain(|weak| weak.upgrade().is_some());
         if !waiting
             .iter()
             .any(|weak| weak.upgrade().is_some_and(|s| Rc::ptr_eq(&s, host)))
@@ -2087,6 +2093,10 @@ impl Surface {
         if self.painting.get() || self.swap.try_borrow_mut().is_err() {
             return false;
         }
+        debug_assert!(
+            !restore_composition || next.is_some(),
+            "a restored composition needs the base it installs"
+        );
         self.release_surface();
         if let Some(old) = self.base.borrow_mut().take() {
             old.detach();

@@ -777,7 +777,11 @@ pub(crate) fn style_changed(surface: &Surface, view: &NshView) {
 /// embedding restores a composition only then, or when the surface
 /// had one before.
 pub(crate) fn has_composed_hosts(surface: &Surface) -> bool {
-    surface.native.hosts.borrow().values().any(|host| {
+    // Borrowed (a host is being replaced): assume one remains.
+    let Ok(hosts) = surface.native.hosts.try_borrow() else {
+        return true;
+    };
+    hosts.values().any(|host| {
         if !host.item().composed() {
             return false;
         }
@@ -1377,7 +1381,9 @@ impl ComponentItem {
                 self.embed_retries.set(self.embed_retries.get() + 1);
                 view.changed();
             } else {
-                self.mark_fallback_owner(owner);
+                if !self.closed.get() {
+                    self.mark_fallback_owner(owner);
+                }
                 view.changed();
             }
             return false;
@@ -1565,7 +1571,7 @@ impl Hosted for ComponentItem {
     }
 
     fn composed(&self) -> bool {
-        self.composes.get()
+        self.composes.get() && !self.closed.get()
     }
 
     fn composed_in(&self, owner: HWND) -> bool {
@@ -1616,6 +1622,7 @@ impl Hosted for ComponentItem {
             if let Some(child) = child {
                 let pixels = (at.size.0.max(1) as u32, at.size.1.max(1) as u32);
                 if child.pixel_size() != pixels {
+                    // At the child's own DPI, as `window::sync_size` sizes it.
                     child.resized(pixels, crate::window::dpi(child.hwnd()) as f32 / 96.0);
                 }
             }
@@ -4104,6 +4111,157 @@ mod tests {
         host.stop();
         // SAFETY: destroying this test's own host window also destroys its child.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host.hwnd()) };
+    }
+
+    /// Deleting the last composed component releases the host surface's
+    /// composition (installed by `compose` for it): partial frames resume.
+    #[test]
+    fn deleting_the_component_releases_the_hosts_composition() {
+        use nsh_core::MountItem;
+
+        let Some((host, _child, _item, _hwnd)) = embedded_setup("test/embedded-release") else {
+            return;
+        };
+        let host_surface = host.surface();
+        host_surface.paint();
+        assert!(
+            host_surface.composition().is_some(),
+            "bound for the embedded component"
+        );
+        host_surface.apply(&nsh_core::MountBatch {
+            items: vec![MountItem::Delete { id: 60 }],
+        });
+        assert!(
+            host_surface.composition().is_none(),
+            "no hosted item remains"
+        );
+        host.stop();
+        // SAFETY: destroying this test's own host window also destroys its child.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host.hwnd()) };
+    }
+
+    /// A second host's view of the same child waits while the first holds
+    /// it; when the first lets go, the letting-go transplant wakes the
+    /// waiting host and its next frame nests the child there.
+    #[test]
+    fn a_waiting_view_nests_when_the_holder_lets_go() {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+
+        let Some((host_a, child_surface, _item_a, child_hwnd)) =
+            embedded_setup("test/embedded-wake-a")
+        else {
+            return;
+        };
+        let surface_a = host_a.surface();
+        surface_a.paint();
+        assert!(child_surface.is_embedded(), "nested under the first host");
+
+        let host_b = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (300, 200),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hwnd_b = host_b.hwnd();
+        host_b.register_component(
+            "test/embedded-wake-b",
+            Rc::new(move |_| Box::new(EmbeddedWindow(child_hwnd))),
+        );
+        let surface_b = host_b.surface();
+        surface_b.start(nsh_engine::EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<EmptyHost>(|| ()),
+        )));
+        let (w, h) = surface_b.size();
+        surface_b.root.state_mut().frame = crate::geom::rect(0.0, 0.0, w, h);
+        surface_b.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 61,
+                    kind: ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 61,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 61,
+                    frame: crate::geom::rect(20.0, 20.0, 120.0, 80.0),
+                },
+                MountItem::Component {
+                    id: 61,
+                    name: "test/embedded-wake-b".into(),
+                },
+            ],
+        });
+        let item_b = component_item(surface_b, 61).unwrap();
+        surface_b.paint();
+        assert!(
+            item_b.portal.borrow().is_none(),
+            "held by the first host: not nested here yet"
+        );
+        assert!(
+            child_surface
+                .embedded_in()
+                .is_some_and(|(h, _)| h.upgrade().is_some_and(|s| Rc::ptr_eq(&s, surface_a)))
+        );
+        for _ in 0..3 {
+            if !surface_b.has_damage() {
+                break;
+            }
+            surface_b.paint();
+        }
+        assert!(!surface_b.has_damage());
+
+        surface_a.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 60 }],
+        });
+        assert!(!child_surface.is_embedded(), "let go");
+        assert!(
+            surface_b.has_damage(),
+            "the letting-go transplant woke the waiting host"
+        );
+        // The woken frame binds it here (driven at the seam, as in the
+        // move test: a hidden test window's frame may be retrying).
+        let at = crate::compose::Placement {
+            matrix: windows_numerics::Matrix3x2::translation(20.0, 20.0),
+            size: (120, 80),
+            clip: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: 300.0,
+                bottom: 200.0,
+            },
+            radii: [0.0; 4],
+            continuous: false,
+            alpha: 1.0,
+        };
+        assert!(
+            item_b.compose_at_in(hwnd_b, Some(&at), &[]),
+            "binds after the holder let go"
+        );
+        assert!(
+            child_surface
+                .embedded_in()
+                .is_some_and(|(h, _)| h.upgrade().is_some_and(|s| Rc::ptr_eq(&s, surface_b))),
+            "nested under the waiting host"
+        );
+        assert!(item_b.portal.borrow().is_some());
+
+        surface_b.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 61 }],
+        });
+        host_b.stop();
+        host_a.stop();
+        // SAFETY: destroying this test's own windows; the child window's
+        // parent is the second host's by now.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_b);
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host_a.hwnd());
+        }
     }
 
     /// A plain Win32 parent's child is not composition-shown at creation:

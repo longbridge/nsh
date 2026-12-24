@@ -133,9 +133,11 @@ static NEXT_COMPOSITION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::At
 /// The DirectComposition tree of one surface's window. Made with its first
 /// web view or composed component, or at creation for a transparent
 /// window and a child window of an NSH host's
-/// ([`crate::window::create`], kept with the window). A made-for-hosts
-/// tree is gone with the last web view or composed component (each
-/// [`Portal`], and each composed component's item, holds it).
+/// ([`crate::window::create`] — kept with the window, and made anew when
+/// an embedding is left); a nested tree has no window of its own. A
+/// made-for-hosts tree is gone with the last web view or composed
+/// component (each [`Portal`], and each composed component's item,
+/// holds it).
 pub(crate) struct Composition {
     id: u64,
     device: IDCompositionDesktopDevice,

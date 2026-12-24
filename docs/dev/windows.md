@@ -93,8 +93,8 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   its `WM_NCHITTEST` returns `HTTRANSPARENT` where host content drawn after the component covers the point.
   A plain Win32 host's child keeps the HWND swap chain and opaque background it always had. Under a rotated or
   perspective ancestor the visual matrix carries the transform and the window takes the placement's axis-aligned
-  bounds, so its input rectangle does not follow the rotation; under a non-uniform scale the panel's corner radii
-  (one per corner in `Placement`) follow the x scale.
+  bounds, so its input rectangle does not follow the rotation; a flip lays out unmirrored at its AABB size; under a
+  non-uniform scale the panel's corner radii (one per corner in `Placement`) follow the x scale.
 - **Backdrop views** (`backdrop.rs`). `windows={{ backdrop: { material: "blur" } }}` (`WindowsBackdrop::default()`) puts the system's
   blur of what is behind a see-through window under one view: a host backdrop brush (`CreateHostBackdropBrush`, with
   `DWMWA_USE_HOSTBACKDROPBRUSH`), a `Windows.UI.Composition` object that cannot join NSH's DirectComposition tree. A

@@ -498,8 +498,7 @@ impl<'a> DrawCx<'a> {
         let t = m.to_3x2();
         // An embedded surface lays out at the scaled size, so the
         // transform's scale is in its texture, not in the visual: only
-        // the translation remains (the scaled bounds' corner, as on
-        // `main` where the child window takes the scaled bounds).
+        // the translation remains, at the scaled bounds' corner.
         // Axis-aligned affine only (any sign: a flip's bounds are its
         // AABB); rotations and 3D transforms take the generic path
         // below, where the matrix carries them as it does a web view's
