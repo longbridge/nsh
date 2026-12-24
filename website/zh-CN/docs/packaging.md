@@ -832,7 +832,7 @@ nsh update-manifest *.tar.gz *.zip --notes CHANGES.md --key keys/update.secret
 | 问题 | 处理方法 |
 |---|---|
 | `error while loading shared libraries: libgtk-4.so.1`（或 `libwebkitgtk-6.0.so.4`） | 安装上文列出的运行时库。 |
-| `version 'GLIBC_2.39' not found` | 应用在比用户更新的发行版上打包：换一个较旧的发行版打包。 |
+| `version 'GLIBC_2.41' not found` | 应用在比用户更新的发行版上打包：换一个较旧的发行版打包。 |
 | 应用没有出现在启动器中 | 桌面条目不在 `~/.local/share/applications` 中，或它的 `Exec` 找不到可执行文件：把可执行文件链接到 `PATH` 上。 |
 | 启动器显示通用图标，或应用运行时出现第二个图标 | 图标不在图标主题目录中，或桌面条目被改了名：保持文件名为 `<id>.desktop`，`StartupWMClass` 与它对应。 |
 | `exec format error` | 归档是为另一种处理器构建的：在 `x86_64` 和 `aarch64` 上分别打包。 |

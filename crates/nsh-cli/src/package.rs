@@ -3204,13 +3204,7 @@ fn package_linux(
     }
     let resources = dir.join("nsh");
     fs::create_dir_all(&resources)?;
-    fs::copy(&runner, dir.join(executable))
-        .with_context(|| format!("copy {}", runner.display()))?;
-    let mut exe = fs::read(dir.join(executable))?;
-    if crate::elf::weaken_optional_versions(&mut exe) {
-        // Written over the copy, which keeps its mode.
-        fs::write(dir.join(executable), exe)?;
-    }
+    copy_linux_program(&runner, &dir.join(executable))?;
     if runner.starts_with(options.out) {
         let _ = fs::remove_file(&runner);
     }
@@ -3330,6 +3324,27 @@ fn package_linux(
 /// `tui.pointsPerCell`. The same as `<out>/<stem>.tar.gz`. An app with
 /// Rust crates gets its own host, built optimized with them (as `nsh run
 /// --target tui` builds it); a TSX app gets the prebuilt one.
+/// Copies the executable `from` to `to`, where it starts without the versions
+/// of its libraries it can do without
+/// ([`crate::elf::weaken_optional_versions`]); one that is not Linux's as it
+/// is.
+fn copy_linux_program(from: &Path, to: &Path) -> anyhow::Result<()> {
+    let copy = || format!("copy {}", from.display());
+    let mut exe = fs::read(from).with_context(copy)?;
+    if !crate::elf::weaken_optional_versions(&mut exe) {
+        fs::copy(from, to).with_context(copy)?;
+        return Ok(());
+    }
+    fs::write(to, exe).with_context(copy)?;
+    // Not the mode of a read-only one, which could not be written over.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(to, fs::Permissions::from_mode(0o755)).with_context(copy)?;
+    }
+    Ok(())
+}
+
 fn package_tui(
     options: &PackageOptions<'_>,
     config: &AppConfig,
@@ -3359,7 +3374,7 @@ fn package_tui(
     }
     let resources = dir.join("nsh");
     fs::create_dir_all(&resources)?;
-    fs::copy(&host, dir.join(&executable)).with_context(|| format!("copy {}", host.display()))?;
+    copy_linux_program(&host, &dir.join(&executable))?;
     // A Rust app has no bundle: the host runs its root.
     if !built.rust_root {
         fs::write(resources.join("bundle.nshc"), &built.bytecode)?;

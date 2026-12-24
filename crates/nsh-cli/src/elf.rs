@@ -53,7 +53,8 @@ impl<'a> Elf<'a> {
     fn contents(self, header: usize) -> Option<Range<usize>> {
         // `sh_offset` and `sh_size`.
         let start = self.long(header, 0x18)?;
-        Some(start..start.checked_add(self.long(header, 0x20)?)?)
+        let end = start.checked_add(self.long(header, 0x20)?)?;
+        (end <= self.0.len()).then_some(start..end)
     }
 
     /// The versions the file needs, of all its libraries.
@@ -77,27 +78,32 @@ impl<'a> Elf<'a> {
                     index: self.half(at, 6)?,
                     flags_at: at.checked_add(4)?,
                 });
-                at = at.checked_add(self.word(at, 12)?)?;
+                match self.word(at, 12)? {
+                    0 => break,
+                    next => at = at.checked_add(next)?,
+                }
             }
-            library = library.checked_add(self.word(library, 12)?)?;
+            match self.word(library, 12)? {
+                0 => break,
+                next => library = library.checked_add(next)?,
+            }
         }
         Some(out)
     }
 
-    /// The versions (by index, as `.gnu.version` names them) of the symbols
-    /// the file refers to, and whether each symbol is weak.
+    /// The versions (by index, as `.gnu.version` names them) of the file's
+    /// symbols, and whether it does without each.
     fn wanted(self) -> Option<Vec<(usize, bool)>> {
         let symbols = self.contents(self.section_of(SHT_DYNSYM)?)?;
         let versions = self.contents(self.section_of(SHT_GNU_VERSYM)?)?;
         symbols
             .step_by(24)
             .zip(versions.step_by(2))
-            // `st_shndx`: undefined, so another file's.
-            .filter(|(symbol, _)| self.half(*symbol, 6) == Some(0))
             .map(|(symbol, version)| {
-                // `st_info`: the binding is `STB_WEAK`. A version's top bit
-                // hides it.
-                let weak = self.field::<1>(symbol, 4)?[0] >> 4 == 2;
+                // `st_info`: the binding is `STB_WEAK`; `st_shndx`: undefined
+                // (a library's variable the file has a copy of is not, and
+                // it needs its version). A version's top bit hides it.
+                let weak = self.field::<1>(symbol, 4)?[0] >> 4 == 2 && self.half(symbol, 6)? == 0;
                 Some((self.half(version, 0)? & 0x7fff, weak))
             })
             .collect()
@@ -122,9 +128,12 @@ pub(crate) fn glibc_needed(exe: &[u8]) -> Option<(u32, u32)> {
     versions.filter_map(|n| glibc_version(n.name)).max()
 }
 
-/// `(2, 39)` of `GLIBC_2.39`; `None` of what names no release
-/// (`GLIBC_ABI_DT_RELR`) or another library's version.
+/// `(2, 39)` of `GLIBC_2.39`; `None` of another library's version.
 fn glibc_version(name: &[u8]) -> Option<(u32, u32)> {
+    if name == b"GLIBC_ABI_DT_RELR" {
+        // Packed relocations, which glibc reads since 2.36.
+        return Some((2, 36));
+    }
     let version = std::str::from_utf8(name).ok()?.strip_prefix("GLIBC_")?;
     let mut parts = version.split('.');
     let major = parts.next()?.parse().ok()?;
@@ -230,11 +239,13 @@ mod tests {
         let exe = elf(
             &[
                 &["GLIBC_2.34", "LIBFOO_9.1"],
-                &["GLIBC_2.9", "GLIBC_2.35", "GLIBC_ABI_DT_RELR"],
+                &["GLIBC_2.9", "GLIBC_2.35", "GLIBC_PRIVATE"],
             ],
             &[],
         );
         assert_eq!(glibc_needed(&exe), Some((2, 35)));
+        let packed = elf(&[&["GLIBC_2.35", "GLIBC_ABI_DT_RELR"]], &[]);
+        assert_eq!(glibc_needed(&packed), Some((2, 36)));
         assert_eq!(glibc_needed(&elf(&[&["LIBFOO_1.0"]], &[])), None);
     }
 
