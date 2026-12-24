@@ -980,7 +980,7 @@ fn steps(v: &str) -> Option<f32> {
 fn fraction(v: &str) -> Option<f32> {
     let (a, b) = v.split_once('/')?;
     let (a, b) = (int(a)?, int(b)?);
-    (b > 0.0).then(|| a / b)
+    (b > 0.0).then_some(a / b)
 }
 
 /// A CSS `<ratio>` (`2.39/1`, `4 / 3`, `16/9.5`): two positive finite numbers
@@ -990,7 +990,7 @@ fn arbitrary_ratio(v: &str) -> Option<f32> {
     let a = css::number(a.trim())?;
     let b = css::number(b.trim())?;
     (a > 0.0 && b > 0.0)
-        .then(|| a / b)
+        .then_some(a / b)
         .filter(|r| r.is_finite() && *r > 0.0)
 }
 

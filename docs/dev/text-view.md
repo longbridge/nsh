@@ -31,7 +31,10 @@ colored with the theme's tokens; the app restyles each part over it.
   Markdown is read to a depth (32 levels of blocks and inline content): what lies deeper is its text, gathered without
   recursion, and markdown-rs's tree, as deep as the input nests, is dropped without it (`mdast_tree.rs`, which
   `RichEditor`'s Markdown format uses too), so a reply of thousands of nested quotes or lists cannot run the stack
-  out. Streaming repair removes trailing marker runs (`a * * *`) in a loop for the same reason.
+  out. Both read through `mdast_parse.rs`: markdown-rs ends a block left open in a list item (fenced code, math, an
+  HTML comment) one line late and panics when a list of another kind starts there, so the text is split before that
+  line and read in parts. A text it still panics on is shown as its source by `TextView` and an error of
+  `RichEditor`'s `setContent` (on the web a panic ends the app). Streaming repair removes trailing marker runs (`a * * *`) in a loop for the same reason.
 - **Blocks are rows of an `Each`, keyed by position and kind** (`BlockKey`, avoiding heap allocations for built-in blocks). A streamed reply grows at its
   end: the blocks before it parse to equal values and keep their nodes, the block being written keeps its row (same
   position, same kind) and only that row is made again. A block that changes kind mid-stream (a paragraph becoming a
@@ -451,6 +454,7 @@ module, which has everything.
 - Rows are made again only when their value changes (`Each` with the position and kind as the key, the row's item as
   the value), and render functions only when their value changes.
 - A disclosure makes its content only while open.
+- Typeset formulas (`math.rs`) cache RaTeX's em-space display lists (and rejected TeX fragments) in a bounded 512-entry LRU cache keyed by `(tex, display)`, so streaming chunks in an open paragraph or quote, recycled list rows, and theme or size changes skip re-parsing and re-laying out unchanged formulas.
 - Images default to their natural size (one `image_size` read each), at most the width of the text. An app's
   `renderImage` element on its own (a paragraph or a cell of images) sits in a view as wide as the text, so its own
   `w-full` fills the text's width and its `max-w-full` holds it there; in a line of text it keeps the size it asks for.
