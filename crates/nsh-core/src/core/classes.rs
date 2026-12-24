@@ -215,6 +215,15 @@ impl Part {
     }
 }
 
+/// The header colors resolved from a screen's `Part::Header` classes and
+/// inline style, cached so unchanged restyles do not resend `ScreenConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeaderColors {
+    pub(super) background: Option<Color>,
+    pub(super) title: Option<Color>,
+    pub(super) tint: Option<Color>,
+}
+
 /// What only some nodes have ([`super::Node`]'s `parts`).
 #[derive(Debug, Default)]
 pub(super) struct NodeParts {
@@ -232,6 +241,8 @@ pub(super) struct NodeParts {
     /// `contentClass`; a typed list has none): they are parsed again when
     /// the theme or the design tokens they read change.
     class_names: Vec<(Part, Box<str>)>,
+    /// The last resolved colors of [`Part::Header`].
+    header: Option<HeaderColors>,
     /// The group whose press it shows as a part (`Prop::ProjectedActive`).
     active_group: Option<&'static str>,
     /// It was last styled with that group's press.
@@ -432,7 +443,6 @@ impl<M: TextEngine> Core<M> {
             self.all_hero_links_changed();
         }
         self.restyle_where(changed);
-        self.parts_restyled();
     }
 
     /// The platform reports interaction states of view `id` (`active:`,
@@ -1316,7 +1326,13 @@ impl<M: TextEngine> Core<M> {
         match part {
             Part::Header => {
                 if self.nodes[key as usize].kind == Kind::Screen {
-                    self.mark(key, dirty::SCREEN);
+                    let colors = self.header_colors(key);
+                    if let Some(parts) = self.nodes[key as usize].parts.as_deref_mut()
+                        && parts.header != colors
+                    {
+                        parts.header = colors;
+                        self.mark(key, dirty::SCREEN);
+                    }
                 }
             }
             Part::Content => {
@@ -1329,6 +1345,18 @@ impl<M: TextEngine> Core<M> {
             }
             _ => {}
         }
+    }
+
+    /// The background, title and tint colors resolved from `key`'s
+    /// `Part::Header` classes and inline style; `None` when it has neither.
+    pub(super) fn header_colors(&self, key: Key) -> Option<HeaderColors> {
+        let style = self.part_resolved(key, Part::Header)?;
+        let background = style.view.background_color;
+        Some(HeaderColors {
+            background: (background.0 & 0xff != 0).then_some(background),
+            title: style.text.color,
+            tint: style.view.tint_color,
+        })
     }
 
     /// The padding, gaps and cell alignment a list's `contentClass` sets.
@@ -1434,20 +1462,6 @@ impl<M: TextEngine> Core<M> {
         }
         if content {
             self.part_changed(key, Part::Content);
-        }
-    }
-
-    /// The parts whose classes resolve again when the environment changes
-    /// (a header's `dark:` colors).
-    fn parts_restyled(&mut self) {
-        let keys: Vec<(Key, Part)> = self
-            .nodes
-            .iter()
-            .filter_map(|(k, n)| Some((k as Key, n.parts.as_deref()?)))
-            .flat_map(|(k, p)| p.classes.iter().map(move |(part, _)| (k, *part)))
-            .collect();
-        for (key, part) in keys {
-            self.part_changed(key, part);
         }
     }
 
@@ -1751,19 +1765,30 @@ impl<M: TextEngine> Core<M> {
         self.components.environment.window
     }
 
-    /// Restyles the nodes whose classes depend on any of `changed`.
+    /// Restyles the nodes and node parts whose classes depend on any of `changed`.
     pub(super) fn restyle_where(&mut self, changed: u16) {
         if changed == 0 {
             return;
         }
-        let keys: Vec<Key> = self
-            .nodes
-            .iter()
-            .filter(|(_, n)| n.classes.as_ref().is_some_and(|c| c.deps() & changed != 0))
-            .map(|(k, _)| k as Key)
-            .collect();
+        let mut keys = Vec::new();
+        let mut parts = Vec::new();
+        for (k, n) in self.nodes.iter() {
+            if n.classes.as_ref().is_some_and(|c| c.deps() & changed != 0) {
+                keys.push(k as Key);
+            }
+            if let Some(node_parts) = n.parts.as_deref() {
+                for (part, classes) in &node_parts.classes {
+                    if classes.deps() & changed != 0 {
+                        parts.push((k as Key, *part));
+                    }
+                }
+            }
+        }
         for key in keys {
             self.restyle(key);
+        }
+        for (key, part) in parts {
+            self.part_changed(key, part);
         }
     }
 
