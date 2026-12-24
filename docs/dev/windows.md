@@ -744,12 +744,13 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   `UIA_AutomationFocusChangedEventId` when the resolved item changes or clears,
   without moving native or RichEdit keyboard focus
   (`Environment::reads_active_descendants: true`).
-  `GetFocus` names what got the focus last: a client's `SetFocus` on a link or
+  `GetFocus` names what got the focus last. A client's `SetFocus` on a link or
   an element the keyboard cannot reach holds until the keyboard focus moves or
   is asked for again, or a key other than a modifier reaches the control that
-  has it; on the row the app gave the accessibility focus inside that control,
-  if any (`access::keyboard_focus_kept`). `SetFocus`, like every action of a client, refuses disabled elements
-  and those a modal covers (`Target::accepts_actions`).
+  has it. The focus then comes back to that control, or to the row inside it
+  that the app gave the accessibility focus (`access::keyboard_focus_kept`).
+  `SetFocus`, like every action of a client, refuses disabled elements and those
+  a modal covers (`Target::accepts_actions`).
   `Table` and `Grid` views expose `Table` and `DataGrid` control types with
   the Grid and Table patterns; `Row`, `Cell`, and `ColumnHeader` expose
   `DataItem` (rows localized as `"row"`) and `HeaderItem`, with GridItem and
