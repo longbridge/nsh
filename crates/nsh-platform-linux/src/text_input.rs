@@ -172,6 +172,18 @@ impl Editor {
         }
     }
 
+    /// Takes the input method off an editor that is given up. Since GTK 4.24
+    /// an editor is its input method's client until it is disposed, and the
+    /// Fcitx and IBus modules hold their client: the two would keep each
+    /// other, and the editor's text, alive for good.
+    fn release_input_method(&self) {
+        let none = Some("gtk-im-context-none");
+        match self {
+            Editor::Line(t) => t.set_im_module(none),
+            Editor::Area { view, .. } => view.set_im_module(none),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         match self {
             Editor::Line(t) => t.text_length() == 0,
@@ -708,6 +720,7 @@ impl Drop for InputState {
         {
             window.disconnect(handler);
         }
+        self.editor.get_mut().release_input_method();
     }
 }
 
@@ -1205,6 +1218,12 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             attach(cx, &editor, &input);
         }
         *input.editor.borrow_mut() = editor.clone();
+        // A line reports this as a change of its text, which is no edit.
+        input.applying.set(true);
+        old.release_input_method();
+        input.applying.set(false);
+        // They hold the text view they were measured for.
+        input.lines.take();
         crate::access::editor_replaced(surface, view, &editor.widget());
         input.replace_text(&text);
         place(view, &input);
@@ -2413,6 +2432,145 @@ mod tests {
                 );
                 let themed = drawn(ink);
                 assert!(plain == themed, "themed (multiline={multiline})");
+            }
+        });
+    }
+
+    /// An input method module that holds its client widget, as Fcitx's and
+    /// IBus's for GTK 4 do.
+    mod holding_im {
+        use std::cell::RefCell;
+
+        use gtk4::{self as gtk, gio, glib, prelude::*, subclass::prelude::*};
+
+        pub(super) const NAME: &str = "nsh-test-holding";
+
+        #[derive(Default)]
+        pub(super) struct Imp {
+            client: RefCell<Option<gtk::Widget>>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for Imp {
+            const NAME: &'static str = "NshTestHoldingIm";
+            type Type = Im;
+            type ParentType = gtk::IMContext;
+
+            /// GTK's own `get_preedit_string`: the binding's writes the
+            /// cursor where GTK, which wants only the text, passes null.
+            fn class_init(class: &mut Self::Class) {
+                let class = std::ptr::from_mut(class).cast::<gtk::ffi::GtkIMContextClass>();
+                // SAFETY: the class of a type derived from `GtkIMContext`
+                // starts with that type's, as its parent's class is one,
+                // and both live as long as their types, which are static.
+                unsafe {
+                    let parent = glib::gobject_ffi::g_type_class_peek_parent(class.cast())
+                        .cast::<gtk::ffi::GtkIMContextClass>();
+                    (*class).get_preedit_string = (*parent).get_preedit_string;
+                }
+            }
+        }
+
+        impl ObjectImpl for Imp {}
+
+        impl IMContextImpl for Imp {
+            fn set_client_widget<P: IsA<gtk::Widget>>(&self, widget: Option<&P>) {
+                let old = self.client.replace(widget.map(|w| w.clone().upcast()));
+                drop(old);
+            }
+        }
+
+        glib::wrapper! {
+            pub(super) struct Im(ObjectSubclass<Imp>) @extends gtk::IMContext;
+        }
+
+        pub(super) fn register() {
+            gio::IOExtensionPoint::implement("gtk-im-module", Im::static_type(), NAME, -1);
+        }
+    }
+
+    /// #7797: an input method that holds its client keeps no editor alive
+    /// once its input is unmounted or changes `multiline`.
+    #[test]
+    fn a_discarded_editor_is_freed_from_an_input_method_that_holds_it() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            holding_im::register();
+            for multiline in [false, true] {
+                let input = |multiline| MountItem::Input {
+                    id: 2,
+                    config: Box::new(InputConfig {
+                        multiline,
+                        ..Default::default()
+                    }),
+                };
+                let surface = surface();
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: 2,
+                            kind: ViewKind::Input,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: 2,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id: 2,
+                            frame: frame(0.0, 0.0, 160.0, 60.0),
+                        },
+                        input(multiline),
+                    ],
+                );
+                // The editor as a desktop with such a module makes it, its
+                // module loaded.
+                let held = || {
+                    let editor = editor(&view(&surface, 2)).expect("an editor");
+                    editor.set_property("im-module", holding_im::NAME);
+                    let im = im_context(&editor).expect("an input method");
+                    im.reset();
+                    editor.downgrade()
+                };
+                let window = show(&surface);
+
+                let replaced = held();
+                let state = view(&surface, 2)
+                    .state()
+                    .input
+                    .clone()
+                    .expect("input state");
+                // A value set with the switch is newer than the user's edits.
+                let count = state.count.get();
+                let value = MountItem::InputValue {
+                    id: 2,
+                    text: "value".into(),
+                    count,
+                };
+                apply(&surface, &[input(!multiline), value]);
+                assert_eq!(state.count.get(), count, "the switch is no edit");
+                assert_eq!(state.editor.borrow().text(), "value");
+                drop(state);
+                assert!(
+                    wait_until(|| replaced.upgrade().is_none()),
+                    "the replaced editor is freed (multiline={multiline})"
+                );
+
+                let removed = held();
+                apply(
+                    &surface,
+                    &[MountItem::Remove { id: 2 }, MountItem::Delete { id: 2 }],
+                );
+                assert!(
+                    wait_until(|| removed.upgrade().is_none()),
+                    "the unmounted editor is freed (multiline={})",
+                    !multiline
+                );
+                window.destroy();
             }
         });
     }
