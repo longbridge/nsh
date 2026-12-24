@@ -242,6 +242,10 @@ impl<M: TextEngine> Core<M> {
             drag: drag::DragState::default(),
             #[cfg(not(target_arch = "wasm32"))]
             videos: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            audio_players: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            temp_session: None,
         }
     }
 

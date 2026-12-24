@@ -1,4 +1,6 @@
 mod apply;
+#[cfg(not(target_arch = "wasm32"))]
+mod audio_source;
 mod canvas_render;
 mod classes;
 mod commit;
@@ -61,6 +63,8 @@ mod views;
 mod watch;
 mod web_evaluation;
 mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use audio_source::AudioWritten;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use video_source::VideoWritten;
 
@@ -2707,6 +2711,12 @@ pub struct Core<M: TextEngine> {
     /// The files of the videos given a `blob:` URL or a `data:` URI.
     #[cfg(not(target_arch = "wasm32"))]
     videos: video_source::Videos,
+    /// The `AudioPlayer`s given a `blob:` URL or a `data:` URI.
+    #[cfg(not(target_arch = "wasm32"))]
+    audio_players: audio_source::Players,
+    /// Where both write their files, made at the first write.
+    #[cfg(not(target_arch = "wasm32"))]
+    temp_session: Option<std::sync::Arc<temp_media::Session>>,
 }
 
 impl<M: TextEngine + 'static> Core<M> {
