@@ -199,6 +199,14 @@ let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
 多选对话框返回 `Ok(vec![])`，无法显示时返回错误（Linux 上没有文件选择 portal 时，
 以及没有文件对话框的平台上）。请求失败时一律返回错误，不返回 `false`。
 
+如果用户选择一次目录后，应用要在本次运行中向该目录写多个文件（例如导出或生成资源），
+可在 `.open_folder()` 或 `.open_folders()` 前调用 `.write(true)`，设置
+`OpenDialog::write` 请求标志。平台后端与 TSX 的
+`FileDialog.openFolder({ write: true })` / `openFolders({ write: true })` 绑定会使用该
+标志；在沙箱化的 TSX 应用中，由该绑定在 `fs/promises` 里为所选目录及其下全部子路径
+授予本次运行范围内的读写权限。Rust 调用方直接取得所选路径，其文件访问仍受宿主
+`capabilities.fs` 授权上限约束。
+
 ```rust
 use nsh_core::prelude::*;
 

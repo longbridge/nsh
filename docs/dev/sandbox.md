@@ -229,8 +229,11 @@ filesystem anyway, and no capability gates them. The dialogs give only what the 
 paths before the platform sees them. Their JS face, `nsh/desktop`'s `openPath`, `revealPath`, `moveToTrash` and
 `FileDialog` (`runtime/desktop_files.rs`), checks a capability in its module call, as `openUrl` does: `fs.read`
 for opening and revealing, `fs.write` for the trash (it removes), `picker` for `FileDialog` (whose confirmed open paths
-grant run-scoped read access and whose confirmed save path grants run-scoped write and read access to that exact file,
-still bounded by any host grant).
+grant run-scoped read access, whose confirmed save path grants run-scoped write and read access to that exact file,
+whose `openFolder` / `openFolders` grant read access to the chosen folders and everything below them, and whose
+`openFolder({ write: true })` / `openFolders({ write: true })` additionally grant run-scoped write access there,
+still bounded by any host grant and confined to the chosen roots by `fs/promises`). The picked, saved and pasted
+grants bypass the app's own declared roots but not a narrower host grant.
 
 `nsh`'s native SDK transport (`embedding.md` "The host channel") checks `capabilities.host` for calls and
 posts before invoking embedding code, using the same name rules and grants as the platform transport. Its bounds are checked in Rust (`nsh_core::host_channel`, `nsh-js` `host_channel.rs`): event names of 1 to 256 bytes,

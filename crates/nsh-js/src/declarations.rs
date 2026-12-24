@@ -1554,6 +1554,29 @@ declare const text: "export default ignored";
         }
     }
 
+    /// `FileDialog.openFolder` / `openFolders` declare the opt-in `write`
+    /// option, generated from the runtime's `OpenFolderOptions`.
+    #[test]
+    fn desktop_declaration_includes_folder_write_option() {
+        let files = bodies(&[nsh_base::registry().into()]);
+        let (_, body) = files
+            .iter()
+            .find(|(path, _)| path == "nsh/desktop.d.ts")
+            .expect("nsh/desktop.d.ts");
+        let start = body
+            .find("export interface OpenFolderOptions")
+            .expect("OpenFolderOptions");
+        let end = body[start..]
+            .find("\n}\n")
+            .map(|i| start + i + 3)
+            .expect("end of OpenFolderOptions");
+        assert!(
+            body[start..end].contains("write?: boolean | null;"),
+            "{}",
+            &body[start..end]
+        );
+    }
+
     #[test]
     fn media_session_declares_writable_properties_and_action_handler() {
         let files = bodies(&[nsh_base::registry().into()]);

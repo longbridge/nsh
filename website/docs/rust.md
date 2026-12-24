@@ -227,6 +227,14 @@ dialogs answer `Ok(vec![])` when the user cancels, and an error when they cannot
 (on Linux without a file chooser portal, or on platforms without file dialogs). Every
 request that fails answers its error, never `false`.
 
+For a folder chosen once that the app will write several files into during this run
+(exports, generated assets), call `.write(true)` before `.open_folder()` or
+`.open_folders()` to set the `OpenDialog::write` request flag. Platform backends and the
+TSX `FileDialog.openFolder({ write: true })` / `openFolders({ write: true })` binding use
+that flag; TSX is what grants a sandboxed `fs/promises` app run-scoped read and write
+access to the picked folder and everything below it. Rust callers already receive the
+picked paths directly and remain bounded by the host's `capabilities.fs` grant.
+
 ```rust
 use nsh_core::prelude::*;
 

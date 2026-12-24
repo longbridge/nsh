@@ -8,8 +8,9 @@
 //! `openPath` and `revealPath` need the path granted by
 //! `capabilities.fs.read` (or picked, saved, pasted or dropped by the
 //! user); `moveToTrash` removes it, so it needs `capabilities.fs.write`
-//! (or a path chosen in `FileDialog.saveFile`); `FileDialog` needs
-//! `"picker": true`.
+//! (or a path chosen in `FileDialog.saveFile`, or below a folder picked
+//! with `FileDialog.openFolder` / `openFolders` and `write: true`);
+//! `FileDialog` needs `"picker": true`.
 
 use std::path::{Path, PathBuf};
 
@@ -199,7 +200,7 @@ impl FileDialog {
         Ok(Later::new(async move {
             match dialog.open_file().await {
                 Ok(Some(path)) => {
-                    super::fs::grant_picked_paths(&locals, std::slice::from_ref(&path));
+                    super::fs::grant_picked_paths(&locals, std::slice::from_ref(&path), false);
                     Ok(Some(path.display().to_string()))
                 }
                 Ok(None) => Ok(None),
@@ -224,7 +225,7 @@ impl FileDialog {
         Ok(Later::new(async move {
             match dialog.open_files().await {
                 Ok(paths) => {
-                    super::fs::grant_picked_paths(&locals, &paths);
+                    super::fs::grant_picked_paths(&locals, &paths, false);
                     Ok(paths
                         .into_iter()
                         .map(|path| path.display().to_string())
@@ -239,11 +240,13 @@ impl FileDialog {
     /// resolves with the chosen absolute path, or `null` when the user
     /// cancels. Nothing is read: for the rest of the run, `fs/promises` can
     /// read the picked folder and everything below it whatever
-    /// `capabilities.fs.read` declares. Writing still needs
-    /// `capabilities.fs.write`. Desktops only; rejects with
-    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` off desktops, with
-    /// `ERR_ACCESS_DENIED` without `"picker": true`, and with a `TypeError`
-    /// for a relative `directory`.
+    /// `capabilities.fs.read` declares. With `write: true`, the chosen
+    /// folder and everything below it are also writable in `fs/promises`;
+    /// without it, writing still needs `capabilities.fs.write`. A host
+    /// grant that narrows `fs.read` or `fs.write` still applies. Desktops
+    /// only; rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` off
+    /// desktops, with `ERR_ACCESS_DENIED` without `"picker": true`, and
+    /// with a `TypeError` for a relative `directory`.
     pub(crate) fn open_folder(
         options: Option<OpenFolderOptions>,
         sys: System,
@@ -251,11 +254,12 @@ impl FileDialog {
         desktop_only(&sys, "FileDialog.openFolder")?;
         picker_granted(&sys)?;
         let dialog = options.unwrap_or_default().dialog()?;
+        let write = dialog.write;
         let locals = sys.locals.clone();
         Ok(Later::new(async move {
             match dialog.open_folder().await {
                 Ok(Some(path)) => {
-                    super::fs::grant_picked_paths(&locals, std::slice::from_ref(&path));
+                    super::fs::grant_picked_paths(&locals, std::slice::from_ref(&path), write);
                     Ok(Some(path.display().to_string()))
                 }
                 Ok(None) => Ok(None),
@@ -268,7 +272,9 @@ impl FileDialog {
     /// and resolves with the chosen absolute paths, or `[]` when the user
     /// cancels. For the rest of the run, `fs/promises` can read each picked
     /// folder and everything below it whatever `capabilities.fs.read`
-    /// declares. Desktops only; rejects as `FileDialog.openFolder` does.
+    /// declares. With `write: true`, each chosen folder and everything below
+    /// it are also writable in `fs/promises`, still bounded by a narrower
+    /// host grant. Desktops only; rejects as `FileDialog.openFolder` does.
     pub(crate) fn open_folders(
         options: Option<OpenFolderOptions>,
         sys: System,
@@ -276,11 +282,12 @@ impl FileDialog {
         desktop_only(&sys, "FileDialog.openFolders")?;
         picker_granted(&sys)?;
         let dialog = options.unwrap_or_default().dialog()?;
+        let write = dialog.write;
         let locals = sys.locals.clone();
         Ok(Later::new(async move {
             match dialog.open_folders().await {
                 Ok(paths) => {
-                    super::fs::grant_picked_paths(&locals, &paths);
+                    super::fs::grant_picked_paths(&locals, &paths, write);
                     Ok(paths
                         .into_iter()
                         .map(|path| path.display().to_string())
@@ -363,6 +370,9 @@ pub(crate) struct OpenFolderOptions {
     button_label: Option<String>,
     /// The absolute folder the dialog starts in (none: the system's choice).
     directory: Option<String>,
+    /// Grants the picked folder(s) and everything below them for writing for
+    /// the rest of the run (false by default; read access is always granted).
+    write: Option<bool>,
 }
 
 impl OpenFolderOptions {
@@ -371,6 +381,7 @@ impl OpenFolderOptions {
         dialog.title = self.title;
         dialog.button_label = self.button_label;
         dialog.directory = dialog_directory(self.directory)?;
+        dialog.write = self.write.unwrap_or(false);
         Ok(dialog)
     }
 }

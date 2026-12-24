@@ -102,6 +102,7 @@ pub fn passes(filters: &[FileFilter], path: &Path) -> bool {
 /// let folder = file_dialog()
 ///     .title("Open Workspace")
 ///     .button_label("Open")
+///     .write(true)
 ///     .open_folder()
 ///     .await?;
 ///
@@ -132,6 +133,11 @@ pub struct FileDialog {
     /// The file types offered, the first chosen; none: any file. Ignored
     /// when picking folders.
     pub filters: Vec<FileFilter>,
+    /// Asks the user to grant the picked folder(s) and everything below them
+    /// for writing as well as reading; carried to folder dialogs as
+    /// [`OpenDialog::write`]. Off by default: picking a folder grants no
+    /// write access unless the caller asks for it explicitly.
+    pub write: bool,
 }
 
 impl FileDialog {
@@ -167,6 +173,19 @@ impl FileDialog {
     /// Offers the file types of `filter`, after those given before.
     pub fn filter(mut self, filter: FileFilter) -> Self {
         push_filter(&mut self.filters, filter);
+        self
+    }
+
+    /// Marks an `open_folder` or `open_folders` request as asking the user
+    /// for write access below the picked folder(s), carried as
+    /// [`OpenDialog::write`]. Off by default. TSX's `FileDialog.openFolder`
+    /// and `openFolders` consume the flag to grant run-scoped read and
+    /// write access in `fs/promises`; Rust callers receive the picked
+    /// paths and use them directly, and their own filesystem access is
+    /// still bounded by the host's `capabilities.fs` grant. Ignored for
+    /// file dialogs.
+    pub fn write(mut self, write: bool) -> Self {
+        self.write = write;
         self
     }
 
@@ -214,6 +233,7 @@ impl FileDialog {
             } else {
                 self.filters
             },
+            write: kind == OpenDialogKind::Folders && self.write,
             title: self.title,
             button_label: self.button_label,
             directory: self.directory,
@@ -241,6 +261,11 @@ pub struct OpenDialog {
     pub kind: OpenDialogKind,
     /// The user may pick several.
     pub multiple: bool,
+    /// Whether the confirmed folder(s) should also be granted for writing
+    /// below them; false unless the caller asked for it. TSX's
+    /// `FileDialog.openFolder` and `openFolders` use this flag to grant
+    /// run-scoped access in `fs/promises`. False for file dialogs.
+    pub write: bool,
     /// The file types offered, the first chosen; none: any file. Ignored
     /// when picking folders.
     pub filters: Vec<FileFilter>,
@@ -415,6 +440,18 @@ mod tests {
         assert_eq!(folders.kind, OpenDialogKind::Folders);
         assert!(folders.filters.is_empty() && !folders.multiple);
         assert_eq!(folders.title.as_deref(), Some("Open Workspace"));
+        assert!(!folders.write);
+        assert!(!files.write);
+        let writable = dialog
+            .clone()
+            .write(true)
+            .into_open_dialog(OpenDialogKind::Folders, false);
+        assert!(writable.write);
+        let files = dialog
+            .clone()
+            .write(true)
+            .into_open_dialog(OpenDialogKind::Files, false);
+        assert!(!files.write);
         let save = dialog.file_name("Report.md").into_save_dialog();
         assert_eq!(
             (save.file_name.as_deref(), save.filters.len()),

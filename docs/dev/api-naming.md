@@ -194,10 +194,13 @@ go elsewhere under these rules rather than into them.
   single vs multiple and file vs folder vs save keeps every method's options exact (no `filters` on folder dialogs, no
   `multiple` on save dialogs) and every return type unambiguous (`string | null` for single, `string[]` for multiple;
   Rust `Option<PathBuf>` / `Vec<PathBuf>`). Each dialog grants `fs/promises` the matching run-scoped access (read for
-  opened files and opened folder subtrees; write and read for the exact saved file path). `Picker` (`nsh`) stays purely
-  cross-platform for `File`-based picks (`pickImages`, `pickFiles`) across all six targets and never reads a folder's
-  contents; Rust's `FilePickRequest` has no folder mode either. `OpenDialog` / `SaveDialog` are only the requests
-  `FileDialog` sends the platform (no builders), so Rust has one dialog vocabulary.
+  opened files and opened folder subtrees; read and write for opened folder subtrees when TSX explicitly passes
+  `write: true` to `openFolder` / `openFolders`; write and read for the exact saved file path). Rust's `.write(true)`
+  sets the corresponding `OpenDialog::write` request flag for backends and TSX bindings, but Rust callers receive the
+  paths directly and their own filesystem access remains bounded by the host's `capabilities.fs` grant. `Picker`
+  (`nsh`) stays purely cross-platform for `File`-based picks (`pickImages`, `pickFiles`) across all six targets and
+  never reads a folder's contents; Rust's `FilePickRequest` has no folder mode either. `OpenDialog` / `SaveDialog` are
+  only the requests `FileDialog` sends the platform (no builders), so Rust has one dialog vocabulary.
 - **Environment**: a value that can change while the app runs is an accessor (`colorScheme()`, `pixelRatio()`,
   `locale()`), with `set<Value>(value | "system")` when the app may override it (`setColorScheme`, `setFontScale`); a value fixed for the life of the engine is a constant (`platform.os`). Never React Native's
   static objects (`Platform.OS`, `PixelRatio.get()`, `I18nManager.isRTL`).

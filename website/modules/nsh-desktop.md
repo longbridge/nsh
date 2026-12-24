@@ -715,6 +715,7 @@ interface OpenFolderOptions {
   title?: string;
   buttonLabel?: string;
   directory?: string;
+  write?: boolean;
 }
 
 interface SaveFileOptions {
@@ -734,7 +735,11 @@ For the rest of the run, `fs/promises` automatically receives minimal access to 
 
 - `openFile` / `openFiles`: read access to the exact chosen file path(s).
 - `openFolder` / `openFolders`: read access to the chosen folder(s) and everything below them; writing still needs
-  `capabilities.fs.write`.
+  `capabilities.fs.write` unless `write: true` was passed. With `write: true`, the chosen folder(s) and everything
+  below them are also writable for the rest of the run, without needing a declared `capabilities.fs.write` root, so
+  one user selection can export several files into that directory and its subdirectories (for example `mkdir`,
+  `writeFile`, `rename`, `unlink`, `rmdir`). Paths outside the chosen folder(s) stay refused with
+  `ERR_ACCESS_DENIED`, symlinks cannot lead outside them, and a narrower host grant still applies.
 - `saveFile`: write and read access to the exact chosen destination file path (so `writeFile` and `revealPath` work
   without declaring broad `capabilities.fs.write`). Sibling paths stay out of reach, so the "write `name.tmp` next to
   it, then rename" pattern is refused for the temporary file: write the chosen path directly, or declare
@@ -760,6 +765,15 @@ if (path) {
   await writeFile(path, markdown);
   await revealPath(path);
 }
+
+const exportDir = await FileDialog.openFolder({
+  title: "Choose Export Folder",
+  buttonLabel: "Export",
+  write: true,
+});
+if (exportDir) {
+  await writeFile(`${exportDir}/job.json`, "{}");
+}
 ```
 
 All five methods require `"picker": true` when the app declares capabilities (`ERR_ACCESS_DENIED` otherwise), reject
@@ -778,9 +792,10 @@ Bin on Windows). They are imported from `nsh/desktop`; Rust code awaits `open_pa
 pasted or dropped; otherwise they reject with `ERR_ACCESS_DENIED`. `openUrl` opens
 no `file:` URLs; `openPath` is their way. Opening a program, a script or an app bundle runs it, as a double-click in
 the file manager does, so grant `fs.read` only to folders the app means to open from. `moveToTrash` removes the item,
-so it needs `capabilities.fs.write` to cover the absolute path (or a path chosen in `FileDialog.saveFile`). It resolves
-with where the item went when the system says (macOS) and `null` otherwise; a link is moved itself, not what it points
-to. All three reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web.
+so it needs `capabilities.fs.write` to cover the absolute path, or the path to be below a folder chosen with
+`FileDialog.openFolder({ write: true })` / `openFolders({ write: true })`, or chosen in `FileDialog.saveFile`. It
+resolves with where the item went when the system says (macOS) and `null` otherwise; a link is moved itself, not what
+it points to. All three reject with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS, Android and the web.
 
 ### Single instance
 

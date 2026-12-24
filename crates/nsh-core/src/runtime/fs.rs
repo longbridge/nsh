@@ -595,11 +595,12 @@ pub fn grant_user_files(locals: &crate::element::Locals, uris: &[String]) {
 /// `FileDialog.openFolders`: each is readable with everything below it for
 /// the rest of the VM's run, whatever `capabilities.fs.read` declares, as a
 /// folder the user opens in a sandboxed app is (macOS's security-scoped
-/// folders). The folder as picked and its resolved form. Never written;
-/// forgotten when the VM goes.
+/// folders). A folder the user explicitly confirms for writing is writable
+/// too. The folder as picked, its resolved form and whether the user
+/// confirmed write access. Forgotten when the VM goes.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct UserFolders(std::cell::RefCell<Vec<(PathBuf, PathBuf)>>);
+struct UserFolders(std::cell::RefCell<Vec<(PathBuf, PathBuf, bool)>>);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl crate::element::Local for UserFolders {}
@@ -620,11 +621,12 @@ impl crate::element::Local for UserSaveFiles {}
 /// Lets the app read what the user picked in the open dialog
 /// (`FileDialog.openFile`, `openFiles`, `openFolder`, `openFolders`) for
 /// the rest of the VM's run: files at their exact paths, as a pasted or
-/// dropped file; a folder with everything below it. Paths that do not exist
-/// are skipped.
-pub(crate) fn grant_picked_paths(locals: &crate::element::Locals, paths: &[PathBuf]) {
+/// dropped file; a folder with everything below it. When `write` is true,
+/// folders in `paths` also gain write access to everything below them.
+/// Paths that do not exist are skipped.
+pub(crate) fn grant_picked_paths(locals: &crate::element::Locals, paths: &[PathBuf], write: bool) {
     #[cfg(target_arch = "wasm32")]
-    let _ = (locals, paths);
+    let _ = (locals, paths, write);
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut files = Vec::new();
@@ -640,8 +642,14 @@ pub(crate) fn grant_picked_paths(locals: &crate::element::Locals, paths: &[PathB
                     // A whole volume is no folder the user means to hand over.
                     continue;
                 }
-                folders.retain(|(g, _)| *g != given);
-                folders.push((given, real));
+                if let Some(at) = folders.iter().position(|(g, ..)| *g == given) {
+                    let (_, _, old_writable) = folders.remove(at);
+                    // A later read-only pick never takes back write access
+                    // the user already confirmed for the same folder.
+                    folders.push((given, real, old_writable || write));
+                } else {
+                    folders.push((given, real, write));
+                }
             } else {
                 files.push(crate::platform::clipboard::file_url(
                     &given.display().to_string(),
@@ -709,15 +717,20 @@ fn user_save_file(sys: &System, requested: &Path) -> Option<(PathBuf, PathBuf)> 
 
 /// The folder the user picked that holds `requested` (by the path as
 /// picked or its resolved one): the folder, resolved, and the path in it.
+/// A write requires a folder the user confirmed for writing; a read takes
+/// any picked folder.
 #[cfg(not(target_arch = "wasm32"))]
-fn user_folder(sys: &System, requested: &Path) -> Option<(PathBuf, PathBuf)> {
+fn user_folder(sys: &System, requested: &Path, write: bool) -> Option<(PathBuf, PathBuf)> {
     if !requested.is_absolute() {
         return None;
     }
     let requested = lexical(requested);
     let folders = sys.locals.get::<UserFolders>();
     let folders = folders.0.borrow();
-    folders.iter().rev().find_map(|(given, real)| {
+    folders.iter().rev().find_map(|(given, real, writable)| {
+        if write && !*writable {
+            return None;
+        }
         let rest = requested
             .strip_prefix(given)
             .or_else(|_| requested.strip_prefix(real))
@@ -812,9 +825,10 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
     // declared roots: a root that holds it would open every folder on the
     // way for reading, and the user granted the file, not its folders.
     #[cfg(not(target_arch = "wasm32"))]
-    if !write && available {
+    if available {
         let data = sys.data_dir.clone().unwrap_or_default();
-        if let Ok(requested) = requested_path(sys, path, &data)
+        if !write
+            && let Ok(requested) = requested_path(sys, path, &data)
             && let Some((folder, name)) = user_file(sys, &requested)
         {
             let real = folder.join(&name);
@@ -836,19 +850,21 @@ pub(crate) fn grant(sys: &System, path: &str, write: bool) -> Result<Grant, JsEr
                 });
             }
         }
-        // Below a folder the user picked: read from it as from a root.
+        // Below a folder the user picked: read or write from it as from a
+        // root, when the user confirmed that access.
         if let Ok(requested) = requested_path(sys, path, &data)
-            && let Some((folder, relative)) = user_folder(sys, &requested)
+            && let Some((folder, relative)) = user_folder(sys, &requested, write)
         {
             let real = folder.join(&relative);
             // The host's grant narrows the folder: the path must be in one
-            // of its roots too, and is read from the narrower of the two,
-            // so a link below cannot lead out of the host's grant.
+            // of its roots too, and is read or written from the narrower of
+            // the two, so a link below cannot lead out of the host's grant.
             let hosted = match access.granted.as_ref() {
                 None => Some((folder, relative)),
                 Some(host) => {
                     let roots_of = sys.locals.get::<Roots>();
-                    fs_roots(&host.fs.read).find_map(|r| {
+                    let grants = if write { &host.fs.write } else { &host.fs.read };
+                    fs_roots(grants).find_map(|r| {
                         let root = roots_of.get(sys, &r)?;
                         let rest = in_root(&real, &root)?;
                         Some(if inside(&root.1, &folder).is_some() {
@@ -2286,6 +2302,121 @@ mod tests {
         assert!(!root.join("missing_dir").exists());
         assert_eq!(std::fs::read_to_string(root.join("note.")).unwrap(), "dot");
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A folder confirmed in `FileDialog.openFolder` / `openFolders` with
+    /// writing is readable and writable below it, while its siblings and
+    /// paths outside it stay refused, even through a symlink. A read-only
+    /// pick stays read-only.
+    #[cfg(unix)]
+    #[test]
+    fn picked_folders_grant_read_and_write_within_their_boundary() {
+        use std::{os::unix::fs::symlink, sync::Arc};
+
+        use crate::{
+            access::{Access, Capabilities, TrustedPaths},
+            element::{JsError, Quotas, System, codes},
+        };
+        let base = std::env::temp_dir().join(format!("nsh-fs-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data = base.join("data");
+        let desk = base.join("desk");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(desk.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        symlink(&outside, desk.join("escape")).unwrap();
+        let desk = crate::access::canonicalize(&desk).unwrap();
+        let declared = Capabilities::default();
+        let sys = |granted: Option<Capabilities>| {
+            System::new(
+                Arc::new(Access {
+                    declared: declared.clone(),
+                    granted,
+                }),
+                Some(data.clone()),
+                TrustedPaths::default(),
+                Quotas::default(),
+            )
+        };
+        let denied = |r: Result<super::Grant, JsError>| match r {
+            Err(e) => assert_eq!(e.code(), Some(codes::ACCESS_DENIED)),
+            Ok(_) => panic!("granted"),
+        };
+        // Read-only pick: reading is granted, writing is refused.
+        let readonly = sys(None);
+        super::grant_picked_paths(&readonly.locals, &[desk.clone()], false);
+        assert!(super::grant(&readonly, desk.join("sub").to_str().unwrap(), false).is_ok());
+        denied(super::grant(
+            &readonly,
+            desk.join("new.txt").to_str().unwrap(),
+            true,
+        ));
+        // A later writable pick for the same folder confirms write access.
+        super::grant_picked_paths(&readonly.locals, &[desk.clone()], true);
+        assert!(super::grant(&readonly, desk.join("sub/new.txt").to_str().unwrap(), true).is_ok());
+        denied(super::grant(
+            &readonly,
+            desk.join("../outside/secret.txt").to_str().unwrap(),
+            true,
+        ));
+        // A later read-only pick for the same folder keeps write access the
+        // user already confirmed.
+        super::grant_picked_paths(&readonly.locals, &[desk.clone()], false);
+        assert!(super::grant(&readonly, desk.join("sub/new.txt").to_str().unwrap(), true).is_ok());
+        // A link inside the folder cannot lead an operation outside it; the
+        // grant check itself is lexical, so the refusal comes from the
+        // confined operation.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let escaped = runtime.block_on(async {
+            write_file(&readonly, &desk.join("escape/secret.txt"), b"no").await
+        });
+        assert!(escaped.is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "secret"
+        );
+        // A host grant still narrows the confirmed folder for writes: only
+        // the narrowed root may be written, while reads remain independent.
+        let mut host = Capabilities::default();
+        host.fs.write = vec![desk.join("sub").to_str().unwrap().into()];
+        host.fs.read = vec![desk.join("root.txt").to_str().unwrap().into()];
+        let narrowed = sys(Some(host));
+        super::grant_picked_paths(&narrowed.locals, &[desk.clone()], true);
+        assert!(super::grant(&narrowed, desk.join("sub/new.txt").to_str().unwrap(), true).is_ok());
+        denied(super::grant(
+            &narrowed,
+            desk.join("root.txt").to_str().unwrap(),
+            true,
+        ));
+        assert!(super::grant(&narrowed, desk.join("root.txt").to_str().unwrap(), false).is_ok());
+        denied(super::grant(
+            &narrowed,
+            desk.join("sub/new.txt").to_str().unwrap(),
+            false,
+        ));
+        // A host grant that denies writes leaves the confirmed folder
+        // readable only.
+        let mut host = Capabilities::default();
+        host.fs.read = vec![desk.to_str().unwrap().into()];
+        let narrowed = sys(Some(host));
+        super::grant_picked_paths(&narrowed.locals, &[desk.clone()], true);
+        assert!(super::grant(&narrowed, desk.join("sub/new.txt").to_str().unwrap(), false).is_ok());
+        denied(super::grant(
+            &narrowed,
+            desk.join("sub/new.txt").to_str().unwrap(),
+            true,
+        ));
+        // Another VM does not inherit the grant.
+        denied(super::grant(
+            &sys(None),
+            desk.join("new.txt").to_str().unwrap(),
+            true,
+        ));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// `mkdir` acts on a dangling symlink itself: both plain and recursive

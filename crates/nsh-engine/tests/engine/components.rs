@@ -2379,7 +2379,7 @@ fn picked_files_past_the_apps_limit_reach_js_unread() {
 
 const FILE_DIALOG_APP: &str = r#"import { mount, signal, Text } from "nsh";
 import { FileDialog } from "nsh/desktop";
-import { readdir, readFile, writeFile } from "fs/promises";
+import { mkdir, readdir, readFile, rename, rmdir, unlink, writeFile } from "fs/promises";
 
 const shown = signal("");
 setTimeout(async () => {
@@ -2395,7 +2395,8 @@ setTimeout(async () => {
   const deep = folder ? await readFile(`${folder}/sub/deep.txt`, "utf8") : "";
   out.push(`big:${names.length}:${deep}`);
   const outside = await readFile(`${folder}/../secret.txt`, "utf8").then(() => "read", (e) => e.code);
-  out.push(`outside:${outside}`);
+  const readonlyWrite = await writeFile(`${folder}/readonly.txt`, "no").then(() => "wrote", (e) => e.code);
+  out.push(`outside:${outside}:readonly:${readonlyWrite}`);
   const pickedFiles = await FileDialog.openFiles();
   const fileContents = await Promise.all(pickedFiles.map((p) => readFile(p, "utf8")));
   out.push(`files:${fileContents.join(",")}`);
@@ -2408,6 +2409,28 @@ setTimeout(async () => {
     out.push(`saved:${roundTrip}`);
     const siblingWrite = await writeFile(`${savePath}.other`, "no").then(() => "wrote", (e) => e.code);
     out.push(`sibling:${siblingWrite}`);
+  }
+  const exportCancelled = await FileDialog.openFolder({ write: true });
+  out.push(`exportCancel:${exportCancelled}`);
+  const exportDir = await FileDialog.openFolder({ write: true });
+  if (exportDir) {
+    await mkdir(`${exportDir}/plates/sub`, { recursive: true });
+    await writeFile(`${exportDir}/plates/top.dxf`, "top");
+    await writeFile(`${exportDir}/job.json`, "{}");
+    await writeFile(`${exportDir}/plates/sub/uv.png`, "uv");
+    await rename(`${exportDir}/plates/top.dxf`, `${exportDir}/plates/final.dxf`);
+    const entered = await readFile(`${exportDir}/plates/final.dxf`, "utf8");
+    const outsideWrite = await writeFile(`${exportDir}/../outside.txt`, "no").then(() => "wrote", (e) => e.code);
+    const outsideRead = await readFile(`${exportDir}/../secret.txt`, "utf8").then(() => "read", (e) => e.code);
+    await unlink(`${exportDir}/plates/sub/uv.png`);
+    await unlink(`${exportDir}/plates/final.dxf`);
+    await unlink(`${exportDir}/job.json`);
+    await mkdir(`${exportDir}/empty`);
+    await rmdir(`${exportDir}/empty`);
+    const exportDirs = await FileDialog.openFolders({ write: true });
+    await writeFile(`${exportDirs[1]}/second.txt`, "second");
+    const secondRead = await readFile(`${exportDirs[1]}/second.txt`, "utf8");
+    out.push(`export:${entered}:${outsideWrite}:${outsideRead}:${secondRead}`);
   }
   const refused = await FileDialog.openFile({ filters: [{ name: "None", extensions: [] }] }).catch((e) => e.name);
   const relative = await FileDialog.openFolder({ directory: "docs" }).catch((e) => e.name);
@@ -2422,7 +2445,9 @@ mount(() => <Text>{shown()}</Text>);
 /// grants read access below a picked folder (empty or large) while keeping
 /// siblings out of reach; `openFiles` grants exact file reads; `saveFile`
 /// grants exact write + read access to the chosen destination path while
-/// keeping sibling writes out of reach.
+/// keeping sibling writes out of reach; `openFolder({ write: true })` grants
+/// directory-scoped write + read access while keeping paths outside it out of
+/// reach.
 #[test]
 fn file_dialog_grants_picked_and_saved_paths() {
     let dir = std::env::temp_dir().join(format!("nsh-file-dialog-{}", std::process::id()));
@@ -2430,9 +2455,11 @@ fn file_dialog_grants_picked_and_saved_paths() {
     let empty = dir.join("empty");
     let big = dir.join("big");
     let save_dir = dir.join("export");
+    let second_dir = dir.join("second");
     std::fs::create_dir_all(&empty).unwrap();
     std::fs::create_dir_all(big.join("sub")).unwrap();
     std::fs::create_dir_all(&save_dir).unwrap();
+    std::fs::create_dir_all(&second_dir).unwrap();
     for i in 0..500 {
         std::fs::write(big.join(format!("f{i}.txt")), "x").unwrap();
     }
@@ -2465,11 +2492,14 @@ fn file_dialog_grants_picked_and_saved_paths() {
         vec![note_a.clone(), note_b.clone()],
         vec![],
         vec![save_target.clone()],
+        vec![],
+        vec![save_dir.clone()],
+        vec![save_dir.clone(), second_dir.clone()],
     ]
     .into_iter();
     let mut open_requests = Vec::new();
     let mut save_requests = 0usize;
-    let wanted = "before:ERR_ACCESS_DENIED cancelled:null empty:0 big:501:deep outside:ERR_ACCESS_DENIED files:alpha,beta saveCancel:null saved:saved-content sibling:ERR_ACCESS_DENIED RangeError TypeError";
+    let wanted = "before:ERR_ACCESS_DENIED cancelled:null empty:0 big:501:deep outside:ERR_ACCESS_DENIED:readonly:ERR_ACCESS_DENIED files:alpha,beta saveCancel:null saved:saved-content sibling:ERR_ACCESS_DENIED exportCancel:null export:top:ERR_ACCESS_DENIED:ERR_ACCESS_DENIED:second RangeError TypeError";
     let batches = until(&rx, |batch| {
         for item in &batch.items {
             if let MountItem::Command {
@@ -2479,7 +2509,7 @@ fn file_dialog_grants_picked_and_saved_paths() {
             {
                 match request.as_ref() {
                     nsh_core::file_dialog::FileRequest::OpenDialog(dialog) => {
-                        open_requests.push((dialog.kind, dialog.multiple));
+                        open_requests.push((dialog.kind, dialog.multiple, dialog.write));
                     }
                     nsh_core::file_dialog::FileRequest::SaveDialog(_) => {
                         save_requests += 1;
@@ -2499,16 +2529,25 @@ fn file_dialog_grants_picked_and_saved_paths() {
     assert_eq!(
         open_requests,
         [
-            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
-            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
-            (nsh_core::file_dialog::OpenDialogKind::Folders, false),
-            (nsh_core::file_dialog::OpenDialogKind::Files, true),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false, false),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false, false),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false, false),
+            (nsh_core::file_dialog::OpenDialogKind::Files, true, false),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false, true),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, false, true),
+            (nsh_core::file_dialog::OpenDialogKind::Folders, true, true),
         ]
     );
     assert_eq!(save_requests, 2);
     assert_eq!(
         std::fs::read_to_string(&save_target).unwrap(),
         "saved-content"
+    );
+    assert!(!dir.join("outside.txt").exists());
+    assert!(save_dir.join("plates/sub").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(second_dir.join("second.txt")).unwrap(),
+        "second"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
