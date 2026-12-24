@@ -568,6 +568,11 @@ The browser calls the glue's closures outside any `nsh_*` call (a WebSocket mess
 the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `request_pump` import, which
 `Player.requestPump` coalesces into one `nsh_pump`.
 
+The app's own timers and promises are the browser's too: nothing pumps after one. So whatever `web/browser/` calls that
+queues work for the core asks for a pump itself, with the `wake` its module is given (`requestPump`). A write without it
+shows at the engine's next deadline or the next input. `browser-check.py` (`idle-writes`) writes from a timer while the
+engine has nothing due.
+
 ## What WebAssembly changes in the shared crates
 
 - **No threads.** `nsh_engine::LocalEngine` drives the engine from the host's event loop: `pump()` handles what was
@@ -714,6 +719,8 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   After a batch every bound value goes out, so what it inserted (again) gets its values; on a frame, a gesture or a
   scroll only the values that changed since they last went (`UiAnimation::outputs`), so values that hold still cost a
   frame nothing however many views hold them.
+  A motion handed to the compositor covers the inline values, so whatever changes what it shows (an animation
+  replacing it on the same value, a value or an offset set) has to take it back in the same batch.
 - **Without frames** (a hidden tab, and often an iframe out of view: browsers run no `requestAnimationFrame` there),
   what an animation ends still happens on time, as on macOS (`Surface::keep_deadline`). After each call into the
   engine that asked for a frame, `Player.keepDeadline` asks `nsh_deadline` (through `Player.call`, so a query reached from inside another engine call waits for it) when the graph next has an animation that
@@ -920,8 +927,16 @@ browsers' touches into what phones report:
   embedded: the root's `nsh-embedded` below, and no `nsh-page` (`overscroll-behavior: none`) on `<html>`.
 - **Touches** pan only scroll views: the root is `touch-action: none` (`pan-x pan-y` when embedded, `nsh-embedded`,
   so that swipes the app does not take scroll the embedding page), scroll views `pan-x pan-y`, views with native
-  pans or pinches `none` (a `panActivation` gate along one axis leaves the other axis to the scroll views around), so
-  the page neither scrolls, zooms nor refreshes under the app and presses and pans get no `pointercancel`. Touch
+  pinches, rotations or pans along both axes `none`, so
+  the page neither scrolls, zooms nor refreshes under the app and presses and pans get no `pointercancel`. A pan with a
+  value bound along one axis (`panAxes`; the `g` op names the axes) leaves the other to the browser (`pan-y`, `pan-x`),
+  and so does a `panActivation` along one axis, which decides instead of the bound values while the view has a pan or a
+  responder (`gateOf`). `pickPan` then starts such a pan only for a touch or a pen that moves mostly along its axis, and
+  offers what it does not take to the pan around it, asking all of them again on every move, as
+  `nsh_core::input::pick` does; a drag left to a scroll can still turn and start a pan until the browser scrolls, within
+  24 pt of where it went down (`PAN_TURN`). Past that it is given up, where the native backends give up at the first
+  move that starts nothing: a view never jumps far to the finger. A mouse, which never scrolls, drags the nearest pan whichever way it starts. A pan that a finger or
+  a pen started prevents the root's `touchmove`, so a drag that turns stays the pan's. Touch
   scrolling is the browser's: a `pointercancel` in a scroll view starts its drag, `touchend` ends it, a scroll within
   150 ms after it begins the glide, `scrollend` ends it (`touchScroll`, `scrolled`, `scrollEnded`). A scroll view
   along one axis contains only that axis's overscroll, so a swipe across it chains to the scroll view around it.
@@ -965,6 +980,15 @@ browsers' touches into what phones report:
   stay `direction: ltr`: the core gives frames and offsets from the left in either direction, while a browser scrolls a
   right-to-left box from its right end to negative offsets, and what lies past its right edge is out of reach. What is
   in them has the root's direction again.
+- **A horizontal list right to left** (`mirrored` in `op_sc`): the core counts its cells and offsets from its start, at
+  the right. Its box stays `direction: ltr` and `nsh.js` converts at the edges: a cell's `left` is
+  `calc(var(--nsh-mirror) - x - width)`, `--nsh-mirror` the wider of the content and the list, so no cell is placed
+  again as the content grows; offsets to and from the core are the largest one less `scrollLeft` (`offsetX`). As the
+  content or the list changes width, `settleMirrors` keeps its distance from the right, at the end of the batch or
+  before the core's next scroll in it. The browser's offset and the core's then change apart, so the core is told when
+  its own does (`mirrorMoved`), with or without a `scroll` event. A cell the core parks far to the left stays there:
+  mirrored, the list would scroll to it. The arrow keys go where they point; the other keys and a vertical wheel go
+  onward, to the left.
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while
@@ -1361,7 +1385,10 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   (what a paste's `html` carries, `onPaste`) and, in Chromium, the web custom format `web <type>`, which an image read
   takes before the PNG, so a GIF read back keeps its frames. A write that fails is a console warning; `writeImage` has resolved already.
 - **Images**: `<img>` with `object-fit` (`center` is `scale-down`; SVG files too: the browser draws them, so the
-  runtime links no SVG renderer and `tintColor`'s mask works on them as on bitmaps), `placeholder` as a second
+  runtime links no SVG renderer and `tintColor`'s mask works on them as on bitmaps; `none` and `scale-down` of an
+  `@3x` file by CSS `zoom: 1/3` on the `<img>`, its lengths tripled (`imageClass`), as `object-fit` counts a file's
+  pixels as points; not by `srcset`'s `3x`, which makes `naturalWidth`, so `onLoad`, points, and which Chrome ignores
+  for `scale-down`; Firefox before 126 has no `zoom` and draws the pixels), `placeholder` as a second
   image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, and the `<img>` hidden until its
   source loads (and when empty or failed; a new source hides the previous one until it loads, as on macOS)
   (`Image.getSize` / `prefetch`: under Networking). `onProgress` is not reported.

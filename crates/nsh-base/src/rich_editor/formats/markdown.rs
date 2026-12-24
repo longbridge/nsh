@@ -42,7 +42,7 @@ use std::{
 use markdown::mdast;
 use serde_json::Value;
 
-use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions};
+use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions, block_image};
 use crate::{
     mdast_tree::{Mdast, plain_text},
     rich_editor::{
@@ -518,6 +518,29 @@ impl Reader<'_> {
         self.node(&self.names.paragraph, Attrs::new(), inline)
     }
 
+    /// Adds the textblock `make` makes of `content` to `out`. Markdown's
+    /// images are inline, but a schema's may be blocks, which no textblock
+    /// holds: those split it ([`block_image::runs`]).
+    fn textblocks(
+        &self,
+        content: Vec<Node>,
+        make: impl Fn(Vec<Node>) -> Result<Node, FormatError>,
+        out: &mut Vec<Node>,
+    ) -> Result<(), FormatError> {
+        if content.is_empty() {
+            out.push(make(content)?);
+            return Ok(());
+        }
+        for run in block_image::runs(&content, &self.names.hard_break) {
+            if run[0].is_inline() {
+                out.push(make(run)?);
+            } else {
+                out.extend(run);
+            }
+        }
+        Ok(())
+    }
+
     fn blocks(&self, nodes: &[mdast::Node]) -> Result<Vec<Node>, FormatError> {
         if self.depth.get() >= MAX_DEPTH {
             let text = plain_text(nodes);
@@ -536,16 +559,20 @@ impl Reader<'_> {
         match node {
             mdast::Node::Paragraph(p) => {
                 let inline = self.inlines(&p.children, &[]);
-                out.push(self.paragraph(inline)?);
+                self.textblocks(inline, |inline| self.paragraph(inline), out)?;
             }
             mdast::Node::Heading(h) => {
                 let inline = self.inlines(&h.children, &[]);
                 if self.has_node(&n.heading) {
                     let mut attrs = Attrs::new();
                     attrs.insert(n.heading_level.clone(), Value::from(h.depth));
-                    out.push(self.node(&n.heading, attrs, inline)?);
+                    self.textblocks(
+                        inline,
+                        |inline| self.node(&n.heading, attrs.clone(), inline),
+                        out,
+                    )?;
                 } else {
-                    out.push(self.paragraph(inline)?);
+                    self.textblocks(inline, |inline| self.paragraph(inline), out)?;
                 }
             }
             mdast::Node::Blockquote(q) => {
@@ -664,7 +691,7 @@ impl Reader<'_> {
                 _ => {
                     let inline = self.inlines(std::slice::from_ref(other), &[]);
                     if !inline.is_empty() {
-                        out.push(self.paragraph(inline)?);
+                        self.textblocks(inline, |inline| self.paragraph(inline), out)?;
                     }
                 }
             },
@@ -708,9 +735,14 @@ impl Reader<'_> {
                 {
                     attrs.insert(TEXT_ALIGN.into(), Value::from(align));
                 }
-                let paragraph = self.node(&self.names.paragraph, attrs, inline)?;
+                let mut blocks = Vec::new();
+                self.textblocks(
+                    inline,
+                    |inline| self.node(&self.names.paragraph, attrs.clone(), inline),
+                    &mut blocks,
+                )?;
                 cells.push(
-                    ty.create(None, Fragment::from(vec![paragraph]), Vec::new())
+                    ty.create(None, Fragment::from(blocks), Vec::new())
                         .map_err(make)?,
                 );
             }
@@ -835,11 +867,17 @@ impl Reader<'_> {
         attrs.insert("src".into(), Value::from(url));
         attrs.insert("alt".into(), Value::from(alt));
         attrs.insert("title".into(), title.map_or(Value::Null, Value::from));
+        // A block takes no marks (a linked image's link).
+        let inline = self
+            .schema
+            .node_type(&self.names.image)
+            .is_some_and(|ty| ty.is_inline());
+        let node_marks = if inline { marks.to_vec() } else { Vec::new() };
         match self.schema.node(
             &self.names.image,
             Some(attrs),
             Fragment::empty(),
-            marks.to_vec(),
+            node_marks,
         ) {
             Ok(node) => out.push(node),
             Err(_) => out.extend(self.text(alt, marks.to_vec())),
@@ -856,6 +894,21 @@ fn is_html_table(html: &str) -> bool {
     html.trim_start()
         .get(..6)
         .is_some_and(|start| start.eq_ignore_ascii_case("<table"))
+}
+
+/// An image node as Markdown: `![alt](src "title")`.
+fn image_text(node: &Node) -> String {
+    let attr = |key: &str| {
+        node.attrs()
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    format!(
+        "![{}]({})",
+        escape(attr("alt"), false, true),
+        destination(attr("src"), attr("title"))
+    )
 }
 
 fn is_block(node: &mdast::Node) -> bool {
@@ -963,6 +1016,8 @@ impl Writer<'_> {
             self.table(node)
         } else if node.is_textblock() {
             self.inline(node.content(), None)
+        } else if name == n.image {
+            image_text(node)
         } else if node.is_leaf() {
             String::new()
         } else {
@@ -1067,13 +1122,18 @@ impl Writer<'_> {
             // The starter schema fills in a paragraph before a leading
             // block. A blank line after a bare marker ends the item, so
             // put the block on the very next line, indented as usual.
+            // A task's checkbox needs text on its own line, which an image
+            // is, so there it follows the checkbox.
             let body = if let [first, next, ..] = blocks
-                && child.ty().name() == self.names.list_item
                 && first.ty().name() == self.names.paragraph
                 && first.child_count() == 0
                 && next.ty().name() != self.names.paragraph
+                && (child.ty().name() == self.names.list_item
+                    || next.ty().name() == self.names.image)
             {
-                item.push_str(marker.trim_end());
+                if child.ty().name() == self.names.list_item {
+                    item.push_str(marker.trim_end());
+                }
                 self.block_nodes(&blocks[1..])
             } else {
                 self.blocks(child)
@@ -1173,19 +1233,7 @@ impl Writer<'_> {
                     "\\\n".to_string()
                 }
             } else if child.ty().name() == n.image {
-                let attr = |k: &str| {
-                    child
-                        .attrs()
-                        .get(k)
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string()
-                };
-                format!(
-                    "![{}]({})",
-                    escape(&attr("alt"), false, true),
-                    destination(&attr("src"), &attr("title"))
-                )
+                image_text(child)
             } else {
                 String::new()
             };
@@ -1631,7 +1679,15 @@ mod tests {
     use crate::rich_editor::extensions::starter;
 
     fn round_trip(md: &str) -> (Node, String) {
-        let schema = starter::schema();
+        round_trip_in(starter::schema(), md)
+    }
+
+    /// [`round_trip`] with images in the text.
+    fn round_trip_inline(md: &str) -> (Node, String) {
+        round_trip_in(starter::inline_image_schema(), md)
+    }
+
+    fn round_trip_in(schema: Schema, md: &str) -> (Node, String) {
         let f = MarkdownFormat::default();
         let doc = f.parse(&schema, md).unwrap();
         let out = f.serialize(&doc).unwrap();
@@ -2360,7 +2416,7 @@ mod tests {
                 continue;
             }
             let md = format!("[doc](<a{c}b>)![map](<c{c}d.png>)");
-            let (_, out) = round_trip(&md);
+            let (_, out) = round_trip_inline(&md);
             assert_eq!(out.trim_end(), md);
         }
     }
@@ -2422,15 +2478,16 @@ mod tests {
             r"[https\://example.org\&#10;\&#10;guide](/doc)",
             r"![www\.example.org&#13;&#10;&#13;&#10;map](/map.png)",
         ] {
-            let (_, out) = round_trip(md);
+            let (_, out) = round_trip_inline(md);
             assert_eq!(out.trim_end(), md);
         }
     }
 
     #[test]
     fn reference_labels_preserve_blank_lines() {
-        let (_, out) =
-            round_trip("[a&#10;&#10;b][doc] ![c&#10;&#10;d][map]\n\n[doc]: /doc\n[map]: /map.png");
+        let (_, out) = round_trip_inline(
+            "[a&#10;&#10;b][doc] ![c&#10;&#10;d][map]\n\n[doc]: /doc\n[map]: /map.png",
+        );
         assert_eq!(out, "[a&#10;&#10;b](/doc) ![c&#10;&#10;d](/map.png)\n");
     }
 

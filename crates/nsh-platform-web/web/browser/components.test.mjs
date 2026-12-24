@@ -17,7 +17,7 @@ test("TSX event handlers mark the component as listened and clear it on cleanup"
   };
   let next = 1;
   const dom = { rt: { element: () => ({ id: next++ }), prop() {} } };
-  const components = createComponents((op, args) => calls.push([op, args]), {}, reactive, dom);
+  const components = createComponents((op, args) => calls.push([op, args]), {}, reactive, dom, () => {});
   const spec = { name: "Slider", id: 0, props: [], events: ["change"], methods: [], hostProps: [] };
   const Slider = components.make(spec, () => {});
   const listened = () => calls.filter(([op]) => op === 316).map(([, [node, on]]) => [node.id, on]);
@@ -43,7 +43,7 @@ test("one run of a component's props effect is marked from its first prop to its
     renderEffect: fn => fn(), computed: fn => fn, untracked: fn => fn(),
   };
   const dom = { rt: { element: () => ({ id: 1 }), prop() {} } };
-  const components = createComponents((op, args) => { calls.push(op === 206 ? [op, args[2]] : [op]); }, {}, reactive, dom);
+  const components = createComponents((op, args) => { calls.push(op === 206 ? [op, args[2]] : [op]); }, {}, reactive, dom, () => {});
   const spec = {
     name: "Editor", id: 0, events: [], methods: [], hostProps: [],
     props: [{ name: "value", kind: "value" }, { name: "folds", kind: "value" }, { name: "scrollPosition", kind: "value" }],
@@ -60,7 +60,7 @@ test("a run of a component's props effect ends when a prop throws", () => {
   };
   const dom = { rt: { element: () => ({ id: 1 }), prop() {} } };
   const invoke = op => { calls.push(op); if (op === 206) throw new Error("refused"); };
-  const components = createComponents(invoke, {}, reactive, dom);
+  const components = createComponents(invoke, {}, reactive, dom, () => {});
   const spec = { name: "Editor", id: 0, events: [], methods: [], hostProps: [], props: [{ name: "value", kind: "value" }] };
   assert.throws(() => components.make(spec, () => {})({ value: "text" }), /refused/);
   assert.deepEqual(calls, [210, 206, 211]);
@@ -80,7 +80,7 @@ function componentsRuntime() {
     runWithOwner: (_, fn) => fn(), renderEffect: fn => { runs.push(fn); fn(); },
   };
   const dom = createDom(invoke, values, reactive, () => true, () => {});
-  const Button = createComponents(invoke, values, reactive, dom)
+  const Button = createComponents(invoke, values, reactive, dom, () => {})
     .make({ name: "Button", id: 0, props: [], events: [], methods: [], hostProps: ["testID", "tooltip"] }, () => {});
   return { Button, rt: dom.rt, sets, runs };
 }
@@ -122,6 +122,42 @@ test("a component's tooltip goes and comes with its condition, and with the prop
   assert.deepEqual(sets, [["tooltip", "tooltip 2"]]);
 });
 
+// Only a pump of the engine takes what a write queued, and nothing pumps
+// after a browser timer: a timer that changed nothing but a component's prop
+// showed the change at the next input.
+test("each write of a component wakes the engine", () => {
+  const log = [];
+  const cleanups = [];
+  let run;
+  const reactive = {
+    getOwner: () => null, signal: () => () => false, cleanup: fn => cleanups.push(fn),
+    renderEffect: fn => { run = fn; fn(); }, computed: fn => fn, untracked: fn => fn(),
+  };
+  const dom = { rt: { element: () => ({ id: 1 }), prop() {} } };
+  const components = createComponents(op => log.push(op), {}, reactive, dom, () => log.push("wake"));
+  const spec = {
+    name: "Sheet", id: 0, events: ["openChange"], methods: [], hostProps: [],
+    props: [{ name: "open", kind: "value" }],
+  };
+  let open = false;
+  components.make(spec, () => {})({ get open() { return open; }, onOpenChange() {} });
+  assert.deepEqual(log, [305, "wake", 316, "wake", 210, 206, "wake", 211]);
+
+  log.length = 0;
+  open = true;
+  run();
+  assert.deepEqual(log, [210, 206, "wake", 211]);
+
+  // A run that changes nothing leaves the engine asleep.
+  log.length = 0;
+  run();
+  assert.deepEqual(log, [210, 211]);
+
+  log.length = 0;
+  for (const fn of cleanups) fn();
+  assert.deepEqual(log, [316, "wake"]);
+});
+
 function listHarness() {
   const values = { nodeIds: new WeakMap(), nodes: new Map(), signals: new Set(), memos: new Set() };
   const calls = [];
@@ -157,7 +193,7 @@ function listHarness() {
   const dom = createDom(invoke, values, reactive, () => true, () => {});
   const lists = createLists(invoke, values, reactive, dom, () => true, () => {});
   dom.rt.list = lists.render;
-  const components = createComponents(invoke, values, reactive, dom);
+  const components = createComponents(invoke, values, reactive, dom, () => {});
   const rerun = () => { for (const fn of effects) fn(); };
   const propsOf = id => calls.filter(([op, args]) => op === 303 && args[0] === id).map(([, [, name, value]]) => [name, value]);
   const eventsOf = id => calls.filter(([op, args]) => op === 305 && args[0] === id).map(([, [, name, on]]) => [name, on]);

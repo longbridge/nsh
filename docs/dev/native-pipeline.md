@@ -153,6 +153,12 @@ module:
   row keeps what that function made while other rows come and go and its siblings change, and a change of rows makes
   no memo per row. `cond` renders a branch per change of truthiness; an `<If>` whose child is a function gets an
   accessor of `when`'s value (Solid's `<Show>`).
+- `ErrorBoundary`, `Loading` and a context's `Provider` read their children in a memo under the owner that sets their
+  context (`children_memo`; `readChildren` in the browser's `reactive.js`), tracked: a lone child's expression
+  (`{items().map(..)}`) is evaluated in the compiler's `children` getter and is read again as what it reads changes. A
+  child component or an `<Each>` is made once. A getter that throws hands its error to the boundary above without
+  failing the memo, which would render the children again when it is read. A desktop `<Window>`'s insert reads its
+  children tracked as well.
 - Errors: a computation that throws is thrown out of the native that ended the round (the first wins), unless an
   `ErrorBoundary` is above it, which then shows `fallback(error, reset)`; what fails in the fallback goes to the
   boundary above. A handler's exception goes to the boundary of the owner its node was made under

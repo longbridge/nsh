@@ -794,9 +794,7 @@ fn natural_line_heights(
                     .filter(|_| fixed.iter().any(|&(a, b)| start >= a && end <= b));
                 if let Some((up, down)) = strut_run {
                     let (_, logical) = iter.run_extents();
-                    let (_, line) = iter.line_extents();
-                    let own_y = iter.line_readonly().map_or(0, |l| l.extents().1.y());
-                    let baseline = line.y() - own_y;
+                    let baseline = iter.baseline();
                     let above = baseline - logical.y();
                     let below = logical.y() + logical.height() - baseline;
                     // Pango spreads the leading evenly around the run's
@@ -810,17 +808,7 @@ fn natural_line_heights(
                     // moved by the baseline Pango aligns the line's runs
                     // to), around the line's baseline.
                     let (_, logical) = iter.run_extents();
-                    let (_, line) = iter.line_extents();
-                    let (_, own) = iter.line_readonly().map_or_else(
-                        || {
-                            (
-                                pango::Rectangle::new(0, 0, 0, 0),
-                                pango::Rectangle::new(0, 0, 0, 0),
-                            )
-                        },
-                        |l| l.extents(),
-                    );
-                    let baseline = line.y() - own.y();
+                    let baseline = iter.baseline();
                     let above = baseline - logical.y();
                     let below = logical.y() + logical.height() - baseline;
                     // Pango moves the box up by half the leading; the rise
@@ -5535,6 +5523,39 @@ mod tests {
         MAIN_FONTS.with_borrow_mut(|fonts| *fonts = None);
     }
 
+    /// Preparing a paragraph takes time by its length, also with several
+    /// fonts in it.
+    #[test]
+    #[ignore = "micro-benchmark; run with --ignored --nocapture"]
+    fn bench_prepare_mixed_paragraph() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle {
+            font_size: Points(14.0),
+            ..Default::default()
+        };
+        for (name, piece) in [
+            (
+                "Chinese and Latin",
+                "\u{65b0}\u{7248} NSH \u{652f}\u{6301} Linux \u{548c} Windows\u{ff0c}",
+            ),
+            ("Latin", "The new version starts faster. "),
+        ] {
+            for chars in [500, 1000, 2000, 4000] {
+                let s: String = piece.chars().cycle().take(chars).collect();
+                let whole = text(&[(&s, style)]);
+                let mut times: Vec<_> = (0..15)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        std::hint::black_box(engine.prepare(&whole));
+                        start.elapsed()
+                    })
+                    .collect();
+                times.sort_unstable();
+                println!("{name}, {chars} characters: {:?}", times[7]);
+            }
+        }
+    }
+
     #[test]
     #[ignore = "micro-benchmark; run with --ignored --nocapture"]
     fn bench_main_font_lookup() {
@@ -5843,12 +5864,10 @@ mod tests {
                 }
                 drawn
             };
-            let space = engine
-                .measure(&engine.prepare(&text(&[("a a", style)])), None)
-                .width
-                - engine
-                    .measure(&engine.prepare(&text(&[("aa", style)])), None)
-                    .width;
+            // Over many spaces: a measured width is a whole number of pixels.
+            let wide = format!("a{}a", " ".repeat(80));
+            let width = |source| engine.measure(&engine.prepare(&text(&[(source, style)])), None);
+            let space = (width(&wide).width - width("aa").width) / 80.0;
             let xs = draw("a\tb\tcc\td", TextAlign::Left, 400.0);
             for (n, x) in [xs[1], xs[2], xs[4]].into_iter().enumerate() {
                 let stop = (n + 1) as f32 * 8.0 * space.0;

@@ -625,6 +625,7 @@ function scroller() {
   const p = Object.create(Player.prototype);
   p.root = { parentNode: null };
   p.size = [300, 200];
+  p.shaderViews = new Set();
   // A scroll that ends and a scroll key tell the engine (`nsh_scroll_ended`,
   // `nsh_key_scroll`), which these players run without; -1: the engine is
   // not due again (`schedule`).

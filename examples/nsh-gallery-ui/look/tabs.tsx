@@ -6,6 +6,7 @@ import type { TextStyle, ViewStyle } from "nsh";
 import { platform, Text, View } from "nsh";
 import { Icon, type IconName } from "../icons";
 import { colors, finish, focusRing, follow, hovered, motion, radius, terminal } from "../theme";
+import { dropEasing } from "./press";
 import { controlSize } from "./surface";
 
 const pointer = platform.desktop;
@@ -35,6 +36,12 @@ export interface TabLook {
 /** Under the pointer, a tab that is neither selected (its thumb shows) nor disabled. */
 const hoverOf = (state: TabState) => (read(state.selected) || read(state.disabled) ? undefined : hovered());
 
+/** The class of a strip's `Tabs`: the group its thumb takes a press from. */
+const stripClass = "group/strip";
+
+/** The thumb while its strip is pressed: a drop of water, a little larger all round. */
+const thumbDrop = `${dropEasing} group-active/strip:scale-x-[1.05] group-active/strip:scale-y-[1.14] group-active/strip:opacity-85`;
+
 /** The label of a tab or segment: muted, the text's color once selected or under the pointer. */
 const labelClass = (selected: boolean) =>
   selected ? "text-foreground" : "text-muted-foreground group-hover:text-foreground transition-colors duration-150 motion-reduce:transition-none";
@@ -53,7 +60,7 @@ export interface SegmentedLookOptions {
 /**
  * A segmented control's look: a sunk track without an edge (`colors.well`, `style`, on `Tabs` or a
  * `RadioGroup`) as wide as its labels with a pointer (30 points high,
- * 12-point labels, the thumb's corners 6 and the track's 8), spanning the
+ * 12-point labels, thumb and track round at their ends), spanning the
  * row on a touch screen or with `fill`; the selected segment's thumb,
  * flat, in one crisp edge (`finish.thumb`), as `Tabs`' traveling `indicatorStyle` or as
  * a `Radio`'s `checkedStyle` (`thumbStyle`); each segment's props
@@ -67,9 +74,11 @@ export function segmentedLook(o?: SegmentedLookOptions) {
   const inset = 2;
   // Small is as tall as a small button with a pointer (24), so the two sit level in a row.
   const height = pointer ? (small ? 24 : 30) : small ? 32 : 36;
-  const corner = pointer ? 6 : 7;
+  const corner = (height - 2 * inset) / 2;
   const thumb = (): ViewStyle => ({ borderRadius: corner, borderCurve: "continuous", borderWidth: 1, ...finish.thumb });
   return {
+    class: stripClass,
+    indicatorClass: thumbDrop,
     get style(): ViewStyle {
       return {
         height,
@@ -137,8 +146,10 @@ export function segmentedLook(o?: SegmentedLookOptions) {
 export function tabsLook() {
   // The track's padding: a tab sits inside it.
   const inset = 2;
-  const corner = pointer ? 6 : 9;
+  const corner = (controlSize.tabs - 2 * inset) / 2;
   return {
+    class: stripClass,
+    indicatorClass: thumbDrop,
     get style(): ViewStyle {
       return {
         height: controlSize.tabs,

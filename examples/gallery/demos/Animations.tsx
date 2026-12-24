@@ -193,7 +193,7 @@ function PresetTile(props: { name: MotionName; tone: string; onPlay: (status: st
         transitionDuration: 120,
       }}
       hoverStyle={{ ...finish.hover, borderColor: looping() ? props.tone : finish.hover.borderColor }}
-      activeStyle={{ transform: "scale(0.97)" }}
+      activeStyle={{ opacity: 0.7 }}
     >
       <View
         style={{

@@ -259,3 +259,13 @@ test("an element a spread's function gives is built once, and goes and comes wit
   runs[0]();
   assert.deepEqual(sets, [["tooltip", "own"], ["tooltip", undefined]]);
 });
+
+test("disposing an owner wakes the engine to release its nodes", () => {
+  const log = [];
+  const cleanups = [];
+  const values = { nodeIds: new WeakMap(), nodes: new Map() };
+  createDom(op => { log.push(op); }, values, { getOwner: () => [1, 1], cleanup: fn => cleanups.push(fn) }, () => true, () => log.push("wake"));
+  values.makeNode(2);
+  for (const fn of cleanups) fn();
+  assert.deepEqual(log, [317, "wake"]);
+});

@@ -1,0 +1,28 @@
+---
+// A chat, drawn as blanks: one screen on a phone, and with its list of chats beside it on a desktop.
+import { icon } from '../home/icons';
+interface Props { wide?: boolean }
+const { wide = false } = Astro.props;
+const bar = (width: number) => `width:${width}px`;
+---
+
+<div class:list={['f-ask', { 'f-wide': wide }]}>
+  {wide && (
+    <aside>
+      <p class="f-dots"><i></i></p>
+      <p class="f-new"><Fragment set:html={icon('plus', 14)} /><var style={bar(52)} /></p>
+      <small><var style={bar(30)} /></small>
+      {[72, 94, 60, 84].map((width, i) => <p class:list={[{ on: i === 0 }]}><var style={bar(width)} /></p>)}
+    </aside>
+  )}
+  <section>
+    {!wide && <header>9:41<i></i></header>}
+    <h4><var style={bar(64)} /></h4>
+    <p class="mine"><var style={bar(116)} /></p>
+    <div>
+      {[188, 172, 196, 124].map((width) => <p><var style={bar(width)} /></p>)}
+      <span>{[36, 48].map((width) => <em><var style={bar(width)} /></em>)}</span>
+    </div>
+    <footer><var style={bar(72)} /><b set:html={icon('up', 16)} /></footer>
+  </section>
+</div>
