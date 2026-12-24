@@ -416,6 +416,11 @@ enum ScrollTarget {
 /// A jump lays out what is around it, which corrects the next estimate.
 const ESTIMATED_JUMPS: u8 = 4;
 
+/// How many times a position request aligns again once its scroll landed
+/// beside the target: the last stretch lays little out, but text whose
+/// height never settles must not keep the view moving.
+const LANDINGS: u8 = 4;
+
 /// How long a request follows a layout it is waiting for. Past it, what is
 /// laid out is what the user scrolled to, and must not move the view.
 const LAYOUT_WAIT: Duration = Duration::from_secs(1);
@@ -432,6 +437,8 @@ struct ScrollWait {
     measure_fallback_epoch: u64,
     /// Jumps to an estimated place issued for the active request.
     estimated_jumps: u8,
+    /// Times the active request aligned again from where its scroll landed.
+    landings: u8,
     /// Since when the active request waits for its target to be laid out
     /// ([`Rv::unlaid_rect`]): its last jump toward it.
     unlaid_since: Option<Instant>,
@@ -451,6 +458,9 @@ struct PositionScroll {
     content_height: Points,
     /// When it was sent.
     at: Instant,
+    /// Whether it came to rest where it was sent, or where the layout on
+    /// the way moved that to.
+    landed: bool,
 }
 
 impl Default for ScrollWait {
@@ -461,6 +471,7 @@ impl Default for ScrollWait {
             queued_epoch: 0,
             measure_fallback_epoch: 0,
             estimated_jumps: 0,
+            landings: 0,
             unlaid_since: None,
             position_scroll: None,
             measuring_slots: 0,
@@ -4342,6 +4353,38 @@ impl Rv {
         }
     }
 
+    /// The scroll view came to rest at `top`. What was laid out after the
+    /// last alignment moved the end of a position request's scroll, so it
+    /// may have landed beside its target: it aligns again from there. A
+    /// request whose scroll the user took elsewhere is over.
+    pub(super) fn scroll_rested(&self, top: Points) {
+        let mut wait = self.scroll_wait.get();
+        let Some(mut sent) = wait.position_scroll else {
+            return;
+        };
+        match nsh_core::element::scroll_landed() {
+            Some(true) => {
+                self.scrolled.set(top);
+                sent.landed = true;
+                wait.position_scroll = Some(sent);
+                // What a jump on the way waited for came or comes here.
+                wait.unlaid_since = None;
+                self.scroll_wait.set(wait);
+                self.schedule_scroll(false);
+            }
+            Some(false) => self.position_scroll_taken(),
+            None => {}
+        }
+    }
+
+    /// The user took over the scroll of a position request, which must not
+    /// pull the view back from them.
+    pub(super) fn position_scroll_taken(&self) {
+        if self.scroll_wait.get().position_scroll.is_some() {
+            self.clear_scroll_pending();
+        }
+    }
+
     pub(super) fn set_scroll_offset(&self, y: Points) {
         if !y.0.is_finite() {
             log::warn!("RichEditor.setScrollOffset: expected a finite vertical offset, got {y:?}");
@@ -4365,6 +4408,7 @@ impl Rv {
         let mut wait = self.scroll_wait.get();
         wait.target = Some(target);
         wait.estimated_jumps = 0;
+        wait.landings = 0;
         wait.unlaid_since = None;
         wait.position_scroll = None;
         self.scroll_wait.set(wait);
@@ -4511,7 +4555,23 @@ impl Rv {
             // content's height: the scroll view then keeps what it shows in
             // place, so the offset sent is not where the target is, nor where
             // the scroll lands.
-            if (top - sent.to.clamp(Points::ZERO, max)).abs() > SCROLL_TOLERANCE {
+            if sent.landed {
+                if wait.landings >= LANDINGS {
+                    self.clear_scroll_pending();
+                    return;
+                }
+                wait.landings += 1;
+                // Only once a landing: while the request waits for a layout
+                // here, the user may scroll on.
+                wait.position_scroll = Some(PositionScroll {
+                    to: top,
+                    content_height,
+                    at: Instant::now(),
+                    landed: false,
+                    ..sent
+                });
+                self.scroll_wait.set(wait);
+            } else if (top - sent.to.clamp(Points::ZERO, max)).abs() > SCROLL_TOLERANCE {
                 if content_height == sent.content_height
                     || sent.at.elapsed() > LAYOUT_WAIT
                     || wait.estimated_jumps >= ESTIMATED_JUMPS
@@ -4545,6 +4605,7 @@ impl Rv {
                     to,
                     content_height,
                     at: Instant::now(),
+                    landed: false,
                 });
                 if unlaid {
                     wait.unlaid_since = Some(Instant::now());
