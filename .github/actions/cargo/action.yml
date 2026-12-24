@@ -42,18 +42,19 @@ runs:
     # A self-hosted runner is a machine other repositories' jobs share: the
     # fork goes into the runner's tool cache, first on this job's PATH, and
     # the machine's own `~/.cargo/bin/cargo` stays as it is.
+    # `--no-guard`: no service that puts the fork back when rustup replaces it.
     - name: Install huacnlee/cargo
       if: runner.os != 'Windows'
       shell: bash
       env:
-        VERSION: 0.102.0-9
+        VERSION: 0.103.0-5
         SELF_HOSTED: ${{ runner.environment == 'self-hosted' }}
       run: |
         if [[ "$SELF_HOSTED" == true ]]; then
           dir="$RUNNER_TOOL_CACHE/huacnlee-cargo/$VERSION"
-          [[ -x "$dir/cargo" ]] || curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh -s -- --version "$VERSION" --dir "$dir"
+          [[ -x "$dir/cargo" ]] || curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh -s -- --version "$VERSION" --dir "$dir" --no-guard
         else
-          curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh -s -- --version "$VERSION"
+          curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh -s -- --version "$VERSION" --no-guard
           dir="${CARGO_HOME:-$HOME/.cargo}/bin"
         fi
         echo "$dir" >> "$GITHUB_PATH"
@@ -61,7 +62,7 @@ runs:
       if: runner.os == 'Windows'
       shell: pwsh
       env:
-        VERSION: 0.102.0-9
+        VERSION: 0.103.0-5
         SELF_HOSTED: ${{ runner.environment == 'self-hosted' }}
       run: |
         $install = [scriptblock]::Create((irm https://huacnlee.github.io/cargo/install.ps1))
@@ -78,7 +79,10 @@ runs:
         }
         $dir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-    # The dependency builds are rustc's: a new compiler starts a new cache.
+    # The dependency builds are rustc's, and laid out by the fork: a new
+    # compiler or a new release of the fork starts a new cache. A release may
+    # reuse nothing an older one built, and main would keep hitting the old
+    # cache without saving its own.
     - name: Check cargo and name the cache
       id: key
       shell: bash
@@ -96,7 +100,8 @@ runs:
           if [[ "$RUNNER_OS" == Windows ]]; then cargo_home=$(cygpath -aw "$cargo_home"); fi
           echo "CARGO_HOME=$cargo_home" >> "$GITHUB_ENV"
         fi
-        prefix="cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache }}-${rustc:0:12}-"
+        fork=${version#*huacnlee/cargo }
+        prefix="cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache }}-${rustc:0:12}-${fork%%,*}-"
         echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
         echo "key=$prefix$LOCKFILES" >> "$GITHUB_OUTPUT"
 
