@@ -557,7 +557,8 @@ NSH draws (`src/layers.rs`).
   (`nsh_engine::support_dir()`) on the desktops, where `AppOptions::data_dir` names one app's directory instead (the
   release runners set it from `nsh.json` `dataDir`, the development hosts from `--data-dir`), `Application Support/nsh` on iOS,
   `filesDir/nsh` on Android. `AppOptions::storage`, `NshAppView.storageDirectory` and `NshView.setStorageDirectory`
-  override one app's place from the next load. `nsh_core::prelude::data_dir()` reads the same engine data
+  override one app's place from the next load. A `StorageBackend` of the host's own whose `write` returns before the
+  change is kept implements `flush` as well: TS promises wait for it. `nsh_core::prelude::data_dir()` reads the same engine data
   directory as `process.dataDir` from the reactive runtime.
 - **Native extension files.** The engine resolves `nsh_core::data_dir()` and `nsh_core::cache_dir()` before
   evaluating app code and carries them in the per-engine context. The data path agrees with

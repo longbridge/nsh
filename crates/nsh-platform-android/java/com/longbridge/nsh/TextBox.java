@@ -656,15 +656,15 @@ final class TextBox extends android.view.ViewGroup implements Node {
             return;
         }
         final int start = transitioning ? transitionColor : from;
-        final int end = to;
+        final AnimatorTween tween = fx.transition(colorTransition, null, null, new int[] {start}, new int[] {to});
         android.animation.ValueAnimator running = colorTransition;
         android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(0, 1);
         a.setDuration((long) fx.transitionDuration);
         a.setStartDelay((long) fx.transitionDelay);
-        a.setInterpolator(fx.transitionInterpolator());
+        a.setInterpolator(tween);
         a.addUpdateListener(animation -> {
             if (colorTransition != animation) return;
-            transitionColor = Mounter.lerpColor(start, end, (float) animation.getAnimatedValue());
+            transitionColor = tween.color(0);
             invalidate();
         });
         a.addListener(new android.animation.AnimatorListenerAdapter() {
@@ -678,7 +678,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
             }
         });
         colorTransition = a;
-        transitionTo = end;
+        transitionTo = to;
         if (running != null) running.cancel();
         // The new runs draw in the old color until the first frame.
         transitioning = true;

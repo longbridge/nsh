@@ -200,6 +200,7 @@ fn edits_replace_modules_and_keep_unrelated_state() {
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let control = engine.control();
     let mut screen = Screen::default();
     drain(&rx, &mut screen);
@@ -365,6 +366,7 @@ fn entry_edits_keep_navigation_and_state() {
             ChannelSink(tx, failed_tx, errors_tx),
         )
         .unwrap();
+        crate::wait_until(|| !rx.is_empty());
         let control = engine.control();
         let mut screen = Screen::default();
         drain(&rx, &mut screen);
@@ -513,6 +515,7 @@ fn nested_hot_components_render_the_stacks_screen() {
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let mut kinds = std::collections::HashMap::new();
     let mut parents = std::collections::HashMap::new();
     let mut screen = Screen::default();
@@ -639,6 +642,7 @@ fn modules_awaiting_at_the_top_level_start_and_update() {
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let control = engine.control();
     let mut screen = Screen::default();
     drain(&rx, &mut screen);
@@ -748,6 +752,8 @@ fn start_hot(
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    // A bundle that fails reports it and may mount nothing.
+    crate::wait_until(|| !rx.is_empty() || !errors.is_empty());
     let mut screen = Screen::default();
     drain(&rx, &mut screen);
     let _ = std::fs::remove_dir_all(&dir);
@@ -763,6 +769,27 @@ fn an_import_cycle_through_a_module_that_awaits_starts() {
     let (_engine, screen, errors) = start_hot("await-cycle", &CYCLE_FILES);
     assert_eq!(screen.texts(), ["A ready B after A"]);
     assert!(errors.try_recv().is_err(), "no errors");
+}
+
+/// A helper with a component's name called directly gets all its arguments,
+/// as in a release build (#7706).
+#[test]
+fn a_direct_call_of_a_component_keeps_its_other_arguments() {
+    let (_engine, screen, errors) = start_hot(
+        "direct-call",
+        &[(
+            "App.tsx",
+            r#"
+import { mount, Text } from "nsh";
+function Greeting(props: { name: string }, labels: { hello: string }) {
+  return <Text>{labels.hello + " " + props.name}</Text>;
+}
+mount(() => Greeting({ name: "Ada" }, { hello: "Hello" }));
+"#,
+        )],
+    );
+    assert_eq!(errors.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
+    assert_eq!(screen.texts(), ["Hello Ada"]);
 }
 
 /// An import that fails after its `await` fails the cycle's run: the
@@ -867,6 +894,7 @@ fn entry_edits_keep_the_first_windows_launch_defaults() {
             ChannelSink(tx, failed_tx, errors_tx),
         )
         .unwrap();
+        crate::wait_until(|| !rx.is_empty());
         let batches = || {
             let mut batches = Vec::new();
             while let Ok(batch) = rx.recv_timeout(Duration::from_millis(300)) {

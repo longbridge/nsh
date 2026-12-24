@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crossbeam_channel::Receiver;
 use nsh_core::{
-    ApproxTextEngine, Command, EventKind, EventPayload, MountBatch, MountItem, NodeId,
+    ApproxTextEngine, Command, EventKind, EventPayload, MountBatch, MountItem, NativeProps, NodeId,
     PayloadValue, ROOT_ID,
 };
 use nsh_engine::{Bundle, Engine, EngineConfig, Environment};
@@ -535,5 +535,54 @@ mount(() => <Text>{shown()}</Text>);
     assert!(
         shown.contains("is not an image whose header gives its size"),
         "{shown}"
+    );
+}
+
+/// A video given a `blob:` URL or a `data:` URI is mounted with the path of
+/// a file of the bytes, though the URL is revoked right after it is set.
+#[test]
+fn videos_play_blob_urls_and_data_uris_from_files() {
+    const APP: &str = r#"import { mount, View, Video } from "nsh";
+
+const blob = new Blob([new Uint8Array([1, 2, 3, 4])], { type: "video/webm" });
+const url = URL.createObjectURL(blob);
+const size = { width: 40, height: 40 };
+
+mount(() => (
+  <View>
+    <Video src={url} style={size} />
+    <Video src="data:video/mp4;base64,BQYH" style={size} />
+  </View>
+));
+URL.revokeObjectURL(url);
+"#;
+    let (_engine, rx) = start(APP, 1.0);
+    let mut paths = std::collections::BTreeMap::new();
+    let deadline = std::time::Instant::now() + WAIT;
+    while paths.len() < 2 {
+        let batch = rx
+            .recv_deadline(deadline)
+            .expect("both videos get a source");
+        for item in batch.items {
+            if let MountItem::NativeProps {
+                id,
+                props: NativeProps::Video(video),
+            } = item
+                && let Some(source) = video.source
+            {
+                paths.insert(id, source.to_string());
+            }
+        }
+    }
+    let files: Vec<_> = paths
+        .values()
+        .map(|path| (path.rsplit('.').next(), std::fs::read(path).unwrap()))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            (Some("webm"), vec![1, 2, 3, 4]),
+            (Some("mp4"), vec![5, 6, 7])
+        ]
     );
 }
