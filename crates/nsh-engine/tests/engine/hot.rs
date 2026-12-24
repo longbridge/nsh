@@ -771,6 +771,27 @@ fn an_import_cycle_through_a_module_that_awaits_starts() {
     assert!(errors.try_recv().is_err(), "no errors");
 }
 
+/// A helper with a component's name called directly gets all its arguments,
+/// as in a release build (#7706).
+#[test]
+fn a_direct_call_of_a_component_keeps_its_other_arguments() {
+    let (_engine, screen, errors) = start_hot(
+        "direct-call",
+        &[(
+            "App.tsx",
+            r#"
+import { mount, Text } from "nsh";
+function Greeting(props: { name: string }, labels: { hello: string }) {
+  return <Text>{labels.hello + " " + props.name}</Text>;
+}
+mount(() => Greeting({ name: "Ada" }, { hello: "Hello" }));
+"#,
+        )],
+    );
+    assert_eq!(errors.try_iter().collect::<Vec<_>>(), Vec::<String>::new());
+    assert_eq!(screen.texts(), ["Hello Ada"]);
+}
+
 /// An import that fails after its `await` fails the cycle's run: the
 /// failure is reported, and nothing waits for it forever.
 #[test]

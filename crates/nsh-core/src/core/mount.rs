@@ -129,6 +129,7 @@ impl<M: TextEngine> Core<M> {
             // The new native view counts the core's scrolls from zero.
             scroll.issued = 0;
             scroll.target = None;
+            scroll.landing = None;
             scroll.pending.clear();
         }
         // A list in its parent's viewport is a plain view clipping its

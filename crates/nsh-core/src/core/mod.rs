@@ -44,6 +44,8 @@ mod shared_layout;
 mod slots;
 mod sticky;
 mod style;
+#[cfg(not(target_arch = "wasm32"))]
+mod temp_media;
 mod terminal_layout;
 #[cfg(test)]
 mod tests;
@@ -52,11 +54,16 @@ mod text_measure;
 mod touch;
 mod tree;
 mod ui_scale;
+#[cfg(not(target_arch = "wasm32"))]
+mod video_source;
 mod viewport;
 mod views;
 mod watch;
 mod web_evaluation;
 mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use video_source::VideoWritten;
+
 use self::{helpers::*, text_measure::*};
 
 /// The most network image checks [`Core`] remembers for its canvases; past
@@ -503,6 +510,9 @@ struct ScrollState {
     /// `issued` (moved by the `ScrollBy`s after it), until a report shows
     /// it applied: `reveal` starts from there.
     target: Option<(u32, (f32, f32))>,
+    /// Where the last `ScrollTo` lands, kept for a view that listens to
+    /// `onScrollEnd` ([`Core::scroll_landed`]).
+    landing: Option<Box<parent_viewport::Landing>>,
     /// The lists virtualized against this scroll view (`viewport="parent"`;
     /// empty for nearly every scroll view).
     dependents: Vec<Key>,
@@ -546,6 +556,7 @@ impl Default for ScrollState {
             step: (0.0, 0.0),
             issued: 0,
             target: None,
+            landing: None,
             dependents: Vec::new(),
             pending: Vec::new(),
             asked: None,
@@ -2683,11 +2694,16 @@ pub struct Core<M: TextEngine> {
     overlay_state: overlay::Overlays,
     /// Drag sources, drop destinations and the drag going on (`drag.rs`).
     drag: drag::DragState,
+    /// The files of the videos given a `blob:` URL or a `data:` URI.
+    #[cfg(not(target_arch = "wasm32"))]
+    videos: video_source::Videos,
 }
 
 impl<M: TextEngine + 'static> Core<M> {
     /// Creates a core whose root view (id [`ROOT_ID`]) fills `viewport`.
     pub fn new(text_engine: M, viewport: Size<Points>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        temp_media::sweep_at_start();
         let mut core = Self::with_engine(text_engine, viewport);
         core.geometry_engine = Some(core.text_engine.clone());
         // Components that run once measure text with it.

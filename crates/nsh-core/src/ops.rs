@@ -3400,8 +3400,9 @@ pub enum Command {
     /// Put an input's caret where a press at this point (the input's
     /// coordinates) would: a press a component passes on to the input
     /// (`ElementRef::press_at`), sent after [`Command::FocusInPlace`].
-    /// Platforms that cannot place it leave the caret where the focus put
-    /// it.
+    /// Nothing while the input is not edited, nor over the text its focus
+    /// just selected (`selectTextOnFocus`), as a click's. The GPUI
+    /// backend leaves the caret where the focus put it.
     SetSelectionAt(Point<Points>),
     /// Insert text into an input in place of its selection, as the user's
     /// edit: the input's `maxLength` and line rules apply, `onChangeText`

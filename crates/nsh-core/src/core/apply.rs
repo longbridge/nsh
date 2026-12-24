@@ -621,6 +621,10 @@ impl<M: TextEngine> Core<M> {
                         .map_or(key, |outer| outer.view);
                     self.cancel_key_edge(view);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.hold_seek(key, &command) {
+                    return Ok(());
+                }
                 self.commands.push((id, command));
                 Ok(())
             }

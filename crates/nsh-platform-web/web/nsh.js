@@ -9996,6 +9996,54 @@ class Player {
     this.event(el._id, "onCaretMove", { bounds: { origin: { x, y }, size: { width, height } } });
   }
 
+  /** Puts the caret of view `el`'s field where a click at (`x`, `y`) in
+   * `el` would, after the focus a press passed on to the input gave it
+   * (`Command::SetSelectionAt`): a data table's cells lie under the layer
+   * that takes the press. Nothing while the field is not focused, nor right
+   * after a focus that selected its text (`selectTextOnFocus`), as a click's
+   * keeps that. A browser without `caretPositionFromPoint` leaves the caret
+   * where the focus put it. */
+  placeCaret(el, field, x, y) {
+    if (document.activeElement !== field || !document.caretPositionFromPoint) return;
+    const selected = field._selectOnUp;
+    field._selectOnUp = false;
+    const { length } = field.value;
+    // An email field tells no selection (null).
+    if (selected && length && !field.selectionStart && (field.selectionEnd ?? length) === length) return;
+    // In the page (`el` may be scaled), and in the field: a press beside its
+    // text, on the input's padding, takes the nearest line.
+    const outer = el.getBoundingClientRect();
+    const inner = field.getBoundingClientRect();
+    const px = outer.left + x * (outer.width / el.offsetWidth || 1);
+    const py = outer.top + y * (outer.height / el.offsetHeight || 1);
+    const left = Math.min(Math.max(px, inner.left + 1), inner.right - 1);
+    const top = Math.min(Math.max(py, inner.top + 1), inner.bottom - 1);
+    // The browser finds a caret only in what a pointer there reaches: what
+    // covers the field lets the point through meanwhile.
+    const opened = [];
+    const events = (view, value) => {
+      const { style } = view;
+      opened.push([style, style.getPropertyValue("pointer-events"), style.getPropertyPriority("pointer-events")]);
+      style.setProperty("pointer-events", value, "important");
+    };
+    let caret = null;
+    try {
+      events(field, "auto");
+      let over = document.elementFromPoint(left, top);
+      while (over && over !== field && !over.contains(field) && over.style && opened.length < 32) {
+        events(over, "none");
+        over = document.elementFromPoint(left, top);
+      }
+      if (over === field) caret = document.caretPositionFromPoint(left, top);
+    } finally {
+      for (const [style, value, priority] of opened.reverse()) style.setProperty("pointer-events", value, priority);
+    }
+    if (caret?.offsetNode !== field) return;
+    const at = Math.min(caret.offset, length);
+    setFieldSelection(field, at, at);
+    this.selectionChanged(el, field);
+  }
+
   /** The caret at the selection's end in view `el` (`[x, y, width,
    * height]`): a field tells no caret's place, so a hidden copy of it
    * (its font, box and wrapping) holds the text up to the caret and a
@@ -12008,6 +12056,9 @@ class Player {
       }
       case "setSelection":
         if (!this.staleValues?.has(id) && el?._field) setFieldSelection(el._field, args[0], args[1]);
+        break;
+      case "setSelectionAt":
+        if (el?._field) this.placeCaret(el, el._field, args[0], args[1]);
         break;
       case "insertText": {
         // As the user's typing: the browser's undo history keeps it and
