@@ -1096,9 +1096,17 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         move || crate::terminal::is_terminal() && props.searchable.get(),
         crate::terminal::rule_line,
     );
-    // The field went: its focus too.
+    // The field went, or the root stopped being a focus stop: its focus
+    // goes too.
     effect(move || {
-        if !props.searchable.get() {
+        if props.searchable.get() {
+            untracked(|| {
+                if root_focused.get() {
+                    root_focused.set(false);
+                    root.blur();
+                }
+            });
+        } else {
             untracked(|| field_focused.set(false));
         }
     });
@@ -1150,7 +1158,11 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     view()
         .element_ref(&root)
         .focusable(move || !props.searchable.get())
-        .on_focus(move || root_focused.set(true))
+        .on_focus(move || {
+            if !props.searchable.get_untracked() {
+                root_focused.set(true);
+            }
+        })
         .on_blur(move || root_focused.set(false))
         .child(props.header.place(|e| e))
         .child(search)
