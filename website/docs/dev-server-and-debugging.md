@@ -171,7 +171,8 @@ What happens to your app:
 - **Top-level `context()` objects keep their identity**, taking the new default value, so providers and consumers in
   different modules keep matching.
 - **Top-level effects, computeds and resources are made again.** An old `effect` ends before its module runs again. An
-  old `computed` or `resource` keeps running only while something reads it, such as a component you did not edit.
+  old `computed` or `resource` keeps running only while something reads it, such as a component you did not edit. On
+  the web, the old ones keep running until you reload the page.
 - **Editing the entry keeps the app mounted.** `mount(App)` (or `mount(() => <App />)`) run again with the same
   component keeps what it mounted: only the components you edited render again. Edit `App` itself and it renders
   again, with what it renders (their own state starts afresh), but a navigator made at the top of the module keeps its
