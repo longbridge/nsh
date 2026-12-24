@@ -804,6 +804,8 @@ pub(crate) fn has_composed_hosts(surface: &Surface) -> bool {
 /// views take portals on it, and its composed components bind anew on
 /// it at their next frame.
 pub(crate) fn composition_rebound(surface: &Rc<Surface>, composition: &Rc<Composition>) {
+    #[cfg(not(feature = "webview"))]
+    let _ = composition;
     #[cfg(feature = "webview")]
     let webs: Vec<_> = {
         let hosts = surface.native.hosts.borrow();
