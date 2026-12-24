@@ -447,11 +447,13 @@ impl<M: TextEngine> Core<M> {
         };
         let mut first = None;
         for (at, item) in self.mount.iter().enumerate() {
-            let Some(to) = self.focused_by(item) else {
+            let to = self
+                .focused_by(item)
+                .or_else(|| self.auto_focused_by(item, &self.mount[..at]));
+            let Some(to) = to else {
                 continue;
             };
-            let input = self.nodes[to as usize].input.as_ref();
-            if input.is_some_and(|input| input.config.editable) {
+            if self.takes_text_now(to) {
                 return;
             }
             first.get_or_insert(at);
@@ -461,6 +463,37 @@ impl<M: TextEngine> Core<M> {
             command: Command::Blur,
         };
         self.mount.insert(first.unwrap_or(self.mount.len()), blur);
+    }
+
+    /// The input `item` of the batch makes with `autoFocus`: it takes the
+    /// focus as it appears, with no command. Later configs repeat the prop,
+    /// so one made in `before`, the items ahead of it.
+    fn auto_focused_by(&self, item: &MountItem, before: &[MountItem]) -> Option<Key> {
+        let MountItem::Input { id, config } = item else {
+            return None;
+        };
+        let made = |m: &MountItem| matches!(m, MountItem::Create { id: made, .. } if made == id);
+        (config.auto_focus && before.iter().any(made))
+            .then(|| self.key(*id).ok())
+            .flatten()
+    }
+
+    /// Whether `key` is an input that takes the focus and text at once. A
+    /// hidden one does not: Android keeps the focus where it is until the
+    /// input shows, and it may never.
+    fn takes_text_now(&self, mut key: Key) -> bool {
+        let input = self.nodes[key as usize].input.as_ref();
+        if !input.is_some_and(|input| input.config.editable) {
+            return false;
+        }
+        while key != NO_KEY {
+            let node = &self.nodes[key as usize];
+            if node.view_style.hidden || node.layout.is_some_and(|l| self.layout.displays_none(l)) {
+                return false;
+            }
+            key = node.parent;
+        }
+        true
     }
 
     /// Whether `key` is an input that takes no focus, as it is disabled.

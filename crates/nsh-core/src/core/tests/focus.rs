@@ -2261,3 +2261,72 @@ fn a_disabled_input_gives_up_the_focus() {
         assert_eq!(moves(&mut c), expected, "focus({to})");
     }
 }
+
+/// Whether the disabled input that has the focus is blurred as another one
+/// is to take it: not when that one takes it at once, by a command or as it
+/// mounts with `autoFocus` (a blur would hide a phone's keyboard and bring
+/// it back), but when it is hidden, as Android waits until it shows and the
+/// disabled one would be typed in meanwhile (#7828).
+#[test]
+fn a_disabled_input_keeps_the_focus_only_for_an_input_that_takes_it() {
+    let blurred = |auto: bool, hide: Option<(&'static str, &'static str)>| {
+        let mut c = core();
+        let make = |id, parent, tag| {
+            [
+                Op::Create { id, tag },
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ]
+        };
+        apply(&mut c, make(2, ROOT_ID, Tag::Input).into());
+        apply(&mut c, make(3, ROOT_ID, Tag::View).into());
+        if !auto {
+            apply(&mut c, make(4, 3, Tag::Input).into());
+        }
+        c.commit().unwrap();
+        c.set_states(2, crate::tailwind::state::FOCUSED);
+        c.commit();
+        c.apply(Op::SetProp {
+            id: 2,
+            prop: Prop::Native(NativeProp::Disabled(true)),
+        })
+        .unwrap();
+        if auto {
+            apply(&mut c, make(4, 3, Tag::Input).into());
+            c.apply(Op::SetProp {
+                id: 4,
+                prop: Prop::AutoFocus(true),
+            })
+            .unwrap();
+        } else {
+            c.apply(Op::Command {
+                id: 4,
+                command: Command::Focus,
+            })
+            .unwrap();
+        }
+        // The view around it is hidden.
+        if let Some((name, value)) = hide {
+            c.apply(style_op(3, &[(name, StyleValue::Str(value))]))
+                .unwrap();
+        }
+        c.commit().unwrap().items.iter().any(|i| {
+            matches!(
+                i,
+                MountItem::Command {
+                    id: 2,
+                    command: Command::Blur,
+                }
+            )
+        })
+    };
+    for auto in [false, true] {
+        assert!(!blurred(auto, None), "autoFocus {auto}");
+        for hide in [("display", "none"), ("visibility", "hidden")] {
+            assert!(blurred(auto, Some(hide)), "autoFocus {auto}, {hide:?}");
+        }
+    }
+}
