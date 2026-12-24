@@ -2465,7 +2465,7 @@ mod tests {
         apply(&surface, &[MountItem::ShaderInput { id: 2 }]);
         assert!(picture(&fx), "the core says its pictures changed");
         assert!(!picture(&fx));
-        // A video's frame, a native component or the theme.
+        // The theme, say.
         surface.invalidate();
         assert!(picture(&fx), "the whole window draws again");
         assert!(!picture(&fx));
