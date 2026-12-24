@@ -1475,6 +1475,13 @@ fn spans(ed: Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<A
             out.push(el.into_element());
         }
     }
+    if content.cut {
+        let mark = text(super::display::CUT_MARK);
+        out.push(
+            mark.text_color(move || theme().muted_foreground)
+                .into_element(),
+        );
+    }
     if content.folded {
         let ed = ed.clone();
         let placeholder = text(" ⋯ ")
