@@ -171,9 +171,13 @@ test without deploying.
 The published site holds every version of the documentation, as GPUI Kit's
 does: the latest release at `/`, `main` at `/versions/main` and each earlier
 release (from v0.2.0) at `/versions/<tag>`, with a menu in the header that
-opens the same page in another version. Every release stays published, but
-the menu lists only `main` and the newest patch of each minor release from
-v0.5. `bun run build:versions`
+opens the same page in another version, for `main` and each minor release from
+v0.5. Only the newest patch of a minor release is built. The patches it
+replaced redirect to it (`scripts/superseded.js`): each of their pages opens
+the same page there, or the nearest one above it when it is gone, and keeps the
+query and the hash. GitHub Pages can't redirect a `.md` or `llms.txt` address,
+so that says where the text is now; their images, scripts and players' files
+return 404. `bun run build:versions`
 (`scripts/versions.js`) builds them all into `dist/`. Every version uses this
 checkout's site (layouts, components, styles); a release takes from its tag
 only its pages (`docs`, `elements`, `modules`, `zh-CN`) and its demos, which
@@ -190,8 +194,8 @@ the latest's page) and link to the latest's App Stories. The Release workflow's 
 a new release moves to the root. `NSH_SITE_VERSIONS=main,v0.3.0` limits a
 local run to those versions.
 
-GitHub Pages takes a deployment of up to 1 GB, compressed, and each release adds
-about 42 MB. So the script leaves out what the site never serves or already has:
+GitHub Pages takes a deployment of up to 1 GB, compressed, and each minor
+release adds about 42 MB (a patch takes the place of the one before it). So the script leaves out what the site never serves or already has:
 the `.br` and `.gz` copies in a player (Pages compresses responses itself), and
 an earlier release's own `public/brand` (its Brand page shows the root's files).
 
