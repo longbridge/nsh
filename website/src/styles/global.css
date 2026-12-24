@@ -875,15 +875,15 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
    clear again. It follows the scroll itself, so what does not overflow has no fade. */
 @property --fade-start { syntax: "<length>"; inherits: false; initial-value: 0px; }
 @property --fade-end { syntax: "<length>"; inherits: false; initial-value: 0px; }
-@keyframes fade-start { from { --fade-start: 0px; } to { --fade-start: 2rem; } }
-@keyframes fade-end { from { --fade-end: 2rem; } to { --fade-end: 0px; } }
+@keyframes fade-start { from { --fade-start: 0px; } to { --fade-start: 3px; } }
+@keyframes fade-end { from { --fade-end: 3px; } to { --fade-end: 0px; } }
 @supports (animation-timeline: scroll()) {
   :is(.demo__code, .doc-content pre code, .code-tabs__head) {
     --fade-to: right;
     mask-image: linear-gradient(to var(--fade-to), transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
     animation: fade-start linear both, fade-end linear both;
     animation-timeline: scroll(self inline);
-    animation-range: 0 3rem, calc(100% - 3rem) 100%;
+    animation-range: 0 12px, calc(100% - 12px) 100%;
   }
   .demo .demo__code { --fade-to: bottom; animation-timeline: scroll(self block); }
 }
