@@ -149,6 +149,12 @@ pub(crate) fn modules(
             implementation = format!("{}\n{implementation}", ext.import);
             dts.push_str(&format!("\n{}\n", ext.types));
         }
+        for (spec, exports, types) in HAND_WRITTEN {
+            if *spec == specifier {
+                implementation.push_str(&format!("\n{exports}\n"));
+                dts.push_str(&format!("\n{types}\n"));
+            }
+        }
         let implemented = crate::stubs::exported_names(&implementation);
         let mut decl = crate::stubs::declarations(&dts, &impl_name, &implemented, IMPORTS);
         // Values the declarations mention without declaring them
@@ -217,6 +223,15 @@ const EXTENSIONS: &[Extension] = &[Extension {
     import: "import { backOn, type BackListeners } from \"nsh:back\";",
     types: "export type { BackListeners, BackProgressEvent } from \"nsh:back\";",
 }];
+
+/// Hand-written exports of a module of a registry, from a runtime module
+/// (nsh-js's `platform_modules.rs`): specifier, the implementation's
+/// re-export, the declarations' type re-export.
+const HAND_WRITTEN: &[(&str, &str, &str)] = &[(
+    "nsh/mobile",
+    "export { InputAccessoryView, isAvailable } from \"nsh:mobile\";",
+    "export type { InputAccessoryViewProps } from \"nsh:mobile\";",
+)];
 
 /// `dts` with imports of the names it mentions of the `known` modules
 /// (and does not declare itself).

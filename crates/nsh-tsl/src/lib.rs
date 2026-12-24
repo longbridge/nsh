@@ -35,6 +35,7 @@ const REACTIVE: &str = include_str!("../runtime/reactive.ts");
 const RT: &str = include_str!("../runtime/rt.ts");
 const NSH: &str = include_str!("../runtime/nsh.ts");
 const RESOURCE: &str = include_str!("../runtime/resource.ts");
+const MOBILE: &str = include_str!("../runtime/mobile.ts");
 const DESKTOP: &str = include_str!("../runtime/desktop.ts");
 const COMPONENTS: &str = include_str!("../runtime/components.ts");
 const NAVIGATION: &str = include_str!("../runtime/navigation.ts");
@@ -356,6 +357,7 @@ impl App {
             ("nsh:canvas", canvas::SOURCE),
             ("nsh:animated", ANIMATED),
             ("nsh:resource", RESOURCE),
+            ("nsh:mobile", MOBILE),
         ] {
             vm.register_ts_module(name, source)
                 .map_err(|e| Error(format!("{name}: {e}")))?;
@@ -819,7 +821,10 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
                 return format!("{{\"error\":{}}}", thrown_json(&thrown));
             };
             let args = serde_json::from_str(&args).unwrap_or(nsh_core::JsonValue::Null);
-            let host = json_host::JsonHost::for_call(args);
+            // (Class instances and functions cross as handles, as for
+            // classes' members: `defineExtension` gives a `RichExtension`.)
+            let handles = s.borrow().handles.clone();
+            let host = json_host::JsonHost::for_call(args).with_handles(&handles);
             let run = match call {
                 FunctionCall::Sync(f) => {
                     return match f(&host) {
