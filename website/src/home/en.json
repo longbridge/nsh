@@ -70,32 +70,27 @@
       {
         "title": "One design, the same everywhere",
         "body": "Your interface doesn’t take the look of the system’s controls. Define it with Tailwind CSS, share one codebase between phone and desktop, and switch layouts with classes such as md:. Where one platform should differ, add ios: or android:.",
-        "cta": "Tailwind",
-        "hint": "Point at a line of the code, or click an underlined class."
+        "cta": "Tailwind"
       },
       {
         "title": "More than 60 headless UI components",
         "body": "From buttons and dialogs to data tables, a code editor, a terminal and charts, with interaction, keyboard use and accessibility taken care of. They come without a look, so you are free to style them the way you need.",
-        "cta": "All components",
-        "hint": "Try them all. Continue sets off three."
+        "cta": "All components"
       },
       {
         "title": "Motion and shaders",
         "body": "Springs, gestures that follow the finger and GPU shaders are ready to use.",
-        "cta": "Shader",
-        "hint": "Stroke the word, or press it."
+        "cta": "Shader"
       },
       {
         "title": "Fits into the app you have",
         "body": "Hand one part of an app you already have to NSH, such as this price chart. The rest stays as it is, and that part can be updated after release.",
-        "cta": "Embedding",
-        "hint": "Look closer at the last hour, then switch to After: only the chart changes."
+        "cta": "Embedding"
       },
       {
         "title": "Interfaces written by AI",
         "body": "Let a model answer in TSX: people get an interface they can use, running in a sandbox you define.",
-        "cta": "Sandbox and capabilities",
-        "hint": "Ask for a change below the chat, and see the line the model wrote."
+        "cta": "Sandbox and capabilities"
       }
     ],
     "show": {

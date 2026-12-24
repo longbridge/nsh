@@ -183,15 +183,30 @@
     tip.classList.remove("done"); await wait(160); says.textContent = offerCopy;
   };
 
-  // One design: a part pointed at, in the code or in either picture, stands out in all three, and an underlined class
-  // is swapped for the next one, which both pictures take.
+  // One design: a part pointed at, in the code or in either picture, gets a band behind its lines, which slides from
+  // part to part, while the rest of both pictures fades. An underlined class is swapped for the next one, which
+  // both pictures take.
   {
-    const same = document.querySelector(".f-s-same"), pieces = [...same.querySelectorAll("[data-part]")];
-    const single = (name) => { for (const piece of pieces) piece.classList.toggle("dim", !!name && piece.dataset.part !== name); };
-    same.addEventListener("pointerover", (e) => single(e.target.closest("[data-part]")?.dataset.part));
-    same.addEventListener("pointerleave", () => single());
-    same.addEventListener("focusin", (e) => { if (e.target.matches(":focus-visible")) single(e.target.closest("[data-part]")?.dataset.part); });
-    same.addEventListener("focusout", () => single());
+    const same = document.querySelector(".f-s-same"), code = same.querySelector("pre"), pieces = [...same.querySelectorAll("[data-part]")];
+    let shown, leaving;
+    const point = (name) => {
+      clearTimeout(leaving);
+      if (name === shown) return;
+      // between two parts, or on a line of neither, the last one stays for a moment
+      if (!name) { leaving = setTimeout(() => { shown = undefined; code.classList.remove("lit"); pieces.forEach((piece) => piece.classList.remove("f-away")); }, 220); return; }
+      const rows = [...code.querySelectorAll(`[data-part="${name}"]`)], first = rows[0], final = rows.at(-1);
+      // the band comes up where it is needed, and slides only when it is there already
+      if (!shown) { code.classList.add("still"); }
+      code.style.setProperty("--y", `${first.offsetTop}px`); code.style.setProperty("--h", `${final.offsetTop + final.offsetHeight - first.offsetTop}px`);
+      void code.offsetWidth; code.classList.remove("still"); code.classList.add("lit");
+      shown = name;
+      for (const piece of pieces) piece.classList.toggle("f-away", piece.dataset.part !== name);
+    };
+    const part = (e) => e.target.closest("[data-part]")?.dataset.part;
+    same.addEventListener("pointerover", (e) => point(part(e)));
+    same.addEventListener("pointerleave", () => point());
+    same.addEventListener("focusin", (e) => { if (e.target.matches(":focus-visible")) point(part(e)); });
+    same.addEventListener("focusout", () => point());
     same.addEventListener("click", (e) => {
       const word = e.target.closest("[data-swap]");
       if (!word) return;
@@ -285,69 +300,96 @@
     first.observe(maker);
   }
 
-  // The price chart: one day's prices, seen whole or closer, as a line or, after its update, as candles.
+  // The price chart plays the afternoon of a real day as if it were now: the line or, after the view's update, the
+  // candles grow with each trade. A range of the last hours moves along with the time.
   {
-    const chart = document.querySelector(".f-line"), figure = chart.closest("figure"), day = chart.dataset.day.split(",").map((moment) => moment.split(" ").map(Number)), moment = figure.querySelector("output"), W2 = 318, H2 = 108, CLOSE = Number(chart.dataset.close);
-    const spans = [...figure.querySelectorAll(".f-spans button")], versions = [...figure.querySelectorAll("figcaption button")], ease = (k) => (k < 0.5 ? 4 * k ** 3 : 1 - (2 - 2 * k) ** 3 / 2);
-    const look = (from) => {
-      const seen = day.filter(([minute]) => minute >= from).map(([, price]) => price), low = Math.min(...seen), high = Math.max(...seen), room = (high - low) * 0.12;
-      return { from, low: low - room, high: high + room, candles: chart.dataset.now === "1" ? 1 : 0 };
+    const chart = document.querySelector(".f-line"), figure = chart.closest("figure"), day = chart.dataset.day.split(",").map((moment) => moment.split(" ").map(Number)), moment = figure.querySelector("output"), W = 318, H = 108, OPEN = 180, END = 390, CLOSE = Number(chart.dataset.close);
+    const spans = [...figure.querySelectorAll(".f-spans button")], versions = [...figure.querySelectorAll("figcaption button")], quote = figure.querySelector("strong"), change = quote.nextElementSibling;
+    const ease = (k) => (k < 0.5 ? 4 * k ** 3 : 1 - (2 - 2 * k) ** 3 / 2), f = (n) => n.toFixed(1), clock = (minute) => `${Math.floor((570 + minute) / 60)}:${String(Math.floor(570 + minute) % 60).padStart(2, "0")}`;
+    // the day's prices are three minutes apart; between two of them the trades waver a little
+    const trade = (minute) => {
+      const i = Math.min(day.length - 1, Math.max(1, Math.ceil(minute / 3) - 1)), [m0, p0] = day[i - 1], [m1, p1] = day[i], k = Math.min(1, Math.max(0, (minute - m0) / (m1 - m0)));
+      return p0 + (p1 - p0) * k + Math.sin(minute * 7.3) * 0.16 * Math.sin(Math.PI * k);
     };
-    const clock = (minute) => `${Math.floor((570 + minute) / 60)}:${String(Math.round(570 + minute) % 60).padStart(2, "0")}`;
-    let view = look(0), pointed = null, moving = 0;
+    let time = calm.matches ? END : OPEN, tip = trade(time), asked = tip, traded = 0, back = 0, span = 390, candles = 0, pointed = null;
+    let was = null, begun = 0, frame = 0, seen = false, last = 0;
+    const past = () => [...day.filter(([minute]) => minute < time), [time, tip]];
+    const range = () => (span === 390 ? { from: 0, to: 390, candles } : { from: time - span, to: time + candles * span * 0.05, candles });
+    const heights = ({ from }) => {
+      const prices = past().filter(([minute]) => minute >= from).map(([, price]) => price), low = Math.min(...prices), high = Math.max(...prices), room = Math.max(0.15, (high - low) * 0.12);
+      return { low: low - room, high: high + room };
+    };
+    let view = range(), fit = heights(view);
+
     function sketch() {
-      const { from, low, high, candles } = view, x = (minute) => (minute - from) / (390 - from) * W2, y = (price) => (high - price) / (high - low) * H2, f = (n) => n.toFixed(1);
-      const size = high - low > 4 ? 2 : 0.5, each = 390 - from > 240 ? 15 : 390 - from > 90 ? 6 : 3;
+      const { from, to, candles } = view, { low, high } = fit, wide = to - from, x = (minute) => (minute - from) / wide * W, y = (price) => (high - price) / (high - low) * H, points = past();
+      const size = high - low > 4 ? 2 : high - low > 2 ? 1 : high - low > 0.8 ? 0.5 : 0.25, each = wide > 240 ? 15 : wide > 90 ? 6 : 3;
       let rules = "", bars = "";
-      for (let price = Math.ceil(low / size) * size; price < high; price += size) if (y(price) > 4) rules += `<path class="rule" d="M0 ${f(y(price))}H${W2}"/><text x="${W2 + 34}" y="${f(y(price) + 3.5)}" text-anchor="end">${price.toFixed(size < 1 ? 1 : 0)}</text>`;
-      [from, (from + 390) / 2, 390].forEach((minute, i) => { rules += `<text x="${f(x(minute))}" y="${H2 + 17}" text-anchor="${["start", "middle", "end"][i]}">${clock(minute)}</text>`; });
+      for (let price = Math.ceil(low / size) * size; price < high; price += size) if (y(price) > 4) rules += `<path class="rule" d="M0 ${f(y(price))}H${W}"/><text x="${W + 34}" y="${f(y(price) + 3.5)}" text-anchor="end">${price.toFixed(size < 0.5 ? 2 : size < 1 ? 1 : 0)}</text>`;
+      const label = (minute, at, anchor, seen = 1) => { rules += `<text x="${f(at)}" y="${H + 17}" text-anchor="${anchor}" opacity="${f(seen)}">${clock(minute)}</text>`; };
+      if (wide > 240) [from, (from + to) / 2, to].forEach((minute, i) => label(minute, x(minute), ["start", "middle", "end"][i]));
+      else for (let step = wide > 90 ? 30 : 15, minute = Math.ceil(from / step) * step; minute <= to; minute += step) label(minute, x(minute), "middle", Math.min(1, Math.max(0, Math.min(x(minute), W - x(minute)) / 14)));
       // one point past the left edge, so the line comes in from it
-      const start = Math.max(0, day.findIndex(([minute]) => minute >= from) - 1), shown = day.slice(start), trace = shown.map(([minute, price], i) => `${i ? "L" : "M"}${f(x(minute))} ${f(y(price))}`).join("");
-      if (candles > 0) for (let at = 0, before = CLOSE; at < 390; at += each) {
-        const part = day.filter(([minute]) => minute > at && minute <= at + each).map(([, price]) => price);
+      const shown = points.slice(Math.max(0, points.findIndex(([minute]) => minute >= from) - 1)), trace = shown.map(([minute, price], i) => `${i ? "L" : "M"}${f(x(minute))} ${f(y(price))}`).join("");
+      if (candles > 0) for (let at = 0, before = CLOSE; at < time; at += each) {
+        const part = points.filter(([minute]) => minute > at && minute <= at + each).map(([, price]) => price);
         if (!part.length) continue;
-        const opened = before, ended = part.at(-1), top = Math.max(opened, ...part), bottom = Math.min(opened, ...part), middle = x(at + each / 2), wide = Math.max(2, (x(at + each) - x(at)) * 0.62);
+        const opened = before, ended = part.at(-1), top = Math.max(opened, ...part), bottom = Math.min(opened, ...part), middle = x(at + each / 2), thick = Math.max(2, each / wide * W * 0.62);
         before = ended;
-        if (at < from) continue;
+        if (at + each < from) continue;
         // each candle grows from its middle, a little after the one before it
-        const grow = Math.min(1, Math.max(0, candles * 1.6 - (at - from) / (390 - from) * 0.6)), waist = (y(opened) + y(ended)) / 2, to = (price) => waist + (y(price) - waist) * grow, a = to(Math.max(opened, ended)), b = Math.max(a + 1, to(Math.min(opened, ended)));
-        if (grow) bars += `<path class="${ended >= opened ? "rise" : "fall"}" d="M${f(middle)} ${f(to(top))}V${f(to(bottom))}M${f(middle - wide / 2)} ${f(a)}h${f(wide)}V${f(b)}h${f(-wide)}Z"/>`;
+        const grow = Math.min(1, Math.max(0, candles * 1.6 - Math.max(0, at - from) / wide * 0.6)), waist = (y(opened) + y(ended)) / 2, to = (price) => waist + (y(price) - waist) * grow, a = to(Math.max(opened, ended)), b = Math.max(a + 1, to(Math.min(opened, ended)));
+        if (grow) bars += `<path class="${ended >= opened ? "rise" : "fall"}" d="M${f(middle)} ${f(to(top))}V${f(to(bottom))}M${f(middle - thick / 2)} ${f(a)}h${f(thick)}V${f(b)}h${f(-thick)}Z"/>`;
       }
-      const near = pointed === null ? day.at(-1) : day.filter(([minute]) => minute >= from).reduce((best, one) => (Math.abs(x(one[0]) - pointed) < Math.abs(x(best[0]) - pointed) ? one : best)), dot = `cx="${f(x(near[0]))}" cy="${f(y(near[1]))}"`;
-      moment.textContent = pointed === null ? "" : `${clock(near[0])}  ${near[1].toFixed(2)}`;
-      chart.querySelector(".base").setAttribute("d", CLOSE > low && CLOSE < high ? `M0 ${f(y(CLOSE))}H${W2}` : "");
+      const near = pointed === null ? points.at(-1) : points.filter(([minute]) => minute >= from).reduce((best, one) => (Math.abs(x(one[0]) - pointed) < Math.abs(x(best[0]) - pointed) ? one : best));
+      moment.textContent = pointed === null ? clock(time) : `${clock(near[0])}  ${near[1].toFixed(2)}`;
+      moment.classList.toggle("on", pointed !== null);
+      chart.querySelector(".base").setAttribute("d", CLOSE > low && CLOSE < high ? `M0 ${f(y(CLOSE))}H${W}` : "");
       chart.querySelector(".rules").innerHTML = rules; chart.querySelector(".bars").innerHTML = bars;
       chart.querySelector(".trace").style.opacity = 1 - candles;
-      chart.querySelector(".fill").setAttribute("d", `${trace}V${H2}H${f(x(shown[0][0]))}Z`); chart.querySelector(".price").setAttribute("d", trace);
-      chart.querySelector(".cross").setAttribute("d", pointed === null ? "" : `M${f(x(near[0]))} 0V${H2}`);
-      for (const circle of chart.querySelectorAll("circle")) { circle.setAttribute("cx", f(x(near[0]))); circle.setAttribute("cy", f(y(near[1]))); }
+      chart.querySelector(".fill").setAttribute("d", `${trace}V${H}H${f(x(shown[0][0]))}Z`); chart.querySelector(".price").setAttribute("d", trace);
+      chart.querySelector(".cross").setAttribute("d", pointed === null ? "" : `M${f(x(near[0]))} 0V${H}`);
+      for (const circle of chart.querySelectorAll("circle")) { circle.setAttribute("cx", f(x(near[0]))); circle.setAttribute("cy", f(y(near[1]))); circle.style.opacity = pointed === null && candles > 0 ? 0 : ""; }
       chart.querySelector(".pulse").style.display = pointed === null ? "" : "none";
     }
-    function moveTo(to) {
-      const was = view, begun = performance.now(), mine = ++moving;
-      (function step(now) {
-        if (mine !== moving) return;
-        const k = calm.matches ? 1 : Math.min(1, Math.max(0, now - begun) / 620), e = ease(k);
-        view = Object.fromEntries(Object.keys(to).map((key) => [key, was[key] + (to[key] - was[key]) * e]));
-        sketch();
-        if (k < 1) requestAnimationFrame(step);
-      })(begun);
+    function print() {
+      const off = (asked - CLOSE) / CLOSE * 100, text = asked.toFixed(2);
+      if (quote.textContent !== text && !calm.matches) quote.animate([{ color: `var(--${asked > Number(quote.textContent) ? "up" : "down"})` }, {}], { duration: 450, easing: "ease-in" });
+      quote.textContent = text; change.textContent = `${off < 0 ? "−" : "+"}${Math.abs(off).toFixed(2)}%`; change.className = off < 0 ? "down" : "up";
+      figure.classList.toggle("lower", off < 0);
     }
-    const choose = (buttons, one) => { buttons.forEach((button) => { button.ariaPressed = String(button === one); }); one.parentNode.style.setProperty("--at", buttons.indexOf(one)); };
-    let from = 0;
-    spans.forEach((button) => { button.onclick = () => { choose(spans, button); from = Number(button.dataset.from); moveTo(look(from)); }; });
+    function step(now) {
+      const gone = Math.min(0.05, Math.max(0, (now - last) / 1000)); last = now;
+      if (!calm.matches) {
+        // three minutes a second; the day closes, rests, and the afternoon is played again
+        if (time < END) time = Math.min(END, time + gone * 3);
+        else if ((back += gone) > 4) { back = 0; time = OPEN; was = view; begun = now; asked = tip = trade(time); print(); }
+        if (now - traded > 700) { traded = now; asked = trade(time); print(); }
+        tip += (asked - tip) * (1 - Math.exp(-gone * 14));
+      }
+      const goal = range(), k = was && !calm.matches ? Math.min(1, Math.max(0, now - begun) / 620) : 1, e = ease(k);
+      view = k < 1 ? Object.fromEntries(Object.keys(goal).map((key) => [key, was[key] + (goal[key] - was[key]) * e])) : goal;
+      if (k === 1) was = null;
+      const room = heights(goal), near = calm.matches ? 1 : 1 - Math.exp(-gone * 7);
+      fit = { low: fit.low + (room.low - fit.low) * near, high: fit.high + (room.high - fit.high) * near };
+      sketch();
+      frame = seen && !calm.matches ? requestAnimationFrame(step) : 0;
+    }
+    const wake = () => { if (!frame) { last = performance.now(); frame = requestAnimationFrame(step); } };
+    const choose = (buttons, one) => { buttons.forEach((button) => { button.ariaPressed = String(button === one); }); one.parentNode.style.setProperty("--at", buttons.indexOf(one)); was = view; begun = performance.now(); wake(); };
+    spans.forEach((button) => { button.onclick = () => { span = Number(button.dataset.span); choose(spans, button); }; });
     versions.forEach((button, i) => { button.onclick = () => {
-      if (chart.dataset.now === String(i)) return;
-      choose(versions, button); chart.dataset.now = i;
+      if (candles === i) return;
+      candles = i; choose(versions, button);
       figure.classList.remove("fresh"); void figure.offsetWidth; figure.classList.add("fresh");
-      moveTo(look(from));
     }; });
     chart.addEventListener("pointermove", (e) => {
       const box = chart.getBoundingClientRect();
-      pointed = Math.max(0, Math.min(W2, (e.clientX - box.left) / box.width * chart.viewBox.baseVal.width)); sketch();
+      pointed = Math.max(0, Math.min(W, (e.clientX - box.left) / box.width * chart.viewBox.baseVal.width)); wake();
     });
-    chart.addEventListener("pointerleave", () => { pointed = null; sketch(); });
-    sketch();
+    chart.addEventListener("pointerleave", () => { pointed = null; wake(); });
+    new IntersectionObserver(([entry]) => { seen = entry.isIntersecting; if (seen) wake(); }).observe(chart);
+    print(); sketch();
   }
 
   // A word whose letters are filled by a shader, as a gradient fills text: colors that fold like silk, dragged along by

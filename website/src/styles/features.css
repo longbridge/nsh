@@ -7,10 +7,6 @@
 .f-all h3 { font-size: 18px; font-weight: 500; }
 .f-all h3 + p { margin-top: 6px; color: var(--dim); font-size: 15px; line-height: 1.65; text-wrap: pretty; }
 .f-all .h-link { white-space: nowrap; }
-/* what to try */
-.f-all h3 + p + .f-hint { display: flex; gap: 7px; margin-top: 8px; color: #0e1412; font-size: 14px; line-height: 1.6; }
-html:not(.light) .f-all h3 + p + .f-hint { color: #e6ecea; }
-.f-hint::before { content: ""; flex: none; width: 0; height: 0; margin-top: 7px; border: solid transparent; border-width: 4.5px 0 4.5px 7px; border-left-color: #4fbf1f; }
 .f-tile, .f-show { position: relative; overflow: hidden; border-radius: 28px; font: 14px/20px var(--ui); isolation: isolate; }
 .f-tile, .f-show {
   --page: #fff;
@@ -387,8 +383,13 @@ html:not(.light) .f-t-menu { --sys: #8a72ff; }
 /* a class that can be swapped */
 .f-show pre button { padding: 0; border: 0; border-radius: 3px; background: none; color: inherit; font: inherit; text-decoration: underline dashed 1px; text-underline-offset: 3px; text-decoration-color: color-mix(in srgb, currentColor 70%, transparent); cursor: pointer; }
 .f-show pre button:hover { background: color-mix(in srgb, var(--leaf) 22%, transparent); text-decoration-style: solid; }
-.f-s-same [data-part] { transition: opacity 200ms, background 260ms, border-radius 360ms cubic-bezier(.3, 1.4, .5, 1); }
-.f-s-same .dim { opacity: .28; }
+.f-s-same pre { position: relative; overflow: visible; }
+.f-s-same pre > span { position: relative; display: block; }
+.f-s-same pre::before { content: ""; pointer-events: none; position: absolute; inset: 0 -4px auto -12px; height: var(--h, 0); translate: 0 var(--y, 0); border-radius: 8px; background: color-mix(in srgb, var(--text) 5%, transparent); opacity: 0; transition: translate 260ms cubic-bezier(.3, 1, .4, 1), height 260ms cubic-bezier(.3, 1, .4, 1), opacity 180ms; }
+.f-s-same pre.lit::before { opacity: 1; }
+.f-s-same pre.still::before { transition: opacity 180ms; }
+.f-ask [data-part] { transition: opacity 260ms, background 260ms, border-radius 360ms cubic-bezier(.3, 1.4, .5, 1); }
+.f-ask .f-away { opacity: .28; }
 .f-s-same[data-said="bg-sky-200"] .mine { background: #bae6fd; }
 .f-s-same[data-said="bg-violet-200"] .mine { background: #ddd6fe; }
 .f-s-same[data-said="bg-amber-200"] .mine { background: #fde68a; }
@@ -432,17 +433,19 @@ html:not(.light) .f-pick::before { background: #3a4240; }
 .f-line text { fill: var(--soft); font-size: 9.5px; }
 .f-line .rule { stroke: color-mix(in srgb, var(--text) 5%, transparent); }
 .f-line .base { stroke: color-mix(in srgb, var(--text) 26%, transparent); stroke-dasharray: 2 3; }
-.f-line .fill { fill: color-mix(in srgb, var(--up) 8%, transparent); }
-.f-line .price { stroke: var(--up); stroke-width: 1.4; stroke-linejoin: round; }
+.f-line .fill { fill: color-mix(in srgb, var(--trend, var(--up)) 8%, transparent); }
+.f-line .price { stroke: var(--trend, var(--up)); stroke-width: 1.4; stroke-linejoin: round; }
 .f-line .cross { stroke: var(--soft); stroke-width: .75; }
 .f-line .rise, .f-line .fall { stroke-width: 1; }
 .f-line .rise { fill: var(--up); stroke: var(--up); }
 .f-line .fall { fill: var(--down); stroke: var(--down); }
-.f-line circle { fill: var(--up); stroke: var(--page); stroke-width: 1.5; }
+.f-line circle { fill: var(--trend, var(--up)); stroke: var(--page); stroke-width: 1.5; }
 .f-line .pulse { stroke: none; opacity: .35; transform-box: fill-box; transform-origin: center; animation: f-pulse 1.8s ease-out infinite; }
 @keyframes f-pulse { to { scale: 3.4; opacity: 0; } }
 .f-spans { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 20px; margin-top: 6px; color: var(--soft); font-size: 11px; line-height: 16px; }
-.f-spans output { white-space: pre; color: var(--text); }
+.f-spans output { white-space: pre; }
+.f-spans output.on { color: var(--text); }
+.f-trade .lower { --trend: var(--down); }
 /* the interface a model wrote */
 .f-maker { grid-template-columns: minmax(0, 1fr) 264px; }
 .f-maker > div { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--well); }
@@ -517,7 +520,7 @@ html:not(.light) .f-pick::before { background: #3a4240; }
 @media (prefers-reduced-motion: reduce) {
   .f-field i, .f-roll, .f-phone s, .f-page, .f-page u i, .f-under { animation: none; }
   .f-line .pulse, .f-trade figure::after { display: none; }
-  .f-s-same *, .f-maker *, .f-maker *::after, .f-pick::before { transition: none !important; animation: none !important; }
+  .f-s-same *, .f-s-same pre::before, .f-maker *, .f-maker *::after, .f-pick::before { transition: none !important; animation: none !important; }
   .f-parts *, .f-parts *::after { transition: none !important; animation: none !important; }
   .p-progress em::after { display: none; }
 }

@@ -1,6 +1,6 @@
 ---
-// An app that exists already, drawn as blanks, and the one part of it that is an NSH view: a price chart. It can be
-// looked at closer, and updated on its own from a line to candles; features.js draws both.
+// An app that exists already, drawn as blanks, and the one part of it that is an NSH view: a price chart. It plays a
+// day's prices, can be looked at closer, and is updated on its own from a line to candles; features.js draws both.
 import type { Stock } from '../lib/home';
 
 interface Props { trade: { spans: string[]; versions: string[]; note: string }; stock: Stock }
@@ -37,7 +37,7 @@ const bar = (width: string) => `width:${width}`;
         <circle class="pulse" cx={at.at(-1)!.x} cy={at.at(-1)!.y} r="3.5" />
         <circle cx={at.at(-1)!.x} cy={at.at(-1)!.y} r="3.5" />
       </svg>
-      <div class="f-spans"><span class="f-pick" style="--of:3">{trade.spans.map((span, i) => <button type="button" data-from={[0, 270, 330][i]} aria-pressed={i === 0 ? 'true' : 'false'}>{span}</button>)}</span><output></output></div>
+      <div class="f-spans"><span class="f-pick" style="--of:3">{trade.spans.map((span, i) => <button type="button" data-span={[390, 120, 60][i]} aria-pressed={i === 0 ? 'true' : 'false'}>{span}</button>)}</span><output></output></div>
     </figure>
     <div class="f-blank" aria-hidden="true"><i style="flex:1"></i><i style="flex:1"></i></div>
   </main>
