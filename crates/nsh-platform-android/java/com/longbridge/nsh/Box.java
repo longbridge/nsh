@@ -501,7 +501,14 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         f.width = w;
         f.height = h;
         v.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
+        boolean moved = v.getLeft() != f.left || v.getTop() != f.top;
         layOut(v, f);
+        // An empty view's move invalidates nothing, though its children can draw outside it: no frame was drawn for a
+        // 0 × 0 drag preview until something else changed.
+        if (moved && (w == 0 || h == 0) && v instanceof ViewGroup && ((ViewGroup) v).getChildCount() > 0
+                && v.getParent() instanceof View) {
+            ((View) v.getParent()).invalidate();
+        }
     }
 
     @Override
