@@ -95,6 +95,14 @@ pub struct Placement {
     pub alpha: f32,
 }
 
+/// One clipping ancestor's rounded rectangle (window pixels): its bounds
+/// and its corner radii (clockwise from the top left).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RoundedClip {
+    pub(crate) rect: D2D_RECT_F,
+    pub(crate) radii: [f32; 4],
+}
+
 impl Placement {
     /// Its window rectangle (pixels) when it is only translated, as
     /// WebView2's bounds (pop-ups and the IME are placed from them).
@@ -584,7 +592,9 @@ pub(crate) fn composition_swap_chain(
 
 /// A web view's visuals: an outer one with its ancestors' clip (window
 /// pixels) and its opacity, holding an inner one with its transform and
-/// rounded corners, which WebView2 draws the page into.
+/// rounded corners, which WebView2 draws the page into. Between them hang
+/// one clipped visual per rounded clipping ancestor, so an ancestor's
+/// corners cut the page as they cut nsh's own drawing.
 #[cfg_attr(not(feature = "webview"), allow(dead_code))]
 pub(crate) struct Portal {
     /// Kept while the web view lives: the window composes while it has one.
@@ -592,8 +602,15 @@ pub(crate) struct Portal {
     outer: IDCompositionVisual2,
     inner: IDCompositionVisual2,
     corners: IDCompositionRectangleClip,
-    /// What was applied last.
-    applied: Cell<Option<Placement>>,
+    /// The ancestor-clip visuals between `outer` and `inner`, made as
+    /// placements first need them and kept (disabled past the last one a
+    /// placement uses).
+    clips: RefCell<Vec<(IDCompositionVisual2, IDCompositionRectangleClip)>>,
+    /// Making more ancestor-clip visuals failed (logged once): no
+    /// further growth is tried for this portal.
+    clips_failed: Cell<bool>,
+    /// What was applied last (placement and its ancestors' clips).
+    applied: RefCell<Option<(Placement, Rc<[RoundedClip]>)>>,
 }
 
 #[cfg_attr(not(feature = "webview"), allow(dead_code))]
@@ -612,7 +629,9 @@ impl Portal {
                 outer,
                 inner,
                 corners,
-                applied: Cell::new(None),
+                clips: RefCell::default(),
+                clips_failed: Cell::new(false),
+                applied: RefCell::default(),
                 _composition: composition,
             })
         }
@@ -639,40 +658,138 @@ impl Portal {
         }
     }
 
-    /// Puts the visuals at `p` (committed by [`Composition::arrange`]).
-    pub(crate) fn place(&self, p: &Placement) {
-        if self.applied.replace(Some(*p)) == Some(*p) {
+    /// Puts the visuals at `p` under its clipping ancestors' rounded
+    /// rectangles `clips` (committed by [`Composition::arrange`]).
+    pub(crate) fn place(&self, p: &Placement, clips: &[RoundedClip]) {
+        if self
+            .applied
+            .borrow()
+            .as_ref()
+            .is_some_and(|(old, old_clips)| old == p && old_clips.as_ref() == clips)
+        {
             return;
         }
+        // Recorded below, after applying: a placement whose clip visuals
+        // could not be made is tried again at the next frame.
+        let clips_done = self.place_clips(clips);
         let (w, h) = (p.size.0 as f32, p.size.1 as f32);
         // SAFETY: plain calls on the live visuals, on their thread.
         unsafe {
             let _ = self.inner.SetTransform2(&p.matrix);
-            let c = &self.corners;
-            let _ = c.SetLeft2(0.0);
-            let _ = c.SetTop2(0.0);
-            let _ = c.SetRight2(w);
-            let _ = c.SetBottom2(h);
-            let [tl, tr, br, bl] = p.radii;
-            let _ = c.SetTopLeftRadiusX2(tl);
-            let _ = c.SetTopLeftRadiusY2(tl);
-            let _ = c.SetTopRightRadiusX2(tr);
-            let _ = c.SetTopRightRadiusY2(tr);
-            let _ = c.SetBottomRightRadiusX2(br);
-            let _ = c.SetBottomRightRadiusY2(br);
-            let _ = c.SetBottomLeftRadiusX2(bl);
-            let _ = c.SetBottomLeftRadiusY2(bl);
+            Self::set_clip(
+                &self.corners,
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: w,
+                    bottom: h,
+                },
+                p.radii,
+            );
             let _ = self.outer.SetClip2(&p.clip);
             if let Ok(v) = self.outer.cast::<IDCompositionVisual3>() {
                 let _ = v.SetOpacity2(p.alpha.clamp(0.0, 1.0));
             }
+        }
+        if clips_done {
+            *self.applied.borrow_mut() = Some((*p, Rc::from(clips)));
+        } else {
+            // The visuals already moved: no stale record may survive.
+            *self.applied.borrow_mut() = None;
+        }
+    }
+
+    fn set_clip(clip: &IDCompositionRectangleClip, rect: &D2D_RECT_F, radii: [f32; 4]) {
+        // SAFETY: plain calls on a live clip, on its thread.
+        unsafe {
+            let _ = clip.SetLeft2(rect.left);
+            let _ = clip.SetTop2(rect.top);
+            let _ = clip.SetRight2(rect.right);
+            let _ = clip.SetBottom2(rect.bottom);
+            let [tl, tr, br, bl] = radii;
+            let _ = clip.SetTopLeftRadiusX2(tl);
+            let _ = clip.SetTopLeftRadiusY2(tl);
+            let _ = clip.SetTopRightRadiusX2(tr);
+            let _ = clip.SetTopRightRadiusY2(tr);
+            let _ = clip.SetBottomRightRadiusX2(br);
+            let _ = clip.SetBottomRightRadiusY2(br);
+            let _ = clip.SetBottomLeftRadiusX2(bl);
+            let _ = clip.SetBottomLeftRadiusY2(bl);
+        }
+    }
+
+    /// Puts the ancestor-clip visuals between `outer` and `inner` at
+    /// `clips` (window pixels; identities: no transform of their own):
+    /// made as a placement first needs more of them than any before it,
+    /// and disabled (an unbounded clip) past the last one it uses.
+    fn place_clips(&self, clips: &[RoundedClip]) -> bool {
+        let mut pool = self.clips.borrow_mut();
+        // SAFETY: plain calls on the live visuals, on their thread.
+        unsafe {
+            let grow = pool.len() < clips.len() && !self.clips_failed.get();
+            while pool.len() < clips.len() && !self.clips_failed.get() {
+                let visual = self._composition.device.CreateVisual();
+                let clip = self._composition.device.CreateRectangleClip();
+                let (Ok(visual), Ok(clip)) = (visual, clip) else {
+                    log::warn!("compose: no ancestor clip visual for a portal");
+                    self.clips_failed.set(true);
+                    break;
+                };
+                if visual.SetClip(&clip).is_err() {
+                    if !self.clips_failed.replace(true) {
+                        log::warn!("compose: no ancestor clip visual for a portal");
+                    }
+                    break;
+                }
+                pool.push((visual, clip));
+            }
+            if grow && !pool.is_empty() {
+                // Rehangs the chain outer -> clips... -> inner (the inner's
+                // content and tree below it are untouched by the move).
+                if let Err(err) = self.outer.RemoveAllVisuals() {
+                    log::warn!("compose: cannot rehang a portal's clips: {err}");
+                }
+                let mut parent = self.outer.clone();
+                for (visual, _) in pool.iter() {
+                    if let Err(err) = parent.AddVisual(visual, true, None) {
+                        log::warn!("compose: cannot rehang a portal's clips: {err}");
+                        break;
+                    }
+                    parent = visual.clone();
+                }
+                if (parent.as_raw() == self.outer.as_raw()
+                    || pool
+                        .last()
+                        .is_some_and(|(v, _)| parent.as_raw() == v.as_raw()))
+                    && let Err(err) = parent.AddVisual(&self.inner, true, None)
+                {
+                    log::warn!("compose: cannot rehang a portal's clips: {err}");
+                }
+            }
+            for (i, (_, clip)) in pool.iter().enumerate() {
+                let (rect, radii) = match clips.get(i) {
+                    Some(c) => (&c.rect, c.radii),
+                    // Disabled: clipped to a rectangle far past the window.
+                    None => (
+                        &D2D_RECT_F {
+                            left: -1.0e7,
+                            top: -1.0e7,
+                            right: 1.0e7,
+                            bottom: 1.0e7,
+                        },
+                        [0.0; 4],
+                    ),
+                };
+                Self::set_clip(clip, rect, radii);
+            }
+            pool.len() >= clips.len()
         }
     }
 
     /// The web view was not drawn: its visual is out of the tree until it
     /// is drawn again (the next arrangement leaves it out).
     pub(crate) fn hidden(&self) {
-        self.applied.set(None);
+        *self.applied.borrow_mut() = None;
     }
 }
 
@@ -812,7 +929,7 @@ mod tests {
             continuous: true,
             ..card()
         };
-        c.backdrops_placed(&[smooth]);
+        c.backdrops_placed(std::slice::from_ref(&smooth));
         assert!(c.has_backdrops());
         c.backdrops_placed(&[Placement {
             matrix: Matrix3x2::translation(20.0, 10.0),
@@ -926,6 +1043,38 @@ mod tests {
         };
         let b = p.bounds();
         assert_eq!((b.left, b.top, b.right, b.bottom), (10, 21, 110, 71));
+    }
+
+    /// A portal hangs one clipped visual per rounded clipping ancestor
+    /// between its outer and inner visuals, made as placements first need
+    /// them.
+    #[test]
+    fn a_portal_clips_to_its_rounded_ancestors() {
+        let (app, c) = see_through();
+        let portal = Portal::new(c.clone()).unwrap();
+        let clip = |left: f32| RoundedClip {
+            rect: r(left, 0.0, left + 100.0, 50.0),
+            radii: [6.0; 4],
+        };
+        let at = card();
+        portal.place(&at, &[clip(0.0), clip(10.0)]);
+        assert_eq!(portal.clips.borrow().len(), 2);
+        // Fewer ancestors than the pool: the extra visuals stay, disabled.
+        portal.place(&at, &[clip(20.0)]);
+        assert_eq!(portal.clips.borrow().len(), 2);
+        // More ancestors than before: the pool grows.
+        let three = [clip(0.0), clip(10.0), clip(20.0)];
+        portal.place(&at, &three);
+        assert_eq!(portal.clips.borrow().len(), 3);
+        let applied = portal.applied.borrow();
+        let (placed, clips) = applied.as_ref().expect("place recorded");
+        assert_eq!(*placed, at);
+        assert_eq!(clips.as_ref(), three.as_slice());
+        drop(applied);
+        portal.hidden();
+
+        // SAFETY: the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
     #[test]

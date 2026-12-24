@@ -4081,11 +4081,20 @@ impl Hosted for WebItem {
         !self.failed.get() && !self.closed.get() && !self.closing.get()
     }
 
+    fn wants_clips(&self) -> bool {
+        true
+    }
+
     fn visual(&self) -> Option<IDCompositionVisual2> {
         self.portal.borrow().as_ref().map(|p| p.visual().clone())
     }
 
-    fn compose_at_in(&self, owner: HWND, at: Option<&Placement>) -> bool {
+    fn compose_at_in(
+        &self,
+        owner: HWND,
+        at: Option<&Placement>,
+        clips: &[crate::compose::RoundedClip],
+    ) -> bool {
         // Ignore a late `compose_at_in(old_owner, None)` after another window
         // has already adopted this web view.
         if at.is_none() && self.host.get().is_some_and(|(_, h)| h != owner) {
@@ -4145,7 +4154,7 @@ impl Hosted for WebItem {
         }
         if let Some(portal) = &*self.portal.borrow() {
             match at {
-                Some(p) => portal.place(p),
+                Some(p) => portal.place(p, clips),
                 None => portal.hidden(),
             }
         }
@@ -4161,7 +4170,7 @@ impl Hosted for WebItem {
         at.is_some() && self.host.get().is_some_and(|(_, h)| h == owner)
     }
 
-    fn compose_at(&self, at: Option<&Placement>) {
+    fn compose_at(&self, at: Option<&Placement>, clips: &[crate::compose::RoundedClip]) {
         let owner = self
             .surface
             .upgrade()
@@ -4171,7 +4180,7 @@ impl Hosted for WebItem {
             })
             .or_else(|| self.hwnd())
             .unwrap_or_default();
-        let _ = self.compose_at_in(owner, at);
+        let _ = self.compose_at_in(owner, at, clips);
     }
 
     fn raw(&self) -> bool {

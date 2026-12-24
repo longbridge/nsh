@@ -2488,12 +2488,12 @@ pub(crate) fn composed_placed(
     }
     for item in &old {
         if !composed.iter().any(|c| Rc::ptr_eq(&c.item, item)) {
-            item.compose_at_in(owner, None);
+            item.compose_at_in(owner, None, &[]);
         }
     }
     let mut visuals = Vec::with_capacity(composed.len());
     for c in &composed {
-        let accepted = c.item.compose_at_in(owner, Some(&c.at));
+        let accepted = c.item.compose_at_in(owner, Some(&c.at), &c.clips);
         visuals.push(accepted.then(|| c.item.visual()).flatten());
     }
     if let Some(composition) = composition {

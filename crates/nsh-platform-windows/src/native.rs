@@ -1310,7 +1310,20 @@ impl Hosted for ComponentItem {
         self.composed.borrow().as_ref().map(|(_, _, v)| v.clone())
     }
 
-    fn compose_at_in(&self, owner: HWND, at: Option<&crate::compose::Placement>) -> bool {
+    fn keeps_child_window(&self) -> bool {
+        false
+    }
+
+    fn wants_clips(&self) -> bool {
+        false
+    }
+
+    fn compose_at_in(
+        &self,
+        owner: HWND,
+        at: Option<&crate::compose::Placement>,
+        _clips: &[crate::compose::RoundedClip],
+    ) -> bool {
         if at.is_none() {
             if self
                 .composed
@@ -1336,7 +1349,11 @@ impl Hosted for ComponentItem {
             .is_some_and(|(bound, _, _)| *bound == owner)
     }
 
-    fn compose_at(&self, at: Option<&crate::compose::Placement>) {
+    fn compose_at(
+        &self,
+        at: Option<&crate::compose::Placement>,
+        clips: &[crate::compose::RoundedClip],
+    ) {
         let owner = self
             .surface
             .upgrade()
@@ -1347,7 +1364,7 @@ impl Hosted for ComponentItem {
                     .map(|v| crate::app_window::hwnd_showing(&s, &v))
             })
             .unwrap_or_default();
-        let _ = self.compose_at_in(owner, at);
+        let _ = self.compose_at_in(owner, at, clips);
     }
 
     fn placed_in(&self, owner: HWND, rect: Option<RECT>) {
@@ -2835,7 +2852,7 @@ mod tests {
                 assert_eq!(item.cursor(0.0, 0.0), None);
                 assert!(!item.focus(FocusDirection::Forward));
                 item.blur();
-                assert!(!item.compose_at_in(HWND::default(), None));
+                assert!(!item.compose_at_in(HWND::default(), None, &[]));
                 if self.close_on_placed.get() {
                     item.close();
                 }
@@ -2860,13 +2877,13 @@ mod tests {
         }))));
         *slot.borrow_mut() = Some(Rc::downgrade(&it));
 
-        assert!(!it.compose_at_in(HWND::default(), None));
+        assert!(!it.compose_at_in(HWND::default(), None, &[]));
         assert!(saw_unborrowed.get());
         assert!(it.component.borrow().is_some());
         assert!(!dropped.get());
 
         close_on_placed.set(true);
-        assert!(!it.compose_at_in(HWND::default(), None));
+        assert!(!it.compose_at_in(HWND::default(), None, &[]));
         assert!(it.component.borrow().is_none());
         assert!(dropped.get());
     }
@@ -2918,7 +2935,7 @@ mod tests {
                 assert_eq!(item.cursor(0.0, 0.0), None);
                 assert!(!item.focus(FocusDirection::Forward));
                 item.blur();
-                assert!(!item.compose_at_in(self.owner, None));
+                assert!(!item.compose_at_in(self.owner, None, &[]));
                 if self.close_on_placed.get() {
                     item.close();
                 }
@@ -2989,13 +3006,13 @@ mod tests {
             alpha: 1.0,
         };
 
-        assert!(comp.compose_at_in(hwnd, Some(&at)));
+        assert!(comp.compose_at_in(hwnd, Some(&at), &[]));
         assert!(saw_unborrowed.get());
         assert!(comp.component.borrow().is_some());
         assert!(!dropped.get());
 
         close_on_placed.set(true);
-        assert!(!comp.compose_at_in(hwnd, Some(&at)));
+        assert!(!comp.compose_at_in(hwnd, Some(&at), &[]));
         assert!(comp.component.borrow().is_none());
         assert!(dropped.get());
 

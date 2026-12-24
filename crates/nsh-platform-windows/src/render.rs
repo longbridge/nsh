@@ -129,6 +129,11 @@ enum Pushed {
         world_bounds: Option<D2D_RECT_F>,
         bounds: D2D_RECT_F,
         options: D2D1_LAYER_OPTIONS1,
+        /// The rounded rectangle this layer clips to, when it is a
+        /// rounded clip ([`DrawCx::clip_rounded`]): its bounds and radii
+        /// in the coordinates it was pushed with, for the placements of
+        /// the composed items it contains.
+        rounded: Option<(D2D_RECT_F, CornerRadii)>,
     },
     /// An axis-aligned clip, with the transform it was pushed with and its
     /// precomputed world-space bounds.
@@ -136,6 +141,9 @@ enum Pushed {
         transform: Matrix3x2,
         rect: D2D_RECT_F,
         world_bounds: D2D_RECT_F,
+        /// The rounded rectangle this clip stands in for, when it is the
+        /// rect of a rounded clip ([`DrawCx::clip_rounded`]'s shortcut).
+        rounded: Option<(D2D_RECT_F, CornerRadii)>,
     },
 }
 
@@ -158,6 +166,12 @@ pub(crate) struct DrawCx<'a> {
     pub(crate) now: f64,
     brush: ID2D1SolidColorBrush,
     pushed: Vec<Pushed>,
+    /// Bumped on every push/pop of `pushed` (entries themselves never
+    /// mutate their rounded record): the validity key of `clips_cache`.
+    push_gen: u64,
+    /// The rounded clips of the current pushed stack, reused while it
+    /// is unchanged.
+    clips_cache: Option<(u64, u32, usize, Rc<[crate::compose::RoundedClip]>)>,
     /// Hosted items drawn in this pass, with their window rectangles.
     pub(crate) drawn: Vec<(Rc<dyn Hosted>, RECT)>,
     /// True when drawing offscreen (a snapshot): child windows are not
@@ -238,6 +252,8 @@ pub(crate) struct Composed {
     pub(crate) item: Rc<dyn Hosted>,
     /// Where it goes.
     pub(crate) at: Placement,
+    /// Its clipping ancestors' rounded rectangles (window pixels).
+    pub(crate) clips: Rc<[crate::compose::RoundedClip]>,
 }
 
 /// The layers a window's pass draws into ([`DrawCx::realize`]).
@@ -290,6 +306,8 @@ impl<'a> DrawCx<'a> {
             now,
             brush,
             pushed: Vec::new(),
+            push_gen: 0,
+            clips_cache: None,
             drawn: Vec::new(),
             offscreen: false,
             owner: windows::Win32::Foundation::HWND::default(),
@@ -384,20 +402,87 @@ impl<'a> DrawCx<'a> {
         r
     }
 
+    /// The rounded rectangles the clips pushed so far cut to, in window
+    /// pixels (`scale` pixels per point), outermost first: a composed
+    /// item's visuals are clipped to them as nsh's own drawing is
+    /// ([`crate::compose::Portal`]). A clip pushed under a rotated
+    /// transform contributes its axis-aligned bounds and radii scaled by
+    /// the transform's area factor, as [`Self::clip_bounds`] does.
+    fn rounded_clips(&mut self, scale: f32) -> Rc<[crate::compose::RoundedClip]> {
+        let key = (self.push_gen, scale.to_bits(), self.clip_skip);
+        if let Some((generation, bits, skip, clips)) = &self.clips_cache
+            && (*generation, *bits, *skip) == key
+        {
+            return clips.clone();
+        }
+        let clips: Rc<[crate::compose::RoundedClip]> = self.collect_clips(scale).into();
+        self.clips_cache = Some((key.0, key.1, key.2, clips.clone()));
+        clips
+    }
+
+    fn collect_clips(&self, scale: f32) -> Vec<crate::compose::RoundedClip> {
+        let mut clips = Vec::new();
+        for p in self.pushed.iter().skip(self.clip_skip) {
+            let (transform, rounded) = match p {
+                Pushed::Layer {
+                    transform, rounded, ..
+                } => (transform, rounded),
+                Pushed::Clip {
+                    transform, rounded, ..
+                } => (transform, rounded),
+            };
+            let Some((rect, radii)) = rounded else {
+                continue;
+            };
+            let w = crate::compose::map_bounds(transform, rect);
+            let rect = D2D_RECT_F {
+                left: w.left * scale,
+                top: w.top * scale,
+                right: w.right * scale,
+                bottom: w.bottom * scale,
+            };
+            if crate::compose::is_empty(&rect) {
+                continue;
+            }
+            let factor = (transform.M11 * transform.M22 - transform.M12 * transform.M21)
+                .abs()
+                .sqrt();
+            let radii = radii.to_array().map(|r| r.0 * scale * factor);
+            if radii.iter().all(|&r| r <= 0.0) {
+                continue;
+            }
+            clips.push(crate::compose::RoundedClip { rect, radii });
+        }
+        clips
+    }
+
     /// A composed item (`item`, `size` points with `radii`, at `m`) is
     /// drawn here: records where it goes, and what follows goes into the
-    /// next layer.
-    fn compose(&mut self, item: &Rc<dyn Hosted>, m: Mat4, size: (f32, f32), radii: CornerRadii) {
+    /// next layer. `false` when it is clipped away entirely.
+    fn compose(
+        &mut self,
+        item: &Rc<dyn Hosted>,
+        m: Mat4,
+        size: (f32, f32),
+        radii: CornerRadii,
+    ) -> bool {
         let Some(at) = self.placement(m, size, radii) else {
-            return;
+            return false;
+        };
+        let clips = if item.wants_clips() {
+            self.rounded_clips(self.scale)
+        } else {
+            Rc::from([])
         };
         self.composed.push(Composed {
             item: item.clone(),
+            clips,
             at,
         });
         if let Some(split) = &mut self.split {
             split.pending = true;
         }
+        true
     }
 
     /// Where something of `size` points with `radii`, at `m`, goes in the
@@ -560,28 +645,48 @@ impl<'a> DrawCx<'a> {
 
     /// Draws what follows at `opacity`.
     pub(crate) fn push_opacity(&mut self, opacity: f32) {
-        self.push_layer(opacity, None, None, INFINITE, true);
+        self.push_layer(opacity, None, None, INFINITE, true, None);
     }
 
     /// Draws what follows at `opacity`, all of it inside `bounds` (current
     /// coordinates): Direct2D sizes the layer's surface to them, where an
     /// unbounded layer takes the whole clip (the window's, often).
     pub(crate) fn push_opacity_within(&mut self, opacity: f32, bounds: D2D_RECT_F) {
-        self.push_layer(opacity, None, None, bounds, true);
+        self.push_layer(opacity, None, None, bounds, true, None);
     }
 
     /// Clips what follows to `geometry` (in the current coordinates), its
     /// content inside `bounds` (the same coordinates): the layer's
     /// surface, and an opaque clip's background copy, covers them only.
     pub(crate) fn push_clip_geometry(&mut self, geometry: &ID2D1Geometry, bounds: D2D_RECT_F) {
-        self.push_layer(1.0, Some(geometry.clone()), None, bounds, true);
+        self.push_layer(1.0, Some(geometry.clone()), None, bounds, true, None);
+    }
+
+    /// [`Self::push_clip_geometry`] for a rounded rectangle of `radii`:
+    /// placements of composed items inside it carry its corners
+    /// ([`crate::compose::Placement`]).
+    fn push_clip_rounded_geometry(
+        &mut self,
+        geometry: &ID2D1Geometry,
+        bounds: D2D_RECT_F,
+        radii: CornerRadii,
+        text: bool,
+    ) {
+        self.push_layer(
+            1.0,
+            Some(geometry.clone()),
+            None,
+            bounds,
+            text,
+            Some((bounds, radii)),
+        );
     }
 
     /// Clips what follows to `geometry` as [`Self::push_clip_geometry`],
     /// for clipped drawing that holds no text (fills, borders, images):
     /// the background copy that keeps text as on the window buys nothing then.
     pub(crate) fn push_clip_shapes(&mut self, geometry: &ID2D1Geometry, bounds: D2D_RECT_F) {
-        self.push_layer(1.0, Some(geometry.clone()), None, bounds, false);
+        self.push_layer(1.0, Some(geometry.clone()), None, bounds, false, None);
     }
 
     /// Draws what follows with its alpha multiplied by `brush`'s (in the
@@ -593,7 +698,7 @@ impl<'a> DrawCx<'a> {
         geometry: Option<ID2D1Geometry>,
         bounds: D2D_RECT_F,
     ) {
-        self.push_layer(1.0, geometry, Some(brush.clone()), bounds, true);
+        self.push_layer(1.0, geometry, Some(brush.clone()), bounds, true, None);
     }
 
     /// Pushes a layer of `opacity` masked by `mask` and by the alpha of
@@ -606,6 +711,7 @@ impl<'a> DrawCx<'a> {
         brush: Option<ID2D1Brush>,
         bounds: D2D_RECT_F,
         text: bool,
+        rounded: Option<(D2D_RECT_F, CornerRadii)>,
     ) {
         // On an opaque target with no open alpha-preserving layers, an opaque
         // geometric clip layer (rounded corners, multi-rect partial frames) can
@@ -638,7 +744,9 @@ impl<'a> DrawCx<'a> {
             world_bounds,
             bounds,
             options,
+            rounded,
         });
+        self.push_gen += 1;
     }
 
     fn push_layer_raw(
@@ -730,6 +838,17 @@ impl<'a> DrawCx<'a> {
     /// when the transform keeps rectangles axis-aligned; otherwise a
     /// geometric layer.
     pub(crate) fn push_clip_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        self.push_clip_inner(x, y, w, h, None);
+    }
+
+    fn push_clip_inner(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rounded: Option<(D2D_RECT_F, CornerRadii)>,
+    ) {
         let t = self.transform.to_3x2();
         if t.M12 == 0.0 && t.M21 == 0.0 {
             // Snapped to pixels when the edges fall on them, as UIKit's
@@ -746,7 +865,9 @@ impl<'a> DrawCx<'a> {
                 transform,
                 rect,
                 world_bounds,
+                rounded,
             });
+            self.push_gen += 1;
         } else if let Some(g) =
             self.rounded_geometry(crate::geom::rect(x, y, w, h), CornerRadii::default())
         {
@@ -833,12 +954,29 @@ impl<'a> DrawCx<'a> {
 
     /// [`Self::push_clip_rounded`], `text` as in [`Self::push_clip_shapes`].
     fn clip_rounded(&mut self, rect: Bounds<Points>, radii: CornerRadii, text: bool) {
-        if radii.is_zero() || self.damage_inside_rounded_interior(rect, radii) {
+        if radii.is_zero() {
             return self.push_clip_rect(
                 rect.origin.x.0,
                 rect.origin.y.0,
                 rect.size.width.0,
                 rect.size.height.0,
+            );
+        }
+        if self.damage_inside_rounded_interior(rect, radii) {
+            // The rect clip draws the same pixels this frame, but a
+            // composed item inside still needs the corners recorded.
+            let bounds = rect_f(
+                rect.origin.x.0,
+                rect.origin.y.0,
+                rect.size.width.0,
+                rect.size.height.0,
+            );
+            return self.push_clip_inner(
+                rect.origin.x.0,
+                rect.origin.y.0,
+                rect.size.width.0,
+                rect.size.height.0,
+                Some((bounds, radii)),
             );
         }
         let bounds = rect_f(
@@ -848,15 +986,10 @@ impl<'a> DrawCx<'a> {
             rect.size.height.0,
         );
         match self.rounded_geometry(rect, radii) {
-            Some(g) if text => {
-                #[cfg(test)]
-                ROUNDED_LAYERS.with(|n| n.set(n.get() + 1));
-                self.push_clip_geometry(&g, bounds);
-            }
             Some(g) => {
                 #[cfg(test)]
                 ROUNDED_LAYERS.with(|n| n.set(n.get() + 1));
-                self.push_clip_shapes(&g, bounds);
+                self.push_clip_rounded_geometry(&g, bounds, radii, text);
             }
             None => self.push_clip_rect(
                 rect.origin.x.0,
@@ -869,6 +1002,7 @@ impl<'a> DrawCx<'a> {
 
     /// Pops the last push.
     pub(crate) fn pop(&mut self) {
+        self.push_gen += 1;
         match self.pushed.pop() {
             Some(Pushed::Layer { options, .. }) => {
                 if options == D2D1_LAYER_OPTIONS1_NONE {
@@ -4070,7 +4204,7 @@ mod tests {
             return;
         }
         assert_eq!(shown.len(), 1);
-        let at = shown[0];
+        let at = &shown[0];
         assert_eq!(at.size, (100, 50));
         assert_eq!((at.matrix.M31, at.matrix.M32), (10.0, 20.0));
         assert_eq!(at.radii, [12.0; 4]);
@@ -8892,5 +9026,69 @@ mod tests {
         for p in px.data.as_chunks::<4>().0 {
             assert_eq!(*p, [0x30, 0x60, 0x90, 0xff]);
         }
+    }
+
+    /// A composed item inside a rounded, clipping ancestor carries that
+    /// ancestor's rounded rectangle in its placement (window pixels), so
+    /// its visuals are cut to the same corners as nsh's drawing.
+    #[test]
+    fn a_composed_item_inherits_its_rounded_clipping_ancestor() {
+        struct Item;
+        impl Hosted for Item {
+            fn draw(&self, _cx: &mut DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn wants_clips(&self) -> bool {
+                true
+            }
+        }
+
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        surface.resized((200, 200), 1.0);
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        let panel = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(10.0, 10.0, 150.0, 100.0),
+        );
+        {
+            let mut s = panel.state_mut();
+            s.style.overflow_hidden = true;
+            s.style.border_radius = Points(12.0);
+        }
+        let host = view(
+            Some(&panel),
+            3,
+            ViewKind::Native,
+            rect(20.0, 20.0, 100.0, 60.0),
+        );
+        let item: Rc<dyn Hosted> = Rc::new(Item);
+        host.state_mut().natives.push(crate::view::Native {
+            item,
+            rect: rect(0.0, 0.0, 100.0, 60.0),
+        });
+
+        let back = target(&gfx, (200, 200));
+        let drawn = draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        assert_eq!(drawn.composed.len(), 1);
+        let at = &drawn.composed[0].at;
+        assert_eq!(drawn.composed[0].clips.len(), 1);
+        let clip = &drawn.composed[0].clips[0];
+        assert_eq!(
+            (
+                clip.rect.left,
+                clip.rect.top,
+                clip.rect.right,
+                clip.rect.bottom
+            ),
+            (10.0, 10.0, 160.0, 110.0)
+        );
+        assert_eq!(clip.radii, [12.0; 4]);
+        assert_eq!(at.radii, [0.0; 4]);
     }
 }
