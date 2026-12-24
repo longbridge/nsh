@@ -706,9 +706,11 @@ fn write_dev_desktop_entry(
     exec: &Path,
 ) -> anyhow::Result<Option<DevDesktopEntry>> {
     let path = dir.join(format!("{id}.desktop"));
-    // Waits for a run that is removing the entry.
+    // Waits for a run that is removing the entry. Windows locks no file that
+    // is open only for appending.
     let lock = fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(lock)
         .ok()
