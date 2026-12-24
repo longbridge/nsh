@@ -749,6 +749,8 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   an element the keyboard cannot reach holds until the keyboard focus moves or
   is asked for again, or a key other than a modifier reaches the control that
   has it, and then comes back to that control (`access::key_pressed`).
+  An element the app focuses inside the control that has the keyboard (`Tree`'s
+  current row) is announced, while `GetFocus` keeps naming the control.
   `SetFocus`, like every action of a client, refuses disabled elements and those
   a modal covers (`Target::accepts_actions`).
   `Table` and `Grid` views expose `Table` and `DataGrid` control types with

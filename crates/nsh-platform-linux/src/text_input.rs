@@ -935,7 +935,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
 fn add_provider(widget: &impl IsA<gtk::Widget>, provider: &gtk::CssProvider) {
     widget
         .style_context()
-        .add_provider(provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+        .add_provider(provider, crate::system::STYLE_PRIORITY + 1);
 }
 
 /// Adds the input's style sheets to an editor widget: its own, then the
@@ -943,10 +943,9 @@ fn add_provider(widget: &impl IsA<gtk::Widget>, provider: &gtk::CssProvider) {
 #[allow(deprecated)] // Widget-scoped providers have no replacement.
 fn add_providers(widget: &impl IsA<gtk::Widget>, input: &InputState) {
     add_provider(widget, &input.provider);
-    widget.style_context().add_provider(
-        &input.color_provider,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
-    );
+    widget
+        .style_context()
+        .add_provider(&input.color_provider, crate::system::STYLE_PRIORITY + 2);
 }
 
 /// Connects an editor's signals.
@@ -2333,27 +2332,89 @@ mod tests {
     }
 
     /// Whether `view` draws something red: the caret of the test below.
-    fn draws_red(window: &gtk::Window, view: &gtk::TextView) -> bool {
-        let paintable = gtk::WidgetPaintable::new(Some(view));
-        let snapshot = gtk::Snapshot::new();
-        let (w, h) = (view.width() as f32, view.height() as f32);
-        paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
-        let bounds = gtk::graphene::Rect::new(0.0, 0.0, w, h);
-        let Some(node) = snapshot.to_node() else {
-            return false;
-        };
-        let texture = window
-            .renderer()
-            .expect("a shown window has a renderer")
-            .render_texture(&node, Some(&bounds));
-        let mut downloader = gtk::gdk::TextureDownloader::new(&texture);
-        downloader.set_format(gtk::gdk::MemoryFormat::R8g8b8a8Premultiplied);
-        let (bytes, _) = downloader.download_bytes();
-        bytes
-            .as_chunks::<4>()
-            .0
+    fn draws_red(view: &gtk::TextView) -> bool {
+        crate::gtk_test::pixels(view)
             .iter()
             .any(|p| p[0] > 160 && p[1] < 80 && p[2] < 80 && p[3] > 160)
+    }
+
+    /// A theme in the user's `gtk.css` styles GTK's own text widgets, not an
+    /// app's inputs (nor the editors' keyboard sinks, which are inputs that
+    /// draw nothing).
+    ///
+    /// The theme's `font-size` also covers where a line stands: GTK centers
+    /// it by the font of the last measure, and an input is measured before
+    /// its own style sheet applies (`NshView`'s `size_allocate`).
+    #[test]
+    fn a_user_theme_leaves_inputs_as_the_app_styles_them() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{UserTheme, apply, frame, pixels, run, show, surface, view};
+
+        run(|| {
+            for multiline in [false, true] {
+                let drawn = |color| {
+                    let surface = surface();
+                    let mut style = ResolvedTextStyle {
+                        font_size: Points(15.0),
+                        ..Default::default()
+                    };
+                    style.color = color;
+                    apply(
+                        &surface,
+                        &[
+                            MountItem::Create {
+                                id: 2,
+                                kind: ViewKind::Input,
+                            },
+                            MountItem::Insert {
+                                parent: ROOT_ID,
+                                child: 2,
+                                before: None,
+                            },
+                            MountItem::Frame {
+                                id: 2,
+                                frame: frame(0.0, 0.0, 160.0, 60.0),
+                            },
+                            MountItem::Input {
+                                id: 2,
+                                config: Box::new(InputConfig {
+                                    multiline,
+                                    style,
+                                    ..Default::default()
+                                }),
+                            },
+                            MountItem::InputContent {
+                                id: 2,
+                                content: frame(0.0, 0.0, 160.0, 60.0),
+                            },
+                        ],
+                    );
+                    let field = view(&surface, 2);
+                    let window = show(&surface);
+                    let input = field.state().input.clone().expect("input state");
+                    let editor = input.editor.borrow().clone();
+                    editor.set_text("words");
+                    let widget = editor.widget();
+                    assert!(crate::gtk_test::wait_until(|| {
+                        widget.is_mapped() && widget.width() > 0
+                    }));
+                    let pixels = pixels(&widget);
+                    window.destroy();
+                    pixels
+                };
+                let ink = nsh_core::Color(0x2060_a0ff);
+                let plain = drawn(ink);
+                assert!(plain.iter().any(|p| p[3] != 0), "the text is drawn");
+                assert_eq!(plain, drawn(ink), "drawn the same each time");
+                let _theme = UserTheme::new(
+                    "text, .view, textview > text { background-color: #ff0000; color: #00ff00; \
+                     padding: 7px; font-size: 30px; }",
+                );
+                let themed = drawn(ink);
+                assert!(plain == themed, "themed (multiline={multiline})");
+            }
+        });
     }
 
     /// GTK draws an area's caret at the start of the preedit text.
@@ -2375,7 +2436,7 @@ mod tests {
             crate::gtk_test::wait_until(|| view.height() > 0);
             view.grab_focus();
             view.set_cursor_visible(true);
-            let shown = crate::gtk_test::wait_until(|| draws_red(&window, &view));
+            let shown = crate::gtk_test::wait_until(|| draws_red(&view));
             view.add_css_class("nsh-composing");
             // The caret blinks: it has to stay away for longer than a blink.
             let settled = std::time::Instant::now() + std::time::Duration::from_millis(200);
@@ -2383,7 +2444,7 @@ mod tests {
             let until = std::time::Instant::now() + std::time::Duration::from_millis(2500);
             let mut hidden = true;
             crate::gtk_test::wait_until(|| {
-                hidden &= !draws_red(&window, &view);
+                hidden &= !draws_red(&view);
                 std::time::Instant::now() >= until
             });
             window.destroy();
