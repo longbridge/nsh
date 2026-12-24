@@ -2,7 +2,7 @@ import { Canvas, type CanvasRenderingContext2D, computed, effect, type JSX, sign
 import { createAnimatedValue } from "nsh";
 import { plotTooltip } from "../../../nsh-gallery-ui/look/plot";
 import { colors, Legend, Segmented } from "../../ui";
-import { type Candle, compact, dateOf, merge, OPEN, price, SESSION, sessionsBefore, type Stock, signed, time, toneOf } from "./market";
+import { type Candle, compact, dateOf, merge, OPEN, percentTone, price, SESSION, sessionsBefore, type Stock, signed, time, toneOf } from "./market";
 import { alpha, Block, calm, dashed, grid, pulse, scrub, stepOf } from "./parts";
 
 export type Period = "intraday" | "1m" | "5m" | "15m" | "1D";
@@ -448,8 +448,8 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
             cx.lineWidth = 1;
             const at = pointed();
             const cross = at !== null && at < d.length ? Y(d[at].c) : null;
-            // The last price's tag steps aside for the crosshair's.
-            const tagY = cross !== null && Math.abs(ly - cross) < 20 ? cross + (ly >= cross ? 20 : -20) : ly;
+            // The last price's tag steps aside for the crosshair's, below it where the canvas ends above.
+            const tagY = cross !== null && Math.abs(ly - cross) < 20 ? cross + (ly >= cross || cross < 29 ? 20 : -20) : ly;
             const unit = intraday() ? prevClose() / 100 : 1;
             const zero = intraday() ? prevClose() : 0;
             const gap = Math.max(stepOf((f.hi - f.lo) / unit, height > 260 ? 5 : 3), intraday() ? 0.01 : props.stock.tick);
@@ -579,7 +579,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
               <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>{moment(focus(), period())}</Text>
               <Text style={{ fontSize: 17, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>
                 {p(focus().c)}
-                <Text style={{ fontSize: 12, fontWeight: "400", fontVariant: ["tabular-nums"], color: toneOf(focus().c - from()) }}>
+                <Text style={{ fontSize: 12, fontWeight: "400", fontVariant: ["tabular-nums"], color: percentTone((focus().c / from() - 1) * 100) }}>
                   {" "}
                   {signed(((focus().c - from()) / from()) * 100)}%
                 </Text>

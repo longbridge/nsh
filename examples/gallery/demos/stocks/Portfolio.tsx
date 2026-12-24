@@ -248,7 +248,7 @@ function TotalValue(props: Props) {
     return (
       <Block title="Total value" right={<Segmented options={ranges} value={range()} onChange={(r) => range.set(r)} size="small" />}>
         <Text style={{ fontWeight: "600", color: colors.text }}>
-          {usd(account.value())} <Text style={{ color: percentTone(gain()) }}>{signed((gain() / from()) * 100)}%</Text> {spans[range()]}
+          {usd(account.value())} <Text style={{ color: percentTone((gain() / from()) * 100) }}>{signed((gain() / from()) * 100)}%</Text> {spans[range()]}
         </Text>
         <Text style={{ color: colors.muted }}>
           Stocks {usd(account.invested())} · Cash {usd(account.cash())}
