@@ -83,21 +83,37 @@ pub fn set_ui_sets(sets: Vec<nsh_core::element::Registry>) {
     *UI_SETS.write().unwrap_or_else(|e| e.into_inner()) = Some(sets);
 }
 
-/// The UI sets engines serve: [`set_ui_sets`]'s, else those of an app
-/// library built with [`ui_sets!`], else [`fallback_sets`].
-fn ui_sets() -> Vec<nsh_core::element::Registry> {
-    if let Some(sets) = UI_SETS.read().unwrap_or_else(|e| e.into_inner()).clone() {
-        return sets;
-    }
-    // SAFETY: looks up a symbol of the loaded libraries; [`ui_sets!`]
-    // defines it with this signature, in a library built with this crate.
-    let app = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"nsh_app_ui_sets".as_ptr()) };
-    if !app.is_null() {
+/// The sets of [`ui_sets!`], resolved once per process so `#[native_module]`
+/// initializers run once (matching desktop and iOS) and concurrent callers
+/// wait for them to finish before [`logger::init`] runs.
+fn app_ui_sets() -> Option<Vec<nsh_core::element::Registry>> {
+    static SETS: std::sync::OnceLock<Option<Vec<nsh_core::element::Registry>>> =
+        std::sync::OnceLock::new();
+    SETS.get_or_init(|| {
+        // SAFETY: looks up a symbol of the loaded libraries; [`ui_sets!`]
+        // defines it with this signature, in a library built with this crate.
+        let app = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"nsh_app_ui_sets".as_ptr()) };
+        if app.is_null() {
+            return None;
+        }
         // SAFETY: as above.
         let sets: fn() -> Vec<nsh_core::element::Registry> = unsafe { std::mem::transmute(app) };
-        return sets();
-    }
-    fallback_sets()
+        Some(sets())
+    })
+    .clone()
+}
+
+/// The UI sets engines serve: [`set_ui_sets`]'s, else those of an app
+/// library built with [`ui_sets!`], else [`fallback_sets`].
+///
+/// Installs NSH's fallback logger right after resolving the sets so an app's
+/// `#[native_module]` (or code before [`set_ui_sets`]) gets first claim on
+/// `log::set_logger`.
+fn ui_sets() -> Vec<nsh_core::element::Registry> {
+    let sets = UI_SETS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let sets = sets.or_else(app_ui_sets).unwrap_or_else(fallback_sets);
+    logger::init();
+    sets
 }
 
 /// What this library offers the signed packages it runs: the host profile
@@ -208,9 +224,12 @@ pub fn with_env<R>(
 use jni::{JavaVM, sys::jint};
 
 /// Called by the VM when `System.loadLibrary("nsh")` runs.
+///
+/// Does not install NSH's `log` logger here: an app's `#[native_module]` runs
+/// on the first `ui_sets()` call (after `ndk-context` and the UI thread are
+/// ready) and gets first claim on `log::set_logger`.
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jint {
-    logger::init();
     match java::init(vm) {
         // Chinese and Japanese words for long presses and double taps.
         Ok(()) => {
@@ -218,7 +237,11 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jint {
             #[cfg(feature = "updater")]
             nsh_core::runtime::set_android_updater(std::sync::Arc::new(updater::AndroidUpdater));
         }
-        Err(err) => log::error!("nsh: JNI setup failed: {err}"),
+        Err(err) => logger::write(
+            log::Level::Error,
+            module_path!(),
+            &format!("nsh: JNI setup failed: {err}"),
+        ),
     }
     jni::sys::JNI_VERSION_1_6
 }

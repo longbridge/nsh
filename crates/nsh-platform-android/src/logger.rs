@@ -1,7 +1,10 @@
 //! `log` facade -> Android's log (`adb logcat -s nsh`), or the dev server's
 //! terminal while connected (development builds).
 
-use std::ffi::{CString, c_char, c_int};
+use std::{
+    ffi::{CString, c_char, c_int},
+    sync::Once,
+};
 
 #[link(name = "log")]
 unsafe extern "C" {
@@ -25,25 +28,36 @@ impl log::Log for Logger {
         if crate::dev::forward(record.level(), record.target(), &message) {
             return;
         }
-        let priority = match record.level() {
-            log::Level::Error => 6,
-            log::Level::Warn => 5,
-            log::Level::Info => 4,
-            log::Level::Debug => 3,
-            log::Level::Trace => 2,
-        };
-        let text = CString::new(format!("{}: {message}", record.target()).replace('\0', " "))
-            .unwrap_or_default();
-        // SAFETY: valid NUL-terminated strings.
-        unsafe { __android_log_write(priority, c"nsh".as_ptr(), text.as_ptr()) };
+        write(record.level(), record.target(), &message);
     }
 
     fn flush(&self) {}
 }
 
+/// Writes one record straight to Android's log without installing or going
+/// through the global `log` logger (used before [`init`] runs, e.g. if
+/// `JNI_OnLoad` fails).
+pub(crate) fn write(level: log::Level, target: &str, message: &str) {
+    let priority = match level {
+        log::Level::Error => 6,
+        log::Level::Warn => 5,
+        log::Level::Info => 4,
+        log::Level::Debug => 3,
+        log::Level::Trace => 2,
+    };
+    let text = CString::new(format!("{target}: {message}").replace('\0', " ")).unwrap_or_default();
+    // SAFETY: valid NUL-terminated strings.
+    unsafe { __android_log_write(priority, c"nsh".as_ptr(), text.as_ptr()) };
+}
+
+/// Installs NSH's fallback logger once, leaving any logger an app's own code
+/// already installed (and its max level) untouched.
 pub(crate) fn init() {
+    static INIT: Once = Once::new();
     static LOGGER: Logger = Logger;
-    if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(log::LevelFilter::Info);
-    }
+    INIT.call_once(|| {
+        if log::set_logger(&LOGGER).is_ok() {
+            log::set_max_level(log::LevelFilter::Info);
+        }
+    });
 }
