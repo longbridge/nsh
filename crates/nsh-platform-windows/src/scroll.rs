@@ -779,8 +779,9 @@ pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
 
 /// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
 /// each axis: in the view's own lines (`wheelLineHeight`), and gliding on
-/// a `smoothWheel` view unless the system reduces motion. `None` once it
-/// glides, else the notch for the platform's own wheel to take.
+/// a `smoothWheel` or `wheelMomentum` view unless the system reduces motion.
+/// `None` once it glides, else the notch for the platform's own wheel to
+/// take.
 pub(crate) fn wheel_notch(
     surface: &Rc<Surface>,
     view: &NshView,

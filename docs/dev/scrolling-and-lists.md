@@ -65,9 +65,13 @@
   on macOS and Linux, a short glide on Windows) unless the view sets `smoothWheel`: then each notch glides on
   Chromium's curve (`nsh_core::scroll::wheel_glide`; `wheel_smooth` for the shared backends, macOS's `scroll.rs` for
   its own), a run of notches one motion, except where notches step through snap points or pages, zoom, or the system
-  reduces motion. `wheelLineHeight` sets a wheel line's length in points instead of the platform's (each backend
-  hands `wheel_line` its own line). iOS, Android and the web ignore both: their scroll views are the system's and the
-  browser's, whose wheels already scroll as theirs do. With a
+  reduces motion. `wheelMomentum` glides them with momentum in its place, under the same conditions (`Glide::notch`):
+  a notch moves part of its way at once and decays over the rest, a run's speed lengthens its notches (`FEELS`), and
+  a fast run coasts on for a time at its speed (`COAST_*`), critically damped, so the speed only falls after the last
+  notch; a turn drops what is left, and a pause (`RUN_GAP`) starts a new run.
+  `wheelLineHeight` sets a wheel line's length in points instead of the platform's (each backend hands `wheel_line`
+  its own line). iOS, Android and the web ignore all three: their scroll views are the system's and the browser's,
+  whose wheels already scroll as theirs do. With a
   mouse alone, pull to refresh needs a touchpad that rubber-bands (macOS): apps offer another way on the desktop.
 - **Scroll bars of the app's own** (`nsh/base`'s `Scrollbar`, `docs/dev/components.md` "Scroll bars"): a view the
   app places that names a scroll view or a list (`scroll={ref}`), with its look (`class`, `thumbClass`) and `mode`;

@@ -291,7 +291,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
 - **Trackpad scrolls are shown in step with the display** (`scroll.rs`, `Resampled`): gesture events are resampled to
   the display's frames (a glide sets each frame's offset itself). Mouse wheels (no phases) still move at once, as
   AppKit's; on a `smoothWheel` view they glide on the curve every desktop shares (`nsh_core::scroll::wheel_glide`,
-  Chromium's), unless the system reduces motion, and a view's `wheelLineHeight` replaces AppKit's 10-point line.
+  Chromium's) and on a `wheelMomentum` one with that module's momentum, unless the system reduces motion, and a
+  view's `wheelLineHeight` replaces AppKit's 10-point line.
   Precise scrolls outside a gesture never glide. Anything else that moves the view (a drag, an animated scroll, a
   spring back) first shows where the events got to (`settle`).
 - **Trackpads stretch content past the edges as `NSScrollView` does** (`scroll.rs`, `gesture_move`): a twentieth of

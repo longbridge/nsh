@@ -4606,7 +4606,7 @@ fn wheel_input(
             *input.latch.borrow_mut() = Some((view.clone(), horizontal, time));
             // Lines of 16 points (`WM_MOUSEWHEEL`'s default), or the view's
             // own (`wheelLineHeight`); a `smoothWheel` view glides them on
-            // Chromium's curve.
+            // Chromium's curve, a `wheelMomentum` one with momentum.
             let notch = if view.kind() == ViewKind::Scroll {
                 let line = nsh_core::geometry::point(Points(16.0), Points(16.0));
                 crate::scroll::wheel_notch(surface, &view, dx, dy, line)

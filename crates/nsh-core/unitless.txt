@@ -313,6 +313,7 @@ scroll::wheel_end(vx)                                            # a velocity, p
 scroll::wheel_end(vy)                                            # a velocity, points per second
 scroll::wheel_glide::Glide::end ->                               # time
 scroll::wheel_glide::Glide::new(now)                             # time
+scroll::wheel_glide::Glide::notch(now)                           # time
 scroll::wheel_glide::Glide::retargeted(now)                      # time
 scroll::wheel_glide::Glide::value(now)                           # time
 selection::ListedText.zoom                                       # a zoom scale factor

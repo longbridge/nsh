@@ -4033,7 +4033,7 @@ fn wheel_input(
             *input.latch.borrow_mut() = Some((view.clone(), horizontal, time));
             let (dx, dy) = if notches {
                 // A notch is a line, GtkScrolledWindow's length for the
-                // view; a `smoothWheel` view glides it, and
+                // view; a `smoothWheel` or `wheelMomentum` view glides it, and
                 // `wheelLineHeight` sets its own.
                 let line = {
                     let s = view.state();
