@@ -2,7 +2,8 @@
 // after a `zoomTo` as after a pinch, with or without animation
 // (`Sharp.tsx`): UIKit reports the end of a zoom only after a pinch or its
 // own zoom animation, and NSH sets the scale itself. Run with
-// `nsh test crates/nsh-platform-ios/tests/zoom --target ios`.
+// `nsh test crates/nsh-platform-ios/tests/zoom --target ios`; this file runs on
+// `--target macos` and `--target android` too.
 import { inflateSync } from "zlib";
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
