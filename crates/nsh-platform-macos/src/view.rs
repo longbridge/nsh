@@ -4281,6 +4281,9 @@ impl NshView {
             }
             host.addSublayer(&layer);
             leaf.clip_content(&layer);
+            // Made at the density its scale needs now, which may have
+            // changed since the last walk marked it.
+            leaf.ivars().sharpened.set(0.0);
             leaf.set_layer_geometry();
             if leaf
                 .try_state()

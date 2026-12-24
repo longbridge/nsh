@@ -3721,6 +3721,124 @@ mod tests {
         assert!(!label.is_stale() && label.has_layer(), "it shows");
     }
 
+    /// A scale taken away and given back while the text had no layer, or
+    /// around its making, still draws it at that scale.
+    #[test]
+    fn a_scale_changed_with_no_layer_stays_sharp() {
+        let _guard = detached_views_lock();
+        const ROW: u32 = 761;
+        const LABEL: u32 = 762;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let scaled = |scale: f32| {
+            let mut style = Box::<ViewStyle>::default();
+            style.transform.push(nsh_core::TransformKind::Scale, scale);
+            MountItem::ViewStyle { id: LABEL, style }
+        };
+
+        let [create, frame, _] = create_and_insert(LABEL, 0.0, 0.0, 180.0, 32.0);
+        let items = vec![
+            MountItem::Create {
+                id: ROW,
+                kind: ViewKind::View,
+            },
+            create,
+            MountItem::Insert {
+                parent: ROW,
+                child: LABEL,
+                before: None,
+            },
+            frame,
+            scaled(2.0),
+            positioned_text_item(&engine, LABEL, "label", 4.0),
+            // The surface is 200 points high.
+            frame_item(ROW, 0.0, 600.0, 300.0, 32.0),
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: ROW,
+                before: None,
+            },
+        ];
+        submit(&surface, &MountBatch { items }, &mut state);
+        let label = mounted_view(&surface, LABEL);
+        assert!(!label.has_layer());
+        let one = |item| MountBatch { items: vec![item] };
+        submit(&surface, &one(scaled(1.0)), &mut state);
+        assert!(!label.has_layer());
+
+        submit(
+            &surface,
+            &one(frame_item(ROW, 0.0, 40.0, 300.0, 32.0)),
+            &mut state,
+        );
+        assert!(label.has_layer(), "it shows");
+        let plain = label.shown_layer().unwrap().contentsScale();
+        submit(&surface, &one(scaled(2.0)), &mut state);
+        // Densities go in steps, up to the next.
+        assert!(label.shown_layer().unwrap().contentsScale() >= plain * 2.0);
+    }
+
+    /// Texts moved to another row, or made views, before they had a layer.
+    #[test]
+    fn a_text_with_no_layer_moves_and_becomes_a_view() {
+        let _guard = detached_views_lock();
+        const ROWS: [u32; 2] = [771, 772];
+        const TEXTS: [u32; 3] = [773, 774, 775];
+        const BOX: u32 = 776;
+        let engine = CoreTextEngine::default();
+        let surface = mounted_surface();
+        let mut state = State::default();
+        let insert = |parent, child, before| MountItem::Insert {
+            parent,
+            child,
+            before,
+        };
+
+        let mut items = Vec::new();
+        // The surface is 200 points high.
+        for (row, y) in ROWS.into_iter().zip([500.0, 540.0]) {
+            let [_, frame, insert] = create_and_insert(row, 0.0, y, 300.0, 32.0);
+            let kind = ViewKind::View;
+            items.extend([MountItem::Create { id: row, kind }, frame, insert]);
+        }
+        for (i, id) in TEXTS.into_iter().enumerate() {
+            let [create, frame, _] = create_and_insert(id, i as f32 * 90.0, 6.0, 80.0, 20.0);
+            let row = ROWS[usize::from(i == 2)];
+            items.extend([create, insert(row, id, None), frame]);
+            items.push(positioned_text_item(&engine, id, "cell", 4.0));
+        }
+        submit(&surface, &MountBatch { items }, &mut state);
+        let texts = TEXTS.map(|id| mounted_view(&surface, id));
+        assert!(texts.iter().all(|t| t.is_leaf_layer() && !t.has_layer()));
+
+        // The first goes after the last; what is left gets a view beside it.
+        let mut items = vec![
+            MountItem::Remove { id: TEXTS[0] },
+            insert(ROWS[1], TEXTS[0], None),
+        ];
+        let kind = ViewKind::View;
+        items.push(MountItem::Create { id: BOX, kind });
+        items.push(frame_item(BOX, 200.0, 0.0, 20.0, 20.0));
+        items.push(insert(ROWS[0], BOX, None));
+        for (row, y) in ROWS.into_iter().zip([0.0, 40.0]) {
+            items.push(frame_item(row, 0.0, y, 300.0, 32.0));
+        }
+        submit(&surface, &MountBatch { items }, &mut state);
+        let [moved, alone, last] = texts.each_ref().map(|t| t.shown_layer().unwrap());
+        assert!(texts.iter().all(|t| !t.is_stale()), "all show");
+        let host = last.superlayer().expect("in the second row's layer");
+        // SAFETY: a test-thread read of the layer tree.
+        let order: Vec<_> = unsafe { host.sublayers() }
+            .expect("the texts")
+            .iter()
+            .filter(|l| *l == last || *l == moved)
+            .collect();
+        assert_eq!(order, [last, moved], "in the order they went in");
+        assert_ne!(alone.superlayer(), Some(host));
+        assert!(alone.superlayer().is_some());
+    }
+
     /// A leaf text emptied at a zero frame (a `display: none` panel) and
     /// given its frame back draws on its own surface: what Core Animation
     /// shows of that picture is all of it, not the place its text had in
