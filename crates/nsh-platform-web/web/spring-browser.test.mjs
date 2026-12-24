@@ -131,6 +131,29 @@ test('a frame that keeps its place moves on as it was when another number change
   for (const [i, x] of once.entries()) assert.ok(Math.abs(x - again[i]) < 0.5, `frame ${i}: ${x} and ${again[i]}`);
 });
 
+test('a view that takes the place of one on its way goes on from where it shows', { skip: !chromium }, async () => {
+  // Views 2 and 5, in cells 400 apart, and what is at the right edge of each: 5 takes the place of 2 as that goes from
+  // 0 to 300 and from 100 to 200 wide.
+  const frames = (read) => film(`
+    p.apply([['c', 3, 'view'], ['i', 1, 3, null], ['f', 3, 0, 0, 400, 600], ['c', 4, 'view'], ['i', 1, 4, null],
+      ['f', 4, 400, 0, 400, 600], ['c', 2, 'view'], ['i', 3, 2, null], ['f', 2, 0, 0, 100, 50]]);
+    let el = p.view(2);
+    const at = () => { const r = el.getBoundingClientRect(); return ${read}; };
+    return interrupted(at, () => p.apply([['la', null, spring, null], ['f', 2, 300, 0, 200, 50], ['la', null, null, null]]),
+      () => {
+        p.apply([['ff', 5, 2, 0, 1, 1, 1, 1], ['ff', 6, 2, 1, 1, 0, 0, 0], ['r', 2], ['d', 2],
+          ['c', 5, 'view'], ['i', 4, 5, null], ['c', 6, 'view'], ['i', 5, 6, null],
+          ['la', null, null, null], ['f', 5, -100, 0, 200, 50], ['f', 6, 180, 0, 20, 20],
+          ['la', null, spring, null], ['f', 5, -400, 0, 100, 50], ['f', 6, 80, 0, 20, 20], ['la', null, null, null]]);
+        el = p.view(5);
+      });`);
+  turns(await frames('r.left'), 5, 0, 'left');
+  turns(await frames('r.width'), 5, 100, 'width');
+  // Its content stays at its right edge.
+  const gaps = await frames('p.view(6) ? r.right - p.view(6).getBoundingClientRect().right : 0');
+  for (const [i, gap] of gaps.entries()) assert.ok(Math.abs(gap) < 0.01, `frame ${i}: ${gap}`);
+});
+
 test('a curve, and a spring with a delay, start from rest', { skip: !chromium }, async () => {
   for (const t of ["{ ...spring, spring: null, easing: 'linear' }", '{ ...spring, delay: 50 }']) {
     const [sent, first] = await film(`${FRAME}

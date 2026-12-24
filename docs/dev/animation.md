@@ -254,6 +254,16 @@ in step with the frame animation it already runs (the shared stepper `transition
 its own `overflow` back when the move ends or another frame replaces it. The view's own paint (background, border,
 corners, shadow) follows the frame unscaled.
 
+A move interrupted on its way (the pair changes places again, or its end is made anew) goes on from where it shows. The
+core has no animated values: it starts the new view where the old one was going, and puts a `MountItem::FrameFrom` at
+the head of the batch, while the old view is still there. The platform keeps how far that one shows from where it goes
+and how fast it moves, and adds both to the new view's start; the next frame then takes over as from an interrupted
+move of its own (`transition::CarriedFrames` on the desktops, `Tween.carried` on Android, `op_ff` on the web; iOS
+gives the new view what UIKit's additive animations of the old one's frame still have to run, `Carried` in `mount.rs`,
+and starts a size at rest). `FrameCarry` turns the old view's numbers into the new one's: by the zoom each is in,
+and for a view in the content by how far the old bounds' width or height is from its end. `core/tests/shared_motion.rs`
+films it. Corners start from the old view's own, not from those it shows.
+
 How a `sharedBounds` pair crossfades is decided in the core as well (`core/shared.rs`): which end fades, and where the
 old view is drawn relative to the new one, so that two ends with opaque backgrounds never let the back show through
 halfway. The backends only run the removal fade and style transitions the batch asks for.

@@ -494,6 +494,8 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
         M::Command { command: c, .. } => command(c, s),
         // Handled by `Core::scale_mount`, which knows the views' bindings.
         M::AnimationBindings { .. } | M::StickyCells { .. } | M::Animation(_) => {}
+        // How far one frame goes by another, both at the scale.
+        M::FrameFrom { .. } => {}
         // No lengths: ids, states, events, colors, sources, configs of
         // what the platform sizes itself, values of the app's own
         // components (a native component's props are the app's).

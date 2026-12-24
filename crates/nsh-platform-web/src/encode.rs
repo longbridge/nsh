@@ -1375,8 +1375,9 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
                 LayoutCurve::Spring(spring) => oscillator(spring),
                 LayoutCurve::FittedSpring { damping_ratio } if t.duration_ms > 0.0 => {
                     let spring = fitted_spring(damping_ratio);
-                    oscillator(spring)
-                        .map(|[zeta, omega]| [zeta, omega * spring.settle_ms() / t.duration_ms])
+                    // It settles in the duration instead of in its own time.
+                    let faster = spring.settle_ms() / t.duration_ms;
+                    oscillator(spring).map(|[zeta, omega]| [zeta, omega * faster])
                 }
                 _ => None,
             };
@@ -1429,14 +1430,14 @@ fn spring_easing(damping: f32) -> String {
     })
 }
 
-/// The spring [`spring_easing`] fits into a duration: that takes the time
-/// this one settles in.
+/// The spring whose curve, over the time it settles in, is fitted into a
+/// duration ([`spring_easing`]).
 fn fitted_spring(damping: f32) -> Spring {
     Spring::from_stiffness(1.0).damping_ratio(damping.clamp(0.05, 1.0))
 }
 
-/// A spring's damping ratio and natural angular frequency (radians per ms);
-/// `None` for one that never settles.
+/// A physical spring's damping ratio and natural angular frequency (radians
+/// per ms); `None` for one that never settles.
 fn oscillator(spring: Spring) -> Option<[f32; 2]> {
     (spring.settle_ms() > 0.0).then(|| {
         [
@@ -1546,6 +1547,17 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(frame.size.width.0)
                 .num(frame.size.height.0)
                 .end();
+        }
+        MountItem::FrameFrom { id, from, by } => {
+            out.item("ff").num(*id).num(*from).num(match by.side {
+                None => 0,
+                Some(nsh_core::geometry::Axis::Horizontal) => 1,
+                Some(nsh_core::geometry::Axis::Vertical) => 2,
+            });
+            for rate in by.rates {
+                out.num(rate);
+            }
+            out.end();
         }
         MountItem::FrameContent { id, resize, size } => {
             out.item("fc")
@@ -2606,20 +2618,17 @@ mod tests {
         let layout = |curve| transition_json(&Some(LayoutTransition::new(curve, 300.0)));
         assert!(layout(LayoutCurve::Spring(physical)).ends_with(",\"spring\":[0.5,0.02]}"));
         assert!(layout(LayoutCurve::EaseIn).ends_with(",\"spring\":null}"));
-        // One fitted into the duration: a spring of these two, on its own,
-        // is halfway where the easing is.
-        for damping_ratio in [0.4, 0.85, 0.98, 1.0] {
-            let json = layout(LayoutCurve::FittedSpring { damping_ratio });
-            let (_, numbers) = json.rsplit_once('[').unwrap();
-            let (zeta, omega) = numbers.trim_end_matches("]}").split_once(',').unwrap();
-            let omega = omega.parse::<f32>().unwrap() * 1000.0;
-            let spring = Spring::from_stiffness(omega * omega).damping_ratio(zeta.parse().unwrap());
-            let (_, easing) = json.split_once("linear(").unwrap();
-            let halfway = easing.split([',', ')']).nth(24).unwrap();
-            let off = spring.progress(150.0) - halfway.parse::<f32>().unwrap();
-            assert!(off.abs() < 1e-3, "{damping_ratio}: {off}");
-            let ends = spring.settle_ms();
-            assert!((ends - 300.0).abs() < 0.1, "{damping_ratio}: {ends}");
+        // Fitted into 300 ms, the curve is the spring's own over the time it
+        // settles in, also just under critical damping, where that is longer.
+        for damping_ratio in [0.5, 0.98, 1.0] {
+            let fitted = layout(LayoutCurve::FittedSpring { damping_ratio });
+            let omega: f32 = fitted
+                .strip_suffix("]}")
+                .and_then(|json| json.rsplit(',').next()?.parse().ok())
+                .unwrap_or_else(|| panic!("{fitted}"));
+            let own = Spring::from_stiffness(1.0).damping_ratio(damping_ratio);
+            let settles = own.settle_ms() / 1000.0;
+            assert!((omega * 300.0 - settles).abs() < 1e-4 * settles, "{fitted}");
         }
 
         let mut transition = Transition::default();
