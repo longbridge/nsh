@@ -5,8 +5,10 @@
 //!
 //! A window without web views or composed components draws its whole tree
 //! into its flip-model swap chain ([`crate::render::frame`]) and has no
-//! composition at all. The first of them in a surface makes its
-//! [`Composition`]: a
+//! composition at all, except a child of an NSH window (`AppView` embedded
+//! in another NSH window), which is composition-shown from creation so
+//! that it can later move into its host's tree. Otherwise the first web
+//! view or composed component in a surface makes its [`Composition`]: a
 //! DirectComposition target on the window, above the window's own swap
 //! chain, whose root holds, bottom to top, each web view's visual
 //! ([`Portal`], the WebView2 controller's root visual target) and after
@@ -42,6 +44,12 @@
 //! (`windows={{ backdrop }}`), it moves to the upper slot, above them, and
 //! the lower one holds the system's blur under those views
 //! ([`crate::backdrop`]); it moves back after the last one.
+//!
+//! An embedded `AppView` ([`crate::native`]) shown in a host window has no
+//! target of its own while it is shown there: its composition is nested
+//! ([`Composition::new_nested`]) under the panel's portal in the host's
+//! tree, so its web views and composed components stack inside the panel,
+//! under whatever the host draws after it.
 
 use std::{
     cell::{Cell, RefCell},
@@ -123,15 +131,21 @@ impl Placement {
 static NEXT_COMPOSITION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The DirectComposition tree of one surface's window. Made with its first
-/// web view or composed component, gone with the last (each [`Portal`],
-/// and each composed component's item, holds it).
+/// web view or composed component (a child window of an NSH host's makes
+/// one at creation, [`crate::window::create`]), gone with the last (each
+/// [`Portal`], and each composed component's item, holds it).
 pub(crate) struct Composition {
     id: u64,
     device: IDCompositionDesktopDevice,
     /// The window, and the target on it: in its lower slot, or in its
     /// upper one while it shows backdrops ([`Composition::backdrops_placed`]).
+    /// An invalid window and no target: the tree is nested under a visual
+    /// of another window's composition ([`Composition::new_nested`],
+    /// `parent`).
     hwnd: HWND,
-    target: RefCell<IDCompositionTarget>,
+    target: RefCell<Option<IDCompositionTarget>>,
+    /// The visual this tree's root hangs under while nested.
+    parent: Option<IDCompositionVisual2>,
     topmost: Cell<bool>,
     root: IDCompositionVisual2,
     /// The layers made so far: layer `i` holds what is drawn after the
@@ -146,6 +160,8 @@ pub(crate) struct Composition {
     /// could not be made in this window (it is not tried again).
     backdrops: RefCell<Option<crate::backdrop::Backdrops>>,
     backdrops_failed: Cell<bool>,
+    /// A nested composition's backdrop views were reported (logged once).
+    nested_backdrops_logged: Cell<bool>,
     #[cfg(test)]
     release_count: Cell<u32>,
 }
@@ -180,22 +196,83 @@ impl Composition {
             let root = device.CreateVisual()?;
             target.SetRoot(&root)?;
             device.Commit()?;
-            Ok(Rc::new(Composition {
-                id: NEXT_COMPOSITION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                device,
-                hwnd,
-                target: RefCell::new(target),
-                topmost: Cell::new(false),
-                root,
-                layers: RefCell::default(),
-                order: RefCell::default(),
-                base: RefCell::default(),
-                backdrops: RefCell::default(),
-                backdrops_failed: Cell::new(false),
-                #[cfg(test)]
-                release_count: Cell::new(0),
-            }))
+            Ok(Self::made(device, hwnd, Some(target), None, root))
         }
+    }
+
+    /// A composition with no window of its own: its root hangs under
+    /// `parent`, a visual of `host`'s device (an embedded surface's tree
+    /// inside its host window's, [`crate::surface::Surface::embed_under`]).
+    /// Its layers, portals and base swap chain are made on that device and
+    /// stacked by [`Composition::arrange`] as any composition's are.
+    pub(crate) fn new_nested(
+        host: &Composition,
+        parent: &IDCompositionVisual2,
+    ) -> Result<Rc<Composition>> {
+        // SAFETY: plain calls on the host's live device and tree.
+        unsafe {
+            let device = host.device.clone();
+            let root = device.CreateVisual()?;
+            parent.AddVisual(&root, true, None)?;
+            if let Err(err) = device.Commit() {
+                let _ = parent.RemoveVisual(&root);
+                return Err(err);
+            }
+            Ok(Self::made(
+                device,
+                HWND::default(),
+                None,
+                Some(parent.clone()),
+                root,
+            ))
+        }
+    }
+
+    fn made(
+        device: IDCompositionDesktopDevice,
+        hwnd: HWND,
+        target: Option<IDCompositionTarget>,
+        parent: Option<IDCompositionVisual2>,
+        root: IDCompositionVisual2,
+    ) -> Rc<Composition> {
+        Rc::new(Composition {
+            id: NEXT_COMPOSITION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            device,
+            hwnd,
+            target: RefCell::new(target),
+            parent,
+            topmost: Cell::new(false),
+            root,
+            layers: RefCell::default(),
+            order: RefCell::default(),
+            base: RefCell::default(),
+            backdrops: RefCell::default(),
+            backdrops_failed: Cell::new(false),
+            nested_backdrops_logged: Cell::new(false),
+            #[cfg(test)]
+            release_count: Cell::new(0),
+        })
+    }
+
+    /// Takes this tree out of its window (or out of its parent visual,
+    /// nested): nothing of it shows until it is put back.
+    pub(crate) fn detach(&self) {
+        // SAFETY: plain calls on the live tree, on its thread.
+        unsafe {
+            if let Some(target) = self.target.borrow().as_ref() {
+                let _ = target.SetRoot(None);
+            } else if let Some(parent) = &self.parent {
+                let _ = parent.RemoveVisual(&self.root);
+            }
+            let _ = self.device.Commit();
+        }
+    }
+
+    /// Whether this tree is nested under another composition's visual
+    /// ([`Composition::new_nested`]) rather than on a window of its own.
+    #[cfg(test)]
+    pub(crate) fn nested(&self) -> bool {
+        self.parent.is_some()
     }
 
     /// The bitmap layer `index` is drawn into this frame (made, resized or
@@ -397,6 +474,14 @@ impl Composition {
     /// last, the target moves back. A window where the blur cannot be made
     /// shows none from then on, its views' own backgrounds as before.
     pub(crate) fn backdrops_placed(&self, at: &[Placement]) {
+        // A nested tree has no window slots to move between: its backdrop
+        // views show no blur, logged once like a blur that cannot be made.
+        if self.parent.is_some() {
+            if !at.is_empty() && !self.nested_backdrops_logged.replace(true) {
+                log::warn!("compose: no backdrop in a nested composition");
+            }
+            return;
+        }
         let mut backdrops = self.backdrops.borrow_mut();
         if at.is_empty() {
             if backdrops.is_some() {
@@ -466,8 +551,11 @@ impl Composition {
         // SAFETY: plain calls on the live device, targets and tree, on
         // their thread; the old target is released once the root moved.
         unsafe {
+            let old = self.target.borrow().clone();
+            let Some(old) = old else {
+                return Ok(());
+            };
             let target = self.device.CreateTargetForHwnd(self.hwnd, topmost)?;
-            let old = self.target.borrow();
             old.SetRoot(None)?;
             if let Err(err) = target
                 .SetRoot(&self.root)
@@ -478,8 +566,7 @@ impl Composition {
                 let _ = old.SetRoot(&self.root);
                 return Err(err);
             }
-            drop(old);
-            *self.target.borrow_mut() = target;
+            *self.target.borrow_mut() = Some(target);
         }
         self.topmost.set(topmost);
         Ok(())
@@ -1073,6 +1160,10 @@ mod tests {
         drop(applied);
         portal.hidden();
 
+        let nested = Composition::new_nested(&c, portal.target()).unwrap();
+        assert!(nested.nested());
+        assert!(!c.nested());
+        nested.detach();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }

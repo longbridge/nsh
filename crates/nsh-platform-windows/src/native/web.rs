@@ -861,6 +861,9 @@ fn remove_script(webview: &ICoreWebView2, id: &str) {
 }
 
 /// A web view: its visuals and, once made, its controller.
+/// Rebind attempts against one window before giving up for that move.
+const MAX_REBIND_ATTEMPTS: u8 = 3;
+
 pub(crate) struct WebItem {
     emitter: Emitter,
     surface: Weak<Surface>,
@@ -1104,7 +1107,7 @@ impl WebItem {
             1
         };
         self.rebind_retry.set((owner, next));
-        if next < 3 && !self.closed.get() && !self.closing.get() {
+        if next < MAX_REBIND_ATTEMPTS && !self.closed.get() && !self.closing.get() {
             view.changed();
         }
     }
@@ -1120,7 +1123,7 @@ impl WebItem {
             return false;
         };
         let (last_target, attempts) = self.rebind_retry.get();
-        if last_target == owner && attempts >= 3 {
+        if last_target == owner && attempts >= MAX_REBIND_ATTEMPTS {
             return false;
         }
         let window = crate::app_window::window_of(surface, &view);
@@ -1207,8 +1210,29 @@ impl WebItem {
         };
         match made.and_then(|(hwnd, c)| Ok((hwnd, Portal::new(c)?))) {
             Ok((hwnd, portal)) => {
+                // A controller that already exists (a rebind after
+                // [`Self::rebind_to`] failed) attaches to the new portal
+                // here; a fresh one attaches when it is made
+                // (`sync_ready_host`).
+                if self.composition.borrow().is_some() {
+                    let (prev, attempts) = self.rebind_retry.get();
+                    if prev == hwnd && attempts >= MAX_REBIND_ATTEMPTS {
+                        return false;
+                    }
+                    if let Err(err) = self.attach_target(hwnd, portal.target()) {
+                        log::warn!("web view: cannot compose it: {err}");
+                        self.record_rebind_failure(&view, hwnd);
+                        return false;
+                    }
+                    if !self.is_active() {
+                        self.record_rebind_failure(&view, hwnd);
+                        return false;
+                    }
+                    portal.commit();
+                }
                 *self.portal.borrow_mut() = Some(portal);
                 self.host.set(Some((window, hwnd)));
+                self.rebind_retry.set((HWND::default(), 0));
                 true
             }
             Err(err) => {
@@ -1217,6 +1241,58 @@ impl WebItem {
                 false
             }
         }
+    }
+
+    /// Points the page's controller at `target` in `hwnd`: the parent
+    /// window first, then the root visual target. A later retry redoes
+    /// both calls.
+    fn attach_target(
+        &self,
+        hwnd: HWND,
+        target: &IDCompositionVisual2,
+    ) -> Result<(), windows::core::Error> {
+        let Some(controller) = self.composition.borrow().clone() else {
+            return Ok(());
+        };
+        // SAFETY: WebView2 calls on the live controller on its UI thread.
+        controller
+            .cast::<ICoreWebView2Controller>()
+            .and_then(|c| unsafe { c.SetParentWindow(hwnd) })
+            .and_then(|()| unsafe { controller.SetRootVisualTarget(target) })
+    }
+
+    /// Rebinds a bound page to `composition` (its surface's tree moved
+    /// into a host window's composition, or back onto its own window):
+    /// WebView2 draws into a new portal there. No controller yet: the
+    /// next frame's [`Self::bind`] makes the portal on the same
+    /// composition. A failure drops the binding (logged) so the next
+    /// frame binds again, rather than leave the old portal installed on
+    /// a detached composition.
+    pub(crate) fn rebind_to(&self, composition: Rc<crate::compose::Composition>) {
+        if self.closed.get() || self.closing.get() || self.host.get().is_none() {
+            return;
+        }
+        let failed = |err: &windows::core::Error| {
+            log::warn!("web view: cannot rebind composition: {err}");
+            self.portal.borrow_mut().take();
+            self.host.set(None);
+            self.at.set(None);
+            self.bounds.set(None);
+        };
+        let portal = match Portal::new(composition) {
+            Ok(portal) => portal,
+            Err(err) => return failed(&err),
+        };
+        let target = portal.target().clone();
+        let hwnd = self.host.get().map(|(_, h)| h).unwrap_or_default();
+        if let Err(err) = self.attach_target(hwnd, &target) {
+            return failed(&err);
+        }
+        portal.commit();
+        *self.portal.borrow_mut() = Some(portal);
+        self.at.set(None);
+        self.bounds.set(None);
+        self.rebind_retry.set((HWND::default(), 0));
     }
 
     /// Its view changed how it draws: the window it is in draws again.

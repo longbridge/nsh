@@ -1853,6 +1853,23 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
     draw_content_inner(cx, view, world, paint_own, false);
 }
 
+/// The window rectangle of a composed item that keeps a child window
+/// (`m` its world transform, `size` its size in points, `scale` pixels
+/// per point): at the transform's origin, the item's own pixel size. The
+/// child's surface lays out at this size and the placement matrix then
+/// transforms its picture like a web view's page, so a scaled or rotated
+/// view transform is applied once, by the matrix alone.
+fn windowed_rect(m: Mat4, size: (f32, f32), scale: f32) -> RECT {
+    let left = (m.m[3][0] * scale).round() as i32;
+    let top = (m.m[3][1] * scale).round() as i32;
+    RECT {
+        left,
+        top,
+        right: left + (size.0 * scale).round() as i32,
+        bottom: top + (size.1 * scale).round() as i32,
+    }
+}
+
 /// Shared implementation of [`draw_content`]. When `external_frame` is true
 /// (an opaque motion-cache capture pass), outer `boxShadow`s, borders, and
 /// outlines are omitted here and painted on the outer window context instead.
@@ -1953,7 +1970,15 @@ pub(super) fn draw_content_inner(
                     CornerRadii::default()
                 }
             };
-            cx.compose(&native.item, m, (r.size.width.0, r.size.height.0), radii);
+            let size = (r.size.width.0, r.size.height.0);
+            let recorded = cx.compose(&native.item, m, size, radii);
+            // A composed item that keeps a child window for its input
+            // (an embedded `AppView`, [`crate::native`]) still follows
+            // its view with that window, as a windowed item does below.
+            if recorded && native.item.keeps_child_window() {
+                let rect = windowed_rect(m, size, cx.scale);
+                cx.drawn.push((native.item.clone(), rect));
+            }
             continue;
         }
         cx.realize();
@@ -2887,7 +2912,17 @@ fn device_lost(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) {
     if let Some(c) = surface.composition() {
         c.device_lost();
     }
+    if let Some(base) = surface.base.borrow().clone()
+        && surface.composition().is_none_or(|c| !Rc::ptr_eq(&base, &c))
+    {
+        base.device_lost();
+    }
     gfx::lost();
+    // Surfaces nested in this surface's composition drew on the lost
+    // device too.
+    for child in surface.nested_children() {
+        child.note_nested_device_lost();
+    }
     // The popups of overlays shown beyond their windows showed frames of the lost device: drawn
     // again with the frame `invalidate` asks for (their swap chains are
     // stale now, made anew).
