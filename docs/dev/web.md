@@ -751,8 +751,10 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   views created in the batch appear (opacity from 0 to their own, or a scale added to their transform), removed and
   deleted ones disappear and are detached at the end (each keeps the `create` or `delete` transition active when it
   was created or removed across multi-`op_la` batches such as `sharedBounds`; a view inside one that disappears goes
-  with it; one inserted again comes back at once). Springs are CSS `linear()` easings sampled from the Linux backend's curve
-  (`spring_easing`). Navigation's views (stacks, pages, dialogs, header items) are left out.
+  with it; one inserted again comes back at once). Springs are CSS `linear()` easings sampled from
+  `Spring::progress` over the time it settles in (`spring_easing` fits one into a duration); a spring that interrupts
+  one goes on at its speed (`op_f`, and for style transitions `noteSprings`). Navigation's views (stacks, pages,
+  dialogs, header items) are left out.
 - **Restacking and reparenting** (`placeChild`): connected views moving within the same root (such as `zIndex` /
   `sharedElement` restacks or `sharedBounds` reparenting) use atomic `moveBefore` when available so iframes do not
   reload and focus, scroll offsets, and animations remain intact; without `moveBefore`, a same-parent restack preserves

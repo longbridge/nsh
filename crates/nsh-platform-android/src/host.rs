@@ -697,7 +697,7 @@ fn init_tls_verifier(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
             Ok(context) => context,
             Err(err) => {
                 let _ = env.exception_clear();
-                log::error!("nsh: no Context for the TLS verifier: {err}");
+                crate::logger::early_error!("nsh: no Context for the TLS verifier: {err}");
                 return;
             }
         };
@@ -717,9 +717,11 @@ fn init_tls_verifier(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
             jni_verifier::Outcome::Ok(()) => {}
             jni_verifier::Outcome::Err(err) => {
                 let _ = env.exception_clear();
-                log::error!("nsh: TLS verifier setup failed: {err}");
+                crate::logger::early_error!("nsh: TLS verifier setup failed: {err}");
             }
-            jni_verifier::Outcome::Panic(_) => log::error!("nsh: TLS verifier setup panicked"),
+            jni_verifier::Outcome::Panic(_) => {
+                crate::logger::early_error!("nsh: TLS verifier setup panicked")
+            }
         }
     });
 }
@@ -744,6 +746,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
     crate::context::init(&mut env, &view);
     #[cfg(feature = "websocket")]
     init_tls_verifier(&mut env, &view);
+    crate::init_logger();
     let Ok(view) = env.new_global_ref(view) else {
         return 0;
     };

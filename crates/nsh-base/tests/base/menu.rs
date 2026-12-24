@@ -2547,6 +2547,38 @@ fn a_system_menus_choice_told_after_its_dismissal_still_reaches_the_app() {
         .unwrap();
 }
 
+/// An item with `closeOnSelect` false: the choice alone is reported, the
+/// menu stays shown, and its dismissal later is the user's own.
+#[test]
+fn a_system_menus_item_that_keeps_it_open_reports_only_the_choice() {
+    for os in [Os::Ios, Os::Android] {
+        let mut app = start_on(nsh_testing::windowed_root::<SystemMenuRow>(), os);
+        if os == Os::Android {
+            hold_row(&mut app, PointerType::Touch);
+        }
+        system_menu_event(&mut app, "open", serde_json::json!("touch"));
+        system_menu_event(&mut app, "selectOpen", serde_json::json!("rename"));
+        system_menu_event(&mut app, "selectOpen", serde_json::json!("rename"));
+        app.app
+            .wait_for("text:heard: true:LongPress open select:rename select:rename")
+            .unwrap();
+        if os == Os::Android {
+            assert_eq!(
+                system_menu_prop(&app, "open"),
+                Some(serde_json::json!(true)),
+                "the menu is not asked closed"
+            );
+        }
+        system_menu_event(&mut app, "close", serde_json::Value::Null);
+        app.app
+            .wait_for(
+                "text:heard: true:LongPress open select:rename select:rename \
+                 cancel false:PressOutside close",
+            )
+            .unwrap();
+    }
+}
+
 /// A system menu the app owns the `open` of, and opens ("Open it") and
 /// closes ("Close it") itself.
 #[component]
