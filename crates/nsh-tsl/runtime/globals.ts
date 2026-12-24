@@ -3,6 +3,12 @@
 // callbacks wait here for the next display frame, which `nsh:rt` runs
 // (`setFrames`).
 
+// Web types nsh declares (its globals.d.ts) that ts-lite has not got yet:
+// placeholders (docs/nsh-integration.md in the ts-lite repository).
+type AbortSignal = any;
+type Blob = any;
+type File = any;
+
 let __nshFrames: Map<number, (time: number) => void> = new Map<number, (time: number) => void>();
 let __nshLastFrame = 0;
 

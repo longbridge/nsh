@@ -15,6 +15,9 @@ log.workspace = true
 # `declarations`: the UI sets' modules are named after them (ui_sets.rs).
 nsh-core = { workspace = true, features = ["declarations"] }
 serde_json.workspace = true
+# The default theme's design tokens, under the app's (`nsh.json` "theme"):
+# the names `token()` takes (tokens.rs).
+nsh-base.workspace = true
 # Image sizes of asset imports (as the bundler reads them).
 imagesize.workspace = true
 # ts-lite and its JSX transform for nsh, from a local checkout for now

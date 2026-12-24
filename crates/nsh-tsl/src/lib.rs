@@ -24,6 +24,7 @@ mod desktop;
 mod json_host;
 mod payload;
 mod stubs;
+mod tokens;
 mod ui_sets;
 
 pub use canvas::{LineExtentMeasurer, TextMeasurer};
@@ -147,14 +148,12 @@ impl Shared {
 /// `nsh` and `nsh/desktop` (with their declarations modules): the
 /// runtime's implementation, and the rest of nsh's declarations (see
 /// [`stubs`]).
-fn public_modules() -> [(&'static str, String); 4] {
+fn public_modules(tokens: &nsh_core::element::Tokens) -> [(&'static str, String); 4] {
     let mut implemented = stubs::exported_names(NSH);
     implemented.extend(stubs::exported_names(TYPES));
     let imports = [("./types", "nsh:types"), ("./index", "nsh")];
-    // Web globals nsh declares (its globals.d.ts) that ts-lite has not got
-    // yet: placeholders (docs/nsh-integration.md).
-    let web = "type AbortSignal = any;\ntype Blob = any;\ntype File = any;\n";
-    let nsh = web.to_owned() + &stubs::declarations(NSH_DECL, "nsh:impl", &implemented, &imports);
+    let decl = tokens::with_tokens(NSH_DECL, tokens);
+    let nsh = stubs::declarations(&decl, "nsh:impl", &implemented, &imports);
     let desktop = stubs::declarations(
         DESKTOP_DECL,
         "nsh/desktop:impl",
@@ -293,7 +292,7 @@ impl App {
             vm.register_ts_module(name, source)
                 .map_err(|e| Error(format!("{name}: {e}")))?;
         }
-        for (name, source) in public_modules() {
+        for (name, source) in public_modules(&tokens::app_tokens(path)) {
             vm.register_ts_module(name, &source)
                 .map_err(|e| Error(format!("{name}: {e}")))?;
         }
