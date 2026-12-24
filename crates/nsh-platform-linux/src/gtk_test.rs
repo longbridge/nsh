@@ -158,3 +158,27 @@ pub(crate) fn wait_until(mut done: impl FnMut() -> bool) -> bool {
     }
     true
 }
+
+/// Flushes the engine again until it reports idle: a flush that ends while
+/// something is still due (a timer coming due as it ran) answers false once
+/// and nothing more.
+pub(crate) fn flush(surface: &Surface) {
+    let (sent, received) = mpsc::channel();
+    let send = || {
+        let sent = sent.clone();
+        surface.control(|control| {
+            control.flush(move |idle| {
+                let _ = sent.send(idle);
+            });
+        });
+    };
+    send();
+    assert!(wait_until(|| match received.try_recv() {
+        Ok(true) => true,
+        Ok(false) => {
+            send();
+            false
+        }
+        Err(_) => false,
+    }));
+}
