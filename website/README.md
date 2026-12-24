@@ -204,7 +204,11 @@ one folder per app with its manifest, screenshots and an optional README,
 which becomes the app's page at `/apps/<id>`. `src/lib/showcases.ts` reads the
 catalog and runs the catalog's own `validate.ts` and `readme.ts`; the site
 serves each app's screenshots and media from its own build
-(`src/pages/apps/[id]/[file].ts`). Search, sorting and pages are
+(`src/pages/apps/[id]/[file].ts`). A build serves the PNG screenshots as
+lossless WebP (`src/lib/showcase-webp.ts`), about half the size with the same
+pixels and color profile, at `/apps/<id>/preview0.webp`; a PNG that WebP can't
+show exactly or that is smaller stays a PNG. The converted files are kept in
+`.versions/webp`. `bun run dev` serves the PNGs. Search, sorting and pages are
 `src/lib/showcase-browser.ts`.
 
 For a local preview, clone the catalog next to this repository and install
