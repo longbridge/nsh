@@ -380,11 +380,25 @@ define_class!(
             // Judged along the line from the last move: one move of a
             // diagonal can pass both offsets.
             let to = point(Points((at.x - start.x) as f32), Points((at.y - start.y) as f32));
-            let from = self.ivars().judged.replace(to);
+            let from = self.ivars().judged.get();
             let activation = self.ivars().activation.get();
-            match decide_horizontal_pan_move(activation, from, to, |dx| {
+            let decided = decide_horizontal_pan_move(activation, from, to, |dx| {
                 yields_to_horizontal_scroll(self, &touch, dx)
-            }) {
+            });
+            // The activation goes to the engine at once, which a failure
+            // requirement between recognizers does not hold back: judged
+            // again from the same place at the next move.
+            if decided == Some(true)
+                && self
+                    .view()
+                    .is_some_and(|view| {
+                        crate::navigation::edge_swipe_goes_first(&view, activation)
+                    })
+            {
+                return;
+            }
+            self.ivars().judged.set(to);
+            match decided {
                 Some(true) => {
                     self.set_state(UIGestureRecognizerState::Began);
                     self.report_activation(touch.timestamp());

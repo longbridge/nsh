@@ -1293,6 +1293,15 @@ pub(crate) fn back_swipes(nav: &UINavigationController) -> Vec<Retained<UIGestur
         .collect()
 }
 
+/// The way a drag goes back in `view`.
+fn back_direction(view: &UIView) -> nsh_core::PanDirection {
+    if view.effectiveUserInterfaceLayoutDirection() == UIUserInterfaceLayoutDirection::RightToLeft {
+        nsh_core::PanDirection::Left
+    } else {
+        nsh_core::PanDirection::Right
+    }
+}
+
 /// Whether a `panActivation` can recognize a mid-page drag in `back_dir`,
 /// so iOS 26's content pop recognizer should wait for it to fail first.
 /// Edge pans defer to back swipes instead; vertical-only pans and pans
@@ -1310,10 +1319,21 @@ fn activation_competes_with_content_pop(
     }
 }
 
-/// Whether `recognizer` is a stack's iOS 26 content pop recognizer and
-/// `other` is a descendant view's horizontal pan that should win over a
-/// mid-page swipe back.
-fn content_pop_defers_to(
+/// Which of a stack's two swipes back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackSwipe {
+    /// The screen edge's (`interactivePopGestureRecognizer`).
+    Edge,
+    /// iOS 26's, from anywhere in the page.
+    Content,
+}
+
+/// Whether `recognizer` is a stack's `swipe` and `other` a descendant
+/// view's pan, not one from an edge, that a drag in the swipe's direction
+/// can start: the content's swipe waits for that pan to fail, and that pan
+/// waits for the edge's, which fails at once for a drag from elsewhere.
+fn swipe_meets_pan(
+    swipe: BackSwipe,
     recognizer: &UIGestureRecognizer,
     other: &UIGestureRecognizer,
     is_plain_horizontal_pan: impl FnOnce() -> bool,
@@ -1333,18 +1353,14 @@ fn content_pop_defers_to(
     else {
         return false;
     };
-    let is_content_pop = content_back_swipe(&nav)
-        .is_some_and(|r| std::ptr::eq::<UIGestureRecognizer>(&*r, recognizer));
-    if !is_content_pop {
+    let own = match swipe {
+        BackSwipe::Edge => nav.interactivePopGestureRecognizer(),
+        BackSwipe::Content => content_back_swipe(&nav),
+    };
+    if !own.is_some_and(|r| std::ptr::eq::<UIGestureRecognizer>(&*r, recognizer)) {
         return false;
     }
-    let back_dir = if nav_view.effectiveUserInterfaceLayoutDirection()
-        == UIUserInterfaceLayoutDirection::RightToLeft
-    {
-        nsh_core::PanDirection::Left
-    } else {
-        nsh_core::PanDirection::Right
-    };
+    let back_dir = back_direction(&nav_view);
     if let Some(pan) = other.downcast_ref::<crate::touch::ActivatedPan>() {
         return activation_competes_with_content_pop(pan.activation(), back_dir);
     }
@@ -1371,6 +1387,36 @@ pub(crate) fn is_back_swipe(view: &UIView, other: &UIGestureRecognizer) -> bool 
             .iter()
             .any(|r| std::ptr::eq::<UIGestureRecognizer>(&**r, other))
         {
+            return true;
+        }
+        nav = n.navigationController();
+    }
+    false
+}
+
+/// Whether the finger on `view` may still become, or is, the swipe back from
+/// the screen's edge of a stack around it, and `activation` could take that
+/// drag: it activates once the swipe fails (at once for a finger that went
+/// down elsewhere, and as it would begin on a page with nothing to go back
+/// to or without `popOnSwipe`).
+pub(crate) fn edge_swipe_goes_first(view: &UIView, activation: nsh_core::PanActivation) -> bool {
+    if !activation_competes_with_content_pop(activation, back_direction(view)) {
+        return false;
+    }
+    let Some(controller) = controller_of(view) else {
+        return false;
+    };
+    let mut nav = match controller.clone().downcast::<UINavigationController>() {
+        Ok(nav) => Some(nav),
+        Err(_) => controller.navigationController(),
+    };
+    while let Some(n) = nav {
+        if n.interactivePopGestureRecognizer().is_some_and(|r| {
+            use objc2_ui_kit::UIGestureRecognizerState as State;
+            r.isEnabled()
+                && r.numberOfTouches() > 0
+                && matches!(r.state(), State::Possible | State::Began | State::Changed)
+        }) {
             return true;
         }
         nav = n.navigationController();
@@ -1973,14 +2019,21 @@ define_class!(
             recognizer: &UIGestureRecognizer,
             other: &UIGestureRecognizer,
         ) -> bool {
-            let mtm = self.mtm();
-            content_pop_defers_to(recognizer, other, || {
-                self.ivars()
-                    .mounter
-                    .get(mtm)
-                    .try_borrow()
-                    .ok()
-                    .is_some_and(|m| m.as_ref().is_some_and(|m| m.is_horizontal_plain_pan(other)))
+            swipe_meets_pan(BackSwipe::Content, recognizer, other, || {
+                self.is_plain_horizontal_pan(other)
+            })
+        }
+
+        /// Without this the two race: a pan with a small `activeOffsetX`
+        /// recognized first and took the drags from the screen's edge.
+        #[unsafe(method(gestureRecognizer:shouldBeRequiredToFailByGestureRecognizer:))]
+        fn required_to_fail_by(
+            &self,
+            recognizer: &UIGestureRecognizer,
+            other: &UIGestureRecognizer,
+        ) -> bool {
+            swipe_meets_pan(BackSwipe::Edge, recognizer, other, || {
+                self.is_plain_horizontal_pan(other)
             })
         }
     }
@@ -2964,6 +3017,15 @@ impl StackDelegate {
         if let Some((page, closing, _)) = pending {
             screen_transition_event(&page, EventKind::TransitionEnd, closing);
         }
+    }
+
+    fn is_plain_horizontal_pan(&self, pan: &UIGestureRecognizer) -> bool {
+        self.ivars()
+            .mounter
+            .get(self.mtm())
+            .try_borrow()
+            .ok()
+            .is_some_and(|m| m.as_ref().is_some_and(|m| m.is_horizontal_plain_pan(pan)))
     }
 
     fn with_mounter(&self, f: impl FnOnce(&mut crate::mount::Mounter)) {
