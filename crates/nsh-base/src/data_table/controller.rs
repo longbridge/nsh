@@ -94,10 +94,8 @@ pub(crate) struct State {
     pub(crate) active: Option<(Option<usize>, Option<usize>)>,
     /// The width of a digit in the font, for the row header's width.
     digit: Option<(String, f32)>,
-    /// Definition indexes still waiting for text, and the rows already
-    /// known to have none in any of them for the current data.
+    /// Definition indexes still waiting for text to fit.
     pending_fits: Vec<usize>,
-    empty_fit_rows: Range<usize>,
     reported_rows: Option<Range<usize>>,
     reported_cols: Option<Range<usize>>,
     /// The row count `onLoadMore` fired for last.
@@ -288,7 +286,6 @@ impl Dt {
                 active: None,
                 digit: None,
                 pending_fits: Vec::new(),
-                empty_fit_rows: 0..0,
                 reported_rows: None,
                 reported_cols: None,
                 load_more_at: None,
@@ -462,7 +459,7 @@ impl Dt {
                 dt.handle_tap.borrow_mut().take();
                 dt.bump_layout();
                 dt.bump_data();
-                dt.reset_fit_rows();
+                dt.fit_new_data();
             });
         });
     }
@@ -493,39 +490,42 @@ impl Dt {
             dt.props.data.with(|_| ());
             dt.props.data_start.get();
             dt.props.row_count.get();
-            untracked(|| dt.reset_fit_rows());
+            untracked(|| dt.fit_new_data());
         });
     }
 
-    fn reset_fit_rows(&self) {
+    fn fit_new_data(&self) {
         if !self.st.borrow().pending_fits.is_empty() {
-            self.st.borrow_mut().empty_fit_rows = 0..0;
-            self.auto_fit(&self.visible_rows());
+            self.auto_fit(&self.visible_rows(), None);
         }
     }
 
-    /// Only the new edges of the sample can have text for a pending
-    /// column. A jump past the previous sample checks the new one alone.
-    fn auto_fit(&self, visible: &Range<usize>) -> bool {
+    /// On scroll, wait for text to enter the view, not the far edge of
+    /// the sample. Once it does, measure the same rows as `fitColumn`.
+    fn auto_fit(&self, visible: &Range<usize>, previous: Option<Range<usize>>) -> bool {
         let rows = self.fit_rows(visible);
-        let mut st = self.st.borrow_mut();
-        let empty = &st.empty_fit_rows;
-        let before = rows.start..rows.end.min(empty.start);
-        let after = rows.start.max(empty.end)..rows.end;
-        if before.is_empty() && after.is_empty() {
+        if rows.is_empty() {
             return false;
         }
-        st.empty_fit_rows = rows;
-        let mut pending = std::mem::take(&mut st.pending_fits);
-        drop(st);
-
+        let entering = previous.map(|old| {
+            let start = visible.start.max(rows.start);
+            let end = visible.end.min(rows.end);
+            (start..end.min(old.start)).chain(start.max(old.end)..end)
+        });
+        let mut pending = std::mem::take(&mut self.st.borrow_mut().pending_fits);
         let mut fits = Vec::new();
         pending.retain(|&def| {
             if !self.st.borrow().columns.can_auto_fit(def) {
                 return false;
             }
-            let new_rows = before.clone().chain(after.clone());
-            if let Some(width) = self.measure(def, new_rows, true) {
+            if let Some(new_rows) = &entering
+                && !new_rows
+                    .clone()
+                    .any(|row| !self.cell_text(row, def).is_empty())
+            {
+                return true;
+            }
+            if let Some(width) = self.measure(def, rows.clone(), true) {
                 fits.push((def, width));
                 return false;
             }
@@ -933,14 +933,12 @@ impl Dt {
             let has_more = dt.props.has_more.get();
             let threshold = dt.props.load_more_threshold.get() as usize;
             untracked(|| {
-                let (rows_changed, pending) = {
+                let (previous, pending) = {
                     let st = dt.st.borrow();
-                    (
-                        st.reported_rows.as_ref() != Some(&rows),
-                        !st.pending_fits.is_empty(),
-                    )
+                    (st.reported_rows.clone(), !st.pending_fits.is_empty())
                 };
-                if rows_changed && pending && dt.auto_fit(&rows) {
+                let rows_changed = previous.as_ref() != Some(&rows);
+                if rows_changed && pending && dt.auto_fit(&rows, previous) {
                     // Report the new column widths and scroll extent together.
                     g = dt.geo();
                 }
@@ -2310,9 +2308,8 @@ impl Dt {
         from..to.max(from)
     }
 
-    /// An explicit fit can use the title alone. Auto-fit waits for a
-    /// nonempty cell, without measuring the title on every scroll.
-    fn measure(&self, def: usize, rows: impl Iterator<Item = usize>, auto: bool) -> Option<f32> {
+    /// An explicit fit can use the title alone. Auto-fit waits for a nonempty cell.
+    fn measure(&self, def: usize, rows: Range<usize>, auto: bool) -> Option<f32> {
         let mut css = None;
         let mut widest = 0.0_f32;
         let mut text = String::new();

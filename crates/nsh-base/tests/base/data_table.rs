@@ -344,12 +344,22 @@ fn auto_fit_keeps_a_width_set_before_data_arrives() {
     );
 }
 
-const LATE_TEXT: &str = "The first nonempty cell is far below the initial viewport";
+const LATE_TEXT: &str = "A long cell below the first short one in a sparse column";
 
 #[component]
 fn SparseAutoFit() -> impl IntoElement {
     let table = component_ref::<nsh_base::DataTable>();
     let seen = signal(String::new());
+    on_key("f5", move |_| {
+        table
+            .api::<DataTableApi>()
+            .unwrap()
+            .scroll_to_row(510, None);
+    });
+    on_key("f6", move |_| {
+        let api = table.api::<DataTableApi>().unwrap();
+        api.scroll_to_row(api.visible_rows().start + 1, None);
+    });
     on_key("f7", move |_| {
         table
             .api::<DataTableApi>()
@@ -360,7 +370,7 @@ fn SparseAutoFit() -> impl IntoElement {
         table
             .api::<DataTableApi>()
             .unwrap()
-            .scroll_to_row(2000, None);
+            .scroll_to_row(720, None);
     });
     on_key("f9", move |_| {
         let widths = table.api::<DataTableApi>().unwrap().column_widths();
@@ -375,10 +385,11 @@ fn SparseAutoFit() -> impl IntoElement {
         c.max_width = Some(px(180.0));
         c
     };
-    let mut values = vec![""; 2001];
-    values[2000] = LATE_TEXT;
+    let mut values = vec![""; 730];
+    values[520] = "x";
+    values[550..].fill(LATE_TEXT);
     let rows = DataTableRows::new(values.len()).texts("late", &values);
-    values[2000] = "A different long value that must not change the other widths";
+    values[520] = "";
     let rows = rows.texts("manual", &values);
     values[0] = "first";
     view()
@@ -401,6 +412,35 @@ fn auto_fit_finds_sparse_text_on_scroll_without_new_data() {
     app.wait_for("Widths [100.0, 130.0, 80.0, 100.0]").unwrap();
     app.press_key("f8").unwrap();
     app.wait_for(LATE_TEXT).unwrap();
+    app.press_key("f9").unwrap();
+    assert!(
+        app.shows("Widths [180.0, 130.0, 80.0, 100.0]"),
+        "{:?}",
+        app.screen().texts()
+    );
+}
+
+#[test]
+fn auto_fit_waits_for_visible_text_then_measures_the_whole_sample() {
+    let mut app = start::<SparseAutoFit>();
+    app.wait_for("first").unwrap();
+    app.press_key("f7").unwrap();
+    // The short cell enters the sample well before it enters the view.
+    for _ in 0..60 {
+        app.press_key("f6").unwrap();
+    }
+    app.press_key("f9").unwrap();
+    assert!(
+        app.shows("Widths [100.0, 130.0, 80.0, 100.0]"),
+        "{:?}",
+        app.screen().texts()
+    );
+    // Only the short cell is visible. The long ones still count for the fit.
+    app.press_key("f5").unwrap();
+    for _ in 510..520 {
+        app.press_key("f6").unwrap();
+    }
+    app.wait_for("x").unwrap();
     app.press_key("f9").unwrap();
     assert!(
         app.shows("Widths [180.0, 130.0, 80.0, 100.0]"),

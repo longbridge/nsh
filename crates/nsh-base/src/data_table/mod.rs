@@ -133,10 +133,10 @@ pub struct DataTableColumn {
     /// a column the user or the app resizes keeps that width instead.
     #[prop(skip_none)]
     pub grow: Option<f32>,
-    /// Fits it to its widest text and title, as the ref's `fitColumn` does,
-    /// when the rows in or around the view first contain text for it
-    /// (default false). Later scrolling and data changes leave the fitted
-    /// width as it is; the column grows from that width.
+    /// Fits it once to its widest text and title, as the ref's `fitColumn`
+    /// does (default false). If the sample is empty, it tries again when
+    /// text scrolls into view or new data arrives. The column grows from
+    /// the fitted width.
     #[prop(default)]
     pub auto_fit: bool,
     /// Whether a drag of its edge resizes it (default the table's
