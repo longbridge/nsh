@@ -10,6 +10,7 @@ bun run dev        # http://localhost:4321, live reload (search needs a build)
 bun run build      # dist/: astro build, then the Pagefind index
 bun run preview    # serve dist/
 bun run test       # content rules + a link check of dist/ (build first)
+python3 tests/effects-browser.py   # the ways between the Effects pages of dist/, in a browser (needs Playwright)
 ```
 
 `dev` first kills a dev server of this checkout that is still running (it

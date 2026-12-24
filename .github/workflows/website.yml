@@ -322,6 +322,16 @@ jobs:
           EFFECTS_DIR: ${{ github.workspace }}/.effects
         run: bun run test
 
+      # The loops need H.264: a browser without it leaves them out.
+      - name: Test the ways between the Effects pages in a browser
+        run: |
+          status=0
+          for browser in chromium webkit; do
+            "$RUNNER_TEMP/nsh-browser-tests/bin/python" website/tests/effects-browser.py website/dist \
+              --browser "$browser" || status=1
+          done
+          exit "$status"
+
       # For a run that cannot fetch them. One commit's copy is saved once.
       - name: Save the effects as the last good copy
         if: steps.effects.outputs.commit && github.event_name != 'pull_request' && github.event_name != 'merge_group'
