@@ -349,6 +349,8 @@ one longer (a promise it resolves later) to see what the app shows meanwhile: th
 reaches the app in the step that runs once it is given. Keep the promise's `resolve` in the test, also when it never
 answers: `() => new Promise(() => {})` is collected as garbage, which fails the step. A function that throws fails the
 request and the step it throws in. `app.requests()` lists the requests the app made, in order, the same way.
+A route that answers with a redirect (a 3xx status and a `Location` header) is followed as from a server: the next
+request needs a route too, and is listed.
 
 Connections stay in the test too: the app's sockets (`net`) and WebSockets (the global `WebSocket` and the `websocket`
 module) open none unless `network` is `"live"`. After the capability checks the app's own runs pass, `net.connect`
