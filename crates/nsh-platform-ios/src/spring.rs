@@ -58,6 +58,12 @@ fn speed_along(old: &CASpringAnimation, now: f64, from: &AnyObject, to: &AnyObje
     if old_way.len() != new_way.len() {
         return None;
     }
+    // A path's box says little about its points once it hardly moves.
+    if foundation(to).downcast_ref::<CGPath>().is_some()
+        && new_way.iter().all(|(_, d)| d.abs() < 1.0)
+    {
+        return None;
+    }
     let speed = rate * along(&old_way, &new_way);
     speed.is_finite().then_some(speed)
 }
@@ -150,9 +156,7 @@ fn numbers(value: &AnyObject) -> Option<Vec<f64>> {
         let r = structure::<CGRect>(value, b"{CGRect=")?;
         return Some(vec![r.origin.x, r.origin.y, r.size.width, r.size.height]);
     }
-    // SAFETY: Core Animation's other values are Core Foundation objects,
-    // whose type is checked below.
-    let value: &CFType = unsafe { &*std::ptr::from_ref(value).cast() };
+    let value = foundation(value);
     if let Some(color) = value.downcast_ref::<CGColor>() {
         let (n, parts) = (
             CGColor::number_of_components(Some(color)),
@@ -165,6 +169,13 @@ fn numbers(value: &AnyObject) -> Option<Vec<f64>> {
         return Some(unsafe { std::slice::from_raw_parts(parts, n) }.to_vec());
     }
     value.downcast_ref::<CGPath>().map(outline)
+}
+
+/// `value` as a Core Foundation object, to ask for its type.
+fn foundation(value: &AnyObject) -> &CFType {
+    // SAFETY: every Objective-C object answers `CFGetTypeID`; Core
+    // Animation's colors and paths are Core Foundation's own.
+    unsafe { &*std::ptr::from_ref(value).cast() }
 }
 
 /// The struct `T` in `value`, an `NSValue` of the type whose encoding starts
@@ -490,6 +501,8 @@ mod tests {
         let v = speed_along(&old, 100.05, &shown, &rect(0.0)).expect("moving");
         let expected = -2.0 * rate(STIFFNESS, 40.0, 0.0, 0.05);
         assert!((v - expected).abs() < 1e-6, "{v}, not {expected}");
+        // Next to no way for the box may be a long one for its points.
+        assert_eq!(speed_along(&old, 100.05, &shown, &rect(150.5)), None);
     }
 
     /// A style transition on a spring sent back midway starts at the speed

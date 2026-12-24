@@ -25,9 +25,10 @@ use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGImage, CGMutablePath};
 use objc2_foundation::{NSArray, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation,
-    CATransaction, CATransform3D, kCACornerCurveCircular, kCACornerCurveContinuous,
-    kCAFillRuleEvenOdd, kCAFilterLinear, kCAFilterNearest, kCAGravityResize, kCALineCapRound,
+    CAAnimation, CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAShapeLayer,
+    CASpringAnimation, CATransaction, CATransform3D, kCACornerCurveCircular,
+    kCACornerCurveContinuous, kCAFillRuleEvenOdd, kCAFilterLinear, kCAFilterNearest,
+    kCAGravityResize, kCALineCapRound,
 };
 use objc2_ui_kit::{UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing};
 
@@ -1141,11 +1142,18 @@ fn shown(layer: &CALayer, key: &NSString) -> Option<Retained<AnyObject>> {
 /// The animation UIKit just gave `layer`'s frame: its timing is what the
 /// layers drawn at the view's size move with. An interrupted one runs on
 /// beside it, and UIKit lists the newer one first, so they are told apart by
-/// when they begin: one just added has no begin time until it is committed.
+/// when they were added ([`dated_back`]) or else begin: one just added has no
+/// begin time until it is committed.
 fn frame_animation(layer: &CALayer) -> Option<Retained<CABasicAnimation>> {
-    let begin = |a: &CABasicAnimation| match a.beginTime() {
-        0.0 => f64::INFINITY,
-        begin => begin,
+    let since = |a: &CABasicAnimation| {
+        // SAFETY: an animation answers `nil` for a key it does not know.
+        let added: Option<Retained<AnyObject>> = unsafe { msg_send![a, valueForKey: added_key()] };
+        let added = added.and_then(|v| v.downcast::<NSNumber>().ok());
+        match (added, a.beginTime()) {
+            (Some(added), _) => added.as_f64(),
+            (None, 0.0) => f64::INFINITY,
+            (None, begin) => begin,
+        }
     };
     let keys = layer.animationKeys()?.to_vec();
     let frames = keys.iter().filter_map(|key| {
@@ -1157,12 +1165,28 @@ fn frame_animation(layer: &CALayer) -> Option<Retained<CABasicAnimation>> {
         a.downcast::<CABasicAnimation>().ok()
     });
     frames.reduce(|newest, a| {
-        if begin(&a) > begin(&newest) {
+        if since(&a) > since(&newest) {
             a
         } else {
             newest
         }
     })
+}
+
+/// Lets `animation`, added to a layer at `now`, begin at `begin` before that
+/// (both in the layer's time), and still count as the newest of its frame's.
+pub(crate) fn dated_back(animation: &CAAnimation, begin: f64, now: f64) {
+    animation.setBeginTime(begin);
+    let now = NSNumber::new_f64(now);
+    // SAFETY: Core Animation keeps a value of any key with an animation.
+    unsafe {
+        let _: () = msg_send![animation, setValue: &*now, forKey: added_key()];
+    }
+}
+
+/// The key [`dated_back`] notes the time under.
+fn added_key() -> &'static NSString {
+    ns_string!("nshAdded")
 }
 
 /// `p ↦ k·p + at`, a scale of the children of a shared element's move
@@ -1822,6 +1846,44 @@ mod tests {
             let path: &CGPath = unsafe { &*(value as *const AnyObject).cast::<CGPath>() };
             CGPath::bounding_box(Some(path)).size
         }
+    }
+
+    /// The newest animation of a frame, whatever the order and the begin
+    /// times: one that joins the keyboard's motion begins before the one it
+    /// interrupts.
+    #[test]
+    fn the_newest_frame_animation_is_the_one_added_last() {
+        let layer = CALayer::new();
+        let add = |key: &NSString, damping: f64, date: &dyn Fn(&CASpringAnimation)| {
+            let a = CASpringAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
+            a.setDamping(damping);
+            a.setDuration(100.0);
+            date(&a);
+            layer.addAnimation_forKey(&a, Some(key));
+        };
+        let newest = || {
+            let a = frame_animation(&layer).expect("an animation");
+            a.downcast::<CASpringAnimation>()
+                .expect("a spring")
+                .damping()
+        };
+        let now = CACurrentMediaTime();
+        CATransaction::begin();
+        add(ns_string!("bounds.size-2"), 2.0, &|a| {
+            a.setBeginTime(now - 0.1)
+        });
+        add(ns_string!("bounds.size"), 1.0, &|a| {
+            a.setBeginTime(now - 0.4)
+        });
+        assert_eq!(newest(), 2.0);
+        add(ns_string!("bounds.size-3"), 3.0, &|a| {
+            dated_back(a, now - 0.6, now)
+        });
+        add(ns_string!("position"), 1.0, &|a| a.setBeginTime(now - 0.4));
+        assert_eq!(newest(), 3.0);
+        add(ns_string!("bounds.size-4"), 4.0, &|_| {});
+        assert_eq!(newest(), 4.0);
+        CATransaction::commit();
     }
 
     /// Once a layout animation resized a view (UIKit's spring on its own

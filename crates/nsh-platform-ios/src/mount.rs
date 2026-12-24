@@ -449,6 +449,7 @@ impl KeyboardMotion {
             return;
         }
         let begin = layer.convertTime_fromLayer(self.start, None);
+        let now = layer.convertTime_fromLayer(self.start + elapsed, None);
         for (key, animation) in animations(&layer) {
             if before
                 .iter()
@@ -460,7 +461,7 @@ impl KeyboardMotion {
             // SAFETY: CAAnimation conforms to NSCopying; `copy` returns a
             // new, mutable animation of the same class.
             let copy: Retained<CAAnimation> = unsafe { objc2::msg_send![&*animation, copy] };
-            copy.setBeginTime(begin);
+            crate::decor::dated_back(&copy, begin, now);
             // SAFETY: an immutable Core Animation constant.
             copy.setFillMode(unsafe { objc2_quartz_core::kCAFillModeBackwards });
             layer.addAnimation_forKey(&copy, Some(&key));
