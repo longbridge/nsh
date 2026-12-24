@@ -105,12 +105,14 @@ pub struct NotificationPress {
     /// The notification's `id`.
     pub id: String,
     /// The pressed button's `id`, or `null` for the notification itself.
+    #[prop(nullable)]
     pub action: Option<String>,
 }
 
 impl NotificationPress {
     /// A press of the notification called `id`, on its button `action` or on
     /// the notification itself.
+    #[doc(hidden)]
     pub fn new(id: impl Into<String>, action: Option<String>) -> Self {
         Self {
             id: id.into(),

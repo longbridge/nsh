@@ -378,7 +378,10 @@ fn with_capabilities(bus: &gio::DBusConnection, f: impl FnOnce(Capabilities) + '
             markup: has("body-markup"),
             actions: has("actions"),
         };
-        STATE.with(|s| s.borrow_mut().capabilities = Some(capabilities));
+        // A daemon that did not answer may not be up yet: ask again next time.
+        if names.is_some() {
+            STATE.with(|s| s.borrow_mut().capabilities = Some(capabilities));
+        }
         f(capabilities);
     });
 }
