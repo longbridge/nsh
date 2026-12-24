@@ -767,7 +767,10 @@ impl<M: TextEngine> Core<M> {
         // Cells left without an item, or not showing theirs yet (a paced
         // bind, or one the frame's rounds did not reach), still show their
         // last one. Those in the render window (the data changed, the list
-        // jumped) would show through: move them out of sight. They, the ones
+        // jumped) would show through: move them out of sight. So are those
+        // past the end of content that got shorter: hidden or not, they
+        // keep a browser's scroll range at its old length, so it neither
+        // comes back to the content nor reports that it did. They, the ones
         // never placed, any cell laid out again while unbound (the list
         // resized across its cross axis, or styles/clipping/children changed
         // inside it while its mounted frame stayed stale), any unbound cell
@@ -835,7 +838,9 @@ impl<M: TextEngine> Core<M> {
             } else {
                 (frame.origin.y.0 - cells_inset.0, frame.size.height.0)
             };
-            if start + size <= window_start || start >= window_end {
+            // Past the end of the content, a browser still scrolls to it.
+            let past_end = start + size > content_len + 1.0;
+            if !past_end && (start + size <= window_start || start >= window_end) {
                 if changed
                     || self.nodes[cell as usize].relaid
                     || inverted_shifted
