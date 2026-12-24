@@ -2097,16 +2097,26 @@ impl TextEngine for CoreTextEngine {
 
 /// Writes font data to `<temp>/nsh-fonts/<hash>.font` (once).
 fn font_file(data: &[u8]) -> std::io::Result<std::path::PathBuf> {
-    use std::hash::{Hash, Hasher};
+    use std::{
+        hash::{Hash, Hasher},
+        sync::atomic::{AtomicU64, Ordering},
+    };
     let mut hasher = std::hash::DefaultHasher::new();
     data.hash(&mut hasher);
     let dir = std::env::temp_dir().join("nsh-fonts");
     let path = dir.join(format!("{:016x}.font", hasher.finish()));
     if !path.exists() {
+        static WRITES: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(&dir)?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(&tmp, &path)?;
+        // A file of this write's own: another process may store the same font
+        // at this moment, and would move away a name both write.
+        let n = WRITES.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+        std::fs::write(&tmp, data)
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
     }
     Ok(path)
 }

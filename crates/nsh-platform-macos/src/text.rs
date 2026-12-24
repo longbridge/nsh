@@ -1938,16 +1938,26 @@ impl TextEngine for CoreTextEngine {
 
 /// Writes font data to `<temp>/nsh-fonts/<hash>.font` (once).
 fn font_file(data: &[u8]) -> std::io::Result<std::path::PathBuf> {
-    use std::hash::{Hash, Hasher};
+    use std::{
+        hash::{Hash, Hasher},
+        sync::atomic::{AtomicU64, Ordering},
+    };
     let mut hasher = std::hash::DefaultHasher::new();
     data.hash(&mut hasher);
     let dir = std::env::temp_dir().join("nsh-fonts");
     let path = dir.join(format!("{:016x}.font", hasher.finish()));
     if !path.exists() {
+        static WRITES: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(&dir)?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(&tmp, &path)?;
+        // A file of this write's own: another process may store the same font
+        // at this moment, and would move away a name both write.
+        let n = WRITES.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+        std::fs::write(&tmp, data)
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
     }
     Ok(path)
 }
@@ -4725,6 +4735,32 @@ mod tests {
         // An opaque color is a tint, at about 30%.
         assert_eq!(tint(Some(Color(0x2563_ebff))), Color(0x2563_eb4d));
         assert_eq!(tint(None), Color(0x007a_ff4d));
+    }
+
+    #[test]
+    fn a_font_stored_by_several_at_once_is_stored_for_each() {
+        for round in 0..20u32 {
+            let mut data = vec![7u8; 200_000];
+            data.extend(std::process::id().to_le_bytes());
+            data.extend(round.to_le_bytes());
+            let start = std::sync::Barrier::new(8);
+            let paths: Vec<_> = std::thread::scope(|scope| {
+                let stores: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            super::font_file(&data)
+                        })
+                    })
+                    .collect();
+                stores.into_iter().map(|s| s.join().unwrap()).collect()
+            });
+            for path in &paths {
+                let path = path.as_ref().expect("the font is stored");
+                assert!(std::fs::read(path).unwrap() == data, "a font cut short");
+            }
+            let _ = std::fs::remove_file(paths[0].as_ref().unwrap());
+        }
     }
 
     #[test]
