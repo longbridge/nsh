@@ -36,7 +36,8 @@
 //! `activate` action), Toggle (`accessibilityState.checked`),
 //! ExpandCollapse (`expanded`), SelectionItem (tabs, radios, options,
 //! `selected`), RangeValue (the `accessibilityValue` of sliders, progress
-//! bars, ...), Value (inputs) and Scroll (scroll views).
+//! bars, ...), Value (inputs), Scroll (scroll views), and Grid / GridItem /
+//! Table / TableItem (tables, grids, rows, cells, and column headers).
 //!
 //! Events are raised only while a client listens (`UiaClientsAreListening`,
 //! checked once per batch): the mount hooks queue the views a batch
@@ -47,6 +48,8 @@
 //! notification for changed labels and texts in live regions
 //! (`accessibilityLiveRegion`; UIA's equivalent of announcements).
 
+mod table;
+mod text_spans;
 mod uia;
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
@@ -71,6 +74,10 @@ pub(crate) struct Applied {
     spec: Option<Box<Spec>>,
     /// The text a text view's name was taken from.
     text: Option<Arc<AttributedText>>,
+    /// Cached split of `text` into inline links and plain stretches.
+    text_spans: Option<Rc<text_spans::Snapshot>>,
+    /// The inline spans last exposed (identity and spoken label).
+    spans: Vec<(text_spans::SpanId, String)>,
     /// The document, its UTF-16 length, and selection an editor's keyboard sink stood for.
     editor: Option<(Arc<str>, u32, (u32, u32))>,
     /// The alert text last resolved for this view (cleared when hidden or empty).
@@ -178,8 +185,16 @@ pub(crate) enum Control {
     List,
     /// `UIA_ListItemControlTypeId`.
     ListItem,
-    /// A group read as "grid" (UIA's data grids need the Grid pattern).
+    /// `UIA_DataGridControlTypeId`.
     Grid,
+    /// `UIA_TableControlTypeId`.
+    Table,
+    /// A data item read as "row".
+    Row,
+    /// `UIA_DataItemControlTypeId` (a table or grid cell).
+    Cell,
+    /// `UIA_HeaderItemControlTypeId`.
+    ColumnHeader,
     /// `UIA_GroupControlTypeId`.
     Group,
     /// `UIA_PaneControlTypeId` (scroll views).
@@ -273,7 +288,7 @@ impl Control {
             Control::RadioGroup => "radio group",
             Control::Switch => "toggle switch",
             Control::Timer => "timer",
-            Control::Grid => "grid",
+            Control::Row => "row",
             Control::Dialog => "dialog",
             Control::AlertDialog => "alert dialog",
             Control::TabPanel => "tab panel",
@@ -367,10 +382,12 @@ pub(crate) fn control_for(a: &Accessibility, kind: ViewKind, pressable: bool) ->
         // A listbox is UIA's list, as browsers map ARIA's `listbox`.
         Role::List | Role::Listbox => Control::List,
         Role::Option => Control::ListItem,
-        Role::Grid | Role::Table => Control::Grid,
-        Role::Row | Role::Cell | Role::ColumnHeader | Role::RowGroup | Role::Group => {
-            Control::Group
-        }
+        Role::Grid => Control::Grid,
+        Role::Table => Control::Table,
+        Role::Row => Control::Row,
+        Role::Cell => Control::Cell,
+        Role::ColumnHeader => Control::ColumnHeader,
+        Role::RowGroup | Role::Group => Control::Group,
         Role::Region => Control::Region,
         Role::Navigation => Control::Navigation,
         Role::Tree => Control::Tree,
@@ -412,6 +429,9 @@ pub(crate) fn part(s: &ViewState) -> Part {
     // is not drawn is not read either.
     if s.concealed || s.style.hidden || a.hidden {
         return Part::Hidden;
+    }
+    if text_spans::separate_text(s) {
+        return Part::Element(Control::Group);
     }
     match control_for(
         a,
@@ -520,6 +540,9 @@ pub(crate) fn parent_element(view: &NshView) -> Option<NshView> {
 /// inside it.
 pub(crate) fn name_of(view: &NshView) -> Option<String> {
     let s = view.try_state()?;
+    if text_spans::separate_text(&s) {
+        return None;
+    }
     if let Some(label) = &s.props.accessibility.label {
         return Some(label.to_string());
     }
@@ -527,12 +550,14 @@ pub(crate) fn name_of(view: &NshView) -> Option<String> {
         // Hidden runs are not read.
         return Some(t.text.visible_text().into_owned());
     }
-    let grouping = match part(&s) {
-        Part::Element(c) => groups(&s, c),
+    let gather = match part(&s) {
+        // Column headers gather fallback text for UIA header-item queries
+        // without folding their children out of the accessibility tree.
+        Part::Element(c) => groups(&s, c) || c == Control::ColumnHeader,
         _ => false,
     };
     drop(s);
-    if !grouping {
+    if !gather {
         return None;
     }
     let mut name = String::new();
@@ -628,12 +653,16 @@ fn spec_of(s: &ViewState) -> Spec {
         Part::Element(c) => Some(c),
         _ => None,
     };
+    let name = if text_spans::separate_text(s) {
+        None
+    } else {
+        a.label
+            .clone()
+            .or_else(|| s.text.as_ref().map(|t| Arc::from(&*t.text.visible_text())))
+    };
     Spec {
         part,
-        name: a
-            .label
-            .clone()
-            .or_else(|| s.text.as_ref().map(|t| Arc::from(&*t.text.visible_text()))),
+        name,
         help: help_of(a, control),
         description: a.description.clone(),
         disabled: a.state.disabled,
@@ -787,11 +816,27 @@ struct BatchEvents {
     live: Vec<(NshView, Option<NshView>, String, bool)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focused {
+    View(NodeId),
+    TextSpan(NodeId, text_spans::SpanId),
+}
+
+/// The currently focused accessibility target (a view or an inline text span).
+pub(crate) enum FocusedItem {
+    View(NshView),
+    TextSpan(NshView, text_spans::SpanId),
+}
+
 thread_local! {
     static PENDING: RefCell<Pending> = RefCell::default();
     /// The element given the accessibility focus (`AccessibilityFocus`,
     /// UIA's `SetFocus`), by `(surface key, window root id)`.
-    static FOCUS: RefCell<FxHashMap<(u64, NodeId), NodeId>> = RefCell::default();
+    static FOCUS: RefCell<FxHashMap<(u64, NodeId), Focused>> = RefCell::default();
+    /// The effective UIA focus node last reported for `(surface key, window
+    /// root id)`, used to emit `UIA_AutomationFocusChangedEventId` when a
+    /// focused element's resolved `accessibilityActiveDescendant` changes.
+    static REPORTED_FOCUS: RefCell<FxHashMap<(u64, NodeId), NodeId>> = RefCell::default();
 }
 
 /// True when an assistive technology listens to UIA events.
@@ -829,6 +874,7 @@ pub(crate) fn prepare(batch: &MountBatch) {
             p.dirty.clear();
             p.said.clear();
             p.gone.clear();
+            REPORTED_FOCUS.with_borrow_mut(FxHashMap::clear);
         }
     });
 }
@@ -945,6 +991,9 @@ pub(crate) fn batch_applied(surface: &Rc<Surface>) {
     if events.structure {
         uia::structure_changed(surface);
     }
+    for view in collect_active_descendant_focus_changes(surface) {
+        uia::focus_changed(surface, &view);
+    }
 }
 
 /// Compares what `view` exposes with what it exposed last, raises immediate
@@ -983,6 +1032,12 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
         let mut text = None;
         if let Some(drawn) = &s.text {
             let old = s.access.text.replace(drawn.text.clone());
+            if old
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, &drawn.text))
+            {
+                s.access.text_spans = None;
+            }
             match old {
                 Some(old) => {
                     if !Arc::ptr_eq(&old, &drawn.text)
@@ -1001,11 +1056,57 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
                 }
             }
         }
-        if s.access.spec.as_deref() == Some(&spec) && !text_changed && !text_appeared {
+        let spec_changed = s.access.spec.as_deref() != Some(&spec);
+        if spec_changed {
+            s.access.text_spans = None;
+        }
+        let now_spans = if text_spans::has_spans(s)
+            && let Some(drawn) = &s.text
+        {
+            text_spans::build_parts(&drawn.text, text_spans::separate_text(s))
+                .into_iter()
+                .map(|part| (part.id, part.label))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let span_structure_changed = s.access.spans.len() != now_spans.len()
+            || s.access
+                .spans
+                .iter()
+                .zip(&now_spans)
+                .any(|((old_id, _), (new_id, _))| old_id != new_id);
+        let span_name_changes = if !span_structure_changed {
+            s.access
+                .spans
+                .iter()
+                .zip(&now_spans)
+                .filter(|((_, old_label), (_, new_label))| old_label != new_label)
+                .map(|((id, old_label), (_, new_label))| {
+                    (*id, old_label.clone(), new_label.clone())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let spans_changed = span_structure_changed || !span_name_changes.is_empty();
+        s.access.spans = now_spans;
+        if !spec_changed && !text_changed && !text_appeared && !spans_changed {
             (editor, None)
         } else {
             let old = s.access.spec.replace(Box::new(spec.clone()));
-            (editor, Some((spec, old, text_changed, text_appeared, text)))
+            (
+                editor,
+                Some((
+                    spec,
+                    old,
+                    text_changed,
+                    text_appeared,
+                    text,
+                    span_structure_changed,
+                    span_name_changes,
+                )),
+            )
         }
     };
     // An editor's document or selection moved: the sink's Text pattern
@@ -1020,7 +1121,16 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
             uia::field_selection_changed(surface, view);
         }
     }
-    let Some((spec, old, text_changed, text_appeared, text)) = rest else {
+    let Some((
+        spec,
+        old,
+        text_changed,
+        text_appeared,
+        text,
+        span_structure_changed,
+        span_name_changes,
+    )) = rest
+    else {
         return;
     };
     let Some(old) = old else {
@@ -1034,17 +1144,29 @@ fn update(surface: Option<&Rc<Surface>>, view: &NshView, out: &mut BatchEvents) 
         return;
     };
     let Ok(element) = exposed(view) else {
-        out.structure |= old.part != spec.part;
+        out.structure |= old.part != spec.part || span_structure_changed;
         return;
     };
-    out.structure |= old.part != spec.part;
+    out.structure |= old.part != spec.part || span_structure_changed;
     if let Some(surface) = surface {
         match element {
             Some(e) if e == *view => {
-                uia::changed(surface, view, &exposed_of(&old), &exposed_of(&spec))
+                uia::changed(surface, view, &exposed_of(&old), &exposed_of(&spec));
+                if !span_structure_changed {
+                    for (span_id, old_name, new_name) in span_name_changes {
+                        uia::span_name_changed(surface, view, span_id, &old_name, &new_name);
+                    }
+                }
+                if (old.name != spec.name || text_changed)
+                    && let Some(parent) = parent_element(view)
+                    && part_of(&parent) == Part::Element(Control::ColumnHeader)
+                    && parent.try_state().is_some_and(|ps| !has_own_name(&ps))
+                {
+                    uia::name_changed(surface, &parent);
+                }
             }
             // Folded into an element: its name follows this one's text.
-            Some(e) if old.name != spec.name => uia::name_changed(surface, &e),
+            Some(e) if old.name != spec.name || text_changed => uia::name_changed(surface, &e),
             _ => {}
         }
     }
@@ -1187,6 +1309,109 @@ pub(crate) fn field_selection_changed(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
+fn record_reported_focus(surface: &Surface, window: NodeId, id: NodeId) {
+    REPORTED_FOCUS.with_borrow_mut(|r| {
+        r.insert((surface.key(), window), id);
+    });
+}
+
+fn keyboard_focus_owner_in(surface: &Surface, window: NodeId) -> Option<NshView> {
+    crate::text_input::focused_in(surface, window)
+        .or_else(|| crate::keyboard::focused_in(surface, window))
+}
+
+/// The element or inline text span holding the accessibility focus in
+/// `window`, before any `accessibilityActiveDescendant` redirect.
+fn focus_owner_in(surface: &Surface, window: NodeId) -> Option<FocusedItem> {
+    // A field or a focusable custom view with the keyboard focus is the
+    // focused element, in its own window.
+    if let Some(owner) = keyboard_focus_owner_in(surface, window) {
+        return Some(FocusedItem::View(owner));
+    }
+    let target = FOCUS.with_borrow(|f| f.get(&(surface.key(), window)).copied())?;
+    let (Focused::View(id) | Focused::TextSpan(id, _)) = target;
+    let view = surface.try_view(id)?;
+    let element = match exposed(&view) {
+        Ok(Some(e)) => e,
+        _ => return None,
+    };
+    if crate::app_window::window_of(surface, &element) != window {
+        return None;
+    }
+    match target {
+        Focused::View(_) => Some(FocusedItem::View(element)),
+        Focused::TextSpan(_, span) => (element == view
+            && text_spans::resolve(&view, span).is_some())
+        .then_some(FocusedItem::TextSpan(view, span)),
+    }
+}
+
+/// The exposed active descendant named by `view`, when valid and visible in
+/// `view`'s window outside any covering modal or system dialog.
+pub(crate) fn active_descendant(surface: &Surface, view: &NshView) -> Option<NshView> {
+    let id = view.try_state()?.props.accessibility.active_descendant?;
+    if id == view.id() {
+        return None;
+    }
+    let target = surface.try_view(id)?;
+    let element = match exposed(&target) {
+        Ok(Some(e)) => e,
+        _ => return None,
+    };
+    if element == *view {
+        return None;
+    }
+    let window = crate::app_window::window_of(surface, view);
+    if crate::app_window::window_of(surface, &element) != window {
+        return None;
+    }
+    if crate::system::dialog_shown_in(surface, window) {
+        return None;
+    }
+    if uia::is_behind_modal(surface, &element) {
+        return None;
+    }
+    Some(element)
+}
+
+/// The element UIA treats as focused for `owner`: its valid active
+/// descendant when present, else `owner` itself.
+pub(crate) fn effective_focus(surface: &Surface, owner: &NshView) -> NshView {
+    active_descendant(surface, owner).unwrap_or_else(|| owner.clone())
+}
+
+/// Returns focused elements whose resolved active-descendant target changed
+/// in this batch and updates `REPORTED_FOCUS`.
+fn collect_active_descendant_focus_changes(surface: &Surface) -> Vec<NshView> {
+    let mut out = Vec::new();
+    for window in std::iter::once(ROOT_ID).chain(crate::app_window::ids(surface)) {
+        if crate::system::dialog_shown_in(surface, window)
+            || crate::keyboard::is_activation_deferred(surface, window)
+            || uia::is_prompt_focused(surface, window)
+        {
+            continue;
+        }
+        // An inline text span has no active descendant.
+        let Some(FocusedItem::View(owner)) = focus_owner_in(surface, window) else {
+            REPORTED_FOCUS.with_borrow_mut(|r| {
+                r.remove(&(surface.key(), window));
+            });
+            continue;
+        };
+        let now = effective_focus(surface, &owner);
+        let now_id = now.id();
+        let prev = REPORTED_FOCUS.with_borrow_mut(|r| r.insert((surface.key(), window), now_id));
+        let should_notify = match prev {
+            Some(prev_id) => prev_id != now_id,
+            None => now_id != owner.id(),
+        };
+        if should_notify {
+            out.push(now);
+        }
+    }
+    out
+}
+
 /// `AccessibilityFocus`: the view gets the accessibility focus.
 pub(crate) fn focus(surface: &Rc<Surface>, view: &NshView) {
     let element = match exposed(view) {
@@ -1195,9 +1420,28 @@ pub(crate) fn focus(surface: &Rc<Surface>, view: &NshView) {
     };
     let id = element.id();
     let window = crate::app_window::window_of(surface, &element);
-    FOCUS.with_borrow_mut(|f| f.insert((surface.key(), window), id));
+    FOCUS.with_borrow_mut(|f| f.insert((surface.key(), window), Focused::View(id)));
     if clients_listening() {
-        uia::focus_changed(surface, &element);
+        let target = effective_focus(surface, &element);
+        record_reported_focus(surface, window, target.id());
+        uia::focus_changed(surface, &target);
+    }
+}
+
+/// Gives UI Automation's accessibility focus to inline `span` inside `view`.
+pub(crate) fn focus_span(surface: &Rc<Surface>, view: &NshView, span: text_spans::SpanId) {
+    let Ok(Some(element)) = exposed(view) else {
+        return;
+    };
+    if element != *view || text_spans::resolve(view, span).is_none() {
+        return;
+    }
+    let window = crate::app_window::window_of(surface, view);
+    FOCUS
+        .with_borrow_mut(|f| f.insert((surface.key(), window), Focused::TextSpan(view.id(), span)));
+    REPORTED_FOCUS.with_borrow_mut(|r| r.remove(&(surface.key(), window)));
+    if clients_listening() {
+        uia::span_focus_changed(surface, view, span);
     }
 }
 
@@ -1205,6 +1449,7 @@ pub(crate) fn focus(surface: &Rc<Surface>, view: &NshView) {
 /// raising a UIA focus event (used when restoring focus in an inactive window).
 pub(crate) fn clear_focus(surface: &Surface, window: NodeId) {
     FOCUS.with_borrow_mut(|f| f.remove(&(surface.key(), window)));
+    REPORTED_FOCUS.with_borrow_mut(|r| r.remove(&(surface.key(), window)));
 }
 
 /// The keyboard focus moved to `view` (a text field or custom control): tells
@@ -1215,54 +1460,59 @@ pub(crate) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
     if clients_listening()
         && let Ok(Some(element)) = exposed(view)
     {
-        uia::focus_changed(surface, &element);
+        let target = effective_focus(surface, &element);
+        record_reported_focus(surface, window, target.id());
+        uia::focus_changed(surface, &target);
+    } else {
+        REPORTED_FOCUS.with_borrow_mut(|r| r.remove(&(surface.key(), window)));
     }
 }
 
-/// The element with the accessibility focus in `window` (`ROOT_ID` for the
-/// main window, or an app window's root id).
-pub(crate) fn focused_in(surface: &Surface, window: NodeId) -> Option<NshView> {
-    if let Some(field) = crate::text_input::focused_in(surface, window) {
-        return Some(field);
-    }
-    // A focusable custom view with the keyboard focus is the focused
-    // element too, in its own window.
-    if let Some(view) = crate::keyboard::focused_in(surface, window) {
-        return Some(view);
-    }
-    let id = FOCUS.with_borrow(|f| f.get(&(surface.key(), window)).copied())?;
-    let view = surface.view(id)?;
-    let element = match exposed(&view) {
-        Ok(Some(e)) => e,
-        _ => return None,
-    };
-    (crate::app_window::window_of(surface, &element) == window).then_some(element)
+/// The element with keyboard focus in `window`, redirected to its valid
+/// `accessibilityActiveDescendant`.
+pub(crate) fn keyboard_focused_in(surface: &Surface, window: NodeId) -> Option<NshView> {
+    let owner = keyboard_focus_owner_in(surface, window)?;
+    Some(effective_focus(surface, &owner))
+}
+
+/// The element or inline text span with the accessibility focus in `window`
+/// (`ROOT_ID` for the main window, or an app window's root id), an element
+/// redirected to its valid `accessibilityActiveDescendant`.
+pub(crate) fn focused_item_in(surface: &Surface, window: NodeId) -> Option<FocusedItem> {
+    Some(match focus_owner_in(surface, window)? {
+        FocusedItem::View(owner) => FocusedItem::View(effective_focus(surface, &owner)),
+        span => span,
+    })
 }
 
 /// The element with the accessibility focus (the input window's first, else
 /// any window's).
 #[cfg(feature = "dev")]
 pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
-    if let Some(view) = focused_in(surface, surface.input_root().id()) {
-        return Some(view);
+    if let Some(item) = focused_item_in(surface, surface.input_root().id()) {
+        return Some(match item {
+            FocusedItem::View(view) | FocusedItem::TextSpan(view, _) => view,
+        });
     }
     if let Some(field) = crate::text_input::focused(surface) {
-        return Some(field);
+        return Some(effective_focus(surface, &field));
     }
     if let Some(view) = crate::keyboard::focused_any(surface) {
-        return Some(view);
+        return Some(effective_focus(surface, &view));
     }
     let ids: Vec<NodeId> = FOCUS.with_borrow(|f| {
         f.iter()
             .filter(|((k, _), _)| *k == surface.key())
-            .map(|(_, &id)| id)
+            .map(|(_, target)| match *target {
+                Focused::View(id) | Focused::TextSpan(id, _) => id,
+            })
             .collect()
     });
     for id in ids {
         if let Some(view) = surface.view(id)
             && let Ok(Some(element)) = exposed(&view)
         {
-            return Some(element);
+            return Some(effective_focus(surface, &element));
         }
     }
     None
@@ -1318,8 +1568,14 @@ pub(crate) fn system_dialog_closed(surface: &Rc<Surface>, window: NodeId) {
     uia::structure_changed(surface);
     if let Some(next) = crate::system::active_dialog(surface, window) {
         uia::system_dialog_focus_changed(surface, next.serial, next.focus);
-    } else if let Some(view) = focused_in(surface, window) {
-        uia::focus_changed(surface, &view);
+    } else if let Some(item) = focused_item_in(surface, window) {
+        match item {
+            FocusedItem::View(view) => {
+                record_reported_focus(surface, window, view.id());
+                uia::focus_changed(surface, &view);
+            }
+            FocusedItem::TextSpan(view, span) => uia::span_focus_changed(surface, &view, span),
+        }
     }
 }
 
@@ -1366,6 +1622,8 @@ pub(crate) fn dev_prompt_focus(surface: &Rc<Surface>, focused: bool) {
     if focused {
         uia::prompt_focused(surface);
     } else if let Some(view) = focused_view(surface) {
+        let window = crate::app_window::window_of(surface, &view);
+        record_reported_focus(surface, window, view.id());
         uia::focus_changed(surface, &view);
     }
 }
@@ -1380,6 +1638,37 @@ fn focused_view(surface: &Surface) -> Option<NshView> {
 /// declares one, else a press. False when it has neither.
 pub(crate) fn activate(surface: &Surface, view: &NshView) -> bool {
     action_or_press(surface, view, "activate", true)
+}
+
+/// Activates an inline link span inside `view` as a tap would, emitting
+/// `onPressDown`, `onPressUp`, and `onPress` on `node` when subscribed.
+pub(crate) fn activate_span(surface: &Surface, view: &NshView, node: NodeId) -> bool {
+    let events = {
+        let Some(s) = view.try_state() else {
+            return false;
+        };
+        if s.props.accessibility.state.disabled {
+            return false;
+        }
+        let Some(drawn) = &s.text else {
+            return false;
+        };
+        let Some(link) = drawn
+            .text
+            .links
+            .iter()
+            .find(|link| link.node == node && link.events.contains(EventKind::Press))
+        else {
+            return false;
+        };
+        link.events
+    };
+    for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
+        if events.contains(kind) {
+            surface.event(node, kind, nsh_core::EventPayload::None);
+        }
+    }
+    true
 }
 
 /// Carries out the owning window's caption control action for a
@@ -1690,6 +1979,55 @@ mod tests {
 
     fn find(all: &[NshView], id: NodeId) -> NshView {
         all.iter().find(|v| v.id() == id).unwrap().clone()
+    }
+
+    #[test]
+    fn table_and_grid_roles_and_header_names() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+
+        for (role, control) in [
+            (Role::Table, Control::Table),
+            (Role::Grid, Control::Grid),
+            (Role::Row, Control::Row),
+            (Role::Cell, Control::Cell),
+            (Role::ColumnHeader, Control::ColumnHeader),
+            (Role::RowGroup, Control::Group),
+        ] {
+            assert_eq!(
+                control_for(&with_role(role), ViewKind::View, false),
+                Some(control),
+                "{role:?}"
+            );
+            // Declared table roles win over press handlers.
+            assert_eq!(
+                control_for(&with_role(role), ViewKind::View, true),
+                Some(control),
+                "{role:?} pressable"
+            );
+        }
+        assert_eq!(Control::Row.localized(), Some("row"));
+        assert_eq!(Control::Grid.localized(), None);
+        assert_eq!(Control::Table.localized(), None);
+        assert_eq!(Control::ColumnHeader.localized(), None);
+
+        // An unlabelled column header gathers its text name while keeping
+        // the child text reachable; an unlabelled cell leaves its name empty.
+        let header = view(2, ViewKind::View, with_role(Role::ColumnHeader));
+        let header_text = text(4, "Price");
+        header.insert_before(&root, None);
+        header_text.insert_before(&header, None);
+        assert_eq!(name_of(&header).as_deref(), Some("Price"));
+        assert_eq!(ids(&element_children(&header, false)), [4]);
+        assert_eq!(exposed(&header_text), Ok(Some(header_text.clone())));
+
+        let cell = view(6, ViewKind::View, with_role(Role::Cell));
+        let cell_text = text(8, "42");
+        cell.insert_before(&root, None);
+        cell_text.insert_before(&cell, None);
+        assert_eq!(name_of(&cell), None);
+        assert_eq!(ids(&element_children(&cell, false)), [8]);
+        assert_eq!(exposed(&cell_text), Ok(Some(cell_text)));
     }
 
     #[test]
@@ -2405,5 +2743,179 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.range, Some((0.0, 100.0, 50.0)));
         assert_eq!(b.range, Some((10.0, 200.0, 50.0)));
+    }
+
+    fn set_linked_text(v: &NshView, s: &str, links: Vec<nsh_core::TextLink>) {
+        let mut attr = AttributedText::default();
+        attr.push(s, nsh_core::ResolvedTextStyle::default());
+        attr.links = links;
+        crate::text::set(
+            v,
+            &Arc::new(attr),
+            &nsh_core::TextLayout(Arc::new(())),
+            Default::default(),
+        );
+    }
+
+    fn press_link(start: u32, end: u32, node: NodeId) -> nsh_core::TextLink {
+        let mut events = EventMask::default();
+        events.set(EventKind::Press, true);
+        nsh_core::TextLink {
+            start,
+            end,
+            node,
+            events,
+            focus_stop: true,
+        }
+    }
+
+    #[test]
+    fn inline_links_rules_for_body_heading_labelled_pressable_button_and_alert() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+
+        // Unlabelled plain body text becomes a nameless Group.
+        let body = view(2, ViewKind::Text, Accessibility::default());
+        set_linked_text(&body, "See docs now", vec![press_link(4, 8, 10)]);
+        assert_eq!(part(&body.state()), Part::Element(Control::Group));
+        assert_eq!(name_of(&body), None);
+        assert!(text_spans::separate_text(&body.state()));
+        assert!(text_spans::has_spans(&body.state()));
+
+        // Heading keeps its role and full text name, exposing only links.
+        let heading = view(4, ViewKind::Text, with_role(Role::Header));
+        set_linked_text(&heading, "Heading Guide", vec![press_link(8, 13, 11)]);
+        assert_eq!(part(&heading.state()), Part::Element(Control::Heading));
+        assert_eq!(name_of(&heading).as_deref(), Some("Heading Guide"));
+        assert!(!text_spans::separate_text(&heading.state()));
+        assert!(text_spans::has_spans(&heading.state()));
+
+        // App-labelled text keeps its label and Text role, exposing only links.
+        let labelled_text = view(6, ViewKind::Text, labelled("Summary"));
+        set_linked_text(&labelled_text, "Shown Guide", vec![press_link(6, 11, 12)]);
+        assert_eq!(part(&labelled_text.state()), Part::Element(Control::Text));
+        assert_eq!(name_of(&labelled_text).as_deref(), Some("Summary"));
+        assert!(!text_spans::separate_text(&labelled_text.state()));
+        assert!(text_spans::has_spans(&labelled_text.state()));
+
+        // Pressable text view stays one element without child spans.
+        let press_text = pressable(8, Accessibility::default());
+        press_text.state_mut().kind = ViewKind::Text;
+        set_linked_text(&press_text, "Open Guide", vec![press_link(5, 10, 13)]);
+        assert_eq!(part(&press_text.state()), Part::Element(Control::Text));
+        assert_eq!(name_of(&press_text).as_deref(), Some("Open Guide"));
+        assert!(!text_spans::separate_text(&press_text.state()));
+        assert!(!text_spans::has_spans(&press_text.state()));
+
+        // accessible={true} groups the text and disables child spans.
+        let grouped = view(
+            10,
+            ViewKind::Text,
+            Accessibility {
+                accessible: Some(true),
+                ..Default::default()
+            },
+        );
+        set_linked_text(&grouped, "Read Guide", vec![press_link(5, 10, 14)]);
+        assert_eq!(part(&grouped.state()), Part::Element(Control::Text));
+        assert_eq!(name_of(&grouped).as_deref(), Some("Read Guide"));
+        assert!(!text_spans::has_spans(&grouped.state()));
+
+        // Inside a Button, a linked Text folds into the button's name.
+        let button = pressable(12, Accessibility::default());
+        let btn_text = view(14, ViewKind::Text, Accessibility::default());
+        set_linked_text(&btn_text, "See docs", vec![press_link(4, 8, 15)]);
+        button.insert_before(&root, None);
+        btn_text.insert_before(&button, None);
+        assert_eq!(name_of(&button).as_deref(), Some("See docs"));
+        assert!(element_children(&button, false).is_empty());
+
+        // An unlabelled column header is named by its linked Text, which stays
+        // an element with its links.
+        let header = view(20, ViewKind::View, with_role(Role::ColumnHeader));
+        let header_text = view(22, ViewKind::Text, Accessibility::default());
+        set_linked_text(&header_text, "Price help", vec![press_link(6, 10, 17)]);
+        header.insert_before(&root, None);
+        header_text.insert_before(&header, None);
+        assert_eq!(name_of(&header).as_deref(), Some("Price help"));
+        assert_eq!(ids(&element_children(&header, false)), [22]);
+        assert_eq!(part(&header_text.state()), Part::Element(Control::Group));
+
+        // Inside an unlabelled Alert, a linked Text still announces whole text.
+        let alert = view(16, ViewKind::View, with_role(Role::Alert));
+        let alert_msg = view(18, ViewKind::Text, Accessibility::default());
+        set_linked_text(
+            &alert_msg,
+            "Upload failed: Retry",
+            vec![press_link(15, 20, 19)],
+        );
+        alert.insert_before(&root, None);
+        alert_msg.insert_before(&alert, None);
+        let (alerts, _) = run_batch(&[alert.clone(), alert_msg.clone()], &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert.clone(), "Upload failed: Retry".to_owned(), true)]
+        );
+        set_linked_text(
+            &alert_msg,
+            "Upload failed: Retry now",
+            vec![press_link(15, 24, 19)],
+        );
+        let (alerts, _) = run_batch(std::slice::from_ref(&alert_msg), &[], &[]);
+        assert_eq!(
+            alerts,
+            vec![(alert, "Upload failed: Retry now".to_owned(), true)]
+        );
+    }
+
+    #[test]
+    fn inline_link_updates_distinguish_structure_and_in_place_label_changes() {
+        let root = view(0, ViewKind::View, Accessibility::default());
+        root.set_invalidate(Rc::new(|_| {}));
+
+        let body = view(2, ViewKind::Text, Accessibility::default());
+        body.insert_before(&root, None);
+        set_linked_text(&body, "Read Guide", vec![]);
+        let mut events = BatchEvents::default();
+        update(None, &body, &mut events);
+        assert!(!events.structure);
+
+        // Adding a link with identical visible text triggers a structure update.
+        set_linked_text(&body, "Read Guide", vec![press_link(5, 10, 20)]);
+        let mut events = BatchEvents::default();
+        update(None, &body, &mut events);
+        assert!(events.structure);
+
+        // Renaming a link while keeping the same SpanId avoids a structure update.
+        set_linked_text(&body, "Read Docs", vec![press_link(5, 9, 20)]);
+        let mut events = BatchEvents::default();
+        update(None, &body, &mut events);
+        assert!(!events.structure);
+        assert_eq!(
+            body.state().access.spans,
+            vec![
+                (
+                    text_spans::SpanId {
+                        node: None,
+                        ordinal: 0,
+                    },
+                    "Read ".to_owned()
+                ),
+                (
+                    text_spans::SpanId {
+                        node: Some(20),
+                        ordinal: 0,
+                    },
+                    "Docs".to_owned()
+                ),
+            ]
+        );
+
+        // Removing the link triggers a structure update again.
+        set_linked_text(&body, "Read Docs", vec![]);
+        let mut events = BatchEvents::default();
+        update(None, &body, &mut events);
+        assert!(events.structure);
+        assert!(body.state().access.spans.is_empty());
     }
 }

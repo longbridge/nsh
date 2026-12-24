@@ -40,9 +40,23 @@ use crate::target::EventTarget;
 struct NshScrollViewIvars {
     /// Outer scroll mask currently owned by [`crate::visual::Visual`].
     mask: RefCell<Option<Weak<CALayer>>>,
+    /// Viewport-fixed decoration overlays and backdrop layer, if any
+    /// ([`set_viewport_layers`]).
+    fixed_layers: RefCell<Option<FixedLayers>>,
     /// Its fading edges (`fadingEdgeLength`), while it has any
     /// ([`set_fade`]).
     fade: RefCell<Option<Fade>>,
+}
+
+/// The layers a scroll view keeps at its viewport (`front` and `back`
+/// overlays, and a backdrop effect view's layer) and whether each mirrors a
+/// `bounds.origin` animation.
+#[derive(Default)]
+struct FixedLayers {
+    front: Option<Weak<CALayer>>,
+    back: Option<Weak<CALayer>>,
+    backdrop: Option<Weak<CALayer>>,
+    mirrored: [bool; 3],
 }
 
 /// A scroll view's fading edges: a gradient masking the view that holds
@@ -118,6 +132,7 @@ define_class!(
             // SAFETY: calling UIScrollView's implementation.
             let _: () = unsafe { msg_send![super(self), setBounds: bounds] };
             self.sync_mask();
+            self.sync_viewport_layers();
             self.sync_fade();
         }
 
@@ -159,6 +174,45 @@ impl NshScrollView {
         }
         crate::decor::quiet(|| mask.setPosition(self.bounds().origin));
         self.follow_origin(&mask);
+    }
+
+    /// Keeps the fixed decoration layers (and a backdrop effect layer) at
+    /// the viewport, like the mask. Nothing is clipped to the overlays.
+    fn sync_viewport_layers(&self) {
+        let mut slot = match self.ivars().fixed_layers.try_borrow_mut() {
+            Ok(slot) => slot,
+            Err(_) => return,
+        };
+        let Some(fixed) = slot.as_mut() else { return };
+        let layers = [
+            fixed.front.as_ref().and_then(Weak::load),
+            fixed.back.as_ref().and_then(Weak::load),
+            fixed.backdrop.as_ref().and_then(Weak::load),
+        ];
+        if layers.iter().all(Option::is_none) {
+            return;
+        }
+        let origin = self.bounds().origin;
+        // SAFETY: plain Core Animation getter on the view's layer.
+        let animating =
+            unsafe { self.layer().animationForKey(ns_string!("bounds.origin")) }.is_some();
+        for (i, l) in layers.iter().enumerate() {
+            let Some(l) = l else { continue };
+            // Overlays anchor at (0, 0); a view's layer anchors at (0.5, 0.5).
+            let target = if i == 2 {
+                let size = l.bounds().size;
+                CGPoint::new(origin.x + size.width / 2.0, origin.y + size.height / 2.0)
+            } else {
+                origin
+            };
+            if l.position() != target {
+                crate::decor::quiet(|| l.setPosition(target));
+            }
+            if fixed.mirrored[i] || animating {
+                self.follow_origin(l);
+            }
+            fixed.mirrored[i] = animating;
+        }
     }
 
     /// Mirrors a running `bounds.origin` animation (UIKit's keyboard
@@ -493,6 +547,29 @@ pub(crate) fn set_scroll_mask(view: &UIView, mask: Option<&CALayer>) {
         if mask.is_some() {
             scroll.sync_mask();
         }
+    }
+}
+
+/// Keeps the given decoration overlays and backdrop layer of a scroll view at
+/// its viewport while the content scrolls; all `None` lets go of them.
+pub(crate) fn set_viewport_layers(
+    view: &UIView,
+    front: Option<&CALayer>,
+    back: Option<&CALayer>,
+    backdrop: Option<&CALayer>,
+) {
+    if let Some(scroll) = view.downcast_ref::<NshScrollView>() {
+        if front.is_none() && back.is_none() && backdrop.is_none() {
+            scroll.ivars().fixed_layers.replace(None);
+        } else {
+            scroll.ivars().fixed_layers.replace(Some(FixedLayers {
+                front: front.map(Weak::new),
+                back: back.map(Weak::new),
+                backdrop: backdrop.map(Weak::new),
+                mirrored: [true; 3],
+            }));
+        }
+        scroll.sync_viewport_layers();
     }
 }
 
@@ -1457,9 +1534,10 @@ impl NshView {
         self.ivars().props.borrow().selectable_view
     }
 
-    /// The app's items of the view's selection menu (`selectionMenu`).
-    pub(crate) fn selection_menu(&self) -> std::sync::Arc<[nsh_core::desktop::MenuItem]> {
-        self.ivars().props.borrow().selection_menu.clone()
+    /// The app's menu replacing the view's selection menu (`contextMenu`):
+    /// `None` keeps the system's own.
+    pub(crate) fn context_menu(&self) -> Option<std::sync::Arc<[nsh_core::desktop::MenuItem]>> {
+        self.ivars().props.borrow().context_menu.clone()
     }
 
     /// The view is a text that continues the one before it

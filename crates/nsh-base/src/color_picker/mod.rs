@@ -1327,9 +1327,10 @@ pub fn ColorEyeDropper(
                 let Some(color) = color else {
                     return;
                 };
-                if let Some(picker) = picker
-                    && !untracked(|| picker.disabled())
-                {
+                if untracked(disabled) {
+                    return;
+                }
+                if let Some(picker) = picker {
                     picker.set(picker.now().follow(color));
                     picker.end();
                 }

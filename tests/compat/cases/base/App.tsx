@@ -68,6 +68,7 @@ import BaseRichEditorDetails from "./base-rich-editor-details";
 import BaseRichEditorKit from "./base-rich-editor-kit";
 import BaseRichEditorPasteHooks from "./base-rich-editor-paste-hooks";
 import BaseRichEditorReadonlyInput from "./base-rich-editor-readonly-input";
+import BaseRichEditorDecorationView from "./base-rich-editor-decoration-view";
 import BaseRichEditorNodeView from "./base-rich-editor-node-view";
 import BaseRichEditorSession from "./base-rich-editor-session";
 import BaseRichEditorTables from "./base-rich-editor-tables";
@@ -121,7 +122,9 @@ import BaseTokenLineHeights from "./base-token-line-heights";
 import BaseTransitionShader from "./base-transition-shader";
 import BaseFieldDescribedBy from "./base-field-described-by";
 import BaseMenuPresentation from "./base-menu-presentation";
+import BaseMenuHeader from "./base-menu-header";
 import BaseDropdownPresentation from "./base-dropdown-presentation";
+import BaseDropdownHeader from "./base-dropdown-header";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-status-bar": BaseStatusBar,
@@ -185,6 +188,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-rich-editor-kit": BaseRichEditorKit,
   "base-rich-editor-paste-hooks": BaseRichEditorPasteHooks,
   "base-rich-editor-readonly-input": BaseRichEditorReadonlyInput,
+  "base-rich-editor-decoration-view": BaseRichEditorDecorationView,
   "base-rich-editor-node-view": BaseRichEditorNodeView,
   "base-rich-editor-session": BaseRichEditorSession,
   "base-rich-editor-view": BaseRichEditorView,
@@ -241,7 +245,9 @@ const cases: Record<string, () => JSX.Element> = {
   "base-transition-shader": BaseTransitionShader,
   "base-field-described-by": BaseFieldDescribedBy,
   "base-menu-presentation": BaseMenuPresentation,
+  "base-menu-header": BaseMenuHeader,
   "base-dropdown-presentation": BaseDropdownPresentation,
+  "base-dropdown-header": BaseDropdownHeader,
 };
 const shown = signal("");
 

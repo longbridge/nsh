@@ -100,7 +100,8 @@
   secondary consumers (filters, canvas, menu icons) materialize a `CGImage` on demand;
   a blur and the view's color matrix are baked into a variant (an entry of its own in the same budget, keyed by the decoded entry
   and the look) on a GCD queue; a view starts once its decoration sees a size and loads a larger bucket when it
-  grows; it downloads through `UrlSession` (the shared `NSURLSession`, a task delegate per download handing the
+  grows or its window moves to a denser screen;
+  it downloads through `UrlSession` (the shared `NSURLSession`, a task delegate per download handing the
   response and data to the loader thread, which cancels the task when its ticket is dropped, past `TIMEOUT` or past
   `MAX_BYTES`; every redirect checked by `loader::redirect`, at most `MAX_REDIRECTS`). GPUI (`nsh-platform-gpui` `image.rs`): the decoded `RenderImage` and, on the main thread, its picture
   (`PICTURES`, dropped when the entry is evicted, so its textures leave the atlases once no view shows them); the
@@ -123,7 +124,10 @@
   the image and the `objectPosition` style (`ObjectPosition`, CSS's `object-position`, parsed by
   `css::object_position`; `object-top`, ... set it) places it, both computed by one function, `ResizeMode::fit`
   (`Center` keeps the natural size, CSS's `none`, and `ScaleDown` shrinks what is larger than the box, CSS's
-  `scale-down`, on every platform). iOS and Android decode a `Center` image at its own size, not its view's. The
+  `scale-down`, on every platform). Natural size here is in points: the source's declared `ImageSource::size`,
+  an SVG's intrinsic points, or a bitmap's source pixels over its file-name density (`@2x` is half), not the
+  decoded raster's pixels over the screen scale (iOS `DecodedImage::natural_points`, macOS `image::natural`).
+  iOS and Android decode a `Center` image at its own size, not its view's. The
   position is the image's, not the view's: it travels in `ImageOptions::position` with `MountItem::Image`, and a change
   sends that item again, not a `ViewStyle`. So does `imageRendering` (`ImageRendering`, `ImageOptions::rendering`:
   `pixelated` magnifies with nearest-neighbor sampling: Core Animation's `kCAFilterNearest`, Direct2D's
@@ -132,6 +136,9 @@
   layer, framed at the fitted rectangle (the tint and its mask inside it); Android translates its draw matrix by the
   position; Windows, Linux and GPUI draw at the fitted rectangle; the web sets CSS's `object-position` on the `<img>`
   (and the tint mask's position).
+- **Natural size on Android** (`ImageFit.naturalPoints`), for `none` and `scale-down`: in points, the size the source declares
+  (`ImageSource::size`), an SVG's own, or the source's pixels before it was decoded smaller over the density in its file name; never
+  over the screen's. The image and its placeholder each carry their own (`Mounter`'s `IMAGE`).
 - **Disk cache** (`nsh_core::image::DiskCache`, `image/cache.rs`): the encoded bytes of every `http(s)://` image (views,
   canvases, `getSize` / `prefetch`) are kept on disk on every native backend, so an app reopened shows what it showed
   without a download, and offline. One implementation in the core; each loader keeps its own networking and routes a
@@ -243,9 +250,13 @@
   orientation, and re-encoded with `BitmapFactory` (power-of-two sampling), an orientation `Matrix` and
   `Bitmap.compress`; `Native.picked` hands them over. Web: an `<input type=file>` (`cancel` answers empty), scaled
   with `createImageBitmap` (`imageOrientation: "from-image"`) and an `OffscreenCanvas`; `nsh_picked_file` /
-  `nsh_picked` hand the bytes over. Windows (`IFileOpenDialog` on a thread of its own), Linux (`gtk::FileDialog`) and
-  GPUI (`prompt_for_paths`) read the files as they are (`nsh_core::picker::read_files`), offering only the formats
-  `dialog_extensions` lists for the request (with `Compatible`: the four that stay as they are); they scale nothing.
+  `nsh_picked` hand the bytes over. Windows: `IFileOpenDialog` on a thread of its own, and WIC preparation through
+  `nsh_core::picker::prepare_image` (`picker.rs`: EXIF orientation with rotated sources cached before flipping,
+  scaling with `IWICBitmapScaler` before rotation, PNG and `ImageQuality` JPEG encoding, alpha composited over white
+  for JPEG, preserving RGB ICC color profiles, with an `image`-crate fallback for GIF logical canvases and WebP when
+  no WIC codec is installed). Linux (`gtk::FileDialog`) and GPUI (`prompt_for_paths`)
+  read the files as they are (`nsh_core::picker::read_files`), offering only the formats `dialog_extensions` lists for
+  the request (with `Compatible`: the four that stay as they are); they scale nothing.
   Every backend answers once with the root `Pick` event, `EventPayload::Picked { id, files }`, the bytes in
   `ImageData` (no base64 anywhere); the core cuts the list to the limit and fills in sizes, types and file extensions
   from the bytes (`PickedFile::fill_in`, `imagesize`), and `nsh-js` makes each a `File` over a `Blob` sharing those

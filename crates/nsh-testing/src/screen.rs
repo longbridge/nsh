@@ -192,6 +192,12 @@ pub struct Screen {
     closed: HashSet<NodeId>,
     /// Modals presented since the last call (`onShow`).
     presented: Vec<NodeId>,
+    /// The modals in the tree, the last one presented on top
+    /// ([`Screen::modals_among`]).
+    modal_order: Vec<NodeId>,
+    /// The modals that left the tree with a view around them: presented
+    /// again when it comes back.
+    gone_modals: Vec<NodeId>,
     /// The dialogs shown, in order, and how many were answered.
     dialogs: Vec<AlertDialogRequest>,
     answered: usize,
@@ -858,6 +864,7 @@ impl Screen {
                 if self.kind(*child) == Some(ViewKind::Modal) {
                     self.presented.push(*child);
                 }
+                self.present_modals(*child);
             }
             MountItem::Remove { id } => {
                 self.taken_out(*id);
@@ -891,13 +898,13 @@ impl Screen {
             MountItem::ScreenConfig { id, config } => {
                 self.nodes.entry(*id).or_default().prevent_back = config.prevent_back;
                 // The bar shows the `title` itself where no title item
-                // stands in for it (`headerTitle`).
+                // stands in for it (`headerTitle`), and none while hidden.
                 let system_title = self.system_title(
                     *id,
                     config
                         .title
                         .as_deref()
-                        .filter(|_| config.title_view.is_none()),
+                        .filter(|_| config.header_visible && config.title_view.is_none()),
                 );
                 self.headers.insert(
                     *id,
@@ -1146,9 +1153,9 @@ impl Screen {
 
     /// The text a system bar shows as screen `id`'s title: `title` under a
     /// system bar (iOS, Android), as a view of the model's own the bar
-    /// places ([`Screen::place_header`]); none without a bar or a title.
-    /// iOS's navigation bar marks its title a header; Android's toolbar
-    /// shows it as plain text.
+    /// places ([`Screen::place_header`]); none without a bar (or with it
+    /// hidden) or a title. iOS's navigation bar marks its title a header;
+    /// Android's toolbar shows it as plain text.
     fn system_title(&mut self, id: NodeId, title: Option<&str>) -> Option<NodeId> {
         let (Some(bar), Some(title)) = (self.system_bar, title) else {
             if let Some(old) = self.system_titles.remove(&id) {
@@ -1660,6 +1667,12 @@ impl Screen {
     /// on (a JS cycle keeps it until a collection) while its component is
     /// gone, whose handlers must not run.
     fn taken_out(&mut self, id: NodeId) {
+        let (gone, shown): (Vec<_>, Vec<_>) = std::mem::take(&mut self.modal_order)
+            .into_iter()
+            .partition(|&m| self.within(m, id));
+        self.modal_order = shown;
+        self.gone_modals.extend(gone);
+        self.gone_modals.retain(|m| *m != id);
         let mut hovered = std::mem::take(&mut self.hovered);
         hovered.retain(|&v| {
             let inside = self.within(v, id);
@@ -1704,6 +1717,33 @@ impl Screen {
         let mut restated = std::mem::take(&mut self.restated);
         restated.retain(|(id, _)| self.nodes.contains_key(id));
         restated
+    }
+
+    /// View `id` was inserted: a modal, or the modals that had left with it,
+    /// go over the ones already presented, as on the platforms. A modal that
+    /// only moved in the tree keeps its place.
+    fn present_modals(&mut self, id: NodeId) {
+        if self.kind(id) == Some(ViewKind::Modal) && !self.modal_order.contains(&id) {
+            self.modal_order.push(id);
+        }
+        if !self.gone_modals.is_empty() {
+            let (back, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gone_modals)
+                .into_iter()
+                .partition(|&m| self.within(m, id));
+            self.gone_modals = gone;
+            self.modal_order.extend(back);
+        }
+    }
+
+    /// The modals among `views`, the last one presented (the top one) last,
+    /// wherever they are in the tree. Not the windows of the app's own:
+    /// they are side by side with the main one, not over it.
+    fn modals_among(&self, views: &[NodeId]) -> Vec<NodeId> {
+        self.modal_order
+            .iter()
+            .copied()
+            .filter(|id| !self.is_window(*id) && views.contains(id))
+            .collect()
     }
 
     fn detach(&mut self, id: NodeId) {
@@ -2077,6 +2117,9 @@ impl Screen {
             return;
         };
         let width = view.frame.size.width.0;
+        // Android's toolbar has no row for a large title: the core gives
+        // the header none there.
+        let large_title = header.large_title && !bar.toolbar;
         // Not its stack's first screen: the bar leads with a back button.
         let back = header.back_visible
             && view
@@ -2141,7 +2184,7 @@ impl Screen {
                 let x = ((width - w) / 2.0).min(trailing - w).max(leading);
                 places.push((id, x, size));
             }
-            if header.large_title {
+            if large_title {
                 // A large title has the row under the bar's, inset at both
                 // ends.
                 (INSET, width - 2.0 * INSET)
@@ -2152,7 +2195,7 @@ impl Screen {
         // The bar's row: the top of the header, below the system UI (a
         // large title's row is under it). A hidden header has no height:
         // its row is above the screen.
-        let row = if header.large_title {
+        let row = if large_title {
             bar.heights.1
         } else {
             bar.heights.0
@@ -2168,7 +2211,7 @@ impl Screen {
             && let Some(item) = self.nodes.get_mut(&id)
         {
             let (x, w) = room;
-            let (y, h) = if header.large_title && !bar.toolbar {
+            let (y, h) = if large_title {
                 (top + bar.heights.0.0, bar.heights.1.0 - bar.heights.0.0)
             } else {
                 (top, bar.heights.0.0)
@@ -2236,11 +2279,7 @@ impl Screen {
     /// without one, the newest modal asks to close.
     pub(crate) fn back_target(&self) -> Back {
         let attached = self.attached();
-        let modal = attached
-            .iter()
-            .rev()
-            .copied()
-            .find(|id| self.kind(*id) == Some(ViewKind::Modal) && !self.is_window(*id));
+        let modal = self.modals_among(&attached).last().copied();
         let can_go_back = |stack: NodeId| {
             let screens = self.screens(stack);
             screens.len() >= 2
@@ -2589,19 +2628,11 @@ impl Screen {
     /// topmost modal's first (the last presented), then the rest.
     fn by_layer(&self) -> Vec<NodeId> {
         let attached = self.shown();
-        // Windows of the app's own are side by side with the main one, not
-        // over it: their views are found in tree order.
-        let modals: Vec<NodeId> = attached
-            .iter()
-            .copied()
-            .filter(|id| self.kind(*id) == Some(ViewKind::Modal) && !self.is_window(*id))
-            .collect();
-        let Some(top) = modals.last() else {
+        let Some(&top) = self.modals_among(&attached).last() else {
             return attached;
         };
-        let (mut first, rest): (Vec<NodeId>, Vec<NodeId>) = attached
-            .into_iter()
-            .partition(|id| *id == *top || self.is_inside(*id, *top));
+        let (mut first, rest): (Vec<NodeId>, Vec<NodeId>) =
+            attached.into_iter().partition(|id| self.within(*id, top));
         first.extend(rest);
         first
     }
@@ -3393,11 +3424,11 @@ impl Screen {
         // top: a dialog is over its window wherever its node is in the
         // tree, so the views around that node (a card that clips) take no
         // part in where it is hit.
-        let dialogs = order.iter().rev().copied().filter(|id| {
-            self.kind(*id) == Some(ViewKind::Modal)
-                && !self.is_window(*id)
-                && self.window_of(*id) == window
-        });
+        let dialogs = self
+            .modals_among(&order)
+            .into_iter()
+            .rev()
+            .filter(|id| self.window_of(*id) == window);
         // The root is the platform's, at the root's origin.
         let local = |id: NodeId| match self.nodes.contains_key(&id) {
             true => self.local_point(id, at),
@@ -4418,19 +4449,15 @@ impl Screen {
     /// app's own, else the main window's): the desktops and the web keep
     /// Tab inside it, its views the only stops while it is shown.
     pub(crate) fn focus_scope(&self, window: NodeId) -> Option<NodeId> {
-        self.shown().into_iter().rev().find(|&id| {
-            self.kind(id) == Some(ViewKind::Modal)
-                && !self.is_window(id)
-                && self.window_of(id) == window
-        })
+        self.modals_among(&self.shown())
+            .into_iter()
+            .rev()
+            .find(|&id| self.window_of(id) == window)
     }
 
     /// The newest modal shown over any window (not a window's own root).
     pub(crate) fn newest_modal(&self) -> Option<NodeId> {
-        self.shown()
-            .into_iter()
-            .rev()
-            .find(|&id| self.kind(id) == Some(ViewKind::Modal) && !self.is_window(id))
+        self.modals_among(&self.shown()).last().copied()
     }
 
     /// Whether view `id` is `scope` or inside it.
@@ -6043,6 +6070,99 @@ mod tests {
         );
         screen.apply(&batch(vec![MountItem::Remove { id: 8 }]));
         assert_eq!(screen.texts(), ["Home", "Close"]);
+    }
+
+    /// Two dialogs over the same place, 2 before 4 in the tree, whichever is
+    /// presented first.
+    fn two_dialogs(first: MountItem, second: MountItem) -> Screen {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Modal),
+            create(4, ViewKind::Modal),
+            create(6, ViewKind::Text),
+            create(8, ViewKind::Text),
+            text(6, "Close"),
+            text(8, "Close"),
+            frame(2, 0.0, 0.0, 100.0, 100.0),
+            frame(4, 0.0, 0.0, 100.0, 100.0),
+            frame(6, 0.0, 0.0, 100.0, 20.0),
+            frame(8, 0.0, 0.0, 100.0, 20.0),
+            insert(2, 6),
+            insert(4, 8),
+        ]));
+        screen.apply(&batch(vec![first]));
+        screen.apply(&batch(vec![second]));
+        screen
+    }
+
+    fn insert_before(parent: NodeId, child: NodeId, before: NodeId) -> MountItem {
+        MountItem::Insert {
+            parent,
+            child,
+            before: Some(before),
+        }
+    }
+
+    /// What presses, selectors, Tab and a back each take for the top dialog.
+    fn assert_top_dialog(screen: &Screen, modal: NodeId, close: NodeId) {
+        let at = Point::new(Points(10.0), Points(10.0));
+        assert_eq!(screen.hit_pointer_in(at, ROOT, None), close);
+        let found = screen.resolve(&Selector::parse("text:Close").unwrap());
+        assert_eq!(found.first(), Some(&close));
+        assert_eq!(screen.focus_scope(ROOT), Some(modal));
+        assert_eq!(screen.newest_modal(), Some(modal));
+        assert!(matches!(screen.back_target(), Back::Close { modal: m, .. } if m == modal));
+    }
+
+    #[test]
+    fn the_last_dialog_presented_is_on_top_wherever_it_is_in_the_tree() {
+        let screen = two_dialogs(insert(1, 2), insert(1, 4));
+        assert_top_dialog(&screen, 4, 8);
+        // Presented last, though it is written before the other one.
+        let mut screen = two_dialogs(insert(1, 4), insert_before(1, 2, 4));
+        assert_top_dialog(&screen, 2, 6);
+        // It closes: the other one is on top.
+        screen.apply(&batch(vec![MountItem::Remove { id: 2 }]));
+        assert_top_dialog(&screen, 4, 8);
+        // And opens again.
+        screen.apply(&batch(vec![insert_before(1, 2, 4)]));
+        assert_top_dialog(&screen, 2, 6);
+    }
+
+    #[test]
+    fn a_dialog_moved_in_the_tree_keeps_its_place_over_the_others() {
+        let mut screen = two_dialogs(insert(1, 2), insert(1, 4));
+        screen.apply(&batch(vec![insert(1, 2)]));
+        assert_top_dialog(&screen, 4, 8);
+    }
+
+    #[test]
+    fn dialogs_leave_and_come_back_with_the_view_that_holds_them() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(10, ViewKind::View),
+            frame(10, 0.0, 0.0, 100.0, 100.0),
+            create(2, ViewKind::Modal),
+            create(4, ViewKind::Modal),
+            create(6, ViewKind::Text),
+            create(8, ViewKind::Text),
+            text(6, "Close"),
+            text(8, "Close"),
+            frame(2, 0.0, 0.0, 100.0, 100.0),
+            frame(4, 0.0, 0.0, 100.0, 100.0),
+            frame(6, 0.0, 0.0, 100.0, 20.0),
+            frame(8, 0.0, 0.0, 100.0, 20.0),
+            insert(2, 6),
+            insert(4, 8),
+            insert(1, 10),
+            insert(10, 2),
+            insert(1, 4),
+        ]));
+        assert_top_dialog(&screen, 4, 8);
+        screen.apply(&batch(vec![MountItem::Remove { id: 10 }]));
+        assert_top_dialog(&screen, 4, 8);
+        screen.apply(&batch(vec![insert_before(1, 10, 4)]));
+        assert_top_dialog(&screen, 2, 6);
     }
 
     #[test]

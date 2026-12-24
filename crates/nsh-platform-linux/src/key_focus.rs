@@ -362,6 +362,7 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
         if let Some(surface) = weak.upgrade() {
             // The screen reader follows the keyboard focus again.
             crate::access::clear_reader_focus(&surface);
+            crate::selectable_view::focus_moved(&surface, window);
             moved(&surface, window, &current);
             crate::native::focus_moved(&surface);
             // A focus inside a widget a view hosts (WebKit focuses a page
@@ -369,6 +370,96 @@ pub(crate) fn watch(surface: &Rc<Surface>, window: &gtk::Window) {
             crate::native::focus_entered(&surface, window);
         }
     });
+}
+
+/// Whether the keyboard focus of `window` went from `view`, in it, to a
+/// widget elsewhere in the window, which ends a selection in `view`. A GTK
+/// menu (an edit menu, the menu bar's), an anchored overlay (a menu or
+/// popover of `nsh/base`, whose items the pointer focuses too), an alert and
+/// a dialog of the app's over `view` have the focus only until they close,
+/// and may leave the window without a focus widget.
+///
+/// To be asked as the window's `focus-widget` is notified: while a focus
+/// controller hears of the change, GTK has no focus widget set, wherever
+/// the focus goes.
+pub(crate) fn settled_outside(window: &gtk::Window, view: &NshView) -> bool {
+    let in_menu = |focus: &gtk::Widget| {
+        [
+            gtk::Popover::static_type(),
+            gtk::PopoverMenuBar::static_type(),
+        ]
+        .into_iter()
+        .filter_map(|menu| focus.ancestor(menu))
+        .any(|menu| !view.is_ancestor(&menu))
+    };
+    let in_overlay = |focus: &gtk::Widget| {
+        std::iter::successors(Some(focus.clone()), gtk::Widget::parent)
+            .filter_map(|widget| widget.downcast::<NshView>().ok())
+            .any(|over| over.state().props.overlay_anchor.is_some() && !view.is_ancestor(&over))
+    };
+    // `can-focus` is off under a dialog (`ScreenNav::scope_focus`).
+    let under_dialog = || {
+        std::iter::successors(Some(view.clone()), NshView::parent_view)
+            .any(|view| !view.can_focus())
+    };
+    view.is_ancestor(window)
+        && GtkWindowExt::focus(window).is_some_and(|focus| {
+            focus != *view.upcast_ref::<gtk::Widget>()
+                && !focus.is_ancestor(view)
+                && !in_menu(&focus)
+                && !in_overlay(&focus)
+                && !crate::system::in_dialog(&focus)
+                && !under_dialog()
+        })
+}
+
+/// Shows `menu`, which gives the focus back as it closes.
+pub(crate) fn popup_menu(menu: &gtk::PopoverMenu) {
+    let previous = glib::WeakRef::new();
+    previous.set(menu.root().and_then(|root| root.focus()).as_ref());
+    // Not once the menu is taken down (from an idle callback): GTK moves the
+    // focus out of a hidden popover as it draws the next frame, to whatever
+    // widget comes first, and which of the two is first is timing.
+    menu.connect_closed(move |menu| give_back(menu.upcast_ref(), previous.upgrade()));
+    menu.popup();
+}
+
+/// `from`, a closing menu or alert, gives the focus back to `previous`,
+/// which had it as `from` opened, or to no widget if that takes it no more.
+/// A focus that went elsewhere meanwhile stays there.
+pub(crate) fn give_back(from: &gtk::Widget, previous: Option<gtk::Widget>) {
+    let Some(root) = from.root() else {
+        return;
+    };
+    let inside = || root.focus().is_some_and(|focus| focus.is_ancestor(from));
+    if root.focus().is_some() && !inside() {
+        return;
+    }
+    if let Some(previous) = previous
+        && previous.root().as_ref() == Some(&root)
+        && previous.is_sensitive()
+        // Not under a dialog shown meanwhile.
+        && std::iter::successors(Some(previous.clone()), gtk::Widget::parent)
+            .all(|widget| widget.can_focus())
+    {
+        // The user may have scrolled it out of view.
+        crate::scroll::in_place(|| {
+            if let Some(text) = previous.downcast_ref::<gtk::Text>() {
+                // It would select all its text otherwise.
+                text.grab_focus_without_selecting();
+            } else if let Some(view) = previous.downcast_ref::<NshView>()
+                && !view.is_focusable()
+            {
+                // A stop takes the focus only while it has it ([`moved`]).
+                focus(view);
+            } else {
+                previous.grab_focus();
+            }
+        });
+    }
+    if inside() {
+        root.set_focus(None::<&gtk::Widget>);
+    }
 }
 
 /// The focused stop of `surface` in `window`.
@@ -1449,6 +1540,433 @@ mod tests {
             let hidden = (text.is_focus(), text.is_focusable());
             window.destroy();
             assert_eq!((selected, hidden), ((true, true), (false, false)));
+        });
+    }
+
+    /// [`pane`] whose view 5 is a selectable area, with a text (6) and a stop
+    /// (7) in it, all of it selected.
+    fn selected_area(surface: &Rc<Surface>) -> gtk::Window {
+        pane(surface);
+        let mut events = EventMask::default();
+        events.set(EventKind::Press, true);
+        let props = ViewProps {
+            selectable_view: true,
+            ..Default::default()
+        };
+        let mut items = vec![MountItem::ViewProps {
+            id: 5,
+            props: Box::new(props),
+        }];
+        for (id, kind, x) in [(6, ViewKind::Text, 0.0), (7, ViewKind::View, 60.0)] {
+            items.extend([
+                MountItem::Create { id, kind },
+                MountItem::Insert {
+                    parent: 5,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: frame(x, 0.0, 40.0, 30.0),
+                },
+            ]);
+        }
+        items.extend([MountItem::Events { id: 7, events }, area_text("Selectable")]);
+        batch(surface, &items);
+        let window = show(surface);
+        let area = view(surface, 5);
+        assert!(wait_until(|| area.is_mapped()));
+        batch(
+            surface,
+            &[MountItem::Command {
+                id: 5,
+                command: Command::SelectAll,
+            }],
+        );
+        assert!(area.is_focus());
+        assert!(crate::selectable_view::has_selection(surface, &area));
+        window
+    }
+
+    /// Long enough for GTK to draw a few frames, and move a focus it means
+    /// to.
+    fn frames() {
+        let start = std::time::Instant::now();
+        wait_until(|| start.elapsed() > std::time::Duration::from_millis(300));
+    }
+
+    fn area_text(text: &str) -> MountItem {
+        use nsh_core::{AttributedText, TextLayout};
+        MountItem::Text {
+            id: 6,
+            text: std::sync::Arc::new(AttributedText {
+                text: text.into(),
+                ..Default::default()
+            }),
+            layout: TextLayout(std::sync::Arc::new(())),
+            content: frame(0.0, 0.0, 40.0, 30.0),
+        }
+    }
+
+    /// The focus moving to a stop or a field outside an area ends the area's
+    /// selection, and moving to a stop inside keeps it. Either way the area's
+    /// text changing leaves the focus where it went.
+    #[test]
+    fn a_selection_does_not_take_the_focus_back() {
+        for (target, kept) in [(3, false), (4, false), (7, true)] {
+            run(move || {
+                let surface = surface();
+                let window = selected_area(&surface);
+                let (area, target) = (view(&surface, 5), view(&surface, target));
+                let now = || {
+                    let focus = GtkWindowExt::focus(&window);
+                    (
+                        focus.is_some_and(|f| {
+                            f == *target.upcast_ref::<gtk::Widget>() || f.is_ancestor(&target)
+                        }),
+                        crate::selectable_view::has_selection(&surface, &area),
+                    )
+                };
+                let focus = MountItem::Command {
+                    id: target.id(),
+                    command: Command::Focus,
+                };
+                batch(&surface, &[focus]);
+                let moved = now();
+                batch(&surface, &[area_text("Selectable text")]);
+                let changed = now();
+                window.destroy();
+                assert_eq!(
+                    (moved, changed),
+                    ((true, kept), (true, kept)),
+                    "view {}",
+                    target.id()
+                );
+            });
+        }
+    }
+
+    /// A menu open over an area, its own or the window's, keeps the area's
+    /// selection, which it acts on, and the focus of its item as the area's
+    /// text changes. The area has the focus again as the menu closes, taken
+    /// down before GTK draws a frame or after.
+    #[test]
+    fn a_menu_over_a_selection_keeps_it() {
+        for (on_area, at_once) in [(true, true), (true, false), (false, true), (false, false)] {
+            run(move || {
+                let surface = surface();
+                let window = selected_area(&surface);
+                let area = view(&surface, 5);
+                let selected = || crate::selectable_view::has_selection(&surface, &area);
+                let model = gtk::gio::Menu::new();
+                model.append(Some("Copy"), Some("clipboard.copy"));
+                let menu = gtk::PopoverMenu::from_model(Some(&model));
+                menu.set_parent(if on_area { &area } else { &surface.root });
+                popup_menu(&menu);
+                let in_menu =
+                    || GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&menu));
+                let opened = wait_until(in_menu);
+                let open = selected();
+                batch(&surface, &[area_text("Selectable text")]);
+                let changed = (in_menu(), selected());
+                menu.popdown();
+                if !at_once {
+                    frames();
+                }
+                menu.unparent();
+                frames();
+                let closed = (area.is_focus(), selected());
+                window.destroy();
+                assert_eq!((opened, open), (true, true), "on the area: {on_area}");
+                assert_eq!(changed, (true, true), "on the area: {on_area}");
+                assert_eq!(
+                    closed,
+                    (true, true),
+                    "on the area: {on_area}, at once: {at_once}"
+                );
+            });
+        }
+    }
+
+    /// A dialog over a selection, with the focus in it, leaves the selection
+    /// and gives the focus back.
+    #[test]
+    fn a_dialog_over_a_selection_keeps_it() {
+        run(|| {
+            let surface = surface();
+            let window = selected_area(&surface);
+            let area = view(&surface, 5);
+            let mut events = EventMask::default();
+            events.set(EventKind::Press, true);
+            let mut items = Vec::new();
+            for (id, parent, kind) in [(20, ROOT_ID, ViewKind::Modal), (21, 20, ViewKind::View)] {
+                items.extend([
+                    MountItem::Create { id, kind },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, 0.0, 200.0, 200.0),
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                ]);
+            }
+            items.extend([
+                MountItem::Events { id: 21, events },
+                MountItem::Command {
+                    id: 21,
+                    command: Command::Focus,
+                },
+            ]);
+            batch(&surface, &items);
+            let button = view(&surface, 21);
+            let selected = || crate::selectable_view::has_selection(&surface, &area);
+            // Focused again once the dialog's scope is set.
+            assert!(wait_until(|| button.is_mapped()));
+            focus(&button);
+            batch(&surface, &[area_text("Selectable text")]);
+            let open = (button.is_focus(), selected());
+            batch(&surface, &[MountItem::Remove { id: 20 }]);
+            let back = wait_until(|| area.is_focus());
+            let closed = selected();
+            window.destroy();
+            assert_eq!((open, back, closed), ((true, true), true, true));
+        });
+    }
+
+    /// A menu gives the focus back to the stop or field that had it, not to
+    /// the first in the window, taken down before GTK draws a frame or after.
+    #[test]
+    fn a_menu_gives_the_focus_back() {
+        for (id, at_once) in [(3, true), (3, false), (4, true), (4, false)] {
+            run(move || {
+                let surface = surface();
+                pane(&surface);
+                let window = show(&surface);
+                let target = view(&surface, id);
+                assert!(wait_until(|| target.is_mapped()));
+                let command = Command::Focus;
+                batch(&surface, &[MountItem::Command { id, command }]);
+                let focused = || {
+                    GtkWindowExt::focus(&window).is_some_and(|focus| {
+                        focus == *target.upcast_ref::<gtk::Widget>() || focus.is_ancestor(&target)
+                    })
+                };
+                assert!(focused());
+                let model = gtk::gio::Menu::new();
+                model.append(Some("Copy"), Some("clipboard.copy"));
+                let menu = gtk::PopoverMenu::from_model(Some(&model));
+                menu.set_parent(&surface.root);
+                popup_menu(&menu);
+                let opened = wait_until(|| {
+                    GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&menu))
+                });
+                menu.popdown();
+                if !at_once {
+                    frames();
+                }
+                menu.unparent();
+                frames();
+                let back = focused();
+                window.destroy();
+                assert_eq!(
+                    (opened, back),
+                    (true, true),
+                    "view {id}, at once: {at_once}"
+                );
+            });
+        }
+    }
+
+    /// The items of an anchored overlay (a menu of `nsh/base`), which the
+    /// pointer focuses, leave a selection outside it.
+    #[test]
+    fn an_overlay_over_a_selection_keeps_it() {
+        run(|| {
+            let surface = surface();
+            let window = selected_area(&surface);
+            let area = view(&surface, 5);
+            let mut events = EventMask::default();
+            events.set(EventKind::Press, true);
+            let props = ViewProps {
+                overlay_anchor: Some(nsh_core::overlay::PlacedAnchor {
+                    bounds: frame(0.0, 0.0, 10.0, 10.0),
+                    node: None,
+                    placement: Default::default(),
+                }),
+                ..Default::default()
+            };
+            let mut items = Vec::new();
+            for (id, parent) in [(20, ROOT_ID), (21, 20)] {
+                items.extend([
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, 0.0, 40.0, 40.0),
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                ]);
+            }
+            items.extend([
+                MountItem::ViewProps {
+                    id: 20,
+                    props: Box::new(props),
+                },
+                MountItem::Events { id: 21, events },
+            ]);
+            batch(&surface, &items);
+            let item = view(&surface, 21);
+            assert!(wait_until(|| item.is_mapped()));
+            focus(&item);
+            batch(&surface, &[area_text("Selectable text")]);
+            let now = (
+                item.is_focus(),
+                crate::selectable_view::has_selection(&surface, &area),
+            );
+            window.destroy();
+            assert_eq!(now, (true, true));
+        });
+    }
+
+    /// An alert has the focus until it closes, then what had it: a stop, or
+    /// an area, which keeps its selection under the alert. One whose
+    /// selection ended meanwhile leaves the focus nowhere, not on the pane's
+    /// field.
+    #[test]
+    fn an_alert_gives_the_focus_back() {
+        use nsh_core::{AlertDialogRequest, DialogButton, DialogButtonStyle};
+        for (stop, cleared) in [(false, false), (false, true), (true, false)] {
+            run(move || {
+                let surface = surface();
+                let window = selected_area(&surface);
+                let area = view(&surface, 5);
+                let selected = || crate::selectable_view::has_selection(&surface, &area);
+                let command = |command| MountItem::Command {
+                    id: ROOT_ID,
+                    command,
+                };
+                if stop {
+                    focus(&view(&surface, 3));
+                }
+                let before = GtkWindowExt::focus(&window);
+                batch(
+                    &surface,
+                    &[command(Command::Dialog(Box::new(AlertDialogRequest {
+                        id: 1,
+                        title: None,
+                        message: None,
+                        buttons: vec![DialogButton {
+                            text: "OK".into(),
+                            style: DialogButtonStyle::Default,
+                        }],
+                        cancelable: false,
+                        sheet: false,
+                        input: None,
+                    })))],
+                );
+                let focused = || GtkWindowExt::focus(&window);
+                assert!(wait_until(
+                    || focused().is_some_and(|f| f.is::<gtk::Button>())
+                ));
+                let open = selected();
+                if cleared {
+                    crate::selectable_view::clear_in(&surface, &area);
+                }
+                batch(&surface, &[command(Command::CloseDialog(1))]);
+                frames();
+                let closed = (focused(), selected());
+                window.destroy();
+                assert_eq!(open, !stop);
+                assert_eq!(
+                    closed,
+                    (before.filter(|_| !cleared), !stop && !cleared),
+                    "a stop: {stop}, cleared: {cleared}"
+                );
+            });
+        }
+    }
+
+    /// Clearing an area's selection, as its pane hides, ends the drag that
+    /// selects in it, and so its scrolling.
+    #[test]
+    fn clearing_a_selection_ends_its_drag() {
+        run(|| {
+            let surface = surface();
+            let window = selected_area(&surface);
+            let area = view(&surface, 5);
+            let none = gtk::gdk::ModifierType::empty();
+            crate::selectable_view::begin(&surface, &area, (1.0, 1.0), 0.0, none, false);
+            let drags = || crate::selectable_view::dragged(&surface, 30.0, 10.0);
+            let before = drags();
+            crate::selectable_view::clear_in(&surface, &area);
+            let after = drags();
+            window.destroy();
+            assert_eq!((before, after), (true, false));
+        });
+    }
+
+    /// The focus moving to a stop ends the selection of a selectable text of
+    /// its own.
+    #[test]
+    fn moving_the_focus_ends_the_selection_of_a_text() {
+        use nsh_core::{AttributedText, TextLayout};
+        run(|| {
+            let surface = surface();
+            pane(&surface);
+            let mut content = AttributedText {
+                selectable: Some(true),
+                ..Default::default()
+            };
+            content.push("Selectable", nsh_core::ResolvedTextStyle::default());
+            batch(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 6,
+                        kind: ViewKind::Text,
+                    },
+                    MountItem::Insert {
+                        parent: 2,
+                        child: 6,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 6,
+                        frame: frame(0.0, 80.0, 100.0, 30.0),
+                    },
+                    MountItem::Text {
+                        id: 6,
+                        text: std::sync::Arc::new(content),
+                        layout: TextLayout(std::sync::Arc::new(())),
+                        content: frame(0.0, 0.0, 100.0, 30.0),
+                    },
+                ],
+            );
+            let window = show(&surface);
+            let (text, stop) = (view(&surface, 6), view(&surface, 3));
+            assert!(wait_until(|| text.is_mapped()));
+            text.activate_action("selection.select-all", None)
+                .expect("the text's own action");
+            let selected = (text.is_focus(), crate::text::has_selection(&text));
+            batch(
+                &surface,
+                &[MountItem::Command {
+                    id: 3,
+                    command: Command::Focus,
+                }],
+            );
+            let moved = (stop.is_focus(), crate::text::has_selection(&text));
+            window.destroy();
+            assert_eq!((selected, moved), ((true, true), (true, false)));
         });
     }
 
@@ -2693,6 +3211,56 @@ mod tests {
             });
         }
 
+        /// #7571: the surface's windows share one input method context, which
+        /// a window in the background neither ends nor takes.
+        #[test]
+        fn a_background_window_leaves_the_input_method_alone() {
+            run(|| {
+                if !x11() {
+                    return;
+                }
+                let surface = surface();
+                views(&surface);
+                let window = show(&surface);
+                let first = view(&surface, 2);
+                assert!(wait_until(|| first.is_mapped()));
+                let mut events = EventMask::default();
+                events.set(EventKind::Press, true);
+                events.set(EventKind::TextInput, true);
+                apply(&surface, &[MountItem::Events { id: 2, events }]);
+                let other = gtk::Window::new();
+                watch(&surface, &other);
+                other.present();
+                assert!(wait_until(|| other.is_mapped()));
+                crate::xtest::Xtest::with(|x| {
+                    x.focus(&window);
+                    assert!(wait_until(|| window.is_active() && !other.is_active()));
+                    focus(&first);
+                    let held = || crate::keyboard::ime_view(&surface).as_ref() == Some(&first);
+                    assert!(wait_until(held), "the focused view takes the context");
+                    crate::keyboard::sync_ime(&surface, &other);
+                    assert!(held(), "the other window has no say in the background");
+                    x.focus(&other);
+                    assert!(wait_until(|| other.is_active() && !window.is_active()));
+                    assert!(
+                        wait_until(|| crate::keyboard::ime_view(&surface).is_none()),
+                        "the window left in the background gives the context up"
+                    );
+                    crate::keyboard::sync_ime(&surface, &window);
+                    assert!(
+                        crate::keyboard::ime_view(&surface).is_none(),
+                        "its focused view does not take the context back there"
+                    );
+                    x.focus(&window);
+                    assert!(wait_until(|| window.is_active()));
+                    assert!(wait_until(held), "it does as the window is active again");
+                })
+                .expect("real XTest is required");
+                other.destroy();
+                window.destroy();
+            });
+        }
+
         /// An input method that composes in a window of its own: it takes
         /// Backspace and sends the field no preedit (Fcitx 5 with its
         /// preedit off), counting the presses it sees.
@@ -2816,7 +3384,7 @@ mod tests {
                         );
                     }
                     // Settle, then check no press was offered twice.
-                    wait_until(|| false);
+                    frames();
                     assert_eq!(im.backspaces(), 2, "once per press");
                 })
                 .expect("real XTest is required");

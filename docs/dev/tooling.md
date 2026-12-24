@@ -336,6 +336,9 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   makes the host reload. Verified on the iOS simulator, the Android emulator and Mac Catalyst.
 - Stacks are symbolicated with source maps: bundling produces a hidden source map (the TSX→JSX→JS maps are composed with
   `rolldown_sourcemap::collapse_sourcemaps`), sent along with the bundle; the engine rewrites `bundle.js:L:C` to `App.tsx:L:C` before reporting.
+  `nsh package` compiles with `nsh_js::Strip::Source`, as `publish` does, and writes the map to
+  `<out>/<Name>-<target>.map` (`source_map_path`) instead of into the app: the app logs `bundle.js:L:C` and
+  `nsh symbolicate` maps it.
 
 ## `nsh build --split`
 
@@ -383,7 +386,8 @@ a string the driver matches on its own thread, or a real host's agent on the dev
 looks inside the previous part's matches, `nth=<n>`
 keeps one. A part starting with a lowercase word and a colon (`[a-z][a-z0-9-]*:`) that is no known prefix is a parse
 error, never a bare string, so adding a prefix cannot change what an existing selector matches; such a text is
-written `text:tapped: solo`. `Screen::resolve` lists the matches where a user would look first: the top modal, then the rest in tree
+written `text:tapped: solo`. `Screen::resolve` lists the matches where a user would look first: the top modal (the last one
+presented, wherever it is in the tree, for presses, Tab and backs too), then the rest in tree
 order below the root (a scroll view's content in the order it is on screen, as the platforms' Tab and
 screen readers take it: a list's recycled cells are not in their rows' order in the tree), of a stack only its top screen, and only the views that show (`Screen::shown`, as Playwright's
 visibility): with an area (a `display: none` view has none), outside `visibility: hidden` (`ViewStyle::hidden`), not
@@ -1232,8 +1236,10 @@ program that describes them, builds the hosts and runners with them, and does ev
   than a build failing later on two `nsh-core`s. They build in the app's own `target/`, as a Cargo project in the app's
   directory does (`nsh init` ignores it), or in `CARGO_TARGET_DIR` when it is set (one directory several checkouts or
   CI jobs share). When the app's own crates share one Cargo workspace and their dependencies are not retargeted,
-  NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. Cargo can reuse compatible
-  versions and resolve additional host dependencies. Later changes to the app lock do not replace the generated lock.
+  NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. An app whose `"rust"` lists no
+  crate starts from the lock of the nshm it takes by path (`ext/`), on the same conditions; nshm from crates.io or Git
+  never give theirs. Cargo can reuse compatible versions and resolve additional host dependencies. Later changes to
+  the source lock do not replace the generated one. Reading an nshm's lock for this never writes one beside it.
   An app or nshm crate whose requirement accepts several NSH releases (`nsh-core = ">=0.7"`) takes the one of the
   running `nsh` in the generated lock (`nsh_lock.rs`), so the app links one `nsh-core`.
   Every crate those workspaces depend on

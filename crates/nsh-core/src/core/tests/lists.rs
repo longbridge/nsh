@@ -722,17 +722,18 @@ fn spare_list_cells_are_hidden_until_placed_again() {
             "cell {cell} keeps its row"
         );
     }
-    for (row, &cell) in cells.iter().enumerate().skip(3) {
+    for &cell in &cells[3..] {
         assert_eq!(
             hidden_in(&batch, cell),
             (Some(true), Some(true)),
             "spare cell {cell}"
         );
-        // Those in the render window (to 800 pt) move out of sight too.
-        let moved = (row < 16).then_some(-1.0e6);
+        // Those out of the render window (from 800 pt) move out of sight
+        // too: past the last row, they would keep a browser scrolling to
+        // them.
         assert_eq!(
             frame_of(&batch, cell).map(|f| f.origin.y.0),
-            moved,
+            Some(-1.0e6),
             "spare cell {cell}"
         );
     }
@@ -4626,5 +4627,127 @@ fn a_row_around_a_text_stops_at_the_text_max_width() {
         let (row, text) = row_around_max_width_text(&style, class);
         assert_eq!(text.size.width.0, 120.0, "{style:?}");
         assert_eq!(row.size.width.0, 144.0, "{style:?}");
+    }
+}
+
+/// The cells of a list with borders lie inside them, as a browser places
+/// them, and it scrolls until the end of its content meets the inside of
+/// the border there: the platforms scroll it in its whole frame. Its
+/// sticky rows stop at the inside of the border before them.
+#[test]
+fn a_list_keeps_its_cells_inside_its_borders() {
+    // (horizontal, right to left, border before and after the rows, across)
+    for (horizontal, rtl, before, after, across) in [
+        (false, false, 2.0, 10.0, 4.0),
+        (true, false, 4.0, 12.0, 2.0),
+        (true, true, 12.0, 4.0, 2.0),
+    ] {
+        let mut c = core();
+        let (main, cross) = if horizontal {
+            ("width", "height")
+        } else {
+            ("height", "width")
+        };
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::List,
+                },
+                style_op(
+                    2,
+                    &[
+                        (main, StyleValue::Number(200.0)),
+                        (cross, StyleValue::Number(100.0)),
+                        (
+                            "direction",
+                            StyleValue::Str(if rtl { "rtl" } else { "ltr" }),
+                        ),
+                        ("borderTopWidth", StyleValue::Number(2.0)),
+                        ("borderRightWidth", StyleValue::Number(12.0)),
+                        ("borderBottomWidth", StyleValue::Number(10.0)),
+                        ("borderLeftWidth", StyleValue::Number(4.0)),
+                    ],
+                ),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Horizontal(horizontal),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::EstimatedItemSize(px(50.0)),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Count(10),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::StickyIndices(vec![1]),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        let (mut next_id, mut cells) = (100, Vec::new());
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        if horizontal {
+            let wide = [("width", StyleValue::Number(50.0))];
+            apply(
+                &mut c,
+                cells.iter().map(|&id| style_op(id, &wide)).collect(),
+            );
+        }
+        c.apply(Op::Command {
+            id: 2,
+            command: Command::ScrollToEnd { animated: false },
+        })
+        .unwrap();
+        let batch = c.commit().unwrap();
+
+        let frame = |id| c.nodes[c.key(id).unwrap() as usize].frame;
+        let (first, second) = (frame(cells[0]), frame(cells[1]));
+        let along = |b: Bounds<Points>| {
+            if horizontal {
+                b.origin.x.0
+            } else {
+                b.origin.y.0
+            }
+        };
+        assert_eq!((along(first), along(second)), (before, before + 50.0));
+        let (at, size) = if horizontal {
+            (first.origin.y.0, first.size.height.0)
+        } else {
+            (first.origin.x.0, first.size.width.0)
+        };
+        let borders = if horizontal { 12.0 } else { 16.0 };
+        assert_eq!((at, size), (across, 100.0 - borders));
+
+        let length = before + 500.0 + after;
+        let content = if horizontal {
+            size_pt(length, 100.0)
+        } else {
+            size_pt(100.0, length)
+        };
+        let scroll = c.nodes[c.key(2).unwrap() as usize].scroll.as_ref();
+        assert_eq!(scroll.unwrap().content, Some(content));
+        let to = batch.items.iter().find_map(|i| match i {
+            MountItem::Command {
+                id: 2,
+                command: Command::ScrollTo { x, y, .. },
+            } => Some(x.0 + y.0),
+            _ => None,
+        });
+        assert_eq!(to, Some(length - 200.0));
+
+        // Row 1 lies `before` further down its frame than the offset it
+        // sticks from.
+        let list = c.nodes[c.key(2).unwrap() as usize].list.as_ref().unwrap();
+        assert_eq!(list.sticky_range(1, cells[1], 50.0).start, 50.0);
     }
 }

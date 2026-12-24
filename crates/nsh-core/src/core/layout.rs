@@ -358,7 +358,7 @@ impl<M: TextEngine> Core<M> {
     /// Android); without one ([`crate::NO_NATIVE_HEADER`]) a screen's
     /// `header` slot is placed at its top.
     pub(super) fn native_header(&self) -> bool {
-        self.header_heights != crate::NO_NATIVE_HEADER
+        self.header_heights.get() != crate::NO_NATIVE_HEADER
     }
 
     /// Whether the screen's native header draws a large title: only UIKit
@@ -499,9 +499,9 @@ impl<M: TextEngine> Core<M> {
                     measured
                 } else {
                     let bar = if large_title {
-                        self.header_heights.1
+                        self.header_heights().1
                     } else {
-                        self.header_heights.0
+                        self.header_heights().0
                     };
                     bar.0 + self.top_overlap(parent)
                 };
@@ -816,7 +816,8 @@ impl<M: TextEngine> Core<M> {
             let l = self.rounded_layout(list_layout);
             let size = l.size;
             let cross = if !state.parent {
-                if horizontal { size.height } else { size.width }
+                let size = if horizontal { size.height } else { size.width };
+                (size - self.list_border(key, &l).1.1).max(0.0)
             } else if horizontal {
                 // In its parent's viewport: the cells fill its content box.
                 (size.height - l.border.top - l.border.bottom - l.padding.top - l.padding.bottom)

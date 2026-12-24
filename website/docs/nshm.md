@@ -10,7 +10,7 @@ group: rust
 An **nshm** (NSH module) is a package that gives Native Shell apps components, modules and classes, as a crate gives Rust programs code. It comes in two kinds:
 
 - A **Rust nshm** is a Rust crate, published on crates.io or Git. An app uses it from Rust and from TSX: the same implementation, native on every platform.
-- A **TSX nshm** is TSX published as a Git repository with version tags. The app's bundle includes it, so an app that uses only TSX nshm needs no Rust, and the nshm ships with the app's packages and over-the-air updates.
+- A **TSX nshm** is TSX, published as a Git repository with version tags or on crates.io. The app's bundle includes it, so an app that uses only TSX nshm needs no Rust, and the nshm ships with the app's packages and over-the-air updates.
 
 [nsh-omarchy](https://github.com/native-shell/nsh-omarchy), for example, gives an app [Omarchy](https://omarchy.org)'s look: buttons, fields, menus, dialogs, tables and charts that follow the system's Omarchy theme as it changes.
 
@@ -815,6 +815,8 @@ Why `ext/` rather than a crate at the app's root (`"rust": "."`):
 - **Each crate on its own.** It has its own `Cargo.toml`, dependencies and tests (`cargo test` in its directory), and builds once, optimized, in `~/.nsh/builds` until it changes. The app's root stays a TSX project.
 - **Small interfaces.** TSX reaches the Rust only through what `#[native_module]` registers, with declarations generated from the Rust signatures (`.nsh/types/<crate>.d.ts`), so the boundary is typed and easy to see in review.
 
+Commit the crate's `Cargo.lock` with it: the first build in a checkout starts from the versions it pins. With several crates in `ext/`, make them members of one Cargo workspace so they share one lock; crates with a lock each start from none.
+
 Add another crate with `cargo new --lib ext/<name>`, give it a `#[native_module("<name>")]`, and run `nsh add --path ext/<name>`. Keep UI in TSX and put in Rust what needs native speed, the platform, or the crates.io ecosystem; a crate exports components too when a view must be native ([A Rust nshm](#a-rust-nshm)).
 
 ## Writing an nshm
@@ -1045,7 +1047,7 @@ fn main() {
 
 ### A TSX nshm
 
-A TSX nshm is a Git repository whose `nsh.json` describes it: its package name and version, the NSH versions it works with, and what it exports, each specifier with its TSX entry file:
+A TSX nshm is a folder, usually a whole Git repository, whose `nsh.json` describes it: its package name and version, the NSH versions it works with, and what it exports, each specifier with its TSX entry file:
 
 ```json
 {
@@ -1072,6 +1074,28 @@ export function Badge(props: { label: string }) {
 ```
 
 Its exports are its specifier or start with it (`acme-badge`, `acme-badge/icons`), and its files stay inside it. Apps import it as they import their own modules, and `nsh check` checks their TSX against its source. Publish a version by tagging it (`git tag v0.1.0 && git push --tags`); the tag's version must be the one its `nsh.json` says.
+
+`nsh add` reads the `nsh.json` at the root of a Git repository. If your nshm lives in a folder of a larger repository, or one repository holds several, publish each to crates.io from its own folder. Put a `Cargo.toml` and an empty `src/lib.rs` beside its `nsh.json`:
+
+```toml
+[package]
+name = "acme-badge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A rounded label for Native Shell apps"
+keywords = ["nshm"]
+include = ["nsh.json", "src/**"]
+```
+
+```json
+{
+  "nsh": ">=0.9",
+  "exports": { "acme-badge": "src/index.tsx" }
+}
+```
+
+Leave `name` and `version` out of this `nsh.json`: they come from the crate. Publish it with `cargo publish`, and apps install it with `nsh add acme-badge`. The crate only carries the TSX, so these apps still need no Rust. They need NSH 0.9 or later.
 
 A Rust nshm can export TSX as well, by the same `"exports"` in an `nsh.json` beside its `Cargo.toml`: TSX helpers written on top of its native module. Its name and version are then its crate's.
 

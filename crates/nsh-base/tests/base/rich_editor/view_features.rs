@@ -119,7 +119,7 @@ fn enter_at_a_gap_cursor_opens_a_paragraph() {
 /// A schema whose marks are all exitable and with a `todo` task item and
 /// a `picture` image leaf.
 fn feature_schema() -> Schema {
-    let mut spec = starter::schema_spec();
+    let mut spec = inline_image_spec();
     for (_, mark) in &mut spec.marks {
         mark.exitable = true;
     }
@@ -814,7 +814,7 @@ fn an_arrow_steps_over_a_built_in_inline_image() {
     see(&mut app, "Sel 2-2");
 }
 
-/// An 80-point widget decoration at the start of the line, before `abcd`
+/// An 80-point view decoration at the start of the line, before `abcd`
 /// (1..5): what a plugin draws in a line with no position of its own.
 struct Spacer;
 
@@ -823,14 +823,14 @@ impl nsh_base::rich_editor::state::PluginSpec for Spacer {
         &self,
         state: &EditorState,
     ) -> Option<nsh_base::rich_editor::state::DecorationSet> {
-        let spec = [("class".to_owned(), json!("w-20 h-4"))]
-            .into_iter()
-            .collect();
-        let widget =
-            nsh_base::rich_editor::state::Decoration::widget(1, "spacer", -1).with_spec(spec);
+        let spec = [("key".to_owned(), json!("spacer"))].into_iter().collect();
+        let spacer = nsh_base::rich_editor::state::Decoration::view(1, -1, |_| {
+            view().w(px(80.0)).h(px(16.0))
+        })
+        .with_spec(spec);
         Some(nsh_base::rich_editor::state::DecorationSet::create(
             state.doc(),
-            vec![widget],
+            vec![spacer],
         ))
     }
 }
@@ -875,11 +875,11 @@ fn WidgetLine(props: WidgetLineProps) -> impl IntoElement {
         .child(text("Ready"))
 }
 
-/// A widget decoration is as wide as its view where the caret and presses
+/// A view decoration is as wide as its view where the caret and presses
 /// are placed, as an inline image is: the caret after it is past its
 /// width, and a point just past it is the position after it.
 #[test]
-fn the_caret_steps_over_a_widget_decorations_width() {
+fn the_caret_steps_over_a_view_decorations_width() {
     let schema = feature_schema();
     let mut plugins = starter::plugins(&schema);
     plugins.push(Arc::new(Spacer));
@@ -907,6 +907,78 @@ fn the_caret_steps_over_a_widget_decorations_width() {
     app.wait_for("text:Ready").unwrap();
     app.press("text:Measure").unwrap();
     see(&mut app, "Spacer ends at 80 past Some(1)");
+}
+
+static CHIPS_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A chip at the end of the first paragraph, handed out anew for every
+/// state: what a plugin that computes its decorations does.
+struct Chip;
+
+impl nsh_base::rich_editor::state::PluginSpec for Chip {
+    fn decorations(
+        &self,
+        state: &EditorState,
+    ) -> Option<nsh_base::rich_editor::state::DecorationSet> {
+        use nsh_base::rich_editor::state::{Decoration, DecorationSet};
+        let end = state.doc().child(0).content().size() + 1;
+        let chip = Decoration::view(end, 1, |cx| {
+            CHIPS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (session, get_pos) = (cx.session.clone(), cx.get_pos());
+            view()
+                .on_press(move || {
+                    let mut tr = session.state().tr();
+                    tr.insert_text("!", get_pos(), None);
+                    session.dispatch(tr).unwrap();
+                })
+                .child(text("3 references"))
+        })
+        .with_spec([("key".to_owned(), json!("references"))].into());
+        Some(DecorationSet::create(state.doc(), vec![chip]))
+    }
+}
+
+/// A view decoration shows what its function renders, keeps it while its
+/// `key` is the same, and acts on the document where it is now.
+#[test]
+fn a_view_decoration_is_kept_and_follows_its_place() {
+    let schema = feature_schema();
+    let mut plugins = starter::plugins(&schema);
+    plugins.push(Arc::new(Chip));
+    let doc = schema
+        .node_from_json(
+            &json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+                {"type": "text", "text": "abcd"},
+            ]}]}),
+        )
+        .unwrap();
+    let state =
+        EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins)).unwrap();
+    let session = EditorSession::new(state, NodeViews::new());
+    let shown = session.clone();
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<WidgetLine>(move || {
+            WidgetLineProps {
+                session: Some(shown.clone()),
+            }
+        }))
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:3 references").unwrap();
+    app.press("text:3 references").unwrap();
+    app.wait_for("text:/abcd!/").unwrap();
+    app.press("text:3 references").unwrap();
+    app.wait_for("text:/abcd!!/").unwrap();
+    assert_eq!(session.state().doc().child(0).text_content(), "abcd!!");
+    // An edit before it keeps it too.
+    let mut tr = session.state().tr();
+    tr.insert_text("Go ", Some(1), Some(1));
+    session.dispatch(tr).unwrap();
+    app.wait_for("text:/Go abcd!!/").unwrap();
+    app.press("text:3 references").unwrap();
+    app.wait_for("text:/Go abcd!!!/").unwrap();
+    assert_eq!(CHIPS_MADE.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -1388,7 +1460,7 @@ fn start_viewed(texts: &[&str], paragraph: Arc<dyn NodeView>) -> (Headless, Edit
 
 /// How far the sink's bottom is from text `t`'s (the sink sits on the
 /// caret's line), and the top of `t`.
-fn sink_off(app: &Headless, t: &str) -> (f32, Points) {
+pub(super) fn sink_off(app: &Headless, t: &str) -> (f32, Points) {
     use nsh_core::ViewKind;
 
     let nodes = app.screen().layout_nodes();
@@ -1764,4 +1836,97 @@ fn replacement_decorations_conceal_and_substitute_rendered_text() {
     .unwrap();
     app.type_text("id:editor", "!").unwrap();
     assert_eq!(doc_text(session.state().doc()), "- **hi**!");
+}
+
+/// A decoration's `style` applies as its `class` does, on inline content and
+/// on a node, and over the class where both set a property. A style that
+/// changes is drawn again.
+#[test]
+fn a_decorations_style_applies_over_its_class() {
+    use nsh_base::rich_editor::state::{Decoration, DecorationSet, EditorState, PluginSpec};
+    use nsh_core::Color;
+
+    struct Look;
+
+    impl PluginSpec for Look {
+        fn decorations(&self, state: &EditorState) -> Option<DecorationSet> {
+            let attrs = |list: &[(&str, &str)]| {
+                list.iter()
+                    .map(|(name, value)| ((*name).to_owned(), json!(value)))
+                    .collect::<std::collections::BTreeMap<String, Value>>()
+            };
+            // The size of the styled word says how long the last block is.
+            let last = state.doc().child(3).content().size();
+            let styled = format!("color: #ff0000; font-size: {}px", 20 + last);
+            Some(DecorationSet::create(
+                state.doc(),
+                vec![
+                    Decoration::inline(1, 7, attrs(&[("style", &styled)])),
+                    Decoration::inline(
+                        7,
+                        11,
+                        attrs(&[
+                            ("class", "text-[length:30px] text-[#0000ff]"),
+                            ("style", "COLOR: #ff0000 !important; nope: 1; opacity"),
+                        ]),
+                    ),
+                    Decoration::inline(11, 15, attrs(&[("style", "font-weight: 700")])),
+                    Decoration::node(16, 22, attrs(&[("class", "text-[length:30px]")])),
+                    Decoration::node(
+                        22,
+                        28,
+                        attrs(&[
+                            ("class", "text-[length:20px]"),
+                            ("style", "font-size: 30px"),
+                        ]),
+                    ),
+                ],
+            ))
+        }
+    }
+
+    let schema = starter::schema();
+    let paragraph =
+        |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let doc = schema
+        .node_from_json(&json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "styledboth"},
+                {"type": "text", "text": "bold", "marks": [{"type": "italic"}]},
+            ]},
+            paragraph("one1"),
+            paragraph("two2"),
+            paragraph("end4"),
+        ]}))
+        .unwrap();
+    let state = EditorState::create(
+        EditorStateConfig::new(schema)
+            .doc(doc)
+            .plugins(vec![Arc::new(Look)]),
+    )
+    .unwrap();
+    let session = EditorSession::new(state, NodeViews::new());
+    let held = session.clone();
+    let mut app = start_session(move || held.clone(), Os::Linux, false, Idiom::Desktop);
+    app.wait_for("text:styledbothbold").unwrap();
+    let span = |app: &Headless, t: &str| {
+        let selector = format!("id:editor >> text:{t}");
+        app.screen().span_style(&selector).unwrap()
+    };
+    let red = Color::parse("#ff0000").unwrap();
+
+    let styled = span(&app, "styled");
+    assert_eq!((styled.color, styled.font_size), (red, px(24.0)));
+    let both = span(&app, "both");
+    assert_eq!((both.color, both.font_size), (red, px(30.0)));
+    // Text with a mark, too.
+    assert_eq!(span(&app, "bold").font_weight, 700);
+    assert_eq!(span(&app, "one1").font_size, px(30.0));
+    assert_eq!(span(&app, "two2").font_size, px(30.0));
+
+    let mut tr = session.state().tr();
+    tr.insert_text("!", Some(session.state().doc().content().size() - 1), None);
+    session.dispatch(tr).unwrap();
+    app.wait_for("text:end4!").unwrap();
+    assert_eq!(span(&app, "styled").font_size, px(25.0));
 }

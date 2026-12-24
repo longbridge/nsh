@@ -143,6 +143,12 @@ fn tag_picker() -> impl IntoElement {
 
 搜索词默认属于组合框自己，每次打开从 `defaultQuery`（没有则为空）开始；有 `query` 时由应用持有：`onQueryChange({ query })` 报告输入的内容，应用把 `query` 设为它以跟随，用来按自己的方式筛选，或给出一个起始搜索词。设置 `filterable={false}` 后，组合框会跳过内置筛选，按原样显示 `items` 中的每一项（新的搜索词仍会高亮第一个可用项），便于应用在 `onQueryChange` 中向服务器或自定义匹配器请求结果；等待结果期间设置 `loading`，`empty` 会暂不显示且列表对屏幕阅读器处于忙碌状态。
 
+<a id="header"></a>
+
+## 头部
+
+`header` 是应用放在各行上方的元素（一个标题），与选择框的相同（见[头部](./select.md#header)）。行滚动时它保持不动。
+
 <a id="footer"></a>
 
 ## 底部区域
@@ -204,6 +210,7 @@ fn tag_picker() -> impl IntoElement {
 | `triggerButton` | `.trigger_button(..)` | `JSX.Element` | 无 | 输入框之后的按钮（一个箭头）：按下打开或关闭列表。 |
 | `prefix` | `.prefix(..)` | `JSX.Element` | 无 | 输入框之前的内容：标签、图标。 |
 | `suffix` | `.suffix(..)` | `JSX.Element` | 无 | 触发按钮之后的内容。 |
+| `header` | `.header(..)` | `JSX.Element` | 无 | 弹出层或 sheet 在各行上方显示的内容：一个标题。 |
 | `empty` | `.empty(..)` | `JSX.Element` | 无 | 没有条目显示时列表显示的内容（`loading` 期间不显示）。 |
 | `footer` | `.footer(..)` | `JSX.Element` | 无 | 显示在行下方的内容。 |
 | `renderItem` | `.render_item(..)` | `(item: SelectEntry) => JSX.Element` | 无 | 由应用根据条目本身绘制的条目行，从不收到状态：内容用 `group-focus:`、`group-selected:`、`group-disabled:` 跟随行的状态（`itemClass` 里加 `group`），所以高亮移动或切换选中时不再重新绘制；否则显示条目标题。 |
@@ -247,7 +254,8 @@ fn tag_picker() -> impl IntoElement {
 | 后缀 | 字段中的最后一个 | 应用自己的元素（`suffix`） |
 | 弹出层或 sheet | 在一切之上，位于字段下方（桌面平台）或底部（触屏设备） | `popupClass`、`popupStyle` |
 | 背景层 | sheet 后面（触屏设备） | `backdropClass`、`backdropStyle` |
-| 列表 | 弹出层中 | `listClass`、`listStyle` |
+| 头部 | 弹出层中的第一个（`header`） | 应用自己的元素 |
+| 列表 | 弹出层中，头部之后 | `listClass`、`listStyle` |
 | 分组标题 | 列表中，它的条目之前 | `groupClass`、`groupStyle`、`renderGroup` |
 | 条目的行 | 列表中 | `itemClass`、`itemStyle`、`renderItem`（其中用 `group-focus:`、`group-selected:`、`group-disabled:`，`itemClass` 里加 `group`） |
 | 空状态 | 弹出层中，没有条目显示时 | 它自己的元素（`empty`） |
