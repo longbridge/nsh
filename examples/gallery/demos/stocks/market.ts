@@ -81,6 +81,8 @@ export interface Candle {
   v: number;
   /** The day's average price (turnover / volume) at the candle's close. */
   a: number;
+  /** Days before today, of a candle within an earlier session. */
+  day?: number;
 }
 
 export interface Level {
@@ -188,7 +190,8 @@ function makeStock(index: number, [code, name, sector, prevClose, sigma]: (typeo
   const tick = prevClose < 10 ? 0.005 : 0.01;
   const days: Candle[] = [];
   let close = prevClose;
-  for (let d = 120; d >= 1; d--) {
+  // Back from yesterday: a day opens where the one before it closed.
+  for (let d = 1; d <= 120; d++) {
     const o = close * (1 - gauss(rand) * sigma * 6);
     const c = close;
     const h = Math.max(o, c) * (1 + rand() * sigma * 4);
@@ -232,6 +235,69 @@ function makeStock(index: number, [code, name, sector, prevClose, sigma]: (typeo
     quote: signal<Quote>({ last: price, open, high, low, prevClose, volume, turnover, dir: 0, changedAt: -1 }),
     minutes: signal(minutes, { equals: false }),
   };
+}
+
+/** `minutes` merged into candles of `span` seconds. */
+export function merge(minutes: Candle[], span: number): Candle[] {
+  if (span === 60) return minutes;
+  const out: Candle[] = [];
+  for (const m of minutes) {
+    const t = m.t - ((m.t - OPEN) % span);
+    const last = out[out.length - 1];
+    if (last && last.t === t) {
+      last.h = Math.max(last.h, m.h);
+      last.l = Math.min(last.l, m.l);
+      last.c = m.c;
+      last.v += m.v;
+      last.a = m.a;
+    } else {
+      out.push({ ...m, t });
+    }
+  }
+  return out;
+}
+
+const sessions = new WeakMap<Stock, Map<string, Candle[]>>();
+/** The candles of `span` seconds of the `count` sessions before today, the
+ * oldest first: minutes that open, close and reach as the days' candles do. */
+export function sessionsBefore(stock: Stock, count: number, span: number): Candle[] {
+  let made = sessions.get(stock);
+  if (!made) sessions.set(stock, (made = new Map()));
+  const key = `${count}/${span}`;
+  let out = made.get(key);
+  if (!out) {
+    out = [];
+    for (let day = count; day >= 1; day--) out.push(...merge(sessionOf(stock, day), span));
+    made.set(key, out);
+  }
+  return out;
+}
+
+/** The minutes of the session `day` days before today: a walk from the day's open to its close, stretched to its high and its low. */
+function sessionOf(stock: Stock, day: number): Candle[] {
+  const d = stock.days[stock.days.length - day];
+  const rand = random(day * 104729 + Math.round(stock.anchor * 1000));
+  const walk = [0];
+  for (let i = 1; i <= SESSION; i++) walk.push(walk[i - 1] + gauss(rand));
+  const drift = walk[SESSION] / SESSION;
+  const line = (i: number) => d.o + ((d.c - d.o) * i) / SESSION;
+  let up = Infinity, down = Infinity;
+  for (let i = 1; i < SESSION; i++) {
+    walk[i] -= drift * i;
+    if (walk[i] > 0) up = Math.min(up, (d.h - line(i)) / walk[i]);
+    else if (walk[i] < 0) down = Math.min(down, (d.l - line(i)) / walk[i]);
+  }
+  walk[SESSION] = 0;
+  const at = (i: number) => round(line(i) + walk[i] * (walk[i] > 0 ? up : down), stock.tick);
+  const out: Candle[] = [];
+  for (let i = 0; i < SESSION; i++) {
+    const o = at(i), c = at(i + 1);
+    const wick = () => Math.abs(gauss(rand)) * stock.sigma * 0.3 * c;
+    // Busy at the open and at the close.
+    const busy = 0.6 + 1.2 * ((2 * i) / SESSION - 1) ** 2;
+    out.push({ t: OPEN + i * 60, day, o, c, h: round(Math.min(d.h, Math.max(o, c) + wick()), stock.tick), l: round(Math.max(d.l, Math.min(o, c) - wick()), stock.tick), v: (d.v / SESSION) * busy * (0.6 + rand() * 0.8), a: c });
+  }
+  return out;
 }
 
 export interface Market {

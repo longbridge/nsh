@@ -5,7 +5,7 @@
 // prices the test sets.
 import { type App, expect, open, test } from "nsh/test";
 import { createAccount, type Order } from "../demos/stocks/account";
-import { createMarket } from "../demos/stocks/market";
+import { createMarket, OPEN, SESSION, sessionsBefore } from "../demos/stocks/market";
 
 const desktop = { platform: "macos", width: 1440, height: 1000, clock: {} } as const;
 const phone = { platform: "ios", width: 390, height: 844, clock: {} } as const;
@@ -175,4 +175,30 @@ test("a filled order cannot be cancelled, and sold shares are spoken for once", 
   account.cancel(waiting);
   expect(account.cash()).toBe(cash);
   expect(held("HRBR")).toBe(undefined);
+});
+
+test("the days run up to yesterday, each opening where the one before closed", () => {
+  for (const { days, quote } of createMarket().stocks) {
+    expect(days.map((d) => d.t)).toEqual(Array.from({ length: 120 }, (_, i) => 120 - i));
+    expect(days[119].c).toBeCloseTo(quote().prevClose, 6);
+    for (let i = 1; i < days.length; i++) expect(days[i].o).toBeCloseTo(days[i - 1].c, 6);
+  }
+});
+
+test("the candles of earlier sessions add up to their days", () => {
+  for (const stock of createMarket().stocks) {
+    for (const span of [60, 300, 900]) {
+      const all = sessionsBefore(stock, 2, span);
+      expect(all.length).toBe((2 * SESSION * 60) / span);
+      for (const day of [2, 1]) {
+        const own = all.filter((c) => c.day === day), whole = stock.days[120 - day];
+        expect(own[0].t).toBe(OPEN);
+        expect(own[0].o).toBeCloseTo(whole.o, 6);
+        expect(own[own.length - 1].c).toBeCloseTo(whole.c, 6);
+        expect(Math.max(...own.map((c) => c.h))).toBeCloseTo(whole.h, 6);
+        expect(Math.min(...own.map((c) => c.l))).toBeCloseTo(whole.l, 6);
+        for (const c of own) expect(c.l <= Math.min(c.o, c.c) && c.h >= Math.max(c.o, c.c)).toBe(true);
+      }
+    }
+  }
 });

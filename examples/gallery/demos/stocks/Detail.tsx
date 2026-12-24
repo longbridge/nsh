@@ -287,7 +287,7 @@ function Ranges(props: { market: Market; stock: Stock }) {
           cx.stroke();
           cx.setLineDash([]);
           cx.strokeStyle = colors.text;
-          cx.lineWidth = 2;
+          cx.lineWidth = 1.5;
           cx.beginPath();
           cx.moveTo(X(q.last), 0);
           cx.lineTo(X(q.last), bottom);
@@ -295,7 +295,13 @@ function Ranges(props: { market: Market; stock: Stock }) {
           cx.fillStyle = colors.text;
           cx.textAlign = "center";
           // No figure: drawn once a second, it would disagree with the live price above.
-          cx.fillText("last", Math.max(12, Math.min(width - 12, X(q.last))), bottom + 10);
+          const at = Math.max(12, Math.min(width - 12, X(q.last)));
+          cx.fillText("last", at, bottom + 10);
+          const before = Math.max(28, Math.min(width - 28, X(q.prevClose)));
+          if (Math.abs(before - at) > 44) {
+            cx.fillStyle = colors.faint;
+            cx.fillText("prev close", before, bottom + 10);
+          }
         }}
       />
     </Block>

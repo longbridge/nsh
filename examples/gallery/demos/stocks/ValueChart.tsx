@@ -3,7 +3,7 @@ import { plotTooltip } from "../../../nsh-gallery-ui/look/plot";
 import { colors } from "../../ui";
 import type { Order, Point, Range } from "./account";
 import { dateOf, price, signed, time, toneOf } from "./market";
-import { alpha, amountsHidden, grid, scrub, sharesOf, usd, usdSigned } from "./parts";
+import { alpha, amountsHidden, dashed, grid, scrub, sharesOf, stepOf, usd, usdSigned } from "./parts";
 
 const pad = { left: 0, right: 58, top: 14 };
 /** Under the plot: the orders' badges, the change per step, the dates. */
@@ -13,19 +13,12 @@ const DATES = 22;
 /** An order's badge. */
 const BADGE = 9;
 
-/** The step of a round scale with about four lines over `span`. */
-function stepOf(span: number) {
-  const raw = span / 4;
-  const power = 10 ** Math.floor(Math.log10(raw || 1));
-  const lead = raw / power;
-  return power * (lead < 1.5 ? 1 : lead < 3.5 ? 2 : lead < 7.5 ? 5 : 10);
-}
-
 /**
- * The account's value over a range: the line over its wash, the highest and
- * the lowest value named, the value now on the axis; under it the orders
- * filled along the way, then each step's change as a bar. The pointer reads
- * out any moment. While amounts are hidden the axis is in percent.
+ * The account's value over a range: the line over its wash, the value it
+ * started from dashed, the highest and the lowest named, the orders dotted,
+ * the value now on the axis; under it the orders filled along the way, then
+ * each step's change as a bar. The pointer reads out any moment and dims
+ * what came after it. While amounts are hidden the axis is in percent.
  */
 export function ValueChart(props: { points: () => Point[]; range: Range; height: number }) {
   const width = signal(0);
@@ -140,6 +133,9 @@ export function ValueChart(props: { points: () => Point[]; range: Range; height:
             cx.fillText(axis(v, step), width, y);
           }
 
+          // What the gain is measured from.
+          dashed(cx, pad.left, pad.left + w, Y(d[0].value), colors.faint);
+
           // The line over its wash.
           const line = () => {
             cx.moveTo(X(0), Y(d[0].value));
@@ -178,6 +174,19 @@ export function ValueChart(props: { points: () => Point[]; range: Range; height:
             cx.fillStyle = colors.muted;
             cx.textAlign = "center";
             cx.fillText(text, Math.max(pad.left + half, Math.min(pad.left + w - half, X(i))), Y(d[i].value) + dy);
+          }
+
+          // Where on the line each order traded.
+          cx.lineWidth = 1.5;
+          for (let i = 0; i < n - 1; i++) {
+            const { orders } = d[i];
+            if (!orders.length) continue;
+            cx.fillStyle = colors.surface;
+            cx.strokeStyle = orders.every((o) => o.side === "buy") ? colors.up : orders.every((o) => o.side === "sell") ? colors.down : colors.text;
+            cx.beginPath();
+            cx.arc(Math.max(pad.left + 4, X(i)), Y(d[i].value), 2.75, 0, Math.PI * 2);
+            cx.fill();
+            cx.stroke();
           }
 
           // The value now, on the axis.
@@ -233,6 +242,10 @@ export function ValueChart(props: { points: () => Point[]; range: Range; height:
       />
       <If when={cursor() !== null}>
         <View style={{ pointerEvents: "none", position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}>
+          {/* What came after the moment read out, dimmed. */}
+          <View style={{ position: "absolute", top: 0, bottom: DATES, left: pad.left, width: plotW() + 1, overflow: "hidden" }}>
+            <View style={{ position: "absolute", top: 0, bottom: 0, left: 0, width: plotW() + 1, backgroundColor: alpha(colors.surface, 0.6), translate: [cx0, 0] }} />
+          </View>
           <View style={{ position: "absolute", top: pad.top, bottom: DATES, left: 0, width: 1, backgroundColor: alpha(colors.text, 0.22), translate: [cx0, 0] }} />
           <View style={{ position: "absolute", top: -5, left: -5, width: 11, height: 11, borderRadius: 5.5, borderWidth: 2, borderColor: colors.surface, backgroundColor: colors.text, translate: [cx0, cy0] }} />
           <View style={{ position: "absolute", top: tipY(), left: tipX(), width: TIP, ...plotTooltip(), gap: 3 }}>

@@ -135,6 +135,14 @@ export function dashed(cx: CanvasRenderingContext2D, x0: number, x1: number, y: 
 
 export { alpha };
 
+/** The step of a round scale (1, 2 or 5 times a power of ten) with about `lines` lines over `span`. */
+export function stepOf(span: number, lines = 4) {
+  const raw = span / lines;
+  const power = 10 ** Math.floor(Math.log10(raw || 1));
+  const lead = raw / power;
+  return power * (lead < 1.5 ? 1 : lead < 3.5 ? 2 : lead < 7.5 ? 5 : 10);
+}
+
 /** Grid lines of charts: the hairline color, a step darker on the light page. */
 export const grid = () => colors.line;
 
