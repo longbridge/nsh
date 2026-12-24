@@ -58,7 +58,7 @@ enum Call {
     Show {
         control: EngineControl,
         id: u32,
-        notification: Notification,
+        notification: Box<Notification>,
         /// The app's sound, on disk ([`Notification::sound`]).
         sound: Option<String>,
         /// The app's image, loaded ([`Notification::icon`]).
@@ -190,7 +190,7 @@ pub(crate) fn command(
             let call = Call::Show {
                 control: control.clone(),
                 id: *id,
-                notification: notification.clone(),
+                notification: Box::new(notification.clone()),
                 sound: sound_file(notification, base),
                 icon: None,
                 surface: Rc::downgrade(surface),
