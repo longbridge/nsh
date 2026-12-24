@@ -1,7 +1,7 @@
 ---
 // A chat, drawn as blanks: one screen on a phone, and with its list of chats beside it on a desktop.
 import { icon } from '../home/icons';
-import { photoUrl } from '../../../examples/nsh-gallery-ui/photos';
+import waves from '../home/photos/waves.webp';
 interface Props { wide?: boolean }
 const { wide = false } = Astro.props;
 const bar = (width: number) => `width:${width}px`;
@@ -22,7 +22,7 @@ const bar = (width: number) => `width:${width}px`;
     <p class="mine"><var style={bar(116)} /></p>
     <div>
       {[188, 172, 124].map((width) => <p><var style={bar(width)} /></p>)}
-      <img src={photoUrl('silver', 'small')} alt="" loading="lazy" />
+      <img src={waves.src} alt="" loading="lazy" />
     </div>
     <footer class="f-glass" data-lens="11,16,3.5"><var style={bar(72)} /><b set:html={icon('up', 16)} /></footer>
   </section>

@@ -84,7 +84,7 @@ html:not(.light) .f-ask aside { --pane: rgb(255 255 255 / 5%); --blur: blur(10px
 :is(.f-tile, .f-show) .down { color: var(--down); }
 .f-ask .mine { align-self: end; }
 .f-ask section > div { flex: 1; display: flex; flex-direction: column; min-height: 0; margin-top: 10px; }
-.f-ask section img { flex: 1; width: 100%; min-height: 0; margin: 10px 0 14px; border-radius: 16px; object-fit: cover; object-position: 66% 10%; }
+.f-ask section img { flex: 1; width: 100%; min-height: 0; margin: 10px 0 14px; border-radius: 16px; object-fit: cover; object-position: 50% 45%; }
 .f-ask footer { position: absolute; inset: auto 12px 12px; display: flex; align-items: center; justify-content: space-between; height: 40px; padding: 0 6px 0 16px; border-radius: 20px; }
 :is(.f-ask footer, .f-field) b { display: grid; place-items: center; border-radius: 50%; background: var(--glass-accent); box-shadow: inset 0 0 0 .5px rgb(51 150 20 / 45%), inset 0 1px 1px rgb(255 255 255 / 80%); color: #123006; }
 .f-ask footer var { background: color-mix(in srgb, var(--text) 26%, transparent); }
@@ -99,7 +99,7 @@ html:not(.light) .f-ask aside { --pane: rgb(255 255 255 / 5%); --blur: blur(10px
 .f-tile img { display: block; object-fit: cover; }
 :is(.f-tile, .f-ask) img { background: linear-gradient(#4a7fc4, #d9a7b8 70%, #e8a35c); }
 .f-chat { position: relative; align-self: start; width: 292px; padding-top: 55px; font-size: 13px; line-height: 18px; }
-.f-chat > img { position: absolute; top: 10px; right: 12px; width: 212px; height: 128px; border-radius: 20px; object-position: 50% 1%; }
+.f-chat > img { position: absolute; top: 10px; right: 12px; width: 212px; height: 128px; border-radius: 20px; object-position: 50% 40%; }
 .f-write { position: relative; display: flex; gap: 7px; margin-bottom: 8px; }
 .f-write > b { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; }
 .f-field { flex: 1; display: flex; align-items: center; justify-content: space-between; height: 34px; padding: 0 4px 0 14px; border-radius: 17px; }
@@ -131,7 +131,7 @@ html:not(.light) .f-keys { --pane: rgb(32 40 37 / 66%); --key: rgb(255 255 255 /
 html:not(.light) .f-keys kbd.on::after { background: #69736f; box-shadow: inset 0 1px 0 rgb(255 255 255 / 24%), 0 6px 16px rgb(0 0 0 / 50%); }
 /* text being selected: the end handle is dragged under a loupe of glass, then the menu comes up */
 .f-note { position: relative; align-self: end; width: 288px; height: 208px; padding: 0 20px; border-radius: 30px 30px 0 0; font-size: 14px; }
-.f-note > img { width: calc(100% + 28px); max-width: none; height: 102px; margin: 0 -14px 32px; translate: 0 6px; border-radius: 24px 24px 14px 14px; object-position: 50% 32%; }
+.f-note > img { width: calc(100% + 28px); max-width: none; height: 102px; margin: 0 -14px 32px; translate: 0 6px; border-radius: 24px 24px 14px 14px; object-position: 50% 45%; }
 .f-note > p { height: 27px; line-height: 27px; white-space: nowrap; }
 .f-mark { position: absolute; top: 0; left: 0; background: color-mix(in srgb, var(--sys) 20%, transparent); }
 .f-mark::before, .f-mark::after { content: ""; position: absolute; top: 0; bottom: 0; width: 2px; background: var(--sys); }
@@ -177,9 +177,9 @@ html:not(.light) .f-phone s { background: rgb(255 255 255 / 42%); box-shadow: no
 .f-mail { position: relative; width: 324px; height: 196px; padding: 12px; border-radius: 24px; }
 .f-mail > p { display: flex; align-items: center; gap: 10px; padding: 0 2px; }
 .f-mail > p i { width: 32px; height: 32px; overflow: hidden; border-radius: 50%; }
-.f-mail > p img { width: 100%; height: 100%; object-position: 50% 12%; }
+.f-mail > p img { width: 100%; height: 100%; scale: 1.5; }
 .f-mail > p span { display: grid; gap: 7px; }
-.f-mail > img { width: 100%; height: 130px; margin-top: 10px; border-radius: 14px; object-position: 50% 62%; }
+.f-mail > img { width: 100%; height: 130px; margin-top: 10px; border-radius: 14px; object-position: 50% 40%; }
 .f-mail var:first-child { height: 10px; background: color-mix(in srgb, var(--text) 20%, transparent); }
 .f-menu { --pane: rgb(255 255 255 / 60%); position: absolute; top: 40px; right: -14px; width: max-content; min-width: 192px; white-space: nowrap; padding: 6px; border-radius: 18px; font-size: 13px; }
 html:not(.light) .f-menu { --pane: rgb(28 36 33 / 58%); }
@@ -200,7 +200,7 @@ html:not(.light) .f-menu { --pane: rgb(28 36 33 / 58%); }
 .f-page { overflow: hidden; border-radius: 28px 28px 0 0; background: var(--page); box-shadow: -1px 0 0 var(--rule), -12px 0 28px rgb(14 24 20 / 16%); animation: f-page 5.6s cubic-bezier(.4, 0, .2, 1) infinite; }
 /* the album's photo runs to the edges, its buttons are glass over it */
 .f-page header { position: relative; height: 124px; margin-bottom: 2px; white-space: nowrap; color: #fff; }
-.f-page header img { width: 100%; height: 100%; object-position: 50% 42%; }
+.f-page header img { width: 100%; height: 100%; object-position: 50% 78%; }
 .f-page header::after { content: ""; position: absolute; inset: 40% 0 0; background: linear-gradient(transparent, rgb(8 12 26 / 72%)); }
 .f-page header :is(b, em) { --pane: rgb(255 255 255 / 16%); --edge-in: inset 0 1px 0 rgb(255 255 255 / 75%), inset 0 -1px 0 rgb(255 255 255 / 38%), inset 0 0 0 1px rgb(255 255 255 / 16%), inset 0 7px 8px -6px rgb(255 255 255 / 45%), 0 4px 12px -4px rgb(8 12 26 / 45%); position: absolute; z-index: 1; }
 .f-page header b { display: grid; place-items: center; top: 11px; left: 11px; width: 32px; height: 32px; border-radius: 50%; }
