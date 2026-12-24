@@ -8342,14 +8342,16 @@ mount(() => (
         .expect("the first line's number");
     let wide = frame_of(&all, first).expect("a frame").size.width;
     // The widths the first line's number has after a press, batch by batch.
-    let mut widths = |name: &str| -> Vec<f32> {
+    let widths = |name: &str| -> Vec<f32> {
         engine.control().dispatch_event(
             test_view(&all, name),
             EventKind::Press,
             EventPayload::None,
         );
         let batches = settle(&rx);
-        let widths = batches.iter().filter_map(|b| frame_of(std::slice::from_ref(b), first));
+        let widths = batches
+            .iter()
+            .filter_map(|b| frame_of(std::slice::from_ref(b), first));
         widths.map(|frame| frame.size.width.0).collect()
     };
     // 9 999 lines and then 10 000: a character more, and never less.
