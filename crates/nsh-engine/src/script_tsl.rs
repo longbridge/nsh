@@ -33,7 +33,7 @@ impl Script {
         _: &[nsh_core::desktop::Display],
         _: Arc<nsh_core::element::Tokens>,
         _: nsh_core::element::ThemeTokens,
-        _: Rc<M>,
+        text_engine: Rc<M>,
         _: Arc<AtomicBool>,
         sink: Rc<dyn MountSink>,
         system: crate::script::SystemConfig,
@@ -46,12 +46,24 @@ impl Script {
         };
         let start = std::time::Instant::now();
         match nsh_tsl::App::start_with_host(path, source, ui_sets, env, Some(system.host)) {
-            Ok(app) => Some((
-                Script {
-                    app: RefCell::new(app),
-                },
-                start.elapsed().as_micros(),
-            )),
+            Ok(mut app) => {
+                // Canvas `measureText` measures on this thread.
+                let line_engine = text_engine.clone();
+                app.set_text_measurers(
+                    Box::new(move |font, text| {
+                        nsh_core::canvas::measure_line(&*text_engine, font, text)
+                    }),
+                    Box::new(move |font, text| {
+                        nsh_core::canvas::line_extent(&*line_engine, font, text)
+                    }),
+                );
+                Some((
+                    Script {
+                        app: RefCell::new(app),
+                    },
+                    start.elapsed().as_micros(),
+                ))
+            }
             Err(e) => {
                 log::error!(target: "js", "failed to start the app: {e}");
                 sink.report(&AppError::new(AppErrorKind::Load, &e.0));

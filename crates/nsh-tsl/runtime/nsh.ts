@@ -38,6 +38,8 @@ import type {
 
 // The types of elements, props and events (nsh's declarations).
 export * from "nsh:types";
+// `Canvas` and its context (`runtime/canvas.ts`).
+export { Canvas, CanvasGradient, CanvasRenderingContext2D, Path2D } from "nsh:canvas";
 
 export type Accessor<T> = () => T;
 

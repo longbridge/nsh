@@ -367,6 +367,27 @@ fn one() {
                             println!("  text {text:?}");
                         }
                     }
+                    // Lays every view listening out (canvases draw then).
+                    let frame = nsh_core::geometry::Bounds {
+                        origin: nsh_core::geometry::point(
+                            nsh_core::Points(0.0),
+                            nsh_core::Points(0.0),
+                        ),
+                        size: nsh_core::geometry::size(
+                            nsh_core::Points(240.0),
+                            nsh_core::Points(160.0),
+                        ),
+                    };
+                    for id in listened(&ops, EventKind::Layout) {
+                        app.dispatch_event(id, EventKind::Layout, &EventPayload::Layout(frame));
+                    }
+                    let mut ops = Vec::new();
+                    app.take_ops(&mut ops);
+                    for op in &ops {
+                        if let nsh_core::Op::Draw { id, drawing } = op {
+                            println!("  draw {id}: {} ops", drawing.ops.len());
+                        }
+                    }
                 }
                 Err(e) => {
                     for line in e.0.lines() {
