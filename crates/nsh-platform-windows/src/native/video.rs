@@ -243,7 +243,7 @@ impl VideoItem {
                 self.pump(surface);
             }
         }
-        surface.invalidate();
+        self.redraw(surface);
     }
 
     /// Shows `source` (an image) under the video until its first frame.
@@ -270,7 +270,7 @@ impl VideoItem {
                 {
                     *item.poster.borrow_mut() = Some(bitmap);
                     if let Some(surface) = item.surface() {
-                        surface.invalidate();
+                        item.redraw(&surface);
                     }
                 }
             }
@@ -452,14 +452,14 @@ impl VideoItem {
                 self.want_frame.set(Some(surface.clock() + FRAME_WAIT));
                 self.pump(surface);
             }
-            MF_MEDIA_ENGINE_EVENT_PAUSE => surface.invalidate(),
+            MF_MEDIA_ENGINE_EVENT_PAUSE => self.redraw(surface),
             MF_MEDIA_ENGINE_EVENT_ENDED => {
                 let repeat = self.props.borrow().as_ref().is_some_and(|p| p.repeat);
                 if !repeat {
                     self.status.ended.set(true);
                     self.emitter.emit(EventKind::End, || EventPayload::None);
                 }
-                surface.invalidate();
+                self.redraw(surface);
             }
             MF_MEDIA_ENGINE_EVENT_ERROR => {
                 if self.status.failed.replace(true) {
@@ -513,7 +513,7 @@ impl VideoItem {
         };
         if fresh && self.transfer(&engine) {
             self.want_frame.set(None);
-            surface.invalidate();
+            self.redraw(surface);
         }
         // SAFETY: calls on a live engine.
         let (paused, ended) = unsafe { (engine.IsPaused().as_bool(), engine.IsEnded().as_bool()) };
@@ -532,7 +532,7 @@ impl VideoItem {
                     .emit(EventKind::Progress, || progress_payload(time, duration));
                 // The control bar's time and scrubber move with it.
                 if self.controls() {
-                    surface.invalidate();
+                    self.redraw(surface);
                 }
             }
         }
@@ -671,6 +671,16 @@ impl VideoItem {
 
     fn surface(&self) -> Option<Rc<Surface>> {
         Surface::by_key(self.key)
+    }
+
+    /// What it draws changed: its view alone is drawn again, in the window it
+    /// is in. A playing video asks with every frame, so the rest of that
+    /// window, the app's other windows and the popups keep what they show.
+    fn redraw(&self, surface: &Surface) {
+        match super::view_of(surface, self.id) {
+            Some(view) => view.changed(),
+            None => surface.invalidate(),
+        }
     }
 
     fn draw_bar(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
@@ -829,6 +839,12 @@ impl Hosted for VideoItem {
         cx.pop();
     }
 
+    /// [`Self::draw`] clips the poster and the frame, which `cover` makes
+    /// larger than the view.
+    fn clips_to_bounds(&self) -> bool {
+        true
+    }
+
     fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
         // Only the drawn control bar: touches elsewhere go to the view.
         self.bar_shown(size) && x >= 0.0 && x < size.0 && y >= size.1 - BAR && y < size.1
@@ -879,7 +895,7 @@ impl Hosted for VideoItem {
             PointerKind::Up | PointerKind::Cancel => self.scrubbing.set(false),
             _ => return false,
         }
-        surface.invalidate();
+        self.redraw(&surface);
         true
     }
 
@@ -1712,6 +1728,155 @@ mod tests {
         });
         let item = VideoItem::new(surface, id);
         (app, id, item)
+    }
+
+    /// The window [`a_video_is_drawn_again_alone`] opens.
+    const WINDOW: NodeId = 7;
+
+    /// Dispatches what waits in this thread's queue: the engine's events.
+    fn pump_messages() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+        let mut msg = MSG::default();
+        // SAFETY: plain calls with a local message.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    /// A second window beside the video's: what the video shows changing
+    /// draws the video's area again, not the other window (#7689).
+    #[test]
+    fn a_video_is_drawn_again_alone() {
+        use std::time::{Duration, Instant};
+
+        let clip = std::env::temp_dir().join(format!("nsh-video-{}.mp4", std::process::id()));
+        std::fs::write(
+            &clip,
+            include_bytes!("../../../nsh-platform-macos/tests/host/clip.mp4"),
+        )
+        .unwrap();
+        for in_main in [true, false] {
+            let (app, id, item) = mount_test_video(200.0, 100.0);
+            let surface = app.surface();
+            crate::app_window::tests::open_test_window(surface, WINDOW, None);
+            if !in_main {
+                surface.apply(&nsh_core::MountBatch {
+                    items: vec![
+                        nsh_core::MountItem::Remove { id },
+                        nsh_core::MountItem::Insert {
+                            parent: WINDOW,
+                            child: id,
+                            before: None,
+                        },
+                    ],
+                });
+            }
+            let view = surface.view(id).expect("the video's view");
+            view.state_mut().natives.push(crate::view::Native {
+                rect: crate::geom::rect(0.0, 0.0, 200.0, 100.0),
+                item: item.clone(),
+            });
+            let props = VideoProps {
+                source: Some(clip.to_string_lossy().into()),
+                controls: true,
+                muted: true,
+                ..Default::default()
+            };
+            item.set(surface, &props, None);
+
+            // The windows' damage since the last call: the video's area in
+            // its own, nothing in the other.
+            let drawn_again = |what: &str| {
+                let windows = [
+                    surface.take_damage(),
+                    crate::app_window::tests::take_test_damage(surface, WINDOW),
+                ];
+                let (own, other) = if in_main { (0, 1) } else { (1, 0) };
+                let own = windows[own].as_ref().unwrap_or_else(|| {
+                    panic!("{what}, in_main {in_main}: its whole window is drawn")
+                });
+                assert_eq!(
+                    windows[other].as_deref(),
+                    Some(&[][..]),
+                    "{what}, in_main {in_main}: the other window is drawn"
+                );
+                for area in own {
+                    assert!(
+                        area.right <= 203.0 && area.bottom <= 103.0,
+                        "{what}: {area:?} reaches beyond the video"
+                    );
+                }
+                !own.is_empty()
+            };
+            let settle = || {
+                surface.take_damage();
+                crate::app_window::tests::take_test_damage(surface, WINDOW);
+            };
+            settle();
+
+            item.set(surface, &props, None);
+            assert!(drawn_again("props"));
+            let serial = item.serial.get();
+            for event in [MF_MEDIA_ENGINE_EVENT_PAUSE, MF_MEDIA_ENGINE_EVENT_ENDED] {
+                item.notified(surface, serial, event.0 as u32, 0, 0);
+                assert!(drawn_again("an event of the engine"));
+            }
+            for kind in [PointerKind::Down, PointerKind::Move, PointerKind::Up] {
+                item.scrubbing.set(kind != PointerKind::Down);
+                assert!(item.pointer(&ItemPointer {
+                    kind,
+                    x: 60.0,
+                    y: 90.0,
+                    clicks: 1,
+                    modifiers: crate::input::Modifiers::default(),
+                    button: 0,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                }));
+                assert!(drawn_again("the scrubber"));
+            }
+
+            // It plays: every frame and every step of the scrubber.
+            item.status.ended.set(false);
+            item.set(
+                surface,
+                &VideoProps {
+                    paused: false,
+                    progress_interval_ms: 100.0,
+                    ..props
+                },
+                None,
+            );
+            assert!(drawn_again("play"));
+            let mut frames = 0;
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while frames < 10 && !item.status.failed.get() && Instant::now() < deadline {
+                let whole = surface.whole_change();
+                pump_messages();
+                item.tick(surface, surface.clock());
+                // The windows of the tests on other threads take the
+                // activation from these, which draws all of them again.
+                if surface.whole_change() != whole {
+                    settle();
+                    continue;
+                }
+                frames += usize::from(drawn_again("a frame"));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!item.status.failed.get(), "the clip does not play");
+            assert_eq!(frames, 10, "the clip shows no frames");
+            assert!(item.frame.borrow().as_ref().is_some_and(|f| f.filled));
+
+            item.close();
+            // SAFETY: test app host window.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+        }
+        let _ = std::fs::remove_file(&clip);
     }
 
     #[test]

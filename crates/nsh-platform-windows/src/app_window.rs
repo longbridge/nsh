@@ -2494,6 +2494,15 @@ pub(crate) mod tests {
         get(surface, id).unwrap().scale.set(scale);
     }
 
+    /// What changed in window `id` since its last frame ([`Damage::take_for`]).
+    pub(crate) fn take_test_damage(
+        surface: &Surface,
+        id: NodeId,
+    ) -> Option<Vec<crate::view::WindowRect>> {
+        let window = get(surface, id).expect("test app window");
+        window.damage.take_for(&window.view)
+    }
+
     pub(crate) fn paint_test_window(surface: &Rc<Surface>, id: NodeId, size: (u32, u32)) {
         let win = get(surface, id).expect("test app window");
         win.show_state.set(ShowState::Opened);
