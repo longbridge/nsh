@@ -298,16 +298,20 @@ are `Restrict`, so out-of-range indices read in range as they do under wgpu. `ns
 encodes the layer for `nsh.js`'s `op_sh` as JSON: the program's key (its hash), both shaders, the block names, the
 words, the slots as `[word, kind]`, `animated`, `paused` and the optional `frameRate` of a fill.
 
-`nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on an `OffscreenCanvas` where there is
-one), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
+`nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on a `<canvas>` outside the
+document: Firefox copies an `OffscreenCanvas` through main memory), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
 corner of the shared canvas at its size times the device pixel ratio and zoom (at most 4096 a side), and the picture
 is copied on the GPU into the view's own `<canvas class="nsh-shader">` (`drawImage` of that corner), which is inserted
 first among the view's children and inherits its `border-radius`. The shared canvas fits the largest view that draws
 (`sharedCanvas`): setting a canvas's size reallocates its drawing buffer, and a canvas resized to each view in turn
 (a screen effect drawn among small shaders: twice a frame) costs more than the frames. It shrinks to the views that
-drew once they have needed less for a second (`fitSharedCanvas`). `shaderFrame` runs on `requestAnimationFrame` for
-views that are connected, in sight (an `IntersectionObserver`) and dirty or running, one callback at a time
-(`shaderFrameQueued`); animated values arrive as `op_a`'s `canvas:N` props and are written by `shaderSlot`.
+drew once they have needed less for a second (`fitSharedCanvas`). `shaderFrame` draws the
+views that are connected, in sight (an `IntersectionObserver`) and dirty or running, once per animation frame. It
+shares one `requestAnimationFrame` callback with the engine (`runFrame`): the player's own motions step first (an
+animated scroll, a zoom, a pull, a pan's momentum: `askStep`, never a callback of their own), then the engine's
+animations, then the shaders draw, so a shader and a view that move together show the same moment. A change that comes
+outside that frame waits for the next one. Animated values arrive as `op_a`'s `canvas:N` props and are written by
+`shaderSlot`.
 
 When only constant uniforms change, `encode::ShaderLayers` sends the changed word offsets and bits in one
 `sh` item. The DOM view updates its live buffer in place and keeps its clock, animated slots and pictures.

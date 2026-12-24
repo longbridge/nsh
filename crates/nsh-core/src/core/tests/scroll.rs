@@ -1269,6 +1269,21 @@ fn short_right_to_left_scroll_content_starts_at_the_right() {
     let batch = c.commit().unwrap();
     assert_eq!(left(&batch), Some(0.0));
     assert_eq!(scrolled(&batch), Some(108.0));
+    // And back: a platform clamps its offset to the content, so it scrolls
+    // while the content is still long.
+    apply(&mut c, vec![child(50.0)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(left(&batch), Some(300.0 - 8.0 - 50.0));
+    let order: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::ScrollBy { id: 2, dx, .. } => Some(("by", dx.0)),
+            MountItem::ScrollContent { id: 2, size } => Some(("content", size.width.0)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, [("by", -108.0), ("content", 58.0)]);
 
     // In a view that can zoom, the content lies in its own width, centered
     // by the platform or not: zoom would scale the room beside it.

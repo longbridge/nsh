@@ -176,11 +176,7 @@ unsafe impl r::Host for Js {
         self.free(args[0]);
         // SAFETY: inline tag check.
         if unsafe { qjs::JS_IsException(r) } {
-            let exception = unsafe { qjs::JS_GetException(cx) };
-            match boundary_of(cx, owner) {
-                Some(boundary) => catch(cx, boundary, exception),
-                None => keep_error(cx, exception),
-            }
+            fail_running(cx, owner);
             None
         } else {
             Some(r)
@@ -439,13 +435,16 @@ pub(crate) fn catch_pending(cx: *mut JsContext, owner: (u32, u32)) -> bool {
     !unsafe { qjs::JS_IsException(r) }
 }
 
-/// Hands the pending exception to error boundary `boundary` (its signal,
-/// borrowed).
-pub(crate) fn catch_pending_at(cx: *mut JsContext, boundary: JsValue) {
-    // SAFETY: an exception is pending; a dup for the list.
-    let (exception, boundary) =
-        unsafe { (qjs::JS_GetException(cx), qjs::JS_DupValue(cx, boundary)) };
-    catch(cx, boundary, exception);
+/// Hands the pending exception of the computation `owner` (from
+/// [`owner_handle`]) runs to the error boundary above it, or keeps it as the
+/// round's error, as a computation that fails does, for one that goes on.
+pub(crate) fn fail_running(cx: *mut JsContext, owner: (u32, u32)) {
+    // SAFETY: an exception is pending.
+    let exception = unsafe { qjs::JS_GetException(cx) };
+    match boundary_of(cx, owner) {
+        Some(boundary) => catch(cx, boundary, exception),
+        None => keep_error(cx, exception),
+    }
 }
 
 /// The context key of error boundaries (borrowed).
@@ -1680,6 +1679,17 @@ pub(crate) fn untracked_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R 
 /// with [`dispose_owner`].
 pub(crate) fn with_root<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> (u32, R) {
     r::with_root(Js::new(cx), f)
+}
+
+/// [`with_root`] for a computation that tracks what `f` reads, and keeps
+/// what `f` makes past its own next run.
+pub(crate) fn with_tracked_root<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> (u32, R) {
+    // SAFETY: the context's graph; not held across `f`.
+    let root = unsafe { graph(cx) }.root();
+    let previous = unsafe { graph(cx) }.enter_owner(root);
+    let r = f();
+    unsafe { graph(cx) }.leave_owner(previous);
+    (root, r)
 }
 
 /// Runs `f` under an existing owner, without making an independent root.

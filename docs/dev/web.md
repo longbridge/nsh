@@ -719,6 +719,8 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   After a batch every bound value goes out, so what it inserted (again) gets its values; on a frame, a gesture or a
   scroll only the values that changed since they last went (`UiAnimation::outputs`), so values that hold still cost a
   frame nothing however many views hold them.
+  A motion handed to the compositor covers the inline values, so whatever changes what it shows (an animation
+  replacing it on the same value, a value or an offset set) has to take it back in the same batch.
 - **Without frames** (a hidden tab, and often an iframe out of view: browsers run no `requestAnimationFrame` there),
   what an animation ends still happens on time, as on macOS (`Surface::keep_deadline`). After each call into the
   engine that asked for a frame, `Player.keepDeadline` asks `nsh_deadline` (through `Player.call`, so a query reached from inside another engine call waits for it) when the graph next has an animation that
@@ -836,7 +838,8 @@ page's animations holds too; `updateAsleep`, `sleepAfterFade`). The class clips 
 `content-visibility: auto`, so Chromium skips its content's style, layout and paint. Firefox and WebKit do not count
 the clip and draw as before. `auto`, not `hidden`: nothing inside `hidden` can take or keep the focus. Only the view
 has it, as Chromium checks each such element against the viewport every frame, and a scroll view does not sleep, as
-Chromium would report its offset as 0. The browser takes in styles
+Chromium would report its offset as 0. Scroll views in it lose their `reading-flow` until it wakes (`nsh-reading`):
+Chrome crashes on one in content it skips (`pitfalls.md`, "Web, browsers"). The browser takes in styles
 changed meanwhile only as the view wakes, so `endOldTransitions` ends the transitions they start, except those of
 the batch that wakes it. A second hash of each text in Rust tells two texts with the same name
 apart: the later one then gets a view's own rule.
@@ -925,8 +928,16 @@ browsers' touches into what phones report:
   embedded: the root's `nsh-embedded` below, and no `nsh-page` (`overscroll-behavior: none`) on `<html>`.
 - **Touches** pan only scroll views: the root is `touch-action: none` (`pan-x pan-y` when embedded, `nsh-embedded`,
   so that swipes the app does not take scroll the embedding page), scroll views `pan-x pan-y`, views with native
-  pans or pinches `none` (a `panActivation` gate along one axis leaves the other axis to the scroll views around), so
-  the page neither scrolls, zooms nor refreshes under the app and presses and pans get no `pointercancel`. Touch
+  pinches, rotations or pans along both axes `none`, so
+  the page neither scrolls, zooms nor refreshes under the app and presses and pans get no `pointercancel`. A pan with a
+  value bound along one axis (`panAxes`; the `g` op names the axes) leaves the other to the browser (`pan-y`, `pan-x`),
+  and so does a `panActivation` along one axis, which decides instead of the bound values while the view has a pan or a
+  responder (`gateOf`). `pickPan` then starts such a pan only for a touch or a pen that moves mostly along its axis, and
+  offers what it does not take to the pan around it, asking all of them again on every move, as
+  `nsh_core::input::pick` does; a drag left to a scroll can still turn and start a pan until the browser scrolls, within
+  24 pt of where it went down (`PAN_TURN`). Past that it is given up, where the native backends give up at the first
+  move that starts nothing: a view never jumps far to the finger. A mouse, which never scrolls, drags the nearest pan whichever way it starts. A pan that a finger or
+  a pen started prevents the root's `touchmove`, so a drag that turns stays the pan's. Touch
   scrolling is the browser's: a `pointercancel` in a scroll view starts its drag, `touchend` ends it, a scroll within
   150 ms after it begins the glide, `scrollend` ends it (`touchScroll`, `scrolled`, `scrollEnded`). A scroll view
   along one axis contains only that axis's overscroll, so a swipe across it chains to the scroll view around it.
@@ -970,6 +981,15 @@ browsers' touches into what phones report:
   stay `direction: ltr`: the core gives frames and offsets from the left in either direction, while a browser scrolls a
   right-to-left box from its right end to negative offsets, and what lies past its right edge is out of reach. What is
   in them has the root's direction again.
+- **A horizontal list right to left** (`mirrored` in `op_sc`): the core counts its cells and offsets from its start, at
+  the right. Its box stays `direction: ltr` and `nsh.js` converts at the edges: a cell's `left` is
+  `calc(var(--nsh-mirror) - x - width)`, `--nsh-mirror` the wider of the content and the list, so no cell is placed
+  again as the content grows; offsets to and from the core are the largest one less `scrollLeft` (`offsetX`). As the
+  content or the list changes width, `settleMirrors` keeps its distance from the right, at the end of the batch or
+  before the core's next scroll in it. The browser's offset and the core's then change apart, so the core is told when
+  its own does (`mirrorMoved`), with or without a `scroll` event. A cell the core parks far to the left stays there:
+  mirrored, the list would scroll to it. The arrow keys go where they point; the other keys and a vertical wheel go
+  onward, to the left.
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while

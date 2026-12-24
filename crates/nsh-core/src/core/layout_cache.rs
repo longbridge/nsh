@@ -14,12 +14,14 @@
 //! relayouts. The cache only says whether that one still stands and is
 //! handed it to answer from.
 
-use std::cell::Cell;
+use std::{cell::Cell, num::NonZeroU8};
 
 use taffy::{
     AvailableSpace, CollapsibleMarginSet, LayoutInput, LayoutOutput, RequestedAxis, RunMode, Size,
     SizingMode,
 };
+
+use super::layout_tree::Images;
 
 /// As many measuring answers as Taffy keeps.
 const CACHE_SIZE: usize = 9;
@@ -102,13 +104,24 @@ fn mode(input: &LayoutInput) -> u8 {
 }
 
 /// The items in a node that read the width of the box they are in
-/// (`View::widths_in`).
+/// (`View::widths_in`), in one byte of the node.
 #[derive(Clone, Copy)]
-pub(super) struct Widths {
+pub(super) struct Widths(NonZeroU8);
+
+impl Widths {
+    pub(super) fn new(own: bool, under: u8) -> Self {
+        Self(NonZeroU8::MIN | u8::from(own) << 1 | under << 2)
+    }
+
     /// Whether the node has such items itself.
-    pub(super) own: bool,
+    pub(super) fn own(self) -> bool {
+        self.0.get() & 2 != 0
+    }
+
     /// How many boxes that have are inside each other in it, up to a limit.
-    pub(super) under: u8,
+    pub(super) fn under(self) -> u8 {
+        self.0.get() >> 2
+    }
 }
 
 /// A node's cached layouts.
@@ -126,6 +139,8 @@ pub(crate) struct LayoutCache {
     /// `View::widths_in` the node (`layout_tree.rs`), once asked: that only
     /// changes with its cache cleared.
     pub(super) widths_in: Cell<Option<Widths>>,
+    /// The images in the node (`View::images_in`), once asked, likewise.
+    pub(super) images: Cell<Option<Images>>,
 }
 
 impl LayoutCache {
@@ -138,6 +153,7 @@ impl LayoutCache {
             mode: 0,
             nest: 0,
             widths_in: Cell::new(None),
+            images: Cell::new(None),
         }
     }
 
@@ -216,6 +232,7 @@ impl LayoutCache {
     pub(crate) fn clear(&mut self) {
         self.laid_out = false;
         self.widths_in.set(None);
+        self.images.set(None);
         self.clear_measures();
     }
 

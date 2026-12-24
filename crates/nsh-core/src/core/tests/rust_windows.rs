@@ -1598,6 +1598,96 @@ fn the_first_app_window_inherits_the_launch_defaults() {
 }
 
 #[test]
+fn a_window_replacing_the_first_one_inherits_the_launch_defaults_again() {
+    use crate::desktop::{MainWindowOptions, WindowAttributes};
+    let open = |c: &mut Core<FakeEngine>, node: NodeId, window_id: &str| {
+        let mut open = OpenWindow::default();
+        open.options.id = window_id.into();
+        for op in [
+            Op::Create {
+                id: node,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: crate::ROOT_ID,
+                child: node,
+                before: None,
+            },
+            Op::Command {
+                id: node,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+            },
+        ] {
+            c.apply(op).unwrap();
+        }
+    };
+    let close = |c: &mut Core<FakeEngine>, node: NodeId| {
+        c.apply(Op::Remove {
+            parent: crate::ROOT_ID,
+            child: node,
+        })
+        .unwrap();
+        c.apply(Op::Release { id: node }).unwrap();
+    };
+    // The windows a commit opens, and whether each got the defaults.
+    let opened = |c: &mut Core<FakeEngine>| -> Vec<(String, bool)> {
+        window_commands(&c.commit().unwrap())
+            .into_iter()
+            .filter_map(|(_, command)| match command {
+                DesktopCommand::OpenWindow(open) => {
+                    let size = open.options.default_size == Some(size(px(900.0), px(600.0)));
+                    let title = open.options.attributes.title.as_deref() == Some("Mail");
+                    assert_eq!(size, title, "all of the defaults or none");
+                    Some((open.options.id.clone(), size))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_main_window(&MainWindowOptions {
+        default_size: Some(size(px(900.0), px(600.0))),
+        attributes: WindowAttributes {
+            title: Some("Mail".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    open(&mut c, 10, "main");
+    open(&mut c, 11, "aside");
+    assert_eq!(
+        opened(&mut c),
+        [("main".to_owned(), true), ("aside".to_owned(), false)]
+    );
+    // Replaced within a commit, whether the closing one goes before the new
+    // one opens or after; the other window has none to inherit.
+    close(&mut c, 10);
+    open(&mut c, 20, "main");
+    close(&mut c, 11);
+    open(&mut c, 21, "aside");
+    assert_eq!(
+        opened(&mut c),
+        [("main".to_owned(), true), ("aside".to_owned(), false)]
+    );
+    open(&mut c, 30, "main");
+    close(&mut c, 20);
+    assert_eq!(opened(&mut c), [("main".to_owned(), true)]);
+    // Closed for good: a window opened later under its id opens as it asks,
+    // and so does one replacing that, also under the first one's node id.
+    close(&mut c, 30);
+    assert_eq!(opened(&mut c), []);
+    open(&mut c, 30, "main");
+    assert_eq!(opened(&mut c), [("main".to_owned(), false)]);
+    close(&mut c, 30);
+    open(&mut c, 40, "main");
+    assert_eq!(opened(&mut c), [("main".to_owned(), false)]);
+}
+
+#[test]
 fn the_screen_saver_launch_level_needs_a_grant_even_on_exempt_windows() {
     use crate::{
         access::{Access, Capabilities},

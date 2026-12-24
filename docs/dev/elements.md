@@ -564,7 +564,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `UIA_LevelPropertyId`, `current` and `invalid` in `AriaProperties`, `invalid` also as `IsDataValidForForm` false;
   Linux GTK's roles, `Pressed` on buttons, `Level`, `Invalid` (AT-SPI's invalid entry); GPUI AccessKit's roles,
   `toggled`, `level`, `aria_current`, `invalid`; the web the ARIA attributes (`aria-invalid` on an input's field
-  too). `accessibilityActiveDescendant` and `accessibilityControls` (`aria-activedescendant`, `aria-controls`) name
+  too; `selected` on a button as `aria-pressed`, ARIA having no `aria-selected` there: `false` once it has been
+  selected, an explicit `pressed` wins, and one with `current`, `has_popup` or `expanded` gets none).
+  `accessibilityActiveDescendant` and `accessibilityControls` (`aria-activedescendant`, `aria-controls`) name
   another element by its ref: the item active inside a focused control, the element it controls. The core looks the
   refs up each round into the native ids of `Accessibility::active_descendant` / `controls` (`core/relations.rs`),
   so what is named may render later or go away; the web sets the ARIA attributes on the focused element (an input's
@@ -986,7 +988,17 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   into the overlay, detached again when the prop changes). The core takes elements only: it draws no bubble, the look
   is the app's. A function given as the prop (in a development bundle an app's component is its hot proxy's memo) is
   followed by each renderer with a binding of its own (`followed` in nsh-js' `dom.rs`, `prop` in the browser runtime's
-  `browser/dom.js`), so the core gets the element it gives, again whenever that changes. An element that is a hint
+  `browser/dom.js`), so the core gets the element it gives, again whenever that changes. Reading the prop builds the
+  element (`tooltip={<Tooltip>…</Tooltip>}` is a getter in a props object), so what reads a whole props object in one
+  effect (a component's props, a `List`'s, a spread on a host element) leaves the props the spec types as elements,
+  `tooltip` and `dragPreview` (`ELEMENT_PROPS`, `FOLLOWED` in `browser/dom.js`), to a binding of their own, made only
+  where one is given and owned by the view's owner (`bind_element`, `bindElement`), as an attribute written on a host
+  element has. The element is built once, replaced when what it reads itself changes and let go with the view. Read
+  with the other props, it would be built again whenever one of them changes: a `Tooltip` on screen goes with the one
+  replaced, and one the pointer rests for never comes, as a new hint overlay waits for the pointer to come in again.
+  Two cases still build it again with other props: a function spread (`{...look()}`) that gives the element as a plain
+  value, which is of that call, and an element prop under a later function spread of the same component
+  (`<Button tooltip={…} {...look()}>`), as `merge` calls the function to answer each read. An element that is a hint
   overlay itself (`nsh/base`'s `Tooltip`, once its view
   made its root one) replaces the core's overlay, with its own placement, delay, look and events
   (`adopt_hint_tooltips`, each commit before the overlays are shown). Released with the element. It counts for nothing else: text skips overlays, and

@@ -7,7 +7,7 @@ import Nav from './Nav.astro';
 import SiteFooter from './SiteFooter.astro';
 import Badge from './ui/Badge.astro';
 import Button from './ui/Button.astro';
-import { getShowcaseReadme, type ShowcaseApp } from '../lib/showcases';
+import { getShowcaseReadme, servedName, type ShowcaseApp } from '../lib/showcases';
 import { url, type Lang } from '../lib/site';
 
 export interface Props {
@@ -21,7 +21,7 @@ const media = url(`apps/${app.id}`);
 const html = app.hasReadme ? await getShowcaseReadme(app, media) : '';
 // Screenshots the README places in its text appear there, not twice.
 const external = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg>';
-const previews = app.previews.filter((name) => !html.includes(`${media}/${name}`));
+const previews = app.previews.filter((name) => !html.includes(`${media}/${servedName(app, name)}`));
 ---
 
 <BaseLayout
@@ -48,7 +48,7 @@ const previews = app.previews.filter((name) => !html.includes(`${media}/${name}`
       </nav>
     </header>
     <div class:list={['showcase-detail__previews', { 'showcase-detail__previews--tall': previews.length > 1 && previews.every((name) => app.tall.includes(name)) }]}>
-      {previews.map((name, index) => <img src={`${media}/${name}`} alt={`${app.name} — ${index + 1}`} loading={index ? 'lazy' : 'eager'} decoding="async" />)}
+      {previews.map((name, index) => <img src={`${media}/${servedName(app, name)}`} alt={`${app.name} — ${index + 1}`} loading={index ? 'lazy' : 'eager'} decoding="async" />)}
     </div>
     {html && <div class="showcase-detail__readme" lang="en" set:html={html} />}
   </main>

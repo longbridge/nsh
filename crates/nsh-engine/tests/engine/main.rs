@@ -86,6 +86,7 @@ mod storage;
 mod system;
 mod test_ui;
 mod theme;
+mod tooltips;
 mod ui_scale;
 mod url_scheme;
 mod web_url_schemes;

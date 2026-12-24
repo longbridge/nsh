@@ -2619,6 +2619,9 @@ pub struct Core<M: TextEngine> {
     /// The launch defaults were given to the first window that opened this
     /// run: a later window after every window closed is not the first.
     launch_defaults_applied: bool,
+    /// The open window that has the launch defaults: one replacing it under
+    /// the same id within a commit gets them too. `None` once it closed.
+    launch_window: Option<NodeId>,
     /// Content size override for the first `WindowKind::Normal` app window
     /// opened this run ([`Core::__set_first_window_size`]): set by
     /// `nsh test --target` when `open(entry, { width, height })` gave both
