@@ -75,12 +75,14 @@ public final class DevActivity extends Activity {
         view.ownSystemBars();
         view.setMediaSessionEnabled(true);
         setContentView(view);
-        // The CLI's launch (its `url` or `package`) is no notification's press: its extras are the CLI's.
-        if (!getIntent().hasExtra("url") && !getIntent().hasExtra("package")) {
-            view.handleNotificationIntent(getIntent());
+        // A recreated activity's intent was handed in already, also by a process that is gone.
+        if (state == null) {
+            // The CLI's launch (its `url` or `package`) is no notification's press: its extras are the CLI's.
+            if (!getIntent().hasExtra("url") && !getIntent().hasExtra("package")) {
+                view.handleNotificationIntent(getIntent());
+            }
+            view.handleUrlSchemeIntent(getIntent());
         }
-        // A recreated activity's intent was handed in already.
-        if (state == null) view.handleUrlSchemeIntent(getIntent());
         String pkg = getIntent().getStringExtra("package");
         if (pkg != null) {
             trust = new NshTrust(new java.io.File(getCacheDir(), "nsh-trust"));
