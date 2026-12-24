@@ -33,7 +33,7 @@ use nsh_core::{
     AttributedText, Bounds, LayoutAnimation, Matrix, Points, SharedResize, Size, TransformKind,
     ViewKind, ViewStyle,
     canvas::Damage,
-    transition::{self, Extra},
+    transition::{self, CarriedFrame, Extra},
 };
 
 use crate::{
@@ -225,6 +225,19 @@ pub(crate) fn frame_changed(
         }
     });
     view.moved();
+}
+
+/// `view` goes on with the move `carried` of the view whose place it takes at
+/// `start` (`MountItem::FrameFrom`), which its frame already shows.
+pub(crate) fn resume_frame(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    carried: CarriedFrame,
+    start: Bounds<Points>,
+) {
+    if !reduce_motion(surface) && !navigated(view) {
+        animate(surface, view, |live| live.resume_frame(carried, start));
+    }
 }
 
 /// Properties macOS currently animates per frame. Foreground `filter: blur()`

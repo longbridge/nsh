@@ -1405,7 +1405,9 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
                 t.delay_ms,
                 json_str(&easing),
                 json_str(&kebab(&format!("{:?}", t.property))),
-                spring.map_or("null".to_owned(), |[zeta, omega]| format!("[{zeta},{omega}]"))
+                spring.map_or("null".to_owned(), |[zeta, omega]| format!(
+                    "[{zeta},{omega}]"
+                ))
             )
         }
     }
@@ -1560,6 +1562,17 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(frame.size.width.0)
                 .num(frame.size.height.0)
                 .end();
+        }
+        MountItem::FrameFrom { id, from, by } => {
+            out.item("ff").num(*id).num(*from).num(match by.side {
+                None => 0,
+                Some(nsh_core::geometry::Axis::Horizontal) => 1,
+                Some(nsh_core::geometry::Axis::Vertical) => 2,
+            });
+            for rate in by.rates {
+                out.num(rate);
+            }
+            out.end();
         }
         MountItem::FrameContent { id, resize, size } => {
             out.item("fc")
@@ -2629,7 +2642,11 @@ mod tests {
             ..ViewStyle::default()
         };
         let ms = physical.settle_ms();
-        assert!(view_css(&style).0.contains(&format!("/*spring 0.5 0.02 {ms} 0*/")));
+        assert!(
+            view_css(&style)
+                .0
+                .contains(&format!("/*spring 0.5 0.02 {ms} 0*/"))
+        );
         style.transition = Some(Transition::default());
         assert!(!view_css(&style).0.contains("spring"));
     }

@@ -25,6 +25,12 @@
 //! typesets it again. iOS, whose other transitions are Core Animation's,
 //! steps the same [`TextColor`] on a display link of its own.
 //!
+//! A view that takes the place of one on its way (a shared element sent
+//! back, `MountItem::FrameFrom`) goes on with that one's move: the backend
+//! takes it from the old view's [`Live`] ([`CarriedFrames`]) and gives it to
+//! the new one's ([`Live::resume_frame`]), which the next move takes over
+//! from as if it were its own.
+//!
 //! A shared element's move (`MountItem::FrameContent`) also says how the
 //! view's children follow the frame while it moves: clipped to it
 //! ([`Live::clips_content`]), and maybe scaled to it
@@ -40,10 +46,12 @@
 
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
+
 use crate::{
-    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, Gradient,
-    KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points,
-    SharedResize, Transform, TransformKind, Transition, TransitionProps, ViewStyle,
+    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, FrameCarry,
+    Gradient, KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, NodeId,
+    Points, SharedResize, Transform, TransformKind, Transition, TransitionProps, ViewStyle,
     animation::first_frame_stall,
     element::spring_carry,
     geometry::{Percentage, Point, Radians, Size, deg},
@@ -298,6 +306,19 @@ impl Live {
             from,
             to,
             timing,
+            content: None,
+        });
+    }
+
+    /// The view goes on with the move `carried` of another, whose place it
+    /// takes at `start` (where it would be had that move ended): it shows
+    /// [`CarriedFrame::shown`] and moves on to `start`, or to where
+    /// [`Live::move_frame`] sends it next, at the speeds it has.
+    pub fn resume_frame(&mut self, carried: CarriedFrame, start: Bounds<Points>) {
+        self.frame = Some(FrameTrack {
+            from: beside(start, carried.from),
+            to: start,
+            timing: carried.timing,
             content: None,
         });
     }
@@ -1074,6 +1095,103 @@ struct FrameTrack {
     content: Option<(SharedResize, Size<Points>)>,
 }
 
+/// The frame move of a view on its way, for the view that takes its place
+/// ([`Live::resume_frame`]).
+pub struct CarriedFrame {
+    /// Where it started and where it shows, from where it goes (`x`, `y`,
+    /// width, height).
+    from: [f32; 4],
+    shown: [f32; 4],
+    timing: Timing,
+}
+
+impl CarriedFrame {
+    /// Where the view shows, taking the other's place at `start`.
+    pub fn shown(&self, start: Bounds<Points>) -> Bounds<Points> {
+        beside(start, self.shown)
+    }
+}
+
+/// The frame moves the batch being applied hands on
+/// (`MountItem::FrameFrom`), by the view that goes on with each.
+#[derive(Default)]
+pub struct CarriedFrames(FxHashMap<NodeId, CarriedFrame>);
+
+impl CarriedFrames {
+    /// View `id` goes on with the move of the view that shows at `shown` and
+    /// animates as `live` says, its numbers carried over as `by` says.
+    /// Nothing when that one does not move.
+    pub fn carry(
+        &mut self,
+        id: NodeId,
+        by: FrameCarry,
+        shown: Bounds<Points>,
+        live: Option<&Live>,
+    ) {
+        let Some(track) = live.and_then(|live| live.frame.as_ref()) else {
+            return;
+        };
+        let mut timing = track.timing.clone();
+        let mut speeds = [0.0; 4];
+        for &((_, i), speed) in &timing.speeds {
+            if let Some(s) = speeds.get_mut(usize::from(i)) {
+                *s = speed;
+            }
+        }
+        if !timing.speeds.is_empty() {
+            timing.speeds = (0u16..)
+                .zip(by.carry(speeds))
+                .map(|(i, s)| ((0, i), s))
+                .collect();
+        }
+        self.0.insert(
+            id,
+            CarriedFrame {
+                from: by.carry(apart(track.from, track.to)),
+                shown: by.carry(apart(shown, track.to)),
+                timing,
+            },
+        );
+    }
+
+    /// The move view `id` goes on with, for its next frame.
+    pub fn take(&mut self, id: NodeId) -> Option<CarriedFrame> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.remove(&id)
+    }
+
+    /// The batch is applied.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// How far `a` is from `b`: `x`, `y`, width, height.
+fn apart(a: Bounds<Points>, b: Bounds<Points>) -> [f32; 4] {
+    [
+        a.origin.x.0 - b.origin.x.0,
+        a.origin.y.0 - b.origin.y.0,
+        a.size.width.0 - b.size.width.0,
+        a.size.height.0 - b.size.height.0,
+    ]
+}
+
+/// The frame `by` ([`apart`]) from `frame`.
+fn beside(frame: Bounds<Points>, by: [f32; 4]) -> Bounds<Points> {
+    Bounds {
+        origin: Point {
+            x: Points(frame.origin.x.0 + by[0]),
+            y: Points(frame.origin.y.0 + by[1]),
+        },
+        size: Size {
+            width: Points((frame.size.width.0 + by[2]).max(0.0)),
+            height: Points((frame.size.height.0 + by[3]).max(0.0)),
+        },
+    }
+}
+
 struct StyleTrack {
     from: Box<ViewStyle>,
     to: Box<ViewStyle>,
@@ -1623,7 +1741,7 @@ fn mix_rect(a: Bounds<Points>, b: Bounds<Points>, mix: &mut Mix) -> Bounds<Point
 }
 
 #[cfg(test)]
-mod motion_tests;
+pub(crate) mod motion_tests;
 
 #[cfg(test)]
 mod tests {

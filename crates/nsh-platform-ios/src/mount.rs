@@ -819,6 +819,10 @@ pub(crate) struct Mounter {
     /// (`MountItem::FrameContent`): the view, the mode and the size its
     /// children are laid out at.
     frame_content: Option<(NodeId, nsh_core::SharedResize, nsh_core::Size<Points>)>,
+    /// How far the views that go on with another's move
+    /// (`MountItem::FrameFrom`) start from their next frames in the batch:
+    /// `x`, `y`, width, height.
+    carried: Vec<(NodeId, [f32; 4])>,
     /// Numbers the moves whose content follows them, so the end of one
     /// leaves a later one running ([`Mounter::content_followed`]).
     follow_runs: Cell<u64>,
@@ -1035,6 +1039,7 @@ impl Mounter {
             keyboard_pending: false,
             layout_animation: None,
             frame_content: None,
+            carried: Vec::new(),
             follow_runs: Cell::new(0),
             batch_motion: 0.0,
             created: Vec::new(),
@@ -1140,6 +1145,7 @@ impl Mounter {
             self.animate_appearing(&animation);
         }
         self.frame_content = None;
+        self.carried.clear();
         self.created.clear();
         self.stale_values.clear();
         self.finish_navigation();
@@ -1770,7 +1776,25 @@ impl Mounter {
             MountItem::FrameContent { id, resize, size } => {
                 self.frame_content = Some((id, resize, size));
             }
-            MountItem::Frame { id, frame } => {
+            MountItem::FrameFrom { id, from, by } => {
+                if let Some(s) = self.slot(from)
+                    && let Some(off) = shown_off(s.native.view())
+                {
+                    self.carried.push((id, by.carry(off)));
+                }
+            }
+            MountItem::Frame { id, mut frame } => {
+                // It takes the place of a view on its way: it starts where
+                // that one shows. UIKit moves it on from there, from rest.
+                if !self.carried.is_empty()
+                    && let Some(at) = self.carried.iter().position(|&(v, _)| v == id)
+                {
+                    let (_, off) = self.carried.swap_remove(at);
+                    frame.origin.x.0 += off[0];
+                    frame.origin.y.0 += off[1];
+                    frame.size.width.0 = (frame.size.width.0 + off[2]).max(0.0);
+                    frame.size.height.0 = (frame.size.height.0 + off[3]).max(0.0);
+                }
                 // What `FrameContent` said holds for this frame alone.
                 let content = self.frame_content.take_if(|(v, ..)| *v == id);
                 self.frames_applied = true;
@@ -7782,6 +7806,31 @@ fn opaque_backdrop(frame: CGRect, viewport: CGSize, color: Color) -> Option<Colo
         && frame.origin.x + frame.size.width >= width
         && frame.origin.y + frame.size.height >= height)
         .then_some(color)
+}
+
+/// How far `view` shows from where its frame's animation goes, as the core
+/// has frames (without its transform): `x`, `y`, width, height. `None` when
+/// it does not move.
+fn shown_off(view: &UIView) -> Option<[f32; 4]> {
+    let layer = view.layer();
+    layer.animationKeys()?;
+    // SAFETY: the presentation copy is only read.
+    let shown = unsafe { layer.presentationLayer() }?;
+    let ((at, size), (to, to_size)) = (
+        (shown.position(), shown.bounds().size),
+        (layer.position(), layer.bounds().size),
+    );
+    let (width, height) = (size.width - to_size.width, size.height - to_size.height);
+    // The position is that of the center.
+    Some(
+        [
+            at.x - to.x - width / 2.0,
+            at.y - to.y - height / 2.0,
+            width,
+            height,
+        ]
+        .map(|v| v as f32),
+    )
 }
 
 /// Sets a frame through `bounds` + `center`: `frame` is undefined for

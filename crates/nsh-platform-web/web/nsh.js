@@ -4550,11 +4550,19 @@ class Player {
     // animation's frame); a new one's first frame does not animate, nor
     // does a sticky cell's (the browser keeps it in its track).
     const update = this.layoutAnimation?.update;
+    // It takes the place of a view on its way (`op_ff`): it starts where that
+    // one shows, and its next frame moves on from there.
+    const carried = this.carried?.get(id);
+    if (carried && update) this.carried.delete(id);
+    else if (carried) {
+      const { by } = carried;
+      [x, y, w, h] = [x + by[0], y + by[1], Math.max(0, w + by[2]), Math.max(0, h + by[3])];
+    }
     const from = update && el._frame && !el._track && !this.navigated(el, el.parentNode) ? this.shownFrame(el) : null;
     // What `op_fc` said holds for this frame alone.
     const content = this.frameContent?.[0] === id ? this.frameContent : null;
     if (content) this.frameContent = null;
-    const speeds = from && this.frameSpeeds(el, update);
+    const speeds = from && (carried ? carried.speeds(update) : this.frameSpeeds(el, update));
     el._frameAnimation?.cancel();
     el._frameAnimation = null;
     this.endContent(el);
@@ -5800,6 +5808,23 @@ class Player {
     this.layoutAnimation = this.reduceMotion() ? null : { create, update, delete: del };
   }
 
+  /** View `id` goes on with the frame move of view `from`, whose place it
+   * takes (`MountItem::FrameFrom`): how far that one shows from where it
+   * goes and how fast it moves, each number times its rate, or all by its
+   * width (`side` 1) or height (2) alone. `op_f` takes it up. */
+  op_ff([, id, from, side, ...rates]) {
+    const old = this.view(from);
+    if (!old?._frameAnimation) return;
+    const carry = (v) => rates.map((rate, i) => rate * v[side ? side + 1 : i]);
+    const by = carry(this.shownFrame(old).map((v, i) => v - old._frame[i]));
+    const { _motion: motion, currentTime: at } = old._frameAnimation;
+    const speeds = (t) => {
+      const own = this.speedsAt(motion, at, t);
+      return own && carry(own);
+    };
+    (this.carried ??= new Map()).set(id, { by, speeds });
+  }
+
   /** How the content of view `id` follows its next frame, a shared
    * element's move (`MountItem::FrameContent`): `mode` 0 clips it, 1 also
    * scales it from `w` × `h`, the size it is laid out at. */
@@ -5878,9 +5903,13 @@ class Player {
    * and interrupts one. */
   frameSpeeds(el, t) {
     const running = el._frameAnimation;
-    const old = running?._motion;
+    return running && this.speedsAt(running._motion, running.currentTime, t);
+  }
+
+  /** `frameSpeeds` of the move `old`, `time` into its animation. */
+  speedsAt(old, time, t) {
     if (!old?.t.spring || !t.spring || t.delay > 0) return null;
-    const at = running.currentTime - old.t.delay;
+    const at = time - old.t.delay;
     // At its start (no frame since) it moves only at the speeds it took over.
     if (!(old.speeds ? at >= 0 : at > 0) || at >= old.t.duration) return null;
     const { pRate, carryRate } = springAt(old.t.spring, at);
@@ -6025,6 +6054,7 @@ class Player {
   endLayoutAnimation() {
     this.layoutAnimation = null;
     this.frameContent = null;
+    this.carried = null;
     const appearing = this.appearing;
     const disappearing = this.disappearing;
     if (appearing.length) this.appearing = [];
