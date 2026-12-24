@@ -53,6 +53,7 @@ final class InputBox extends FrameLayout implements Node {
     /** The text as last reported or set. */
     private String known = "";
     private boolean multiline;
+    private boolean selectOnFocus;
 
     boolean multiline() {
         return multiline;
@@ -644,6 +645,7 @@ final class InputBox extends FrameLayout implements Node {
         }
         // TextView's own `selectAllOnFocus`: any focus (a tap, a key, `requestFocus`) selects the text; a tap that
         // focuses keeps that selection rather than placing the caret, and one on the focused field places it.
+        this.selectOnFocus = selectOnFocus;
         edit.setSelectAllOnFocus(selectOnFocus);
         edit.setHighlightColor(hasSelectionColor ? TextBox.highlightColor(selectionColor) : 0x5533b5e5);
         tintHandles(hasSelectionColor ? selectionColor : null);
@@ -1058,6 +1060,19 @@ final class InputBox extends FrameLayout implements Node {
     void select(int start, int end) {
         int length = edit.length();
         edit.setSelection(Math.min(start, length), Math.min(Math.max(start, end), length));
+    }
+
+    /**
+     * Puts the caret where a tap at ({@code x}, {@code y}) in this view would (`Command::SetSelectionAt`, after the
+     * focus a press passed on to the input gave it): nothing while it is not focused, nor when that focus selected
+     * the whole text (`selectTextOnFocus`), as a tap's keeps that.
+     */
+    void placeCaret(float x, float y) {
+        if (!edit.hasFocus()) return;
+        int length = edit.length();
+        if (selectOnFocus && length > 0 && edit.getSelectionStart() == 0 && edit.getSelectionEnd() == length) return;
+        int offset = edit.getOffsetForPosition(x - edit.getLeft(), y - edit.getTop());
+        if (offset >= 0) edit.setSelection(Math.min(offset, length));
     }
 
     /** Autofill: a hint ("" for none, null for the default). */

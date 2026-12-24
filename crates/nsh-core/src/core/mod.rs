@@ -43,6 +43,8 @@ mod shared_layout;
 mod slots;
 mod sticky;
 mod style;
+#[cfg(not(target_arch = "wasm32"))]
+mod temp_media;
 mod terminal_layout;
 #[cfg(test)]
 mod tests;
@@ -51,11 +53,16 @@ mod text_measure;
 mod touch;
 mod tree;
 mod ui_scale;
+#[cfg(not(target_arch = "wasm32"))]
+mod video_source;
 mod viewport;
 mod views;
 mod watch;
 mod web_evaluation;
 mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use video_source::VideoWritten;
+
 use self::{helpers::*, text_measure::*};
 
 /// The most network image checks [`Core`] remembers for its canvases; past
@@ -502,6 +509,9 @@ struct ScrollState {
     /// `issued` (moved by the `ScrollBy`s after it), until a report shows
     /// it applied: `reveal` starts from there.
     target: Option<(u32, (f32, f32))>,
+    /// Where the last `ScrollTo` lands, kept for a view that listens to
+    /// `onScrollEnd` ([`Core::scroll_landed`]).
+    landing: Option<Box<parent_viewport::Landing>>,
     /// The lists virtualized against this scroll view (`viewport="parent"`;
     /// empty for nearly every scroll view).
     dependents: Vec<Key>,
@@ -545,6 +555,7 @@ impl Default for ScrollState {
             step: (0.0, 0.0),
             issued: 0,
             target: None,
+            landing: None,
             dependents: Vec::new(),
             pending: Vec::new(),
             asked: None,
@@ -817,6 +828,10 @@ impl Positional {
     const SPACING: Self = Self(8);
     /// It is styled with the margin its parent's `space-*` gives it.
     const SPACED: Self = Self(16);
+    /// Detached from an `@container` subtree (`Core::detach`): its classes
+    /// and those under it are resolved again on the next insert
+    /// (`Core::container_moved`), not on detach.
+    const LEFT_CONTAINER: Self = Self(32);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -1201,6 +1216,11 @@ impl Node {
     /// It is styled with the margin its parent's `space-*` gives it.
     fn spaced(&self) -> bool {
         self.positional.has(Positional::SPACED)
+    }
+
+    /// Detached from an `@container` subtree (`Core::detach`).
+    fn left_container(&self) -> bool {
+        self.positional.has(Positional::LEFT_CONTAINER)
     }
 
     /// Its rare parts, the defaults while it has set none.
@@ -2198,6 +2218,9 @@ pub struct Core<M: TextEngine> {
     /// The `@container` views, with the content width their descendants'
     /// `@md:` classes were last resolved at (`Core::sync_containers`).
     containers: Vec<classes::Container>,
+    /// Detached nodes with `Node::left_container` set, so apps without
+    /// containers skip the container check on insert and detach.
+    left_containers: usize,
     /// The scroll views such lists asked to scroll in this commit.
     outer_asked: Vec<Key>,
     /// The scroll views pinned to an edge (`edge_pin.rs`).
@@ -2657,11 +2680,16 @@ pub struct Core<M: TextEngine> {
     overlay_state: overlay::Overlays,
     /// Drag sources, drop destinations and the drag going on (`drag.rs`).
     drag: drag::DragState,
+    /// The files of the videos given a `blob:` URL or a `data:` URI.
+    #[cfg(not(target_arch = "wasm32"))]
+    videos: video_source::Videos,
 }
 
 impl<M: TextEngine + 'static> Core<M> {
     /// Creates a core whose root view (id [`ROOT_ID`]) fills `viewport`.
     pub fn new(text_engine: M, viewport: Size<Points>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        temp_media::sweep_at_start();
         let mut core = Self::with_engine(text_engine, viewport);
         core.geometry_engine = Some(core.text_engine.clone());
         // Components that run once measure text with it.

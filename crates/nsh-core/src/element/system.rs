@@ -801,6 +801,7 @@ fn errno_name(errno: i32) -> Option<&'static str> {
         (libc::EBADF, "EBADF"),
         (libc::EBUSY, "EBUSY"),
         (libc::EINVAL, "EINVAL"),
+        (libc::EIO, "EIO"),
         (libc::EMFILE, "EMFILE"),
         (libc::ENFILE, "ENFILE"),
         (libc::ENOSPC, "ENOSPC"),
