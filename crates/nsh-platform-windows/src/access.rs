@@ -822,7 +822,17 @@ enum Focused {
     TextSpan(NodeId, text_spans::SpanId),
 }
 
-/// Who gave an element the accessibility focus.
+/// An entry of [`FOCUS`].
+#[derive(Debug, Clone, Copy)]
+struct ExplicitFocus {
+    target: Focused,
+    /// The element the app put the focus on last, wherever a client moved it
+    /// since: inside the control with the keyboard it is that control's
+    /// current row, where [`keyboard_focus_kept`] brings the focus back to.
+    row: Option<NodeId>,
+}
+
+/// Who gives an element the accessibility focus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FocusedBy {
     /// The app (`AccessibilityFocus`), as it does for the current row of a
@@ -843,9 +853,9 @@ thread_local! {
     /// The element given the accessibility focus (`AccessibilityFocus`,
     /// UIA's `SetFocus`) since the keyboard focus last moved in its window, by
     /// `(surface key, window root id)`: it comes before the keyboard focus,
-    /// and goes when that moves, is asked for again or, for a client's, gets a
-    /// key ([`focus_changed`], [`keyboard_focus_kept`], [`key_pressed`]).
-    static FOCUS: RefCell<FxHashMap<(u64, NodeId), (Focused, FocusedBy)>> = RefCell::default();
+    /// and goes when that moves ([`focus_changed`]), is asked for again
+    /// ([`keyboard_focus_kept`]) or gets a key ([`key_pressed`]).
+    static FOCUS: RefCell<FxHashMap<(u64, NodeId), ExplicitFocus>> = RefCell::default();
     /// The effective UIA focus node last reported for `(surface key, window
     /// root id)`, used to emit `UIA_AutomationFocusChangedEventId` when a
     /// focused element's resolved `accessibilityActiveDescendant` changes.
@@ -1345,7 +1355,7 @@ fn focus_owner_in(surface: &Surface, window: NodeId) -> Option<FocusedItem> {
 /// The element or inline text span of [`FOCUS`] in `window`, while it is
 /// exposed there and no modal covers it.
 fn explicit_focus_in(surface: &Surface, window: NodeId) -> Option<FocusedItem> {
-    let target = FOCUS.with_borrow(|f| f.get(&(surface.key(), window)).map(|f| f.0))?;
+    let target = FOCUS.with_borrow(|f| f.get(&(surface.key(), window)).map(|f| f.target))?;
     let (Focused::View(id) | Focused::TextSpan(id, _)) = target;
     let view = surface.try_view(id)?;
     let element = match exposed(&view) {
@@ -1440,7 +1450,12 @@ pub(crate) fn focus(surface: &Rc<Surface>, view: &NshView, by: FocusedBy) {
     };
     let id = element.id();
     let window = crate::app_window::window_of(surface, &element);
-    FOCUS.with_borrow_mut(|f| f.insert((surface.key(), window), (Focused::View(id), by)));
+    let row = match by {
+        FocusedBy::App => Some(id),
+        FocusedBy::Client => focused_row(surface, window),
+    };
+    let target = Focused::View(id);
+    FOCUS.with_borrow_mut(|f| f.insert((surface.key(), window), ExplicitFocus { target, row }));
     if clients_listening() && !uia::is_behind_modal(surface, &element) {
         let target = effective_focus(surface, &element);
         record_reported_focus(surface, window, target.id());
@@ -1457,12 +1472,20 @@ pub(crate) fn focus_span(surface: &Rc<Surface>, view: &NshView, span: text_spans
         return;
     }
     let window = crate::app_window::window_of(surface, view);
-    let target = Focused::TextSpan(view.id(), span);
-    FOCUS.with_borrow_mut(|f| f.insert((surface.key(), window), (target, FocusedBy::Client)));
+    let focus = ExplicitFocus {
+        target: Focused::TextSpan(view.id(), span),
+        row: focused_row(surface, window),
+    };
+    FOCUS.with_borrow_mut(|f| f.insert((surface.key(), window), focus));
     REPORTED_FOCUS.with_borrow_mut(|r| r.remove(&(surface.key(), window)));
     if clients_listening() {
         uia::span_focus_changed(surface, view, span);
     }
+}
+
+/// [`ExplicitFocus::row`] of `window`.
+fn focused_row(surface: &Surface, window: NodeId) -> Option<NodeId> {
+    FOCUS.with_borrow(|f| f.get(&(surface.key(), window))?.row)
 }
 
 /// Clears any explicit accessibility focus recorded for `window` without
@@ -1488,31 +1511,39 @@ pub(crate) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// `view` was given the keyboard focus it already has (a press, `focus()`): the
-/// accessibility focus comes back to it from an element an assistive
-/// technology put it on.
+/// `view` was given the keyboard focus it already has (a press, `focus()`) or
+/// uses a key: the accessibility focus comes back to it, on the current row
+/// the app put it on inside `view`, if any (a tree's, which is still current
+/// when a key opens it).
 pub(crate) fn keyboard_focus_kept(surface: &Rc<Surface>, view: &NshView) {
     let window = crate::app_window::window_of(surface, view);
-    if FOCUS.with_borrow(|f| f.contains_key(&(surface.key(), window))) {
-        focus_changed(surface, view);
+    let Some(focus) = FOCUS.with_borrow(|f| f.get(&(surface.key(), window)).copied()) else {
+        return;
+    };
+    let row = focus
+        .row
+        .and_then(|id| surface.try_view(id))
+        .filter(|row| uia::is_within(view, row) && matches!(exposed(row), Ok(Some(_))));
+    match row {
+        Some(row) if matches!(focus.target, Focused::View(id) if id == row.id()) => {}
+        Some(row) => self::focus(surface, &row, FocusedBy::App),
+        None => focus_changed(surface, view),
     }
 }
 
 /// A key other than a modifier went to the window with the input: the control
-/// that has the keyboard there uses it, so the accessibility focus comes back
-/// to that control from where a client put it, and follows its active
-/// descendant from then on. What the app put it on stays: a tree's current row
-/// is still current when a key opens it.
+/// that has the keyboard there uses it ([`keyboard_focus_kept`]).
 pub(crate) fn key_pressed(surface: &Rc<Surface>) {
     let window = surface.input_root().id();
-    let by = FOCUS.with_borrow(|f| f.get(&(surface.key(), window)).map(|f| f.1));
-    if by != Some(FocusedBy::Client) || crate::system::dialog_shown_in(surface, window) {
+    if FOCUS.with_borrow(|f| !f.contains_key(&(surface.key(), window)))
+        || crate::system::dialog_shown_in(surface, window)
+    {
         return;
     }
     if let Some(owner) = keyboard_focus_owner_in(surface, window)
         && !uia::is_behind_modal(surface, &owner)
     {
-        focus_changed(surface, &owner);
+        keyboard_focus_kept(surface, &owner);
     }
 }
 
@@ -1551,7 +1582,7 @@ pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     let ids: Vec<NodeId> = FOCUS.with_borrow(|f| {
         f.iter()
             .filter(|((k, _), _)| *k == surface.key())
-            .map(|(_, (target, _))| match *target {
+            .map(|(_, focus)| match focus.target {
                 Focused::View(id) | Focused::TextSpan(id, _) => id,
             })
             .collect()

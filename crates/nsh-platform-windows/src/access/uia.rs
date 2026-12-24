@@ -449,7 +449,8 @@ fn behind_modal(surface: &Surface, tree: NodeId, view: &NshView) -> bool {
     crate::navigation::modal_of(surface, tree).is_some_and(|m| !is_within(&m, view))
 }
 
-fn is_within(ancestor: &NshView, view: &NshView) -> bool {
+/// Whether `view` is `ancestor` or inside it.
+pub(super) fn is_within(ancestor: &NshView, view: &NshView) -> bool {
     let mut at = Some(view.clone());
     while let Some(v) = at {
         if &v == ancestor {
@@ -5581,11 +5582,12 @@ mod tests {
         let surface = app.surface().clone();
         {
             let mut m = surface.mounter.borrow_mut();
-            for (id, kind, role, focusable) in [
-                (10, ViewKind::Input, Role::None, None),
-                (11, ViewKind::View, Role::Button, Some(true)),
-                (12, ViewKind::View, Role::Header, None),
-                (13, ViewKind::Text, Role::None, None),
+            for (id, parent, kind, role, focusable) in [
+                (10, ROOT_ID, ViewKind::Input, Role::None, None),
+                (11, ROOT_ID, ViewKind::View, Role::Button, Some(true)),
+                (12, ROOT_ID, ViewKind::View, Role::Header, None),
+                (13, ROOT_ID, ViewKind::Text, Role::None, None),
+                (14, 11, ViewKind::View, Role::Button, None),
             ] {
                 let props = ViewProps {
                     focusable,
@@ -5598,7 +5600,7 @@ mod tests {
                 for item in [
                     MountItem::Create { id, kind },
                     MountItem::Insert {
-                        parent: ROOT_ID,
+                        parent,
                         child: id,
                         before: None,
                     },
@@ -5766,12 +5768,27 @@ mod tests {
         input.state_mut().props.accessibility.active_descendant = None;
         assert!(crate::keyboard::focus_control(&surface, &button));
 
-        // What the app put it on stays through keys: the current row of a tree
-        // that keeps the keyboard.
-        crate::access::focus(&surface, &heading, crate::access::FocusedBy::App);
+        // The app puts it on the current row of a control that keeps the
+        // keyboard: a key or a press leaves it there, or brings it back from
+        // where a client moved it. Outside the control, a key ends it.
+        use crate::access::{FocusedBy, focus};
+        let row = surface.view(14).unwrap();
+        let row_at = element(surface.key(), &row);
+        focus(&surface, &row, FocusedBy::App);
         press(VK_F9.0);
-        assert_eq!(focused(), is(&heading_at));
+        assert_eq!(focused(), is(&row_at));
+        for target in [&link, &heading_at, &row_at] {
+            set_focus(target).unwrap();
+            assert_eq!(focused(), is(target));
+            press(VK_F9.0);
+            assert_eq!(focused(), is(&row_at));
+        }
         assert!(crate::keyboard::focus_control(&surface, &button));
+        assert_eq!(focused(), is(&row_at));
+        focus(&surface, &heading, FocusedBy::App);
+        assert_eq!(focused(), is(&heading_at));
+        press(VK_F9.0);
+        assert_eq!(focused(), is(&button_at));
 
         // 4. A disabled element refuses the focus.
         for (view, at) in [(&text, &link), (&heading, &heading_at), (&input, &input_at)] {
