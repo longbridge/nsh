@@ -23,7 +23,8 @@ ts-lite = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/ts-
 nsh-jsx = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/nsh-jsx" }
 
 [dev-dependencies]
-nsh-base.workspace = true
+# With the components the engine has (its features).
+nsh-base = { workspace = true, features = ["editor", "emoji-picker", "highlight", "plot", "rich-editor", "term"] }
 # The example app crate `examples/rust-exports` imports (`one`).
 rust-exports-native = { path = "../../examples/rust-exports/native" }
 # The UI set `examples/extra` imports (`one`).

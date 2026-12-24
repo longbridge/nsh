@@ -237,7 +237,10 @@ impl App {
             .map(std::path::Path::to_path_buf)
             .unwrap_or_default();
         vm.set_project(Project {
-            transforms: Transforms(vec![Arc::new(nsh_jsx::NshJsx::default())]),
+            transforms: Transforms(vec![Arc::new(nsh_jsx::NshJsx {
+                jsx_types: "nsh:types".into(),
+                ..Default::default()
+            })]),
             file_modules: ts_lite::FileModules(Some(Arc::new(move |file: &str| {
                 assets::module(&root, file)
             }))),
