@@ -654,7 +654,7 @@ fn image_of(surface: &Surface, view: &NshView) -> Option<CFRetained<CGImage>> {
         if detached {
             layer.setGeometryFlipped(true);
         }
-        layer.renderInContext(&context);
+        nsh_platform_apple::layer_picture::render(&layer, &context);
         if detached {
             layer.setGeometryFlipped(false);
         }

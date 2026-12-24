@@ -1588,8 +1588,7 @@ fn context_menu(surface: &Surface, x: f32, y: f32, flags: NSEventModifierFlags) 
             true
         }
         Some(ContextMenuTarget::EditMenu(i)) => {
-            let area = crate::selectable_view::area_of(&views[i]);
-            crate::text::context_menu(surface, area.as_ref());
+            crate::text::context_menu(surface, &views[i]);
             true
         }
         Some(ContextMenuTarget::Dismiss(i)) => {
@@ -4197,8 +4196,7 @@ fn hosted_mouse(surface: &Rc<Surface>, raw: &NSEvent) {
     let Some(window_root) = window_root_for(surface, &window) else {
         return;
     };
-    #[cfg(feature = "dev")]
-    if surface.testing() && crate::view::scripted_type().is_none() && !crate::synth::from_agent(e) {
+    if crate::view::not_the_tests(surface, e) {
         return;
     }
     match e.r#type() {
@@ -4244,11 +4242,7 @@ pub(crate) fn hosted_press_began(surface: &Rc<Surface>, view: &NshView, down: &N
     {
         return;
     }
-    #[cfg(feature = "dev")]
-    if surface.testing()
-        && crate::view::scripted_type().is_none()
-        && !crate::synth::from_agent(down)
-    {
+    if crate::view::not_the_tests(surface, down) {
         return;
     }
     let Some(window) = view.ns().window() else {

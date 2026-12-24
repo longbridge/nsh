@@ -17,8 +17,7 @@ export interface Props {
 const { lang = 'en' } = Astro.props;
 const zh = lang === 'zh-CN';
 const demos = readdirSync(join(process.cwd(), 'demos'))
-  // The Effects page is the list of its own demos; their links open here.
-  .filter((f) => f.endsWith('.tsx') && !f.startsWith('fx-'))
+  .filter((f) => f.endsWith('.tsx'))
   .map((f) => f.slice(0, -4))
   .sort((a, b) => (a === 'counter' ? -1 : b === 'counter' ? 1 : a.localeCompare(b)));
 const player = `${BASE}play/index.html?playground&theme=dark`;

@@ -3666,7 +3666,7 @@ impl Headless {
     /// of the view `selector` names, turning by `dx`/`dy` points (positive:
     /// content moves up / left, as DOM's `deltaY`/`deltaX`). A pointer
     /// there reaches the innermost view at that place (a dialog over the
-    /// window first, as the screen model hit-tests a pointer): on Linux
+    /// window first, as the screen model hit-tests a pointer): on Linux and Android
     /// the nearest enabled view around it that listens hears the wheel
     /// (`onWheel`), and, when no scroll view is nearer than it nor is it
     /// one, it takes the wheel — nothing scrolls. A listener that only
@@ -3705,13 +3705,12 @@ impl Headless {
         };
         let hit = self.screen.hit_pointer_at(page, named);
         // The platforms whose views hear the wheel (`onWheel`: macOS,
-        // Windows, Linux and the web) give the nearest enabled listener
-        // around the pointer the event; the phones and tablets have no
-        // wheel.
+        // Windows, Linux, Android and the web) give the nearest enabled
+        // listener around the pointer the event.
         let mut took = false;
         if matches!(
             self.environment.os,
-            Os::MacOs | Os::Windows | Os::Linux | Os::Web
+            Os::MacOs | Os::Windows | Os::Linux | Os::Android | Os::Web
         ) && let Some((listener, takes)) = self.screen.wheel_listener(hit, delta, self.held.ctrl)
         {
             let local = self.screen.local_point(listener, page).unwrap_or_default();
@@ -8129,12 +8128,16 @@ mod tests {
         assert!(waited.is_ok(), "the app does not show {want:?}");
     }
 
-    /// `root` on Linux, the platform whose views get the keyboard focus
-    /// (a ref's `focus()`, Tab) and the wheel.
+    /// `root` on a Linux desktop.
     fn start_linux(root: Root) -> Headless {
+        start_as(root, Os::Linux, Idiom::Desktop)
+    }
+
+    /// `root` on `os`, in a window or on a screen of `idiom`.
+    fn start_as(root: Root, os: Os, idiom: Idiom) -> Headless {
         let mut config = EngineConfig::new(root);
-        config.environment.os = nsh_core::platform::Os::Linux;
-        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        config.environment.os = os;
+        config.environment.idiom = idiom;
         Headless::start(config).unwrap()
     }
 
@@ -8535,6 +8538,183 @@ mod tests {
         );
     }
 
+    /// A rule around an input takes the keys the input lets on wherever the
+    /// platform's fields let them on (#7672); a phone's keep them all.
+    #[test]
+    fn a_capture_rule_around_an_input_works_as_on_the_platform() {
+        for (os, idiom, captures) in [
+            (Os::MacOs, Idiom::Desktop, true),
+            (Os::Windows, Idiom::Desktop, true),
+            (Os::Linux, Idiom::Desktop, true),
+            (Os::Web, Idiom::Desktop, true),
+            (Os::Ios, Idiom::Phone, false),
+            (Os::Android, Idiom::Phone, false),
+        ] {
+            let mut app = start_as(crate::windowed_root::<InputPanels>(), os, idiom);
+            app.first_render().unwrap();
+            app.type_text("id:a-input", "x").unwrap();
+            app.press_key("f6").unwrap();
+            app.press_key("tab").unwrap();
+            let heard = if captures {
+                "keys: A:F6:true A:Tab:true"
+            } else {
+                "keys:"
+            };
+            let texts = app.screen().texts();
+            assert!(texts.contains(&heard), "{os:?}: {texts:?}");
+            assert!(app.shows("b focused false"), "{os:?}: {texts:?}");
+        }
+    }
+
+    /// A focused view hears its keys and its rule takes them on every
+    /// platform, as a hardware keyboard's reach one on a phone too.
+    #[test]
+    fn a_focused_view_hears_and_captures_its_keys_on_every_platform() {
+        for (os, idiom) in [
+            (Os::MacOs, Idiom::Desktop),
+            (Os::Windows, Idiom::Desktop),
+            (Os::Linux, Idiom::Desktop),
+            (Os::Web, Idiom::Desktop),
+            (Os::Ios, Idiom::Phone),
+            (Os::Android, Idiom::Phone),
+        ] {
+            let mut app = start_as(crate::windowed_root::<FocusPads>(), os, idiom);
+            app.first_render().unwrap();
+            app.press("id:focus-first").unwrap();
+            app.press_key("j").unwrap();
+            assert!(
+                app.shows("key first j"),
+                "{os:?}: {:?}",
+                app.screen().texts()
+            );
+        }
+    }
+
+    /// A terminal's host reads and delivers the keys itself: the driver
+    /// gives a focused view none there, unlike in a desktop's window.
+    #[test]
+    fn a_terminal_leaves_the_focused_views_keys_to_its_host() {
+        for os in [Os::MacOs, Os::Windows, Os::Linux] {
+            for (idiom, hears) in [(Idiom::Desktop, true), (Idiom::Terminal, false)] {
+                let mut app = start_as(crate::windowed_root::<KeyBubble>(), os, idiom);
+                app.first_render().unwrap();
+                app.press_key("tab").unwrap();
+                assert!(app.screen().key_focus().is_some(), "{os:?} {idiom:?}");
+                assert!(app.shows("down none"), "{os:?} {idiom:?}");
+                app.press_key("left").unwrap();
+                for heard in ["down ArrowLeft", "ancestor ArrowLeft false", "up ArrowLeft"] {
+                    assert_eq!(app.shows(heard), hears, "{heard} on {os:?} {idiom:?}");
+                }
+            }
+        }
+    }
+
+    /// A pad that captures every key and logs its presses (`+`, a repeat
+    /// `*`) and releases (`-`), with `!` for a captured one; Mod+K is the
+    /// app's. `typing`: it takes typed text too.
+    fn pad_capturing_all(typing: bool) -> impl IntoElement {
+        let pad = element_ref();
+        let presses = signal(0);
+        let heard = signal(String::from("keys:"));
+        let log = move |mark: &str, e: &KeyEvent| {
+            let captured = if e.default_prevented { "!" } else { "" };
+            heard.update(|h| h.push_str(&format!(" {mark}{}{captured}", e.key.as_ref())));
+        };
+        on_key("mod+k", |_| {});
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("pad")
+                    .h(px(40.0))
+                    .focusable(true)
+                    .element_ref(&pad)
+                    .capture_keys(KeyCapture::All)
+                    .on_press(move |_: &()| {
+                        pad.focus();
+                        presses.update(|n| *n += 1);
+                    })
+                    .on_key_down(move |e: &KeyEvent| log(if e.repeat { "*" } else { "+" }, e))
+                    .on_key_up(move |e: &KeyEvent| log("-", e))
+                    .when(typing, |pad| pad.on_text_input(|_: &str| {})),
+            )
+            .child(text(move || heard.get()))
+            .child(text(move || format!("pressed {}", presses.get())))
+    }
+
+    #[component]
+    fn CapturesAll() -> impl IntoElement {
+        pad_capturing_all(false)
+    }
+
+    #[component]
+    fn TypesAndCaptures() -> impl IntoElement {
+        pad_capturing_all(true)
+    }
+
+    /// What the pad heard of `keys`, on `os`.
+    fn pad_hears(root: Root, os: Os, keys: &[&str], repeats: usize) -> String {
+        let idiom = if matches!(os, Os::Ios | Os::Android) {
+            Idiom::Phone
+        } else {
+            Idiom::Desktop
+        };
+        let mut app = start_as(root, os, idiom);
+        app.first_render().unwrap();
+        app.press("id:pad").unwrap();
+        for key in keys {
+            app.hold_key(key, repeats).unwrap();
+        }
+        // Only the press that focused it.
+        assert!(app.shows("pressed 1"), "{:?}", app.screen().texts());
+        let texts = app.screen().texts();
+        texts[0].trim_start_matches("keys:").trim().to_owned()
+    }
+
+    #[test]
+    fn capturing_every_key_leaves_the_platform_its_own() {
+        let hears = |os, key| pad_hears(crate::windowed_root::<CapturesAll>(), os, &[key], 0);
+        assert_eq!(hears(Os::MacOs, "cmd+j"), "+j! -j!");
+        assert_eq!(hears(Os::MacOs, "cmd+h"), "+h -h");
+        assert_eq!(hears(Os::Windows, "alt+f4"), "+F4 -F4");
+        assert_eq!(hears(Os::Windows, "ctrl+q"), "+q! -q!");
+    }
+
+    /// UIKit gives a held key once, no release of a key the keymap took and
+    /// none of a captured Tab, a key command there.
+    #[test]
+    fn ios_reports_the_transitions_uikit_gives() {
+        let root = crate::windowed_root::<CapturesAll>;
+        let keys = &["j", "mod+k", "tab"];
+        assert_eq!(pad_hears(root(), Os::Ios, keys, 1), "+j! -j! +Tab!");
+        assert_eq!(
+            pad_hears(root(), Os::Android, keys, 1),
+            "+j! *j! -j! -k! +Tab! *Tab! -Tab!"
+        );
+    }
+
+    /// Typed text goes to `onTextInput` through the input method, which
+    /// leaves the view its release (not on Android); Space presses nothing
+    /// there. The other keys are raw.
+    #[test]
+    fn a_view_taking_text_hears_no_raw_press_of_what_it_types() {
+        let root = crate::windowed_root::<TypesAndCaptures>;
+        let keys = &["j", "space", "left"];
+        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web, Os::Ios] {
+            assert_eq!(
+                pad_hears(root(), os, keys, 0),
+                "-j! - ! +ArrowLeft! -ArrowLeft!",
+                "{os:?}"
+            );
+        }
+        assert_eq!(
+            pad_hears(root(), Os::Android, keys, 0),
+            "+ArrowLeft! -ArrowLeft!"
+        );
+        assert_eq!(pad_hears(root(), Os::MacOs, &["alt+j"], 0), "-j!");
+        assert_eq!(pad_hears(root(), Os::Windows, &["alt+j"], 0), "+j! -j!");
+    }
+
     #[test]
     fn a_multiline_input_keeps_tab_but_lets_function_keys_go() {
         let mut app = start_linux(crate::windowed_root::<InputPanels>());
@@ -8741,7 +8921,17 @@ mod tests {
 
     #[test]
     fn the_wheel_reaches_a_listener_and_otherwise_scrolls_the_scroll_view() {
-        let mut app = start_linux(crate::windowed_root::<Wheeled>());
+        check_wheel(start_linux(crate::windowed_root::<Wheeled>()));
+    }
+
+    #[test]
+    fn android_wheel_reaches_a_listener_and_otherwise_scrolls() {
+        let mut config = EngineConfig::new(crate::windowed_root::<Wheeled>());
+        config.environment.os = nsh_core::platform::Os::Android;
+        check_wheel(Headless::start(config).unwrap());
+    }
+
+    fn check_wheel(mut app: Headless) {
         app.first_render().unwrap();
         let Pick::One(rows) = app
             .screen()

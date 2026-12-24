@@ -36,10 +36,6 @@ const allowed: Record<string, string> = {
   'website/demos/home-chat.tsx': "the home page's chat, drawn in that showcase's own system palette",
 };
 
-/** The Effects pages' demos: artwork on a stage that is always dark, whose
- * colors are the content, not the interface's look. */
-const isEffect = (file: string) => /^website\/demos\/fx-[\w-]+\.tsx$/.test(file);
-
 /** Color literals and spliced token values, by what each is. */
 const rules: [string, RegExp][] = [
   ['a hex color', /#[0-9a-fA-F]{3,8}\b/],
@@ -64,10 +60,6 @@ function files(path: string): string[] {
     return [path];
   }
 }
-
-/** The demos that take the gallery's shared looks. The effects are left out:
- * each is one file to copy, with a look of its own. */
-const demos = () => files('website/demos').filter((file) => !isEffect(file));
 
 /** The source without its comments, which may cite an issue (`#1026`) or
  * name a color in prose. A `//` after a colon is a URL's, not a comment. */
@@ -99,7 +91,7 @@ test('the guard finds color literals and spliced values, not comments or tokens'
 test('the shared looks and the demo adapters take their colors from the theme', () => {
   const report: string[] = [];
   for (const file of scanned.flatMap(files)) {
-    if (Object.hasOwn(allowed, file) || isEffect(file)) continue;
+    if (Object.hasOwn(allowed, file)) continue;
     for (const line of violations(readFileSync(join(root, file), 'utf8'))) report.push(`${file}:${line}`);
   }
   expect(report).toEqual([]);
@@ -155,7 +147,7 @@ test('the switch guard finds styled parts and a missing look', () => {
 
 test('the demos\' switches spread the shared look', () => {
   const report: string[] = [];
-  for (const file of demos()) {
+  for (const file of files('website/demos')) {
     for (const tag of openingTags(readFileSync(join(root, file), 'utf8'), 'Switch')) {
       for (const what of switchViolations(tag)) report.push(`${file}: ${what}: ${tag.split('\n')[0]}`);
     }
@@ -180,7 +172,7 @@ test('the toggle guard finds a toggle without the shared look', () => {
 
 test('the demos\' toggles spread the shared look', () => {
   const report: string[] = [];
-  for (const file of demos()) {
+  for (const file of files('website/demos')) {
     for (const tag of openingTags(readFileSync(join(root, file), 'utf8'), 'Toggle')) {
       for (const what of toggleViolations(tag)) report.push(`${file}: ${what}: ${tag.split('\n')[0]}`);
     }
@@ -221,7 +213,7 @@ test('the overlay guards find a menu item without its look and a scrim of its ow
 
 test('the demos\' menus and overlays spread the shared looks', () => {
   const report: string[] = [];
-  for (const file of demos()) {
+  for (const file of files('website/demos')) {
     const source = readFileSync(join(root, file), 'utf8');
     for (const tag of openingTags(source, 'MenuItem')) {
       for (const what of menuItemViolations(tag)) report.push(`${file}: ${what}: ${tag.split('\n')[0]}`);
@@ -264,7 +256,7 @@ test('the card guard finds a card with corners of its own', () => {
 });
 
 test('the demos\' cards are the shared section surface', () => {
-  const report = demos()
+  const report = files('website/demos')
     .filter((file) => ownCardCorners(readFileSync(join(root, file), 'utf8')))
     .map((file) => `${file}: spreads ui().card with a radius of its own (use sectionSurface())`);
   expect(report).toEqual([]);
@@ -285,7 +277,7 @@ test('the checkbox guard finds a checkbox without the shared look', () => {
 
 test('the demos\' checkboxes spread the shared look', () => {
   const report: string[] = [];
-  for (const file of demos()) {
+  for (const file of files('website/demos')) {
     for (const tag of openingTags(readFileSync(join(root, file), 'utf8'), 'Checkbox')) {
       for (const what of checkboxViolations(tag)) report.push(`${file}: ${what}: ${tag.split('\n')[0]}`);
     }
@@ -295,7 +287,7 @@ test('the demos\' checkboxes spread the shared look', () => {
 
 test('the demos\' tabs are laid out by a shared tab look', () => {
   const report: string[] = [];
-  for (const file of demos()) {
+  for (const file of files('website/demos')) {
     const source = readFileSync(join(root, file), 'utf8');
     if (openingTags(source, 'Tabs').length === 0) continue;
     if (!/\b(?:tabsLook|underlineTabsLook|segmentedLook)\(/.test(source)) report.push(`${file}: <Tabs> without tabsLook(), underlineTabsLook() or segmentedLook()`);
@@ -340,7 +332,7 @@ test('the form guard finds a control without its shared look', () => {
 
 test('the demos\' form controls take the shared looks', () => {
   const report: string[] = [];
-  for (const file of demos()) {
+  for (const file of files('website/demos')) {
     if (Object.hasOwn(ownInputs, file)) continue;
     const source = readFileSync(join(root, file), 'utf8');
     for (const [name, pattern, what] of formLooks) {
@@ -387,7 +379,7 @@ test('the look guard finds styled parts and a missing look', () => {
 
 test('the demos\' other controls take the shared looks', () => {
   const report: string[] = [];
-  for (const file of demos()) {
+  for (const file of files('website/demos')) {
     const source = readFileSync(join(root, file), 'utf8');
     for (const rule of looks) {
       for (const tag of openingTags(source, rule.tag)) {

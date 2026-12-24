@@ -394,8 +394,14 @@ impl EditorSession {
     /// The plugins' `filter_transaction` and `append_transaction` may read
     /// the session, which has the state from before `tr` until all of them
     /// answered. They do not change it: a dispatch from inside one is
-    /// refused ([`StateError::DispatchInHook`]). They are asked again when
-    /// another thread changed the state meanwhile.
+    /// refused ([`StateError::DispatchInHook`]).
+    ///
+    /// Another thread's change does not wait for the hooks. When one lands
+    /// meanwhile, `tr` applies again to the new state, asking them again;
+    /// if that change edited the document, `tr` no longer fits it and fails
+    /// with [`StateError::MismatchedTransaction`], although it started
+    /// first. The caller then makes the transaction again from
+    /// [`EditorSession::state`].
     pub fn dispatch(&self, tr: Transaction) -> Result<(), StateError> {
         self.try_dispatch(tr).map(|_| ())
     }
@@ -520,7 +526,8 @@ impl EditorSession {
     /// `Paste`). Whether it pasted: HTML that parses to nothing, or HTML
     /// into code, pastes nothing. A plugin's `handle_paste` taking it
     /// counts as pasted; a transaction the state refuses is logged, and
-    /// does not change the answer.
+    /// does not change the answer, except inside a plugin's transaction
+    /// hook, where nothing can be pasted (see [`EditorSession::dispatch`]).
     ///
     /// The app's JS paste hooks are not asked: they answer a JS turn later,
     /// and this is what one calls to go on with a paste it handled
@@ -553,12 +560,14 @@ impl EditorSession {
         if !handled {
             trs.push(paste_transaction(&state, slice));
         }
+        let mut pasted = true;
         for tr in trs {
             if let Err(e) = self.dispatch(tr) {
                 log::warn!("RichEditor: a paste's transaction was refused: {e}");
+                pasted &= e != StateError::DispatchInHook;
             }
         }
-        true
+        pasted
     }
 
     /// Whether `command` applies to the current state (it dispatches
@@ -1080,6 +1089,8 @@ mod tests {
                 append,
                 Box::new(move |session| {
                     a.lock().unwrap().push(insert(session, "no"));
+                    assert!(!session.paste_text("no"));
+                    assert!(!session.paste_html("<p>no</p>"));
                     session.update_state(other.clone());
                 }),
             );

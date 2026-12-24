@@ -127,12 +127,6 @@ export async function mountPlayground(root: HTMLElement) {
     log.scrollTop = log.scrollHeight;
   };
 
-  // An effect's demo is not in the list: opened by its link, it joins it.
-  const choose = (name: string) => {
-    select.offer(name, `${name}.tsx`);
-    select.set(name);
-  };
-
   // The initial code: a shared link, then a demo named in the hash, then
   // the last session, then the first example.
   const hash = new URLSearchParams(location.hash.slice(1));
@@ -146,14 +140,14 @@ export async function mountPlayground(root: HTMLElement) {
   }
   const named = hash.get('demo');
   if (!initial && named && (await demoSource(named)) !== null) {
-    choose(named);
+    select.set(named);
     initial = await demoSource(named);
   }
   if (!initial) {
     const store = storage();
     initial = store?.getItem(STORAGE_KEY) ?? null;
     const example = initial && store?.getItem(EXAMPLE_KEY);
-    if (example && DEMOS[`/demos/${example}.tsx`]) choose(example);
+    if (example) select.set(example);
   }
   if (!initial) initial = (await demoSource(select.value)) ?? '';
 

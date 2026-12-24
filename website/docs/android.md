@@ -34,8 +34,9 @@ dismiss a lock screen that takes no credential; one with a PIN, pattern or passw
 stops at once and says so, `nsh run` warns). For a Rust app, `nsh`
 builds the app's `libnsh.so` with your crate, installs the APK and starts it; a change to the crate's Rust code builds
 and installs it again. For a TSX app, it installs a development host APK (rebuilt only when the runtime changes) and
-forwards the dev server's port with `adb reverse`, so it works over USB without a shared network; the app updates as
-you save, with logs in the terminal. The host is installed under the app's package (its `nsh.json` `id`), with its
+forwards the dev server's port with `adb reverse`, so it works over USB without a shared network. Host-process
+runtimes such as `apksim` (`droidsim`, connected via `adbd`) share `127.0.0.1` directly, so they skip the forward.
+The app updates as you save, with logs in the terminal. The host is installed under the app's package (its `nsh.json` `id`), with its
 `name` and Android `icon` in the launcher; a new name or icon rebuilds it
 ([Development hosts](./dev-server-and-debugging.md#nsh-run)).
 
