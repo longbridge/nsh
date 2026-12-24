@@ -182,9 +182,13 @@ return 404. `bun run build:versions`
 checkout's site (layouts, components, styles); a release takes from its tag
 only its pages (`docs`, `elements`, `modules`, `zh-CN`) and its demos, which
 run on the player its own `cargo xtask web` builds, so a page and its demo
-always match. A release's player is published with it (`nsh-web-play.tar.gz`
-on the release, built by native-shell/publisher) and the deployment unpacks it
-into `.versions/<tag>/play`, so a release's WebAssembly is built only once.
+always match. A release tagged just before a redesign can be listed in
+`RESTYLED` (v0.11.0 is): its demos and Gallery then take the style changes of
+one later commit on top of the tag, and its player is built here, into
+`.versions/<tag>/play-<digest>`, instead of taken from the release. A release's
+player is published with it (`nsh-web-play.tar.gz` on the release, built by
+native-shell/publisher) and the deployment unpacks it into
+`.versions/<tag>/play`, so a release's WebAssembly is built only once.
 Without it, the script builds the player with the tag's own xtask, on the
 toolchain's own Cargo (`rustup which cargo`): those up to v0.4.0 read the
 playground from the `--target-dir` they pass, which huacnlee/cargo ignores. Releases' builds are kept in `.versions/` (cached in CI) and

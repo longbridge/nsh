@@ -9,7 +9,9 @@
 // styles, the version menu); only what a release documents comes from its
 // tag: the pages (`docs`, `elements`, `modules`, `zh-CN`) and the demos, which
 // run on that release's own WebAssembly runtime (its `cargo xtask web`, in a
-// worktree of the tag), so a page and its live demo always match.
+// worktree of the tag), so a page and its live demo always match. A release
+// tagged just before a redesign can take that commit's demos and Gallery
+// styles on top of its tag (`RESTYLED`).
 //
 // A release's built pages are kept in `.versions/` (CI caches it) under the
 // tag and a digest of this checkout's site, and its player under the tag
@@ -42,6 +44,14 @@ const CONTENT = ['docs', 'elements', 'modules', 'zh-CN', 'demos'];
  * from a version's content, so other versions link to the root's.
  */
 const LATEST_ONLY = ['apps', 'zh-CN/apps', 'releases', 'zh-CN/releases'];
+/**
+ * Releases whose demos and Gallery take the styles of a later commit, so they
+ * match the site around them; they still run on the release's own runtime.
+ * v0.11.0 was tagged hours before the new design (#7515).
+ */
+const RESTYLED = { 'v0.11.0': '2812ff208e84e4ed1adb0be551feaa1cc04bebc8' };
+/** What a restyled release takes that commit's changes to. */
+const STYLED = ['website/demos', 'examples/gallery', 'examples/nsh-gallery-ui'];
 /** The first release whose site this one can build. */
 const FIRST = [0, 2, 0];
 /** The first minor release the version menu lists. */
@@ -155,12 +165,48 @@ function siteCopy(id) {
   return copy;
 }
 
-/** Replaces a copy's content with the tag's. */
+/**
+ * The commit a release is built from: its tag, or for a restyled one a commit
+ * made here on top of the tag (in an index of its own, on no branch).
+ */
+const restyled = new Map();
+function sourceOf(tag) {
+  const style = RESTYLED[tag];
+  if (!style) return tag;
+  if (!restyled.has(tag)) {
+    const env = { ...process.env, GIT_INDEX_FILE: join(work, `index-${tag}`) };
+    const step = (args, input) => {
+      const command = ['-C', root, '-c', 'user.name=nsh', '-c', 'user.email=nsh@localhost', ...args];
+      const result = spawnSync('git', command, { env, input, maxBuffer: 256 * 1024 * 1024 });
+      if (result.status !== 0) {
+        console.error(`[versions] restyling ${tag} failed: git ${args.join(' ')}\n${result.stderr}`);
+        process.exit(1);
+      }
+      return result.stdout;
+    };
+    step(['read-tree', tag]);
+    step(['apply', '--cached'], step(['diff-tree', '-p', '--binary', `${style}^`, style, '--', ...STYLED]));
+    const tree = step(['write-tree']).toString().trim();
+    const commit = step(['commit-tree', tree, '-p', tag, '-m', `${tag} with the styles of ${style}`]);
+    restyled.set(tag, commit.toString().trim());
+  }
+  return restyled.get(tag);
+}
+
+/** The cache's name for a release's player: a restyled one is another build. */
+function playerName(tag) {
+  if (!RESTYLED[tag]) return 'play';
+  const hash = createHash('sha256').update(JSON.stringify([RESTYLED[tag], STYLED]));
+  return `play-${hash.digest('hex').slice(0, 8)}`;
+}
+
+/** Replaces a copy's content with the release's. */
 function takeContent(copy, tag) {
-  const present = CONTENT.filter((dir) => git('cat-file', '-t', `${tag}:website/${dir}`) === 'tree');
+  const source = sourceOf(tag);
+  const present = CONTENT.filter((dir) => git('cat-file', '-t', `${source}:website/${dir}`) === 'tree');
   for (const dir of CONTENT) rmSync(join(copy, dir), { recursive: true, force: true });
   const paths = present.map((dir) => `website/${dir}`).join(' ');
-  run('sh', ['-c', `git -C "${root}" archive ${tag} ${paths} | tar -x --strip-components=1 -C "${copy}"`]);
+  run('sh', ['-c', `git -C "${root}" archive ${source} ${paths} | tar -x --strip-components=1 -C "${copy}"`]);
   // The demos' tsconfig extends the generated `.nsh/tsconfig.json`, which
   // no tag holds; Vite reads it to transform the demos' sources.
   const types = join(website, 'demos', '.nsh');
@@ -190,14 +236,15 @@ function toolchainCargo(cwd) {
 /**
  * The tag's player and demos: the cached one, else the one published with the
  * release (`nsh-web-play.tar.gz`), else built here by the tag's own
- * `cargo xtask web`.
+ * `cargo xtask web`. A restyled release's is always built here: the published
+ * one has the styles of its tag.
  */
 function releasePlayer(tag) {
-  const dir = join(cache, tag, 'play');
+  const dir = join(cache, tag, playerName(tag));
   if (existsSync(join(dir, 'index.html'))) return dir;
-  if (publishedPlayer(tag, dir)) return dir;
+  if (!RESTYLED[tag] && publishedPlayer(tag, dir)) return dir;
   const checkout = join(work, `checkout-${tag}`);
-  run('git', ['-C', root, 'worktree', 'add', '--detach', checkout, tag]);
+  run('git', ['-C', root, 'worktree', 'add', '--detach', checkout, sourceOf(tag)]);
   console.log(`[versions] building the player of ${tag}`);
   // In the tag's own target directory, where its xtask reads what it built;
   // the xtask builds with the Cargo that runs it (`CARGO`).
@@ -294,7 +341,7 @@ for (const version of order) {
     // Builds of an earlier site go; the player (keyed by the tag alone) stays.
     mkdirSync(join(cache, version), { recursive: true });
     for (const entry of readdirSync(join(cache, version))) {
-      if (entry !== 'play') rmSync(join(cache, version, entry), { recursive: true, force: true });
+      if (entry !== playerName(version)) rmSync(join(cache, version, entry), { recursive: true, force: true });
     }
     cpSync(out, cached, { recursive: true });
   }
@@ -322,7 +369,7 @@ for (const [tag, newest] of superseded) {
   // as the publisher would only download it again.
   if (existsSync(join(cache, tag))) {
     for (const entry of readdirSync(join(cache, tag))) {
-      if (entry !== 'play') rmSync(join(cache, tag, entry), { recursive: true, force: true });
+      if (entry !== playerName(tag)) rmSync(join(cache, tag, entry), { recursive: true, force: true });
     }
   }
 }
