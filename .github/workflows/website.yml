@@ -275,10 +275,11 @@ jobs:
         env:
           GIT_TERMINAL_PROMPT: "0"
         run: |
-          for wait in 0 5 20 60; do
+          # Two minutes at the most.
+          for wait in 0 5 15; do
             sleep "$wait"
             rm -rf .effects-new
-            timeout 120 git clone --quiet --depth=1 https://github.com/longbridge/nsh-effects .effects-new || continue
+            timeout 30 git clone --quiet --depth=1 https://github.com/longbridge/nsh-effects .effects-new || continue
             if ! (jq -e 'type == "array"' .effects-new/order.json && jq -e 'type == "object"' .effects-new/photos/photos.json) > /dev/null; then
               echo "::warning::The effects at $(git -C .effects-new rev-parse HEAD) cannot be read."
               break
