@@ -31,13 +31,18 @@ pub(crate) struct HandleTable {
     pub(crate) posted: Vec<(f64, JsCall)>,
     /// The functions Rust let go (TypeScript forgets them), by key.
     pub(crate) released: Vec<f64>,
+    /// The bytes of the blobs Rust made (a picked file), by handle: kept
+    /// until the app ends (ts-lite has no finalizers).
+    pub(crate) blobs: HashMap<u64, nsh_core::ImageData>,
+    /// The blob URLs (`URL.createObjectURL`).
+    pub(crate) blob_urls: Vec<crate::web::BlobUrl>,
 }
 
 /// A [`HandleTable`], shared.
 pub(crate) type Handles = Rc<RefCell<HandleTable>>;
 
 impl HandleTable {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.last += 1;
         self.last
     }
@@ -440,5 +445,44 @@ impl JsHost for JsonHost {
 
     fn construct(&self, instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
         self.wrap(instance)
+    }
+
+    // Blobs cross as handles of their bytes, which stay in Rust
+    // (`{ "$blob": id, type, size }`, a file's with `name` and
+    // `lastModified`): the runtime makes a `Blob` or `File` of one.
+    fn new_file(
+        &self,
+        data: &nsh_core::ImageData,
+        mime: &str,
+        name: &str,
+        last_modified: Option<std::time::SystemTime>,
+    ) -> Result<JsRaw, PropError> {
+        let Some(handles) = &self.handles else {
+            return Err(PropError("a `File` cannot cross to ts-lite here".into()));
+        };
+        let since = last_modified
+            .unwrap_or_else(std::time::SystemTime::now)
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_millis() as f64);
+        let id = handles.borrow_mut().add_blob(data.clone());
+        Ok(self.push(serde_json::json!({
+            "$blob": id,
+            "type": mime,
+            "size": data.len(),
+            "name": name,
+            "lastModified": since,
+        })))
+    }
+
+    fn new_blob(&self, data: &nsh_core::ImageData, mime: &str) -> Result<JsRaw, PropError> {
+        let Some(handles) = &self.handles else {
+            return Err(PropError("a `Blob` cannot cross to ts-lite here".into()));
+        };
+        let id = handles.borrow_mut().add_blob(data.clone());
+        Ok(self.push(serde_json::json!({ "$blob": id, "type": mime, "size": data.len() })))
+    }
+
+    fn image_blob(&self, url: &str) -> Option<(std::sync::Arc<str>, nsh_core::ImageData)> {
+        self.handles.as_ref()?.borrow_mut().image_blob(url)
     }
 }

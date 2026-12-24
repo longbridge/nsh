@@ -159,3 +159,78 @@ fn rust_exports_module_class_and_callbacks() {
     let (seen, _) = wait_for(&rx, "Copies so far: 1");
     assert!(seen.contains(&"Copies so far: 1".to_owned()), "{seen:?}");
 }
+
+/// Answers every request with its URL, on another thread.
+struct EchoNetwork(std::sync::Mutex<Vec<String>>);
+
+struct NoTask;
+
+impl nsh_engine::FetchTask for NoTask {
+    fn send(&mut self, _: Vec<u8>) {}
+    fn finish(&mut self) {}
+    fn pause(&mut self, _: bool) {}
+    fn cancel(self: Box<Self>) {}
+}
+
+impl nsh_engine::Network for EchoNetwork {
+    fn fetch(
+        &self,
+        request: nsh_engine::HttpRequest,
+        mut events: nsh_engine::FetchEvents,
+    ) -> Box<dyn nsh_engine::FetchTask> {
+        self.0.lock().unwrap().push(request.url.clone());
+        std::thread::spawn(move || {
+            events(nsh_engine::FetchEvent::Head(nsh_engine::HttpHead {
+                status: 200,
+                url: request.url.clone(),
+                ..Default::default()
+            }));
+            events(nsh_engine::FetchEvent::Data(request.url.into_bytes()));
+            events(nsh_engine::FetchEvent::End);
+        });
+        Box::new(NoTask)
+    }
+}
+
+/// `fetch` on ts-lite through the engine's network: a request the app's
+/// capabilities grant reaches the platform's stack and its body comes
+/// back; one they do not fails with `ERR_ACCESS_DENIED` and never leaves.
+#[test]
+fn fetch_goes_through_the_engines_network() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let mut config = config("../crates/nsh-engine/tests/tsl/fetch.tsx");
+    let nsh_engine::App::Js(bundle) = config.app else {
+        unreachable!()
+    };
+    config.app = nsh_engine::App::Js(
+        bundle
+            .with_capabilities_json(Some(r#"{ "network": { "hosts": ["api.example.com"] } }"#))
+            .unwrap(),
+    );
+    let network = std::sync::Arc::new(EchoNetwork(std::sync::Mutex::default()));
+    config.network = Some(network.clone());
+    let (_engine, rx) = start_with(config);
+    let mut seen = Vec::new();
+    while let Ok(batch) = rx.recv_timeout(Duration::from_secs(20)) {
+        seen.extend(texts(&batch));
+        let done = |p: &str| {
+            seen.iter()
+                .any(|t| t.starts_with(p) && !t.ends_with("loading"))
+        };
+        if done("granted") && done("denied") {
+            break;
+        }
+    }
+    assert!(
+        seen.contains(&"granted: https://api.example.com/hello".to_owned()),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&"denied: ERR_ACCESS_DENIED".to_owned()),
+        "{seen:?}"
+    );
+    assert_eq!(
+        *network.0.lock().unwrap(),
+        ["https://api.example.com/hello"]
+    );
+}

@@ -101,9 +101,10 @@ export function hostComponent<P>(tag: string, children: boolean): (props: P) => 
 }
 
 // ----- module functions and classes of UI sets (`AlertDialog.show`, `Account`) -----
-// Arguments and results cross as JSON; class instances as `{ $instance, $class }`
-// and functions as `{ $callback }` handles (docs/nsh-integration.md in the
-// ts-lite repository). Nodes do not cross.
+// Arguments and results cross as JSON; class instances as `{ $instance, $class }`,
+// blobs whose bytes stay in Rust as `{ $blob }` and functions as `{ $callback }`
+// handles (docs/nsh-integration.md in the ts-lite repository). Nodes do not
+// cross.
 
 /** The error a module function threw (`{ class, message, fields }`). */
 function thrownError(t: any): Error {
@@ -163,6 +164,15 @@ function revive(v: any): any {
       track(cell);
       return cell.value;
     };
+  }
+  const blob: any = v.$blob;
+  if (typeof blob === "number") {
+    // A blob whose bytes stay in Rust (a picked file): a `Blob` or `File`.
+    const size: number = v.size;
+    const type: string = v.type;
+    const name: any = v.name;
+    const lastModified: any = v.lastModified;
+    return __nshNativeBlob(blob, size, type, typeof name === "string" ? name : null, typeof lastModified === "number" ? lastModified : 0);
   }
   const id: any = v.$instance;
   if (typeof id === "number") {

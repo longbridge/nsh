@@ -7,37 +7,10 @@
 // `computed(async fn)`, what the fetcher reads before its first `await`) and
 // starts a load; the effect's cleanup aborts the load and marks it as no
 // longer counting, so a load superseded or orphaned changes nothing when it
-// ends. Temporary (docs/nsh-integration.md in the ts-lite repository): the
-// load's `signal` is the small `LoadAbort` below, not a web `AbortSignal`.
+// ends. The load's `signal` is an `AbortController`'s (`nsh:globals`).
 import { batch, Cell, computation, lookup, memo, notify, onCleanup, provide, renderEffect, run as runComputation, track, untracked, write } from "nsh-reactive";
 import type { Resource, ResourceInfo, ResourceState } from "nsh:decl.d.ts";
 import type { JSX } from "nsh:types";
-
-/** What aborts a load: `addEventListener("abort", f)`, `aborted`, `reason`. */
-class LoadAbort {
-  aborted: boolean = false;
-  reason: unknown = undefined;
-  onabort: (() => void) | null = null;
-  private listeners: (() => void)[] = [];
-  addEventListener(type: string, listener: () => void): void {
-    if (type === "abort") this.listeners.push(listener);
-  }
-  removeEventListener(type: string, listener: () => void): void {
-    this.listeners = this.listeners.filter((l: () => void): boolean => l !== listener);
-  }
-  throwIfAborted(): void {
-    if (this.aborted) throw new Error("aborted");
-  }
-  abort(reason: unknown): void {
-    if (this.aborted) return;
-    this.aborted = true;
-    this.reason = reason;
-    const all = this.listeners;
-    this.listeners = [];
-    if (this.onabort !== null) this.onabort();
-    for (const l of all) l();
-  }
-}
 
 /** The context key of a `<Loading>` boundary's count of first loads. */
 const loadingKey: object = {};
@@ -83,13 +56,13 @@ class Loader<T> {
 
   /** A new load's info (in a computation: aborted when it runs again or goes). */
   info(): { info: ResourceInfo; current: () => boolean } {
-    const abort = new LoadAbort();
+    const abort = new AbortController();
     let live = true;
     onCleanup((): void => {
       live = false;
       abort.abort(new Error("superseded"));
     });
-    const info: ResourceInfo = { signal: abort, refetching: this.refetching };
+    const info: ResourceInfo = { signal: abort.signal, refetching: this.refetching };
     this.refetching = false;
     return { info: info, current: (): boolean => live };
   }
