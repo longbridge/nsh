@@ -464,6 +464,19 @@ Things that were found the hard way. Read the section of the area you change bef
   delegate when the stack is created can be overwritten. Bind the current recognizer in `didShow`, after UIKit has
   configured the screen, so hidden headers use NSH's mounted `popOnSwipe` / `popOnBack` policy too. Verify the gesture
   with real system edge input; the in-process test agent does not start UIKit's interactive pop.
+- **A page popped by code is on screen after its nodes are gone**: the pop animates over a third of a second, while the
+  batch that removed the page deletes its views at once. Taking them out of the controller's view showed the
+  controller's own white, and a terminal's or a canvas' content went first. `mount.rs` leaves the views of a page that
+  is leaving where they are (`Mounter::left`), forgets their ids, and drops them after `didShow`
+  (`release_left`).
+- **A page is smaller than its controller's view for a moment**: UIKit gives that view its size at once (a stack that
+  grows as the keyboard goes away), the core gives the page its own at the next layout. The strip between shows the
+  controller's background, so an opaque `backgroundColor` of the page is that view's too (`ScreenHost::set_background`).
+- **The edge swipe back and a horizontal pan inside the page start on the same movement**: the pan's
+  `activeOffsetX` can be shorter than UIKit's own slop, so whichever recognizes first wins. `StackDelegate` makes the
+  pan wait for the edge recognizer (`gestureRecognizer:shouldBeRequiredToFailByGestureRecognizer:`), and `PanGate`
+  holds back a pan that starts on the edge the page pops from (`edge_swipe_goes_first`). The swipe from the middle of
+  the page (iOS 26) is the other way round: it waits for the pan.
 - **`UIAlertController` asserts when its presentation controller's delegate is set**; a popover action sheet (iPad, Mac) hides
   its cancel action and runs it on a tap outside, so sheets without one get a hidden, untitled cancel answering "dismissed" (`null`).
 - **Catalyst: a mouse drag does not scroll a UIScrollView** (Mac behavior); test scrolling with trackpad-style scroll wheel

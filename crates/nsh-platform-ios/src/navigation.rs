@@ -3460,6 +3460,8 @@ pub(crate) struct ScreenHost {
     right_items: RefCell<Option<ItemsBar>>,
     /// The screen's root view, placed by the core.
     pub(crate) view: Retained<NshView>,
+    /// The page's own background color, behind it as well.
+    background: Cell<Color>,
     pub(crate) config: ScreenConfig,
     /// A pop UIKit makes of this page moves its heroes
     /// ([`crate::mount::Mounter::hero_flights`]): its `Dismiss` comes after
@@ -3468,6 +3470,23 @@ pub(crate) struct ScreenHost {
 }
 
 impl ScreenHost {
+    /// Shows the page's opaque `color` where its content does not reach yet:
+    /// UIKit sizes the controller's view at once (as the keyboard goes away),
+    /// the core the page at its next layout.
+    pub(crate) fn set_background(&self, color: Color) {
+        if self.background.replace(color) == color {
+            return;
+        }
+        if let Some(root) = self.controller.view() {
+            let shown = if color.0 & 0xff == 0xff {
+                ui_color(color)
+            } else {
+                UIColor::systemBackgroundColor()
+            };
+            root.setBackgroundColor(Some(&shown));
+        }
+    }
+
     pub(crate) fn new(mtm: MainThreadMarker, id: NodeId, control: EngineControl) -> Self {
         let controller = ScreenController::new(mtm, id, control);
         let view = NshView::new(mtm);
@@ -3477,6 +3496,7 @@ impl ScreenHost {
         }
         Self {
             controller,
+            background: Cell::new(Color::TRANSPARENT),
             view,
             config: ScreenConfig::default(),
             heroes_flying: Cell::new(false),
