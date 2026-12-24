@@ -398,11 +398,17 @@ ground it was made on, inside its tile or its stage.
   "Inspired by". The idea may be another's, the design is always ours. One
   without a source says "Our own idea." The photographers are named beside the source.
 - Until the demo has drawn its first frame, shaders included, a still covers
-  it, sharp and whole, then fades out in 180ms (at once with reduced motion).
+  it, sharp and whole, then fades out in 200ms (at once with reduced motion).
+  A thin line runs along the stage's foot when that takes more than 600ms.
   In the phone frame it is the demo's own first screen; elsewhere the tile's
   still, or, where the tile shows the demo at another size, one of its own
   openings, for a wide stage, a tall one and one between: nothing changes its size or
   place as the demo appears. Without JavaScript it stays.
+- An effect opens out of its tile: the picture grows into the stage in 320ms,
+  and goes back into the tile, at the place the reader left, on the way back.
+  Previous, Next and the tiles below the source move the same way. A pressed
+  tile gives a little. With reduced motion the pages only
+  fade, in 120ms.
 
 ## Motion
 

@@ -190,7 +190,8 @@ toolchain's own Cargo (`rustup which cargo`): those up to v0.4.0 read the
 playground from the `--target-dir` they pass, which huacnlee/cargo ignores. Releases' builds are kept in `.versions/` (cached in CI) and
 rebuilt only when the site's own files change or, for the latest, the commit
 of the App Stories or the effects. Versions other than the latest are not indexed (their canonical link is
-the latest's page) and link to the latest's App Stories and Effects. The Release workflow's completion deploys the site, so
+the latest's page) and link to the latest's App Stories, and to its Effects when the
+root has them. The Release workflow's completion deploys the site, so
 a new release moves to the root. `NSH_SITE_VERSIONS=main,v0.3.0` limits a
 local run to those versions.
 
@@ -250,7 +251,8 @@ git clone https://github.com/longbridge/nsh-effects ../nsh-effects
 Without the catalog, or with one whose `order.json` or `photos/photos.json` cannot be read,
 the site has no Effects pages and no link to them, and the log says why. The catalog never
 stops a deployment: when it cannot be fetched or read, `website.yml` takes the last good
-copy, which it keeps in CI's cache by commit. A push to the catalog's `main` starts a
+copy, which it keeps in CI's cache by commit, and gives up fetching after two minutes at the most. An
+effect whose links are not `https://` addresses is left out as well. A push to the catalog's `main` starts a
 deployment. To try a checkout's effects, or to record them there:
 
 ```sh
@@ -269,9 +271,10 @@ hold those addresses in full: a shader cannot read a picture from another origin
 effect's page names the photographers it finds by them.
 
 The pages' text is English: the wall is also at `/zh-CN/effects`, under the Chinese
-header, and its tiles lead to the English pages. A page holds the first lines of its
+header and with its line in Chinese, and its tiles lead to the English pages. A page holds the first lines of its
 source and takes the rest (`source.json`) when the reader comes to it. It covers the
-running effect with its still until that has drawn (`initStage`); in a browser without
+running effect with its still until that has drawn and the pictures in sight have come, five
+seconds at the most (`initStage`; pictures drawn inside a `Canvas` are not waited for); in a browser without
 WebGL 2 the still stays, with a line that says so. On touch, the wall's loops load once the
 page has, for the tile in view, and not when the visitor saves data. The Playground's list
 leaves the effects out; `#demo=fx-<id>` opens one, from `/effects/<id>/source.txt`.
