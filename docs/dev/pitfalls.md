@@ -737,6 +737,8 @@ Things that were found the hard way. Read the section of the area you change bef
   So does a box with a child drawn through a layer of its own (a `filter`, a blend mode: `Effects.layered`): hwui
   filters a layer again for every clip it is drawn under, and the seven pieces made the gallery's Aurora card (four
   blurred, drifting gradients) blur 28 times a frame, 75–85 % janky frames on a Pixel 10 Pro; 13–20 % in one layer.
+  While a transition moves the corners, the paths are new on every frame and nothing is kept: a box over a few draws
+  (`Box.MOVING_DRAWS`) clips by path until it ends.
 - **Android, damage of a small animation**: hwui redraws only what changed (the damage of each frame,
   `CanvasContext::computeDirtyRect`), but two things made it the whole scroll view or window on every frame of one
   sweeping progress bar. A node that does not clip to its bounds damages everything up to the nearest one that does
@@ -850,6 +852,11 @@ Things that were found the hard way. Read the section of the area you change bef
   outline changes would drop input focus and cancel touches. Because `clipToOutline` is also off for `onDraw` and
   `dispatchDraw`, a `CanvasBox` picture and a `drawFrame` effect/transition frame clip to `decor.shape` themselves
   when `outlinePathClip` is true.
+- **Android, an outline is a snapshot**: the system asks a view's `ViewOutlineProvider` again only when its size
+  changes or on `invalidateOutline`, though `Decor`'s reads the current corners. A transition that moved the corners
+  drew the background with them while the clip of `overflow: hidden` (and the Material shadow) kept the ones at its
+  end. Whatever changes `Decor.radii` calls `cornersChanged` (`Box`'s also hands them to the content wrapper of a
+  clipped box with a shadow); `tests/clip-corners/run.py` reads the clip off the screen.
 - **Android, JNI event maps intern their keys from a fixed list** (`Java_com_longbridge_nsh_Native_eventMap`): a new payload key must be
   added there or it is dropped silently.
 - **Android, inputs' `pointerEvents`**: `InputBox` is a `FrameLayout`, not a `Box`: it keeps `pointerEvents` itself and

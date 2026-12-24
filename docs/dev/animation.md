@@ -190,7 +190,9 @@
   for a text's color start from rest.
 - **Mobile backends**: style transitions are the platform's (Core Animation on iOS, `ValueAnimator`s in
   `Mounter.java` on Android), and a view's first style does not transition (the desktops' `transition::restyle` skips it,
-  iOS waits for a view it has styled before, Android for one with a style to transition from). A text's color follows the same rules as on the desktops and is drawn the same way,
+  iOS waits for a view it has styled before, Android for one with a style to transition from). `Mounter.style` sets the
+  new style before the animator starts, so a transition with a delay puts the whole old look back first
+  (`tests/transition-delay/run.py`). A text's color follows the same rules as on the desktops and is drawn the same way,
   over the laid-out lines in an in-between color, as an animated `color` is: iOS steps a `transition::TextColor` per
   text (`transition::recolor` decides) on a display link that runs only while one moves (`interaction.rs`
   `TextColors`); on Android the `TEXT` item carries the text's one color (`uniform_color`) and `TextBox.recolor`
