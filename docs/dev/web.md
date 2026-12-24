@@ -838,7 +838,8 @@ page's animations holds too; `updateAsleep`, `sleepAfterFade`). The class clips 
 `content-visibility: auto`, so Chromium skips its content's style, layout and paint. Firefox and WebKit do not count
 the clip and draw as before. `auto`, not `hidden`: nothing inside `hidden` can take or keep the focus. Only the view
 has it, as Chromium checks each such element against the viewport every frame, and a scroll view does not sleep, as
-Chromium would report its offset as 0. The browser takes in styles
+Chromium would report its offset as 0. Scroll views in it lose their `reading-flow` until it wakes (`nsh-reading`):
+Chrome crashes on one in content it skips (`pitfalls.md`, "Web, browsers"). The browser takes in styles
 changed meanwhile only as the view wakes, so `endOldTransitions` ends the transitions they start, except those of
 the batch that wakes it. A second hash of each text in Rust tells two texts with the same name
 apart: the later one then gets a view's own rule.
@@ -980,6 +981,15 @@ browsers' touches into what phones report:
   stay `direction: ltr`: the core gives frames and offsets from the left in either direction, while a browser scrolls a
   right-to-left box from its right end to negative offsets, and what lies past its right edge is out of reach. What is
   in them has the root's direction again.
+- **A horizontal list right to left** (`mirrored` in `op_sc`): the core counts its cells and offsets from its start, at
+  the right. Its box stays `direction: ltr` and `nsh.js` converts at the edges: a cell's `left` is
+  `calc(var(--nsh-mirror) - x - width)`, `--nsh-mirror` the wider of the content and the list, so no cell is placed
+  again as the content grows; offsets to and from the core are the largest one less `scrollLeft` (`offsetX`). As the
+  content or the list changes width, `settleMirrors` keeps its distance from the right, at the end of the batch or
+  before the core's next scroll in it. The browser's offset and the core's then change apart, so the core is told when
+  its own does (`mirrorMoved`), with or without a `scroll` event. A cell the core parks far to the left stays there:
+  mirrored, the list would scroll to it. The arrow keys go where they point; the other keys and a vertical wheel go
+  onward, to the left.
 - **Scroll bars** in the desktop idiom are nsh's own, as on the desktop backends (`showBar`): the browser's are hidden
   (they would take 6 px from content the core laid out for the whole view), and a 4 px thumb in a sticky, zero-size
   `.nsh-bar` at the view's top left (it stays put as the content scrolls, in step with the compositor) shows while

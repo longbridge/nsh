@@ -812,7 +812,26 @@ crate::static_reactive!(crate::Cursor: crate::Cursor);
 crate::static_reactive!(KeyCapture: KeyCapture);
 
 /// A bound part of an element's props.
-pub(crate) type BoundAttrs = Rc<dyn Fn(&mut Attrs)>;
+#[derive(Clone)]
+pub(crate) enum BoundAttrs {
+    /// Sets the fields it binds.
+    Set(Rc<dyn Fn(&mut Attrs)>),
+    /// An input's text ([`Prop::Value`]). Apart from the others, as the core
+    /// makes it a computation of its own: the input goes back to it when
+    /// what it reads is written, not when what the element's other props
+    /// read is.
+    Value(Rc<dyn Fn() -> String>),
+}
+
+impl BoundAttrs {
+    /// Sets on `attrs` what it gives now.
+    pub(crate) fn apply(&self, attrs: &mut Attrs) {
+        match self {
+            Self::Set(set) => set(attrs),
+            Self::Value(text) => super::host::set_in(&mut attrs.props, Prop::Value(text())),
+        }
+    }
+}
 
 impl ElNode {
     /// Applies `value` to the props with `apply`: now when it is static,
@@ -824,7 +843,9 @@ impl ElNode {
     ) {
         match value.into_reactive() {
             Reactive::Static(v) => apply(&mut self.attrs, v),
-            Reactive::Bound(f) => self.bound_attrs.push(Rc::new(move |a| apply(a, f()))),
+            Reactive::Bound(f) => self
+                .bound_attrs
+                .push(BoundAttrs::Set(Rc::new(move |a| apply(a, f())))),
         }
     }
 
@@ -841,7 +862,7 @@ impl ElNode {
     pub(crate) fn resolved_attrs(&self) -> Attrs {
         let mut attrs = self.attrs.clone();
         for part in &self.bound_attrs {
-            part(&mut attrs);
+            part.apply(&mut attrs);
         }
         attrs
     }

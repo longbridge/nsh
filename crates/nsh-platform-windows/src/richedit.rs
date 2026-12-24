@@ -53,7 +53,10 @@ use windows::{
                 PARAFORMAT2, TXTBACK_TRANSPARENT, TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE,
                 TXTBIT_RICHTEXT, TXTNS_FITTOCONTENT, TXTVIEW_ACTIVE,
             },
-            Input::Ime::{HIMC, ImmGetContext, ImmReleaseContext},
+            Input::Ime::{
+                CFS_POINT, COMPOSITIONFORM, HIMC, ImmGetContext, ImmReleaseContext,
+                ImmSetCompositionWindow,
+            },
             WindowsAndMessaging::{
                 HCURSOR, KillTimer, SetTimer, WM_CHAR, WM_IME_CHAR, WM_IME_ENDCOMPOSITION,
                 WM_IME_STARTCOMPOSITION, WM_PASTE, WM_TIMER, WM_UNICHAR,
@@ -508,6 +511,10 @@ impl Notes {
 /// small.
 const NOTES_LATER: u32 = u32::MAX;
 
+/// The timer id [`place_ime`] is called back with, after the field moved
+/// or got the focus.
+const MOVED_LATER: u32 = u32::MAX - 1;
+
 /// Our `ITextHost2`.
 #[repr(C)]
 struct Host {
@@ -835,6 +842,11 @@ impl Editor {
                     );
                 }
             });
+            // Later: this may run inside the window's paint, and the input
+            // method answers with messages to the window.
+            if (mask & TXTBIT_CLIENTRECTCHANGE) != 0 && self.host().ui_active.get() {
+                call_later(self.host, MOVED_LATER);
+            }
         }
     }
 
@@ -2020,6 +2032,8 @@ impl Editor {
         if focused {
             call0(raw, "OnTxUIActivate", vtbl.base__.OnTxUIActivate);
             self.send(windows::Win32::UI::WindowsAndMessaging::WM_SETFOCUS, 0, 0);
+            // The window's input method was last told of another field's place.
+            call_later(self.host, MOVED_LATER);
         } else {
             self.send(windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS, 0, 0);
             call0(raw, "OnTxUIDeactivate", vtbl.base__.OnTxUIDeactivate);
@@ -2421,6 +2435,14 @@ unsafe extern "system" fn timer_proc(_: HWND, _: u32, id: usize, _: u32) {
                 }
                 return;
             }
+            if re_id == MOVED_LATER {
+                let _ = TIMERS.try_with(|t| t.borrow_mut().retain(|e| e.0 != id));
+                let _ = KillTimer(None, id);
+                if !services.is_null() {
+                    place_ime(host);
+                }
+                return;
+            }
             if services.is_null() {
                 return;
             }
@@ -2467,12 +2489,55 @@ unsafe extern "system" fn tx_set_timer(this: This, id: u32, ms: u32) -> BOOL {
 /// field's: its composition, and the text it commits, waited for the next
 /// key the field sent (a commit showed only once another key was typed).
 fn notes_later(host: *const Host) {
+    call_later(host, NOTES_LATER);
+}
+
+/// Tells the input method where the caret is, between compositions.
+///
+/// The services tell it of an edit, never that their client rectangle
+/// moved, and it has no reason to ask until the next composition starts.
+/// Microsoft Pinyin opens its candidates in a process of its own then, at
+/// times before the new place got there: they showed where the last
+/// composition ended. While one composes, the services place it.
+fn place_ime(host: &Host) {
+    if !host.ui_active.get() || host.en_composing.get() || host.ime_composing.get() {
+        return;
+    }
+    let caret = host.caret.get();
+    if caret.height == 0 {
+        // The services have placed none yet.
+        return;
+    }
+    let at = POINT {
+        x: caret.x,
+        y: caret.y,
+    };
+    let Some(at) = host.client_transform.get().client_to_window(at) else {
+        return;
+    };
+    let hwnd = host.shown_in.get();
+    // SAFETY: plain calls on a window of this thread and its context, which
+    // is released after use; the form is fully initialized.
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return;
+        }
+        let form = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: at,
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCompositionWindow(himc, &form);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+}
+
+/// Calls `host` back with timer `id` (one of ours) once the thread is back
+/// in its message loop, unless such a call is already waiting.
+fn call_later(host: *const Host, id: u32) {
     // `try_with`: none during thread teardown (#1767).
-    let pending = TIMERS.try_with(|t| {
-        t.borrow()
-            .iter()
-            .any(|&(_, h, re)| h == host && re == NOTES_LATER)
-    });
+    let pending = TIMERS.try_with(|t| t.borrow().iter().any(|&(_, h, re)| h == host && re == id));
     if !matches!(pending, Ok(false)) {
         return;
     }
@@ -2480,7 +2545,7 @@ fn notes_later(host: *const Host) {
     // `Editor`'s drop kills it with the services' timers.
     let sys = unsafe { SetTimer(None, 0, 0, Some(timer_proc)) };
     if sys != 0 {
-        let _ = TIMERS.try_with(|t| t.borrow_mut().push((sys, host, NOTES_LATER)));
+        let _ = TIMERS.try_with(|t| t.borrow_mut().push((sys, host, id)));
     }
 }
 
@@ -3172,6 +3237,102 @@ pub(crate) mod tests {
         pump(60);
         assert_eq!(handed.get(), 0);
         assert!(TIMERS.with(|t| t.borrow().is_empty()));
+    }
+
+    #[test]
+    fn the_input_method_hears_where_the_field_moved_to() {
+        use windows::Win32::UI::{
+            Input::Ime::ImmGetCompositionWindow,
+            WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP},
+        };
+
+        // SAFETY: a hidden window of this thread, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("test hwnd")
+        };
+        // Where the window's input method was last told to compose.
+        let told = || {
+            let mut form = COMPOSITIONFORM::default();
+            // SAFETY: the window's context, released after use.
+            unsafe {
+                let himc = ImmGetContext(hwnd);
+                assert!(!himc.is_invalid(), "the window has an input context");
+                let set = ImmGetCompositionWindow(himc, &mut form).as_bool();
+                let _ = ImmReleaseContext(hwnd, himc);
+                (set && form.dwStyle == CFS_POINT)
+                    .then_some((form.ptCurrentPos.x, form.ptCurrentPos.y))
+            }
+        };
+        let at = |x: i32, y: i32| RECT {
+            left: x,
+            top: y,
+            right: x + 100,
+            bottom: y + 20,
+        };
+        let place = |e: &Editor, x: i32, y: i32| {
+            let old = e.props().client;
+            e.shift_caret(x - old.left, y - old.top);
+            e.update(|p| p.client = at(x, y), TXTBIT_CLIENTRECTCHANGE);
+            pump(60);
+        };
+        let make = |x: i32, y: i32| {
+            Editor::new(
+                hwnd,
+                Props {
+                    client: at(x, y),
+                    bits: TXTBIT_RICHTEXT,
+                    ..Props::default()
+                },
+                Box::new(|| {}),
+                Box::new(|| {}),
+            )
+            .expect("RichEdit")
+        };
+        let caret = |e: &Editor| (e.caret().x, e.caret().y);
+
+        let e = make(200, 40);
+        place(&e, 210, 40);
+        assert_eq!(told(), None, "a field without the focus says nothing");
+        e.set_focus(true);
+        pump(60);
+        assert_eq!(told(), Some(caret(&e)));
+        let before = caret(&e);
+        place(&e, 30, 80);
+        assert_eq!(caret(&e), (before.0 - 180, before.1 + 40));
+        assert_eq!(told(), Some(caret(&e)), "the field moved");
+
+        // The services place a composition themselves.
+        let before = told();
+        e.start_composition();
+        place(&e, 90, 80);
+        assert_eq!(told(), before);
+        e.end_composition();
+
+        // Another field of the window gets the focus, where it already was.
+        let other = make(20, 200);
+        e.set_focus(false);
+        other.set_focus(true);
+        pump(60);
+        assert_eq!(told(), Some(caret(&other)));
+
+        drop(other);
+        drop(e);
+        // SAFETY: the window made above.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 
     #[test]

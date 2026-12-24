@@ -112,6 +112,14 @@ Things that were found the hard way. Read the section of the area you change bef
   subtree (`Node::escapes`, which culled views keep too; without it a culled view placed absolutely further up kept its frame as the
   made view around it moved), an overlay's or a scroll bar's own placement, a right-to-left parent's mirroring. A subtree hidden, or
   made, forgets where it was emitted (`Node::emitted`) and is walked again (`culled_frames_kept_are_those_a_new_layout_gives`).
+- **An image's height gives a box its width back.** A column sized by its content asks a stretched item for its height in all of the
+  space offered; for an image that height is as large as the space, and so was the box. `View::fit_image` asks an item with an image in
+  it at the width its content gives it, and `compute_flex_layout` lays such a column out again at its final width. That width is worked
+  out without a known height, unless an image or an `aspectRatio` takes a percentage of it (`Images::read_height`): its width comes
+  from there. An image larger than the space is still fitted to it, where a browser lets it overflow. An answer that leaves out a known
+  size must not read the space on that axis either: the cache keys one or the other. A box with `IMAGE_WIDTHS` (3) boxes inside each
+  other in it that take a percentage of the width is laid out as if it held no image, or the layouts multiply with the depth
+  (`nested_boxes_around_an_image_do_not_multiply_layouts`): the image may fill the space there.
 - **List cells are independent Taffy roots** (not children of the list's Taffy node; their width follows the list's cross axis): scrolling only
   relays out dirty cells and only emits frames for relaid cell subtrees; when the main tree is clean, `compute_layout` and the frame walk of the
   main tree are skipped.
@@ -127,8 +135,15 @@ Things that were found the hard way. Read the section of the area you change bef
   before shrinking it; when a list's viewport and content grow together, the content goes before the frame, scroll or
   not (an inverted list whose header grows with its viewport keeps its offset), as a frame grown over the old content
   clamps the offset to it. Android sizes the content view at once in `setContentSize` (not at the next layout pass). What
-  a `scrollBy` or `scrollTo` (a command, an initial `contentOffset`) could not reach yet is owed on Android and paid as
-  the content grows (`ScrollBox.payOwed`), until the user scrolls: a pager's pages arriving after its offset.
+  a `scrollTo` (a command, an initial `contentOffset`) could not reach yet is owed on Android and paid as the content
+  grows (`ScrollBox.payOwed`), until a touch: a pager's pages arriving after its offset. While a layout animation
+  still moves the view to a smaller height, what a `scrollBy` or shrinking content (`oweShrinking`) loses to the clamp
+  is owed too, no further than the end at the laid-out height (`capOwed`).
+- **The platform's own clamp reaches the core late**: when a viewport grows (the keyboard goes away), the scroll view
+  clamps the offset itself, over the frame's animation, and its reports arrive after commits that follow at once (a phone
+  turned with the keyboard up). A relative `ScrollBy` from the offset before the clamp counts it twice, so a list that
+  follows its end takes itself for no further than the end it last anchored to (`ListState::clamp_to_anchored_end`).
+  It sends no scroll for the growth itself: that would jump ahead of the frame's animation.
 - **Scroll reports can predate the core's own scrolls**: each report carries how many `ScrollBy` / list `ScrollTo` the view
   has applied (`EngineControl::scroll(.., applied)`), and the core adds the ones still pending; otherwise a stale offset
   moves the window (and fires `onLoadMore`) backwards.
@@ -323,7 +338,9 @@ Things that were found the hard way. Read the section of the area you change bef
 - **A UIScrollView's sublayers and `layer.mask` scroll with its content** (`bounds.origin` is the scroll offset): scroll views avoid
   standalone shape/paint sublayers (using `cornerRadius` / `border`), and any NSH-owned viewport mask (`maskImage` / `clipPath`) uses a
   top-left-anchored `layer.mask` that `NshScrollView::sync_mask` repositions in `setBounds:` (mirroring any running `bounds.origin`
-  animation).
+  animation). Shape borders, background `fill`, gradients, inset shadows, `outline` and the brightness veil go
+  into viewport-fixed overlays that `NshScrollView` keeps at the viewport in `setBounds:` (a backdrop blur view is
+  kept at the viewport the same way); inset shadows stay below content, as on a view.
 - **UIKit callbacks may fire synchronously while the Mounter applies a batch** (e.g. setting `contentOffset` triggers `scrollViewDidScroll`):
   when `EventTarget::with_mounter` cannot borrow, it defers to the next main-queue turn; never `borrow_mut` directly.
 - **Views with a transform must not set `frame`**: always use `bounds` + `center`, keeping the bounds origin (a scroll view's bounds origin is
@@ -613,7 +630,9 @@ Things that were found the hard way. Read the section of the area you change bef
   clips at the last line shown, reported and hit (`TextLayouts.shownLines`), not at its box, which may be taller;
   build layouts from `PrecomputedText` with the same break strategy / hyphenation / text direction as its params, or it
   measures again. A layout of precomputed text does not draw `UnderlineSpan` / `StrikethroughSpan` (even ones set after
-  `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines. `Layout.Alignment` is relative to each
+  `create`): runs carry a `TextLayouts.Decoration` marker and `TextBox` draws the lines. Text
+  that ends in an ellipsis after a hard break is neither measured nor laid out at its natural width: that is the line's own, with
+  no room for the ellipsis, and characters go. `Layout.Alignment` is relative to each
   paragraph's direction: absolute left / right alignment sets an `AlignmentSpan` per paragraph from its resolved direction.
   `StaticLayout.Builder.obtain` hands out pooled builders and, on Android 15, does not reset `useBoundsForWidth` or
   `shiftDrawingOffsetForStartOverhang`; a `TextView` (an `Input`'s `EditText`) of an app targeting 35 or later turns them
@@ -791,6 +810,12 @@ Things that were found the hard way. Read the section of the area you change bef
   content shows in the dialog's own window, whose tree the host's observer never hears from, while `Choreographer`
   frames reach every window of the thread.
 - **Android, opacity animations and outer box shadows**: at alpha < 1 with overlapping rendering (the default) HWUI composites the view into an offscreen buffer clipped to its bounds, cutting the outer box shadows the `Decor` draws outside them: the shadow vanishes for the whole animation and pops back when it ends. Decor-bearing views therefore report `hasOverlappingRendering() == false` while they carry outer shadows (the alpha then applies per draw op and the shadow fades with the content), at the cost of overlapping content inside such a view blending imprecisely while it fades.
+- **Android, outlines on clipped boxes**: a `Box` that clips its children and has a visible outline but no outer
+  shadow leaves `clipToOutline` off and clips its children by path in `drawChildren` (`outlinePathClip`), so `Decor`
+  draws the outline outside the border box without a content wrapper. Moving children into a wrapper on focus/active
+  outline changes would drop input focus and cancel touches. Because `clipToOutline` is also off for `onDraw` and
+  `dispatchDraw`, a `CanvasBox` picture and a `drawFrame` effect/transition frame clip to `decor.shape` themselves
+  when `outlinePathClip` is true.
 - **Android, JNI event maps intern their keys from a fixed list** (`Java_com_longbridge_nsh_Native_eventMap`): a new payload key must be
   added there or it is dropped silently.
 - **Android, inputs' `pointerEvents`**: `InputBox` is a `FrameLayout`, not a `Box`: it keeps `pointerEvents` itself and
@@ -986,9 +1011,12 @@ Things that were found the hard way. Read the section of the area you change bef
   for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
   hidden; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
-- **Android, negative letter spacing**: Minikin adds half the spacing on both sides of each glyph and trims the halves at line edges,
-  so a line is wider than its sum of advances; `TextLayouts.Prepared.desired` adds the largest negative spacing back, or text laid
-  out at its natural width wraps (`tracking-tight`).
+- **Android, letter spacing at line edges**: Minikin puts half the letter spacing on each side of a glyph, so a line starts half a
+  spacing in and is as wide as its advances with all their spacing. From API 35 on, a `StaticLayout` over plain spans and `TextView`
+  start at the first glyph and leave out the spacing at the line's edges; one over a `PrecomputedText` still does not. NSH draws text
+  with letter spacing from `SameLines` there (`TextLayouts.drawLayout`), except justified text. Boxes are measured alike on every
+  level: `TextLayouts.Prepared.desired` adds the largest negative spacing back, or text laid out at its natural width wraps
+  (`tracking-tight`).
 
 - **Android, a hardware keyboard's keys** go to the input method first, then down the window's views
   (`dispatchKeyEvent`, the parents before the focused view): `NshView`, which holds the focus when no input does,
@@ -1506,6 +1534,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `onMouseEnter` came twice. `installMouse` takes no enter or leave whose `relatedTarget` is in the view, and
   `installHover` no such leave (`withinView`). `installMouse` drops the second enter of one input by its `timeStamp`,
   not by `_hoverIn`, which stays set on a view removed from under the mouse: it hears no `pointerleave` (Chrome 158).
+- **A `reading-flow` in content that `content-visibility: auto` skips from its first layout on crashes the page**: a
+  box with `content-visibility: auto`, clipped away or below the screen, that holds an element with
+  `reading-flow: source-order` or a flex box with `flex-visual` takes the renderer down as the page opens (Chrome 159
+  and Chromium 151, macOS; Chromium's headless shell does not crash). Content drawn once before it is skipped is
+  fine, as is `content-visibility: hidden`. A view that sleeps (`nsh-asleep`) with a scroll view in it did this, so
+  what is in it has no `reading-flow` until it wakes (`nsh-reading`).
 - **A clip with `corner-shape` corners breaks the backdrop filters inside it**: under a view with `overflow: clip`
   (or `hidden`), a radius and `corner-shape: superellipse(…)`, a descendant's `backdrop-filter` showed nothing, or
   blurred its whole box with its `mask-image` ignored (Chrome 156, headed and headless alike; the gallery's

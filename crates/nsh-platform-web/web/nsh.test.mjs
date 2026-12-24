@@ -4846,17 +4846,38 @@ test("a page shader that cannot draw leaves the change to the page's own transit
 function withLosableContext(player, f) {
   const context = { lost: false, listeners: {} };
   const gl = new Proxy({ isContextLost: () => context.lost }, { get: (gl, name) => (name in gl ? gl[name] : () => {}) });
-  const saved = [globalThis.OffscreenCanvas, console.warn];
-  globalThis.OffscreenCanvas = class {
-    getContext = () => gl;
-    addEventListener = (type, listener) => (context.listeners[type] = listener);
-  };
+  const { warn } = console;
+  const { OffscreenCanvas } = globalThis;
   console.warn = () => {};
+  // Firefox reads one back for each copy to a view.
+  globalThis.OffscreenCanvas = class {
+    constructor() {
+      assert.fail("the shared context is on an OffscreenCanvas");
+    }
+  };
   delete player.shaderGl;
+  const { shaderGl } = player;
+  // Its canvas is the first element it makes.
+  player.shaderGl = function () {
+    if (this._shaderGl !== undefined) return this._shaderGl;
+    const { document } = globalThis;
+    globalThis.document = {
+      createElement: () => ({
+        getContext: () => gl,
+        addEventListener: (type, listener) => (context.listeners[type] = listener),
+      }),
+    };
+    try {
+      return shaderGl.call(this);
+    } finally {
+      globalThis.document = document;
+    }
+  };
   try {
     f(context);
   } finally {
-    [globalThis.OffscreenCanvas, console.warn] = saved;
+    globalThis.OffscreenCanvas = OffscreenCanvas;
+    console.warn = warn;
   }
 }
 
