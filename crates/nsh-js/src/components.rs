@@ -31,6 +31,7 @@ use nsh_core::{
         ComponentSpec, EventToJs, FunctionCall, JsEvent, JsIn, JsResult, ModuleSpec, PropDecode,
         PropKind, RustCall,
     },
+    reactive::TextBinding,
 };
 use rquickjs::qjs;
 use rustc_hash::FxHashMap;
@@ -105,6 +106,14 @@ struct FnRender {
 struct Handlers {
     names: Box<[&'static str]>,
     props: Owned,
+    /// The index of the component's spec, the values its props effect sent
+    /// last ([`props_run`]) and what owns the component.
+    spec: usize,
+    sent: Owned,
+    owner: u32,
+    /// The props with an effect of their own ([`typed`]): each one's place
+    /// in [`prop_keys`], and the effect.
+    followed: Vec<(usize, TextBinding)>,
 }
 
 impl Components {
@@ -502,7 +511,101 @@ pub(crate) fn deliver(cx: *mut JsContext, event: JsEvent) -> Result<(), JsValue>
             component_event(cx, host, UNRENDER, data)
         }
         JsEvent::Rows(ids) => dom::render_rows(cx, &ids),
+        JsEvent::Typed { host } => typed(cx, host),
         JsEvent::Reply { call, result } => settle(cx, call, result),
+    }
+}
+
+/// The user typed into an input in the component on `host`
+/// ([`JsEvent::Typed`]): from here on, a write of what a text or a number
+/// the app gives the component reads gives it to the component again, one
+/// that changes nothing too, as an `<Input>` is given its `value` again
+/// ([`dom::edited`]). Rust knows whether the input's text follows it
+/// (`nsh_core::reactive::equal_write`).
+///
+/// One effect reads all the props ([`props_run`]) and cannot tell which of
+/// them a write was for, so each of these gets an effect of its own, the
+/// first time the user types with it given: a component no one types into
+/// has none.
+fn typed(cx: *mut JsContext, host: nsh_core::NodeId) -> Result<(), JsValue> {
+    let c = components(cx);
+    // Copied out: a getter run below may dispose the component, which takes
+    // its entry out.
+    let entry = c.handled.borrow().get(&host).map(|h| {
+        // SAFETY: values the table owns, each kept by a dup.
+        let dup = |v: &Owned| Owned(cx, unsafe { qjs::JS_DupValue(cx, v.1) });
+        (h.spec, dup(&h.props), dup(&h.sent), h.owner)
+    });
+    let Some((index, props, sent, owner)) = entry else {
+        return Ok(());
+    };
+    let spec = spec_at(cx, index);
+    let Some(keys) = prop_keys(cx, index, &spec) else {
+        return Err(qjs::JS_EXCEPTION);
+    };
+    // Also once the component went, with its entry.
+    let is_followed = |at: usize| {
+        let handled = c.handled.borrow();
+        handled
+            .get(&host)
+            .is_none_or(|h| h.followed.iter().any(|f| f.0 == at))
+    };
+    for (at, key) in keys.iter().enumerate() {
+        // By the value sent last: reading a prop of another kind once more
+        // could make elements.
+        // SAFETY: an element of a live array, freed here; inline checks.
+        let plain = unsafe {
+            let value = Owned(cx, qjs::JS_GetPropertyUint32(cx, sent.1, at as u32));
+            qjs::JS_IsString(value.1) || qjs::JS_IsNumber(value.1)
+        };
+        if !plain || key.decode.is_none() || is_followed(at) {
+            continue;
+        }
+        let read = dom::prop_reader(cx, props.1, key.name);
+        let effect = reactive::with_owner(cx, owner, || reactive::render_effect_node(cx, read));
+        let binding = dom::text_binding(cx, effect);
+        if let Some(h) = c.handled.borrow_mut().get_mut(&host) {
+            h.followed.push((at, binding));
+        }
+    }
+    if let Some(h) = c.handled.borrow().get(&host)
+        && !h.followed.is_empty()
+    {
+        let bindings: Vec<_> = h.followed.iter().map(|f| f.1).collect();
+        dom::watch_texts(cx, host, &bindings);
+    }
+    let r = reactive::finish_value(cx, UNDEFINED);
+    // SAFETY: an inline check.
+    if unsafe { qjs::JS_IsException(r) } {
+        return Err(r);
+    }
+    Ok(())
+}
+
+/// Gives the component on `host` (its node: `node`) the prop that effect
+/// `effect` follows ([`typed`]) again, `value`, though it has it (both values
+/// borrowed).
+pub(crate) fn rewrite_prop(
+    cx: *mut JsContext,
+    host: nsh_core::NodeId,
+    node: JsValue,
+    effect: u32,
+    value: JsValue,
+) -> Result<(), JsValue> {
+    let at = components(cx).handled.borrow().get(&host).and_then(|h| {
+        let prop = h.followed.iter().find(|f| f.1.id == effect)?;
+        Some((h.spec, prop.0))
+    });
+    let Some((index, at)) = at else {
+        return Ok(());
+    };
+    let spec = spec_at(cx, index);
+    let Some(keys) = prop_keys(cx, index, &spec) else {
+        return Err(qjs::JS_EXCEPTION);
+    };
+    match keys[at].decode {
+        Some(decode) => set_rust_prop(cx, node, &spec, keys[at].name, decode, value),
+        None => Ok(()),
     }
 }
 
@@ -1283,15 +1386,21 @@ fn render_component(
         .map(|e| e.name)
         .collect();
     let handles_events = !handled.is_empty();
+    // SAFETY: a new array of the values the props' effect sent last.
+    let sent = Owned(cx, unsafe { qjs::JS_NewArray(cx) });
     if handles_events {
         let id = dom::node_id(cx, node).unwrap_or(0);
-        // SAFETY: this table owns its reference until the host or VM is disposed.
-        let props = Owned(cx, unsafe { qjs::JS_DupValue(cx, props) });
+        // SAFETY: this table owns its references until the host or VM is disposed.
+        let dup = |v| Owned(cx, unsafe { qjs::JS_DupValue(cx, v) });
         components(cx).handled.borrow_mut().insert(
             id,
             Handlers {
                 names: handled,
-                props,
+                props: dup(props),
+                spec: spec_index(cx, spec_data),
+                sent: dup(sent.1),
+                owner: reactive::current_owner(cx),
+                followed: Vec::new(),
             },
         );
         // The core's presence record (Scope::has_listeners) must see TSX
@@ -1357,8 +1466,8 @@ fn render_component(
     let mut pdata = [
         node,
         props,
-        // SAFETY: a new array of the previous values (filled by the runs).
-        unsafe { qjs::JS_NewArray(cx) },
+        // SAFETY: the array of the previous values (filled by the runs).
+        unsafe { qjs::JS_DupValue(cx, sent.1) },
         // SAFETY: the spec's index (a number).
         unsafe { qjs::JS_DupValue(cx, *spec_data) },
     ];

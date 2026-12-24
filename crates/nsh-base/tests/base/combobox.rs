@@ -507,6 +507,68 @@ fn the_query_is_the_apps_when_it_sets_one() {
     assert_eq!(app.screen().count("role:option").unwrap(), 2);
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct AnsweredLaterProps {
+    multiple: bool,
+}
+
+/// A combobox whose app answers what the user typed on a key: F7 makes it
+/// the query, F8 sets the query it has again.
+#[component]
+fn AnsweredLater(props: AnsweredLaterProps) -> impl IntoElement {
+    let query = signal(SharedString::default());
+    let heard = signal(SharedString::default());
+    on_key("f7", move |_| query.set(heard.get_untracked()));
+    on_key("f8", move |_| query.set(query.get_untracked()));
+    combobox()
+        .items(tags())
+        .multiple(props.multiple)
+        .query(move || Some(query.get()))
+        .on_query_change(move |q: &SharedString| heard.set(q.clone()))
+        .input_test_id("tags-input")
+        .trigger_button(text("Pick"))
+        .w(px(200.0))
+}
+
+#[test]
+fn the_input_keeps_what_was_typed_until_the_app_sets_the_query() {
+    fn shows(app: &mut Headless, text: &str) {
+        app.wait_until(
+            &format!("the input showing `{text}`"),
+            Duration::from_secs(5),
+            |s| s.input_field_text("id:tags-input") == Ok(Some(text)),
+        )
+        .unwrap();
+    }
+    for multiple in [false, true] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(390.0), px(844.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<AnsweredLater>(
+                move || AnsweredLaterProps { multiple },
+            ))
+        };
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        // The first letter, which opens the list, and those after it.
+        for (typed, text) in [("r", "r"), ("u", "ru"), ("x", "rux")] {
+            app.type_text("id:tags-input", typed).unwrap();
+            app.wait(Duration::from_millis(50)).unwrap();
+            shows(&mut app, text);
+        }
+        app.press_key("f7").unwrap();
+        app.wait(Duration::from_millis(50)).unwrap();
+        shows(&mut app, "rux");
+        app.type_text("id:tags-input", "y").unwrap();
+        app.wait(Duration::from_millis(50)).unwrap();
+        shows(&mut app, "ruxy");
+        // The query it had, set again: the letter is not taken.
+        app.press_key("f8").unwrap();
+        shows(&mut app, "rux");
+    }
+}
+
 #[test]
 fn each_opening_starts_from_the_default_query() {
     let mut app = start(HarnessProps {

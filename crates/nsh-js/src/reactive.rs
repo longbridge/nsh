@@ -1573,9 +1573,14 @@ fn compile_linked_signal(cx: *mut JsContext) -> JsValue {
 /// Makes a render effect running `func` (owned) under the current owner,
 /// runs it, and returns the value of that first run (owned).
 pub(crate) fn render_effect(cx: *mut JsContext, func: JsValue) -> JsValue {
-    let id = r::effect(Js::new(cx), Kind::Effect, func, UNDEFINED);
+    let id = render_effect_node(cx, func);
     // SAFETY: a dup of the node's value (a disposed node holds undefined).
     unsafe { qjs::JS_DupValue(cx, *graph(cx).value(id)) }
+}
+
+/// [`render_effect`], returning its node.
+pub(crate) fn render_effect_node(cx: *mut JsContext, func: JsValue) -> u32 {
+    r::effect(Js::new(cx), Kind::Effect, func, UNDEFINED)
 }
 
 /// Makes a user effect (`createEffect`) running `func` (owned) under the
@@ -1672,6 +1677,12 @@ pub(crate) fn finish_listener(cx: *mut JsContext) -> bool {
 /// Runs `f` with no listener (untracked).
 pub(crate) fn untracked_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
     r::untracked(Js::new(cx), f)
+}
+
+/// Runs `f`, a function that gives several props, for one of them
+/// ([`r::shared_reads`]).
+pub(crate) fn shared_reads_with<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> R {
+    r::shared_reads(Js::new(cx), f)
 }
 
 /// Runs `f` in a new root owner, under the current one (context passes
