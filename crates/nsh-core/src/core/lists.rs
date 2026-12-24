@@ -158,13 +158,11 @@ impl<M: TextEngine> Core<M> {
                         _ => false,
                     })
                 });
-            if let Some(j) = queued
-                && !keep_earlier
-            {
-                self.mount[j] = MountItem::ScrollContent { id, size };
-            }
-            if queued.is_none() || keep_earlier {
-                scroll.content_item = Some((batch, self.mount.len()));
+            let content_at = queued.filter(|_| !keep_earlier).unwrap_or(self.mount.len());
+            if content_at < self.mount.len() {
+                self.mount[content_at] = MountItem::ScrollContent { id, size };
+            } else {
+                scroll.content_item = Some((batch, content_at));
                 self.mount.push(MountItem::ScrollContent { id, size });
             }
             // Right to left, a horizontal scroll view starts at its right
@@ -190,11 +188,15 @@ impl<M: TextEngine> Core<M> {
                         let viewport = Points(viewport);
                         let dx = size.width.max(viewport) - old.width.max(viewport);
                         if dx != Points::ZERO {
-                            self.mount.push(MountItem::ScrollBy {
-                                id,
-                                dx,
-                                dy: Points::ZERO,
-                            });
+                            // Platforms clamp the offset to the content:
+                            // scroll before it shrinks, after it grows.
+                            let at = if dx < Points::ZERO {
+                                content_at
+                            } else {
+                                self.mount.len()
+                            };
+                            let dy = Points::ZERO;
+                            self.mount.insert(at, MountItem::ScrollBy { id, dx, dy });
                             self.scroll_issued(key, PendingScroll::By(dx.0));
                         }
                     }
