@@ -348,8 +348,27 @@ html:not(.light) .f-t-menu { --sys: #8a72ff; }
 .p-tabs label:is(:hover, :has(:checked)) { color: var(--text); }
 .p-tabs label:has(:focus-visible) { outline: 2px solid color-mix(in srgb, var(--sys) 60%, transparent); }
 .f-parts .p-tabs input { position: absolute; inset: 0; opacity: 0; }
-.f-parts > div > .p-progress { width: 104px; height: 5px; overflow: hidden; border-radius: 99px; background: color-mix(in srgb, var(--text) 10%, transparent); }
-.p-progress i { width: 100%; border-radius: 99px; background: var(--sky); translate: calc(-100% + var(--done, 64%)); }
+/* the number rides on the end of the bar and leans with its speed; at the end it turns into a tick */
+.f-parts > div > .p-progress { --done: 64; --lean: 0deg; --fill: var(--sky); position: relative; display: block; width: 92px; margin-top: 20px; cursor: pointer; }
+.f-parts > div > .p-progress.full { --fill: #5bd52c; }
+.p-progress u { display: block; height: 6px; overflow: hidden; border-radius: 99px; background: color-mix(in srgb, var(--text) 10%, transparent); }
+.p-progress i { display: block; height: 100%; border-radius: 99px; background: var(--fill); translate: calc(-100% + var(--done) * 1%); transition: background 200ms; }
+.p-progress em { position: absolute; bottom: 12px; left: calc(var(--done) * 1%); display: grid; place-items: center; width: 30px; height: 20px; margin-left: -15px; rotate: var(--lean); border-radius: 7px; background: var(--fill); color: #06283c; font-size: 11px; line-height: 20px; font-variant-numeric: tabular-nums; transform-origin: 50% 130%; transition: background 200ms; }
+.p-progress em::before { content: ""; position: absolute; bottom: -2.5px; left: 50%; width: 7px; height: 7px; margin-left: -3.5px; rotate: 45deg; border-radius: 1.5px; background: inherit; }
+.p-progress em > * { position: relative; grid-area: 1 / 1; transition: scale var(--spring), opacity 120ms; }
+.p-progress b { font-weight: 600; }
+.p-progress svg { stroke-width: 3; }
+.p-progress:not(.full) svg, .p-progress.full b { opacity: 0; scale: .2; }
+.p-progress.full u { animation: p-bump 520ms cubic-bezier(.3, 1.4, .5, 1); }
+.p-progress.full em { animation: p-hop 620ms cubic-bezier(.3, 1.2, .5, 1); }
+.p-progress.full em::after { content: ""; position: absolute; top: 8px; left: 13px; width: 4px; height: 4px; border-radius: 50%; animation: p-burst 620ms cubic-bezier(.1, .7, .3, 1) both; }
+@keyframes p-bump { 30% { scale: 1.05 2; } 60% { scale: .99 .7; } }
+@keyframes p-hop { 0% { transform: none; } 35% { transform: translateY(-7px) scale(1.12, 1.16); } 65% { transform: translateY(0) scale(1.14, .84); } 100% { transform: none; } }
+@keyframes p-burst {
+  from { box-shadow: 0 0 var(--sky), 0 0 var(--leaf), 0 0 #ffc93c, 0 0 #ff6fb1, 0 0 var(--sky), 0 0 #ffc93c; opacity: 1; }
+  60% { opacity: 1; }
+  to { box-shadow: -25px -5px 0 -1px var(--sky), -17px -18px 0 -1px var(--leaf), -4px -23px 0 -1px #ffc93c, 10px -22px 0 -1px #ff6fb1, 21px -13px 0 -1px var(--sky), 26px 1px 0 -1px #ffc93c; opacity: 0; }
+}
 .f-parts > div > .p-faces { gap: 0; }
 .p-faces i { display: grid; place-items: center; width: 28px; height: 28px; margin-left: -7px; border-radius: 50%; background: #d8efff; color: #0c4a75; box-shadow: 0 0 0 2px var(--page); font-size: 12px; transition: margin var(--spring), translate var(--spring); }
 .p-faces i:first-child { margin-left: 0; }
@@ -438,6 +457,7 @@ html:not(.light) .f-t-menu { --sys: #8a72ff; }
 }
 @media (prefers-reduced-motion: reduce) {
   .f-field i, .f-roll, .f-phone s, .f-page, .f-page u i, .f-under { animation: none; }
-  .f-parts * { transition: none !important; }
+  .f-parts *, .f-parts *::after { transition: none !important; animation: none !important; }
+  .p-progress em::after { display: none; }
 }
 

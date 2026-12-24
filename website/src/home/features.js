@@ -130,18 +130,44 @@
   // The components. Continue fills the progress and ends in the toast.
   const parts = document.querySelector(".f-parts"), part = (name) => parts.querySelector(`.p-${name}`), go = part("button"), meter = part("progress"), toast = part("toast"), tip = part("tip"), says = tip.querySelector("em"), slide = parts.querySelector("[type=range]");
   const pop = async () => { toast.classList.add("off"); await wait(260); toast.classList.remove("off"); };
+  // The bar is on a spring that is pulled on in steps, as [when, how far]; a new run ends the one before it.
+  let full = 64, turn = 0, still = 0;
+  function show(speed) {
+    const now = Math.round(full);
+    meter.style.setProperty("--done", full.toFixed(2)); meter.style.setProperty("--lean", `${Math.max(-26, Math.min(26, speed * -0.16)).toFixed(1)}deg`);
+    meter.setAttribute("aria-valuenow", now); meter.querySelector("b").textContent = now;
+  }
+  const load = (steps, anew) => new Promise((done) => {
+    const mine = ++turn, end = steps.at(-1)[1], stop = () => { full = end; still = performance.now(); show(0); meter.classList.toggle("full", end === 100); done(); };
+    still = Infinity;
+    meter.classList.remove("full");
+    if (anew) full = 0;
+    if (calm.matches) { stop(); return; }
+    let speed = 0, last = performance.now();
+    const start = last;
+    (function pull(now) {
+      if (mine !== turn) { done(); return; }
+      const goal = steps.findLast(([when]) => now - start >= when)?.[1] ?? full;
+      // small, even steps keep the spring the same at every frame rate
+      for (let left = Math.min(0.05, Math.max(0, now - last) / 1000); left > 0; left -= 0.004) { speed += ((goal - full) * 130 - speed * 17) * 0.004; full += speed * 0.004; }
+      last = now; full = Math.min(100, Math.max(0, full));
+      if (goal === end && Math.abs(end - full) < 0.4) { stop(); return; }
+      show(speed);
+      requestAnimationFrame(pull);
+    })(start);
+  });
+  const story = [[200, 12], [700, 38], [1500, 46], [2100, 79], [2900, 87], [3500, 100]];
+  // it plays by itself once whatever was started by hand has ended and been seen
+  play(meter, async () => {
+    if (performance.now() - still < (full === 100 ? 2200 : 500)) { await wait(100); return; }
+    await (full === 100 ? load([[0, 0]]) : load(story, true));
+  }, () => show(0));
+  meter.onclick = () => { if (!go.dataset.state) load(story, true); };
   parts.onsubmit = async (e) => {
     e.preventDefault();
     if (go.dataset.state) return;
     go.dataset.state = "busy"; toast.classList.add("off");
-    await new Promise((done) => {
-      const start = performance.now();
-      (function fill(now) {
-        const k = calm.matches ? 1 : Math.min(1, Math.max(0, now - start) / 1300), full = Math.round(100 * (1 - (1 - k) ** 2.4));
-        meter.style.setProperty("--done", `${full}%`); meter.setAttribute("aria-valuenow", full);
-        if (k < 1) requestAnimationFrame(fill); else done();
-      })(start);
-    });
+    await load([[0, 34], [320, 71], [760, 100]], true);
     go.dataset.state = "done"; toast.classList.remove("off");
     await wait(1100);
     delete go.dataset.state;

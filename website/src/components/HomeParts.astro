@@ -15,7 +15,7 @@ const { parts } = Astro.props;
   <div><label class="p-field p-pick"><select aria-label="Select">{parts.select.map((name) => <option>{name}</option>)}</select><Fragment set:html={icon('down', 13)} /></label><span>Select</span></div>
   <div><p class="p-slider"><input type="range" aria-label="Slider" value="62" /><output>62</output></p><span>Slider</span></div>
   <div><p class="p-tabs">{parts.tabs.map((tab, i) => <label><input type="radio" name="tab" checked={i === 0} />{tab}</label>)}</p><span>Tabs</span></div>
-  <div><p class="p-progress" role="progressbar" aria-label="Progress" aria-valuenow="64"><i></i></p><span>Progress</span></div>
+  <div><p class="p-progress" role="progressbar" aria-label="Progress" aria-valuenow="64"><u><i></i></u><em><b>64</b><Fragment set:html={icon('check', 13)} /></em></p><span>Progress</span></div>
   <div><p class="p-faces">{['E', 'N', 'T'].map((name) => <i>{name}</i>)}</p><span>Avatar</span></div>
   <div><button type="button" class="p-tip" aria-label={parts.tooltip}><Fragment set:html={icon('link', 16)} /><em data-done={parts.copied}>{parts.tooltip}</em></button><span>Tooltip</span></div>
   <div><button type="button" class="p-toast"><i set:html={icon('check', 10)} />{parts.toast}</button><span>Toast</span></div>
