@@ -1,4 +1,4 @@
-import { mount, signal, Text, View, type ViewProps } from "nsh";
+import { Canvas, mount, signal, Text, View, type ViewProps } from "nsh";
 
 // A spread made by a call (`{...handlers()}`) on a component: made once,
 // so the props it gives (a `ref`, handlers) share its state; made again
@@ -15,6 +15,13 @@ function handlers(): ViewProps {
   };
 }
 
+// A stored object whose handlers take fewer parameters (and return
+// `boolean` for `boolean | void`), spread on a component, as tsc allows.
+const responder = {
+  onStartShouldSetResponder: () => true,
+  onResponderGrant: () => true,
+};
+
 function Box(props: ViewProps) {
   return <View {...props} />;
 }
@@ -22,6 +29,7 @@ function Box(props: ViewProps) {
 mount(() => (
   <View>
     <Box {...handlers()} />
+    <Canvas {...responder} draw={() => {}} />
     <Text
       onPress={() => {
         report.set(`made ${made}`);
