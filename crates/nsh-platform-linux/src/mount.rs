@@ -574,6 +574,11 @@ impl Mounter {
                     crate::text_input::set_selection(view, *start, *end);
                 }
             }
+            Command::SetSelectionAt(at) => {
+                if let Some(view) = view {
+                    crate::text_input::place_caret(view, *at);
+                }
+            }
             Command::ClearSelection => {
                 if let Some(view) = view {
                     crate::selectable_view::clear_in(surface, view);

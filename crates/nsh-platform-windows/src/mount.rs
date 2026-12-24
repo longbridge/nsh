@@ -810,7 +810,9 @@ impl Mounter {
                 _ => {}
             },
             Command::FocusInPlace => match view {
-                Some(view) if view.kind() == ViewKind::Input => crate::text_input::focus(view),
+                Some(view) if view.kind() == ViewKind::Input => {
+                    crate::text_input::focus_in_place(view)
+                }
                 Some(view) if view.id() != ROOT_ID => {
                     crate::keyboard::focus_pointer(surface, view);
                 }
@@ -830,6 +832,11 @@ impl Mounter {
                     && !self.stale_values.contains(&id)
                 {
                     crate::text_input::set_selection(view, *start, *end);
+                }
+            }
+            Command::SetSelectionAt(at) => {
+                if let Some(view) = view {
+                    crate::text_input::place_caret(view, *at);
                 }
             }
             Command::ClearSelection => {

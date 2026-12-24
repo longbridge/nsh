@@ -43,7 +43,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use gtk4::{self as gtk, glib, prelude::*};
+use gtk4::{self as gtk, glib, glib::translate::*, prelude::*};
 use nsh_core::{
     AutoCapitalize, Bounds, EventKind, EventPayload, InputConfig, KeyboardType, PayloadValue,
     Points, ResolvedTextStyle, SubmitBehavior, TextAlign,
@@ -161,6 +161,39 @@ impl Editor {
             Editor::Area { view, .. } => {
                 let b = view.buffer();
                 b.select_range(&b.iter_at_offset(end), &b.iter_at_offset(start));
+            }
+        }
+    }
+
+    /// The caret, in characters, of a click at (`x`, `y`) in
+    /// [`Self::widget`]'s coordinates.
+    fn index_at(&self, x: f32, y: f32) -> i32 {
+        match self {
+            // GTK keeps its own answer to itself, but not where it draws
+            // each caret.
+            Editor::Line(t) => nearest_caret(&t.text(), x, |at| {
+                t.compute_cursor_extents(at as usize).0.x()
+            }),
+            Editor::Area { view, .. } => {
+                let (x, y) =
+                    view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+                let mut iter = view.buffer().start_iter();
+                let mut trailing = 0;
+                // Not the binding, which answers nothing beside the text,
+                // where GTK gives the nearest place in it.
+                // SAFETY: a plain call on a live text view, which fills in
+                // the two it is given.
+                unsafe {
+                    gtk::ffi::gtk_text_view_get_iter_at_position(
+                        view.to_glib_none().0,
+                        iter.to_glib_none_mut().0,
+                        &mut trailing,
+                        x,
+                        y,
+                    );
+                }
+                iter.forward_chars(trailing);
+                iter.offset()
             }
         }
     }
@@ -2015,6 +2048,35 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
     );
 }
 
+/// `Command::SetSelectionAt`: the caret where a click at `at` (the view's
+/// coordinates) would put it. Nothing while the input is not edited, nor
+/// over the text its focus just selected (`selectTextOnFocus`), as a
+/// click's.
+pub(crate) fn place_caret(view: &NshView, at: Point<Points>) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    if !input.focused.get() {
+        return;
+    }
+    let editor = input.editor.borrow().clone();
+    let (start, end) = editor.selection();
+    if input.config.borrow().select_text_on_focus
+        && start == 0
+        && end > 0
+        && end as usize == editor.text().chars().count()
+    {
+        return;
+    }
+    // What is composed stays where it was typed, as under a click.
+    commit_composition(view);
+    let at = gtk::graphene::Point::new(at.x.0, at.y.0);
+    if let Some(at) = view.compute_point(&editor.widget(), &at) {
+        let caret = editor.index_at(at.x(), at.y());
+        editor.select(caret, caret);
+    }
+}
+
 /// `Command::CommitComposition`: GTK resets the input method, as it does
 /// when the focus leaves or the text changes under it, and the input method
 /// ends its preedit there (`preedit_changed`), committing it or dropping it
@@ -2163,6 +2225,60 @@ fn types(key: gtk::gdk::Key, modifiers: gtk::gdk::ModifierType) -> bool {
 fn undoes(key: gtk::gdk::Key, modifiers: gtk::gdk::ModifierType) -> bool {
     use gtk::gdk::{Key, ModifierType as M};
     modifiers.contains(M::CONTROL_MASK) && matches!(key.to_lower(), Key::z | Key::y)
+}
+
+/// The caret, in characters, of `text` on one line that is nearest to `x`:
+/// `caret_x` is where the caret at a character is, which costs as much as
+/// the text is long. Of carets at one place, the first: Pango puts the ones
+/// inside a cluster (an emoji's parts) at its start.
+fn nearest_caret(text: &str, x: f32, caret_x: impl Fn(i32) -> f32) -> i32 {
+    let length = text.chars().count() as i32;
+    // The blocks of the right-to-left scripts, whose digits Pango calls
+    // neutral though groups of them go right to left, and the characters
+    // that set a direction.
+    let right_to_left = |c: char| match c {
+        '\u{590}'..='\u{8ff}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+            true
+        }
+        _ if c.is_ascii() => false,
+        _ => gtk::pango::find_base_dir(c.encode_utf8(&mut [0; 4])) == gtk::pango::Direction::Rtl,
+    };
+    // Carets left to right in the order of the text are bisected. The ends
+    // tell a right-to-left paragraph of digits and punctuation.
+    if caret_x(0) <= caret_x(length) && !text.chars().any(right_to_left) {
+        // The first caret at `x` or after it, `length` when there is none.
+        let first_from = |x: f32| {
+            let (mut low, mut high) = (0, length);
+            while low < high {
+                let middle = (low + high) / 2;
+                if caret_x(middle) < x {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            low
+        };
+        let after = first_from(x);
+        if after == 0 {
+            return 0;
+        }
+        let before = caret_x(after - 1);
+        return if x - before < caret_x(after) - x {
+            first_from(before)
+        } else {
+            after
+        };
+    }
+    // The end first: past the text is its end, wherever else a caret is there.
+    let mut nearest = (length, (caret_x(length) - x).abs());
+    for at in 0..length {
+        let distance = (caret_x(at) - x).abs();
+        if distance < nearest.1 {
+            nearest = (at, distance);
+        }
+    }
+    nearest.0
 }
 
 /// The key an insertion reports (`onKeyPress`).
@@ -2416,6 +2532,43 @@ mod tests {
         });
     }
 
+    /// Carets in the order of the text are bisected, the others looked
+    /// through; an `x` left of the first caret is at it.
+    #[test]
+    fn the_nearest_caret() {
+        let asked = Cell::new(0);
+        let at = |text: &str, x: f32, carets: &[f32]| {
+            asked.set(0);
+            nearest_caret(text, x, |at| {
+                asked.set(asked.get() + 1);
+                carets[at as usize]
+            })
+        };
+        let even = [0.0, 10.0, 20.0, 30.0];
+        for (x, caret) in [
+            (-5.0, 0),
+            (4.0, 0),
+            (6.0, 1),
+            (20.0, 2),
+            (24.0, 2),
+            (90.0, 3),
+        ] {
+            assert_eq!(at("123", x, &even), caret, "at {x}");
+        }
+        assert_eq!(at("", 7.0, &[0.0]), 0);
+        // The middle one is a cluster of three characters.
+        let cluster = [0.0, 10.0, 10.0, 10.0, 30.0, 40.0];
+        assert_eq!(at("a👨\u{200d}👩b", 12.0, &cluster), 1);
+        assert_eq!(at("a👨\u{200d}👩b", 28.0, &cluster), 4);
+        // Right-to-left letters, and digits in a right-to-left paragraph.
+        assert_eq!(at("אבג", 21.0, &[30.0, 20.0, 10.0, 0.0]), 1);
+        assert_eq!(at("1 2", 8.5, &[20.0, 10.0, 8.0, 0.0]), 2);
+
+        let long: Vec<f32> = (0..=20_000).map(|i| i as f32).collect();
+        assert_eq!(at(&"x".repeat(20_000), 7_000.2, &long), 7_000);
+        assert!(asked.get() < 40, "asked for {} carets", asked.get());
+    }
+
     #[test]
     fn utf16_offsets() {
         let s = "a😀b";
@@ -2490,6 +2643,121 @@ mod tests {
         assert_eq!(xalign(TextAlign::Auto, false), 0.0);
         assert_eq!(xalign(TextAlign::Auto, true), 1.0);
         assert_eq!(xalign(TextAlign::Center, true), 0.5);
+    }
+
+    /// A press passed on to an input puts the caret where it lands: on the
+    /// line pressed, at the nearest edge of a character, past a line's end
+    /// too. Not while the input is not focused, nor over the text its focus
+    /// selected.
+    #[test]
+    fn a_press_passed_on_places_the_caret() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            for (multiline, text) in [
+                (false, "12345"),
+                (false, "ab אבג cd"),
+                (false, "tel ٠١٢ ٣٤٥ ٦٧٨"),
+                (false, "a👨\u{200d}👩\u{200d}👧é世b"),
+                (true, "12345\n12345\n12345"),
+            ] {
+                let configure = |select_text_on_focus| MountItem::Input {
+                    id: 2,
+                    config: Box::new(InputConfig {
+                        multiline,
+                        select_text_on_focus,
+                        ..Default::default()
+                    }),
+                };
+                let surface = surface();
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: 2,
+                            kind: ViewKind::Input,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: 2,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id: 2,
+                            frame: frame(10.0, 10.0, 160.0, 100.0),
+                        },
+                        configure(false),
+                    ],
+                );
+                let field = view(&surface, 2);
+                value(&field, text, 0);
+                let window = show(&surface);
+                assert!(wait_until(|| field.is_mapped() && field.width() > 0));
+                let input = field.state().input.clone().expect("input state");
+                let editor = input.editor.borrow().clone();
+
+                let before = editor.selection();
+                place_caret(&field, point(px(150.0), px(50.0)));
+                assert_eq!(editor.selection(), before, "placed without the focus");
+
+                focus(&field);
+                assert!(wait_until(|| input.focused.get()));
+                // Each place, pressed a little to either side of its caret.
+                let length = text.chars().count() as i32;
+                let carets: Vec<_> = (0..=length)
+                    .map(|at| {
+                        editor.select(at, at);
+                        let caret = editor.caret_bounds(field.upcast_ref()).expect("a caret");
+                        assert!(caret.size.height.0 > 0.0);
+                        caret
+                    })
+                    .collect();
+                for (at, caret) in carets.iter().enumerate() {
+                    for beside in [-1.0, 1.0] {
+                        editor.select(0, 0);
+                        let y = caret.origin.y + caret.size.height / 2.0;
+                        place_caret(&field, point(caret.origin.x + px(beside), y));
+                        let (start, end) = editor.selection();
+                        assert_eq!(start, end);
+                        assert_eq!(
+                            carets[start as usize].origin, caret.origin,
+                            "{text:?}: pressed at {at}, the caret is at {start}"
+                        );
+                        // Not inside a cluster, whose carets are at its start.
+                        assert!(
+                            start == 0
+                                || start == length
+                                || carets[start as usize - 1].origin != caret.origin,
+                            "{text:?}: the caret is inside a character, at {start}"
+                        );
+                    }
+                }
+                // Past the end of the first line.
+                let first = text.lines().next().expect("a line").chars().count() as i32;
+                place_caret(
+                    &field,
+                    point(px(155.0), carets[0].origin.y + carets[0].size.height / 2.0),
+                );
+                assert_eq!(editor.selection(), (first, first), "{text:?}");
+
+                blur(&field);
+                assert!(wait_until(|| !input.focused.get()));
+                apply(&surface, &[configure(true)]);
+                focus(&field);
+                assert!(wait_until(|| input.focused.get()));
+                let middle = point(carets[2].origin.x, carets[2].origin.y + px(4.0));
+                place_caret(&field, middle);
+                assert_eq!(editor.selection(), (0, length), "the text stays selected");
+                editor.select(0, 0);
+                place_caret(&field, middle);
+                let (start, end) = editor.selection();
+                assert_eq!(start, end);
+                assert_eq!(carets[start as usize].origin, carets[2].origin);
+                window.destroy();
+            }
+        });
     }
 
     /// A pending user edit waits for the main loop to be idle, and `flush_in`
