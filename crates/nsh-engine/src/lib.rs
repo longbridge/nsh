@@ -6321,6 +6321,7 @@ impl<M: TextEngine> State<M> {
                 break;
             }
         }
+        self.core.end_hot_update();
         self.leftover_turns = if self.work_left_over(script) {
             self.leftover_turns.saturating_add(1)
         } else {
@@ -6907,6 +6908,7 @@ fn handle<M: TextEngine>(
             // the runtime the keys of its lists' items; rows of other
             // lists go by their index.
             if event == EventKind::SelectionChange {
+                state.core.input_selected(id, &payload);
                 state.core.locate_selection(id, &mut payload);
                 state.core.name_selection_ends(&mut payload, |list, index| {
                     script.map_or(nsh_core::selection::ListItemKey::NotMine, |s| {

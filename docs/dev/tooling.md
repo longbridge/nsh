@@ -330,7 +330,13 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
     and of the modules importing it up to the ones made only of components;
   - a navigator made at the top of a module keeps its routes, so a stack rendered again shows the same screens (the
     screens' contents render anew); a top-level signal keeps its value;
-  - a changed `mount` call (another component, props) mounts the app again.
+  - a changed `mount` call (another component, props) mounts the app again;
+  - the input being typed in keeps the focus and the caret, though rendering its component again makes another input:
+    the runtime sends `Op::HotUpdate` ahead of the update's ops, the core notes the inputs then and, once the commit
+    made the new ones, focuses the one in the same place in the batch that removes the old one, so a phone's keyboard
+    stays up (`nsh-core` `core/hot_focus.rs`). An input the new code no longer has gives its focus to no other. The
+    platform alone knows the caret: inputs of a development bundle (`Op::TakeHotUpdates`) report their selection
+    whether or not the app listens, those of a released app do not.
   `crates/nsh-engine/tests/engine/hot.rs` covers each case. A component that throws reports the error and renders
   nothing until the fix. A patch that throws shows the error and the next save recovers; a patch that cannot be applied (`false`)
   makes the host reload. Verified on the iOS simulator, the Android emulator and Mac Catalyst.
