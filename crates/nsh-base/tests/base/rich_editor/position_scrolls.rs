@@ -332,6 +332,34 @@ fn a_wheel_during_an_animated_scroll_keeps_the_view() {
     }
 }
 
+/// Early on, what is laid out on the way can align the scroll again and
+/// override the wheel. Where it did not, coming to rest must not either.
+#[test]
+fn a_rest_does_not_override_an_early_wheel() {
+    let mut held = 0;
+    for frame in 1..6 {
+        for by in [-48.0, -192.0, -900.0, 300.0] {
+            let mut window = Window::open();
+            window.jump();
+            for _ in 0..frame {
+                window.frame();
+            }
+            let sent = window.sent.len();
+            window.wheel(by);
+            for _ in 1..FRAMES {
+                window.frame();
+            }
+            if window.sent.len() > sent {
+                continue;
+            }
+            held += 1;
+            window.rest();
+            assert_eq!(window.sent.len(), sent, "a wheel by {by} at frame {frame}");
+        }
+    }
+    assert!(held > 0, "every wheel was overridden");
+}
+
 /// So does a finger or a touchpad that takes the scroll, also when it lets
 /// go where the scroll went.
 #[test]
