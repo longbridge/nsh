@@ -95,6 +95,10 @@ impl<M: TextEngine> Core<M> {
         if !self.outer_asked.is_empty() {
             self.send_outer_scrolls();
         }
+        // Once the rounds made the views of a hot update.
+        if self.hot_focus.is_some() && self.keep_hot_focus() {
+            self.commit_round(&mut commit_anchors);
+        }
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);
@@ -788,8 +792,12 @@ impl<M: TextEngine> Core<M> {
                         animated,
                     },
                 );
-                if let Some(scroll) = self.nodes[key as usize].scroll.as_mut() {
+                let node = &mut self.nodes[key as usize];
+                let ends = node.events.contains(EventKind::ScrollEnd);
+                if let Some(scroll) = node.scroll.as_mut() {
                     scroll.target = Some((scroll.issued, (x.0, y.0)));
+                    scroll.landing =
+                        ends.then(|| Box::new(parent_viewport::Landing::new(scroll.issued, to)));
                 }
             }
             self.mount.push(MountItem::Command { id, command });

@@ -77,7 +77,9 @@ mod value;
 pub(crate) mod virtual_list;
 pub(crate) mod watch;
 
-pub(crate) use events::download_target;
+#[doc(hidden)]
+pub use events::scroll_landed;
+pub(crate) use events::{download_target, with_scroll_landed};
 
 /// Whether this build carries the text of declarations: the documentation
 /// and TypeScript of the specs, which only make `.nsh/types` (feature
@@ -127,7 +129,7 @@ pub(crate) use self::{
     system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
-        MediaSessionRequest, NotificationAction,
+        MediaSessionRequest, NotificationRequest,
     },
 };
 pub use self::{

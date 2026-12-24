@@ -1283,6 +1283,10 @@ impl<M: TextEngine> Core<M> {
         if let Some(layout) = node.layout {
             self.layout.remove(layout);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if node.kind == Kind::Video {
+            self.release_video(node.id);
+        }
         if node.created {
             self.mount.push(MountItem::Delete { id });
         }

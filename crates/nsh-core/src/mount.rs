@@ -4,7 +4,7 @@ use nsh_macros::PropEnum;
 
 use crate::{
     animation::{AnimationOp, AnimationProp},
-    geometry::{Bounds, Point, Points, Size},
+    geometry::{Axis, Bounds, Point, Points, Size},
     ops::{
         AutoCapitalize, Command, EventMask, HeaderTitleAlign, ImageSource, KeyboardAppearance,
         KeyboardDismissMode, KeyboardTaps, KeyboardType, ModalAnimation, ModalPresentation, NodeId,
@@ -893,6 +893,35 @@ pub struct ImageOptions {
     pub current_color: Option<crate::style::Color>,
 }
 
+/// How far the frame of a view that goes on with another's move
+/// ([`MountItem::FrameFrom`]) is from its own place, by how far that one is
+/// from where its move goes. The same holds for their speeds.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameCarry {
+    /// `None`: each number by the same number of the other's. A side: all
+    /// four by that side alone (a view in the other's content, which its
+    /// size lays out).
+    pub side: Option<Axis>,
+    /// Of `x`, `y`, width and height.
+    pub rates: [f32; 4],
+}
+
+impl FrameCarry {
+    /// `[x, y, width, height]` (distances, or speeds) of the other's frame,
+    /// carried over.
+    pub fn carry(&self, by: [f32; 4]) -> [f32; 4] {
+        std::array::from_fn(|i| {
+            self.rates[i]
+                * match self.side {
+                    None => by[i],
+                    Some(Axis::Horizontal) => by[2],
+                    Some(Axis::Vertical) => by[3],
+                }
+        })
+    }
+}
+
 /// One instruction for the platform backend.
 ///
 /// Items must be applied in order: [`MountItem::Insert`] refers to views
@@ -962,6 +991,24 @@ pub enum MountItem {
         id: NodeId,
         /// New frame.
         frame: Bounds<Points>,
+    },
+    /// `id` goes on with the frame move of `from`, whose place it takes (a
+    /// shared element sent back on its way): its next [`MountItem::Frame`]
+    /// in this batch, which does not animate, says where it would start had
+    /// that move ended. It starts as far from there as `from` shows from
+    /// where its move goes, and the frame after that, which animates, goes
+    /// on at the speeds `from` moves at. Before anything the batch changes,
+    /// so that `from` still shows and moves; nothing when it does not move.
+    /// Several for one view add up to where it starts (a view carried by
+    /// another on its way), with the speeds of the first that moves.
+    FrameFrom {
+        /// View.
+        id: NodeId,
+        /// The view whose move it goes on with (itself, when it is put in
+        /// another view on its way).
+        from: NodeId,
+        /// What that move's numbers are to its own.
+        by: FrameCarry,
     },
     /// How the content of a view follows its next [`MountItem::Frame`] in
     /// this batch, which moves it as a shared element

@@ -3200,3 +3200,110 @@ fn aspect_ratio_items_and_what_is_in_and_around_them() {
         &[(800.0, 200.0), (400.0, 200.0), (3.0, 3.0)],
     );
 }
+
+/// A container sized by its items holds each to its maximum, however it is
+/// measured: a row that wraps is as tall as the lines it lays out
+/// (nsh#7750). The sizes are Chrome's.
+#[test]
+fn a_container_sized_by_its_items_holds_them_to_their_maximum() {
+    use StyleValue::{Number as N, Str as S};
+    type Props<'a> = &'a [(&'a str, StyleValue<'a>)];
+    fn commit(nodes: &[(NodeId, NodeId, Props<'_>)]) -> MountBatch {
+        let mut c = core();
+        let mut ops = Vec::new();
+        for &(id, parent, style) in nodes {
+            ops.push(Op::Create { id, tag: Tag::View });
+            ops.push(style_op(id, style));
+            ops.push(Op::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        c.commit().unwrap()
+    }
+    // The `y` and the height of a wrapping row, its item (a column around
+    // `inner`), the item on the next line, and what follows the row.
+    let wrapping = |inner: Props<'_>| {
+        let bar = [("width", S("100%")), ("height", N(50.0))];
+        let batch = commit(&[
+            (2, ROOT_ID, &[("width", N(600.0))]),
+            (
+                3,
+                2,
+                &[("flexDirection", S("row")), ("flexWrap", S("wrap"))],
+            ),
+            (4, 3, &[("width", S("100%")), ("maxWidth", N(320.0))]),
+            (5, 4, inner),
+            (6, 3, &bar),
+            (7, 2, &bar),
+        ]);
+        [3, 4, 6, 7].map(|id| {
+            let frame = frame_of(&batch, id).unwrap();
+            (frame.origin.y.0, frame.size.height.0)
+        })
+    };
+    let max = ("maxHeight", N(320.0));
+    let expected = [(0.0, 370.0), (0.0, 320.0), (320.0, 50.0), (370.0, 50.0)];
+    let ratio = ("aspectRatio", N(0.75));
+    assert_eq!(wrapping(&[("width", S("100%")), max, ratio]), expected);
+    assert_eq!(wrapping(&[("height", N(427.0)), max]), expected);
+    let grown = [("height", N(427.0)), ("flexGrow", N(1.0)), max];
+    assert_eq!(wrapping(&grown), expected);
+
+    let rigid = [("height", N(427.0)), max, ("marginTop", N(8.0))];
+    let expected = [(0.0, 378.0), (0.0, 328.0), (328.0, 50.0), (378.0, 50.0)];
+    assert_eq!(wrapping(&rigid), expected);
+
+    // The width of a row as wide as its items, in a column 600 wide: each
+    // item's style, and how wide what it holds is.
+    let fitted = |items: &[(Props<'_>, f32)]| {
+        let held: Vec<_> = items
+            .iter()
+            .map(|(_, width)| [("width", N(*width)), ("height", N(20.0))])
+            .collect();
+        let row = [("flexDirection", S("row")), ("alignSelf", S("flex-start"))];
+        let mut nodes: Vec<(NodeId, NodeId, Props<'_>)> =
+            vec![(2, ROOT_ID, &[("width", N(600.0))]), (3, 2, &row)];
+        for (i, ((style, _), held)) in items.iter().zip(&held).enumerate() {
+            let id = 4 + 2 * i as NodeId;
+            nodes.push((id, 3, style));
+            nodes.push((id + 1, id, held));
+        }
+        frame_of(&commit(&nodes), 3).unwrap().size.width.0
+    };
+    let (wide, narrow) = (("width", N(400.0)), ("maxWidth", N(100.0)));
+    let (shrink, margin) = (("flexShrink", N(1.0)), ("marginLeft", N(8.0)));
+    assert_eq!(fitted(&[(&[wide, narrow], 10.0)]), 100.0);
+    assert_eq!(fitted(&[(&[wide, narrow, margin], 10.0)]), 108.0);
+    // One that shrinks keeps its margin beside its maximum.
+    let text = [shrink, ("maxWidth", N(300.0)), margin];
+    assert_eq!(fitted(&[(&text, 297.0)]), 305.0);
+    // One that grows from a basis and does not shrink counts for its basis,
+    // whichever item has the maximum.
+    let grown = [("flexBasis", N(200.0)), ("flexGrow", N(1.0))];
+    let held = [grown[0], grown[1], ("maxWidth", N(300.0))];
+    assert_eq!(fitted(&[(&held, 100.0)]), 200.0);
+    let beside = [("maxWidth", N(120.0))];
+    assert_eq!(fitted(&[(&grown, 100.0), (&beside, 80.0)]), 280.0);
+    // An item out of the flow has no part in it.
+    let aside = [("position", S("absolute")), ("maxWidth", N(240.0))];
+    let basis = [("flexBasis", N(200.0)), shrink];
+    let alone = fitted(&[(&basis, 100.0)]);
+    assert_eq!(fitted(&[(&basis, 100.0), (&aside, 10.0)]), alone);
+
+    // A maximum that is a percentage of a height the content gives is none.
+    let grid = [
+        ("display", S("grid")),
+        ("gridTemplateRows", S("400px")),
+        ("alignItems", S("flex-start")),
+    ];
+    let batch = commit(&[
+        (2, ROOT_ID, &grid),
+        (3, 2, &[]),
+        (4, 3, &[("height", N(100.0)), ("maxHeight", S("50%"))]),
+    ]);
+    let heights = [3, 4].map(|id| frame_of(&batch, id).unwrap().size.height.0);
+    assert_eq!(heights, [100.0, 100.0]);
+}

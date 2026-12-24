@@ -21,6 +21,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | `definition.rs` | Go to definition and code actions: `onDefinitionRequest` (Mod over a word, Mod-click, F12), the link the app's answer underlines (`presentDefinitionLink`) and what hides it, `onCodeActionRequest` (Mod+.) |
 | `hooks.rs` | What language features are built on: hovers (`onHover` / `onHoverEnd`), `onTextPress`, the ref's geometry and scrolling (`caretBounds`, `rangeBounds`, `revealPosition`, `goToLine`, ...), where the editor is in the root view |
 | `layout.rs` | Sizing and scrolling: `EditorScrollBeyond`, the height of an editor growing with its text, the margin around the caret, scrolling while a drag is past the edges |
+| `line_numbers.rs` | The gutter's line numbers: `EditorLineNumbers` (`true`, `false` or a function), the texts a function gave for the lines made, the width that holds them |
 | `touch.rs` | Touch selection: taps, double taps and long presses, the range a touch made, its handles and their drags, the edit menu's `onContextMenu` (`EditorRect`) |
 | `buffer.rs` | The text: a `ropey::Rope`, edits as change lists, undo / redo with grouping, UTF-16 positions, the lines each change touched (`LineSpan`) |
 | `types.rs` | `Point`, `Selection`, `Selections` (the primary one, the newest, kept apart), the trait `RowLayout` the moves use |
@@ -101,6 +102,14 @@ than `lineHeight`; every place that turns rows into points (carets, selections, 
 `minRows` / `maxRows`, the overview ruler) asks the display map for a row's top and height rather than multiplying
 by the line height. New decorations lay out again only the lines whose fonts changed.
 
+A row draws at most 10 000 characters (`DRAWN_CHARS`, Monaco's `stopRenderingLineAfter`), as text engines lay a
+paragraph out whole: `DisplayMap::drawn` is the part of a row that is drawn, cut between graphemes and never inside a
+label (which counts as one character, however long its text), and a muted `⋯` follows it. Everything else keeps the
+whole row: the buffer, selections, copying, search and edits. What is placed past the cut (a caret, the end of a
+selection, a match revealed) is placed at it, and a press right of it puts the caret there. With `softWrap` an edit of
+a line longer than 10 000 bytes wraps again only from two rows before it to the first row that starts where one did
+(`DisplayMap::rewrap`).
+
 ### Rendering and virtualization
 
 The view is a vertical `Scroll` of a row of the gutter and the text area (a horizontal `Scroll` without soft wrap).
@@ -117,6 +126,24 @@ rows on another step would land on the Cell grid unevenly, a blank row every few
 `showWhitespaces` draws a `·` per space and a `→` per tab over the rows in view: one `Text` per run of spaces and per
 tab, placed and sized by the display map (`DisplayMap::whitespace`), so the row's own text and its measuring stay as
 they are. `rulers` are 1 point lines at columns a space wide (`State::ruler_xs`), the rows' box's height.
+
+The line numbers are the buffer's lines from 1, or the texts of the app's function (`lineNumbers`, `line_numbers.rs`).
+A function is asked for the lines of the rows made, the first and the last, never for each line of the text: a scroll
+asks about the lines that came. A Rust function runs in a memo, so what it reads makes its texts again. A JS function is
+asked in the next JS turn with `Callback::call_async`, untracked as every function prop's calls are (`Calendar`'s
+`disabledMatcher`): as with Monaco's `lineNumbers`, other texts take another function (`lineNumbers={relative(caret())}`),
+which is asked about the whole window while each line keeps its text until the answer. A line that leaves is let go: its
+text is dropped, a later answer for it is ignored, and it is asked again as it comes back. A line a JS function throws
+for has no text, and the log says why, once per batch of lines.
+
+The gutter is as wide as the widest text the function gave (`Widest`), or the digits of the line count without one. That
+width only grows while the function is the same, the text has as many lines and they keep their texts. It must not
+follow the lines asked: with soft wrap, a wider gutter wraps the lines sooner, which moves the wide text out of the rows
+made, and a gutter narrowing for that brings it back, without end. Nor does it narrow while a JS function still owes
+texts, or a new line would move the text left and back. In a monospaced font a text's width is its characters times a digit's (`Ruler`);
+other fonts and characters are measured, the widths kept by text. The font is the editor's: a `styles.lineNumber` with
+a larger one does not fit, as with the editor's own numbers. Without soft wrap the text keeps its layout as the gutter's
+width changes (`follow_props`: only a new wrap width lays it out again).
 
 ### Sizing and scrolling
 
@@ -339,7 +366,9 @@ gpui-component's highlighters leave a long document's new text until their backg
 touches with the text (`LineEdit`): typed text takes the color of the token it extends and the rest of the line keeps
 its colors until the highlighter gives the line new ones, so colors do not flicker. Lines not highlighted again keep
 the tokens they had. Laying the same text out again (a font, the tab size, folds, wrapping) keeps every token, and
-highlights the lines it brought into view. On WebAssembly there are no threads: jobs run in place, 4 ms per frame. `highlighting={false}`
+highlights the lines it brought into view. The built-in highlighter gives a line of more than 20 000 characters no
+tokens and goes on after it from the state before it (`MAX_LINE_CHARS`, Monaco's `maxTokenizationLineLength`): a job
+ends between lines, so such a line held its thread for seconds at each edit. On WebAssembly there are no threads: jobs run in place, 4 ms per frame. `highlighting={false}`
 drops the highlighter (and never loads the syntaxes for it) while the language keeps deciding comments, brackets and
 indentation.
 
@@ -525,7 +554,7 @@ The defaults are the theme's tokens (`crate::theme()`), so a theme and the dark 
 |---|---|
 | root | `foreground` text in the editor's font: `fontFamily` (default the theme's `font-mono`, else the system's `monospace`), 13 points, rows of 20 points |
 | `gutter` | 12 points before the numbers, 4 after the markers |
-| `lineNumber` | Right-aligned, as wide as the widest number (at least 2 digits), `muted-foreground` |
+| `lineNumber` | Right-aligned, as wide as the widest number or text of `lineNumbers` (at least 2 digits), `muted-foreground` |
 | `activeLineNumber` | `foreground` |
 | `foldMarker` | `⌄` (open) or `›` (folded), a row's height wide, `muted-foreground` |
 | `content` | 4 points before the text |
@@ -591,6 +620,8 @@ readers skip inline hints (matching Monaco).
   (parsed from 40 lines before them) until the parse reaches them, which can differ inside a long comment or string.
 - At most 10 000 search matches are found and 1000 undo steps kept.
 - On touch screens the sweep after a long press does not extend the selection: the handles do.
+- Without `softWrap`, the text of a line past its first 10 000 characters is not shown (`softWrap` shows all of it),
+  and a line of more than 20 000 has no built-in highlighting.
 - An end-of-line empty-range label never soft-wraps; a long one extends past the wrap column and forces horizontal scroll.
 - A block is as tall as the app gives it: its content is not measured, and what does not fit is clipped.
 - The text is the scroll views' content and moves in the frame they scroll; a scroll that outruns the rows made ahead

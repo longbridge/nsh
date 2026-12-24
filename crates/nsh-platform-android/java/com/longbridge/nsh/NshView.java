@@ -864,15 +864,15 @@ public class NshView extends FrameLayout {
 
     /**
      * Reports the notification press {@code intent} carries to the app, if it does. The activity showing this view
-     * calls it from {@code onCreate} and {@code onNewIntent}, with {@code Notifications} of {@code nsh}: a press opens
-     * the app's launcher activity. An intent with extras that a notification NSH did not show (a push service's SDK's)
-     * may have opened goes to the handler Rust code sets with {@code nsh::notifications::set_foreign_handler} instead,
-     * once per intent. UI thread.
+     * calls it from {@code onCreate} (with the launch intent, when it is not being recreated) and {@code onNewIntent},
+     * with {@code Notifications} of {@code nsh}: a press opens the app's launcher activity. An intent with extras that
+     * a notification NSH did not show (a push service's SDK's) may have opened goes to the handler Rust code sets with
+     * {@code nsh::notifications::set_foreign_handler} instead, once per intent. UI thread.
      *
      * @param intent the activity's intent
      */
     public void handleNotificationIntent(android.content.Intent intent) {
-        Notifications.handleIntent(intent);
+        Notifications.handleIntent(getContext(), intent);
     }
 
     /**
@@ -904,12 +904,14 @@ public class NshView extends FrameLayout {
     /**
      * Hands the app the URL {@code intent} carries, if it is an {@code ACTION_VIEW} intent with one ({@link #openUrl}).
      * The activity showing this view calls it from {@code onCreate} (with the launch intent, when it is not being
-     * recreated) and {@code onNewIntent}.
+     * recreated) and {@code onNewIntent}. Does nothing for a launch from the recent apps list, which repeats the
+     * intent the task started with.
      *
      * @param intent the activity's intent
      */
     public void handleUrlSchemeIntent(android.content.Intent intent) {
         if (intent == null || !android.content.Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        if ((intent.getFlags() & android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         android.net.Uri data = intent.getData();
         if (data != null) openUrl(data.toString());
     }

@@ -163,6 +163,10 @@ What happens to your app:
   instances render again with the new code; components whose code did not change keep their instances, and with them
   their signals and state. Edit a button's style and the
   screen stays where it was, with the same input text and scroll position.
+- **The field you type in keeps the focus.** When its component renders again, the field stays focused with the caret
+  where it was, and a phone's keyboard stays up. Text kept in a signal outside the component stays too. An `Editor` or
+  `RichEditor` keeps the focus but not the caret, and in a browser the field keeps the focus only while the browser's
+  window is the active one.
 - **Modules that changed run again**, and so do the modules importing a changed module that cannot take the update
   by itself, up to the entry. Module-level code therefore runs again, except for what keeps its state:
 - **Top-level signals and navigation stacks keep their state**: a `const` made by `signal(…)` or `createNavStack(…)` at the
@@ -170,6 +174,9 @@ What happens to your app:
   change the initializer (`signal(0)` to `signal(10)`) to start afresh.
 - **Top-level `context()` objects keep their identity**, taking the new default value, so providers and consumers in
   different modules keep matching.
+- **Top-level effects, computeds and resources are made again.** An old `effect` ends before its module runs again. An
+  old `computed` or `resource` keeps running only while something reads it, such as a component you did not edit. On
+  the web, the old ones keep running until you reload the page.
 - **Editing the entry keeps the app mounted.** `mount(App)` (or `mount(() => <App />)`) run again with the same
   component keeps what it mounted: only the components you edited render again. Edit `App` itself and it renders
   again, with what it renders (their own state starts afresh), but a navigator made at the top of the module keeps its

@@ -267,6 +267,14 @@ impl<M: TextEngine> Core<M> {
             self.materialize_run(id)?;
         }
         match op {
+            Op::TakeHotUpdates => {
+                self.hot_updates = true;
+                Ok(())
+            }
+            Op::HotUpdate => {
+                self.note_hot_focus();
+                Ok(())
+            }
             Op::Evaluate {
                 id,
                 call,
@@ -602,6 +610,10 @@ impl<M: TextEngine> Core<M> {
                         .and_then(|l| l.outer)
                         .map_or(key, |outer| outer.view);
                     self.cancel_key_edge(view);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.hold_seek(key, &command) {
+                    return Ok(());
                 }
                 self.commands.push((id, command));
                 Ok(())

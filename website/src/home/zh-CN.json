@@ -118,7 +118,6 @@
         "steps": "h: 和 好 会 还 后 / he: 和 喝 合 河 何 / hen: 很 恨 狠 痕 哼 / hen k: 很快 很 恨 狠 痕 / hen ku: 很快 很酷 很苦 很 恨 / hen kua: 很快 很宽 很 恨 狠 / hen kuai: 很快 很 恨 狠 痕"
       },
       "select": {
-        "title": "一帧是怎么画出来的",
         "line": "由 Rust 内核布局和绘制，",
         "pick": "Rust 内核",
         "menu": [
@@ -243,6 +242,8 @@
         "add": "添加任务"
       },
       "parts": {
+        "look": "组件风格",
+        "looks": ["简约", "柔和", "终端"],
         "button": "继续",
         "input": "搜索",
         "select": [

@@ -52,6 +52,8 @@ A press on a cell `renderCell` draws is passed on into it first (`Dt::press_with
 row and column (`CustomCells`), gets `ElementRef::press_at` with the press, and the core presses the innermost view of
 the app's there that hears presses, with the commit's layout (`Core::press_target`). Only when none takes it does the
 press select and report `onRowPress`. That view gets `onPress`, not press states: the pointer stays on the hit layer.
+An input there takes the focus and the caret instead (`Command::FocusInPlace`, then `Command::SetSelectionAt`): the
+platform puts the caret where a press on the uncovered input would (the GPUI backend leaves it where the focus put it).
 The pointer moving over the body is passed on the same way (`Dt::hover_at`): the cell under it gets
 `ElementRef::hover_at`, and the core hovers the app's views there with the last layout (`Core::pass_hovers`), so their
 `hover:` classes apply and they hear `onMouseEnter`, `onMouseMove` and `onMouseLeave`; the cell it left, or the hit
@@ -123,9 +125,12 @@ shows: the base plus its share of the room the columns leave free (`grow`, `Colu
 they fill the room exactly. `Dt::sync_room` gives it the room (the viewport less the row header and a terminal's bar)
 whenever that changes; a layout with no area (`display: none` around the table) changes neither, so a hidden table
 keeps its rows and shows them again as they were. A width set by a drag, `setColumnWidth` or `fitColumn` settles the column: it keeps that width
-and no longer grows. `autoFit` (`Dt::auto_fit`, run when the columns or the rows change) measures as `fitColumn` does
-and sets the base without settling or reporting, once per column; `Columns::updated` carries the bases, the settled
-and the fitted columns over by key, as it does the widths the user dragged.
+and no longer grows. `autoFit` measures as `fitColumn` does and sets the base without settling or reporting, once
+per column. `Columns::updated` carries the bases, the settled and the fitted columns over by key.
+Changes to the columns, data, data start or row count try the full sample for each pending column. If it has no
+text, `Dt::report` checks only rows entering the view on scroll. The first text in those rows triggers a fit of
+the full sample, so a short value at the far edge of the sample cannot set the width as it scrolls into range.
+Settled columns never auto-fit.
 Native cells and column fits fold runs of mandatory line breaks (`TextLineBreak::is_mandatory`) into spaces.
 `copy`, `dump` and `renderCell` read the original text.
 
@@ -138,7 +143,8 @@ keeps `columns` in sync with that event: passing the previous input sequence aga
 
 The header window lists definition indexes, not column identities. A retained index can point at a different
 key. Its title and controls are rebuilt when the key, title, alignment, sortability or resize setting changes,
-not for width changes alone.
+not for width changes alone. The texts of native cells follow `Dt::columns_rev`, which moves when the sequence of
+keys changes: hovers, selections and width drags read no text again, nor do widths the app writes back.
 
 ## Hidden columns
 
