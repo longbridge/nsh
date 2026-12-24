@@ -4504,6 +4504,16 @@ mod tests {
             before,
             "the placement size stands"
         );
+        // A scale-only drift (same pixels) is likewise corrected at the
+        // bind seam, at the child's own DPI.
+        child_surface.resized(before, 2.0);
+        let item = component_item(host_surface, 60).unwrap();
+        assert!(item.compose_at_in(host.hwnd(), Some(&panel_placement()), &[]));
+        assert_eq!(
+            child_surface.scale(),
+            crate::window::dpi(child_hwnd) as f32 / 96.0,
+            "the child's own DPI scale is restored"
+        );
         host.stop();
         // SAFETY: destroying this test's own host window also destroys its child.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host.hwnd()) };
