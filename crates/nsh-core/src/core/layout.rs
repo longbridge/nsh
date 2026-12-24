@@ -793,11 +793,10 @@ impl<M: TextEngine> Core<M> {
             };
             *target = Some(child.id);
         }
-        if let Some(style) = self.part_resolved(key, classes::Part::Header) {
-            let background = style.view.background_color;
-            config.background_color = (background.0 & 0xff != 0).then_some(background);
-            config.title_color = style.text.color;
-            config.tint_color = style.view.tint_color;
+        if let Some(colors) = self.header_colors(key) {
+            config.background_color = colors.background;
+            config.title_color = colors.title;
+            config.tint_color = colors.tint;
         }
         Some(config)
     }
