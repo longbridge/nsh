@@ -43,7 +43,8 @@ permissions:
 
 concurrency:
   group: tui-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Main's runs finish: with hours of queue, each would cancel the last.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
   # CI builds each crate once: no incremental state and no debug info
@@ -112,7 +113,8 @@ jobs:
       - name: Cargo
         uses: ./.github/actions/cargo
         with:
-          cache: tui
+          # The macOS run is main's alone.
+          cache: ${{ runner.os == 'Linux' && 'tui' || '' }}
 
       - name: Clippy
         run: cargo clippy -p nsh-platform-tui --all-targets -- -D warnings
@@ -120,8 +122,7 @@ jobs:
       - name: Test
         run: cargo test -p nsh-platform-tui
 
-      # Workspace builds unify `math` into nsh-base; test both forms.
-      - name: Formula rendering with and without math
-        run: |
-          cargo test -p nsh-base --test base terminal::a_terminal_reads_a_formula_as_text_not_its_tex
-          cargo test -p nsh-base --features math --test base terminal::a_terminal_reads_a_formula_as_text_not_its_tex
+      # Workspace builds unify `math` into nsh-base; Core, which runs on every
+      # change to nsh-base and what it builds on, runs the test without it.
+      - name: Formula rendering with math
+        run: cargo test -p nsh-base --features math --test base terminal::a_terminal_reads_a_formula_as_text_not_its_tex

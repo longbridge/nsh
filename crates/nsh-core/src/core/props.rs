@@ -285,7 +285,12 @@ impl<M: TextEngine> Core<M> {
                     Prop::Source(Some(source))
                 }
                 None => {
-                    refuse_media(self, "the image", &source.uri);
+                    let what = if kind == Kind::Video {
+                        "the video"
+                    } else {
+                        "the image"
+                    };
+                    refuse_media(self, what, &source.uri);
                     Prop::Source(None)
                 }
             },
@@ -1396,6 +1401,16 @@ impl<M: TextEngine> Core<M> {
             prop => prop,
         };
         let prop = self.check_prop(key, prop);
+        // After the check: a refused source never reaches a file.
+        #[cfg(not(target_arch = "wasm32"))]
+        let prop = if self.nodes[key as usize].kind == Kind::Video {
+            match self.video_source(key, prop) {
+                Some(prop) => prop,
+                None => return Ok(()),
+            }
+        } else {
+            prop
+        };
         if let Prop::ShaderSource(_)
         | Prop::Shader(_)
         | Prop::Uniforms(_)

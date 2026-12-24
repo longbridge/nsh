@@ -15,6 +15,7 @@ mod compat;
 mod component;
 mod dev;
 mod dev_port;
+mod elf;
 mod entry;
 mod extension;
 mod headless;

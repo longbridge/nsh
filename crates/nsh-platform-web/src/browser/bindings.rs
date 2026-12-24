@@ -238,7 +238,14 @@ impl Bindings {
             callback.call(&Value(0), &args)
         };
         match result {
-            Err(error) => call.reply(Err(Exception::from(error.0))),
+            Err(error) => {
+                if call.wants_reply() && self.frames.borrow().is_empty() {
+                    // The reply has it, and no call from JS is around this
+                    // one: left pending, the next would throw it.
+                    drop(Value(invoke(27, 0, 0, 0, 0.0) as u32));
+                }
+                call.reply(Err(Exception::from(error.0)));
+            }
             Ok(result) if call.settles() => {
                 let id = self.call_id();
                 self.pending.borrow_mut().insert(id, call);

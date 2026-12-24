@@ -30,6 +30,11 @@ impl CallbackBox {
             .and_then(|callback| callback.call(()).ok())
             .unwrap_or(-1)
     }
+    /// Asks `question` with the next posts ([`nsh_browser_test_run_posted`]),
+    /// whatever it answers.
+    pub(crate) fn ask(question: Callback<(), i32>) {
+        drop(question.call_async(()));
+    }
     /// `text` read from the page and given back.
     pub(crate) fn echo(text: String) -> String {
         text
@@ -53,6 +58,27 @@ impl CallbackBox {
     }
     pub(crate) fn listening() -> u32 {
         LISTENING.with(|l| l.borrow().len() as u32)
+    }
+}
+
+/// Runs the calls Rust posted, as the engine does at a commit round.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_test_run_posted() {
+    let bindings = super::REACTIVE.with(|slot| {
+        let runtime = slot.borrow();
+        runtime.as_ref().map(|r| r.bindings.clone())
+    });
+    let Some(bindings) = bindings else {
+        return;
+    };
+    // The posts' ops go, which releases their places.
+    bindings
+        .ops
+        .borrow_mut()
+        .retain(|op| !matches!(op, nsh_core::Op::Rust(_)));
+    let calls = bindings.posts.borrow().take_calls();
+    for call in calls {
+        bindings.run_call(call);
     }
 }
 

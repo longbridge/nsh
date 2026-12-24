@@ -1231,6 +1231,14 @@ impl NshView {
         *self.ivars().target.borrow_mut() = Some(Weak::new(target));
     }
 
+    /// VoiceOver, Tab and UIKit's focus engine find nothing in the view from
+    /// now on (they ask its props).
+    pub(crate) fn retire(&self) {
+        let accessibility = &mut self.ivars().props.borrow_mut().accessibility;
+        accessibility.hidden = true;
+        accessibility.state.disabled = true;
+    }
+
     /// The events the app listens to (`MountItem::Events`).
     pub(crate) fn set_events(&self, events: EventMask) {
         self.ivars().events.set(events);

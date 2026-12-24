@@ -260,7 +260,7 @@ scroll()
 | `onScrollDragEnd` | `.on_scroll_drag_end(..)` | `{ offset }` | 用户抬起手指。 |
 | `onMomentumStart` | `.on_momentum_start(..)` | `{ offset }` | 快速滑动后的惯性滑行开始。 |
 | `onMomentumEnd` | `.on_momentum_end(..)` | `{ offset }` | 惯性滑行结束（被新的拖动打断时也会触发）。 |
-| `onScrollEnd` | `.on_scroll_end(..)` | `{ offset }` | 用户的滚动停了下来：惯性滑行结束后，或没有惯性的拖动结束时。 |
+| `onScrollEnd` | `.on_scroll_end(..)` | `{ offset }` | 滚动停了下来：惯性滑行结束后，或没有惯性的拖动结束时。`scrollTo` 和 `scrollToEnd` 改变了偏移时，无论有没有动画，结束时也会触发（iOS 上只有带动画的会触发）。 |
 
 `ScrollEvent` 包含偏移（`offset`，一个 `Point`；Rust 中同名）、内容尺寸，含缩放（`contentSize`，一个 `Size`；`content_size`）、视口（`size`）以及 `zoomScale`（`zoom_scale`）。其他事件携带偏移：TSX 中为 `{ offset }`，其值是一个 `Point`；Rust 中为 `Point<Points>`。
 
