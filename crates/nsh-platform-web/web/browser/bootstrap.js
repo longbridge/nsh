@@ -6819,6 +6819,8 @@
 	function createHot(reactive, report) {
 		const factories = /* @__PURE__ */ new Map();
 		const fixed = /* @__PURE__ */ new Set();
+		const waits = /* @__PURE__ */ new Map();
+		const evaluating = /* @__PURE__ */ new Map();
 		const modules = /* @__PURE__ */ new Map();
 		const importers = /* @__PURE__ */ new Map();
 		const components = /* @__PURE__ */ new Map();
@@ -6828,7 +6830,8 @@
 		const undo = /* @__PURE__ */ new Map();
 		const renders = /* @__PURE__ */ new Map();
 		const pending = /* @__PURE__ */ new Map();
-		let natives = {}, entry = null, current = null;
+		let natives = {}, entry = null;
+		let current = null;
 		let forced = false;
 		let stale = [];
 		let applied = true;
@@ -6868,7 +6871,8 @@
 			modules.set(id, {
 				exports,
 				components: 0,
-				accepts: false
+				accepts: false,
+				ready: null
 			});
 			run(id);
 			return exports;
@@ -6890,6 +6894,42 @@
 			return Object.keys(exports).every((key) => proxies.has(exports[key]));
 		};
 		const run = (id) => {
+			const running = waits.has(id) ? after(id, waits.get(id), 0) : evaluate(id);
+			running?.catch(() => {});
+			const module = modules.get(id);
+			if (module) module.ready = running;
+			return running;
+		};
+		const after = (id, list, from) => {
+			for (let at = from; at < list.length; at++) {
+				const dep = list[at];
+				evaluating.set(id, dep);
+				try {
+					load(dep);
+				} catch (error) {
+					evaluating.delete(id);
+					throw error;
+				}
+				if (inCycle(dep, id)) continue;
+				const running = modules.get(dep)?.ready;
+				if (running) return running.then(() => after(id, list, at + 1), (error) => {
+					evaluating.delete(id);
+					throw error;
+				});
+			}
+			evaluating.delete(id);
+			return evaluate(id) ?? Promise.resolve();
+		};
+		const inCycle = (dep, id) => {
+			let at = dep;
+			for (let steps = 0; steps <= evaluating.size; steps++) {
+				if (!evaluating.has(at)) return false;
+				at = evaluating.get(at);
+				if (at === id) return true;
+			}
+			return false;
+		};
+		const evaluate = (id) => {
 			const factory = factories.get(id), module = modules.get(id);
 			if (!factory || !module) throw new TypeError(`nsh hot: no module ${id}`);
 			module.components = 0;
@@ -6904,22 +6944,34 @@
 			}
 			const exports = fixed.has(id) ? module.exports : {};
 			const record = { exports };
-			const previous = current;
-			current = id;
-			let failure = null;
+			const frame = current = {
+				id,
+				previous: current,
+				ended: false
+			};
+			const finish = (ok) => {
+				frame.ended = true;
+				while (current?.ended) current = current.previous;
+				const left = pending.get(id) ?? [];
+				pending.delete(id);
+				undoRenders(left);
+				if (!ok) return;
+				if (record.exports !== module.exports) forward(module.exports, record.exports);
+				module.accepts = accepts(module, module.exports);
+			};
+			let running;
 			try {
-				factory(record, exports, (spec) => require(id, spec));
+				running = factory(record, exports, (spec) => require(id, spec));
 			} catch (error) {
-				failure = { error };
-			} finally {
-				current = previous;
+				finish(false);
+				throw error;
 			}
-			const left = pending.get(id) ?? [];
-			pending.delete(id);
-			undoRenders(left);
-			if (failure) throw failure.error;
-			if (record.exports !== module.exports) forward(module.exports, record.exports);
-			module.accepts = accepts(module, module.exports);
+			if (running instanceof Promise) return running.then(() => finish(true), (error) => {
+				finish(false);
+				throw error;
+			});
+			finish(true);
+			return null;
 		};
 		const affected = (changed) => {
 			const rerun = /* @__PURE__ */ new Set(), queue = [...changed];
@@ -6942,6 +6994,33 @@
 			for (const id of sorted(rerun)) visit(id);
 			return order;
 		};
+		const rerun = (order, from, defined) => {
+			for (let at = from; at < order.length; at++) {
+				forced = !defined.has(order[at]);
+				let running;
+				try {
+					running = run(order[at]);
+				} catch (error) {
+					finishUpdate();
+					throw error;
+				}
+				if (running) return running.then(() => rerun(order, at + 1, defined), (error) => {
+					finishUpdate();
+					throw error;
+				});
+			}
+			const versions = finishUpdate();
+			reactive.batch(() => {
+				for (const version of versions) version.update((n) => n + 1);
+			});
+			return null;
+		};
+		const finishUpdate = () => {
+			forced = false;
+			const versions = stale.map((key) => components.get(key)?.version).filter(Boolean);
+			stale = [];
+			return versions;
+		};
 		const render = (key, version, props) => reactive.computed(() => {
 			version();
 			const fn = components.get(key)?.fn;
@@ -6955,15 +7034,17 @@
 		});
 		return {
 			hot: {
-				define(id, factory, isFixed) {
+				define(id, factory, isFixed, waitsFor) {
 					id = String(id);
 					factories.set(id, factory);
+					if (waitsFor) waits.set(id, waitsFor);
 					if (isFixed) fixed.add(id);
 				},
 				start(id, namespaces) {
 					entry = String(id);
 					natives = namespaces ?? {};
 					load(entry);
+					return modules.get(entry).ready ?? void 0;
 				},
 				update(defs) {
 					applied = false;
@@ -6976,29 +7057,13 @@
 					const order = affected(changed);
 					if (!order) return false;
 					applied = true;
-					let failure = null;
-					for (const id of order) {
-						forced = !defined.has(id);
-						try {
-							run(id);
-						} catch (error) {
-							failure = { error };
-							break;
-						}
-					}
-					forced = false;
-					const versions = stale.map((key) => components.get(key)?.version).filter(Boolean);
-					stale = [];
-					if (failure) throw failure.error;
-					reactive.batch(() => {
-						for (const version of versions) version.update((n) => n + 1);
-					});
+					rerun(order, 0, defined)?.catch(report);
 					return true;
 				},
 				component(module, name, fn, sig) {
 					const key = keyOf(module, name);
 					sig = String(sig);
-					const owner = current && modules.get(current);
+					const owner = current && modules.get(current.id);
 					if (owner) owner.components++;
 					const existing = components.get(key);
 					if (existing) {
@@ -7058,8 +7123,8 @@
 			},
 			rendered(app, dispose) {
 				if (current === null) return;
-				let list = renders.get(current);
-				if (!list) renders.set(current, list = []);
+				let list = renders.get(current.id);
+				if (!list) renders.set(current.id, list = []);
 				list.push({
 					app,
 					dispose
@@ -7067,12 +7132,12 @@
 			},
 			reuse(app, props) {
 				if (current === null) return null;
-				const list = pending.get(current);
+				const list = pending.get(current.id);
 				if (!list) return null;
 				if (!(props !== null && (typeof props === "object" || typeof props === "function")) && list.length && list[0].app === app) {
 					const render = list.shift();
-					let done = renders.get(current);
-					if (!done) renders.set(current, done = []);
+					let done = renders.get(current.id);
+					if (!done) renders.set(current.id, done = []);
 					done.push(render);
 					return render.dispose;
 				}
@@ -7081,8 +7146,8 @@
 			},
 			undoOnRerun(f) {
 				if (current === null) return false;
-				let list = undo.get(current);
-				if (!list) undo.set(current, list = []);
+				let list = undo.get(current.id);
+				if (!list) undo.set(current.id, list = []);
 				list.push(f);
 				return true;
 			},
