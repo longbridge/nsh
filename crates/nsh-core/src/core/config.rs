@@ -58,6 +58,7 @@ impl<M: TextEngine> Core<M> {
             default_quit_mode: crate::desktop::QuitMode::Explicit,
             main_window_options: None,
             launch_defaults_applied: false,
+            launch_window: None,
             first_window_size: None,
             keep_main_placement: false,
             main_shown: false,

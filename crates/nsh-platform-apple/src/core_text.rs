@@ -1036,6 +1036,41 @@ pub fn line_has_ellipsis_token(line: &CTLine) -> bool {
     false
 }
 
+/// The line's typographic width without its trailing whitespace, as drawn.
+pub fn trimmed_line_width(line: &CTLine) -> CGFloat {
+    // SAFETY: `line` is a live CTLine.
+    let w = unsafe {
+        line.typographic_bounds(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    w - unsafe { line.trailing_whitespace_width() }
+}
+
+/// Whether a last line starting at `start` is cut in `Tail` mode right before
+/// another paragraph: the case where `clamped_last_line` draws that paragraph
+/// (without trailing whitespace) followed by an ellipsis rather than cutting
+/// across text. `measure` uses this to measure that line with its ellipsis.
+pub fn cuts_before_paragraph(
+    source: &CFAttributedString,
+    start: CFIndex,
+    ellipsize: nsh_core::EllipsizeMode,
+) -> bool {
+    if ellipsize != nsh_core::EllipsizeMode::Tail {
+        return false;
+    }
+    let len = source.length();
+    let start_c = start.clamp(0, len);
+    let seg_end = segment_content_end(source, start_c);
+    let chars = source.string();
+    // SAFETY: `seg_end` and `seg_end + 1` read only below `len`.
+    let unit = |i: CFIndex| chars.as_ref().map(|c| unsafe { c.character_at_index(i) });
+    let crlf = seg_end + 1 < len && unit(seg_end) == Some(0x0d) && unit(seg_end + 1) == Some(0x0a);
+    seg_end + if crlf { 2 } else { 1 } < len
+}
+
 /// The last line of a text cut by `numberOfLines` or the box's height, shared
 /// by `truncate` and `truncation_growth` so what is measured is what is drawn.
 /// `start` is the cut line's source start.

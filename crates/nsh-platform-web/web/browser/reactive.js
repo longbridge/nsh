@@ -98,7 +98,13 @@ export function createReactive(invoke, live, values) {
   };
   const batch = fn => call(107, fn);
   const untracked = fn => call(108, fn);
-  const root = fn => call(105, handle => fn(() => { if (handle && live()) call(106, handle); }));
+  // `fn()`, the object of props `fn` gives, for the one of them that is read:
+  // what `fn` itself reads it reads for all of them (`shared_reads` in
+  // `nsh-core/src/reactive.rs`).
+  const sharedReads = fn => call(115, fn);
+  // `tracked`: the computation running it follows what `fn` reads, and what
+  // `fn` makes outlives its next run.
+  const root = (fn, tracked = false) => call(105, handle => fn(() => { if (handle && live()) call(106, handle); }), tracked);
   const getOwner = () => call(110);
   const runWithOwner = (owner, fn) => call(111, owner, fn);
   // Calls a listener as QuickJS calls it: under no owner and with no
@@ -216,8 +222,9 @@ export function createReactive(invoke, live, values) {
   };
   const api = { signal, computed, effect, cleanup, batch, untracked, root, context, split,
     getOwner, runWithOwner, renderEffect, ErrorBoundary, protect, linkedSignal, Loading };
-  // For `resource`, not an app export.
+  // For `resource` and `dom`, not app exports.
   Object.defineProperty(api, "holdLoading", { value: holdLoading });
+  Object.defineProperty(api, "sharedReads", { value: sharedReads });
   // For the runtime's listeners, not an app export.
   Object.defineProperty(api, "listen", { value: listen });
   return api;

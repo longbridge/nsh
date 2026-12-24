@@ -515,6 +515,25 @@ pub(crate) fn drop_shadow(style: &ViewStyle) -> Option<(f32, f32, f32, Color)> {
         .max_by(|a, b| a.2.total_cmp(&b.2))
 }
 
+/// `filter: brightness()` factor (`1`: none), for the brightness veil.
+pub(crate) fn filter_brightness(style: &ViewStyle) -> f32 {
+    style.effects.as_ref().map_or(1.0, |e| {
+        e.filters
+            .iter()
+            .map(|f| match *f {
+                Filter::Brightness(b) => b,
+                _ => 1.0,
+            })
+            .product::<f32>()
+    })
+}
+
+pub(crate) fn ensure_parent(layer: &CALayer, sub: &CALayer) {
+    if sub.superlayer().as_ref().map(Retained::as_ptr) != Some(std::ptr::from_ref(layer)) {
+        layer.addSublayer(sub);
+    }
+}
+
 /// The opacity factor of the view's filters (`opacity()`).
 pub(crate) fn filter_opacity(style: &ViewStyle) -> f32 {
     style.effects.as_ref().map_or(1.0, |e| {
@@ -548,11 +567,17 @@ impl Visual {
         style: &ViewStyle,
         local: CGRect,
         radii: CornerRadii,
+        back: Option<&CALayer>,
+        front: Option<&CALayer>,
         kind: Kind,
         mtm: MainThreadMarker,
     ) {
         let layer = view.layer();
         let paint = glass.map_or_else(|| layer.clone(), |g| g.layer());
+        // On a scroll view, viewport-fixed overlays replace the scrolling
+        // `paint` / `layer` for the layers they hold (see `Decor`).
+        let back_paint: &CALayer = back.unwrap_or(&paint);
+        let front_layer: &CALayer = front.unwrap_or(&layer);
         let effects = style.effects.as_deref();
         let shadows = effects.map_or(&[][..], |e| &e.box_shadows[..]);
         let outer: Vec<&BoxShadow> = shadows
@@ -569,7 +594,7 @@ impl Visual {
         let text = kind == Kind::Text;
         let inner: &[&BoxShadow] = if text { &[] } else { &inner };
         let border = style.borders.uniform().map_or(0.0, |(w, _)| w.0);
-        self.set_insets(&paint, inner, local, radii, border);
+        self.set_insets(back_paint, inner, local, radii, border);
         // `backgroundClip: "text"`: the gradients paint inside the text's
         // glyphs (`text_view.rs`), not over the box.
         let gradients = if text || effects.is_some_and(|e| e.background_clip_text) {
@@ -577,18 +602,10 @@ impl Visual {
         } else {
             effects.map_or(&[][..], |e| &e.background_images[..])
         };
-        self.set_gradients(&paint, gradients, local, radii);
-        self.set_outline(&layer, style, local, radii);
-        let brightness = effects.map_or(1.0, |e| {
-            e.filters
-                .iter()
-                .map(|f| match *f {
-                    Filter::Brightness(b) => b,
-                    _ => 1.0,
-                })
-                .product::<f32>()
-        });
-        self.set_veil(&layer, brightness, local, radii);
+        self.set_gradients(back_paint, gradients, local, radii);
+        self.set_outline(front_layer, style, local, radii);
+        let brightness = filter_brightness(style);
+        self.set_veil(front_layer, brightness, local, radii);
         let blur = effects.map_or(0.0, |e| {
             e.backdrop_filters
                 .iter()
@@ -701,9 +718,9 @@ impl Visual {
         let (holder, shapes) = self.insets.get_or_insert_with(|| {
             let h = CALayer::new();
             h.setZPosition(INSET_Z);
-            layer.addSublayer(&h);
             (h, Vec::new())
         });
+        ensure_parent(layer, &holder);
         // Inside the padding box.
         let padding = inset(local, border as CGFloat);
         let inner_radii = radii.inset(px(border));
@@ -754,6 +771,7 @@ impl Visual {
         let shared = radii.shared().map(|r| r.0);
         // CSS order is top first.
         for (g, gradient) in self.gradients.iter().zip(gradients.iter().rev()) {
+            ensure_parent(layer, &g);
             g.setFrame(local);
             match shared {
                 Some(r) => {
@@ -797,9 +815,9 @@ impl Visual {
             let l = CAShapeLayer::new();
             l.setZPosition(OUTLINE_Z);
             l.setFillColor(None);
-            layer.addSublayer(&l);
             l
         });
+        ensure_parent(layer, l);
         // Centered on a line `offset` outside the border box; the corners
         // follow the border radius outwards.
         let d = o.offset + o.width / 2.0;
@@ -848,9 +866,9 @@ impl Visual {
             let v = CALayer::new();
             v.setZPosition(VEIL_Z);
             v.setBackgroundColor(cg_color(Color::BLACK).as_deref());
-            layer.addSublayer(&v);
             v
         });
+        ensure_parent(layer, v);
         v.setFrame(local);
         v.setOpacity((1.0 - brightness.max(0.0)).min(1.0));
         let mask = mask_layer(v);

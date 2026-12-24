@@ -411,6 +411,36 @@ impl Runtime {
         }
     }
 
+    /// Whether the component on `host` has any handler.
+    pub(crate) fn is_listened(&self, host: crate::NodeId) -> bool {
+        let _entered = self.enter();
+        has_listeners(host)
+    }
+
+    /// The user typed into `input`, whose text computation `value` gives.
+    pub(crate) fn edited(&self, value: Node, input: crate::NodeId) {
+        let _entered = self.enter();
+        let Handle { id, generation } = value.0;
+        let binding = r::TextBinding { id, generation };
+        graph().edited(input, &[binding]);
+    }
+
+    /// The inputs that go back from what the user typed to the text their
+    /// bindings give, each with it: what a binding reads was written, and
+    /// the text stayed the same.
+    pub(crate) fn take_rewritten(&self) -> Vec<(crate::NodeId, String)> {
+        let _entered = self.enter();
+        let graph = graph();
+        graph
+            .take_rewritten()
+            .into_iter()
+            .filter_map(|(input, value)| {
+                let text = graph.value(value.id).as_ref()?.downcast_ref::<String>()?;
+                Some((input, text.clone()))
+            })
+            .collect()
+    }
+
     /// The graph's slots in use.
     #[cfg(test)]
     pub(crate) fn slots_in_use(&self) -> usize {
@@ -524,6 +554,14 @@ impl Node {
         self.0.expect("a prop");
         write_signal(self.0, value);
     }
+
+    /// It was given the value it holds: nothing runs again, but an input
+    /// the user typed into goes back to a text that depends on it.
+    pub(crate) fn set_equal(self) {
+        if self.0.live() {
+            r::equal_write(Rust, self.0.id);
+        }
+    }
 }
 
 enum WriteCheck {
@@ -547,6 +585,7 @@ fn check_signal_write(handle: Handle, value: &dyn Any) -> WriteCheck {
             return WriteCheck::Gone;
         }
         if unchanged {
+            r::equal_write(Rust, id);
             return WriteCheck::Unchanged;
         }
     }
@@ -1242,9 +1281,20 @@ pub(crate) fn render_effect(f: impl Fn() + 'static) {
     make_effect(Kind::Effect, func, None);
 }
 
+/// A [`render_effect`] whose `f` writes signal `into` (of the same owner)
+/// what it reads: what follows `into` follows what `f` reads.
+pub(crate) fn copy_effect(into: Node, f: impl Fn() + 'static) {
+    let func: Func = Rc::new(move |_| {
+        f();
+        None
+    });
+    let effect = make_effect(Kind::Effect, func, None);
+    graph().set_copied_by(into.0.id, effect);
+}
+
 #[inline(never)]
-fn make_effect(kind: Kind, func: Func, at: Option<&'static std::panic::Location<'static>>) {
-    r::effect_at(Rust, kind, func, None, at);
+fn make_effect(kind: Kind, func: Func, at: Option<&'static std::panic::Location<'static>>) -> u32 {
+    r::effect_at(Rust, kind, func, None, at)
 }
 
 /// Runs `f` before the current owner runs again or is disposed (TS:

@@ -405,10 +405,14 @@ impl Rv {
         modifiers: Modifiers,
         clicks: u32,
     ) {
+        self.after_composition(move |rv| rv.tap_now(at, page, modifiers, clicks));
+    }
+
+    fn tap_now(&self, at: Point<Points>, page: Point<Points>, modifiers: Modifiers, clicks: u32) {
         let double = self.touch.tap_at(page);
         if clicks >= 2 || double {
             self.touch.forget_tap();
-            self.press(at, page, modifiers, clicks.max(2));
+            self.press_now(at, page, modifiers, clicks.max(2));
             self.take_touch_selection();
             return;
         }
@@ -438,7 +442,7 @@ impl Rv {
         };
         let open = self.touch.inner.borrow().menu != Menu::Closed;
         self.close_edit_menu();
-        self.press(at, page, modifiers, 1);
+        self.press_now(at, page, modifiers, 1);
         // A tap on the caret toggles its menu, as UIKit's text views do.
         let state = self.session.state();
         let s = state.selection();
@@ -584,6 +588,10 @@ impl Rv {
     /// or the caret on blank space, with the edit menu. It arms the sweep
     /// that extends the selection by words.
     pub(crate) fn long_press(&self, at: Point<Points>, page: Point<Points>) {
+        self.after_composition(move |rv| rv.long_press_now(at, page));
+    }
+
+    fn long_press_now(&self, at: Point<Points>, page: Point<Points>) {
         self.touch.forget_tap();
         self.focus();
         self.note_pointer(at, page);
@@ -674,6 +682,9 @@ impl Rv {
     /// The finger lifted: the menu a long press left opens, unless the
     /// finger swept (its end opens it).
     pub(crate) fn touch_up(&self) {
+        if self.held_press.let_go(Self::touch_up) {
+            return;
+        }
         let lifted = {
             let mut inner = self.touch.inner.borrow_mut();
             std::mem::take(&mut inner.menu_on_lift) && !inner.sweeping
@@ -905,6 +916,10 @@ impl Rv {
     /// pointer, as the platforms' text views open theirs. A press inside
     /// the selection keeps it; one elsewhere moves the caret there first.
     pub(crate) fn secondary_press(&self, at: Point<Points>, page: Point<Points>) {
+        self.after_composition(move |rv| rv.secondary_press_now(at, page));
+    }
+
+    fn secondary_press_now(&self, at: Point<Points>, page: Point<Points>) {
         self.focus();
         let hit = self.hit(at);
         let state = self.session.state();

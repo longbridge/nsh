@@ -7515,6 +7515,7 @@ mod tests {
 
     #[test]
     fn failed_composition_end_migration_preserves_pending_gdi_until_retry_succeeds() {
+        let _fonts = crate::text::hold_fonts();
         let surface = Surface::new(Default::default());
         surface.resized((400, 200), 1.0);
         let (view, input, cfg) = make_input_with_family(&surface, 502, "Segoe UI", "alpha beta");
@@ -9026,6 +9027,7 @@ mod tests {
 
     #[test]
     fn draw_reapplies_fallback_faces_on_font_reload_mode_switch_and_scale_change() {
+        let _fonts = crate::text::hold_fonts();
         let surface = Surface::new(Default::default());
         surface.resized((400, 200), 1.0);
         let (view, input, _) =
@@ -9095,6 +9097,7 @@ mod tests {
 
     #[test]
     fn format_reload_during_composition_defers_and_reapplies_fallback_faces_on_end() {
+        let _fonts = crate::text::hold_fonts();
         let surface = Surface::new(Default::default());
         surface.resized((400, 200), 1.0);
         let (view, input, _) =

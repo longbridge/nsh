@@ -56,6 +56,8 @@
   On CoreText a line cut before another paragraph ends with its own (`clamped_last_line`, for measuring and drawing):
   the break has no width, so the next paragraph would continue on the line. `"First\nSecond"` in one line is `First…`,
   though `First` fits, and `First` with `"clip"`; an empty line is a bare `…`, as with `-webkit-line-clamp`.
+  With `Tail`, a content-width measurement of that cut line includes the paragraph and `…` (still capped
+  by any width constraint); text not cut before another paragraph keeps the single measuring pass.
   `"ellipsis-start"` and `"ellipsis-middle"` still cut the rest of the text as one line.
   The last line of a paragraph includes the whitespace hanging past its end in its width, unless an ellipsis
   replaces it: a caret after typed spaces (`RichEditor` puts one at the line's width) stands past them on every
