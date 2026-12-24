@@ -19,12 +19,13 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     core_text::{
-        TruncationGrowthCache, background_key, clamped_last_line, decoration_key, ellipsis_key,
-        ellipsis_reaching_past, ellipsis_token, ends_paragraph, fixed_line_tops, flush_factor,
-        is_near_natural_line_height, line_ends_paragraph, line_metrics, line_underlines,
-        measure_last_line_deficit, placed_line_ascent, reaches_past, run_visual_span,
-        segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key, stroke_decoration,
-        stroke_underline, styled_face, truncated_line_growth, underline_key,
+        TruncationGrowthCache, background_key, clamped_last_line, cuts_before_paragraph,
+        decoration_key, ellipsis_key, ellipsis_reaching_past, ellipsis_token, ends_paragraph,
+        fixed_line_tops, flush_factor, is_near_natural_line_height, line_ends_paragraph,
+        line_metrics, line_underlines, measure_last_line_deficit, placed_line_ascent, reaches_past,
+        run_visual_span, segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key,
+        stroke_decoration, stroke_underline, styled_face, trimmed_line_width,
+        truncated_line_growth, underline_key,
     },
     generations::Generations,
 };
@@ -1718,7 +1719,7 @@ impl TextEngine for CoreTextEngine {
             length: last.end,
         });
         let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
-        let size = match measured {
+        let mut size = match measured {
             Some((frame, mut size)) => {
                 if prepared.may_undermeasure_last_line && size.height > 0.0 {
                     // SAFETY: `frame` is a live `CTFrame` laid out at `MEASURE_HEIGHT`.
@@ -1774,6 +1775,26 @@ impl TextEngine for CoreTextEngine {
                 size
             }
         };
+        // A last line cut before another paragraph draws that line plus `…`:
+        // the box must fit that ellipsized line's width AND the wider lines
+        // above it, not just the un-ellipsized prefix's width. Only this
+        // hard-break branch typesets one more CTLine; ordinary text keeps
+        // the single pass above.
+        if let (Some(last), Some(_)) = (&last, &cut)
+            && cuts_before_paragraph(&prepared.string, last.start, prepared.ellipsize)
+            && let Some(line) = prepared.truncate(
+                CFRange {
+                    location: last.start,
+                    length: last.end - last.start,
+                },
+                width,
+            )
+        {
+            size.width = size
+                .width
+                .max(trimmed_line_width(&line) + 1e-4)
+                .min(width.max(0.0));
+        }
         let size = Size::new(Points(size.width as f32), Points(size.height as f32));
         // The last line as the box this returns lays it out: truncated as
         // wide as the box.
@@ -8653,6 +8674,93 @@ mod frame_measure {
 
     use super::*;
 
+    #[test]
+    fn hard_break_ellipsis_content_width_includes_the_token() {
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(18.0),
+            line_height: Points(24.0),
+            ..Default::default()
+        };
+        for (hard, full) in [
+            ("First\n\nThird", "First…"),
+            ("Alpha beta\n\nGamma", "Alpha beta…"),
+            ("第一行中文\n第二行中文", "第一行中文…"),
+        ] {
+            let mut th = AttributedText {
+                max_lines: 1,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            th.push(hard, style);
+            let mut tr = AttributedText {
+                max_lines: 1,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            tr.push(full, style);
+            let ph = engine.prepare(&th);
+            let pr = engine.prepare(&tr);
+            let mh = engine.measure(&ph, Some(Points(200.0)));
+            let mr = engine.measure(&pr, Some(Points(200.0)));
+            assert!(
+                (mh.width.0 - mr.width.0).abs() < 0.05,
+                "{hard:?}: measured {} vs full line + ellipsis {}",
+                mh.width.0,
+                mr.width.0
+            );
+            let narrow = engine.measure(&ph, Some(Points(60.0)));
+            assert!(
+                narrow.width.0 <= 60.01,
+                "{hard:?}: narrow constraint exceeded: {}",
+                narrow.width.0
+            );
+        }
+    }
+
+    #[test]
+    fn hard_break_ellipsis_multiline_width_keeps_widest_line() {
+        let engine = CoreTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(18.0),
+            line_height: Points(24.0),
+            ..Default::default()
+        };
+        for (hard, widest) in [
+            (
+                "A much longer first line\nShort\nThird",
+                "A much longer first line",
+            ),
+            (
+                "Short\nA much longer last line\nThird",
+                "A much longer last line…",
+            ),
+        ] {
+            let mut th = AttributedText {
+                max_lines: 2,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            th.push(hard, style);
+            let mut tr = AttributedText {
+                max_lines: 2,
+                ellipsize: EllipsizeMode::Tail,
+                ..Default::default()
+            };
+            tr.push(widest, style);
+            let ph = engine.prepare(&th);
+            let pr = engine.prepare(&tr);
+            let mh = engine.measure(&ph, Some(Points(400.0)));
+            let mw = engine.measure(&pr, Some(Points(400.0)));
+            assert!(
+                mh.width.0 >= mw.width.0 - 0.05,
+                "{hard:?}: box {} narrower than widest line {} ({widest:?})",
+                mh.width.0,
+                mw.width.0
+            );
+        }
+    }
+
     /// The measure before it read the size from a frame: CoreText's own
     /// suggestion.
     fn suggested(p: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -8663,7 +8771,7 @@ mod frame_measure {
             length: last.end,
         });
         // SAFETY: a range within the string, no frame attributes.
-        let size = unsafe {
+        let mut size = unsafe {
             p.framesetter.suggest_frame_size_with_constraints(
                 range,
                 None,
@@ -8671,6 +8779,19 @@ mod frame_measure {
                 std::ptr::null_mut(),
             )
         };
+        if let Some(last) = last
+            .as_ref()
+            .filter(|last| cuts_before_paragraph(&p.string, last.start, p.ellipsize))
+            && let Some(line) = p.truncate(
+                CFRange {
+                    location: last.start,
+                    length: last.end - last.start,
+                },
+                width,
+            )
+        {
+            size.width = size.width.max(trimmed_line_width(&line));
+        }
         let (up, down) = last.map_or((0.0, 0.0), |last| {
             p.truncation_growth(last, size.width as f32 as CGFloat, None)
         });
@@ -8825,10 +8946,11 @@ mod frame_measure {
                                         let width = width.map(Points);
                                         cases += 1;
                                         let measured = engine.measure(&p, width);
-                                        assert_eq!(
-                                            measured,
-                                            suggested(&p, width),
-                                            "{text:?} {t:?} at {width:?}"
+                                        let want = suggested(&p, width);
+                                        assert!(
+                                            (measured.width.0 - want.width.0).abs() < 0.01
+                                                && measured.height == want.height,
+                                            "{text:?} {t:?} at {width:?}: measured {measured:?} vs {want:?}"
                                         );
                                         let full = width.unwrap_or(measured.width);
                                         let boxes = [

@@ -442,6 +442,8 @@ final class TextLayouts {
         final TextPaint paint;
         final Layout.Alignment alignment;
         final boolean justify;
+        /** Drawn with {@link SameLines} (see {@link TextLayouts#drawLayout}). */
+        final boolean drawnBySameLines;
         /** A paragraph is aligned to its end (`textAlign: "right"` on left to
          * right text): an {@code AlignmentSpan}, which {@link #alignment}
          * does not show. */
@@ -480,6 +482,11 @@ final class TextLayouts {
             this.paint = paint;
             this.alignment = alignment;
             this.justify = justify;
+            boolean spaced = false;
+            if (android.os.Build.VERSION.SDK_INT >= 35 && !justify && text instanceof PrecomputedText) {
+                for (FontSpan f : ((Spanned) text).getSpans(0, text.length(), FontSpan.class)) spaced |= f.spacingPx != 0;
+            }
+            this.drawnBySameLines = spaced;
             this.endAligned = endAligned;
             this.maxLines = maxLines;
             this.ellipsize = ellipsize;
@@ -762,6 +769,19 @@ final class TextLayouts {
         return owner.length == 0 || owner[0].prepared == null ? l : owner[0].prepared.geometry(l);
     }
 
+    /**
+     * The layout to draw a final layout {@code l} with, and to ask where what is drawn with its glyphs goes
+     * (backgrounds, underlines, attachments). From Android 15 on, a layout over plain spans puts a line's first glyph
+     * at the line's start; one over a {@code PrecomputedText} still puts half the letter spacing before it. Text with
+     * letter spacing is drawn from {@link SameLines} there. Justified text is not: that would lay it out again.
+     */
+    static Layout drawLayout(Layout l) {
+        if (l == null || android.os.Build.VERSION.SDK_INT < 35 || !(l.getText() instanceof PrecomputedText)) return l;
+        Spanned text = (Spanned) l.getText();
+        Owner[] owner = text.getSpans(0, text.length(), Owner.class);
+        return owner.length > 0 && owner[0].prepared != null && owner[0].prepared.drawnBySameLines ? geometry(l) : l;
+    }
+
     static Object prepare(String text, int[] ints, float[] floats, String[] strings, int align,
                           int maxLines, int ellipsize, float density, float indent, int shadowColor,
                           float shadowDx, float shadowDy, float shadowRadius, float[] attachments,
@@ -982,6 +1002,13 @@ final class TextLayouts {
             // Text that fits lays out as at its natural width: same layout.
             width = Math.min(width, toPixels(maxWidthDp, p.density, false));
         }
+        // An ellipsis after a hard-broken line has no room at the natural
+        // width: only then lay out again, in all the width there is.
+        if (width == p.desired() && ellipsizesNatural(p, p.layout(width))) {
+            width = Float.isNaN(maxWidthDp)
+                    ? width + (int) Math.ceil(p.paint.measureText("\u2026")) + 1
+                    : toPixels(maxWidthDp, p.density, false);
+        }
         for (int i = 0; i < p.measuredWidths.length; i++) {
             if (p.measuredWidths[i] == width) return p.measuredSizes[i];
         }
@@ -1017,15 +1044,24 @@ final class TextLayouts {
     static Object layout(Object prepared, float widthDp, float heightDp) {
         Prepared p = (Prepared) prepared;
         int width = toPixels(widthDp, p.density, true);
-        // Left-aligned LTR text that fits draws the same in a wider box:
-        // keep the measured layout. Not text a paragraph span aligns to the
-        // right: laid out at its natural width, it would stay on the left.
+        // Left-aligned LTR text that fits draws the same in a wider box: keep
+        // its natural layout, unless it ellipsizes there (an ellipsis on a
+        // hard-broken line then needs the wider box's room, not its own width).
         if (p.alignment == Layout.Alignment.ALIGN_NORMAL && !p.justify && !p.endAligned
                 && width >= p.desired()) {
             StaticLayout natural = p.layout(p.desired());
-            if (natural.getParagraphDirection(0) == Layout.DIR_LEFT_TO_RIGHT) return natural;
+            if (natural.getParagraphDirection(0) == Layout.DIR_LEFT_TO_RIGHT && !ellipsizesNatural(p, natural)) {
+                return natural;
+            }
         }
         return p.layout(width);
+    }
+
+    /** Whether {@code l}, laid out at its natural width, has an ellipsis: there is no room for one beside its line. */
+    private static boolean ellipsizesNatural(Prepared p, StaticLayout l) {
+        if (p.maxLines <= 0 || p.ellipsize == null) return false;
+        for (int i = 0; i < l.getLineCount(); i++) if (l.getEllipsisCount(i) > 0) return true;
+        return false;
     }
 
     /** Floats per line of {@link #lines}. */
@@ -1070,7 +1106,7 @@ final class TextLayouts {
      */
     static float[] attachments(Object layout, float density) {
         if (!(layout instanceof Layout)) return new float[0];
-        Layout l = (Layout) layout;
+        Layout l = drawLayout((Layout) layout);
         CharSequence text = l.getText();
         if (!(text instanceof Spanned)) return new float[0];
         Spanned spanned = (Spanned) text;
