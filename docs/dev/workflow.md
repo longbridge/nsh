@@ -98,12 +98,12 @@ CI builds with huacnlee/cargo, as developers do: `.github/actions/cargo` install
 and caches the dependencies' builds (`~/.cargo/targets/shared-deps`) with the registry, one cache per job, saved by
 `main` and restored by pull requests. GitHub keeps 10 GB of caches for the repository and drops the least recently used
 past that, within hours when they exceed it: only the jobs most pull requests run have one (not GPUI's, Package's or
-Examples'), and `main` starts a new one when a file in its key (`lockfiles`), the compiler or the fork's release changes
-instead of adding to the last. A job whose workflow sets a profile lists that workflow there too. It builds without
-incremental state or debug info and ignores the toolchain file's mobile targets (`RUSTUP_TOOLCHAIN=stable`) except in
-the release. Files a crate reads from outside its directory (`include_bytes!`, test fixtures) go into its workflows'
-`files` in `paths.py`. Some checks run on self-hosted runners (a job's `runs-on` says where); so do the release and the
-crates' publication, with GitHub's runners as their fallback (`docs/dev/tooling.md` "Runners").
+Examples'), and `main` starts a new one when a file in its key (`lockfiles`) changes instead of adding to the last. A job
+whose workflow sets a profile lists that workflow there too. It builds without incremental state or debug info and
+ignores the toolchain file's mobile targets (`RUSTUP_TOOLCHAIN=stable`) except in the release. Files a crate reads from
+outside its directory (`include_bytes!`, test fixtures) go into its workflows' `files` in `paths.py`. Some checks run on
+self-hosted runners (a job's `runs-on` says where); so do the release and the crates' publication, with GitHub's runners
+as their fallback (`docs/dev/tooling.md` "Runners").
 
 ## Parallel agents
 
