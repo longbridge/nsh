@@ -112,6 +112,10 @@ Things that were found the hard way. Read the section of the area you change bef
   subtree (`Node::escapes`, which culled views keep too; without it a culled view placed absolutely further up kept its frame as the
   made view around it moved), an overlay's or a scroll bar's own placement, a right-to-left parent's mirroring. A subtree hidden, or
   made, forgets where it was emitted (`Node::emitted`) and is walked again (`culled_frames_kept_are_those_a_new_layout_gives`).
+- **Taffy adds up flex bases in definite space, not what the items come to.** An item that grows from 0 counts for nothing, one over
+  its maximum for all of its base, so a container could be measured at one size and laid out at another: a wrapping row was as tall as
+  its items had been measured, and they were laid out past it. `compute_flex_layout` works out the max-content size where an item
+  grows or has a maximum. Changing it, check the layout counts and `a_container_sized_by_its_items_holds_them_to_their_maximum`.
 - **An image's height gives a box its width back.** A column sized by its content asks a stretched item for its height in all of the
   space offered; for an image that height is as large as the space, and so was the box. `View::fit_image` asks an item with an image in
   it at the width its content gives it, and `compute_flex_layout` lays such a column out again at its final width. That width is worked
@@ -545,6 +549,11 @@ Things that were found the hard way. Read the section of the area you change bef
   recognizer requiring the secondary button recognized every tap, and as a tap recognizer it cancelled the presses inside
   (a `ContextMenu`'s trigger opened its menu instead of pressing). The `onContextMenu` recognizer allows only
   `UITouchTypeIndirectPointer` touches (`mount.rs`).
+- **iOS, a view removed under a layout animation**: JS releases what it removes at once, so the batch that starts the
+  `delete` phase's animation also deletes the view and everything in it. `Delete` took each view out of its superview,
+  so it vanished in one frame. `Mounter.leaving` keeps the slots deleted in a view that animates out (a nested stack
+  with its page, shaders and GPU views drawing on, media paused) and takes them down when it ends. Meanwhile `retire`
+  keeps touches, gestures, the focus and VoiceOver off it, as leaving the window did.
 - **iOS, VoiceOver's increment / decrement**: VoiceOver calls `accessibilityIncrement` / `accessibilityDecrement`
   (swipe up / down) only on elements with `UIAccessibilityTraitAdjustable`, so an element with those actions gets the
   trait on top of its role's (`native_view.rs` `traits`; an image with them is announced as an adjustable image). It
@@ -728,6 +737,8 @@ Things that were found the hard way. Read the section of the area you change bef
   So does a box with a child drawn through a layer of its own (a `filter`, a blend mode: `Effects.layered`): hwui
   filters a layer again for every clip it is drawn under, and the seven pieces made the gallery's Aurora card (four
   blurred, drifting gradients) blur 28 times a frame, 75–85 % janky frames on a Pixel 10 Pro; 13–20 % in one layer.
+  While a transition moves the corners, the paths are new on every frame and nothing is kept: until it ends, content is
+  clipped by the outline of plain round corners (`Decor.clipsContinuous`), at most 1.3 % of the radius away.
 - **Android, damage of a small animation**: hwui redraws only what changed (the damage of each frame,
   `CanvasContext::computeDirtyRect`), but two things made it the whole scroll view or window on every frame of one
   sweeping progress bar. A node that does not clip to its bounds damages everything up to the nearest one that does
@@ -834,6 +845,11 @@ Things that were found the hard way. Read the section of the area you change bef
   `Choreographer` callback, posted only while a request waits, not from the host's `ViewTreeObserver`: a dialog's
   content shows in the dialog's own window, whose tree the host's observer never hears from, while `Choreographer`
   frames reach every window of the thread.
+- **Android, a redirect the engine follows**: on the redirect's head the engine cancels the hop and sends the next one.
+  `HttpURLConnection.disconnect` closes a connection whose body is not read to its end, so whether the next hop found
+  it in the pool was a race: 41 redirects to the same server took 2 to 9 connections, each a TCP and TLS handshake over
+  HTTPS. `Net.run` reads the redirect's body before it reports the head, up to 64 KB and for at most 100 ms, as long as
+  the system waits for one it follows itself. `tests/fetch-redirects/run.py` checks it on a device or emulator.
 - **Android, opacity animations and outer box shadows**: at alpha < 1 with overlapping rendering (the default) HWUI composites the view into an offscreen buffer clipped to its bounds, cutting the outer box shadows the `Decor` draws outside them: the shadow vanishes for the whole animation and pops back when it ends. Decor-bearing views therefore report `hasOverlappingRendering() == false` while they carry outer shadows (the alpha then applies per draw op and the shadow fades with the content), at the cost of overlapping content inside such a view blending imprecisely while it fades. The alpha then reaches a `TextureView` in it directly, and the system draws an opaque one (the default) without blending, so it fades to black: `VideoBox`, like the shader and GPU views, calls `setOpaque(false)`.
 - **Android, outlines on clipped boxes**: a `Box` that clips its children and has a visible outline but no outer
   shadow leaves `clipToOutline` off and clips its children by path in `drawChildren` (`outlinePathClip`), so `Decor`
@@ -841,6 +857,11 @@ Things that were found the hard way. Read the section of the area you change bef
   outline changes would drop input focus and cancel touches. Because `clipToOutline` is also off for `onDraw` and
   `dispatchDraw`, a `CanvasBox` picture and a `drawFrame` effect/transition frame clip to `decor.shape` themselves
   when `outlinePathClip` is true.
+- **Android, an outline is a snapshot**: the system asks a view's `ViewOutlineProvider` again only when its size
+  changes or on `invalidateOutline`, though `Decor`'s reads the current corners. A transition that moved the corners
+  drew the background with them while the clip of `overflow: hidden` (and the Material shadow) kept the ones at its
+  end. Whatever changes `Decor.radii` calls `cornersChanged` (`Box`'s also hands them to the content wrapper of a
+  clipped box with a shadow); `tests/clip-corners/run.py` reads the clip off the screen.
 - **Android, JNI event maps intern their keys from a fixed list** (`Java_com_longbridge_nsh_Native_eventMap`): a new payload key must be
   added there or it is dropped silently.
 - **Android, inputs' `pointerEvents`**: `InputBox` is a `FrameLayout`, not a `Box`: it keeps `pointerEvents` itself and

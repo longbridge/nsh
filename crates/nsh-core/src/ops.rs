@@ -3401,9 +3401,8 @@ pub enum Command {
     /// coordinates) would: a press a component passes on to the input
     /// (`ElementRef::press_at`), sent after [`Command::FocusInPlace`].
     /// Nothing while the input is not edited, nor over the text its focus
-    /// just selected (`selectTextOnFocus`), as a click's. Platforms that
-    /// cannot place it (Linux, Windows, GPUI) leave the caret where the
-    /// focus put it.
+    /// just selected (`selectTextOnFocus`), as a click's. The GPUI
+    /// backend leaves the caret where the focus put it.
     SetSelectionAt(Point<Points>),
     /// Insert text into an input in place of its selection, as the user's
     /// edit: the input's `maxLength` and line rules apply, `onChangeText`
@@ -4971,6 +4970,13 @@ impl Template {
 /// A mutation produced by the JS renderer.
 #[derive(Debug)]
 pub enum Op {
+    /// The app is a development bundle that takes hot updates: sent before
+    /// its first views (`core/hot_focus.rs`).
+    #[doc(hidden)]
+    TakeHotUpdates,
+    /// A hot update runs: sent before the ops of the modules it runs again.
+    #[doc(hidden)]
+    HotUpdate,
     /// `ref.evaluate(script, { timeout })` of a web view, in order with
     /// the UI's ops: JS promise `call` settles with its result.
     Evaluate {

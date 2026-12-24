@@ -190,7 +190,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom, () => {});
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), takePumps: () => { const asked = pumps; pumps = 0; return asked; }, hasPendingOps: () => wasm.nsh_browser_test_has_pending_ops() !== 0, edit: (id, text) => values.with([text], ([text]) => wasm.nsh_browser_test_edit(id, text)), typed: host => wasm.nsh_browser_test_typed(host), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), takePumps: () => { const asked = pumps; pumps = 0; return asked; }, hasPendingOps: () => wasm.nsh_browser_test_has_pending_ops() !== 0, edit: (id, text) => values.with([text], ([text]) => wasm.nsh_browser_test_edit(id, text)), typed: host => wasm.nsh_browser_test_typed(host), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), runPosted: () => wasm.nsh_browser_test_run_posted(), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -215,6 +215,18 @@ test("browser closures run on the shared Wasm reactive scheduler", { skip: !path
   assert.deepEqual(seen, [6, "disposed"]);
   close();
   assert.throws(() => count(), /disposed/);
+});
+
+test("what a posted call throws goes to its reply only", { skip: !path }, async () => {
+  const f = await fixture();
+  const Box = f.modules().exports.get("test/browser").CallbackBox;
+  const count = f.api.signal(1);
+  let asked = 0;
+  Box.ask(() => { asked++; throw new Error("no answer"); });
+  f.runPosted();
+  assert.equal(asked, 1);
+  assert.equal(count(), 1, "the next read does not throw it");
+  f.close();
 });
 
 test("contexts and untracked reads keep their owner across callbacks", { skip: !path }, async () => {

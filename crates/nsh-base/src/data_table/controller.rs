@@ -129,6 +129,8 @@ pub(crate) struct Dt {
     pub(crate) layout_rev: Signal<u64>,
     /// The data or what is drawn over it (selection, hover) changed.
     pub(crate) data_rev: Signal<u64>,
+    /// The sequence of the columns' keys changed.
+    columns_rev: Signal<u64>,
     /// Cell/column selection and cell menu target; unchanged on row selection.
     pub(crate) cell_marks: Signal<CellMarks>,
     pub(crate) cell_range: Signal<Option<DataTableCellRange>>,
@@ -292,6 +294,7 @@ impl Dt {
             })),
             layout_rev: signal(0),
             data_rev: signal(0),
+            columns_rev: signal(0),
             cell_marks: signal((None, None, None)),
             cell_range: signal(None),
             row_marks: signal((None, None)),
@@ -398,9 +401,11 @@ impl Dt {
             let defs = dt.props.columns.with(Clone::clone);
             untracked(|| {
                 let specs: Vec<Spec> = defs.iter().map(spec_of).collect();
+                let keys_changed;
                 {
                     let mut st = dt.st.borrow_mut();
                     let old = std::mem::take(&mut st.defs);
+                    keys_changed = !old.iter().map(|d| &d.key).eq(defs.iter().map(|d| &d.key));
                     let index: std::collections::HashMap<&str, usize> = old
                         .iter()
                         .enumerate()
@@ -457,6 +462,9 @@ impl Dt {
                 }
                 dt.resizing.borrow_mut().take();
                 dt.handle_tap.borrow_mut().take();
+                if keys_changed {
+                    dt.columns_rev.update(|r| *r += 1);
+                }
                 dt.bump_layout();
                 dt.bump_data();
                 dt.fit_new_data();
@@ -695,7 +703,10 @@ impl Dt {
     /// The single-line text drawn in a native cell: line breaks fold into
     /// spaces so trailing lines are not silently dropped on a one-line row,
     /// while `copy`, `dump` and `renderCell` still receive the raw text.
+    /// Tracks the columns' keys too: `def` can name another column after an
+    /// update of the columns alone.
     pub(crate) fn display_cell_text(&self, row: usize, def: usize) -> SharedString {
+        self.columns_rev.get();
         single_line(self.cell_text(row, def))
     }
 

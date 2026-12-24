@@ -333,7 +333,14 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
     and of the modules importing it up to the ones made only of components;
   - a navigator made at the top of a module keeps its routes, so a stack rendered again shows the same screens (the
     screens' contents render anew); a top-level signal keeps its value;
-  - a changed `mount` call (another component, props) mounts the app again.
+  - a changed `mount` call (another component, props) mounts the app again;
+  - the input being typed in keeps the focus and the caret, though rendering its component again makes another input:
+    the runtime sends `Op::HotUpdate` ahead of the update's ops, the core notes the inputs then and, once the commit
+    made the new ones, focuses the one in the same place in the batch that removes the old one, so a phone's keyboard
+    stays up (`nsh-core` `core/hot_focus.rs`). An input the new code no longer has gives its focus to no other,
+    unless the two cannot be told apart (both empty, without an id, a label or a placeholder). The platform
+    alone knows the caret: inputs of a development bundle (`Op::TakeHotUpdates`) report their selection whether or not
+    the app listens, those of a released app do not.
   `crates/nsh-engine/tests/engine/hot.rs` covers each case. A component that throws reports the error and renders
   nothing until the fix. A patch that throws shows the error and the next save recovers; a patch that cannot be applied (`false`)
   makes the host reload. Verified on the iOS simulator, the Android emulator and Mac Catalyst.
@@ -1624,11 +1631,9 @@ Some checks run on the organization's self-hosted runners, which keep their buil
 `runs-on` says where it runs. On a self-hosted runner a job installs its toolchain without making it the machine's
 default (`RUSTUP_TOOLCHAIN` picks it) and skips the dependency caches. The Linux ones (`public`, `Linux`, `X64`) take
 one job each and run a job more slowly than GitHub's runners, but a pull request's job waits less for them: they take
-the Linux runs of Core, Compat, Examples, TUI, Rust application's `check` and GPUI. Linux's `check` and
-`gpui-gallery` stay on GitHub's runners: the examples' tests in windows run in real time, and on the slower machines
-they time out waiting for what they press. The `examples` jobs run the TSX examples' tests beside the lints and unit
-tests, in a job of their own, because they spend minutes building what they run; the two examples with Rust crates
-stay in `check`, where those steps already built their hosts. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
+the Linux runs of Core, Compat, Examples, TUI, Rust application's `check` and GPUI. Linux's and Windows' `check` stay
+on GitHub's runners: the examples' tests in windows run in real time, and on the slower machines they time out waiting
+for what they press. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
 on `main` run every check on GitHub's runners.
 
 Distribution and crate publication use GitHub-hosted runners in native-shell/publisher.

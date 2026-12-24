@@ -522,6 +522,55 @@ fn hiding_and_showing_a_column_keeps_its_width_and_place() {
         .unwrap();
 }
 
+/// Columns whose keys change while the data stays: `f5` leaves the first out,
+/// `f6` swaps the two that are left.
+#[component]
+fn ColumnsChange() -> impl IntoElement {
+    let keys = signal(vec!["symbol", "last", "change"]);
+    on_key("f5", move |_| keys.set(vec!["last", "change"]));
+    on_key("f6", move |_| keys.set(vec!["change", "last"]));
+    data_table()
+        .h(px(120.0))
+        .columns(move || keys.get().into_iter().map(column).collect::<Vec<_>>())
+        .data(
+            DataTableRows::new(1)
+                .texts("symbol", ["AAPL"])
+                .texts("last", ["231.5"])
+                .texts("change", ["1.2"]),
+        )
+}
+
+#[test]
+fn native_cells_follow_their_columns_when_only_the_columns_change() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<ColumnsChange>(),
+    ));
+    // The titles and the cells from left to right.
+    let shown = |app: &Headless| {
+        let mut texts: Vec<_> = ["symbol", "last", "change", "AAPL", "231.5", "1.2"]
+            .into_iter()
+            .filter_map(|t| {
+                let at = app
+                    .screen()
+                    .layout(&format!("text:{t}"))
+                    .ok()??
+                    .bounds
+                    .origin;
+                Some(((at.y.0 as i32, at.x.0 as i32), t))
+            })
+            .collect();
+        texts.sort_unstable();
+        texts.into_iter().map(|(_, t)| t).collect::<Vec<_>>()
+    };
+    app.wait_for("AAPL").unwrap();
+    app.press_key("f5").unwrap();
+    app.settle();
+    assert_eq!(shown(&app), ["last", "change", "231.5", "1.2"]);
+    app.press_key("f6").unwrap();
+    app.settle();
+    assert_eq!(shown(&app), ["change", "last", "1.2", "231.5"]);
+}
+
 /// [`Quotes`] in a page that `id:toggle` hides with `display: none` and
 /// shows again, as an app keeps a visited page alive.
 #[component]

@@ -1301,6 +1301,17 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         invalidate();
     }
 
+    /** A transition moved the corners of its decoration, or ({@code moving} false) is done: what clips its children follows. */
+    void cornersChanged(boolean moving) {
+        decor.cornersChanged(this, moving);
+        if (content == null) return;
+        // Where it clips by path, that is in what it recorded.
+        boolean recorded = content.decor.needsPathClip(true);
+        System.arraycopy(decor.radii, 0, content.decor.radii, 0, 4);
+        content.decor.cornersChanged(content, moving);
+        if (recorded || content.decor.needsPathClip(true)) content.invalidate();
+    }
+
     /**
      * Whether an `overflow: hidden` (or move-clipped) box that draws a visible outline and no
      * outer shadow clips its children and self-drawn content by path while its render node stays
@@ -1347,13 +1358,13 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         // the border at the corners: like CSS, a uniform border clips inside it.
         float inset = clip && decor.rounded() && decor.hasBorder() && decor.uniformBorder() ? decor.borderWidths[0] : 0;
         if ((decor.needsPathClip(clip) || outlinePathClip() || inset > 0) && content == null) {
-            Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), inset, clipPath());
+            Path shape = decor.contentShape(new Rect(0, 0, getWidth(), getHeight()), inset, clipPath());
             // Not over a web view: {@link #drawInCorners} draws the children once per piece, a
             // corner's through a layer, and the WebView's Vulkan functor aborts when a frame
             // draws it that way (SIGTRAP in `WebViewFunctor::drawVk`, WebView 157 on Android
             // 17). A box holding one clips to the path instead, which draws its children once.
             // Nor while a shared element's move scales the children: the pieces take their unscaled bounds.
-            if (decor.continuous && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
+            if (decor.clipsContinuous() && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
                     && outside(shape, inset)) {
                 drawInCorners(canvas);
                 return;
