@@ -119,20 +119,14 @@ test('the still waits for the pictures in sight, however late, but not for good'
   expect(stage([], [pictureAt(0)])(5500)).toBe(true);
 });
 
-test('the demo starts after the tile has grown into the stage, and the page says that it loads', async () => {
-  let grown = () => {};
-  (globalThis as { effectMoved?: Promise<void> }).effectMoved = new Promise((done) => (grown = done));
+test('the page says that the demo loads, from its start on', async () => {
   globalThis.requestAnimationFrame = ((frame: (now: number) => void) => frames.push(frame)) as never;
   const frame = { dataset: { src: '/play/index.html#fx-some' }, contentDocument: { getElementById: () => null, URL: 'about:blank' } } as { src?: string };
   const still = { dataset: {} as Record<string, string> };
   client.initStage({ dataset: { stage: 'wide' }, querySelector: (what: string) => (what === 'iframe' ? frame : what === '.effect__still' ? still : null) } as never);
-  for (const next of frames.splice(0)) next(16);
-  await Bun.sleep(0);
-  expect([frame.src, still.dataset.loading]).toEqual([undefined, '']);
-  grown();
+  expect(still.dataset.loading).toBe('');
   await Bun.sleep(0);
   expect(frame.src).toBe('/play/index.html#fx-some');
-  delete (globalThis as { effectMoved?: Promise<void> }).effectMoved;
 });
 
 test('the still that is loaded ahead has the shape of the stage it will open on', () => {
@@ -157,7 +151,7 @@ test('without WebGL 2 the still stays, with a line that says why', () => {
       const needs = { hidden: true, textContent: '', dataset: { text: 'It needs WebGL 2.' } };
       const parts: Record<string, unknown> = { iframe: frame, '.effect__still': { dataset: {} }, '.effect__needs': needs };
       client.initStage({ dataset: { stage: 'wide' }, querySelector: (what: string) => parts[what] } as never);
-      expect([webgl, frame.removed, needs.hidden, needs.textContent, frames.length]).toEqual(webgl ? [true, false, true, '', 2] : [false, true, false, 'It needs WebGL 2.', 0]);
+      expect([webgl, frame.removed, needs.hidden, needs.textContent, frames.length]).toEqual(webgl ? [true, false, true, '', 1] : [false, true, false, 'It needs WebGL 2.', 0]);
     }
   } finally {
     globalThis.document = asked;

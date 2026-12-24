@@ -47,6 +47,7 @@ export type Shape = 'wide' | 'tall' | 'square' | 'short' | 'flat';
 
 /** The addresses `opensWith` gives, and the stills by the stage's shape. */
 export interface Opens {
+  stage: StageKind;
   files: string[];
   stills: Partial<Record<Shape, string>>;
   squareTo?: number;
@@ -210,10 +211,11 @@ export function openings({ stage, media }: Effect): Partial<Record<Shape, string
   return Object.fromEntries(Object.entries(all).flatMap(([shape, path]) => (path ? [[shape, mediaHref(path)]] : [])));
 }
 
-/** What the page of `effect` loads first, for `initTiles` to load as the reader reaches for its tile. */
+/** What the page of `effect` opens with, for the page before it: its stage, and what to load as the reader reaches for its tile. */
 export const opensWith = (effect: Effect): Opens => {
   return {
-    files: [url(`effects/${effect.id}`), stagedPlayer(effect).split('#')[0], `${PLAYER}demos/${effect.demo}.js`],
+    stage: effect.stage,
+    files: [stagedPlayer(effect).split('#')[0], `${PLAYER}demos/${effect.demo}.js`],
     stills: openings(effect),
     squareTo: effect.squareTo,
   };

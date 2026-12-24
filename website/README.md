@@ -275,7 +275,14 @@ hold those addresses in full: a shader cannot read a picture from another origin
 effect's page names the photographers it finds by them.
 
 The pages' text is English: the wall is also at `/zh-CN/effects`, under the Chinese
-header and with its line in Chinese, and its tiles lead to the English pages. A page holds the first lines of its
+header and with its line in Chinese, and its tiles lead to the English pages. From the wall
+to an effect, between effects and back is a change within the document
+(`src/lib/effects-pages.ts`): at the press a stage is laid out from what the tile's
+`data-opens` says and the picture moves into it, while the page is fetched; its parts are
+then put round the stage and the demo starts. The wall stays in memory as it was left.
+Each address is a page of its own when it is loaded, in a new tab or without JavaScript,
+and all of them have the same scripts and styles (`EffectsPages.astro`). A page that does
+not come, or that is of a newer deployment, is loaded as any other. A page holds the first lines of its
 source and takes the rest (`source.json`) when the reader comes to it. It covers the
 running effect with its still until that has drawn and the pictures in sight have come, five
 seconds at the most (`initStage`; pictures drawn inside a `Canvas` are not waited for); in a browser without

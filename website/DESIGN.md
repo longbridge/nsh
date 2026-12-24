@@ -405,12 +405,14 @@ ground it was made on, inside its tile or its stage.
   openings, by the shape of the stage: wide, tall or between, and where the demo
   is laid out differently there, a low phone and one on its side. Nothing
   changes its size or place as the demo appears. Without JavaScript it stays.
-- An effect opens out of its tile: the picture grows into the stage in 320ms
-  and has gone over into the stage's own after 100ms, before the two differ much
-  in size; it goes back into the tile, at the place the reader left, on the way back.
-  Previous, Next and the tiles below the source move the same way. A pressed
-  tile gives a little. With reduced motion the pages only
-  fade, in 120ms.
+- An effect opens out of its tile, at the press: the picture grows into the stage
+  in 340ms, `cubic-bezier(.2, 0, 0, 1)`, whatever the network does, and has gone
+  over into the stage's own after 110ms; everything else fades in 180ms. When the
+  page is late the picture stands in its place, with the thin line. Back is the
+  same way, into the tile, at the place the reader left. The tiles below the
+  source move the same way; Previous and Next cross over in place, in 180ms. The
+  demo starts when nothing moves any more. A pressed tile gives a little. With
+  reduced motion the pages only fade, in 120ms.
 
 ## Motion
 

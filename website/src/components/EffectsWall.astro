@@ -2,7 +2,7 @@
 // The Effects wall: the page's head, then the tiles in a mosaic
 // (`lib/mosaic.ts`), laid out when the page is built.
 import Button from './ui/Button.astro';
-import EffectMoves from './EffectMoves.astro';
+import EffectsPages from './EffectsPages.astro';
 import EffectTile from './EffectTile.astro';
 import { hasEffectsPlayer, RUNTIME, type Effect } from '../lib/effects';
 import { mosaic } from '../lib/mosaic';
@@ -18,7 +18,7 @@ const submitUrl = `${EFFECTS_URL}/blob/main/CONTRIBUTING.md#adding-one`;
 const tiles = mosaic(effects.length);
 ---
 
-<EffectMoves />
+<EffectsPages />
 <div class="effects" lang="en" data-runtime={hasEffectsPlayer() ? JSON.stringify(RUNTIME) : undefined}>
   <div class="effects__head page-head">
     <h1>Effects</h1>
