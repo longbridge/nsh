@@ -1524,7 +1524,8 @@ fn run_top<H: Host>(h: H, id: u32) {
         let Some(n) = g(h).slot(node) else {
             continue;
         };
-        if !n.is_live() {
+        // A parked one waits for a read, also when it was queued before.
+        if !n.is_live() || n.parked {
             continue;
         }
         if n.state == DirtyState::Stale {

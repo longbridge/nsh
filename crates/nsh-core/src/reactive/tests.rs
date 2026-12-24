@@ -1112,7 +1112,11 @@ fn a_parked_memo_runs_when_it_is_read() {
     set(a, 3);
     assert_eq!(runs.get(), 3);
     assert!(!graph().held_by_handle(m));
-    assert!(park(Test, m));
+    batch(Test, || {
+        set(a, 4);
+        assert!(park(Test, m));
+    });
+    assert_eq!(runs.get(), 3, "the batch queued it before it was parked");
     graph().drop_handle(m).unwrap().free(Test);
 
     let owner = computed(move || {
