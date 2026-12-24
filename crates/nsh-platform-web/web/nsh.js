@@ -388,6 +388,25 @@ function pixelsPerPoint(uri) {
 }
 
 /**
+ * A computed `object-position`'s two axes, each a `share` of the room left in
+ * the box and a `length` in px: `"25% 10px"`, `"calc(100% - 10px) 50%"`.
+ * The center without one.
+ */
+function objectPosition(position) {
+  const axes = position?.match(/calc\([^)]*\)|\S+/g) ?? [];
+  return [0, 1].map((i) => {
+    if (axes[i] == null) return { share: 0.5, length: 0 };
+    const axis = { share: 0, length: 0 };
+    for (const [, sign, number, unit] of axes[i].matchAll(/([+-]?)\s*(\d*\.?\d+(?:e[+-]?\d+)?)(px|%)/g)) {
+      const n = sign === "-" ? -number : +number;
+      if (unit === "%") axis.share += n / 100;
+      else axis.length += n;
+    }
+    return axis;
+  });
+}
+
+/**
  * The classes of an `<img>` showing `uri` with `object-fit: mode`. `none` and
  * `scale-down` count a file's pixels as points, so an `@3x` file is zoomed to
  * a third; its box, in percentages, stays, and its lengths are written three
@@ -6330,6 +6349,7 @@ class Player {
     if (el._contentMark) {
       host.removeEventListener("scroll", el._contentMark, true);
       host.removeEventListener("load", el._contentMark, true);
+      host.removeEventListener("transitionend", el._contentMark, true);
       el._contentMark = null;
     }
     this.freeTextures(s);
@@ -6696,6 +6716,7 @@ class Player {
       measured: el.classList.contains("nsh-run") ? runFont(el.classList[1]) : null,
       color: cs.color,
       objectFit: cs.objectFit,
+      objectPosition: cs.objectPosition,
       transform: paintTransform(cs, el),
       zoom: zoomIn(cs),
     };
@@ -6742,7 +6763,12 @@ class Player {
     return { canvas: c, cx };
   }
 
-  /** Watches what a view's shader pictures: its children (or the surface for a screen's) and what is behind it. */
+  /**
+   * Watches what a view's shader pictures: its children (or the surface for a
+   * screen's) and what is behind it. The end of a CSS transition (an image's
+   * fade in) changes no attribute, so it marks them itself: they would keep
+   * the first moment of it.
+   */
   watchInputs(el) {
     const s = el._shader;
     const role = s.layer.role;
@@ -6761,6 +6787,7 @@ class Player {
       el._contentMark = () => mark();
       host.addEventListener("scroll", el._contentMark, true);
       host.addEventListener("load", el._contentMark, true);
+      host.addEventListener("transitionend", el._contentMark, true);
     }
     this.backdrops ??= new Set();
     if (backdrop) this.backdrops.add(el);
@@ -6795,10 +6822,12 @@ class Player {
       this._backdropMark = () => mark();
       this.root.addEventListener("scroll", this._backdropMark, true);
       this.root.addEventListener("load", this._backdropMark, true);
+      this.root.addEventListener("transitionend", this._backdropMark, true);
     } else if (!wanted && this._backdropObserver) {
       this._backdropObserver.disconnect();
       this.root.removeEventListener("scroll", this._backdropMark, true);
       this.root.removeEventListener("load", this._backdropMark, true);
+      this.root.removeEventListener("transitionend", this._backdropMark, true);
       this._backdropObserver = this._backdropMark = null;
     }
   }
@@ -7147,7 +7176,7 @@ class Player {
     }
   }
 
-  /** An image in its box, fitted as its `object-fit` says. */
+  /** An image in its box, fitted and placed as its `object-fit` and `object-position` say. */
   paintImage(cx, img, cs, x, y, w, h, radii) {
     // In points, as `imageClass` shows it.
     const density = img._density ?? 1;
@@ -7166,7 +7195,15 @@ class Player {
     cx.beginPath();
     cx.roundRect(x, y, w, h, radii);
     cx.clip();
-    cx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+    // `imageClass` writes the position's lengths in pixels where it zooms the image out.
+    const zoom = ZOOMS && (fit === "none" || fit === "scale-down") ? density : 1;
+    const [px, py] = objectPosition(cs.objectPosition);
+    cx.drawImage(
+      img,
+      x + (w - dw) * px.share + px.length / zoom,
+      y + (h - dh) * py.share + py.length / zoom,
+      dw, dh,
+    );
     cx.restore();
   }
 

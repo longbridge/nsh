@@ -60,6 +60,9 @@ test('an @3x file is drawn at a third of its pixels by none and scale-down', { s
     '3x lengths': [10, 5, 40, 30], '3x percentages': [60, 30, 40, 30], '3x tint': centered,
     '1.5x none': centered, '1x none': centered, 'svg none': centered, '3x cover': [0, 0, 100, 60],
     '3x placeholder': centered, '3x to 1x': centered, 'cover to none': centered, 'canvas picture': centered,
+    '3x from the end': [50, 25, 40, 30], 'picture of lengths': [10, 5, 40, 30], 'picture of percentages': [60, 30, 40, 30],
+    'picture from the end': [50, 25, 40, 30], 'contain at the bottom': [0, 30, 40, 30],
+    'picture at the bottom': [0, 30, 40, 30],
   };
   try {
     const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
@@ -68,7 +71,7 @@ test('an @3x file is drawn at a third of its pixels by none and scale-down', { s
       .cell { position: absolute; width: 100px; height: 60px; overflow: hidden; }
       .nsh-fill { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
       .nsh-hidden { visibility: hidden; } .nsh-fit-none { object-fit: none; } .nsh-fit-cover { object-fit: cover; }
-      .nsh-fit-scale-down { object-fit: scale-down; }</style>
+      .nsh-fit-scale-down { object-fit: scale-down; } .nsh-fit-contain { object-fit: contain; }</style>
     <script type="module">
       import { Player } from '${module}';
       const png = (w, h) => new Promise((done) => {
@@ -111,7 +114,15 @@ test('an @3x file is drawn at a third of its pixels by none and scale-down', { s
       mount(null, 'none', { placeholder: big });
       const file = mount(big, 'none'), fit = mount(big, 'cover');
       const canvas = cell('canvas'); canvas.width = 100; canvas.height = 60;
+      const end = mount(big, 'none', { position: 'right 10px bottom 5px' });
+      const pictures = [views.get(3), views.get(4), end].map((el) => [el, cell('canvas')]);
+      const tall = mount(big, 'contain', { w: 40, position: 'center bottom' });
+      pictures.push([tall, cell('canvas')]);
       await new Promise((r) => setTimeout(r, 100));
+      for (const [el, c] of pictures) {
+        c.width = 100; c.height = 60;
+        player.paintImage(c.getContext('2d'), el._img, getComputedStyle(el._img), 0, 0, el.clientWidth, 60, 0);
+      }
       show(file, 'a.png', 'none'); show(fit, big, 'none');
       player.paintImage(canvas.getContext('2d'), fit._img, { objectFit: 'none' }, 0, 0, 100, 60, 0);
       await new Promise((r) => setTimeout(r, 100));
@@ -139,6 +150,6 @@ test('an @3x file is drawn at a third of its pixels by none and scale-down', { s
     assert.deepEqual(Object.fromEntries(Object.keys(expected).map((name, i) => [name, places[i]])), expected);
     // `onLoad` reports the file's pixels, and a source loads once per change of it.
     assert.equal(loads,
-      '0:120x90 11:120x90 11:40x30 12:120x90 1:120x90 2:120x90 3:120x90 4:120x90 5:120x90 6:60x45 7:40x30 8:40x30 9:120x90');
+      '0:120x90 11:120x90 11:40x30 12:120x90 14:120x90 18:120x90 1:120x90 2:120x90 3:120x90 4:120x90 5:120x90 6:60x45 7:40x30 8:40x30 9:120x90');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

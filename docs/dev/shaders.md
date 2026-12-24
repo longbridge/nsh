@@ -316,6 +316,9 @@ outside that frame waits for the next one. Animated values arrive as `op_a`'s `c
 When only constant uniforms change, `encode::ShaderLayers` sends the changed word offsets and bits in one
 `sh` item. The DOM view updates its live buffer in place and keeps its clock, animated slots and pictures.
 
+A view's pictures are taken again after a mutation, a scroll, a load or the end of a CSS transition in what they show
+(`watchInputs`). A transition in progress, as an image's fade in, is not followed frame by frame.
+
 ## Effects, transitions and pictures
 
 Effects, transitions and page shaders sit on the same program, layer and renderer (`ShaderRole` on the layer):

@@ -579,6 +579,43 @@ test("a picture taken after a color's transition ended shows it in the text that
   assert.equal(got[2], '0,0,255,255');
 });
 
+test("a picture is taken again when a transition in it or behind it ends", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    // An image that fades in as it loads.
+    const image = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="#f00"/></svg>');
+    const box = add(root, [0, 0, 40, 40], '', '<img src="' + image + '" style="position:absolute;left:0;top:0;width:40px;height:40px;opacity:0">');
+    const glass = mount(add(root, [0, 0, 40, 40]), 0, 1);
+    const card = add(root, [100, 0, 40, 40], '', '<div style="left:0;top:0;width:40px;height:40px;background:rgb(0,0,255);opacity:0;transition:opacity 150ms linear"></div>');
+    const effect = mount(card, 1, 0);
+    await frames(4);
+    const img = box.firstChild;
+    img.style.transition = 'opacity 150ms linear';
+    img.style.opacity = '';
+    card.firstChild.style.opacity = '1';
+    await wait(400);
+    return [pixel(glass._shader.pictures[1], 20, 20), pixel(effect._shader.pictures[0], 20, 20)];
+  `);
+  assert.deepEqual(got, ['255,0,0,255', '0,0,255,255']);
+});
+
+test("a picture draws an image where its position puts it", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    // Red, green, blue thirds; covering the box, a third of it shows.
+    const image = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="40" height="40" fill="#f00"/><rect x="40" width="40" height="40" fill="#0f0"/><rect x="80" width="40" height="40" fill="#00f"/></svg>');
+    const spots = [];
+    for (const position of ['', 'left', 'right', '100% 0', 'left -40px top 0px', 'right -20px top 0px']) {
+      const box = add(root, [0, 0, 40, 40], '', '<img src="' + image + '" style="position:absolute;width:40px;height:40px;object-fit:cover;object-position:' + position + '">');
+      await box.firstChild.decode();
+      const c = picture(box, 0);
+      spots.push([pixel(c, 5, 20), pixel(c, 35, 20)]);
+      box.remove();
+    }
+    return spots;
+  `);
+  const [red, green, blue] = ['255,0,0,255', '0,255,0,255', '0,0,255,255'];
+  assert.deepEqual(got, [[green, green], [red, red], [blue, blue], [blue, blue], [green, green], [green, blue]]);
+});
+
 test('a picture shows a scroll, a zoom, a pull and a pan where they are, beside a native animation', { skip: !chromium }, async () => {
   const got = await inPage(`
     // A spinner: the engine wants every frame, and moves nothing here.
