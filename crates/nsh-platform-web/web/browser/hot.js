@@ -21,7 +21,10 @@
 // first one that differs, and made anew.
 import { adoptContextDefault } from "./reactive.js";
 
-export function createHot(reactive, report) {
+// `core.takeHotUpdates()` and `core.hotUpdate()` tell the core that the app
+// takes updates and that one runs: the input being typed in keeps the focus
+// (nsh-core `core/hot_focus.rs`).
+export function createHot(reactive, report, core) {
   // Module id -> factory(module, exports, require).
   const factories = new Map();
   // Modules that never run again (rolldown's runtime).
@@ -313,6 +316,7 @@ export function createHot(reactive, report) {
     start(id, namespaces) {
       entry = String(id);
       natives = namespaces ?? {};
+      core?.takeHotUpdates();
       load(entry);
       return modules.get(entry).ready ?? undefined;
     },
@@ -332,6 +336,7 @@ export function createHot(reactive, report) {
       // Applied from here on: a module that throws is reported, and the
       // next update can fix it.
       applied = true;
+      core?.hotUpdate();
       // A module that awaits runs the rest later: what fails then is
       // reported.
       rerun(order, 0, defined)?.catch(report);
