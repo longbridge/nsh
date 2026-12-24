@@ -112,7 +112,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         }
         if (controls && controller == null) {
             controller = new VideoControls(getContext(), this);
-            addView(controller);
+            container().addView(controller);
             controller.place(getWidth(), getHeight());
         } else if (!controls) {
             removeController();
@@ -129,8 +129,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
 
     private void removeController() {
         if (controller == null) return;
-        controller.hide();
-        removeView(controller);
+        controller.remove();
         controller = null;
     }
 

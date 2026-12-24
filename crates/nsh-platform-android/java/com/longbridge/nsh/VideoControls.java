@@ -9,7 +9,10 @@ import android.text.format.DateUtils;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityManager;
 import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.MediaController;
 import android.widget.SeekBar;
@@ -27,6 +30,7 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
     private static final int STEPS = 1000;
 
     private final MediaController.MediaPlayerControl player;
+    private final AccessibilityManager accessibility;
     private final LinearLayout buttons;
     private final ImageButton toggle;
     private final TextView time, duration;
@@ -40,6 +44,7 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
     VideoControls(Context context, MediaController.MediaPlayerControl player) {
         super(context);
         this.player = player;
+        accessibility = (AccessibilityManager) context.getSystemService(Context.ACCESSIBILITY_SERVICE);
         setOrientation(VERTICAL);
         // Time runs from left to right in every language, as in the platform's.
         setLayoutDirection(LAYOUT_DIRECTION_LTR);
@@ -75,8 +80,14 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
         ImageButton b = new ImageButton(getContext());
         b.setImageResource(icon);
         b.setBackground(null);
+        b.setPadding(0, 0, 0, 0);
+        b.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
         describe(b, description);
-        b.setOnClickListener(click);
+        // A screen reader's click, or a keyboard's, is no touch: it keeps the controls up here.
+        b.setOnClickListener(v -> {
+            click.onClick(v);
+            stay();
+        });
         row.addView(b, new LayoutParams(dp(64), LayoutParams.MATCH_PARENT));
         return b;
     }
@@ -100,8 +111,9 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
         return Math.round(points * getResources().getDisplayMetrics().density);
     }
 
-    /** Puts it along the bottom of a video of this size, the buttons narrower where they would not fit. */
+    /** Puts it along the bottom of a video of this size, the buttons smaller where they would not fit. */
     void place(int width, int height) {
+        buttons.getLayoutParams().height = Math.max(0, Math.min(dp(48), height - dp(32)));
         for (int i = 0; i < buttons.getChildCount(); i++) {
             buttons.getChildAt(i).getLayoutParams().width = Math.min(dp(64), width / buttons.getChildCount());
         }
@@ -114,6 +126,12 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
         f.right = width;
         f.bottom = height;
         Box.place(this);
+    }
+
+    /** Takes it out of the view it is in: the video, or the one that clips the video's children. */
+    void remove() {
+        hide();
+        ((ViewGroup) getParent()).removeView(this);
     }
 
     boolean isShowing() {
@@ -132,10 +150,10 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
         setVisibility(GONE);
     }
 
-    /** Shows it for as long as from a first touch. */
+    /** Shows it for as long as from a first touch. With a screen reader on it stays: finding a button takes longer. */
     private void stay() {
         removeCallbacks(hide);
-        if (!dragging) postDelayed(hide, TIMEOUT);
+        if (!dragging && !accessibility.isTouchExplorationEnabled()) postDelayed(hide, TIMEOUT);
     }
 
     /** The player may have started, stopped or moved. */
