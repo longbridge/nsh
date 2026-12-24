@@ -42,12 +42,12 @@ export const saveData = () => (navigator as { connection?: { saveData?: boolean 
 const asked = new Set<string>();
 
 /** Loads `address` into the browser's cache, once, for the page that will ask for it. */
-async function early(file: string) {
+async function early(file: string, signal?: AbortSignal) {
   const address = await inBuild(file);
   if (asked.has(address)) return;
   asked.add(address);
   try {
-    const answer = await fetch(address, { priority: 'low' } as RequestInit);
+    const answer = await fetch(address, { priority: signal ? 'auto' : 'low', signal } as RequestInit);
     // Read to its end, or the cache does not keep it; kept nowhere, as the runtime is large.
     await answer.body?.pipeTo(new WritableStream());
   } catch {
@@ -93,7 +93,7 @@ export function shapeIn(width: number, height: number, stills: Opens['stills'], 
 
 /** Loads what a link's page opens with as the reader reaches for it (`opensWith`). */
 export function openEarly(opens: Opens) {
-  opens.files.forEach(early);
+  for (const file of opens.files) void early(file);
   loadStill(opens);
 }
 
@@ -156,17 +156,34 @@ function nearest() {
   if (best) play(best);
 }
 
+/** The runtime's files, as the wall names them. */
+let player: string[] = [];
+
+/**
+ * Loads the runtime at the touch on a tile. A touch that turns out to scroll
+ * the page stops it again: the wall is nearly all tiles.
+ */
+export function touchRuntime(tile: HTMLElement) {
+  const scrolls = new AbortController();
+  const over = new AbortController();
+  tile.addEventListener('pointercancel', () => (scrolls.abort(), over.abort()), { signal: over.signal });
+  tile.addEventListener('click', () => over.abort(), { signal: over.signal });
+  for (const file of player) void early(file, scrolls.signal);
+}
+
 /**
  * Loads what an effect's page waits for: once the wall is there and the browser
- * idle, the picture each stage opens with, and the runtime, the most of it; on
- * an effect's own page the runtime at once.
+ * idle, the picture each stage opens with, and with a mouse the runtime, the
+ * most of it; on an effect's own page the runtime at once. By touch many read
+ * the wall on a phone and open nothing: there it waits for one (`touchRuntime`).
  */
 export function loadRuntime(root: HTMLElement) {
   const { runtime } = root.dataset;
   if (!runtime || saveData()) return;
+  player = JSON.parse(runtime) as string[];
   const load = () => {
     if (!root.matches('.effect')) for (const link of root.querySelectorAll<HTMLElement>('[data-opens]')) loadStill(JSON.parse(link.dataset.opens!) as Opens);
-    (JSON.parse(runtime) as string[]).forEach(early);
+    if (root.matches('.effect') || !touch.matches) player.forEach((file) => void early(file));
   };
   const ahead = () => (globalThis.requestIdleCallback ?? setTimeout)(load);
   if (root.matches('.effect')) load();

@@ -5,7 +5,7 @@
 // that stays, and the way back starts as fast. The addresses are real: each is a
 // page of its own when it is loaded, opened in a tab or without scripts.
 import { addCopyButton } from './code-copy';
-import { askAgain, beforeLoops, inBuild, initSource, initStage, initTiles, loadRuntime, openEarly, saveData, schedule, shapeIn, stop } from './effects-client';
+import { askAgain, beforeLoops, inBuild, initSource, initStage, initTiles, loadRuntime, openEarly, saveData, schedule, shapeIn, stop, touchRuntime } from './effects-client';
 import type { Opens } from './effects';
 
 /** How long the picture moves, and how long everything else fades, in milliseconds. */
@@ -165,9 +165,10 @@ function know(root: ParentNode) {
     const path = pathOf(link.href);
     const what = JSON.parse(link.dataset.opens!) as Opens;
     opens.set(path, what);
-    const reach = () => {
+    const reach = (event: Event) => {
       if (saveData()) return;
       openEarly(what);
+      if (event.type === 'touchstart') touchRuntime(link);
       Promise.resolve(pageAt(path)).catch(() => {});
     };
     for (const event of ['pointerenter', 'touchstart', 'focus']) link.addEventListener(event, reach, { passive: true });
