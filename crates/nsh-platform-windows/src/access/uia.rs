@@ -5768,27 +5768,24 @@ mod tests {
         input.state_mut().props.accessibility.active_descendant = None;
         assert!(crate::keyboard::focus_control(&surface, &button));
 
-        // The app puts it on the current row of a control that keeps the
-        // keyboard: a key or a press leaves it there, or brings it back from
-        // where a client moved it. Outside the control, a key ends it.
+        // The app's focus wins outside the control with the keyboard, until a
+        // key; a row it marks inside leaves the focus on the control.
         use crate::access::{FocusedBy, focus};
         let row = surface.view(14).unwrap();
-        let row_at = element(surface.key(), &row);
-        focus(&surface, &row, FocusedBy::App);
-        press(VK_F9.0);
-        assert_eq!(focused(), is(&row_at));
-        for target in [&link, &heading_at, &row_at] {
-            set_focus(target).unwrap();
-            assert_eq!(focused(), is(target));
-            press(VK_F9.0);
-            assert_eq!(focused(), is(&row_at));
-        }
-        assert!(crate::keyboard::focus_control(&surface, &button));
-        assert_eq!(focused(), is(&row_at));
         focus(&surface, &heading, FocusedBy::App);
         assert_eq!(focused(), is(&heading_at));
         press(VK_F9.0);
         assert_eq!(focused(), is(&button_at));
+        focus(&surface, &row, FocusedBy::App);
+        assert_eq!(focused(), is(&button_at));
+        press(VK_F9.0);
+        assert_eq!(focused(), is(&button_at));
+        for target in [&link, &heading_at, &element(surface.key(), &row)] {
+            set_focus(target).unwrap();
+            assert_eq!(focused(), is(target));
+            press(VK_F9.0);
+            assert_eq!(focused(), is(&button_at));
+        }
 
         // 4. A disabled element refuses the focus.
         for (view, at) in [(&text, &link), (&heading, &heading_at), (&input, &input_at)] {
