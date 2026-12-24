@@ -84,6 +84,18 @@ struct Key {
     limit: usize,
 }
 
+impl Key {
+    /// Whether `self` and `other` ask for the same search (same query,
+    /// options, limit, and scoped vs unscoped mode), ignoring scope offsets
+    /// which [`Found::edited`] validates outside the edited lines.
+    fn same_query(&self, other: &Key) -> bool {
+        self.query == other.query
+            && self.whole_word == other.whole_word
+            && self.limit == other.limit
+            && self.scope.is_some() == other.scope.is_some()
+    }
+}
+
 /// Every match of `search` (at most `limit`) in `scope` (or the whole text
 /// when `None`), sorted; Err with the regex error for an invalid regular
 /// expression. An empty query finds nothing. A regular expression may match
@@ -321,22 +333,21 @@ fn holds_line_break(hir: &Hir) -> bool {
 
 impl Found {
     /// Brings the matches up to date with `buffer` for `key`: kept while
-    /// neither changed, found again on the changed lines after one change
-    /// list of a line-local search ([`Found::edited`]), else found again in
-    /// the whole text (up to the limit).
+    /// neither changed, found again on the changed lines (cut to the scope
+    /// when scoped) after one change list of a line-local search
+    /// ([`Found::edited`]), else found again in the whole scope or text (up
+    /// to the limit).
     fn update(&mut self, pattern: &mut Pattern, buffer: &Buffer, key: Key) {
         let version = buffer.version();
-        let same = self.key.as_ref() == Some(&key);
-        if same && self.version == version {
+        if self.key.as_ref() == Some(&key) && self.version == version {
             return;
         }
         // A buffer's version counts its change lists, and its last line
         // span covers the last one.
-        let edited = same
-            && key.scope.is_none()
+        let edited = self.key.as_ref().is_some_and(|old| old.same_query(&key))
             && pattern.line_local
             && self.version + 1 == version
-            && self.edited(pattern, buffer, key.whole_word, key.limit);
+            && self.edited(pattern, buffer, &key);
         if !edited {
             self.ranges.clear();
             self.complete = match &key.scope {
@@ -366,17 +377,13 @@ impl Found {
 
     /// Brings the matches found in the buffer's previous version up to date
     /// with its last change list, searching again only the lines it changed
-    /// (`pattern` is line-local): the matches before them stay, those after
-    /// them move by the change's length. When the limit had cut the matches
-    /// off and fewer are left, the search goes on from the last one. False
-    /// when the buffer has no line span for the change.
-    fn edited(
-        &mut self,
-        pattern: &mut Pattern,
-        buffer: &Buffer,
-        whole_word: bool,
-        limit: usize,
-    ) -> bool {
+    /// (`pattern` is line-local), cut to `key.scope` when scoped: the matches
+    /// before them stay, those after them move by the change's length. When
+    /// the limit had cut the matches off and fewer are left, the search goes
+    /// on past the last kept match (or past the changed lines). False when the
+    /// buffer has no line span for the change or the scope moved outside the
+    /// edited lines.
+    fn edited(&mut self, pattern: &mut Pattern, buffer: &Buffer, key: &Key) -> bool {
         let Some(span) = buffer.last_line_span() else {
             return false;
         };
@@ -387,39 +394,137 @@ impl Found {
         // Past the lines the text is what it was, moved: the lines ended at
         // `old_end` before.
         let old_end = end + self.len - len;
+        if let (Some(old_scope), Some(new_scope)) = (
+            self.key.as_ref().and_then(|k| k.scope.as_deref()),
+            key.scope.as_deref(),
+        ) && !scopes_match_outside_edit(old_scope, new_scope, start, old_end, end)
+        {
+            return false;
+        }
         let first = self.ranges.partition_point(|m| m.start < start);
         let after = self.ranges.partition_point(|m| m.start <= old_end);
+        let had_after = after < self.ranges.len();
         let mut lines = Vec::new();
-        let reached = scan(
-            pattern,
-            rope,
-            whole_word,
-            start,
-            end,
-            limit - first,
-            &mut lines,
-        );
+        let reached = match key.scope.as_deref() {
+            Some(scope) => scan_scope_in(
+                pattern,
+                rope,
+                key.whole_word,
+                scope,
+                start,
+                end,
+                key.limit - first,
+                &mut lines,
+            ),
+            None => scan(
+                pattern,
+                rope,
+                key.whole_word,
+                start,
+                end,
+                key.limit - first,
+                &mut lines,
+            ),
+        };
         for m in &mut self.ranges[after..] {
             *m = m.start - old_end + end..m.end - old_end + end;
         }
         self.ranges.splice(first..after, lines);
-        if !reached || self.ranges.len() > limit {
-            self.ranges.truncate(limit);
+        if !reached || self.ranges.len() > key.limit {
+            self.ranges.truncate(key.limit);
             self.complete = false;
-        } else if !self.complete && self.ranges.len() < limit {
-            // Matches are missing past the last one the limit let in: none
-            // before `start` when there is no last one.
-            let at = self.ranges.last().map_or(start, |m| {
-                if m.is_empty() {
-                    next_char(rope, m.end)
-                } else {
-                    m.end
+        } else if !self.complete && self.ranges.len() < key.limit {
+            self.complete = if had_after {
+                let last = self.ranges.last().expect("had_after keeps a match");
+                match key.scope.as_deref() {
+                    // Start at `last.end` (not `next_char`) so an empty match at
+                    // the seam of touching scopes still lets the next scope find
+                    // a non-empty match starting there; `scan` skips duplicates
+                    // via `last_end`.
+                    Some(scope) => scan_scope_from(
+                        pattern,
+                        rope,
+                        key.whole_word,
+                        scope,
+                        last.end,
+                        key.limit,
+                        &mut self.ranges,
+                    ),
+                    None => {
+                        let at = if last.is_empty() {
+                            next_char(rope, last.end)
+                        } else {
+                            last.end
+                        };
+                        scan(
+                            pattern,
+                            rope,
+                            key.whole_word,
+                            at,
+                            len,
+                            key.limit,
+                            &mut self.ranges,
+                        )
+                    }
                 }
-            });
-            self.complete = scan(pattern, rope, whole_word, at, len, limit, &mut self.ranges);
+            } else if end == len {
+                true
+            } else {
+                match key.scope.as_deref() {
+                    Some(scope) => scan_scope_from(
+                        pattern,
+                        rope,
+                        key.whole_word,
+                        scope,
+                        end + 1,
+                        key.limit,
+                        &mut self.ranges,
+                    ),
+                    None => scan(
+                        pattern,
+                        rope,
+                        key.whole_word,
+                        end + 1,
+                        len,
+                        key.limit,
+                        &mut self.ranges,
+                    ),
+                }
+            };
         }
         true
     }
+}
+
+/// Whether two normalized scopes cover the exact same ranges outside the
+/// edited line span (`< start` and `> old_end` / `> end`), with the tail
+/// shifted by `end - old_end`.
+fn scopes_match_outside_edit(
+    old: &[Range<usize>],
+    new: &[Range<usize>],
+    start: usize,
+    old_end: usize,
+    end: usize,
+) -> bool {
+    let old_prefix = old
+        .iter()
+        .take_while(|r| r.start < start)
+        .map(|r| r.start..r.end.min(start));
+    let new_prefix = new
+        .iter()
+        .take_while(|r| r.start < start)
+        .map(|r| r.start..r.end.min(start));
+    if !old_prefix.eq(new_prefix) {
+        return false;
+    }
+
+    let old_after = old.partition_point(|r| r.end <= old_end);
+    let new_after = new.partition_point(|r| r.end <= end);
+    let old_suffix = old[old_after..]
+        .iter()
+        .map(|r| (r.start.max(old_end) - old_end + end)..(r.end - old_end + end));
+    let new_suffix = new[new_after..].iter().map(|r| r.start.max(end)..r.end);
+    old_suffix.eq(new_suffix)
 }
 
 /// Appends to `found` the matches of `pattern` in `rope` inside each range of
@@ -439,6 +544,70 @@ fn scan_scope(
             rope,
             whole_word,
             range.start,
+            range.end,
+            limit,
+            found,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Appends to `found` the matches of `pattern` in `rope` inside the
+/// intersections of the normalized `scope` with `start..=end`, stopping once
+/// `found` holds `limit`. Whether it finished those ranges rather than
+/// stopping at the limit.
+#[allow(clippy::too_many_arguments)]
+fn scan_scope_in(
+    pattern: &mut Pattern,
+    rope: &Rope,
+    whole_word: bool,
+    scope: &[Range<usize>],
+    start: usize,
+    end: usize,
+    limit: usize,
+    found: &mut Vec<Range<usize>>,
+) -> bool {
+    let first = scope.partition_point(|r| r.end < start);
+    for range in &scope[first..] {
+        if range.start > end {
+            break;
+        }
+        if !scan(
+            pattern,
+            rope,
+            whole_word,
+            range.start.max(start),
+            range.end.min(end),
+            limit,
+            found,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Appends to `found` the matches of `pattern` in `rope` inside the normalized
+/// `scope` from `from` onward, stopping once `found` holds `limit`. Whether it
+/// finished every range rather than stopping at the limit.
+fn scan_scope_from(
+    pattern: &mut Pattern,
+    rope: &Rope,
+    whole_word: bool,
+    scope: &[Range<usize>],
+    from: usize,
+    limit: usize,
+    found: &mut Vec<Range<usize>>,
+) -> bool {
+    let first = scope.partition_point(|r| r.end < from);
+    for range in &scope[first..] {
+        if !scan(
+            pattern,
+            rope,
+            whole_word,
+            range.start.max(from),
             range.end,
             limit,
             found,
@@ -1192,6 +1361,156 @@ mod tests {
         }
     }
 
+    /// Same as [`edits_keep_the_matches_finding_again_finds`], with scopes
+    /// carried through `diagnostics::adjust` (single, disjoint, and touching
+    /// scopes, plus occasional scope replacement to exercise the fallback).
+    #[test]
+    fn edits_in_scopes_keep_the_matches_finding_again_finds() {
+        use crate::editor::diagnostics::{self, Mark};
+
+        let texts = [
+            "foo bar\nbaz foo\n\nfoo",
+            "café é\nééé é\n",
+            "aaa\naa a\n",
+            "",
+        ];
+        // (query, regex, whole word)
+        let cases: &[(&str, bool, bool)] = &[
+            ("foo", false, false),
+            ("a", false, false),
+            ("aa", false, true),
+            ("é", false, true),
+            ("^", true, false),
+            ("$", true, false),
+            (r"\w+$", true, false),
+            (r"\bfoo\b", true, false),
+            ("a*", true, false),
+            (r"\Afoo|foo\z", true, false),
+            // Can hold a line break: found again in the whole scope.
+            (r"a\s+a", true, false),
+            ("o\nb", false, false),
+        ];
+        let inserts = ["", "a", "foo", "\n", "a\nfoo\n", "é", "\n\n"];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let marks_of = |ranges: Vec<Range<usize>>| -> Vec<Mark<()>> {
+            ranges
+                .into_iter()
+                .map(|range| Mark { range, item: () })
+                .collect()
+        };
+        let ranges_of = |marks: &[Mark<()>]| -> Vec<Range<usize>> {
+            marks.iter().map(|m| m.range.clone()).collect()
+        };
+        let caret = Selections::single(Selection::caret(0));
+        for text in texts {
+            let buffer = Buffer::new(text);
+            let len = buffer.len();
+            let mid = buffer.clip(len / 2);
+            let q1 = buffer.clip(len / 3);
+            let q2 = buffer.clip((len * 2) / 3);
+            let initial_scopes = [
+                std::iter::once(buffer.clip(len / 4)..buffer.clip((len * 3) / 4)).collect(),
+                vec![0..q1, q2..len],
+                vec![0..mid, mid..len],
+            ];
+            for initial_scope in initial_scopes {
+                for &(query, regex, whole_word) in cases {
+                    for limit in [usize::MAX, 3] {
+                        let mut options = search(query);
+                        options.regex = regex;
+                        options.whole_word = whole_word;
+                        let mut buffer = Buffer::new(text);
+                        let mut marks = marks_of(initial_scope.clone());
+                        let mut compiled = Compiled::default();
+                        let scope = ranges_of(&marks);
+                        find_all(&buffer, &options, &mut compiled, Some(&scope), limit).unwrap();
+                        for _ in 0..30 {
+                            let changes = match random(10) {
+                                0 => buffer.undo().map(|(c, _)| c).unwrap_or_default(),
+                                1 => buffer.redo().map(|(c, _)| c).unwrap_or_default(),
+                                _ => {
+                                    let len = buffer.len();
+                                    let mut edits = Vec::new();
+                                    let mut floor = 0;
+                                    for _ in 0..1 + random(2) {
+                                        if floor > len {
+                                            break;
+                                        }
+                                        let start = buffer.clip(floor + random(len - floor + 1));
+                                        let end = buffer.clip(start + random(len - start + 1));
+                                        let insert = inserts[random(inserts.len())];
+                                        edits.push((start..end, insert.to_owned()));
+                                        floor = end + 1;
+                                    }
+                                    buffer.edit(edits, &caret, &caret, EditKind::Other)
+                                }
+                            };
+                            if random(12) == 0 {
+                                // Replace with a fresh scope to verify incompatible scope edits fall back.
+                                let len = buffer.len();
+                                let a = buffer.clip(random(len + 1));
+                                let b = buffer.clip(a + random(len - a + 1));
+                                marks = marks_of(std::iter::once(a..b).collect());
+                            } else {
+                                diagnostics::adjust(&mut marks, usize::MAX, &changes);
+                            }
+                            let scope = ranges_of(&marks);
+                            let kept =
+                                find_all(&buffer, &options, &mut compiled, Some(&scope), limit)
+                                    .unwrap()
+                                    .to_vec();
+                            let again = find_all(
+                                &buffer,
+                                &options,
+                                &mut Compiled::default(),
+                                Some(&scope),
+                                limit,
+                            )
+                            .unwrap()
+                            .to_vec();
+                            assert_eq!(
+                                kept,
+                                again,
+                                "{query:?} (limit {limit}, scope {scope:?}) in {:?}",
+                                buffer.text()
+                            );
+                            if compiled.complete() {
+                                let all = find_all(
+                                    &buffer,
+                                    &options,
+                                    &mut Compiled::default(),
+                                    Some(&scope),
+                                    usize::MAX,
+                                )
+                                .unwrap()
+                                .to_vec();
+                                assert_eq!(
+                                    kept,
+                                    all,
+                                    "complete claimed with missing matches for {query:?} (limit {limit}, scope {scope:?}) in {:?}",
+                                    buffer.text()
+                                );
+                            } else {
+                                assert_eq!(
+                                    kept.len(),
+                                    limit,
+                                    "incomplete below limit for {query:?} (limit {limit}, scope {scope:?}) in {:?}",
+                                    buffer.text()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// What finding costs in a 200 000 line text (ignored; it prints): the
     /// text built as one string and searched as before, against the rope
     /// searched where it lies; at first, and after typing a char in the
@@ -1273,6 +1592,33 @@ mod tests {
                     EditKind::Typing,
                 );
                 find_all(&buffer, &options, &mut compiled, None, MATCH_LIMIT)
+                    .unwrap()
+                    .len()
+            });
+            let mut scope = vec![crate::editor::diagnostics::Mark {
+                range: buffer.line_start(1)..buffer.len(),
+                item: (),
+            }];
+            let mut compiled = Compiled::default();
+            let initial: Vec<Range<usize>> = scope.iter().map(|m| m.range.clone()).collect();
+            find_all(
+                &buffer,
+                &options,
+                &mut compiled,
+                Some(&initial),
+                MATCH_LIMIT,
+            )
+            .unwrap();
+            time(&format!("{what}: rope scoped, type and find"), &mut || {
+                let changes = buffer.edit(
+                    vec![(middle..middle, "x".to_owned())],
+                    &caret,
+                    &caret,
+                    EditKind::Typing,
+                );
+                crate::editor::diagnostics::adjust(&mut scope, usize::MAX, &changes);
+                let ranges: Vec<Range<usize>> = scope.iter().map(|m| m.range.clone()).collect();
+                find_all(&buffer, &options, &mut compiled, Some(&ranges), MATCH_LIMIT)
                     .unwrap()
                     .len()
             });

@@ -398,8 +398,9 @@ length, and when the limit had cut the matches off and fewer are left, the searc
 (`search::Found::edited`). A search that can match a line break, a new query, and an edit of a text the matches were
 not found in just before search the whole text again. With `inSelection`, `search::find_all` scans only the
 normalized scope ranges so the 10 000-match limit applies inside the selection (and `replaceAll` rescans only that
-scope without the limit when the scoped search hit the cap); unscoped searches still cache whole-buffer matches and
-incrementally rescan changed lines for line-local queries.
+scope without the limit when the scoped search hit the cap); edits keep the same incremental line-local rescan path
+by cutting the changed lines to the carried scope (falling back to a full scan of the scope if its edges moved outside
+the edited lines).
 
 ### Diagnostics and decorations
 
