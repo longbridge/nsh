@@ -195,6 +195,17 @@ final class TextBox extends android.view.ViewGroup implements Node {
         return TextLayouts.geometry(layout);
     }
 
+    /** The layout {@link #layout} is drawn with ({@link TextLayouts#drawLayout}), and the one that is for. */
+    private Layout drawn, drawnFor;
+
+    private Layout drawn() {
+        if (drawnFor != layout) {
+            drawnFor = layout;
+            drawn = TextLayouts.drawLayout(layout);
+        }
+        return drawn;
+    }
+
     Layout layout() {
         return layout;
     }
@@ -461,7 +472,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 }
                 tp.getTextBounds(text, at, next, INK);
                 if (!INK.isEmpty()) {
-                    float x = layout.getPrimaryHorizontal(at);
+                    float x = drawn().getPrimaryHorizontal(at);
                     float y = baseline + tp.baselineShift;
                     left = Math.min(left, x + INK.left);
                     right = Math.max(right, x + INK.right);
@@ -543,7 +554,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     Math.max(shownHeight, layout.getLineTop(layout.getLineCount())) + em, null);
             int lines = canvas.save();
             if (cut) clipShown(canvas);
-            TextLayouts.drawCoverage(layout, canvas);
+            TextLayouts.drawCoverage(drawn(), canvas);
             canvas.restoreToCount(lines);
             canvas.translate(-contentX, -contentY);
             decor.drawClippedBackground(canvas);
@@ -715,9 +726,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 if (lineStart >= end) break;
                 int a = Math.max(start, lineStart), b = Math.min(end, lineEnd);
                 if (a >= b) continue;
-                float x1 = layout.getPrimaryHorizontal(a);
-                float x2 = b < layout.getLineEnd(line) ? layout.getPrimaryHorizontal(b) : layout.getLineRight(line);
-                if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = layout.getLineLeft(line);
+                float x1 = drawn().getPrimaryHorizontal(a);
+                float x2 = b < layout.getLineEnd(line) ? drawn().getPrimaryHorizontal(b) : drawn().getLineRight(line);
+                if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = drawn().getLineLeft(line);
                 float baseline = layout.getLineBaseline(line);
                 backgroundRect.set(Math.min(x1, x2), baseline - bg.ascentPx - bg.topPx, Math.max(x1, x2), baseline + bg.descentPx + bg.bottomPx);
                 float r = Math.min(bg.radiusPx, Math.min(backgroundRect.width(), backgroundRect.height()) / 2);
@@ -735,7 +746,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private void drawText(Canvas canvas) {
         int saved = canvas.save();
         if (cut) clipShown(canvas);
-        layout.draw(canvas);
+        drawn().draw(canvas);
         drawDecorations(canvas);
         canvas.restoreToCount(saved);
     }
@@ -781,9 +792,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 if (cut && layout.getLineTop(line) >= shownHeight) break;
                 int a = Math.max(start, lineStart), b = Math.min(end, lineEnd);
                 if (a >= b) continue;
-                float x1 = layout.getPrimaryHorizontal(a);
-                float x2 = b < layout.getLineEnd(line) ? layout.getPrimaryHorizontal(b) : layout.getLineRight(line);
-                if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = layout.getLineLeft(line);
+                float x1 = drawn().getPrimaryHorizontal(a);
+                float x2 = b < layout.getLineEnd(line) ? drawn().getPrimaryHorizontal(b) : drawn().getLineRight(line);
+                if (layout.getParagraphDirection(line) < 0 && b >= lineEnd) x2 = drawn().getLineLeft(line);
                 // A shifted run's lines go with its glyphs.
                 float baseline = layout.getLineBaseline(line) - d.shiftPx;
                 if (d.underline) {
@@ -901,7 +912,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                     int e = s + 1;
                     while (e < next && layout.isRtlCharAt(e) == rtl) e++;
                     // The segment's leading edge: where its direction's caret goes at its start.
-                    float origin = rtl == paragraphRtl ? layout.getPrimaryHorizontal(s) : layout.getSecondaryHorizontal(s);
+                    float origin = rtl == paragraphRtl ? drawn().getPrimaryHorizontal(s) : drawn().getSecondaryHorizontal(s);
                     float[] ink = segmentInk(tp, spanned.subSequence(s, e).toString(), top, bottom, rtl);
                     for (int i = 0; i < ink.length; i += 2) {
                         if (rtl) addInk(origin - ink[i + 1], origin - ink[i]);

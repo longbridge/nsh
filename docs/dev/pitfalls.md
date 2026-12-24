@@ -990,9 +990,12 @@ Things that were found the hard way. Read the section of the area you change bef
   for each track, so `VideoBox` releases it at the first; a view's `keepScreenOn` still set as its activity comes back to the front can
   stick to the window (`handleResumeActivity` hands the view root its own attributes back), so `VideoBox` clears it while the window is
   hidden; `WebView` JavaScript bridge calls arrive on a binder thread (post to the UI thread).
-- **Android, negative letter spacing**: Minikin adds half the spacing on both sides of each glyph and trims the halves at line edges,
-  so a line is wider than its sum of advances; `TextLayouts.Prepared.desired` adds the largest negative spacing back, or text laid
-  out at its natural width wraps (`tracking-tight`).
+- **Android, letter spacing at line edges**: Minikin puts half the letter spacing on each side of a glyph, so a line starts half a
+  spacing in and is as wide as its advances with all their spacing. From API 35 on, a `StaticLayout` over plain spans and `TextView`
+  start at the first glyph and leave out the spacing at the line's edges; one over a `PrecomputedText` still does not. NSH draws text
+  with letter spacing from `SameLines` there (`TextLayouts.drawLayout`), except justified text. Boxes are measured alike on every
+  level: `TextLayouts.Prepared.desired` adds the largest negative spacing back, or text laid out at its natural width wraps
+  (`tracking-tight`).
 
 - **Android, a hardware keyboard's keys** go to the input method first, then down the window's views
   (`dispatchKeyEvent`, the parents before the focused view): `NshView`, which holds the focus when no input does,

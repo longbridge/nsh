@@ -442,6 +442,8 @@ final class TextLayouts {
         final TextPaint paint;
         final Layout.Alignment alignment;
         final boolean justify;
+        /** Drawn with {@link SameLines} (see {@link TextLayouts#drawLayout}). */
+        final boolean drawnBySameLines;
         /** A paragraph is aligned to its end (`textAlign: "right"` on left to
          * right text): an {@code AlignmentSpan}, which {@link #alignment}
          * does not show. */
@@ -480,6 +482,11 @@ final class TextLayouts {
             this.paint = paint;
             this.alignment = alignment;
             this.justify = justify;
+            boolean spaced = false;
+            if (android.os.Build.VERSION.SDK_INT >= 35 && !justify && text instanceof PrecomputedText) {
+                for (FontSpan f : ((Spanned) text).getSpans(0, text.length(), FontSpan.class)) spaced |= f.spacingPx != 0;
+            }
+            this.drawnBySameLines = spaced;
             this.endAligned = endAligned;
             this.maxLines = maxLines;
             this.ellipsize = ellipsize;
@@ -760,6 +767,19 @@ final class TextLayouts {
         Spanned text = (Spanned) l.getText();
         Owner[] owner = text.getSpans(0, text.length(), Owner.class);
         return owner.length == 0 || owner[0].prepared == null ? l : owner[0].prepared.geometry(l);
+    }
+
+    /**
+     * The layout to draw a final layout {@code l} with, and to ask where what is drawn with its glyphs goes
+     * (backgrounds, underlines, attachments). From Android 15 on, a layout over plain spans puts a line's first glyph
+     * at the line's start; one over a {@code PrecomputedText} still puts half the letter spacing before it. Text with
+     * letter spacing is drawn from {@link SameLines} there. Justified text is not: that would lay it out again.
+     */
+    static Layout drawLayout(Layout l) {
+        if (l == null || android.os.Build.VERSION.SDK_INT < 35 || !(l.getText() instanceof PrecomputedText)) return l;
+        Spanned text = (Spanned) l.getText();
+        Owner[] owner = text.getSpans(0, text.length(), Owner.class);
+        return owner.length > 0 && owner[0].prepared != null && owner[0].prepared.drawnBySameLines ? geometry(l) : l;
     }
 
     static Object prepare(String text, int[] ints, float[] floats, String[] strings, int align,
@@ -1086,7 +1106,7 @@ final class TextLayouts {
      */
     static float[] attachments(Object layout, float density) {
         if (!(layout instanceof Layout)) return new float[0];
-        Layout l = (Layout) layout;
+        Layout l = drawLayout((Layout) layout);
         CharSequence text = l.getText();
         if (!(text instanceof Spanned)) return new float[0];
         Spanned spanned = (Spanned) text;
