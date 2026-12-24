@@ -29,7 +29,8 @@ permissions:
 
 concurrency:
   group: gpui-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Main's runs finish: with hours of queue, each would cancel the last.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 defaults:
   run:
@@ -122,15 +123,10 @@ jobs:
           rustup toolchain install stable --profile minimal -c clippy
           echo "$bin" >> "$GITHUB_PATH"
 
-      # huacnlee/cargo, and the dependencies' builds: main's runs save
-      # them, pull requests restore them.
+      # huacnlee/cargo; no cache, as few pull requests run this workflow
+      # (the action's `cache`).
       - name: Cargo
         uses: ./.github/actions/cargo
-        with:
-          cache: gpui
-          # The GPUI workspace's and the GPUI Kit example's, besides the
-          # main workspace's.
-          lockfiles: "**/Cargo.lock"
 
       # A workspace of its own: huacnlee/cargo builds the dependencies it
       # shares with the main workspace once (`shared-deps`). `--locked`: a
@@ -206,9 +202,6 @@ jobs:
 
       - name: Cargo
         uses: ./.github/actions/cargo
-        with:
-          cache: gpui
-          lockfiles: "**/Cargo.lock"
 
       - name: Run tests in GPUI windows off the screen
         run: |

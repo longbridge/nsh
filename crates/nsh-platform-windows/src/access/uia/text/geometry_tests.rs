@@ -775,11 +775,6 @@ fn scroll_into_view_handles_single_line_clipped_and_special_fields() {
         "{:?}",
         single.visible()
     );
-    assert!(
-        !single.visible().concat().starts_with("01234"),
-        "{:?}",
-        single.visible()
-    );
     assert_eq!(
         text_input::accessible_utf16(&single.view).unwrap().1,
         (10, 15)

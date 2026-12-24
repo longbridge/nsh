@@ -540,8 +540,8 @@ A `cubic-bezier()` whose `y` goes past 0..1 overshoots, as in CSS (`"cubic-bezie
 the transition on a spring's physics instead: its stiffness, its damping (the coefficient, not a ratio) and its mass
 (1 when left out), from rest. A spring times itself, lasting until it settles, so `transitionDuration` is not used;
 `"spring(620, 36)"` passes its target by about 4% and settles in about 380 ms. The class is `ease-spring-[620,36]`
-(`ease-spring-[620,36,1]` with the mass), and a popup's exit waits for its spring as for any transition. On macOS,
-Windows and Linux, a spring that interrupts another keeps its speed: a panel sent back halfway slows down and turns.
+(`ease-spring-[620,36,1]` with the mass), and a popup's exit waits for its spring as for any transition. A
+spring that interrupts another keeps its speed: a panel sent back halfway slows down and turns.
 
 ```tsx tabs
 <View class="transition-transform ease-spring-[620,36]" style={{ scale: open() ? 1 : 0.95 }} />

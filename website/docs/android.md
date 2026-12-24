@@ -522,8 +522,8 @@ meaning: links (`ACTION_VIEW`, which reach `onLink`), shares and the system's ot
 task opened again from Recents. Each intent is handed over once, so an activity recreated with it does not report it
 again. The handler runs on the UI thread, and `set_foreign_handler` panics elsewhere. There is one handler, so the
 app's crate owns it and passes presses on to the modules it uses; a later call replaces it. An app that embeds
-`NshView` passes its activity's intents to `NshView.handleNotificationIntent` in `onCreate` and `onNewIntent`, which
-hands these presses over too.
+`NshView` passes its activity's intents to `NshView.handleNotificationIntent` in `onCreate`, when `savedInstanceState`
+is `null`, and in `onNewIntent`, which hands these presses over too.
 
 ## Limits
 

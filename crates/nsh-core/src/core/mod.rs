@@ -14,6 +14,7 @@ mod follow;
 mod fonts;
 mod frames;
 mod helpers;
+mod hot_focus;
 mod input;
 mod layout;
 mod layout_cache;
@@ -43,6 +44,8 @@ mod shared_layout;
 mod slots;
 mod sticky;
 mod style;
+#[cfg(not(target_arch = "wasm32"))]
+mod temp_media;
 mod terminal_layout;
 #[cfg(test)]
 mod tests;
@@ -51,11 +54,16 @@ mod text_measure;
 mod touch;
 mod tree;
 mod ui_scale;
+#[cfg(not(target_arch = "wasm32"))]
+mod video_source;
 mod viewport;
 mod views;
 mod watch;
 mod web_evaluation;
 mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use video_source::VideoWritten;
+
 use self::{helpers::*, text_measure::*};
 
 /// The most network image checks [`Core`] remembers for its canvases; past
@@ -502,6 +510,9 @@ struct ScrollState {
     /// `issued` (moved by the `ScrollBy`s after it), until a report shows
     /// it applied: `reveal` starts from there.
     target: Option<(u32, (f32, f32))>,
+    /// Where the last `ScrollTo` lands, kept for a view that listens to
+    /// `onScrollEnd` ([`Core::scroll_landed`]).
+    landing: Option<Box<parent_viewport::Landing>>,
     /// The lists virtualized against this scroll view (`viewport="parent"`;
     /// empty for nearly every scroll view).
     dependents: Vec<Key>,
@@ -545,6 +556,7 @@ impl Default for ScrollState {
             step: (0.0, 0.0),
             issued: 0,
             target: None,
+            landing: None,
             dependents: Vec::new(),
             pending: Vec::new(),
             asked: None,
@@ -642,6 +654,10 @@ struct InputState {
     /// `watch_scroll`): its platform reports its scrolling as for a
     /// built-in bar ([`Core::sync_watched_inputs`]).
     watched: bool,
+    /// Its selection is reported to the core whether or not the app listens
+    /// (`hot_focus.rs`), and the last one it reported (UTF-16 units).
+    reports_selection: bool,
+    selection: Option<(u32, u32)>,
     /// How far the platform scrolled its text, while it has a built-in
     /// bar or a watch ([`Core::set_input_scroll`]).
     scroll: Option<InputScroll>,
@@ -1308,6 +1324,9 @@ impl Node {
         // A text that can be cut only hears the pointer.
         if self.overlay_watched & !overlay::watch::CUT != 0 || self.drag_source {
             events.set(EventKind::Touch, true);
+        }
+        if self.input.as_ref().is_some_and(|i| i.reports_selection) {
+            events.set(EventKind::SelectionChange, true);
         }
         // The core raises a drag's events itself (`drag.rs`).
         for e in drag::DRAG_EVENTS {
@@ -2386,6 +2405,12 @@ pub struct Core<M: TextEngine> {
     /// ([`crate::element::ElementRef::focus_back_origin`]): one per
     /// trigger, its latest opening.
     focus_origins: Vec<(NodeId, Option<(Key, NodeId)>)>,
+    /// The app takes hot updates: its inputs report their selections
+    /// (`hot_focus.rs`).
+    hot_updates: bool,
+    /// The input that had the focus as this turn's hot update started, until
+    /// the one made in its place takes it (`hot_focus.rs`).
+    hot_focus: Option<Box<hot_focus::HotFocus>>,
     /// The trigger a popup a pointer opened gave the focus back to, off
     /// macOS and iOS, until the focus is reported: the pointer's focus,
     /// however the popup closed (`focus_by_pointer`).
@@ -2669,11 +2694,16 @@ pub struct Core<M: TextEngine> {
     overlay_state: overlay::Overlays,
     /// Drag sources, drop destinations and the drag going on (`drag.rs`).
     drag: drag::DragState,
+    /// The files of the videos given a `blob:` URL or a `data:` URI.
+    #[cfg(not(target_arch = "wasm32"))]
+    videos: video_source::Videos,
 }
 
 impl<M: TextEngine + 'static> Core<M> {
     /// Creates a core whose root view (id [`ROOT_ID`]) fills `viewport`.
     pub fn new(text_engine: M, viewport: Size<Points>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        temp_media::sweep_at_start();
         let mut core = Self::with_engine(text_engine, viewport);
         core.geometry_engine = Some(core.text_engine.clone());
         // Components that run once measure text with it.
