@@ -1,6 +1,4 @@
 import { formatLlmsIndex } from './docs-taxonomy';
-import { builtEffects } from './effects';
-import { effectsIndex } from './effects-markdown';
 import { plainMarkdown } from './markdown-endpoint';
 import { pages } from './sections';
 import { SITE_DESCRIPTION, SITE_TITLE, SITE_URL } from './site';
@@ -10,7 +8,7 @@ const HEADER = `# ${SITE_TITLE}\n\n> ${SITE_DESCRIPTION}\n\nApps are written in 
 /** `llms.txt`: the table of contents grouped by section and sidebar taxonomy, linking each page's Markdown. */
 export async function buildLlmsIndex(): Promise<string> {
   const [en, zhCN] = await Promise.all([pages('en'), pages('zh-CN')]);
-  return [formatLlmsIndex(HEADER, SITE_URL, { en, 'zh-CN': zhCN }), effectsIndex(builtEffects())].filter(Boolean).join('\n');
+  return formatLlmsIndex(HEADER, SITE_URL, { en, 'zh-CN': zhCN });
 }
 
 /** `llms-full.txt`: every English page, in reading order, with compact `<details>` summaries. */
@@ -19,7 +17,5 @@ export async function buildLlmsFull(): Promise<string> {
   const body = all.map(
     (page) => `${plainMarkdown(page, { compactDetails: true })}\n\nSource: ${SITE_URL}${page.href}`,
   );
-  // Effects are listed, not printed: their sources are long and each is at its own address.
-  const effects = effectsIndex(builtEffects()).trim();
-  return `${HEADER}\n---\n\n${[...body, ...(effects ? [effects] : [])].join('\n\n---\n\n')}\n`;
+  return `${HEADER}\n---\n\n${body.join('\n\n---\n\n')}\n`;
 }

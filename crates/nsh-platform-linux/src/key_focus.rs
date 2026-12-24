@@ -1013,7 +1013,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+    use crate::gtk_test::{apply, flush, frame, run, show, surface, view, wait_until};
 
     /// A stop (2, it takes presses), a plain view (3) and a stop (4).
     fn views(surface: &Rc<Surface>) {
@@ -2144,17 +2144,8 @@ mod tests {
                     0,
                 )
             };
-            let flush = || {
-                let (sent, received) = std::sync::mpsc::channel();
-                surface.control(|control| {
-                    control.flush(move |done| {
-                        let _ = sent.send(done);
-                    });
-                });
-                assert!(wait_until(|| received.try_recv() == Ok(true)));
-            };
             down();
-            flush();
+            flush(&surface);
             assert_eq!(*nodes.lock().unwrap(), ["first"]);
             assert!(wait_until(|| {
                 if move_focus {
@@ -2166,7 +2157,7 @@ mod tests {
             // The same physical key goes down again without an intervening
             // release, just as GDK delivers an auto-repeat.
             let consumed = down();
-            flush();
+            flush(&surface);
             assert_eq!(
                 *nodes.lock().unwrap(),
                 ["first"],
@@ -2186,7 +2177,7 @@ mod tests {
             );
             assert!(!crate::keyboard::held_key(&surface, code));
             down();
-            flush();
+            flush(&surface);
             assert_eq!(
                 *nodes.lock().unwrap(),
                 ["first", if move_focus { "second" } else { "first" }]

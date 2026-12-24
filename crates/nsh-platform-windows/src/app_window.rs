@@ -2490,6 +2490,20 @@ pub(crate) mod tests {
         hwnd_of(surface, id).unwrap()
     }
 
+    /// Whether app window `id` has anything to draw again.
+    pub(crate) fn has_test_damage(surface: &Surface, id: NodeId) -> bool {
+        get(surface, id).unwrap().damage.has_pending()
+    }
+
+    /// Takes what changed in app window `id`, as its next frame does.
+    pub(crate) fn take_test_damage(
+        surface: &Surface,
+        id: NodeId,
+    ) -> Option<Vec<crate::view::WindowRect>> {
+        let window = get(surface, id).unwrap();
+        window.damage.take_for(&window.view)
+    }
+
     pub(crate) fn set_test_scale(surface: &Surface, id: NodeId, scale: f32) {
         get(surface, id).unwrap().scale.set(scale);
     }

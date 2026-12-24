@@ -937,6 +937,7 @@ fn a_window_resize_is_reported_after_its_layout() {
     };
     let engine =
         Engine::start_with(config, || ApproxTextEngine, RootResizeSink(tx), |_| {}).unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let next = || rx.recv_timeout(Duration::from_secs(5)).expect("a message");
     // The tools window (the one in the main window) and its view.
     let mut window: Option<NodeId> = None;

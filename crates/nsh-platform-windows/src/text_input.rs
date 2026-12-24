@@ -2287,6 +2287,62 @@ pub(crate) fn with_accessible_layout<R>(
     ))
 }
 
+/// Scrolls a plain input's native layout for UI Automation. Returns `true`
+/// from `scroll` when the scroll position actually changed so the view
+/// redraws and reports the new scroll offset and caret position.
+/// Secure fields and editor keyboard sinks are left untouched.
+pub(crate) fn scroll_accessible(
+    view: &NshView,
+    scroll: impl FnOnce(&Editor, Bounds<Points>, (i32, i32), f32, bool) -> bool,
+) {
+    let Some(input) = input_of(view) else {
+        return;
+    };
+    let multiline = {
+        let Ok(config) = input.config.try_borrow() else {
+            return;
+        };
+        if config.secure {
+            return;
+        }
+        config.multiline
+    };
+    {
+        let Some(state) = view.try_state() else {
+            return;
+        };
+        if crate::access::is_editor_sink(&state) {
+            return;
+        }
+    }
+    let moved = {
+        let Ok(editor) = input.editor.try_borrow() else {
+            return;
+        };
+        let Some(editor) = editor.as_ref() else {
+            return;
+        };
+        let content = content_rect(view, &input);
+        scroll(
+            editor,
+            content,
+            input.origin.get(),
+            input.scale.get(),
+            multiline,
+        )
+    };
+    if moved {
+        input.with_editor(Editor::mark_visual_dirty);
+        view.changed();
+        input.report_scroll();
+        if input.focused.get()
+            && let Some(surface) = surface_of(view)
+        {
+            report_caret(&surface, view, &input);
+        }
+    }
+}
+
 /// Cached UTF-16 text and clamped selection for UI Automation's Text and
 /// Value patterns (`crate::access::uia`), avoiding a full document clone
 /// and UTF-8 → UTF-16 re-encode on every `ITextRangeProvider` call.
