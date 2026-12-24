@@ -1427,8 +1427,11 @@ function alikeNumbers(prop, a, b) {
     }
   }
   const NUMBER = /-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/g;
-  // An opaque color is written without its alpha.
-  const [x, y] = [a, b].map((v) => v.replace(/rgb\(([^)]*)\)/g, "rgba($1, 1)"));
+  // Colors by their premultiplied parts, as they are interpolated; an opaque one is written without its alpha.
+  const [x, y] = [a, b].map((v) => v.replace(/rgba?\(([^)]*)\)/g, (_, parts) => {
+    const [red, green, blue, alpha = 1] = parts.split(",").map(Number);
+    return `rgba(${red * alpha}, ${green * alpha}, ${blue * alpha}, ${alpha * 255})`;
+  }));
   if (x.replace(NUMBER, "#") !== y.replace(NUMBER, "#")) return null;
   return [x, y].map((v) => (v.match(NUMBER) ?? []).map(Number));
 }
@@ -3907,6 +3910,7 @@ class Player {
 
   apply(batch) {
     this.batchCount += 1;
+    if (this.springing && this.springing > document.timeline.currentTime) this.noteSprings(batch);
     this.measureBatchBaselines(batch);
     // The inputs whose value from JS the batch dropped as stale: a
     // selection JS set with it in the batch is stale too (its offsets are
@@ -4676,9 +4680,9 @@ class Player {
       if (t && t !== "none") void getComputedStyle(el).opacity;
     }
     el._styledIn = this.batchCount;
-    if (el._springing) this.noteSprings(el);
+    // A view's first style does not transition.
+    if (el._class) this.springs(el, name);
     swapClass(el, "_class", name);
-    if (el._springing || springOf(name)) this.springs(el);
     this.updateAsleep(el);
     if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
@@ -4889,9 +4893,8 @@ class Player {
     // What its attachments copy as (`copyText`): `[offset, text, run,
     // before]`, by where the copy puts them among the runs.
     el._copyTexts = copies?.length ? copies : null;
-    if (el._springing && (color ?? null) !== el._textColor) this.noteSprings(el);
+    if (el._textColor && color && color !== el._textColor) this.springs(el, el._class);
     setTextColor(el, color ?? null);
-    if (el._springing) this.springs(el);
     if (!this.updateRuns(el, cx, cy, runs, styles, backgrounds, links)) this.replaceRuns(el, cx, cy, runs, styles, backgrounds, links);
     el.classList.toggle("nsh-selectable", !!selectable);
     el.classList.toggle("nsh-autoselect", selectable == null);
@@ -5878,7 +5881,8 @@ class Player {
     const old = running?._motion;
     if (!old?.t.spring || !t.spring || t.delay > 0) return null;
     const at = running.currentTime - old.t.delay;
-    if (!(at > 0 && at < old.t.duration)) return null;
+    // At its start (no frame since) it moves only at the speeds it took over.
+    if (!(old.speeds ? at >= 0 : at > 0) || at >= old.t.duration) return null;
     const { pRate, carryRate } = springAt(old.t.spring, at);
     return old.from.map((v, i) => (v === old.to[i] ? 0 : (old.to[i] - v) * pRate + (old.speeds?.[i] ?? 0) * carryRate));
   }
@@ -5896,60 +5900,77 @@ class Player {
     return frames;
   }
 
-  /** Before the style of `el` changes: notes the spring transitions it is
-   * on, for `goOnSpringing` to go on at their speeds. */
-  noteSprings(el) {
-    const now = document.timeline?.currentTime;
-    // Only what could still run is looked at: that has the browser style the page.
-    if (el._springing > now && !this.sprung?.has(el)) {
+  /** Before `batch` changes them: notes the spring transitions its views are
+   * on, for `goOnSpringing` to go on at their speeds. All at once, as
+   * listing them has the browser style what changed since. */
+  noteSprings(batch) {
+    const now = document.timeline.currentTime;
+    for (const [op, id] of batch) {
+      const el = op === "s" || op === "t" ? this.views.get(id) : null;
+      if (!(el?._springing > now) || this.sprung?.has(el)) continue;
       const on = springOf(el._class);
       const running = new Map();
       for (const part of on ? [el, el._border, el._inset] : []) {
         for (const a of part?.getAnimations() ?? []) {
           const at = a.currentTime - on.delay;
-          if (!a.transitionProperty || !(at > 0)) continue;
+          if (!a.transitionProperty || !(a._speed ? at >= 0 : at > 0)) continue;
+          const { p, carry, pRate, carryRate } = springAt(on.spring, at);
+          const speed = a._speed ?? 0;
           const [from, to] = a.effect.getKeyframes().map((k) => k[cssProp(a.transitionProperty)]);
-          const { pRate, carryRate } = springAt(on.spring, at);
-          running.set(a, { part, prop: a.transitionProperty, from, to, rate: pRate + (a._speed ?? 0) * carryRate });
+          running.set(a, {
+            part, prop: a.transitionProperty, from, to,
+            at: p + speed * carry, rate: pRate + speed * carryRate,
+            line: a._line ?? { a: from, b: to, from: 0, to: 1 },
+          });
         }
       }
       if (running.size) (this.sprung ??= new Map()).set(el, running);
     }
   }
 
-  /** `el` has its new style: a spring it transitions on may run from now. */
-  springs(el) {
-    const on = springOf(el._class);
+  /** `el` changes under class `name`: a spring it then transitions on may
+   * run from now. */
+  springs(el, name) {
+    const on = springOf(name);
     el._springing = on && document.timeline ? document.timeline.currentTime + on.delay + on.ms : 0;
+    // Until when any view's may.
+    this.springing = Math.max(this.springing ?? 0, el._springing);
   }
 
   /** The batch is applied: a spring transition that replaced one on its way
    * goes on at the speed that one had. CSS has a transition follow one
-   * curve, so its numbers go on by how fast they moved along their new way
-   * together: all of it when a change is taken back. */
+   * curve, so the speed is one number too: along the line between two
+   * values while a change goes back and forth between them, whatever they
+   * are; to a third value, how fast its numbers moved along their new way
+   * together, or none for values of another kind. */
   goOnSpringing() {
     const changes = [];
     for (const [el, running] of this.sprung) {
       const on = springOf(el._class);
       if (!on || !el.isConnected) continue;
-      for (const [old, { part, prop, from, to, rate }] of running) {
+      for (const [old, { part, prop, from, to, at, rate, line }] of running) {
         const a = part.getAnimations().find((a) => a.transitionProperty === prop);
         // Still on its way to the same value, or at once.
         if (!a || a === old) continue;
         const [start, end] = a.effect.getKeyframes().map((k) => k[cssProp(prop)]);
-        const was = alikeNumbers(prop, from, to);
-        const is = alikeNumbers(prop, start, end);
         let along = 0;
         let way = 0;
-        // After a delay they have stood still.
-        if (!on.delay && was && is && was[0].length === is[0].length) {
-          for (const [i, v] of is[0].entries()) {
+        if (end === line.a || end === line.b) {
+          const reach = line.to - line.from;
+          a._line = { ...line, from: line.from + reach * at, to: end === line.a ? 0 : 1 };
+          along = reach * rate;
+          way = a._line.to - a._line.from;
+        } else {
+          const was = alikeNumbers(prop, from, to);
+          const is = alikeNumbers(prop, start, end);
+          for (const [i, v] of was && is && was[0].length === is[0].length ? is[0].entries() : []) {
             const d = is[1][i] - v;
             along += d * (was[1][i] - was[0][i]) * rate;
             way += d * d;
           }
         }
-        changes.push([a, on, way ? along / way : 0]);
+        // After a delay it has stood still.
+        changes.push([a, on, way && !on.delay ? along / way : 0]);
       }
     }
     this.sprung = null;

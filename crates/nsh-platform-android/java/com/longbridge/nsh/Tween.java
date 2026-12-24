@@ -84,7 +84,8 @@ class Tween {
     /** A frame of the animator, {@code fraction} of its duration in. */
     public float getInterpolation(float fraction) {
         if (spring == null) return progress = curve.at(fraction);
-        float now = fraction >= 1 ? spring.duration : started ? start + Math.max(fraction, 0) * spring.duration : 0;
+        // Until the first frame, one that took over is still where it did.
+        float now = fraction >= 1 ? spring.duration : speeds != null && !started ? 0 : start + Math.max(fraction, 0) * spring.duration;
         started = true;
         if (now > elapsed) {
             step = now - elapsed;

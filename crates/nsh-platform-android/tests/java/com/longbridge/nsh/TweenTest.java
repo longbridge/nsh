@@ -85,6 +85,8 @@ public final class TweenTest {
         colors(springs[0]);
         channels(springs[0]);
         twiceBeforeAFrame(springs[0]);
+        atOnce();
+        firstFrameAfterADelay(springs[0]);
         System.out.println("TweenTest: PASS");
     }
 
@@ -224,6 +226,21 @@ public final class TweenTest {
             film.run(4);
         }
         check("replaced twice " + once.values + " " + twice.values, Math.abs(once.values.get(11) - twice.values.get(11)) < 0.5f);
+    }
+
+    /** A spring given no time is there at once. */
+    private static void atOnce() {
+        for (Spring spring : new Spring[] {Spring.fitted(0.7f, 0), Spring.physical(0, 0, 0, 0)}) {
+            Tween tween = new Tween(null, spring, new float[] {5}, new float[] {80}, null, null);
+            check("no time: at " + tween.getInterpolation(1), tween.getInterpolation(1) == 1 && tween.value(0) == 80);
+        }
+    }
+
+    /** `ValueAnimator` asks for no start before a delay: the first frame after it is some way in already. */
+    private static void firstFrameAfterADelay(Springs springs) {
+        Tween tween = new Tween(null, springs.make(), new float[] {0}, new float[] {300}, null, null);
+        tween.getInterpolation(0.05f);
+        check("the first frame after a delay is at " + tween.value(0), tween.value(0) > 5);
     }
 
     private static void check(String what, boolean ok) {

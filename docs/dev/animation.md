@@ -179,12 +179,14 @@
   the last frame at the speed it had there (`Mix` interpolates the numbers of a change in a fixed order, and notes
   their speeds when it is replaced), so a target set again changes nothing and one set back turns smoothly. A curve,
   or a spring with a delay, starts from rest. `transition/motion_tests.rs` films such motions and checks them frame by
-  frame. Android does the same in `Tween.java` (`takeOver`; `TweenTest`), which holds the numbers of a layout move or a
-  style transition for its `ValueAnimator`. The web's player goes on from the spring's damping ratio and frequency that
-  `encode.rs` sends: a layout move gets keyframes of its own per number (`springFrames`), a CSS transition, which
-  follows one curve, an easing with the speed its numbers have along their new way (`goOnSpringing`), which is exact
-  when a change is taken back (`web/spring-browser.test.mjs`). iOS's style transitions but for a text's color start
-  from rest.
+  frame. Layout moves, style transitions and a text's color do so on Android and the web too, not a view removed
+  while it appears. Android's `Tween.java` (`takeOver`; `TweenTest`) holds the numbers of a move or a transition for its
+  `ValueAnimator`. The web's player goes on from the spring's damping ratio and frequency that `encode.rs` sends: a
+  layout move gets keyframes with a speed per number (`springFrames`), a CSS transition, which follows one curve, an
+  easing with one speed (`goOnSpringing`). That is exact while a change goes back and forth between two values; sent
+  to a third one, its numbers go on at the speed they have along their new way together, or from rest when the values
+  are of different kinds (a shadow and `none`). `web/spring-browser.test.mjs` checks both. iOS's style transitions but
+  for a text's color start from rest.
 - **Mobile backends**: style transitions are the platform's (Core Animation on iOS, `ValueAnimator`s in
   `Mounter.java` on Android), and a view's first style does not transition (the desktops' `transition::restyle` skips it,
   iOS waits for a view it has styled before, Android for one with a style to transition from). A text's color follows the same rules as on the desktops and is drawn the same way,

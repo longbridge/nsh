@@ -63,7 +63,8 @@ final class Spring {
 
     /** How far along the way it is; {@code rest}: it goes on from what moved before it, whose speeds are apart. */
     float progress(boolean rest) {
-        return (float) (rest ? progress : progress + leaves * carry);
+        // At its end the speed it left with has come to nothing; one given no time left at none that is a number.
+        return (float) (rest || carry == 0 ? progress : progress + leaves * carry);
     }
 
     /** How far (in ms, times the speed) a number that started at a unit of speed has been carried. */

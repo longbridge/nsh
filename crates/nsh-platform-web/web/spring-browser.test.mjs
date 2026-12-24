@@ -133,6 +133,10 @@ test('a curve, and a spring with a delay, start from rest', { skip: !chromium },
 for (const [what, a, b, read, end] of [
   ['transform', ['', 'translateX(0px)'], ['', 'translateX(300px)'], 'el.getBoundingClientRect().left', 0],
   ['opacity', ['opacity:1;', ''], ['opacity:0;', ''], '+getComputedStyle(el).opacity * 100', 100],
+  ['fill from nothing', ['background-color:transparent;', ''], ['background-color:rgb(255,255,255);', ''],
+    '+(getComputedStyle(el).backgroundColor.match(/[\\d.]+/g)[3] ?? 1) * 100', 0],
+  ['turn from nothing', ['', ''], ['', 'rotate(170deg)'],
+    '(() => { const m = new DOMMatrix(getComputedStyle(el).transform); return Math.atan2(m.b, m.a) * 180 / Math.PI; })()', 0],
   ['background', ['background-color:rgb(0,0,0);', ''], ['background-color:rgb(250,250,250);', ''],
     '+getComputedStyle(el).backgroundColor.match(/[\\d.]+/)[0]', 0],
 ]) {
@@ -147,3 +151,44 @@ for (const [what, a, b, read, end] of [
     turns(frames, 5, end, what);
   });
 }
+
+test('a style transition sent there, back and there again moves as a frame does', { skip: !chromium }, async () => {
+  const [frame, style] = await film(`${FRAME}
+    p.apply([['c', 3, 'view'], ['i', 1, 3, null], ['f', 3, 0, 100, 100, 50],
+      ['css', 'ca', css('')], ['css', 'cb', css('')], ['s', 3, 'ca', null, null, '']]);
+    void getComputedStyle(p.view(3)).opacity;
+    const go = (x, name, transform) => { move(x, 0, 100); p.apply([['s', 3, name, null, null, transform]]); };
+    const frames = [[], []];
+    const both = (n, first) => {
+      const styles = [];
+      run(n, () => { styles.push(p.view(3).getBoundingClientRect().left); return el.getBoundingClientRect().left; }, frames[0], first);
+      frames[1].push(...styles);
+    };
+    go(300, 'cb', 'translateX(300px)');
+    both(6, 0);
+    go(0, 'ca', '');
+    both(5, 1);
+    go(300, 'cb', 'translateX(300px)');
+    both(40, 1);
+    return frames;`);
+  for (const [i, x] of frame.entries()) assert.ok(Math.abs(x - style[i]) < 1, `frame ${i}: ${x} and ${style[i]}`);
+});
+
+test('sent back twice before a frame it keeps its speed', { skip: !chromium }, async () => {
+  const frames = await film(`${FRAME}
+    p.apply([['css', 'ca', css('')], ['css', 'cb', css('')], ['s', 2, 'ca', null, null, 'translateY(0px)']]);
+    void getComputedStyle(el).opacity;
+    const go = (x, name, y) => { move(x, 0, 100); p.apply([['s', 2, name, null, null, 'translateY(' + y + 'px)']]); };
+    const both = () => el.getBoundingClientRect().left + el.getBoundingClientRect().top;
+    return interrupted(both, () => go(300, 'cb', 300), () => { go(200, 'ca', 200); go(0, 'cb', 0); });`);
+  turns(frames, 5, 0, 'twice');
+});
+
+test('a text that comes with a spring transition shows its color at once', { skip: !chromium }, async () => {
+  const [shown] = await film(`
+    p.root.style.color = 'rgb(0, 0, 0)';
+    p.apply([['c', 2, 'text'], ['i', 1, 2, null], ['f', 2, 0, 0, 100, 50], ['css', 'ca', css('')], ['s', 2, 'ca', null, null, null],
+      ['t', 2, 0, 0, null, null, [], [], null, null, 'rgb(255, 255, 255)', [], [], null, null]]);
+    return [getComputedStyle(p.view(2)).color + document.getAnimations().length];`);
+  assert.equal(shown, 'rgb(255, 255, 255)0');
+});

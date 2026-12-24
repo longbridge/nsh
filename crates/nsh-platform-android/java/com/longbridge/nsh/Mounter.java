@@ -1660,8 +1660,9 @@ final class Mounter {
             a.addUpdateListener(x2 -> {
                 f.left = Math.round(tween.value(0));
                 f.top = Math.round(tween.value(1));
-                f.right = Math.round(tween.value(2));
-                f.bottom = Math.round(tween.value(3));
+                // Its speed can carry a side past the other.
+                f.right = Math.max(f.left, Math.round(tween.value(2)));
+                f.bottom = Math.max(f.top, Math.round(tween.value(3)));
                 Box.place(v);
             });
             if (running != null) running.cancel();
@@ -1850,7 +1851,7 @@ final class Mounter {
         final float[] clipPath;
         final int clipKind;
 
-        /** {@code running}: the transition {@code v} is on, whose numbers are what shows; else those of {@code d}. */
+        /** {@code running}: the transition {@code v} is on, which goes on from its numbers; else those of {@code d}. */
         Snapshot(View v, Decor decor, Dynamic d, Tween running) {
             clipPath = decor != null && decor.clipPath != null ? decor.clipPath.clone() : null;
             clipKind = decor != null ? decor.clipKind : 0;
