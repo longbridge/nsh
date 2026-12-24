@@ -2896,7 +2896,9 @@ const Storage: {
 
 The Rust functions are synchronous, as the entries are in memory: call them where components run (their bodies, handlers and tasks).
 
-Each app has a storage of its own, up to 5 MB of keys and values. Calls run in the order the app makes them, so a `getItem` after a `setItem` sees the new value without waiting for the write. Reads come from memory; writes reach the disk in the background, a few at a time.
+Each app has a storage of its own, up to 5 MB of keys and values. Calls run in the order the app makes them, so a `getItem` after a `setItem` sees the new value without waiting for the write. Reads come from memory; writes go to the disk in the background, a few at a time.
+
+In TSX, the promise of `setItem`, `removeItem` and `clear` resolves once the change is on the disk, so what you awaited is still there after a crash. It rejects when the disk cannot be written (it is full, or the directory is read-only), with the I/O error's `code` (`"ENOSPC"`, `"EACCES"`): the change then stays in memory for as long as the app runs, and the next change tries to write both. Each `await` waits for the disk, usually a few milliseconds: to save many keys, start the calls together and wait for them all with `Promise.all`, which writes them at once. The Rust functions return before the write, and an error writing the disk is logged.
 
 | Platform | Where the data is kept |
 |---|---|
@@ -2909,7 +2911,7 @@ Each app has a storage of its own, up to 5 MB of keys and values. Calls run in t
 
 Next to `storage.json`, a `storage.log` holds the changes made since the file was last written: a change is appended there, so changing one key never rewrites the others, and the file is rewritten when the log grows past it and when the app quits. Back up or move both together.
 
-A `storage.json` that is damaged is kept as `storage.json.corrupt` next to it (its log as `storage.log.corrupt`), and the app starts with an empty storage; one that cannot be read leaves the app's changes in memory, so the file is never replaced.
+A `storage.json` that is damaged is kept as `storage.json.corrupt` next to it (its log as `storage.log.corrupt`), and the app starts with an empty storage; one that cannot be read leaves the app's changes in memory, so the file is never replaced, and their promises reject.
 
 On the web, the app's other tabs share its storage: what one of them sets, removes or clears, the others read from then on, and hear as [`change`](#storageon). Windows of a desktop app share it the same way. A value the browser refuses to keep (its own quota, or site data the user blocked) is refused as one past 5 MB is.
 
@@ -2937,7 +2939,7 @@ let theme = Storage::get_item("theme").unwrap_or_else(|| "system".into());
 setItem(key: string, value: string): Promise<void>;
 ```
 
-Sets `key` to `value`, replacing what it held. Rejects with an `Error` whose `code` is `"ERR_NSH_QUOTA_EXCEEDED"` when the storage would grow past 5 MB, or when the browser refuses to keep the value on the web; the value is not kept then. Rust: `Storage::set_item(key, value)`, which returns `Err(StorageFull)` then. Values are strings: keep structured data as JSON (`serde_json::to_string` in Rust, `JSON.stringify` in TSX) and read it back (`serde_json::from_str`, `JSON.parse`).
+Sets `key` to `value`, replacing what it held. Rejects with an `Error` whose `code` is `"ERR_NSH_QUOTA_EXCEEDED"` when the storage would grow past 5 MB, or when the browser refuses to keep the value on the web; the value is not kept then. Rust: `Storage::set_item(key, value)`, which returns `Err(StorageFull)` then. In TSX it also rejects when [the disk cannot be written](#storage), with the I/O error's `code`. Values are strings: keep structured data as JSON (`serde_json::to_string` in Rust, `JSON.stringify` in TSX) and read it back (`serde_json::from_str`, `JSON.parse`).
 
 ```tsx tabs
 Storage.setItem("draft", JSON.stringify({ title: title(), body: body() }));
