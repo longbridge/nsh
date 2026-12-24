@@ -710,6 +710,8 @@ fn focus_view(
                     item.focus(direction);
                 }
             }
+        } else if activation != Activation::Defer {
+            crate::access::keyboard_focus_kept(surface, view);
         }
         return;
     }

@@ -2100,14 +2100,32 @@ fn indicator_thumb(
 /// The distance between lines of several lines in `style`, as the core
 /// measures the field ([`crate::text::DWriteTextEngine`]): its line height,
 /// else its font's natural one.
-fn line_pitch(style: &nsh_core::ResolvedTextStyle) -> f32 {
-    thread_local! {
-        static ENGINE: crate::text::DWriteTextEngine = crate::text::DWriteTextEngine::default();
-    }
+pub(crate) fn line_pitch(style: &nsh_core::ResolvedTextStyle) -> f32 {
     if style.line_height.0 > 0.0 {
         return style.line_height.0;
     }
-    ENGINE.with(|e| e.natural_line_height(style))
+    LINE_ENGINE.with_borrow_mut(|engine| {
+        engine
+            .get_or_insert_with(Default::default)
+            .natural_line_height(style)
+    })
+}
+
+thread_local! {
+    /// The engine [`line_pitch`] measures fonts with, kept from its first use.
+    static LINE_ENGINE: RefCell<Option<crate::text::DWriteTextEngine>> =
+        const { RefCell::new(None) };
+}
+
+/// Drops the engine, with its DirectWrite fonts, this UI thread measures
+/// lines with.
+pub(crate) fn clear_thread_cache() {
+    let _ = LINE_ENGINE.try_with(|engine| engine.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn is_cached() -> bool {
+    LINE_ENGINE.with_borrow(Option::is_some)
 }
 
 fn scroll_flags(config: &InputConfig) -> u32 {
@@ -2647,6 +2665,7 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
     if old.as_ref() == view {
         if let Some(view) = view {
             crate::native::take_keyboard(surface, crate::app_window::window_of(surface, view));
+            crate::access::keyboard_focus_kept(surface, view);
         }
         return;
     }
@@ -8105,6 +8124,12 @@ mod tests {
 
     #[test]
     fn richedit_body_and_typed_text_follow_input_locale() {
+        if run_in_own_process(
+            "NSH_INPUT_LOCALE_UNDO_ALONE",
+            "text_input::tests::richedit_body_and_typed_text_follow_input_locale",
+        ) {
+            return;
+        }
         use windows::Win32::UI::Controls::RichEdit::{
             CHARFORMAT2W, EM_GETCHARFORMAT, SCF_DEFAULT, SCF_SELECTION,
         };
@@ -8771,6 +8796,12 @@ mod tests {
 
     #[test]
     fn non_empty_field_select_all_and_drag_keep_trailing_mark_out() {
+        if run_in_own_process(
+            "NSH_SELECT_ALL_UNDO_ALONE",
+            "text_input::tests::non_empty_field_select_all_and_drag_keep_trailing_mark_out",
+        ) {
+            return;
+        }
         let key_event = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
             vk,
             down: true,
@@ -9655,6 +9686,12 @@ mod tests {
     /// composition, and password inputs copy and cut nothing.
     #[test]
     fn copy_cut_and_ctrl_shift_c_are_safe_without_richedit_ole() {
+        if run_in_own_process(
+            "NSH_COPY_CUT_UNDO_ALONE",
+            "text_input::tests::copy_cut_and_ctrl_shift_c_are_safe_without_richedit_ole",
+        ) {
+            return;
+        }
         use nsh_core::desktop::MenuRole;
 
         use crate::chrome::LocalItem;
