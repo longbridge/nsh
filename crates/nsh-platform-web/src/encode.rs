@@ -17,7 +17,7 @@ use nsh_core::{
     MountItem, NativeProps, ObjectPosition, Points, ResizeMode, ScreenAnimation, ScrollBehavior,
     Transform, TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
     canvas::FillRule,
-    element::PropEnum,
+    element::{PropEnum, Spring},
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
     shader::ShaderLayer,
 };
@@ -828,6 +828,10 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
             t.delay,
         );
         let _ = write!(css, "transition-property:{};{timing}", props.join(","));
+        // The browser drops a comment; the player reads it from the rule it was sent (`springOf`).
+        if let Some([zeta, omega]) = t.spring.and_then(oscillator) {
+            let _ = write!(css, "/*spring {zeta} {omega} {} {}*/", t.run_ms(), t.delay);
+        }
         // The overlay draws the border.
         let mut border = Vec::new();
         if p.has(TransitionProps::COLORS) {
@@ -1365,6 +1369,16 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
     match t {
         None => "null".to_owned(),
         Some(t) => {
+            // What the player goes on from when it interrupts one
+            // (`nsh.js` `op_f`).
+            let spring = match t.curve {
+                LayoutCurve::Spring(spring) => oscillator(spring),
+                LayoutCurve::FittedSpring { damping_ratio } if t.duration_ms > 0.0 => {
+                    let (zeta, w) = fitted_spring(damping_ratio);
+                    Some([zeta, w / t.duration_ms])
+                }
+                _ => None,
+            };
             // UIKit's curves, which CSS's keywords are.
             let easing = match t.curve {
                 LayoutCurve::Linear => "linear".to_owned(),
@@ -1386,11 +1400,12 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
                 }),
             };
             format!(
-                "{{\"duration\":{},\"delay\":{},\"easing\":{},\"property\":{}}}",
+                "{{\"duration\":{},\"delay\":{},\"easing\":{},\"property\":{},\"spring\":{}}}",
                 t.run_ms(),
                 t.delay_ms,
                 json_str(&easing),
-                json_str(&kebab(&format!("{:?}", t.property)))
+                json_str(&kebab(&format!("{:?}", t.property))),
+                spring.map_or("null".to_owned(), |[zeta, omega]| format!("[{zeta},{omega}]"))
             )
         }
     }
@@ -1407,18 +1422,37 @@ fn spring(damping: f32, x: f32) -> f32 {
     if x >= 1.0 {
         return 1.0;
     }
-    // The envelope falls to 1/1000 by the end.
+    let (zeta, w) = fitted_spring(damping);
+    if zeta == 1.0 {
+        return 1.0 - (1.0 + w * x) * (-w * x).exp();
+    }
+    let wd = w * (1.0 - zeta * zeta).sqrt();
+    let envelope = (-zeta * w * x).exp();
+    1.0 - envelope * ((wd * x).cos() + zeta * w / wd * (wd * x).sin())
+}
+
+/// [`spring`]'s damping ratio and natural angular frequency (radians per
+/// duration), so that its envelope falls to 1/1000 by the end.
+fn fitted_spring(damping: f32) -> (f32, f32) {
     const SETTLE: f32 = 6.907_755; // ln(1000)
     let zeta = damping.clamp(0.05, 1.0);
     if zeta > 0.999 {
         // Critically damped: (1 + w x) e^(-w x) reaches 1/1000 at w = 9.23.
-        let w = 9.233;
-        return 1.0 - (1.0 + w * x) * (-w * x).exp();
+        (1.0, 9.233)
+    } else {
+        (zeta, SETTLE / zeta)
     }
-    let w = SETTLE / zeta;
-    let wd = w * (1.0 - zeta * zeta).sqrt();
-    let envelope = (-zeta * w * x).exp();
-    1.0 - envelope * ((wd * x).cos() + zeta * w / wd * (wd * x).sin())
+}
+
+/// A physical spring's damping ratio and natural angular frequency (radians
+/// per ms); `None` for one that never settles.
+fn oscillator(spring: Spring) -> Option<[f32; 2]> {
+    (spring.settle_ms() > 0.0).then(|| {
+        [
+            spring.damping / (2.0 * (spring.stiffness * spring.mass).sqrt()),
+            (spring.stiffness / spring.mass).sqrt() / 1000.0,
+        ]
+    })
 }
 
 /// Samples of the spring as a CSS `linear()` easing (piecewise linear,
@@ -2574,6 +2608,31 @@ mod tests {
     use nsh_core::desktop::{DesktopCommand, WindowAttributes, WindowRequest};
 
     use super::*;
+
+    /// The player goes on at a spring's speed from these numbers
+    /// (`nsh.js` `springAt`), so they must give the curve it is sent.
+    #[test]
+    fn a_spring_says_its_damping_ratio_and_frequency() {
+        let physical = Spring::from_stiffness(400.0).damping_ratio(0.5);
+        let layout = |curve| transition_json(&Some(LayoutTransition::new(curve, 300.0)));
+        assert!(layout(LayoutCurve::Spring(physical)).ends_with(",\"spring\":[0.5,0.02]}"));
+        assert!(layout(LayoutCurve::EaseIn).ends_with(",\"spring\":null}"));
+        let fitted = layout(LayoutCurve::FittedSpring { damping_ratio: 1.0 });
+        let omega = 9.233 / 300.0;
+        assert!(fitted.ends_with(&format!(",\"spring\":[1,{omega}]}}")));
+
+        let mut style = ViewStyle {
+            transition: Some(Transition {
+                spring: Some(physical),
+                ..Transition::default()
+            }),
+            ..ViewStyle::default()
+        };
+        let ms = physical.settle_ms();
+        assert!(view_css(&style).0.contains(&format!("/*spring 0.5 0.02 {ms} 0*/")));
+        style.transition = Some(Transition::default());
+        assert!(!view_css(&style).0.contains("spring"));
+    }
 
     #[test]
     fn gestures_name_the_axes_with_a_value() {

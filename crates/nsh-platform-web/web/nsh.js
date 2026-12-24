@@ -1368,6 +1368,71 @@ function transitionEnd(style, prop) {
   return Math.max(0, ms(style.transitionDuration) + ms(style.transitionDelay));
 }
 
+/** How many pieces a spring's curve is drawn in (`encode.rs` `sampled_easing`). */
+const SPRING_PIECES = 48;
+
+/**
+ * A spring of damping ratio `zeta` and natural angular frequency `omega`
+ * (per ms), `t` ms after it started: how far a value released at rest is
+ * (`p`), how far a unit of speed has carried one (`carry`), and how fast
+ * both change (`nsh_core::transition`'s `Timing::take_over`).
+ */
+function springAt([zeta, omega], t) {
+  let p;
+  let carry;
+  if (Math.abs(zeta - 1) < 1e-3) {
+    const e = Math.exp(-omega * t);
+    carry = t * e;
+    p = 1 - e - omega * carry;
+  } else if (zeta < 1) {
+    const wd = omega * Math.sqrt(1 - zeta * zeta);
+    const e = Math.exp(-zeta * omega * t);
+    carry = e * Math.sin(wd * t) / wd;
+    p = 1 - e * Math.cos(wd * t) - zeta * omega * carry;
+  } else {
+    const root = omega * Math.sqrt(zeta * zeta - 1);
+    const slow = zeta * omega - root;
+    const fast = zeta * omega + root;
+    const s = Math.exp(-slow * t);
+    const f = Math.exp(-fast * t);
+    carry = (s - f) / (fast - slow);
+    p = 1 - (fast * s - slow * f) / (fast - slow);
+  }
+  return { p, carry, pRate: omega * omega * carry, carryRate: 1 - p - 2 * zeta * omega * carry };
+}
+
+/** The spring the style transitions of class `name` run on, as `encode.rs`
+ * `view_css` notes it in the rule: `{ spring: [zeta, omega], ms, delay }`. */
+function springOf(name) {
+  const text = name && CLASSES.texts.get(name);
+  const noted = text?.includes("/*spring ") && /\/\*spring (\S+) (\S+) (\S+) (\S+)\*\//.exec(text);
+  return noted ? { spring: [+noted[1], +noted[2]], ms: +noted[3], delay: +noted[4] } : null;
+}
+
+/** The name of CSS property `prop` in a keyframe. */
+const cssProp = (prop) => prop.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+
+/** The numbers of the computed values `a` and `b` of `prop`, when they
+ * are alike but for those (else null). */
+function alikeNumbers(prop, a, b) {
+  if (prop === "transform") {
+    // Lists of the same functions go function by function, others as matrices.
+    const kinds = (v) => v.replace(/[-+\d.e]+/g, "");
+    if (kinds(a) !== kinds(b)) {
+      try {
+        return [a, b].map((v) => [...new DOMMatrix(v).toFloat64Array()]);
+      } catch {
+        return null;
+      }
+    }
+  }
+  const NUMBER = /-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/g;
+  // An opaque color is written without its alpha.
+  const [x, y] = [a, b].map((v) => v.replace(/rgb\(([^)]*)\)/g, "rgba($1, 1)"));
+  if (x.replace(NUMBER, "#") !== y.replace(NUMBER, "#")) return null;
+  return [x, y].map((v) => (v.match(NUMBER) ?? []).map(Number));
+}
+
 /** Puts `el` in class `name` in place of its previous one of `slot`. */
 function swapClass(el, slot, name) {
   const old = el[slot];
@@ -3853,6 +3918,7 @@ class Player {
     }
     this.staleValues = null;
     this.settleMirrors();
+    if (this.sprung) this.goOnSpringing();
     this.endLayoutAnimation();
     if (this.changedStacks.size) this.reconcileStacks();
     if (this.removals.length) this.finishRemovals();
@@ -4484,6 +4550,7 @@ class Player {
     // What `op_fc` said holds for this frame alone.
     const content = this.frameContent?.[0] === id ? this.frameContent : null;
     if (content) this.frameContent = null;
+    const speeds = from && this.frameSpeeds(el, update);
     el._frameAnimation?.cancel();
     el._frameAnimation = null;
     this.endContent(el);
@@ -4513,14 +4580,20 @@ class Player {
     if (resized && el._corners) this.placeCorners(el);
     if (from && from.some((v, i) => v !== el._frame[i])) {
       const box = (f) => ({ left: this.leftOf(el, f), top: `${f[1]}px`, width: `${f[2]}px`, height: `${f[3]}px` });
-      const a = this.animateLayout(el, [box(from), box(el._frame)], update);
+      // One curve for all its numbers, unless they go on at speeds of their own.
+      const frames = speeds ? this.springFrames(from, el._frame, speeds, update) : [from, el._frame];
+      const t = speeds ? { ...update, easing: "linear" } : update;
+      const a = this.animateLayout(el, frames.map(box), t);
+      // The next frame comes one after the last, not at its start.
+      if (speeds) a.startTime = document.timeline.currentTime;
+      a._motion = { from, to: el._frame, speeds, t: update };
       a.onfinish = () => {
         if (el._frameAnimation !== a) return;
         el._frameAnimation = null;
         this.endContent(el);
       };
       el._frameAnimation = a;
-      if (content) this.followContent(el, content, from, update);
+      if (content) this.followContent(el, content, frames, t, a.startTime);
     }
     // A canvas moved keeps its pixels (rows of a table move every scroll).
     if (el._kind === "canvas" && resized) this.drawSoon(el);
@@ -4603,7 +4676,9 @@ class Player {
       if (t && t !== "none") void getComputedStyle(el).opacity;
     }
     el._styledIn = this.batchCount;
+    if (el._springing) this.noteSprings(el);
     swapClass(el, "_class", name);
+    if (el._springing || springOf(name)) this.springs(el);
     this.updateAsleep(el);
     if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
@@ -4814,7 +4889,9 @@ class Player {
     // What its attachments copy as (`copyText`): `[offset, text, run,
     // before]`, by where the copy puts them among the runs.
     el._copyTexts = copies?.length ? copies : null;
+    if (el._springing && (color ?? null) !== el._textColor) this.noteSprings(el);
     setTextColor(el, color ?? null);
+    if (el._springing) this.springs(el);
     if (!this.updateRuns(el, cx, cy, runs, styles, backgrounds, links)) this.replaceRuns(el, cx, cy, runs, styles, backgrounds, links);
     el.classList.toggle("nsh-selectable", !!selectable);
     el.classList.toggle("nsh-autoselect", selectable == null);
@@ -5727,14 +5804,14 @@ class Player {
     this.frameContent = [id, mode, w, h];
   }
 
-  /** While `el` moves from `from` to its frame with `t`, its children are
+  /** While `el` moves through the frames `boxes` with `t`, its children are
    * clipped to its moving bounds (its border drawn over them, as for a view
    * that clips), and with `mode` 1 scaled from the size they are laid out
    * at to the bounds' width, centered (`SharedResize::scale_to`). The scale
    * is linear in the bounds' size, so each child's runs from its start to
    * its end on the frame's curve: its own `translate` and `scale` over its
    * place and transform, about its transform origin. */
-  followContent(el, [, mode, w, h], from, t) {
+  followContent(el, [, mode, w, h], boxes, t, startTime) {
     el.classList.add("nsh-move-clip");
     const run = { border: false, anims: [] };
     el._contentRun = run;
@@ -5747,17 +5824,19 @@ class Player {
       const k = bw / w;
       return [k, (bw - w * k) / 2, (bh - h * k) / 2];
     };
-    const ends = [fit(from[2], from[3]), fit(el._frame[2], el._frame[3])];
+    const fits = boxes.map((f) => fit(f[2], f[3]));
     for (const c of el.children) {
       if (c._kind === undefined || !c._frame) continue;
       const [ox, oy] = getComputedStyle(c).transformOrigin.split(" ").map((v) => parseFloat(v) || 0);
       const px = c._frame[0] + ox;
       const py = c._frame[1] + oy;
-      const frames = ends.map(([k, ax, ay]) => ({
+      const frames = fits.map(([k, ax, ay]) => ({
         translate: `${(k - 1) * px + ax}px ${(k - 1) * py + ay}px`,
         scale: `${k}`,
       }));
-      run.anims.push(this.animateLayout(c, frames, t));
+      const a = this.animateLayout(c, frames, t);
+      if (startTime != null) a.startTime = startTime;
+      run.anims.push(a);
     }
   }
 
@@ -5789,6 +5868,102 @@ class Player {
     const list = this.mirrorOf(el);
     if (list) f[0] = list._mirrorWidth - f[0] - f[2];
     return f;
+  }
+
+  /** The speeds (per ms) of the numbers of `el`'s frame on the last frame,
+   * when a move with `t` goes on at them: it is a spring, without a delay,
+   * and interrupts one. */
+  frameSpeeds(el, t) {
+    const running = el._frameAnimation;
+    const old = running?._motion;
+    if (!old?.t.spring || !t.spring || t.delay > 0) return null;
+    const at = running.currentTime - old.t.delay;
+    if (!(at > 0 && at < old.t.duration)) return null;
+    const { pRate, carryRate } = springAt(old.t.spring, at);
+    return old.from.map((v, i) => (v === old.to[i] ? 0 : (old.to[i] - v) * pRate + (old.speeds?.[i] ?? 0) * carryRate));
+  }
+
+  /** The frames of a move from `from` to `to` on the spring of `t`, whose
+   * numbers start at `speeds`. One that is where it goes stays there. */
+  springFrames(from, to, speeds, t) {
+    const frames = [];
+    for (let k = 0; k < SPRING_PIECES; k++) {
+      const { p, carry } = springAt(t.spring, t.duration * k / SPRING_PIECES);
+      const f = from.map((v, i) => (v === to[i] ? v : v + (to[i] - v) * p + speeds[i] * carry));
+      frames.push([f[0], f[1], Math.max(0, f[2]), Math.max(0, f[3])]);
+    }
+    frames.push(to);
+    return frames;
+  }
+
+  /** Before the style of `el` changes: notes the spring transitions it is
+   * on, for `goOnSpringing` to go on at their speeds. */
+  noteSprings(el) {
+    const now = document.timeline?.currentTime;
+    // Only what could still run is looked at: that has the browser style the page.
+    if (el._springing > now && !this.sprung?.has(el)) {
+      const on = springOf(el._class);
+      const running = new Map();
+      for (const part of on ? [el, el._border, el._inset] : []) {
+        for (const a of part?.getAnimations() ?? []) {
+          const at = a.currentTime - on.delay;
+          if (!a.transitionProperty || !(at > 0)) continue;
+          const [from, to] = a.effect.getKeyframes().map((k) => k[cssProp(a.transitionProperty)]);
+          const { pRate, carryRate } = springAt(on.spring, at);
+          running.set(a, { part, prop: a.transitionProperty, from, to, rate: pRate + (a._speed ?? 0) * carryRate });
+        }
+      }
+      if (running.size) (this.sprung ??= new Map()).set(el, running);
+    }
+  }
+
+  /** `el` has its new style: a spring it transitions on may run from now. */
+  springs(el) {
+    const on = springOf(el._class);
+    el._springing = on && document.timeline ? document.timeline.currentTime + on.delay + on.ms : 0;
+  }
+
+  /** The batch is applied: a spring transition that replaced one on its way
+   * goes on at the speed that one had. CSS has a transition follow one
+   * curve, so its numbers go on by how fast they moved along their new way
+   * together: all of it when a change is taken back. */
+  goOnSpringing() {
+    const changes = [];
+    for (const [el, running] of this.sprung) {
+      const on = springOf(el._class);
+      if (!on || !el.isConnected) continue;
+      for (const [old, { part, prop, from, to, rate }] of running) {
+        const a = part.getAnimations().find((a) => a.transitionProperty === prop);
+        // Still on its way to the same value, or at once.
+        if (!a || a === old) continue;
+        const [start, end] = a.effect.getKeyframes().map((k) => k[cssProp(prop)]);
+        const was = alikeNumbers(prop, from, to);
+        const is = alikeNumbers(prop, start, end);
+        let along = 0;
+        let way = 0;
+        // After a delay they have stood still.
+        if (!on.delay && was && is && was[0].length === is[0].length) {
+          for (const [i, v] of is[0].entries()) {
+            const d = is[1][i] - v;
+            along += d * (was[1][i] - was[0][i]) * rate;
+            way += d * d;
+          }
+        }
+        changes.push([a, on, way ? along / way : 0]);
+      }
+    }
+    this.sprung = null;
+    for (const [a, { spring, ms }, speed] of changes) {
+      const curve = [];
+      for (let k = 0; k < SPRING_PIECES; k++) {
+        const { p, carry } = springAt(spring, ms * k / SPRING_PIECES);
+        curve.push((p + speed * carry).toFixed(4));
+      }
+      a._speed = speed;
+      // CSS shortens a transition taken back, as a curve needs; not a spring.
+      a.effect.updateTiming({ duration: ms, easing: `linear(${curve},1)` });
+      if (speed) a.startTime = document.timeline.currentTime;
+    }
   }
 
   /** Runs `keyframes` on `el` with layout transition `t`. */

@@ -141,7 +141,7 @@
   rest to the target, and `settle_ms` the time it stays within a thousandth of the target after: the curve times
   itself, so `LayoutTransition::run_ms` (what the platforms time the animation by) is `settle_ms` for it and the
   transition's `duration_ms` otherwise. The core's `transition.rs` (the desktops) and the web (a `linear()` easing of
-  its samples) follow `progress`; Android draws its samples piecewise linear (curve 6 of `Mounter.Transition`); iOS
+  its samples) follow `progress`; Android runs its closed form (`Spring.java`, curve 6 of `Mounter.Transition`); iOS
   gives the physics to `UISpringTimingParameters` in a `UIViewPropertyAnimator`, which settles by its own threshold,
   a few milliseconds from `settle_ms`. JS names one by its physics: a `type: "spring"` phase with `stiffness`,
   `damping` (the coefficient) or `mass`, the others `Animated.spring`'s defaults (170, 26, 1), decodes to
@@ -172,15 +172,19 @@
   `ElementRef::transition_time` and the platforms time by; `transitionDuration` is not used). The desktops step
   `Spring::progress` (`Curve::Physical`); iOS gives the physics to a `CASpringAnimation` per layer property (sublayer
   paths through `animate_geometry` too; implicit sublayer animations take a curve, `SPRING_CURVE`, without the
-  overshoot); Android interpolates the closed form in `Effects.transitionInterpolator` over the settle time it is
-  sent; the web a CSS `linear()` of its samples. Keyframes take no spring. A `cubic-bezier()` whose `y` leaves 0..1
+  overshoot); Android runs the closed form (`Spring.java`) over the settle time it is sent; the web a CSS `linear()` of its samples. Keyframes take no spring. A `cubic-bezier()` whose `y` leaves 0..1
   overshoots everywhere (nothing clamps `y`; colors and opacity clamp their values, as CSS does).
-- **A spring that interrupts a spring** keeps the speed on the desktops: `Timing::take_over` in `transition.rs`, for
+- **A spring that interrupts a spring** keeps the speed. On the desktops: `Timing::take_over` in `transition.rs`, for
   layout animations, style transitions, a text's color and a view removed while it appears. Each number goes on from
   the last frame at the speed it had there (`Mix` interpolates the numbers of a change in a fixed order, and notes
   their speeds when it is replaced), so a target set again changes nothing and one set back turns smoothly. A curve,
-  or a spring with a delay, starts from rest. The other platforms' springs start from rest each time (iOS's style
-  transitions but for a text's color, Android, the web). `transition/motion_tests.rs` films such motions and checks them frame by frame.
+  or a spring with a delay, starts from rest. `transition/motion_tests.rs` films such motions and checks them frame by
+  frame. Android does the same in `Tween.java` (`takeOver`; `TweenTest`), which holds the numbers of a layout move or a
+  style transition for its `ValueAnimator`. The web's player goes on from the spring's damping ratio and frequency that
+  `encode.rs` sends: a layout move gets keyframes of its own per number (`springFrames`), a CSS transition, which
+  follows one curve, an easing with the speed its numbers have along their new way (`goOnSpringing`), which is exact
+  when a change is taken back (`web/spring-browser.test.mjs`). iOS's style transitions but for a text's color start
+  from rest.
 - **Mobile backends**: style transitions are the platform's (Core Animation on iOS, `ValueAnimator`s in
   `Mounter.java` on Android), and a view's first style does not transition (the desktops' `transition::restyle` skips it,
   iOS waits for a view it has styled before, Android for one with a style to transition from). A text's color follows the same rules as on the desktops and is drawn the same way,
