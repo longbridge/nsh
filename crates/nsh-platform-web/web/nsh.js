@@ -583,6 +583,9 @@ const KEYFRAMES = `
 .nsh-sticky > .nsh-border { z-index: 6; }
 .nsh-fill { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border: 0; }
 img.nsh-fill { pointer-events: none; }
+/* A \`<Canvas>\`'s own canvas: its view takes the presses. One that took a touch would keep the rest of it when it is
+   swapped for another (\`steadyCanvas\`). */
+.nsh-canvas { pointer-events: none; }
 .nsh-shader { pointer-events: none; border-radius: inherit; }
 /* A shader effect, a running shader transition, the root under a screen effect (op_sh): its children show through its
    shader's canvas over them; at opacity 0 they keep their pointer events. Its inset shadows are its own, as its
@@ -1345,6 +1348,44 @@ function layoutBox(el) {
   const parent = el.parentElement;
   if (el.offsetParent === parent) return [el.offsetLeft, el.offsetTop, w, h];
   return [el.offsetLeft - parent.offsetLeft - parent.clientLeft, el.offsetTop - parent.offsetTop - parent.clientTop, w, h];
+}
+
+/**
+ * A canvas for a picture a shader samples. One that holds letters
+ * (`steady`) is kept in main memory: on the GPU, Chrome draws a letter
+ * damaged now and then, and a picture that does not change keeps it. A
+ * transition's pictures live too short for that and stay on the GPU.
+ */
+function letterCanvas(steady) {
+  const canvas = document.createElement("canvas");
+  canvas._steady = Boolean(steady);
+  return canvas;
+}
+
+/** The 2D context of `canvas`, as `letterCanvas` made it (the first call decides). */
+function context2d(canvas) {
+  return canvas._steady ? canvas.getContext("2d", { willReadFrequently: true }) : canvas.getContext("2d");
+}
+
+/** Frees the pixels of a canvas nothing shows any more now, not when it is collected. */
+function freeCanvas(canvas) {
+  canvas.width = canvas.height = 0;
+}
+
+/**
+ * Whether a box in `cx`'s points is on its canvas, at least in part: on the
+ * part in use (`_part`) of a shared one. What clips the box is not asked, so
+ * one scrolled out of a view inside the picture counts too.
+ */
+function reaches(cx, x, y, w, h) {
+  const { width, height } = cx.canvas._part ?? cx.canvas;
+  const m = cx.getTransform();
+  const xs = [], ys = [];
+  for (const [px, py] of [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]) {
+    xs.push(m.a * px + m.c * py + m.e);
+    ys.push(m.b * px + m.d * py + m.f);
+  }
+  return Math.max(...xs) > 0 && Math.min(...xs) < width && Math.max(...ys) > 0 && Math.min(...ys) < height;
 }
 
 /** Where the content of `el` starts (inside its border, as scrolled), its box at `x`, `y`. */
@@ -4310,7 +4351,7 @@ class Player {
     if (kind === "canvas") {
       el = document.createElement("div");
       const canvas = document.createElement("canvas");
-      canvas.className = "nsh-fill";
+      canvas.className = "nsh-fill nsh-canvas";
       el.append(canvas);
       el._canvas = canvas;
       el._slots = [];
@@ -6487,6 +6528,7 @@ class Player {
       pictures: kept0?.pictures ?? [null, null, null, null],
       fresh: kept0?.fresh ?? [false, false, false, false],
       textures: kept0?.textures ?? [null, null, null, null],
+      letters: kept0?.letters ?? [],
       stale: 0,
     };
     // Animated values that arrived before the shader did (a lazily loaded
@@ -6671,13 +6713,13 @@ class Player {
     const box = this.shaderBox(el);
     if (!box) return;
     this.moving = undefined;
-    const from = this.pictureCanvas(el, 2, box);
     if (s.running && el._shaderCanvas.width) {
       // What the running one shows.
+      const from = this.pictureCanvas(el, 2, box);
       from.cx.setTransform(1, 0, 0, 1, 0, 0);
       from.cx.drawImage(el._shaderCanvas, 0, 0, from.canvas.width, from.canvas.height);
     } else {
-      this.paintHost(from.cx, host, null, host);
+      this.paintHost(this.pictureCanvas(el, 2, box).cx, host, null, host);
     }
     s.fresh[2] = true;
     s.running = { start: performance.now(), ms: Math.max(1, ms), reverse: false };
@@ -6754,10 +6796,8 @@ class Player {
       reads: 0,
       nav: true,
     };
-    const from = this.pictureCanvas(o, 2, [w, h, 0]);
-    this.paintHost(from.cx, host, upper, null);
-    const to = this.pictureCanvas(o, 3, [w, h, 0]);
-    this.paintHost(to.cx, host, null, null);
+    this.paintHost(this.pictureCanvas(o, 2, [w, h, 0]).cx, host, upper, null);
+    this.paintHost(this.pictureCanvas(o, 3, [w, h, 0]).cx, host, null, null);
     host.append(o);
     if (!this.renderShader(o, performance.now())) {
       o.remove();
@@ -6822,6 +6862,7 @@ class Player {
       }
       this.paintTree(cx, host, host.getBoundingClientRect(), 1, stop, owner, touched, over === host || this.turned(host) ? contentOrigin(host, 0, 0) : null);
     } finally {
+      this.placeCanvases();
       for (const el of lifted) {
         el.classList.add("nsh-fx");
         el.classList.remove("nsh-painting");
@@ -7023,10 +7064,10 @@ class Player {
   pictureCanvas(el, input, [w, h, m]) {
     const s = el._shader;
     const ratio = this.pictureRatio(s);
-    const c = (s.pictures[input] ??= document.createElement("canvas"));
+    const c = (s.pictures[input] ??= letterCanvas(s.letters?.[input]));
     const pw = Math.max(1, Math.round((w + 2 * m) * ratio));
     const ph = Math.max(1, Math.round((h + 2 * m) * ratio));
-    const cx = c.getContext("2d");
+    const cx = context2d(c);
     // Setting a canvas's size reallocates it: only when the size changes,
     // else the picture is cleared and drawn again in place.
     if (c.width !== pw || c.height !== ph) {
@@ -7040,6 +7081,24 @@ class Player {
     s.fresh[input] = true;
     c._paintedAt = performance.now();
     return { canvas: c, cx };
+  }
+
+  /**
+   * Paints a view's picture `input` (its content or its backdrop) with
+   * `paint(cx)`, on a canvas fit for the letters it turns out to hold
+   * (`letterCanvas`): the first time it holds any it is painted twice.
+   */
+  paintPicture(el, input, box, paint) {
+    const s = el._shader;
+    const { canvas, cx } = this.pictureCanvas(el, input, box);
+    canvas._letters = false;
+    paint(cx);
+    if (!canvas._letters) return;
+    (s.letters ??= [])[input] = true;
+    if (canvas._steady) return;
+    freeCanvas(canvas);
+    s.pictures[input] = null;
+    paint(this.pictureCanvas(el, input, box).cx);
   }
 
   /** Watches what a view's shader pictures: its children (or the surface for a screen's) and what is behind it. */
@@ -7069,10 +7128,13 @@ class Player {
     s.stale |= s.reads;
   }
 
-  /** Whether mutations change what shows: not a shader's own canvas, nor painting's class toggles (`paintHost`). */
+  /** Whether mutations change what shows: not a shader's own canvas, a canvas' swap for another, nor painting's class toggles (`paintHost`). */
   shownChange(list) {
     const plain = (c) => (c ?? "").split(" ").filter((n) => n && n !== "nsh-fx" && n !== "nsh-painting").join(" ");
     return list.some((m) => !(m.target._shaderOutput || m.target.parentElement?._shaderOutput ||
+      // The same drawing on another canvas, and the old one, watched a
+      // moment longer (`placeCanvases`).
+      (m.type === "childList" && m.addedNodes[0]?._steady) || m.target._moved ||
       (m.type === "attributes" && m.attributeName === "class" && plain(m.oldValue) === plain(m.target.getAttribute("class")))));
   }
 
@@ -7154,36 +7216,47 @@ class Player {
     const apart = due.filter((d) => !drawn.some((o) => o !== d && meets(d, o)) && !this.turned(d.el));
     if (apart.length < 2) return;
     for (const set of this.backdropSets(apart)) {
-      const { x, y, w, h, at, ratio } = set;
-      const c = (this._sharedBackdrop ??= document.createElement("canvas"));
-      const cx = c.getContext("2d");
-      const limit = 4 * w * h;
-      if (c.width >= w && c.height >= h && c.width * c.height <= limit) {
-        cx.setTransform(1, 0, 0, 1, 0, 0);
-        cx.clearRect(0, 0, w, h);
-      } else {
-        const gw = Math.max(c.width || 0, w);
-        const gh = Math.max(c.height || 0, h);
-        c.width = gw * gh <= limit ? gw : w;
-        c.height = gw * gh <= limit ? gh : h;
-      }
-      cx.setTransform(ratio, 0, 0, ratio, 0, 0);
-      const stops = new Map();
-      for (const [d, [ox, oy]] of at) {
-        const snap = () => {
-          const picture = this.pictureCanvas(d.el, 1, d.box);
-          picture.cx.setTransform(1, 0, 0, 1, 0, 0);
-          picture.cx.drawImage(c, ox, oy, d.pw, d.ph, 0, 0, d.pw, d.ph);
-        };
-        stops.set(d.el, snap);
-        d.el._shader.stale &= ~2;
-      }
-      // The surface up to each view, as it shows without a screen effect.
-      this.paintHost(cx, this.root, stops, this.root, { left: x, top: y });
-      // Views painting never reached (in a subtree that does not show) have
-      // the whole surface, as painting up to them gives.
-      for (const snap of stops.values()) snap();
+      if (this.paintShared(set)) continue;
+      // Letters are behind them: once more, on a canvas fit for those.
+      freeCanvas(this._sharedBackdrop);
+      this._sharedBackdrop = letterCanvas(true);
+      this.paintShared(set);
     }
+  }
+
+  /** Paints a set of backdrops (`backdropSets`) on the canvas they share; false when that is not one for the letters it now holds (`letterCanvas`). */
+  paintShared({ x, y, w, h, at, ratio }) {
+    const c = (this._sharedBackdrop ??= letterCanvas(false));
+    const cx = context2d(c);
+    c._letters = false;
+    c._part = { width: w, height: h };
+    const limit = 4 * w * h;
+    if (c.width >= w && c.height >= h && c.width * c.height <= limit) {
+      cx.setTransform(1, 0, 0, 1, 0, 0);
+      cx.clearRect(0, 0, w, h);
+    } else {
+      const gw = Math.max(c.width || 0, w);
+      const gh = Math.max(c.height || 0, h);
+      c.width = gw * gh <= limit ? gw : w;
+      c.height = gw * gh <= limit ? gh : h;
+    }
+    cx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    const stops = new Map();
+    for (const [d, [ox, oy]] of at) {
+      const snap = () => {
+        const picture = this.pictureCanvas(d.el, 1, d.box);
+        picture.cx.setTransform(1, 0, 0, 1, 0, 0);
+        picture.cx.drawImage(c, ox, oy, d.pw, d.ph, 0, 0, d.pw, d.ph);
+      };
+      stops.set(d.el, snap);
+      d.el._shader.stale &= ~2;
+    }
+    // The surface up to each view, as it shows without a screen effect.
+    this.paintHost(cx, this.root, stops, this.root, { left: x, top: y });
+    // Views painting never reached (in a subtree that does not show) have
+    // the whole surface, as painting up to them gives.
+    for (const snap of stops.values()) snap();
+    return c._steady || !c._letters;
   }
 
   /**
@@ -7248,14 +7321,13 @@ class Player {
     const host = this.shaderHost(el);
     const children = transition ? (s.running && !s.running.held ? stale & 8 : 0) : role !== 0 ? stale & 1 : 0;
     if (children) {
-      const { cx } = this.pictureCanvas(el, transition ? 3 : 0, box);
-      this.paintHost(cx, host, null, host);
+      if (transition) this.paintHost(this.pictureCanvas(el, 3, box).cx, host, null, host);
+      else this.paintPicture(el, 0, box, (cx) => this.paintHost(cx, host, null, host));
     }
     if (stale & 2) {
-      const { cx } = this.pictureCanvas(el, 1, box);
       // The surface up to the view (what draws after it is above it), as
       // it shows without a screen effect.
-      this.paintHost(cx, this.root, el, this.root, el);
+      this.paintPicture(el, 1, box, (cx) => this.paintHost(cx, this.root, el, this.root, el));
     }
   }
 
@@ -7393,14 +7465,20 @@ class Player {
         // One a cross-origin image tainted (`draw`) would taint the
         // picture, which WebGL then refuses to upload.
         if (child.width && child.height && !child._tainted) {
-          // A fill's canvas inherits its view's rounded corners.
-          cx.save();
-          shape();
-          cx.clip();
-          cx.drawImage(child, x, y, w, h);
-          cx.restore();
+          const moves = node._canvas === child && node._letters && !child._steady && cx.canvas._letters !== undefined && reaches(cx, x, y, w, h);
+          const drawn = moves ? this.steadyCanvas(node) : child;
+          // Drawn again, it can hold an image it did not before.
+          if (!drawn._tainted) {
+            // A fill's canvas inherits its view's rounded corners.
+            cx.save();
+            shape();
+            cx.clip();
+            cx.drawImage(drawn, x, y, w, h);
+            cx.restore();
+          }
         }
       } else if (child.classList.contains("nsh-run")) {
+        if (cx.canvas._letters === false) cx.canvas._letters = reaches(cx, x, y, w, h);
         this.paintRun(cx, child, cs, x, y, w);
       }
       // A view that clips its content (a scroll view among them) clips it here too.
@@ -9350,6 +9428,7 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     el._ops = ops;
+    el._letters = ops.some(([name]) => name === "fillText" || name === "strokeText");
     // An image whose download failed is asked for again when the app draws
     // it again, not on every frame an animated value redraws the canvas.
     for (const [name, uri] of ops) {
@@ -9403,7 +9482,7 @@ class Player {
       canvas.width = pw;
       canvas.height = ph;
     }
-    const cx = canvas.getContext("2d");
+    const cx = context2d(canvas);
     cx.setTransform(ratio, 0, 0, ratio, 0, 0);
     cx.clearRect(0, 0, w, h);
     this.replayCanvas(cx, el._ops, el._slots, (uri) => {
@@ -9414,6 +9493,32 @@ class Player {
       if (img && !this.paintable(img)) canvas._tainted = true;
       return img;
     });
+  }
+
+  /**
+   * Moves canvas view `el`'s drawing, whose letters a shader pictures, to a
+   * canvas fit for them (`letterCanvas`), which it returns. It stays on
+   * that one, also when its letters or the shader go. The page gets it
+   * after the painting (`placeCanvases`).
+   */
+  steadyCanvas(el) {
+    const old = el._canvas;
+    const canvas = (el._canvas = letterCanvas(true));
+    canvas.className = old.className;
+    // Before the drawing: should that throw, the page still gets the canvas later ones go to.
+    (this.movedCanvases ??= []).push([old, canvas]);
+    this.draw(el);
+    return canvas;
+  }
+
+  /** Puts the canvases `steadyCanvas` made in the place of the old ones, together: each would have the page laid out again for the next box a painting reads. */
+  placeCanvases() {
+    for (const [old, canvas] of this.movedCanvases ?? []) {
+      old._moved = true;
+      old.replaceWith(canvas);
+      freeCanvas(old);
+    }
+    this.movedCanvases = null;
   }
 
   /**

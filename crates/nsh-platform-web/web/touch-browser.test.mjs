@@ -895,6 +895,45 @@ test('a browser that stops answering fails its test', { skip: !chromium, timeout
   }
 });
 
+test('a pull begun on a canvas goes on when a shader has its drawing moved to another', { skip: !chromium, timeout: 120000 }, async () => {
+  await withPanPage({ embedded: false }, `
+    scroll(2, null, [0, 0, 360, 300], false, [360, 600]);
+    const list = p.view(2);
+    list._events.add('onRefresh');
+    p.installPull(list);
+    box(3, 2, [0, 0, 360, 200], 'canvas');
+    p.op_cv(['cv', 3, [['=font', '30px Arial'], ['fillText', 'Letters', 10, 40]]]);
+    p.flushDraws();
+    box(4, null, [0, 0, 100, 100]);
+    p.view(4).style.pointerEvents = 'none';
+    const seen = { move: 0, end: 0 }, old = p.view(3)._canvas;
+    p.root.addEventListener('touchend', () => { seen.end++; });
+    p.root.addEventListener('touchmove', () => {
+      if (++seen.move !== 4) return;
+      const glass = p.view(4);
+      glass._shader = { layer: { role: 0, overflow: 0 }, stale: 2, reads: 2, pictures: [], fresh: [] };
+      p.moving = undefined;
+      p.paintInputs(glass);
+    });
+    window.seen = () => ({ ...seen, moved: !old.isConnected && p.view(3)._canvas.isConnected, pulling: list._pulling });
+    // A component's canvas can listen for itself; a \`box-none\` view's takes nothing.
+    const own = document.createElement('canvas');
+    own.className = 'nsh-fill';
+    box(5, null, [0, 310, 50, 50]);
+    p.view(5).append(own);
+    box(6, null, [100, 310, 50, 50], 'canvas');
+    p.view(6).classList.add('nsh-box-none');
+    p.root.style.overflow = 'visible';
+    window.hits = () => [p.viewOf(document.elementFromPoint(180, 100))._id, document.elementFromPoint(20, 330) === own,
+      p.viewOf(document.elementFromPoint(120, 330))?._id ?? null];
+  `, async ({ evaluate, trace }) => {
+    assert.deepEqual(await evaluate('hits()'), [3, true, null]);
+    await trace([180, 60], ...Array.from({ length: 9 }, (_, i) => [180, 75 + i * 12]));
+    const seen = await evaluate('seen()');
+    assert.deepEqual({ ...seen, move: seen.move > 4 }, { move: true, end: 1, moved: true, pulling: false });
+  });
+});
+
 test('a finger scrolls the list across the axis a pan is bound along', { skip: !chromium, timeout: 120000 }, async (t) => {
   await withPanPage({ embedded: false }, `
     scroll(2, null, [0, 0, 360, 300], false, [360, 1200]);
