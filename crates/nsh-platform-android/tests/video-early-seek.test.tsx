@@ -14,7 +14,7 @@ test("a seek of a source replaced before it loads is dropped", async () => {
   await app.waitFor("ends 1, middle true", { timeout: 10_000 });
 });
 
-test("a paused video sought past its end before it loads shows its last frame", async () => {
+test("a paused video sought past its end before it loads is not blank", async () => {
   const app = await open("./VideoEarlySeek.tsx");
   await app.press("Open paused past the end");
   await app.wait(1500);

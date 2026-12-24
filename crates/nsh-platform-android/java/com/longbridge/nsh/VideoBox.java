@@ -143,9 +143,9 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             if (pendingSeek >= 0) {
                 // Past its last frame a paused player draws nothing: stop just before the end, to show that frame.
                 if (paused) pendingSeek = Math.max(0, Math.min(pendingSeek, mp.getDuration() - 100));
-                mp.seekTo(pendingSeek, MediaPlayer.SEEK_CLOSEST);
+                if (seekable(mp)) mp.seekTo(pendingSeek, MediaPlayer.SEEK_CLOSEST);
                 pendingSeek = -1;
-            } else if (paused) {
+            } else if (paused && seekable(mp)) {
                 // A paused player draws nothing until it seeks: show the first frame.
                 mp.seekTo(0);
             }
@@ -169,7 +169,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             }
             mounter.event(id, Native.END);
             if (repeat) {
-                mp.seekTo(0);
+                if (seekable(mp)) mp.seekTo(0);
                 mp.start();
             } else {
                 // It stopped: the other apps' audio may play again.
@@ -251,6 +251,11 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
                 new Object[] {position / 1000.0, duration / 1000.0});
     }
 
+    /** Whether a prepared player can seek. A live stream has no duration: a seek is an error there, which ends it. */
+    private static boolean seekable(MediaPlayer p) {
+        return p.getDuration() >= 0;
+    }
+
     /** Jumps to a time; from the end it plays on from there unless the app paused it, as on Apple platforms. */
     void seek(float seconds) {
         if (player == null) return;
@@ -259,7 +264,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             pendingSeek = Math.max(0, to);
             return;
         }
-        player.seekTo(to, MediaPlayer.SEEK_CLOSEST);
+        if (seekable(player)) player.seekTo(to, MediaPlayer.SEEK_CLOSEST);
         if (ended && !paused) start();
     }
 
@@ -546,7 +551,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
 
     @Override
     public void seekTo(int pos) {
-        if (player != null && prepared) player.seekTo(pos);
+        if (player != null && prepared && seekable(player)) player.seekTo(pos);
     }
 
     @Override
