@@ -136,7 +136,7 @@ window.nsh-no-shadow, window.nsh-no-shadow.csd { box-shadow: none; }
 }
 .nsh-dark .nsh-dialog-card { background-color: #171717; color: #fafafa; border-color: #262626; }
 .nsh-dialog-card.sheet { padding: 6px; }
-.nsh-dialog-title { font-size: 17px; font-weight: 600; }
+.nsh-dialog-title { font-size: 17px; font-weight: 600; color: inherit; }
 .nsh-dialog-message { font-size: 14px; color: #737373; }
 .nsh-dark .nsh-dialog-message { color: #a3a3a3; }
 .nsh-dialog-card.sheet .nsh-dialog-title { font-size: 13px; color: #737373; }
