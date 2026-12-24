@@ -352,6 +352,7 @@ impl<M: TextEngine> Core<M> {
             self.focus_moved = true;
         }
         self.ch_changed(new_key);
+        self.font_sized_changed(new_key);
         self.status_bars_moved |= !self.status_bar_nodes.is_empty();
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(new_key);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
@@ -645,6 +646,7 @@ impl<M: TextEngine> Core<M> {
             self.focus_moved = true;
         }
         self.ch_changed(child);
+        self.font_sized_changed(child);
         self.status_bars_moved |= !self.status_bar_nodes.is_empty();
         self.outer_moved |= !self.parent_lists.is_empty() && self.may_hold_page_list(child);
         self.sticky_changed |= !self.sticky_nodes.is_empty();
@@ -1203,6 +1205,7 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_parent_column(key);
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
+        self.font_sized_readers -= usize::from(node.rare().canvas_font_size.is_some());
         self.left_containers -= usize::from(node.left_container());
         self.slots.remove(id as usize);
         if node.rare().parent_corners {

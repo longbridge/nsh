@@ -216,7 +216,7 @@
   written, and the last `seek` asked meanwhile follows the source. The file goes with the source, the node or the
   core. Files are in `<app cache>/media/` (else the system's temporary folder), one locked directory per core; the
   next start removes those of processes that died, and nothing the app keeps in that folder. A malformed URI or a
-  failed write is the video's `onError`.
+  failed write is the video's `onError`. `AudioPlayer`s use the same files (`core/audio_source.rs`, `audio-design.md`).
 - **Pixel buffers** (`ImageSrc::rgba`, Rust only): an `ImageData` made by `ImageData::from_rgba` keeps the app's
   straight RGBA buffer (no copy) and reports it through `ImageData::rgba()`. The source goes by a fresh
   `data:image/png;nsh-key=<random>` key per buffer (no digest of megabytes of pixels per frame; the key's form is one
