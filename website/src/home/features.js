@@ -207,35 +207,32 @@
   });
   chart.addEventListener("pointerleave", () => { point(day.at(-1)); cross.setAttribute("d", ""); moment.textContent = ""; });
 
-  // A word whose letters are filled by a shader, as a gradient fills text: colors that flow, and part where the pointer goes.
+  // A word whose letters are filled by a shader, as a gradient fills text: colors that fold like silk, dragged along by
+  // the pointer. How far each spot of color has been dragged is kept on a small grid that the shader reads.
   const canvas = document.querySelector(".f-s-shader canvas"), gl = canvas.getContext("webgl", { antialias: false });
   if (!gl) return;
   const program = gl.createProgram();
   for (const [kind, source] of [[gl.VERTEX_SHADER, "attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}"], [gl.FRAGMENT_SHADER, `precision highp float;
-uniform sampler2D word;uniform vec2 size;uniform float t;uniform vec3 drop[10];
-const vec3 LIME=vec3(.45,.88,.16),MINT=vec3(.04,.78,.60),SKY=vec3(.08,.62,.98),IRIS=vec3(.40,.34,.98),ROSE=vec3(.98,.36,.80),SUN=vec3(1.,.80,.22);
-float blob(vec2 p,vec2 at,float r){p-=at;return exp(-dot(p,p)/(r*r));}
-vec3 flow(vec2 p,float wide){
-  p+=.09*vec2(sin(p.y*4.2+t*.55),cos(p.x*3.1-t*.45));
-  p+=.05*vec2(sin(p.y*8.+p.x*3.-t*.7),sin(p.x*7.-p.y*4.+t*.6));
-  float x=p.x/wide+.10*sin(p.y*3.+t*.35);
-  vec3 c=mix(LIME,MINT,smoothstep(.08,.36,x));
-  c=mix(c,SKY,smoothstep(.32,.58,x));c=mix(c,IRIS,smoothstep(.58,.80,x));
-  c=mix(c,SUN,.85*blob(p,vec2(wide*(.17+.05*sin(t*.4)),.62+.10*cos(t*.5)),.17));
-  c=mix(c,ROSE,.85*blob(p,vec2(wide*(.88+.04*cos(t*.37)),.40+.10*sin(t*.46)),.22));
-  return c;
-}
+uniform sampler2D word,drag;uniform vec2 size;uniform float t,dark;
+const vec3 LIME=vec3(.42,.86,.10),LEAF=vec3(.10,.76,.30),MINT=vec3(.02,.72,.66),SKY=vec3(.06,.62,.98),BLUE=vec3(.10,.38,.96),IRIS=vec3(.46,.32,.98),ROSE=vec3(.98,.42,.74);
 void main(){
-  vec2 p=gl_FragCoord.xy/size.y,push=vec2(0.);float shine=0.;
-  for(int i=0;i<10;i++){
-    float age=t-drop[i].z;if(age<0.||age>2.6)continue;
-    vec2 off=p-drop[i].xy;float far=length(off),ring=exp(-pow((far-age*.34)*7.,2.))*exp(-age*1.5)*smoothstep(0.,.12,age);
-    push+=off/(far+.02)*ring;shine+=ring;
-  }
-  vec3 color=flow(p-push*.55,size.x/size.y);
-  color+=(1.-color)*min(shine*.5,.6);
-  float ink=texture2D(word,gl_FragCoord.xy/size).r;
-  gl_FragColor=vec4(color*ink,ink);
+  vec2 uv=gl_FragCoord.xy/size;
+  float ink=texture2D(word,uv).r;
+  if(ink<.004){gl_FragColor=vec4(0.);return;}
+  vec2 p=gl_FragCoord.xy/size.y-(texture2D(drag,uv).rg-.50196)*1.6;
+  vec2 q=p*2.3;
+  for(float i=1.;i<5.;i++)q+=.62/i*sin(i*1.25*q.yx+t*.42*vec2(1.,-.8)+vec2(i*1.7,i*2.6));
+  float fold=sin(q.x*1.9+q.y*1.3),band=sin(q.y*2.2-q.x*.8+1.2);
+  float x=p.x*size.y/size.x+fold*.13+band*.05;
+  vec3 c=mix(LIME,LEAF,smoothstep(.10,.30,x));
+  c=mix(c,MINT,smoothstep(.26,.44,x));c=mix(c,SKY,smoothstep(.42,.60,x));c=mix(c,BLUE,smoothstep(.66,.92,x));
+  c=mix(c,IRIS,.75*smoothstep(.45,1.,band)*smoothstep(.55,.85,x));
+  c=mix(c,ROSE,.50*smoothstep(.72,1.,fold)*smoothstep(.62,.95,x));
+  // the light along a fold and the shade beside it
+  float shade=smoothstep(.1,-1.,fold),light=pow(max(sin(q.x*1.9+q.y*1.3-.9),0.),7.);
+  c=mix(c,c*c*vec3(.55,.92,1.04),shade*mix(.62,.42,dark));
+  c+=(1.-c)*light*mix(.30,.46,dark);
+  gl_FragColor=vec4(c*ink,ink);
 }`]]) {
     const shader = gl.createShader(kind);
     gl.shaderSource(shader, source); gl.compileShader(shader); gl.attachShader(program, shader);
@@ -248,20 +245,66 @@ void main(){
   const corner = gl.getAttribLocation(program, "p"), at2 = (name) => gl.getUniformLocation(program, name);
   gl.enableVertexAttribArray(corner);
   gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
-  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-  for (const [name, value] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_MIN_FILTER, gl.LINEAR]]) gl.texParameteri(gl.TEXTURE_2D, name, value);
-  const size = at2("size"), time = at2("t"), dropsAt = at2("drop"), drops = new Float32Array(30).fill(-9), now = () => performance.now() / 1000;
-  let frame = 0, seen = false, next = 0, last = 0;
-  function drip(x, y) { last = now(); drops.set([x, y, last], next * 3); next = (next + 1) % 10; }
+  const sheets = ["word", "drag"].map((name, i) => {
+    const sheet = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, sheet); gl.uniform1i(at2(name), i);
+    for (const [key, value] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_MIN_FILTER, gl.LINEAR]]) gl.texParameteri(gl.TEXTURE_2D, key, value);
+    return gl.TEXTURE0 + i;
+  });
+  const size = at2("size"), time = at2("t"), dark = at2("dark"), now = () => performance.now() / 1000;
+
+  // The grid, in heights of the canvas: `flow` is the speed of the liquid, `pulled` how far the color has gone.
+  const W = 80, H = 44, REACH = 0.16, flow = new Float32Array(W * H * 2), bytes = new Uint8Array(W * H * 4).fill(128);
+  let pulled = new Float32Array(W * H * 2), spare = new Float32Array(W * H * 2), calmAt = 0;
+  // A finger at (x, y) going at (vx, vy): the liquid goes along under it and comes back around both sides, in two whirls.
+  function stir(x, y, vx, vy) {
+    const wide = canvas.width / canvas.height, fast = Math.hypot(vx, vy), hold = Math.min(1, 4.6 / (fast || 1));
+    vx *= hold; vy *= hold;
+    for (let j = 0, i = 0; j < H; j++) for (let k = 0; k < W; k++, i += 2) {
+      const dx = ((k + 0.5) / W * wide - x) / REACH, dy = ((j + 0.5) / H - y) / REACH, far = dx * dx + dy * dy;
+      if (far > 9) continue;
+      const near = Math.exp(-far), cross = 2 * (dx * vy - dy * vx) * near;
+      const fx = vx * near + dy * cross, fy = vy * near - dx * cross;
+      flow[i] += (fx - flow[i]) * 0.5 * near ** 0.25; flow[i + 1] += (fy - flow[i + 1]) * 0.5 * near ** 0.25;
+    }
+    calmAt = now() + 6;
+  }
+  function run(step) {
+    if (now() > calmAt) return;
+    const wide = canvas.width / canvas.height, slow = Math.exp(-step * 1.9), back = Math.exp(-step * 0.6);
+    for (let j = 0, i = 0; j < H; j++) for (let k = 0; k < W; k++, i += 2) {
+      const gx = Math.min(W - 1.001, Math.max(0, k - flow[i] * step * W / wide)), gy = Math.min(H - 1.001, Math.max(0, j - flow[i + 1] * step * H));
+      const a = gx | 0, b = gy | 0, u = gx - a, v = gy - b, o = (b * W + a) * 2;
+      for (let c = 0; c < 2; c++) {
+        const top = pulled[o + c] * (1 - u) + pulled[o + 2 + c] * u, low = pulled[o + W * 2 + c] * (1 - u) + pulled[o + W * 2 + 2 + c] * u;
+        spare[i + c] = Math.max(-0.78, Math.min(0.78, (top * (1 - v) + low * v + flow[i + c] * step) * back));
+        bytes[i * 2 + c] = 128 + spare[i + c] / 1.6 * 255;
+        flow[i + c] *= slow;
+      }
+    }
+    [pulled, spare] = [spare, pulled];
+    gl.activeTexture(sheets[1]);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+  }
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+
+  let frame = 0, seen = false, last = 0, touched = 0;
   function draw() {
     frame = 0;
     if (!canvas.width) return;
-    // left alone, a ring still runs through the colors now and then
-    if (now() - last > 3.4) drip((0.2 + Math.random() * 0.6) * canvas.width / canvas.height, 0.25 + Math.random() * 0.5);
+    const t = now(), step = Math.min(0.04, t - last);
+    last = t;
+    // left alone, a stroke still goes through the word now and then
+    const round = (t - touched) % 6;
+    if (t - touched > 3 && round > 4.6 && !calm.matches) {
+      const k = (round - 4.6) / 1.4, wide = canvas.width / canvas.height, way = Math.floor((t - touched) / 6) % 2 ? -1 : 1;
+      stir(wide * (0.5 + way * (k - 0.5) * 0.9), 0.5 + 0.12 * Math.sin(k * 9), way * wide * 0.64, 0.77 * Math.cos(k * 9));
+    }
+    if (!calm.matches) run(step);
     gl.uniform2f(size, canvas.width, canvas.height);
-    gl.uniform1f(time, calm.matches ? 0 : now());
-    gl.uniform3fv(dropsAt, drops);
+    gl.uniform1f(time, calm.matches ? 4 : t);
+    gl.uniform1f(dark, root.classList.contains("light") ? 0 : 1);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     if (seen && !calm.matches) frame = requestAnimationFrame(draw);
   }
@@ -274,6 +317,8 @@ void main(){
     ink.font = `700 100px ${font}`; ink.letterSpacing = "-0.04em";
     const big = Math.floor((100 * w * 0.8) / ink.measureText(word).width);
     ink.font = `700 ${big}px ${font}`; ink.fillText(word, w / 2, h / 2 + big * 0.35);
+    gl.activeTexture(sheets[0]);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, sheet);
     wake();
   }
@@ -284,9 +329,14 @@ void main(){
   }).observe(canvas);
   document.fonts.load("700 100px 'Figtree Variable'").then(print);
   new IntersectionObserver(([entry]) => { seen = entry.isIntersecting; if (seen) wake(); }).observe(canvas);
+  new MutationObserver(wake).observe(root, { attributeFilter: ["class"] });
+  let finger;
   canvas.addEventListener("pointermove", (e) => {
-    if (now() - last < 0.16) return;
-    const box = canvas.getBoundingClientRect();
-    drip((e.clientX - box.left) / box.height, 1 - (e.clientY - box.top) / box.height);
+    const box = canvas.getBoundingClientRect(), next = [(e.clientX - box.left) / box.height, 1 - (e.clientY - box.top) / box.height, now()], from = finger;
+    finger = next; touched = next[2];
+    if (!from || next[2] - from[2] > 0.12) return;
+    // a fast stroke is filled in between two events
+    const long = Math.hypot(next[0] - from[0], next[1] - from[1]), pass = Math.max(0.008, next[2] - from[2]), dots = Math.min(8, Math.ceil(long / 0.05));
+    for (let i = 1; i <= dots; i++) stir(from[0] + (next[0] - from[0]) * i / dots, from[1] + (next[1] - from[1]) * i / dots, (next[0] - from[0]) / pass, (next[1] - from[1]) / pass);
   });
 })();
