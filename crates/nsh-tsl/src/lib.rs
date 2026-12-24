@@ -1307,6 +1307,25 @@ fn platform_json(env: &Environment) -> String {
 
 /// The op setting prop `name` of element `id` to `value`.
 fn decode_prop(s: &mut Shared, id: NodeId, tag: Option<Tag>, name: &str, value: Json) {
+    // `ios={{…}}` … `desktop={{…}}`: the props of this platform only
+    // (nsh-js's `platform_props`), each set on its own. (A key the next
+    // object drops is not cleared, unlike nsh-js.)
+    if matches!(
+        name,
+        "ios" | "android" | "macos" | "windows" | "linux" | "web" | "desktop"
+    ) {
+        let applies = if name == "desktop" {
+            s.env.desktop()
+        } else {
+            name == s.env.os.name()
+        };
+        if let (true, Some(props)) = (applies, value.0.as_object()) {
+            for (key, v) in props.clone() {
+                decode_prop(s, id, tag, &key, Json(v));
+            }
+        }
+        return;
+    }
     // A registered native component's own props (`$name`), as JSON; an
     // animated value is bound (it reaches the component on every frame it
     // changes), and unbound first when a plain value replaces it.

@@ -138,6 +138,17 @@ fn desktop_sets_its_window_and_menus() {
         )),
         "{ops:#?}"
     );
+    // `desktop={{ windowDrag: true }}`: the bar drags the window.
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            Op::SetProp {
+                prop: nsh_core::Prop::WindowDrag(Some(true)),
+                ..
+            }
+        )),
+        "{ops:#?}"
+    );
     let menu = commands
         .iter()
         .find_map(|(_, c)| match c {
