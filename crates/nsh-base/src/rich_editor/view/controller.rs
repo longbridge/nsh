@@ -3874,6 +3874,8 @@ impl Rv {
         let from = self.scroll_y.get_untracked();
         let to = (from + speed.y).min(max).max(px(0.0));
         if to != from {
+            // Else a position request takes this scroll's end for its own.
+            self.position_scroll_taken();
             self.scroll_y.set(to);
             self.scrolled.set(to);
             self.scroll.scroll_to(Point::new(px(0.0), to), false);

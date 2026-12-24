@@ -2,11 +2,16 @@
 //! moves as the platforms' do: frame by frame, its end moved along when the
 //! core keeps the content in place.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use nsh_base::rich_editor::view::{RichEditor, RichEditorApi, RichEditorScrollOptions};
 use nsh_core::{
-    Command, Core, EventKind, EventPayload, MountItem, NodeId, ScrollAlignment,
+    Command, Core, EventKind, EventPayload, MountItem, NodeId, PointerType, PressEvent, ROOT_ID,
+    ScrollAlignment, TouchEvent, TouchPhase, TouchPoint,
     element::{Environment, JsEvent},
     geometry::point,
 };
@@ -259,6 +264,52 @@ impl Window {
         });
     }
 
+    /// The scroll just sent jumps to its end, as one that is not animated.
+    fn at_once(&mut self) {
+        self.offset = self.motion.take().expect("a scroll").to;
+        self.report();
+        self.settle();
+    }
+
+    /// The mouse, its button down, at `y` in the root view.
+    fn mouse(&mut self, phase: TouchPhase, y: f32) {
+        let mut path = vec![self.content()];
+        while let Some(&parent) = self.parents.get(path.last().expect("a view")) {
+            path.push(parent);
+        }
+        let page = point(px(60.0), px(y));
+        let touch = EventPayload::Touch(Box::new(TouchEvent {
+            phase,
+            timestamp: 0.0,
+            points: vec![TouchPoint {
+                id: 1,
+                target: path[0],
+                path,
+                page,
+                location: page,
+                changed: true,
+                pointer_type: PointerType::Mouse,
+                pressure: 0.5,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                coalesced: Vec::new(),
+                eraser: false,
+                barrel: false,
+            }],
+            modifiers: Default::default(),
+            activated: None,
+        }));
+        self.core.component_event(ROOT_ID, EventKind::Touch, &touch);
+        self.settle();
+    }
+
+    /// What the editor's scroll view shows.
+    fn content(&self) -> NodeId {
+        let scroll = self.scroll();
+        let child = self.parents.iter().find(|(_, parent)| **parent == scroll);
+        *child.expect("the content").0
+    }
+
     /// How far below the viewport's top the target is.
     fn beside(&self) -> f32 {
         let label = label(TARGET);
@@ -382,4 +433,45 @@ fn a_drag_during_an_animated_scroll_keeps_the_view() {
         assert_eq!(window.sent, sent, "back: {back}");
         assert!(window.motion.is_none());
     }
+}
+
+/// So does a selection dragged past the edge, which scrolls the view on its
+/// own: where that scroll rests is not where the request sent it.
+#[test]
+fn a_selection_dragged_past_the_edge_during_an_animated_scroll_keeps_the_view() {
+    let mut window = Window::open();
+    window.jump();
+    for _ in 0..12 {
+        window.frame();
+    }
+    let page = point(px(60.0), px(300.0));
+    let press = EventPayload::Press(PressEvent {
+        position: point(page.x, page.y + px(window.offset - 10.0)),
+        page_position: page,
+        modifiers: Default::default(),
+        clicks: 1,
+    });
+    window
+        .core
+        .component_event(window.content(), EventKind::PressDown, &press);
+    window.mouse(TouchPhase::Start, 300.0);
+    let sent = window.sent.len();
+    window.mouse(TouchPhase::Move, 640.0);
+    let start = Instant::now();
+    while window.sent.len() < sent + 3 {
+        assert!(start.elapsed() < Duration::from_secs(10), "no scroll");
+        std::thread::sleep(Duration::from_millis(5));
+        let before = window.sent.len();
+        window.core.run_component_tasks();
+        window.settle();
+        if window.sent.len() > before {
+            window.at_once();
+        }
+    }
+    window.mouse(TouchPhase::End, 640.0);
+    let (sent, at) = (window.sent.clone(), window.offset);
+    window.event(EventKind::ScrollEnd);
+    window.settle();
+    window.rest();
+    assert_eq!((window.offset, window.sent), (at, sent));
 }
