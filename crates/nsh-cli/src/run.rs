@@ -421,7 +421,7 @@ pub(crate) fn run(
         // bundle around it.
         Target::Linux => {
             let id = crate::package::app_id(entry)?;
-            dev_desktop_entry(&id, &host);
+            let _entry = dev_desktop_entry(&id, &host);
             let mut command = Command::new(&host);
             command.env("NSH_DEV_APP_DIR", work.parent().expect("source directory"));
             command
@@ -610,21 +610,64 @@ fn run_web(
 /// outside a sandbox when an `<id>.desktop` entry names it: without one,
 /// global shortcuts (and the portal's other per-app services) are refused
 /// with "App info not found". A package installs its entry; a run in place
-/// gets a hidden one in `$XDG_DATA_HOME/applications`, written once and
-/// left there (`NoDisplay`, so no launcher lists it). An entry the app or
-/// the user installed is never touched.
-fn dev_desktop_entry(id: &str, exec: &Path) {
-    let Some(dir) = std::env::var_os("XDG_DATA_HOME")
+/// gets a hidden one in `$XDG_DATA_HOME/applications` (`NoDisplay`, so no
+/// launcher lists it) while it runs, until the value returned drops: it
+/// comes before the entry of an installed package of the app, which no
+/// launcher would list either. An entry the app or the user installed is
+/// never touched.
+fn dev_desktop_entry(id: &str, exec: &Path) -> Option<DevDesktopEntry> {
+    let dir = std::env::var_os("XDG_DATA_HOME")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-    else {
-        return;
-    };
-    if let Err(e) = write_dev_desktop_entry(&dir.join("applications"), id, exec) {
-        ui::warn(format!(
-            "could not write {id}.desktop for the desktop portal ({e}): global shortcuts may not register"
-        ));
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+    match write_dev_desktop_entry(&dir.join("applications"), id, exec) {
+        Ok(entry) => entry,
+        Err(e) => {
+            ui::warn(format!(
+                "could not write {id}.desktop for the desktop portal ({e}): global shortcuts may not register"
+            ));
+            None
+        }
+    }
+}
+
+/// The desktop entry of a run in place, which goes with the last run of the
+/// app: each holds a shared lock on a file next to it, `.<id>.desktop.run`
+/// (not on the entry, which the app replaces to add the links it opens).
+struct DevDesktopEntry {
+    path: PathBuf,
+    running: PathBuf,
+    lock: Option<fs::File>,
+}
+
+impl DevDesktopEntry {
+    fn hold(path: PathBuf) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let running = path.with_file_name(format!(".{name}.run"));
+        let lock = fs::File::create(&running)
+            .ok()
+            .filter(|file| file.try_lock_shared().is_ok());
+        Self {
+            path,
+            running,
+            lock,
+        }
+    }
+}
+
+impl Drop for DevDesktopEntry {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        let another_run = fs::File::open(&self.running)
+            .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        if another_run {
+            return;
+        }
+        let _ = fs::remove_file(&self.running);
+        // An installer or the user may have put their own there.
+        if fs::read_to_string(&self.path).is_ok_and(|text| text.contains(DEV_DESKTOP_MARK)) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -658,23 +701,27 @@ fn exec_argument(arg: &str) -> String {
     crate::package::desktop_entry_string(&quoted)
 }
 
-fn write_dev_desktop_entry(dir: &Path, id: &str, exec: &Path) -> anyhow::Result<()> {
+/// The entry in `dir`, `None` where there is one that is not a run's.
+fn write_dev_desktop_entry(
+    dir: &Path,
+    id: &str,
+    exec: &Path,
+) -> anyhow::Result<Option<DevDesktopEntry>> {
     let path = dir.join(format!("{id}.desktop"));
     if let Ok(existing) = fs::read_to_string(&path)
         && !existing.contains(DEV_DESKTOP_MARK)
     {
-        return Ok(());
+        return Ok(None);
     }
     let entry = format!(
         "[Desktop Entry]\nType=Application\nName={id}\nExec={}\nStartupWMClass={id}\nTerminal=false\nNoDisplay=true\n{DEV_DESKTOP_MARK}\n",
         exec_argument(&exec.to_string_lossy())
     );
-    if fs::read_to_string(&path).ok().as_deref() == Some(entry.as_str()) {
-        return Ok(());
+    if fs::read_to_string(&path).ok().as_deref() != Some(entry.as_str()) {
+        fs::create_dir_all(dir)?;
+        fs::write(&path, entry)?;
     }
-    fs::create_dir_all(dir)?;
-    fs::write(&path, entry)?;
-    Ok(())
+    Ok(Some(DevDesktopEntry::hold(path)))
 }
 
 /// Runs a Rust app (`nsh.json` `"root"`): its own runner, with no JS
@@ -765,9 +812,9 @@ fn run_rust_app(
             };
             let dir = run.join("run/nsh");
             resources(&dir)?;
-            if target == Target::Linux {
-                dev_desktop_entry(&id, &runner);
-            }
+            let _entry = (target == Target::Linux)
+                .then(|| dev_desktop_entry(&id, &runner))
+                .flatten();
             let mut command = Command::new(&runner);
             command.env("NSH_APP_DIR", &dir);
             if cfg!(target_os = "macos") {
@@ -3023,26 +3070,55 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nsh-dev-desktop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("com.example.a.desktop");
-        super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new("/x/host"))
-            .unwrap();
+        let write = |exec: &str| {
+            super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new(exec))
+                .unwrap()
+        };
+        let first = write("/x/host");
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(written.contains("NoDisplay=true") && written.contains("Exec=/x/host"));
         // Rewritten for a new host.
-        super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new("/y/host"))
-            .unwrap();
+        let second = write("/y/host");
         assert!(
             std::fs::read_to_string(&path)
                 .unwrap()
                 .contains("Exec=/y/host")
         );
-        // The app's installed entry stays.
+        // The app's installed entry stays, also when the runs end.
         std::fs::write(&path, "[Desktop Entry]\nName=A\n").unwrap();
-        super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new("/y/host"))
-            .unwrap();
+        assert!(write("/y/host").is_none());
+        drop((first, second));
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "[Desktop Entry]\nName=A\n"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Left behind, it hides the app's installed package from launchers
+    /// (#7724).
+    #[test]
+    fn dev_desktop_entry_goes_with_the_last_run() {
+        let dir = std::env::temp_dir().join(format!("nsh-dev-desktop-end-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("com.example.a.desktop");
+        let write = || {
+            super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new("/x/host"))
+                .unwrap()
+        };
+        let (first, second) = (write(), write());
+        // The app replaces the file to add its links.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, format!("{text}MimeType=x-scheme-handler/a;\n")).unwrap();
+        drop(first);
+        assert!(path.exists(), "another run needs it");
+        drop(second);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        // One a killed run left goes with the next.
+        std::fs::write(&path, text).unwrap();
+        drop(write());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3088,8 +3164,12 @@ mod tests {
         ];
         let mut failures = Vec::new();
         for program in programs {
-            super::write_dev_desktop_entry(&dir, "com.example.a", std::path::Path::new(program))
-                .unwrap();
+            let _entry = super::write_dev_desktop_entry(
+                &dir,
+                "com.example.a",
+                std::path::Path::new(program),
+            )
+            .unwrap();
             let path = dir.join("com.example.a.desktop");
             let written = std::fs::read_to_string(&path).unwrap();
             let raw = desktop_value(&written, "Exec")
@@ -3114,7 +3194,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("nsh-dev-desktop-quote-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        super::write_dev_desktop_entry(
+        let _entry = super::write_dev_desktop_entry(
             &dir,
             "com.example.a",
             std::path::Path::new("/my apps/host"),

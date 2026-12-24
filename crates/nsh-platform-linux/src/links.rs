@@ -12,6 +12,8 @@
 //!   (by path, or by name on the `PATH`): the types it lacks are added to
 //!   its `MimeType`, and a URL field code to its `Exec` when it has none,
 //!   every other line kept as it is;
+//! - one a development run of the app left behind (`nsh run`, ended before
+//!   it could remove it): it is NSH's, and goes ([`remove_leftover`]);
 //! - one that starts another executable (another copy of the app): it is
 //!   left alone. The copies share the application id, so whichever runs
 //!   gets the other's links through GApplication.
@@ -37,11 +39,56 @@ static EXEC_ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The key that marks an entry NSH wrote, which it may rewrite.
 const GENERATED: &str = "X-NSH-Generated";
 
+/// The key that marks the entry `nsh run` writes for the app it runs in
+/// place (crates/nsh-cli/src/run.rs), hidden from launchers.
+const DEVELOPMENT: &str = "X-NSH-Development";
+
 /// Sets the arguments the desktop entry starts the executable with before
 /// the URL: a development host names the app it runs (`--app-id …`),
 /// which a release runner reads from its package.
 pub fn set_exec_args(args: Vec<String>) {
     *EXEC_ARGS.lock().unwrap_or_else(|e| e.into_inner()) = args;
+}
+
+/// Removes the hidden entry of an earlier `nsh run` of the app that was
+/// killed: it comes before the one its package installed, and so hides the
+/// app from launchers.
+pub(crate) fn remove_leftover(app_id: &str) {
+    let Ok(exe) = nsh_core::restart::program_path() else {
+        return;
+    };
+    let path = glib::user_data_dir()
+        .join("applications")
+        .join(format!("{app_id}.desktop"));
+    let Ok(Some(text)) = read(&path) else {
+        return;
+    };
+    let this = exe.canonicalize().unwrap_or(exe);
+    let starts_this =
+        |program: &str| resolve(program).is_some_and(|p| p.canonicalize().is_ok_and(|p| p == this));
+    if !leftover(&text, starts_this) {
+        return;
+    }
+    // `nsh run` holds a lock on this file while it runs the app.
+    let running = path.with_file_name(format!(".{app_id}.desktop.run"));
+    if let Ok(file) = std::fs::File::open(&running)
+        && matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    {
+        return;
+    }
+    let _ = std::fs::remove_file(&running);
+    if let Err(e) = std::fs::remove_file(&path) {
+        log::warn!("nsh: cannot remove {}: {e}", path.display());
+    }
+}
+
+/// Whether the entry `text` is a development run's, and not of the run that
+/// started this executable (`starts_this` of its program).
+fn leftover(text: &str, starts_this: impl Fn(&str) -> bool) -> bool {
+    value(text, DEVELOPMENT).is_some_and(|v| v == "true")
+        && !value(text, "Exec")
+            .and_then(|exec| program(&exec))
+            .is_some_and(|program| starts_this(&program))
 }
 
 /// Makes the app's desktop entry open `schemes` and the files of
@@ -580,6 +627,22 @@ mod tests {
             ["/opt/b/b".to_owned(), folder.into_string().unwrap()]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_leftover_is_the_entry_of_another_executables_run() {
+        let run = "[Desktop Entry]\nType=Application\nName=com.a.b\nExec=/x/nsh-linux-host\n\
+                   StartupWMClass=com.a.b\nTerminal=false\nNoDisplay=true\n\
+                   X-NSH-Development=true\n";
+        let starts = |exe: &'static str| move |program: &str| program == exe;
+        // The installed app finds it; the run itself needs it.
+        assert!(leftover(run, starts("/usr/lib/com.a.b/B")));
+        assert!(!leftover(run, starts("/x/nsh-linux-host")));
+        // An installer's, the user's and NSH's own stay.
+        let other = run.replace("X-NSH-Development=true\n", "");
+        assert!(!leftover(&other, starts("/usr/lib/com.a.b/B")));
+        let own = run.replace(DEVELOPMENT, GENERATED);
+        assert!(!leftover(&own, starts("/usr/lib/com.a.b/B")));
     }
 
     #[test]
