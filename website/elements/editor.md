@@ -64,6 +64,11 @@ width. Code and Latin text wrap at spaces, so operators such as `->` and paths s
 Korean text wraps where Unicode's line breaking rules allow, as text elsewhere does: between characters, and never
 before closing punctuation such as `，` or `）` or after opening punctuation such as `「`.
 
+A very long line, such as a minified file's, opens and edits as quickly as any other. Without `softWrap` it shows its
+first 10,000 characters and a `⋯`; with `softWrap` it shows whole. The text itself is always complete: the end of the
+line is selected, copied, found, edited and saved with the rest, and a caret or a match there shows at the `⋯`. Lines
+of more than 20,000 characters show without the built-in highlighting.
+
 ## The text
 
 - **Controlled**: pass `value` and set it again in `onChange`, which reports the whole new text. A `value` the app

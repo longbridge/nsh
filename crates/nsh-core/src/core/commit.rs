@@ -591,6 +591,13 @@ impl<M: TextEngine> Core<M> {
                     self.remember_app_menu(desktop);
                 }
             }
+            if let Command::Notification(crate::notifications::NotificationCommand::Show {
+                notification,
+                ..
+            }) = &mut command
+            {
+                self.resolve_notification_icon(notification);
+            }
             // Lists resolved theirs in `update_lists`; a scroll view can
             // still scroll to its end.
             match &command {
