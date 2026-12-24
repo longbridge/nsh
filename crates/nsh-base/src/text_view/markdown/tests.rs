@@ -2001,3 +2001,49 @@ fn markdown_inside_an_aligned_div_takes_its_alignment() {
         ]
     );
 }
+
+/// `markdown-rs` panics on a comment left open in an item before a list of the
+/// other kind: the text is read as CommonMark does, two lists, given at once or
+/// streamed, and what is around it as ever. In MDX too, which has no comments.
+#[test]
+fn a_list_after_an_unclosed_comment_is_read() {
+    let source = "# Notes\n\n- <!-- c\n\n1) z\n\nThe *end*.\n";
+    let expected = md(source);
+    let [
+        Block::Heading { .. },
+        Block::List { ordered: false, .. },
+        Block::List {
+            ordered: true,
+            items,
+            ..
+        },
+        end,
+    ] = expected.blocks.as_slice()
+    else {
+        panic!("{expected:?}");
+    };
+    assert_eq!(*items, vec![item(vec![p(vec![t("z")])])]);
+    assert_eq!(*end, p(vec![t("The "), em(vec![t("end")]), t(".")]));
+
+    let parser = Parser::new().options(MarkdownOptions {
+        streaming: true,
+        ..options()
+    });
+    let mut incremental = super::incremental::Incremental::default();
+    for end in 1..=source.len() {
+        let text = source[..end].to_owned().into();
+        let read = incremental.parse(&parser, &text).document();
+        assert_eq!(
+            read,
+            parser.markdown(&source[..end]),
+            "{:?}",
+            &source[..end]
+        );
+    }
+
+    let mdx = Parser::new().options(MarkdownOptions {
+        mdx: true,
+        ..options()
+    });
+    assert_eq!(mdx.markdown(source).blocks.len(), 4);
+}

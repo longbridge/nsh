@@ -50,7 +50,7 @@ use super::{
     extension::{ConversionId, ParseContext, ReadChildren},
     html,
 };
-use crate::mdast_tree::{Mdast, plain_text};
+use crate::mdast_tree::{self, Mdast, plain_text};
 
 /// How deep blocks and inline content are read: deeper content is text.
 const MAX_DEPTH: usize = 32;
@@ -286,27 +286,15 @@ fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
         LONGEST_PARSE.with(|longest| longest.set(longest.get().max(text.len())));
         PARSED_BYTES.with(|bytes| bytes.set(bytes.get() + text.len()));
     }
-    let mdx = parser.options.mdx;
-    match markdown::to_mdast(text, &options(parser, first, mdx)) {
-        Ok(root) => root,
-        // Only MDX fails (JSX not closed yet, a stray `{`): the text is
-        // then read as Markdown.
-        Err(err) => {
-            log::debug!("TextView: MDX not read ({err}), read as Markdown");
-            markdown::to_mdast(text, &options(parser, first, false)).unwrap_or_else(|_| {
-                Node::Root(mdast::Root {
-                    children: vec![Node::Paragraph(mdast::Paragraph {
-                        children: vec![Node::Text(mdast::Text {
-                            value: text.to_owned(),
-                            position: None,
-                        })],
-                        position: None,
-                    })],
-                    position: None,
-                })
-            })
+    if parser.options.mdx {
+        match mdast_tree::read(text, &options(parser, first, true)) {
+            Ok(root) => return root,
+            // JSX not closed yet, a stray `{`: the text is then read as
+            // Markdown.
+            Err(err) => log::debug!("TextView: MDX not read ({err}), read as Markdown"),
         }
     }
+    mdast_tree::read_in_parts(text, options(parser, first, false))
 }
 
 /// `markdown-rs`'s options for `parser`'s.

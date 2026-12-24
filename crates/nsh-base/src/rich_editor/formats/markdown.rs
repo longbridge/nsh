@@ -44,7 +44,7 @@ use serde_json::Value;
 
 use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions, block_image};
 use crate::{
-    mdast_tree::{Mdast, plain_text},
+    mdast_tree::{Mdast, plain_text, read_in_parts},
     rich_editor::{
         model::{Attrs, Fragment, Mark, Node, Schema},
         tables::{TableRole, colspan, rowspan, table_node_types, table_role},
@@ -213,7 +213,7 @@ impl DocFormat for MarkdownFormat {
     type Error = FormatError;
 
     fn parse(&self, schema: &Schema, input: &str) -> Result<Node, FormatError> {
-        let roots = read_mdast(input)?;
+        let roots = read_mdast(input);
         let reader = Reader {
             schema,
             names: &self.names,
@@ -264,25 +264,21 @@ const PART: usize = 16 * 1024;
 /// came before ([`part_ends`]), and each part is parsed alone. Link and
 /// footnote definitions apply to the whole text, so a text whose parts
 /// define any is parsed again as a whole.
-fn read_mdast(input: &str) -> Result<Vec<Mdast>, FormatError> {
-    let parse = |text: &str| {
-        markdown::to_mdast(text, &markdown::ParseOptions::gfm())
-            .map(Mdast)
-            .map_err(|e| FormatError::Markdown(e.to_string()))
-    };
+fn read_mdast(input: &str) -> Vec<Mdast> {
+    let parse = |text: &str| Mdast(read_in_parts(text, markdown::ParseOptions::gfm()));
     let ends = part_ends(input, PART);
     if ends.len() > 1 {
         let mut start = 0;
         let mut roots = Vec::with_capacity(ends.len());
         for end in ends {
-            roots.push(parse(&input[start..end])?);
+            roots.push(parse(&input[start..end]));
             start = end;
         }
         if !roots.iter().any(|root| definitions(root).next().is_some()) {
-            return Ok(roots);
+            return roots;
         }
     }
-    Ok(vec![parse(input)?])
+    vec![parse(input)]
 }
 
 /// Link and footnote definitions in document order, including those in containers.
@@ -3079,6 +3075,24 @@ mod tests {
             .parse(&starter::schema(), "| a | b |\n| - | - |\n| c | d |\n")
             .unwrap();
         assert!(plain.text_content().contains('c'));
+    }
+
+    /// `markdown-rs` panics on these: the comment of the first item is not
+    /// closed, and a list of the other kind follows.
+    #[test]
+    fn a_list_after_an_unclosed_comment_is_read() {
+        let schema = starter::schema();
+        for (md, kinds) in [
+            ("- <!-- c\n\n1) z", ["bulletList", "orderedList"]),
+            ("1. <!-- c\n\n- z", ["orderedList", "bulletList"]),
+        ] {
+            let doc = MarkdownFormat::default().parse(&schema, md).unwrap();
+            let read: Vec<_> = (0..doc.child_count())
+                .map(|i| doc.child(i).ty().name().to_owned())
+                .collect();
+            assert_eq!(read, kinds, "{md:?}");
+            assert_eq!(doc.child(1).text_content(), "z");
+        }
     }
 
     #[test]

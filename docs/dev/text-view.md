@@ -32,6 +32,9 @@ colored with the theme's tokens; the app restyles each part over it.
   recursion, and markdown-rs's tree, as deep as the input nests, is dropped without it (`mdast_tree.rs`, which
   `RichEditor`'s Markdown format uses too), so a reply of thousands of nested quotes or lists cannot run the stack
   out. Streaming repair removes trailing marker runs (`a * * *`) in a loop for the same reason.
+  markdown-rs panics on a few texts (a comment left open in a list item before a list of the other kind): `TextView`
+  and `RichEditor` then read the text in parts, split at the line it panics at (`mdast_tree.rs`). The web runtime
+  aborts on a panic, so there it is not caught.
 - **Blocks are rows of an `Each`, keyed by position and kind** (`BlockKey`, avoiding heap allocations for built-in blocks). A streamed reply grows at its
   end: the blocks before it parse to equal values and keep their nodes, the block being written keeps its row (same
   position, same kind) and only that row is made again. A block that changes kind mid-stream (a paragraph becoming a

@@ -4670,8 +4670,8 @@ mod tests {
                 .map(|_| FRAGMENTS[rng.below(FRAGMENTS.len())])
                 .collect();
             let step = 1 + rng.below(24);
-            // `markdown-rs` panics on a few inputs (see `random`).
-            let Ok(whole) = catch_unwind(AssertUnwindSafe(|| parse_whole(parser, &source))) else {
+            // `markdown-rs` cannot read a few inputs whole (see `random`).
+            let Some(whole) = unless_split(|| parse_whole(parser, &source)) else {
                 continue;
             };
             let mut incremental = Incremental::default();
@@ -4689,6 +4689,14 @@ mod tests {
             moved += usize::from(incremental.boundary() > 0);
         }
         assert!(moved > 100, "the boundary moved in {moved} documents");
+    }
+
+    /// What `read` makes, or `None` when `markdown-rs` panicked on a text it
+    /// read, which was then split.
+    fn unless_split<T>(read: impl FnOnce() -> T) -> Option<T> {
+        let before = crate::mdast_tree::SPLIT_TEXTS.get();
+        let made = read();
+        (crate::mdast_tree::SPLIT_TEXTS.get() == before).then_some(made)
     }
 
     struct Rng(u64);
@@ -4871,11 +4879,11 @@ mod tests {
                     end += 1;
                 }
                 let text = &source[..end];
-                // `markdown-rs` panics on a few inputs (an unwrap in its
-                // tree builder): a text it cannot read whole says nothing
-                // about reading it in parts, and the text after it is
-                // another document.
-                let Ok(whole) = catch_unwind(AssertUnwindSafe(|| parser.markdown(text))) else {
+                // `markdown-rs` panics on a few inputs, which are then split
+                // where it does (`read_in_parts`): a text it cannot read whole
+                // says nothing about reading it in parts, and the text after
+                // it is another document.
+                let Some(whole) = unless_split(|| parser.markdown(text)) else {
                     panicked += 1;
                     break;
                 };
@@ -4952,7 +4960,6 @@ mod tests {
     /// replaced by random fragments, read both ways.
     #[test]
     fn random_edits() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
         for _ in 0..3000 {
             let parser = parser(rng.below(2) == 0);
@@ -4981,8 +4988,7 @@ mod tests {
                     piece(&mut rng, count),
                     &source[end..]
                 );
-                let Ok(whole) = catch_unwind(AssertUnwindSafe(|| parser.markdown(&replaced)))
-                else {
+                let Some(whole) = unless_split(|| parser.markdown(&replaced)) else {
                     break;
                 };
                 let read = incremental.parse(&parser, &shared(&source)).document();
@@ -5627,7 +5633,6 @@ mod tests {
     #[test]
     #[ignore]
     fn random_non_definition_documents_at_length() {
-        use std::panic::{AssertUnwindSafe, catch_unwind};
         let mut hook = Some(std::panic::take_hook());
         std::panic::set_hook(Box::new(|_| {}));
         let non_def: Vec<&str> = FRAGMENTS
@@ -5655,7 +5660,7 @@ mod tests {
                     end += 1;
                 }
                 let text = &source[..end];
-                let Ok(whole) = catch_unwind(AssertUnwindSafe(|| parser.markdown(text))) else {
+                let Some(whole) = unless_split(|| parser.markdown(text)) else {
                     panicked += 1;
                     break;
                 };
