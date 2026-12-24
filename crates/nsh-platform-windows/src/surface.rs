@@ -1864,13 +1864,11 @@ impl Surface {
     pub(crate) fn note_host_closed(&self) {
         if !self.composition_restored.get() && !crate::native::has_composed_hosts(self) {
             // A window with a `base` keeps its tree after the release:
-            // if layers were arranged in it, take them out (a frame
-            // without a composition never arranges) and draw whole, so
-            // no stale layer stays on top.
-            if self.composition().is_some()
-                && let Some(base) = self.base.borrow().clone()
-            {
-                base.arrange(&[], &[]);
+            // draw whole once, so the next frame takes the arranged
+            // layers out of it (see `composed_placed`'s base fallback).
+            // Arranging them out here instead would commit the empty
+            // tree before that frame redraws, blanking them for a frame.
+            if self.composition().is_some() && self.base.borrow().is_some() {
                 self.invalidate_main();
             }
             *self.composition.borrow_mut() = Default::default();
@@ -2172,6 +2170,11 @@ impl Surface {
         composed: Vec<crate::render::Composed>,
         layers: &[usize],
     ) {
+        // Released (`note_host_closed`): fall back to the kept `base`
+        // tree so this frame's arrange takes its leftover layers out,
+        // in the same commit as the frame that redraws without them.
+        let base = self.base.borrow().clone();
+        let composition = composition.or(base.as_deref());
         composed_placed(self.hwnd(), &self.composed, composition, composed, layers);
     }
 

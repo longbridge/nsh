@@ -1217,29 +1217,75 @@ mod tests {
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 
-    /// Releasing the last hosted item takes the arranged layers out of a
-    /// kept (`base`) tree and queues a whole frame: a frame without a
-    /// composition never arranges, so they would stay on top stale.
+    /// Releasing the last hosted item queues a whole frame that takes
+    /// the arranged layers out of a kept (`base`) tree: until that
+    /// frame draws they stay (no blank frame), after it they are gone
+    /// (a frame without a composition never arranges).
     #[test]
     fn closing_the_last_host_takes_layers_out_of_a_kept_tree() {
-        let Ok(gfx) = crate::gfx::get() else {
-            return;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
         };
+
+        struct StubItem(IDCompositionVisual2);
+
+        impl crate::view::Hosted for StubItem {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn visual(&self) -> Option<IDCompositionVisual2> {
+                Some(self.0.clone())
+            }
+        }
+
         let (app, c) = see_through();
         let surface = app.surface();
         surface.compose().expect("the base is picked up");
-        let target = c.layer_target(&gfx, 0, (64, 64), 1.0).unwrap();
-        drop(target);
         // SAFETY: a visual on the test's own device.
         let visual = unsafe { c.device().CreateVisual() }.unwrap();
-        c.arrange(&[Some(visual)], &[0]);
-        assert_eq!(c.order.borrow().len(), 2, "the visual and its layer");
+        let view = crate::view::NshView::new(9, nsh_core::ViewKind::View);
+        view.insert_before(&surface.root, None);
+        {
+            let mut s = view.state_mut();
+            s.frame = crate::geom::rect(10.0, 10.0, 100.0, 50.0);
+            s.natives.push(crate::view::Native {
+                item: Rc::new(StubItem(visual)) as Rc<dyn crate::view::Hosted>,
+                rect: crate::geom::rect(10.0, 10.0, 100.0, 50.0),
+            });
+        }
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 200.0, 120.0);
+        surface.paint();
+        let arranged = c.order.borrow().len();
+        assert!(arranged >= 1, "the item's visual is arranged");
+        view.state_mut().natives.clear();
         let _ = surface.take_damage();
         assert!(!surface.has_damage());
         surface.note_host_closed();
         assert!(surface.composition().is_none());
-        assert!(c.order.borrow().is_empty(), "layers taken out");
+        assert_eq!(
+            c.order.borrow().len(),
+            arranged,
+            "layers stay until the next frame takes them out"
+        );
         assert!(surface.has_damage(), "a whole frame is queued");
+        // The hidden window's frame can sit in target/present retry
+        // after the release; pump so its retry timer fires.
+        for _ in 0..10 {
+            surface.paint();
+            if c.order.borrow().is_empty() {
+                break;
+            }
+            let mut msg = MSG::default();
+            // SAFETY: dispatching messages taken from this thread's queue.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        assert!(c.order.borrow().is_empty(), "the next frame took them out");
         app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
