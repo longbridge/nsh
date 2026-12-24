@@ -236,8 +236,21 @@ void main(){
       const names = (x, at = {}) => (y) => (at[y] ??= gl.getUniformLocation(x, y)); uf = names(progs[0]); u = names(progs[1]); ready = true; start = performance.now(); waveAt = start + 500; wake();
     }; wait();
   }
-  // the slogan is as wide as the name above it
-  const title = document.querySelector(".h-name"), fit = () => { const a = title.querySelector("h1 span"), p = title.querySelector("p"), t = p.firstElementChild; p.style.fontSize = ""; const x = a.getBoundingClientRect().width, y = t.getBoundingClientRect().width; if (x && y) p.style.fontSize = parseFloat(getComputedStyle(p).fontSize) * x / y + "px"; };
+  // The slogan is as wide as the name above it, and both start on the page's edge: by their ink, since the room a
+  // letter keeps at its sides grows with its size and would leave the edges a few pixels apart.
+  const title = document.querySelector(".h-name"), pen = document.createElement("canvas").getContext("2d");
+  // the line's own width, less the room its first and last letters keep at their sides
+  const ink = (el, text) => {
+    const s = getComputedStyle(el), all = [...text.textContent.trim()]; pen.font = `${s.fontWeight} ${s.fontSize} ${s.fontFamily}`;
+    const first = pen.measureText(all[0]), last = pen.measureText(all[all.length - 1]), left = -first.actualBoundingBoxLeft;
+    const right = last.width - last.actualBoundingBoxRight + (parseFloat(s.letterSpacing) || 0);
+    return { left, width: text.getBoundingClientRect().width - left - right };
+  };
+  const fit = () => {
+    const h = title.querySelector("h1"), p = title.querySelector("p"), name = h.firstElementChild, slogan = p.firstElementChild; p.style.fontSize = "";
+    const a = ink(h, name), b = ink(p, slogan); if (!a.width || !b.width || document.documentElement.dir === "rtl") return;
+    const k = a.width / b.width; p.style.fontSize = parseFloat(getComputedStyle(p).fontSize) * k + "px"; h.style.marginLeft = -a.left + "px"; p.style.marginLeft = -b.left * k + "px";
+  };
   document.fonts.ready.then(fit); let timer; new ResizeObserver(() => { fit(); layout(); clearTimeout(timer); timer = setTimeout(paint, 60); wake(); }).observe(hero);
   new IntersectionObserver((es) => { seen = es[es.length - 1].isIntersecting; if (seen) wake(); }).observe(hero); document.addEventListener("visibilitychange", wake); new MutationObserver(() => { paint(); wake(); }).observe(document.documentElement, { attributeFilter: ["class"] }); layout(); paint();
 })();
