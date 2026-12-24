@@ -663,7 +663,7 @@ pub fn player() -> impl IntoElement {
 
 | 属性 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
-| `src` | `string` | | 视频的 URL。 |
+| `src` | `string` | | 视频的 URL，也可以是 `blob:` URL（`URL.createObjectURL`）或 `data:` URI。`onLoad` 之后就可以撤销 `blob:` URL。 |
 | `poster` | `string` | | 视频加载时显示的图片，直到第一帧就绪。 |
 | `paused` | `boolean` | `false` | 暂停播放。 |
 | `muted` | `boolean` | `false` | 静音。 |

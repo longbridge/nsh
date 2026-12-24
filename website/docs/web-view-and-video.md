@@ -680,7 +680,7 @@ In Rust, `video(url)` makes the player (the URL a value, a signal or a closure) 
 
 | Prop | Type | Default | Description |
 |---|---|---|---|
-| `src` | `string` | | The video's URL. |
+| `src` | `string` | | The video's URL, a `blob:` URL (`URL.createObjectURL`) or a `data:` URI. A `blob:` URL can be revoked from `onLoad` on. |
 | `poster` | `string` | | An image shown while the video loads, until its first frame is ready. |
 | `paused` | `boolean` | `false` | Playback is paused. |
 | `muted` | `boolean` | `false` | No sound. |

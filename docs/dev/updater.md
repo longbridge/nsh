@@ -39,7 +39,8 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
      `Application.restart()` does (`DesktopCommand::Restart`): this run quits, and the new version starts once it has
      exited (`nsh_core::restart`). Or `installOnQuit` unpacks and checks it now (`Installation::stage`) and leaves the
      swap (`Staged::finish`) for when the app quits: the desktop runners call `nsh_core::restart::run_at_exit` once
-     their run has ended, before a restart, and the user's next start opens the new version.
+     their run has ended, before a restart, and the user's next start opens the new version. On macOS a system quit
+     the app approved ends the process inside AppKit, so `applicationWillTerminate:` calls it too.
    - On Android, `nsh-platform-android` installs an `AndroidUpdater` hook (`Updater.java`, `nsh_core::runtime::set_android_updater`)
      in `JNI_OnLoad`. `canInstall` requires `REQUEST_INSTALL_PACKAGES` declared in the manifest, NSH's narrow
      `com.longbridge.nsh.UpdateApkProvider` registered at `<package>.nsh-updater` (`!exported`, `grantUriPermissions`,
