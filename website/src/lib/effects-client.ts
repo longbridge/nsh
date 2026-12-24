@@ -50,10 +50,10 @@ async function early(address: string) {
 
 /** Which of its `stills` an effect's page shows in a window of this size: the stage and the choice of `EffectDetail.astro`. */
 export function shapeIn(width: number, height: number, stills: Opens['stills']): Shape {
-  const wide = Math.min(width - (width <= 800 ? 32 : 48), 1280) - 2;
-  const most = width <= 640 ? Infinity : width <= 800 ? width - 36 : width < 900 ? Infinity : (width - 48) * 0.597;
-  const high = Math.min(Math.max(height - 236, 608), 768, Math.max(256, height - 128), most) - 2;
-  const ratio = wide / high;
+  const wide = Math.min(width - (width <= 800 ? 32 : 48), 1280);
+  const most = width <= 800 ? width - 36 : width < 900 ? Infinity : (width - 48) * 0.597;
+  const high = Math.min(Math.max(256, height - 128), ...(width <= 640 ? [800, (wide * 720) / 358] : [Math.max(height - 236, 608), 768, most])) - 2;
+  const ratio = (wide - 2) / high;
   if (stills.flat && ratio >= 2.1 && high <= 480) return 'flat';
   if (stills.short && ratio >= 8 / 15 && ratio <= 1) return 'short';
   if (stills.square && ratio > 0.9 && ratio <= 1.2) return 'square';
