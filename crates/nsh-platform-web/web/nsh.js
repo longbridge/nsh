@@ -280,6 +280,10 @@ const ENTER_LATE_MS = 250;
  * (a connection that went dead without the browser noticing, a proxy that
  * holds the response) would otherwise hold every later load of the module. */
 const SIDE_STALL_MS = 10_000;
+/** How long a shader's picture stays as it is before its canvas goes
+ * (`dropStillPictures`): longer than the pauses of content that keeps
+ * changing, whose canvas is drawn again in place. */
+const STILL_PICTURE_MS = 1000;
 
 /** A side module download's progress (`compileSide`): when it last
  * progressed (`at`), whether it still waits on the network (`waiting`), and
@@ -6259,6 +6263,7 @@ class Player {
     }
     cx.setTransform(ratio, 0, 0, ratio, m * ratio, m * ratio);
     s.fresh[input] = true;
+    c._paintedAt = performance.now();
     return { canvas: c, cx };
   }
 
@@ -6967,6 +6972,12 @@ class Player {
   /** The texture of picture `input` (transparent without one), uploaded again after a paint. */
   shaderTexture(gl, s, input) {
     const picture = s.pictures[input];
+    // Its canvas went (`dropStillPictures`): the texture still shows it.
+    const kept = !picture && !s.fresh[input] && s.textures[input];
+    if (kept) {
+      gl.bindTexture(gl.TEXTURE_2D, kept);
+      return kept;
+    }
     if (!picture) {
       if (!this._emptyTexture) {
         this._emptyTexture = gl.createTexture();
@@ -6993,8 +7004,38 @@ class Player {
       for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) {
         gl.texParameteri(gl.TEXTURE_2D, k, v);
       }
+      if (input < 2) this.stillPicturesTimer ??= setTimeout(() => this.dropStillPictures(), STILL_PICTURE_MS);
     }
     return t;
+  }
+
+  /**
+   * Lets go of the canvases of pictures that have not changed for
+   * `STILL_PICTURE_MS`: their textures show them from then on, and a
+   * change paints a new canvas. Only what a view holds and what is behind
+   * it: a transition's pictures go with it (`endTransition`).
+   */
+  dropStillPictures() {
+    this.stillPicturesTimer = null;
+    const now = performance.now();
+    let next = Infinity;
+    for (const { _shader: s } of this.shaderViews) {
+      if (!s) continue;
+      for (const input of [0, 1]) {
+        const c = s.pictures[input];
+        // One not uploaded yet is all there is of it.
+        if (!c || s.fresh[input] || !s.textures[input]) continue;
+        const left = c._paintedAt + STILL_PICTURE_MS - now;
+        if (left > 0) {
+          next = Math.min(next, left);
+          continue;
+        }
+        // Frees its pixels now, not when it is collected.
+        c.width = c.height = 0;
+        s.pictures[input] = null;
+      }
+    }
+    if (next < Infinity) this.stillPicturesTimer = setTimeout(() => this.dropStillPictures(), Math.ceil(next));
   }
 
   /**
