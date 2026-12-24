@@ -60,6 +60,10 @@ const external = arrow('M7 7h10v10M7 17 17 7');
     )}
   </div>
 
+  {effect.squareTo && <style is:inline set:html={`@container (min-aspect-ratio: 6/5) and (max-aspect-ratio: ${effect.squareTo}) {
+    .effect__still [data-opening="wide"] { display: none !important; }
+    .effect__still [data-opening="square"] { display: block !important; }
+  }`} />}
   <div class="effect__stage" data-stage={effect.stage}>
     {hasPlayer()
       ? <div class="effect__device"><iframe data-src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe>

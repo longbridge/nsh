@@ -141,6 +141,8 @@ test('the still that is loaded ahead has the shape of the stage it will open on'
   expect(shapes('wide')).toEqual(windows.map(() => 'wide'));
   expect(shapes('wide', 'tall')).toEqual(['tall', 'tall', 'tall', 'wide', 'wide', 'wide', 'wide', 'wide', 'wide', 'wide']);
   expect(shapes('wide', 'tall', 'square')).toEqual(['tall', 'tall', 'tall', 'square', 'square', 'wide', 'wide', 'wide', 'wide', 'wide']);
+  // An effect can keep its square opening on wider stages.
+  expect([[820, 1180], [1024, 768], [1440, 900]].map(([width, height]) => client.shapeIn(width, height, { wide: '/a', tall: '/b', square: '/c' }, 1.7))).toEqual(['square', 'square', 'wide']);
   expect(shapes('wide', 'tall', 'short', 'flat')).toEqual(['short', 'short', 'tall', 'wide', 'wide', 'flat', 'wide', 'wide', 'wide', 'wide']);
 });
 

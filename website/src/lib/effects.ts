@@ -49,6 +49,7 @@ export type Shape = 'wide' | 'tall' | 'square' | 'short' | 'flat';
 export interface Opens {
   files: string[];
   stills: Partial<Record<Shape, string>>;
+  squareTo?: number;
 }
 
 export interface Effect {
@@ -59,6 +60,8 @@ export interface Effect {
   demo: string;
   /** `phone` for an effect in the style of a phone app, `wide` for one of a website or desktop app. */
   stage: StageKind;
+  /** Up to how many times as wide as high a stage shows its square opening, when that is more than 1.2. */
+  squareTo?: number;
   /** What it does, in one line. */
   description: string;
   /** Where it is useful, in one line. */
@@ -100,6 +103,7 @@ const NEEDED: Record<string, (value: any) => boolean> = {
   techniques: texts,
   platforms: texts,
   stage: (value) => value === 'wide' || value === 'phone',
+  squareTo: (value) => value === undefined || (typeof value === 'number' && value > 1.2 && value <= 2),
   since: (value) => value === undefined || (typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value)),
   credit: (value) => value?.kind === 'own' || (value?.kind === 'inspired' && [value, ...(value.also ?? [])].every((source) => text(source?.title) && text(source.creator) && link(source.url))),
 };
@@ -209,6 +213,7 @@ export const opensWith = (effect: Effect): Opens => {
   return {
     files: [url(`effects/${effect.id}`), stagedPlayer(effect).split('#')[0], `${BASE}play/demos/${effect.demo}.js`],
     stills: openings(effect),
+    squareTo: effect.squareTo,
   };
 };
 

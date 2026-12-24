@@ -37,7 +37,7 @@ beforeAll(() => {
   put('effects/unsaid/App.tsx', '');
   put('effects/unsaid/effect.json', { ...about, techniques: undefined });
   put('effects/undated/App.tsx', '');
-  put('effects/undated/effect.json', { ...about, since: 12 });
+  put('effects/undated/effect.json', { ...about, since: 12, squareTo: 5 });
   put('effects/uncredited/App.tsx', '');
   put('effects/uncredited/effect.json', { ...about, credit: { kind: 'inspired', title: 'Work' } });
 });
