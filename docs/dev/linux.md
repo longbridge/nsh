@@ -201,6 +201,8 @@ bubble back up. What NSH adds:
   Ctrl+Return submits, Shift+Return and Alt+Return reach the text view and insert a line break. That return goes to
   the input method first (`TextView::im_context_filter_keypress`): one that commits a composition submits nothing. A
   single line submits from `gtk::Text`'s `activate`, which GTK emits only after the input method passed on the return.
+  An editor given up (its input unmounted, or `multiline` changed) is taken off its input method: the Fcitx and IBus
+  modules hold their client widget, which would keep it alive.
 - **At the window**, keys nothing focused used: going back (`navigation::key_pressed`: Escape, which cancels an active
   composition first, then leaves a focused field unless the field is in the newest dialog, which then goes back (a
   stack in it pops, else it gets `onRequestClose`, `"cancel"`), as native dialogs close on the first Escape, or the
