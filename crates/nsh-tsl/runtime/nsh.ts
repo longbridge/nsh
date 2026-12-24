@@ -16,6 +16,7 @@ import {
 import { bindProp, element, insert, prop, rootNode, spread } from "nsh:rt";
 import {
   colorScheme as colorSchemeName,
+  environmentJson,
   hostAvailable,
   hostCall,
   hostParams,
@@ -25,14 +26,17 @@ import {
   setHostListener,
 } from "native:nsh";
 import { reduceMotion as reduceMotionNow } from "native:nsh-animated";
+import { insetsKey } from "nsh:navigation";
 // The declarations' types (the module imports this one's values back).
 import type { GpuViewProps, NativeComponentProps, NativeComponentSpec, PlatformInfo } from "nsh:decl.d.ts";
 import type {
+  Edges,
   ImageProps,
   JSX,
   OS,
   OverlayProps,
   ScrollProps,
+  Size,
   TextProps,
   ViewProps,
 } from "nsh:types";
@@ -204,6 +208,36 @@ export const colorScheme: Accessor<"light" | "dark"> = (): "light" | "dark" => {
 };
 
 /** Whether the user asked for less motion (reactive). */
+/** The environment's facts the accessors below read, as `environmentJson()` gives them. */
+interface EnvironmentFacts {
+  window: Size;
+  safeArea: Edges;
+  keyboard: { height: number; duration: number };
+  fontScale: number;
+  pixelRatio: number;
+  locale: string;
+}
+
+/** The environment now, read again when the platform reports a change. */
+const facts$ = computed<EnvironmentFacts>((): EnvironmentFacts => {
+  environment();
+  return JSON.parse<EnvironmentFacts>(environmentJson());
+});
+
+export const windowSize: Accessor<Size> = (): Size => facts$().window;
+export const safeArea: Accessor<Edges> = (): Edges => facts$().safeArea;
+export const keyboardFrame: Accessor<{ height: number; duration: number }> = (): { height: number; duration: number } =>
+  facts$().keyboard;
+/** The insets of the page or dialog around (`nsh:navigation` provides
+ * them), else the surface's safe area. */
+export function safeAreaInsets(): Accessor<Edges> {
+  const found = lookup(insetsKey);
+  return found.found ? (found.value as Accessor<Edges>) : safeArea;
+}
+export const fontScale: Accessor<number> = (): number => facts$().fontScale;
+export const pixelRatio: Accessor<number> = (): number => facts$().pixelRatio;
+export const locale: Accessor<string> = (): string => facts$().locale;
+
 export const reduceMotion: Accessor<boolean> = (): boolean => {
   environment();
   return reduceMotionNow();

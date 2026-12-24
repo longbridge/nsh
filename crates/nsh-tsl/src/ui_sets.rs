@@ -122,6 +122,15 @@ pub(crate) fn modules(
         let Some(specifier) = set.specifier() else {
             continue;
         };
+        // (`nsh`'s and `nsh/desktop`'s Rust modules go under the runtime's
+        // own modules of those names.)
+        let public = !matches!(specifier, "nsh" | "nsh/desktop");
+        let specifier = if public {
+            specifier.to_owned()
+        } else {
+            format!("{specifier}:rust")
+        };
+        let specifier = specifier.as_str();
         let decl_name = format!("{specifier}:decl.d.ts");
         let impl_name = format!("{specifier}:impl");
         let dts = with_imports(&nsh_core::element::declarations(set, &[]), known);
@@ -159,13 +168,16 @@ pub(crate) fn modules(
         }
         if let Some(dir) = std::env::var_os("NSH_TSL_DUMP") {
             let dir = std::path::Path::new(&dir);
-            let file = specifier.replace('/', "_");
+            let file = specifier.replace(['/', ':'], "_");
             let _ = std::fs::write(dir.join(format!("{file}.impl.ts")), &implementation);
             let _ = std::fs::write(dir.join(format!("{file}.decl.d.ts")), &decl);
         }
         let has_default = implementation.contains("\nexport default ");
         out.push((impl_name, implementation));
         out.push((decl_name, decl));
+        if !public {
+            continue;
+        }
         out.push((
             specifier.to_owned(),
             format!(
@@ -231,7 +243,7 @@ fn with_imports(dts: &str, known: &[(&str, std::collections::HashSet<String>)]) 
 }
 
 /// The identifiers in `text`.
-fn words_of(text: &str) -> std::collections::BTreeSet<String> {
+pub(crate) fn words_of(text: &str) -> std::collections::BTreeSet<String> {
     let mut words = std::collections::BTreeSet::new();
     let mut word = String::new();
     for c in text.chars().chain([' ']) {
@@ -489,6 +501,14 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
                 );
             } else if f.setter {
                 let _ = writeln!(body, "  set {}({params}) {{\n    {call};\n  }},", f.name);
+            } else if !f.overloads.is_empty() {
+                // (Overloads: through `any`, converted to the declared
+                // type's function by an adapter.)
+                let _ = writeln!(
+                    body,
+                    "  {}: ((...args: any[]): {ret} => {call}) as any,",
+                    f.name
+                );
             } else {
                 let _ = writeln!(
                     body,

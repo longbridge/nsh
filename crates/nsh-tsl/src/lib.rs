@@ -56,6 +56,10 @@ const RUNTIME_MODULES: &[&str] = &[
     "websocket",
     "nsh/mobile",
     "nsh/updater",
+    // (Served as `nsh:rust` / `nsh/desktop:rust`, under the runtime's own
+    // `nsh` / `nsh/desktop`: see [`with_rust_modules`].)
+    "nsh",
+    "nsh/desktop",
 ];
 
 /// The function the runtime gives events to: `(id, handler name, payload
@@ -159,11 +163,57 @@ impl Shared {
     }
 }
 
+/// `runtime` (`runtime/nsh.ts`) re-exporting what the registry generated as
+/// `module` (`nsh:rust`: `Storage`, `Clipboard`, ...) has and it does not:
+/// values from the implementation, types from the declarations (so the
+/// public module's copied declarations leave them out). Names `runtime`
+/// mentions stay its own.
+fn with_rust_modules(runtime: &str, module: &str, generated: &[(String, String)]) -> String {
+    // (Names the runtime declares or mentions, as types it imports from
+    // the copied declarations, stay its own.)
+    let mut own = stubs::exported_names(runtime);
+    own.extend(ui_sets::words_of(runtime));
+    let names_of = |suffix: &str| {
+        let name = format!("{module}:{suffix}");
+        let mut names: Vec<String> = generated
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, source)| stubs::exported_names(source))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|n| !own.contains(n))
+            .collect();
+        names.sort();
+        (name, names)
+    };
+    let (impl_name, values) = names_of("impl");
+    let (decl_name, types) = names_of("decl.d.ts");
+    let types: Vec<String> = types.into_iter().filter(|t| !values.contains(t)).collect();
+    let mut out = runtime.to_owned();
+    if !values.is_empty() {
+        out.push_str(&format!(
+            "\nexport {{ {} }} from {impl_name:?};\n",
+            values.join(", ")
+        ));
+    }
+    if !types.is_empty() {
+        out.push_str(&format!(
+            "export type {{ {} }} from {decl_name:?};\n",
+            types.join(", ")
+        ));
+    }
+    out
+}
+
 /// `nsh` and `nsh/desktop` (with their declarations modules): the
 /// runtime's implementation, and the rest of nsh's declarations (see
 /// [`stubs`]).
-fn public_modules(tokens: &nsh_core::element::Tokens) -> [(&'static str, String); 4] {
-    let mut implemented = stubs::exported_names(NSH);
+fn public_modules(
+    tokens: &nsh_core::element::Tokens,
+    nsh_impl: &str,
+    desktop_impl: &str,
+) -> [(&'static str, String); 4] {
+    let mut implemented = stubs::exported_names(nsh_impl);
     implemented.extend(stubs::exported_names(TYPES));
     let imports = [("./types", "nsh:types"), ("./index", "nsh")];
     let decl = tokens::with_tokens(NSH_DECL, tokens);
@@ -171,7 +221,7 @@ fn public_modules(tokens: &nsh_core::element::Tokens) -> [(&'static str, String)
     let desktop = stubs::declarations(
         DESKTOP_DECL,
         "nsh/desktop:impl",
-        &stubs::exported_names(DESKTOP),
+        &stubs::exported_names(desktop_impl),
         &imports,
     );
     let public = |name: &str| {
@@ -299,8 +349,6 @@ impl App {
             ("nsh:types", TYPES),
             ("nsh-reactive", REACTIVE),
             ("nsh:rt", RT),
-            ("nsh:impl", NSH),
-            ("nsh/desktop:impl", DESKTOP),
             ("nsh:components", COMPONENTS),
             ("nsh:navigation", NAVIGATION),
             ("nsh:back", BACK),
@@ -308,10 +356,6 @@ impl App {
             ("nsh:animated", ANIMATED),
         ] {
             vm.register_ts_module(name, source)
-                .map_err(|e| Error(format!("{name}: {e}")))?;
-        }
-        for (name, source) in public_modules(&tokens::app_tokens(path)) {
-            vm.register_ts_module(name, &source)
                 .map_err(|e| Error(format!("{name}: {e}")))?;
         }
         let mut nsh_names = stubs::exported_names(NSH);
@@ -323,7 +367,19 @@ impl App {
             ("nsh", nsh_names),
             ("nsh/desktop", desktop_names),
         ];
-        for (name, source) in ui_sets::modules(ui_sets, &known) {
+        let generated = ui_sets::modules(ui_sets, &known);
+        let nsh_impl = with_rust_modules(NSH, "nsh:rust", &generated);
+        let desktop_impl = with_rust_modules(DESKTOP, "nsh/desktop:rust", &generated);
+        let public = public_modules(&tokens::app_tokens(path), &nsh_impl, &desktop_impl);
+        let runtime = [
+            ("nsh:impl".to_owned(), nsh_impl.clone()),
+            ("nsh/desktop:impl".to_owned(), desktop_impl.clone()),
+        ];
+        for (name, source) in generated
+            .into_iter()
+            .chain(runtime)
+            .chain(public.into_iter().map(|(n, s)| (n.to_owned(), s)))
+        {
             vm.register_ts_module(&name, &source)
                 .map_err(|e| Error(format!("{name}: {e}")))?;
         }
@@ -372,8 +428,7 @@ impl App {
     pub fn set_environment(&mut self, env: &Environment) {
         let (listener, window) = {
             let mut s = self.shared.borrow_mut();
-            let changed =
-                s.env.color_scheme != env.color_scheme || s.env.reduce_motion != env.reduce_motion;
+            let changed = s.env != *env;
             let window = desktop::environment_changes(&s.env, env);
             s.env = *env;
             (changed.then(|| s.env_listener.take()).flatten(), window)
@@ -725,6 +780,8 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let s = shared.clone();
     let module = module.func("platformJson", move || platform_json(&s.borrow().env));
     let s = shared.clone();
+    let module = module.func("environmentJson", move || environment_json(&s.borrow().env));
+    let s = shared.clone();
     let module = module.func("colorScheme", move || {
         match s.borrow().env.color_scheme {
             ColorScheme::Light => "light",
@@ -957,6 +1014,21 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
 }
 
 /// `platform`'s facts, as JSON (nsh-js's `platform`).
+/// The environment's reactive facts `nsh.ts` reads (`windowSize()`,
+/// `safeArea()`, ...), as JSON.
+fn environment_json(env: &Environment) -> String {
+    let edges = |e: &nsh_core::geometry::Edges<nsh_core::geometry::Points>| serde_json::json!({ "top": e.top.0, "right": e.right.0, "bottom": e.bottom.0, "left": e.left.0 });
+    serde_json::json!({
+        "window": { "width": env.window.width.0, "height": env.window.height.0 },
+        "safeArea": edges(&env.safe_area),
+        "keyboard": { "height": env.keyboard_height.0, "duration": env.keyboard_duration },
+        "fontScale": env.font_scale,
+        "pixelRatio": env.pixel_ratio,
+        "locale": env.locale.to_string(),
+    })
+    .to_string()
+}
+
 fn platform_json(env: &Environment) -> String {
     let (major, minor) = env.os_version;
     let version = if env.os == nsh_core::platform::Os::Android {
