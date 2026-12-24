@@ -787,6 +787,7 @@ pub(crate) struct Mounter {
     images: ImageLoader,
     /// `OffscreenCanvas` renders waiting for their images.
     offscreen: crate::canvas::Offscreen,
+    notification_icons: crate::image::NotificationIcons,
     /// The engine's sounds and players ([`crate::audio`]).
     audio: crate::audio::Speaker,
     /// Now Playing info and remote commands ([`crate::media_session`]).
@@ -1017,6 +1018,7 @@ impl Mounter {
                 engine.image_cache(),
             ),
             offscreen: Default::default(),
+            notification_icons: Default::default(),
             audio: Default::default(),
             media_session: Default::default(),
             control,
@@ -2676,7 +2678,11 @@ impl Mounter {
                 ),
             },
             (Command::Notification(command), _) if id == nsh_core::ROOT_ID => {
-                crate::notifications::command(&self.control, &command);
+                let scale = self.display_scale();
+                let (images, icons) = (&mut self.images, &mut self.notification_icons);
+                crate::notifications::command(&self.control, &command, |source, done| {
+                    icons.load(images, source, scale, done);
+                });
             }
             (Command::MediaSession(command), _) if id == nsh_core::ROOT_ID => {
                 crate::media_session::command(&self.media_session, &self.control, &command);
@@ -4468,6 +4474,7 @@ impl Mounter {
             return;
         };
         self.offscreen.image_loaded(key, &result, &self.control);
+        self.notification_icons.image_loaded(key, &result);
         for id in ids {
             if let Some(Slot {
                 native: Native::Canvas(view),

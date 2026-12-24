@@ -2364,6 +2364,27 @@ import ding from "./sounds/message.caf";
 await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you there?", sound: ding });
 ```
 
+`icon` shows an image beside the text, such as the sender's photo, so the user sees who or what a notification is
+about: an imported image, a file path, a `blob:` or `data:` URL, or one from the network, which the app needs the
+[`network`](../docs/sandbox-and-capabilities.md#network) capability for as an `Image` does. Rust passes the same to
+`Notification::icon`.
+
+```tsx
+await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you coming?", icon: room.avatar });
+```
+
+| Platform | Where the icon shows |
+| --- | --- |
+| macOS, iOS | A thumbnail beside the text, larger once the user expands the notification. The app's icon stays |
+| Android | The large icon |
+| Windows | A square before the text |
+| Linux | Up to the desktop: some show it in place of the app's icon, some show none |
+| Web | Beside the text in Chrome, Edge and Firefox. Safari shows none |
+
+The notification waits for its icon, so one from the network shows it later: pass a file or a `blob:` URL the app has
+already to show it at once. When the icon does not load, the notification shows without it. The image shows as it is;
+for a round portrait, pass a round one.
+
 ### Notifications.closeAll
 
 `closeAll()` removes every notification the app showed, shown or waiting to show. Call it when the user signs out, so

@@ -6088,6 +6088,7 @@ class Player {
    * same SVG). */
   forgetInlineUrl(url) {
     for (const other of this.inlineImages.values()) if (other === url) return;
+    for (const other of this.notificationIcons?.values() ?? []) if (other === url) return;
     revokeInlineUrl(url);
     this.forgetColoredSvgs(url);
   }
@@ -11846,7 +11847,7 @@ class Player {
         break;
       }
       case "notificationPermission": this.notificationPermission(args[0], args[1]); break;
-      case "showNotification": this.showNotification(args[0], args[1], args[2], args[3], args[4]); break;
+      case "showNotification": this.showNotification(...args); break;
       case "closeNotification": this.notifications?.get(args[0])?.close(); break;
       case "closeAllNotifications":
         for (const notification of this.notifications?.values() ?? []) notification.close();
@@ -12479,12 +12480,16 @@ class Player {
 
   // `Notifications.show`: replaces the one of the same id (`tag`). Android's
   // browsers have the class but throw: only a service worker shows there.
-  showNotification(request, id, title, body, silent) {
+  // The browser loads the `icon` itself, and shows the notification without
+  // one that does not load.
+  showNotification(request, id, title, body, silent, icon) {
     const app = this.app;
     let shown = false;
     if (window.Notification.permission === "granted") {
       try {
-        const notification = new window.Notification(title, { body, tag: id, silent });
+        const url = icon ? this.asset(icon) : "";
+        const notification = new window.Notification(title, { body, tag: id, silent, ...(url && { icon: url }) });
+        if (url.startsWith("blob:")) this.holdIcon(notification, url);
         notification.onclick = () => {
           window.focus();
           notification.close();
@@ -12497,6 +12502,16 @@ class Player {
       }
     }
     this.event(ROOT_ID, "onNotification", { id: request, shown });
+  }
+
+  // Keeps the in-memory image at `url` for `notification`, which the browser
+  // loads after `showNotification` returned: the core lets go of it at once.
+  holdIcon(notification, url) {
+    const icons = (this.notificationIcons ??= new Map()).set(notification, url);
+    notification.onshow = notification.onerror = notification.onclose = () => {
+      if (!icons.delete(notification)) return;
+      if (![...this.inlineImages.values()].includes(url)) this.forgetInlineUrl(url);
+    };
   }
 
   // `Notifications.setBadge`: an installed web app's icon, where browsers

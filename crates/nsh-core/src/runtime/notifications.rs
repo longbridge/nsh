@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    element::{Callback, JsError, JsObject, Local, PropEnum, Stop, System, module},
+    element::{Callback, ImageSrc, JsError, JsObject, Local, PropEnum, Stop, System, module},
     notifications::{Notification, NotificationPermission},
 };
 
@@ -161,6 +161,13 @@ pub(crate) struct ShowNotificationOptions {
     /// `.ogg`, `.mp3` and `.wav`; Windows (unpackaged), the web and a
     /// platform that cannot read it play the default.
     sound: Option<String>,
+    /// The image beside its text, such as the sender's photo: an imported
+    /// image, a file path, a `blob:` or `data:` URL, or one from the network.
+    /// macOS and iOS show it as a thumbnail, Android as the large icon,
+    /// Windows before the text; a Linux desktop may show it, or not, or in
+    /// place of the app's icon, and Safari shows none. The notification waits
+    /// for it, and shows without it when it does not load.
+    icon: Option<ImageSrc>,
 }
 
 impl ShowNotificationOptions {
@@ -181,6 +188,9 @@ impl ShowNotificationOptions {
                 )));
             }
             notification = notification.sound(sound);
+        }
+        if let Some(icon) = self.icon {
+            notification = notification.icon(icon);
         }
         Ok(notification)
     }

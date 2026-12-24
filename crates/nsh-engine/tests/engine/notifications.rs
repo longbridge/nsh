@@ -28,6 +28,13 @@ function App() {
     say(`shown:${await Notifications.show({ id: "a", title: "T", body: "B" })}`);
     await Notifications.show({ id: "c", title: "T", sound: "https://x/y.caf" }).catch((e) => say(e.name));
     await Notifications.show({ id: "d", title: "T", sound: "asset:/sounds/ding.caf" });
+    await Notifications.show({ id: "e", title: "T", icon: { url: "asset:/ada.png", size: { width: 8, height: 8 }, scales: [1, 2] } });
+    const url = URL.createObjectURL(new Blob(["png"], { type: "image/png" }));
+    const blob = Notifications.show({ id: "f", title: "T", icon: url });
+    URL.revokeObjectURL(url);
+    await blob;
+    await Notifications.show({ id: "g", title: "T", icon: "" });
+    await Notifications.show({ id: "h", title: "T", icon: 3 }).catch((e) => say(e.name));
     say(`silent:${await Notifications.show({ id: "b", title: "T", silent: true })}`);
   })();
   return <Text>{said()}</Text>;
@@ -158,6 +165,7 @@ fn the_platform_answers_the_app() {
         "{text}"
     );
     assert!(text.contains("shown:true RangeError"), "{text}");
+    assert!(text.contains("TypeError"), "{text}");
     assert!(text.contains("shown:true"), "{text}");
     assert!(text.contains("pressed:a"), "{text}");
     assert!(commands.contains(&N::SetBadge(4)));
@@ -174,9 +182,22 @@ fn the_platform_answers_the_app() {
         notification: Notification::new("d", "T", "").sound("sounds/ding.caf"),
     }));
     assert!(commands.contains(&N::Show {
-        id: 3,
+        id: 6,
         notification: Notification::new("b", "T", "").silent(true),
     }));
+    let icon = |name: &str| {
+        commands.iter().find_map(|c| match c {
+            N::Show { notification, .. } if notification.id == name => {
+                Some(notification.icon.clone())
+            }
+            _ => None,
+        })
+    };
+    let asset = icon("e").unwrap().expect("an icon");
+    assert_eq!(&*asset.uri, "asset:/ada.png");
+    let blob = icon("f").unwrap().expect("a blob's icon");
+    assert_eq!(blob.data.expect("its bytes").bytes(), b"png");
+    assert_eq!(icon("g"), Some(None), "an empty source is no icon");
 }
 
 #[test]

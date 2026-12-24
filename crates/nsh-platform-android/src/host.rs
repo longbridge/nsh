@@ -468,6 +468,22 @@ struct InlineSources {
     pixels: rustc_hash::FxHashSet<Arc<str>>,
 }
 
+/// The images `item` shows.
+fn image_sources(item: &MountItem) -> impl Iterator<Item = &nsh_core::ImageSource> {
+    use nsh_core::{Command, notifications::NotificationCommand};
+    let (first, second) = match item {
+        MountItem::Image {
+            source, options, ..
+        } => (source.as_ref(), options.placeholder.as_ref()),
+        MountItem::Command {
+            command: Command::Notification(NotificationCommand::Show { notification, .. }),
+            ..
+        } => (notification.icon.as_ref(), None),
+        _ => (None, None),
+    };
+    first.into_iter().chain(second)
+}
+
 /// Makes the bytes of the in-memory images `batch` shows (`data:` URIs,
 /// blobs, pixel buffers) reachable by their URI for `Images.java`, and
 /// forgets those no view's source holds any more: returns the pixel buffers
@@ -475,13 +491,7 @@ struct InlineSources {
 fn register_inline_images(host: &Host, batch: &MountBatch) -> Vec<Arc<str>> {
     let mut inline = None;
     for item in &batch.items {
-        let MountItem::Image {
-            source, options, ..
-        } = item
-        else {
-            continue;
-        };
-        for source in source.iter().chain(&options.placeholder) {
+        for source in image_sources(item) {
             let Some(data) = &source.data else { continue };
             let inline =
                 inline.get_or_insert_with(|| host.inline_images.lock().expect("inline images"));

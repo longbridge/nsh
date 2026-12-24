@@ -2269,6 +2269,22 @@ import ding from "./sounds/message.caf";
 await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you there?", sound: ding });
 ```
 
+`icon` 在文字旁显示一张图片，例如发送者的照片，让用户一眼看出通知来自谁、关于什么。可以传导入的图片、文件路径、`blob:` 或 `data:` URL，也可以传网络地址；网络图片与 `Image` 一样需要 [`network`](../docs/sandbox-and-capabilities.md#network) 能力。Rust 把同样的值传给 `Notification::icon`。
+
+```tsx
+await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you coming?", icon: room.avatar });
+```
+
+| 平台 | 图片的位置 |
+| --- | --- |
+| macOS、iOS | 文字旁的缩略图，展开通知后变大；应用图标不变 |
+| Android | 大图标 |
+| Windows | 文字前的方图 |
+| Linux | 由桌面决定：有的用它代替应用图标，有的不显示 |
+| Web | Chrome、Edge、Firefox 显示在文字旁，Safari 不显示 |
+
+通知会等图片加载完再显示，所以网络图片会让它晚一点出现；要立即显示，请传应用已有的文件或 `blob:` URL。图片加载失败时，通知照常显示，只是没有图片。图片按原样显示，需要圆形头像时请传圆形图片。
+
 ### Notifications.closeAll
 
 `closeAll()` 移除应用显示的全部通知，包括已显示的和等待显示的。在用户退出登录时调用，让通知里的内容随账号一起清掉。Apple 平台、Windows 和 Android 的系统通知中心会跨运行保留通知，`closeAll()` 在这些平台上移除 NSH 显示的通知，包括应用上一次运行留下的，嵌入方自己的通知保留。Linux 和 Web 上它移除当前运行的应用显示的通知。

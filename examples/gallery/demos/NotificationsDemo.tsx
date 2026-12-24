@@ -1,13 +1,13 @@
 import { Notifications, View, signal } from "nsh";
 import { AppSettings } from "nsh/mobile";
-import { Badge, Button, Caption, Card, DemoPage, Row } from "../ui";
+import { avatarPortrait, Badge, Button, Caption, Card, DemoPage, Row } from "../ui";
 
 /**
  * `Notifications` of `nsh`: the permission asked for when the user wants
  * notifications (and, on iOS and Android, `nsh/mobile`'s `AppSettings`: the
  * app's page in the system's settings, where a denied permission is turned
- * back on), one shown and replaced under its id, its press, the badge on
- * the app's icon.
+ * back on), one with its sender's photo, shown and replaced under its id,
+ * its press, the badge on the app's icon.
  */
 export function NotificationsDemo() {
   const permission = signal("…");
@@ -23,7 +23,7 @@ export function NotificationsDemo() {
     Notifications.setBadge(count);
   };
   const show = (id: string, title: string, body: string) =>
-    void Notifications.show({ id, title, body }).then((shown) => {
+    void Notifications.show({ id, title, body, icon: avatarPortrait(title) }).then((shown) => {
       if (!shown) last.set("Not shown: allow notifications first");
     });
   return (
@@ -49,11 +49,11 @@ export function NotificationsDemo() {
           </Card>
         ),
         () => (
-          <Card title="A message" subtitle="The same id replaces it; a press reports it">
+          <Card title="A message" subtitle="With its sender's photo; the same id replaces it, a press reports it">
             <Row first>
-              <Button label="Show" onPress={() => show("chat:ada", "Ada", "Are you coming tonight?")} />
-              <Button label="Replace" variant="secondary" onPress={() => show("chat:ada", "Ada", "I saved you a seat.")} />
-              <Button label="Remove" variant="ghost" onPress={() => Notifications.close("chat:ada")} />
+              <Button label="Show" onPress={() => show("chat:sunli", "Sunli", "Are you coming tonight?")} />
+              <Button label="Replace" variant="secondary" onPress={() => show("chat:sunli", "Sunli", "I saved you a seat.")} />
+              <Button label="Remove" variant="ghost" onPress={() => Notifications.close("chat:sunli")} />
             </Row>
             <Caption label={last()} />
           </Card>

@@ -1,7 +1,7 @@
 // A case of the API's test suite (docs/dev/compatibility.md):
 // `Notifications` on the headless runtime, where nothing shows them:
 // `permission()` and `requestPermission()` resolve "unavailable", `show`
-// resolves false (a `silent` one too), `setBadge`, `close` and `closeAll`
+// resolves false (a `silent` one and one with an `icon` too), `setBadge`, `close` and `closeAll`
 // resolve, `on` returns a function that stops listening. An empty `id` and a
 // badge that is not a whole number reject with a `RangeError`. Its script
 // checks each.
@@ -34,7 +34,9 @@ function App() {
           refused.set(`${empty} ${count}`);
           const loud = await Notifications.show({ id: "a", title: "T", body: "B" });
           const quiet = await Notifications.show({ id: "b", title: "T", silent: true });
-          shown.set(`${loud} ${quiet}`);
+          const icon = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E";
+          const photo = await Notifications.show({ id: "c", title: "T", icon });
+          shown.set(`${loud} ${quiet} ${photo}`);
         }}
       >
         <Text>Notify</Text>

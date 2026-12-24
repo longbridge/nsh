@@ -2188,6 +2188,7 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                     .str(&notification.title)
                     .str(&notification.body)
                     .bool(notification.silent)
+                    .opt_str(image_uri(&notification.icon))
                     .end(),
                 N::Close(name) => out
                     .item("cmd")
