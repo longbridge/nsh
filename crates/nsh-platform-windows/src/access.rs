@@ -822,16 +822,6 @@ enum Focused {
     TextSpan(NodeId, text_spans::SpanId),
 }
 
-/// An entry of [`FOCUS`].
-#[derive(Debug, Clone, Copy)]
-struct ExplicitFocus {
-    target: Focused,
-    /// The active descendant that the control with the keyboard named then.
-    /// Arrow keys that move it to another one take the focus back
-    /// ([`collect_active_descendant_focus_changes`]).
-    active_descendant: Option<NodeId>,
-}
-
 /// The currently focused accessibility target (a view or an inline text span).
 pub(crate) enum FocusedItem {
     View(NshView),
@@ -843,9 +833,9 @@ thread_local! {
     /// The element given the accessibility focus (`AccessibilityFocus`,
     /// UIA's `SetFocus`) since the keyboard focus last moved in its window, by
     /// `(surface key, window root id)`: it comes before the keyboard focus,
-    /// and goes when that moves or is asked for again ([`focus_changed`],
-    /// [`keyboard_focus_kept`]), or its active descendant changes.
-    static FOCUS: RefCell<FxHashMap<(u64, NodeId), ExplicitFocus>> = RefCell::default();
+    /// and goes when that moves, is asked for again or gets a key
+    /// ([`focus_changed`], [`keyboard_focus_kept`], [`key_pressed`]).
+    static FOCUS: RefCell<FxHashMap<(u64, NodeId), Focused>> = RefCell::default();
     /// The effective UIA focus node last reported for `(surface key, window
     /// root id)`, used to emit `UIA_AutomationFocusChangedEventId` when a
     /// focused element's resolved `accessibilityActiveDescendant` changes.
@@ -1328,16 +1318,6 @@ fn record_reported_focus(surface: &Surface, window: NodeId, id: NodeId) {
     });
 }
 
-/// Puts the accessibility focus of `window` on `target`.
-fn set_explicit_focus(surface: &Surface, window: NodeId, target: Focused) {
-    let focus = ExplicitFocus {
-        target,
-        active_descendant: keyboard_focus_owner_in(surface, window)
-            .and_then(|owner| owner.try_state()?.props.accessibility.active_descendant),
-    };
-    FOCUS.with_borrow_mut(|f| f.insert((surface.key(), window), focus));
-}
-
 fn keyboard_focus_owner_in(surface: &Surface, window: NodeId) -> Option<NshView> {
     crate::text_input::focused_in(surface, window)
         .or_else(|| crate::keyboard::focused_in(surface, window))
@@ -1355,7 +1335,7 @@ fn focus_owner_in(surface: &Surface, window: NodeId) -> Option<FocusedItem> {
 /// The element or inline text span of [`FOCUS`] in `window`, while it is
 /// exposed there and no modal covers it.
 fn explicit_focus_in(surface: &Surface, window: NodeId) -> Option<FocusedItem> {
-    let target = FOCUS.with_borrow(|f| f.get(&(surface.key(), window)).map(|f| f.target))?;
+    let target = FOCUS.with_borrow(|f| f.get(&(surface.key(), window)).copied())?;
     let (Focused::View(id) | Focused::TextSpan(id, _)) = target;
     let view = surface.try_view(id)?;
     let element = match exposed(&view) {
@@ -1420,21 +1400,6 @@ fn collect_active_descendant_focus_changes(surface: &Surface) -> Vec<NshView> {
         {
             continue;
         }
-        // The keyboard moved to another option of its control while a client's
-        // focus was elsewhere: that is the focus now, as when it moves to
-        // another control. Naming none any more (its row scrolled out) is not
-        // a move.
-        let explicit = FOCUS.with_borrow(|f| f.get(&(surface.key(), window)).copied());
-        if let Some(explicit) = explicit
-            && let Some(owner) = keyboard_focus_owner_in(surface, window)
-            && let Some(now) = active_descendant(surface, &owner)
-            && owner.state().props.accessibility.active_descendant != explicit.active_descendant
-        {
-            FOCUS.with_borrow_mut(|f| f.remove(&(surface.key(), window)));
-            record_reported_focus(surface, window, now.id());
-            out.push(now);
-            continue;
-        }
         // An inline text span has no active descendant.
         let Some(FocusedItem::View(owner)) = focus_owner_in(surface, window) else {
             REPORTED_FOCUS.with_borrow_mut(|r| {
@@ -1464,7 +1429,7 @@ pub(crate) fn focus(surface: &Rc<Surface>, view: &NshView) {
     };
     let id = element.id();
     let window = crate::app_window::window_of(surface, &element);
-    set_explicit_focus(surface, window, Focused::View(id));
+    FOCUS.with_borrow_mut(|f| f.insert((surface.key(), window), Focused::View(id)));
     if clients_listening() && !uia::is_behind_modal(surface, &element) {
         let target = effective_focus(surface, &element);
         record_reported_focus(surface, window, target.id());
@@ -1481,7 +1446,8 @@ pub(crate) fn focus_span(surface: &Rc<Surface>, view: &NshView, span: text_spans
         return;
     }
     let window = crate::app_window::window_of(surface, view);
-    set_explicit_focus(surface, window, Focused::TextSpan(view.id(), span));
+    FOCUS
+        .with_borrow_mut(|f| f.insert((surface.key(), window), Focused::TextSpan(view.id(), span)));
     REPORTED_FOCUS.with_borrow_mut(|r| r.remove(&(surface.key(), window)));
     if clients_listening() {
         uia::span_focus_changed(surface, view, span);
@@ -1521,6 +1487,23 @@ pub(crate) fn keyboard_focus_kept(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
+/// A key other than a modifier went to the window with the input: the control
+/// that has the keyboard there uses it, so the accessibility focus comes back
+/// to that control, and follows its active descendant from then on.
+pub(crate) fn key_pressed(surface: &Rc<Surface>) {
+    let window = surface.input_root().id();
+    if FOCUS.with_borrow(|f| !f.contains_key(&(surface.key(), window)))
+        || crate::system::dialog_shown_in(surface, window)
+    {
+        return;
+    }
+    if let Some(owner) = keyboard_focus_owner_in(surface, window)
+        && !uia::is_behind_modal(surface, &owner)
+    {
+        focus_changed(surface, &owner);
+    }
+}
+
 /// The element with keyboard focus in `window`, redirected to its valid
 /// `accessibilityActiveDescendant`.
 pub(crate) fn keyboard_focused_in(surface: &Surface, window: NodeId) -> Option<NshView> {
@@ -1556,7 +1539,7 @@ pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
     let ids: Vec<NodeId> = FOCUS.with_borrow(|f| {
         f.iter()
             .filter(|((k, _), _)| *k == surface.key())
-            .map(|(_, focus)| match focus.target {
+            .map(|(_, target)| match *target {
                 Focused::View(id) | Focused::TextSpan(id, _) => id,
             })
             .collect()

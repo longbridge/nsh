@@ -5575,6 +5575,7 @@ mod tests {
             ModalAnimation, ModalConfig, MountItem, ResolvedTextStyle, TextEngine as _, TextLink,
             ViewProps,
         };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_F9};
 
         let app = crate::app::AppView::new(None, Default::default()).unwrap();
         let surface = app.surface().clone();
@@ -5667,6 +5668,23 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
+        let press = |vk: u16| {
+            crate::input::key(
+                &surface,
+                crate::input::KeyEvent {
+                    vk,
+                    down: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                    scan: 0,
+                    extended: false,
+                    sys: false,
+                    translated: false,
+                    time: None,
+                },
+            )
+        };
+
         for (stop, stop_at) in [(&input, &input_at), (&button, &button_at)] {
             for target in [&link, &heading_at] {
                 set_focus(stop_at).unwrap();
@@ -5713,21 +5731,37 @@ mod tests {
             assert_eq!(focused(), is(next_at));
         }
 
-        // So does an arrow key that moves the control's active descendant,
-        // which clients hear about; other commits leave a client's focus.
+        // What the control names as active does not take a client's focus: a
+        // list names another node, or none, as it scrolls too.
         crate::text_input::focus(&input);
+        // Without a client on the machine, a focus change is not on record yet.
+        let settle = || {
+            if !super::super::clients_listening() {
+                changes();
+            }
+        };
         for (target, option) in [(&link, &heading), (&heading_at, &text), (&link, &heading)] {
             set_focus(target).unwrap();
-            let before = input.state().props.accessibility.active_descendant;
-            for named in [before, None, before] {
+            settle();
+            for named in [None, Some(option.id()), None, Some(option.id())] {
                 input.state_mut().props.accessibility.active_descendant = named;
                 assert_eq!(changes(), Vec::<NodeId>::new());
                 assert_eq!(focused(), is(target));
             }
-            input.state_mut().props.accessibility.active_descendant = Some(option.id());
-            assert_eq!(changes(), vec![option.id()]);
+
+            // A key the control gets does, whichever node is named by then;
+            // holding a modifier does not (it silences a screen reader).
+            press(VK_CONTROL.0);
+            assert_eq!(focused(), is(target));
+            press(VK_F9.0);
             assert_eq!(focused(), is(&element(surface.key(), option)));
+            settle();
             assert_eq!(changes(), Vec::<NodeId>::new());
+
+            // From then on clients hear of the option the arrow keys reach.
+            input.state_mut().props.accessibility.active_descendant = Some(button.id());
+            assert_eq!(changes(), vec![button.id()]);
+            assert_eq!(focused(), is(&button_at));
         }
         input.state_mut().props.accessibility.active_descendant = None;
         assert!(crate::keyboard::focus_control(&surface, &button));
