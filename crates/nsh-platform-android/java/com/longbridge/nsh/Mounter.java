@@ -407,8 +407,8 @@ final class Mounter {
 
     /** The frame move of a view on its way, for the one that takes its place. */
     private static final class Carried {
-        /** How far each side shows from where it goes (px). */
-        final float[] shown;
+        /** How far each side shows from where it goes (px); {@code null} once a frame started there. */
+        float[] shown;
         final Tween move;
 
         Carried(float[] shown, Tween move) {
@@ -912,7 +912,10 @@ final class Mounter {
                     // A removal's fade moves no frame.
                     if (f.mover != running) break;
                     float[] shown = {f.left - move.target(0), f.top - move.target(1), f.right - move.target(2), f.bottom - move.target(3)};
-                    carried.put(id, new Carried(Tween.carry(shown, side, rates), move.carried(side, rates)));
+                    shown = Tween.carry(shown, side, rates);
+                    Carried first = carried.get(id);
+                    if (first == null) carried.put(id, new Carried(shown, move.carried(side, rates)));
+                    else for (int i = 0; i < 4; i++) first.shown[i] += shown[i];
                     break;
                 }
                 case GPU_VIEW: {
@@ -1681,12 +1684,13 @@ final class Mounter {
         // It takes the place of a view on its way: it starts where that one shows, and moves on from there.
         Carried taken = carried.get(id);
         if (taken != null) {
-            if (moves) {
-                carried.remove(id);
-            } else {
+            if (taken.shown != null) {
                 for (int i = 0; i < 4; i++) to[i] += Math.round(taken.shown[i]);
                 to[2] = Math.max(to[0], to[2]);
                 to[3] = Math.max(to[1], to[3]);
+                taken.shown = null;
+            } else {
+                carried.remove(id);
             }
         }
         Animator running = layoutAnimators.get(id);
@@ -1697,7 +1701,7 @@ final class Mounter {
             a.setStartDelay(t.delay);
             AnimatorTween tween = tween(t, new float[] {f.left, f.top, f.right, f.bottom}, new float[] {to[0], to[1], to[2], to[3]});
             // A removal's fade moves no frame.
-            if (taken != null) tween.takeOver(taken.move, t.delay > 0);
+            if (taken != null && taken.shown == null) tween.takeOver(taken.move, t.delay > 0);
             else if (running != null && f.mover == running) tween.takeOver(AnimatorTween.of(running), t.delay > 0);
             a.setInterpolator(tween);
             a.addUpdateListener(x2 -> {

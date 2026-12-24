@@ -179,7 +179,6 @@ impl Flattener {
                 MountItem::Remove { .. }
                 | MountItem::Delete { .. }
                 | MountItem::Frame { .. }
-                | MountItem::FrameFrom { .. }
                 | MountItem::Overflow { .. }
                 | MountItem::TreeOrder(_) => {}
                 other => {
@@ -538,7 +537,6 @@ fn promoted_by(item: &MountItem) -> Option<NodeId> {
         | MountItem::Remove { .. }
         | MountItem::Delete { .. }
         | MountItem::Frame { .. }
-        | MountItem::FrameFrom { .. }
         | MountItem::Overflow { .. }
         | MountItem::TreeOrder(_) => None,
         other => subject(other),

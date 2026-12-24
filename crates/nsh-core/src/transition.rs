@@ -1144,11 +1144,19 @@ impl CarriedFrames {
                 .map(|(i, s)| ((0, i), s))
                 .collect();
         }
+        let shown = by.carry(apart(shown, track.to));
+        if let Some(first) = self.0.get_mut(&id) {
+            for (sum, off) in first.shown.iter_mut().zip(shown) {
+                *sum += off;
+            }
+            return;
+        }
+        let from = by.carry(apart(track.from, track.to));
         self.0.insert(
             id,
             CarriedFrame {
-                from: by.carry(apart(track.from, track.to)),
-                shown: by.carry(apart(shown, track.to)),
+                from,
+                shown,
                 timing,
             },
         );

@@ -1780,7 +1780,11 @@ impl Mounter {
                 if let Some(s) = self.slot(from)
                     && let Some(off) = shown_off(s.native.view())
                 {
-                    self.carried.push((id, by.carry(off)));
+                    let off = by.carry(off);
+                    match self.carried.iter_mut().find(|(v, _)| *v == id) {
+                        Some((_, sum)) => sum.iter_mut().zip(off).for_each(|(s, o)| *s += o),
+                        None => self.carried.push((id, off)),
+                    }
                 }
             }
             MountItem::Frame { id, mut frame } => {
@@ -1794,6 +1798,11 @@ impl Mounter {
                     frame.origin.y.0 += off[1];
                     frame.size.width.0 = (frame.size.width.0 + off[2]).max(0.0);
                     frame.size.height.0 = (frame.size.height.0 + off[3]).max(0.0);
+                    // Of its own move (the old view of a `sharedBounds` pair):
+                    // UIKit would add what is left of it to the new place.
+                    if let Some(s) = self.slot(id) {
+                        end_frame_animations(s.native.view());
+                    }
                 }
                 // What `FrameContent` said holds for this frame alone.
                 let content = self.frame_content.take_if(|(v, ..)| *v == id);
@@ -7831,6 +7840,20 @@ fn shown_off(view: &UIView) -> Option<[f32; 4]> {
         ]
         .map(|v| v as f32),
     )
+}
+
+/// Ends the animations UIKit runs of `view`'s frame (`set_frame`).
+fn end_frame_animations(view: &UIView) {
+    let layer = view.layer();
+    let Some(keys) = layer.animationKeys() else {
+        return;
+    };
+    for key in keys.iter() {
+        let name = key.to_string();
+        if name.starts_with("position") || name.starts_with("bounds") {
+            layer.removeAnimationForKey(&key);
+        }
+    }
 }
 
 /// Sets a frame through `bounds` + `center`: `frame` is undefined for

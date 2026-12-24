@@ -243,7 +243,7 @@ impl Mounter {
                 self.frame_content = Some((*id, *resize, *size));
             }
             MountItem::FrameFrom { id, from, by } => {
-                if let Some(view) = self.views.get(from) {
+                if let Some(view) = self.views.get(*from) {
                     let s = view.state();
                     self.carried.carry(*id, *by, s.frame, s.live.as_deref());
                 }

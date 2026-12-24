@@ -999,6 +999,8 @@ pub enum MountItem {
     /// where its move goes, and the frame after that, which animates, goes
     /// on at the speeds `from` moves at. Before anything the batch changes,
     /// so that `from` still shows and moves; nothing when it does not move.
+    /// Several for one view add up to where it starts (a view carried by
+    /// another on its way), with the speeds of the first that moves.
     FrameFrom {
         /// View.
         id: NodeId,

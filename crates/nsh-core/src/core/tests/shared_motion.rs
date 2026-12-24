@@ -254,6 +254,28 @@ fn the_content_of_a_shared_element_sent_back_goes_on_with_it() {
     }
 }
 
+/// Made again where it was going, then sent back: its content still shows
+/// between the two layouts.
+#[test]
+fn the_content_of_a_shared_element_made_again_on_its_way_goes_on_with_it() {
+    for (name, transition) in springs() {
+        let mut scene = Scene::new(transition, [100.0, 300.0], false);
+        scene.content = true;
+        scene.put(1);
+        scene.run(0, 6);
+        let shown = scene.value();
+        scene.remake(1);
+        assert!((scene.value() - shown).abs() < 0.01, "{name}, made again");
+        scene.run(6, 3);
+        let shown = scene.value();
+        assert!(shown < 690.0, "{name}: {shown}");
+        scene.put(0);
+        assert!((scene.value() - shown).abs() < 0.01, "{name}, sent back");
+        scene.run(9, 200);
+        assert_eq!(scene.value(), 100.0);
+    }
+}
+
 /// The old view of a `sharedBounds` pair, which fades out in another view,
 /// goes on from where it shows too.
 #[test]
@@ -319,4 +341,107 @@ fn a_shared_element_that_rested_hands_no_move_on() {
     assert_eq!(from(&scene.put(1)), 0);
     // On its way: it does.
     assert_eq!(from(&scene.put(0)), 1);
+}
+
+/// How the moves of `batch` go on with others: the view, the one it goes on
+/// with, and its rates.
+fn carries(batch: &MountBatch) -> Vec<(NodeId, NodeId, crate::FrameCarry)> {
+    let first = batch.items.iter().take_while(|m| {
+        // Before anything the batch changes.
+        matches!(m, MountItem::FrameFrom { .. })
+    });
+    let found: Vec<_> = first
+        .filter_map(|m| match *m {
+            MountItem::FrameFrom { id, from, by } => Some((id, from, by)),
+            _ => None,
+        })
+        .collect();
+    let all = batch
+        .items
+        .iter()
+        .filter(|m| matches!(m, MountItem::FrameFrom { .. }))
+        .count();
+    assert_eq!(found.len(), all);
+    found
+}
+
+/// The old view's frame is in points of the scroll view it is in, the new
+/// one's in those of its own.
+#[test]
+fn a_shared_element_sent_back_between_zoomed_views_moves_at_their_zoom() {
+    let mut c = core();
+    zoom_coordinate_scene(&mut c);
+    c.set_zoom(2, 2.0);
+    let at = placed(20.0, 30.0, 20.0, 20.0);
+    let batch = replace_shared(&mut c, 20, ROOT_ID, 30, 2, &at, "direct");
+    assert_eq!(carries(&batch), []);
+    let batch = replace_shared(&mut c, 30, 2, 32, ROOT_ID, &at, "direct");
+    let even = |rate: f32| crate::FrameCarry {
+        side: None,
+        rates: [rate; 4],
+    };
+    assert_eq!(carries(&batch), [(32, 30, even(2.0))]);
+    let batch = replace_shared(&mut c, 32, ROOT_ID, 34, 2, &at, "direct");
+    assert_eq!(carries(&batch), [(34, 32, even(0.5))]);
+}
+
+/// A page popped while its hero still grows: the source goes back from
+/// where the hero shows.
+#[test]
+fn a_hero_popped_on_its_way_hands_its_move_to_its_source() {
+    let mut c = core();
+    hero_scene(&mut c);
+    let batch = push_hero(&mut c, crate::ScreenAnimation::Shared);
+    assert_eq!(carries(&batch), []);
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 5,
+            },
+            Op::Release { id: 6 },
+            Op::Release { id: 5 },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let carries = carries(&batch);
+    assert_eq!(carries.len(), 1, "{carries:?}");
+    assert_eq!((carries[0].0, carries[0].1), (4, 6));
+}
+
+/// A view that comes into another on its way starts where it shows, not
+/// moved along by where that one starts.
+#[test]
+fn a_shared_element_put_in_one_on_its_way_starts_where_it_shows() {
+    let mut c = core();
+    let card = |x: f32, y: f32| at(x, y, 100.0, 100.0);
+    let small = at(10.0, 10.0, 20.0, 20.0);
+    let mut ops = shared_view(20, ROOT_ID, &card(0.0, 0.0), "card", false);
+    ops.extend(shared_view(
+        22,
+        ROOT_ID,
+        &at(200.0, 0.0, 20.0, 20.0),
+        "face",
+        false,
+    ));
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    replace_shared(&mut c, 20, ROOT_ID, 30, ROOT_ID, &card(100.0, 50.0), "card");
+    let mut ops = replacement_ops(30, ROOT_ID, 32, ROOT_ID, &card(0.0, 0.0), "card", false);
+    ops.extend(replacement_ops(22, ROOT_ID, 34, 32, &small, "face", false));
+    apply(&mut c, ops);
+    let by = |rates| crate::FrameCarry { side: None, rates };
+    assert_eq!(
+        carries(&c.commit().unwrap()),
+        [(32, 30, by([1.0; 4])), (34, 30, by([-1.0, -1.0, 0.0, 0.0]))]
+    );
+    // From one card's view to the next, it only moves with them.
+    let mut ops = replacement_ops(32, ROOT_ID, 36, ROOT_ID, &card(100.0, 50.0), "card", false);
+    ops.extend(shared_view(38, 36, &small, "face", false));
+    apply(&mut c, ops);
+    assert_eq!(
+        carries(&c.commit().unwrap()),
+        [(36, 32, by([1.0; 4])), (38, 34, by([1.0; 4]))]
+    );
 }

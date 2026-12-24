@@ -4553,11 +4553,11 @@ class Player {
     // It takes the place of a view on its way (`op_ff`): it starts where that
     // one shows, and its next frame moves on from there.
     const carried = this.carried?.get(id);
-    if (carried && update) this.carried.delete(id);
-    else if (carried) {
+    if (carried?.by) {
       const { by } = carried;
       [x, y, w, h] = [x + by[0], y + by[1], Math.max(0, w + by[2]), Math.max(0, h + by[3])];
-    }
+      carried.by = null;
+    } else if (carried) this.carried.delete(id);
     const from = update && el._frame && !el._track && !this.navigated(el, el.parentNode) ? this.shownFrame(el) : null;
     // What `op_fc` said holds for this frame alone.
     const content = this.frameContent?.[0] === id ? this.frameContent : null;
@@ -5817,6 +5817,11 @@ class Player {
     if (!old?._frameAnimation) return;
     const carry = (v) => rates.map((rate, i) => rate * v[side ? side + 1 : i]);
     const by = carry(this.shownFrame(old).map((v, i) => v - old._frame[i]));
+    const first = this.carried?.get(id);
+    if (first) {
+      first.by = first.by.map((v, i) => v + by[i]);
+      return;
+    }
     const { _motion: motion, currentTime: at } = old._frameAnimation;
     const speeds = (t) => {
       const own = this.speedsAt(motion, at, t);
