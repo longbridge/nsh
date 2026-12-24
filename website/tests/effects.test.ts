@@ -2,12 +2,16 @@ import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { builtEffects, effectSource, hasSince, loadEffects, mediaFiles, mediaHref, moreEffects, photographers, type Effect } from '../src/lib/effects';
-import { lineHtml, sourceParts } from '../src/lib/effect-source';
+import type { Effect } from '../src/lib/effects';
 import { mosaic } from '../src/lib/mosaic';
 
 const website = join(import.meta.dir, '..');
 const play = join(website, 'public/play');
+
+// `site.ts` reads the base once as it is loaded: it is set first.
+(import.meta as unknown as { env: Record<string, string | undefined> }).env.BASE_URL ??= '/';
+const { builtEffects, effectSource, hasSince, loadEffects, mediaFiles, mediaHref, moreEffects, photographers } = await import('../src/lib/effects');
+const { lineHtml, sourceParts } = await import('../src/lib/effect-source');
 
 let root: string;
 const put = (path: string, content: string | object) => {
@@ -64,6 +68,38 @@ test('a catalog whose order or photographs cannot be read has no effects, and th
     expect(loadEffects(root)).toHaveLength(2);
   } finally {
     warn.mockRestore();
+  }
+});
+
+test('an effect whose links are not addresses on the web is left out, and the log says so', () => {
+  const warn = spyOn(console, 'warn').mockImplementation(() => {});
+  const other = mkdtempSync(join(tmpdir(), 'nsh-links-'));
+  const write = (path: string, content: unknown) => {
+    mkdirSync(join(other, path, '..'), { recursive: true });
+    writeFileSync(join(other, path), typeof content === 'string' ? content : JSON.stringify(content));
+  };
+  const credit = (url: unknown, also?: unknown[]) => ({ ...about, credit: { kind: 'inspired', title: 'Work', creator: 'Someone', url, also } });
+  const source = (url: unknown) => [{ title: 'More', creator: 'Other', url }];
+  const good = 'https://example.com/1';
+  try {
+    write('order.json', ['some']);
+    write('effects/some/App.tsx', '<Image src="/effects/photos/shore.webp" />');
+    write('photos/photos.json', { shore: { of: [by('Someone', good)] } });
+    for (const [effect, there] of [[credit(good, source(good)), 1], ...['javascript:alert(1)', 'http://example.com', '/shore', 'https://', '', 7].flatMap((bad) => [[credit(bad), 0], [credit(good, source(bad)), 0]])] as const) {
+      write('effects/some/effect.json', effect);
+      expect([effect, loadEffects(other).length]).toEqual([effect, there]);
+    }
+    expect(warn.mock.calls.flat().join()).toContain('left out some: effect.json has no valid credit');
+    write('effects/some/effect.json', about);
+    for (const bad of ['javascript:alert(1)', 'http://example.com', undefined]) {
+      write('photos/photos.json', { shore: { of: [by('Someone', good), by('Other', bad as string)] } });
+      warn.mockClear();
+      expect([bad, loadEffects(other)]).toEqual([bad, []]);
+      expect(warn.mock.calls.flat().join()).toContain('photos.json');
+    }
+  } finally {
+    warn.mockRestore();
+    rmSync(other, { recursive: true });
   }
 });
 

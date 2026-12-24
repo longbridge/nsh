@@ -86,6 +86,8 @@ function photosIn(source: string, photos: Record<string, { of: Photo[] }>): Phot
 }
 
 const text = (value: unknown) => typeof value === 'string' && value !== '';
+/** Leads out of the site, and to nothing that runs. */
+const link = (value: unknown) => typeof value === 'string' && /^https:\/\/[^\s/]/.test(value);
 const texts = (value: unknown) => Array.isArray(value) && value.length > 0 && value.every(text);
 /** What the pages read of an `effect.json`: without one of these they could not be built. */
 const NEEDED: Record<string, (value: any) => boolean> = {
@@ -97,7 +99,7 @@ const NEEDED: Record<string, (value: any) => boolean> = {
   stage: (value) => value === 'wide' || value === 'phone',
   scene: (value) => value === undefined || value === 'fixed',
   since: (value) => value === undefined || (typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value)),
-  credit: (value) => value?.kind === 'own' || (value?.kind === 'inspired' && [value, ...(value.also ?? [])].every((source) => text(source?.title) && text(source.creator) && text(source.url))),
+  credit: (value) => value?.kind === 'own' || (value?.kind === 'inspired' && [value, ...(value.also ?? [])].every((source) => text(source?.title) && text(source.creator) && link(source.url))),
 };
 
 /**
@@ -127,7 +129,9 @@ export function loadEffects(root: string): Effect[] {
       const about = json(dir, 'effect.json');
       const wrong = Object.keys(NEEDED).filter((field) => !NEEDED[field](about[field]));
       if (wrong.length > 0) throw new Error(`effect.json has no valid ${wrong.join(', ')}`);
-      return [{ ...about, id, demo: `fx-${id}`, media, photos: photosIn(source, photos), shaders: /\bShader/.test(source) }];
+      const shown = photosIn(source, photos);
+      if (!shown.every((photo) => link(photo?.page))) throw new Error('photos.json has no valid page for one of its photographs');
+      return [{ ...about, id, demo: `fx-${id}`, media, photos: shown, shaders: /\bShader/.test(source) }];
     } catch (error) {
       console.warn(`[effects] left out ${id}: ${(error as Error).message}`);
       return [];
