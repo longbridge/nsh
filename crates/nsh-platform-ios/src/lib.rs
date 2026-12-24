@@ -118,7 +118,9 @@ mod visual;
 mod web;
 mod zoom;
 
-pub use nsh_engine::{Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Root};
+pub use nsh_engine::{
+    AppError, AppErrorKind, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Root,
+};
 pub use picker::prepare_image;
 pub use presenting::{native_view, presenting_controller};
 
