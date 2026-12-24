@@ -1358,6 +1358,284 @@ fn container_queries_follow_switching_containers() {
 }
 
 #[test]
+fn container_queries_remove_and_reinsert_in_same_container_sends_no_view_style() {
+    let mut c = core();
+    c.set_viewport(size_pt(1024.0, 768.0));
+    view_with_classes(&mut c, 2, "@container w-full");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(
+                3,
+                "bg-red-500 transition-colors duration-500 @md:bg-blue-500",
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(view_style_of(&batch, 3).is_some());
+
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 3,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewStyle { .. })),
+        "removing from a container must not emit ViewStyle: {:?}",
+        batch.items
+    );
+
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewStyle { .. })),
+        "reinserting into the same container must not emit ViewStyle: {:?}",
+        batch.items
+    );
+}
+
+#[test]
+fn container_queries_removing_screen_or_modal_sends_no_view_style() {
+    let mut c = core();
+    c.set_viewport(size_pt(1024.0, 768.0));
+    view_with_classes(&mut c, 2, "@container w-full");
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::Stack,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Screen,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            class_op(5, "bg-red-500 @md:bg-blue-500"),
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::Modal,
+            },
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            class_op(7, "bg-red-500 @md:bg-blue-500"),
+            Op::Insert {
+                parent: 6,
+                child: 7,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 6,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(view_style_of(&batch, 5).is_some());
+    assert!(view_style_of(&batch, 7).is_some());
+
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 3,
+            child: 4,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewStyle { .. })),
+        "removing a Screen must not emit ViewStyle: {:?}",
+        batch.items
+    );
+
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 6,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewStyle { .. })),
+        "removing a Modal must not emit ViewStyle: {:?}",
+        batch.items
+    );
+}
+
+#[test]
+fn container_queries_child_taken_from_detached_subtree_clears_styles() {
+    let mut c = core();
+    c.set_viewport(size_pt(1024.0, 768.0));
+    view_with_classes(&mut c, 2, "@container w-full");
+    view_with_classes(&mut c, 3, "w-full");
+    apply(
+        &mut c,
+        vec![
+            // Plain wrapper holding two `@md:` children.
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            class_op(5, "p-2 @md:p-8"),
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(6, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 5,
+                child: 6,
+                before: None,
+            },
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            class_op(7, "p-2 @md:p-8"),
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            style_op(8, &[("height", StyleValue::Number(5.0))]),
+            Op::Insert {
+                parent: 7,
+                child: 8,
+                before: None,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 4,
+                child: 7,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 6).unwrap().origin.x.0, 32.0);
+    assert_eq!(frame_of(&batch, 8).unwrap().origin.x.0, 32.0);
+
+    // Detach wrapper and release the old container so `containers` drains.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 4,
+            },
+            Op::Release { id: 2 },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::ViewStyle { .. })),
+        "detaching wrapper must not emit ViewStyle: {:?}",
+        batch.items
+    );
+    assert!(c.containers.is_empty());
+
+    // Direct reparent of child 5 out of the detached wrapper clears `@md:p-8`.
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 3,
+            child: 5,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 6).unwrap().origin.x.0, 8.0);
+
+    // Detach child 7 from the detached wrapper, release the wrapper, then
+    // insert child 7 under the plain parent: `@md:p-8` still clears.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 7,
+            },
+            Op::Release { id: 4 },
+            Op::Insert {
+                parent: 3,
+                child: 7,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 8).unwrap().origin.x.0, 8.0);
+}
+
+#[test]
 fn fractional_translations_follow_the_size() {
     let mut c = core();
     view_with_classes(&mut c, 2, "w-20 h-10 -translate-x-1/2 translate-y-full");
