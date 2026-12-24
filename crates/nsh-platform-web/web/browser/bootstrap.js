@@ -6882,7 +6882,7 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/hot.js
-	function createHot(reactive, report) {
+	function createHot(reactive, report, core) {
 		const factories = /* @__PURE__ */ new Map();
 		const fixed = /* @__PURE__ */ new Set();
 		const modules = /* @__PURE__ */ new Map();
@@ -7029,6 +7029,7 @@
 				start(id, namespaces) {
 					entry = String(id);
 					natives = namespaces ?? {};
+					core?.takeHotUpdates();
 					load(entry);
 				},
 				update(defs) {
@@ -7042,6 +7043,7 @@
 					const order = affected(changed);
 					if (!order) return false;
 					applied = true;
+					core?.hotUpdate();
 					let failure = null;
 					for (const id of order) {
 						forced = !defined.has(id);
