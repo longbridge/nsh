@@ -323,6 +323,10 @@ not yet resumed. The platform reopens on the default device when it can and
 keeps the sounds loaded; `play` stays `void`, and an `AudioPlayer` that loses
 its output reports `error` `failed` once and goes `idle` rather than
 throwing. Only `available()` tells an app the platform cannot play at all.
+On Apple platforms `AVAudioEngine` raises an exception for some of these (an
+engine that runs without an IO cycle, while a Mac wakes up briefly):
+`nsh-platform-apple/src/sound_calls.m` catches it, and the engine stops until
+the next play.
 
 `AudioPlayer` on iOS, macOS, Android and Windows is **new code on the same
 engine classes `Video` uses**; `Video`'s view-bound code is not refactored

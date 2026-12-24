@@ -164,6 +164,9 @@ impl<M: TextEngine> Core<M> {
             if issued {
                 scroll.target = None;
             }
+            if let Some(landing) = scroll.landing.as_mut() {
+                landing.applied(applied);
+            }
             if !scroll.pending.is_empty() {
                 scroll.pending.retain(|&(n, _)| n > applied);
             }
