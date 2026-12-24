@@ -38,6 +38,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     /** The video drew a frame since it was opened. */
     private boolean framed;
     private boolean prepared;
+    /** Where the app last sought before the player was prepared, in milliseconds (-1: nowhere): it is done then. */
+    private long pendingSeek = -1;
     private boolean paused, muted, repeat;
     /** It played to its end and stopped there, though the app has not paused it: until it plays again. */
     private boolean ended;
@@ -117,6 +119,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             controller = null;
         }
         if (!Objects.equals(source, this.source) || reopen) {
+            // A seek is for the source it was asked of.
+            if (!Objects.equals(source, this.source)) pendingSeek = -1;
             this.source = source;
             open();
         } else {
@@ -136,8 +140,13 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         p.setOnPreparedListener(mp -> {
             if (mp != player || silenced) return;
             prepared = true;
-            // A paused player draws nothing until it seeks: show the first frame.
-            if (paused) mp.seekTo(0);
+            if (pendingSeek >= 0) {
+                mp.seekTo(pendingSeek, MediaPlayer.SEEK_CLOSEST);
+                pendingSeek = -1;
+            } else if (paused) {
+                // A paused player draws nothing until it seeks: show the first frame.
+                mp.seekTo(0);
+            }
             mounter.eventMap(id, Native.LOAD, new String[] {"duration", "width", "height"},
                     new Object[] {mp.getDuration() / 1000.0, (double) mp.getVideoWidth(), (double) mp.getVideoHeight()});
             apply(true);
@@ -242,8 +251,13 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
 
     /** Jumps to a time; from the end it plays on from there unless the app paused it, as on Apple platforms. */
     void seek(float seconds) {
-        if (player == null || !prepared) return;
-        player.seekTo((long) (seconds * 1000), MediaPlayer.SEEK_CLOSEST);
+        if (player == null) return;
+        long to = (long) (seconds * 1000);
+        if (!prepared) {
+            pendingSeek = Math.max(0, to);
+            return;
+        }
+        player.seekTo(to, MediaPlayer.SEEK_CLOSEST);
         if (ended && !paused) start();
     }
 
