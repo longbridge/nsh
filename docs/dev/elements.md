@@ -558,9 +558,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   trait is iOS 17's), mixed, `current` and `invalid` are spoken in the value, `group` / `region` / `navigation` / `tree` /
   `toolbar` are semantic-group containers named by their label (never one element hiding their content), and so is any labelled
   view that is no control or image (no role, `alert`, `status`, `menu`, a table and its parts) while VoiceOver finds an element
-  in it (an empty one, a color swatch, or one with a value or actions of its own is an element itself; a pressable row is read
-  by its cells; `accessible` overrides both, and VoiceOver finds nothing in a view
-  without an area, whatever is drawn outside it), no level; Android a toggle
+  in it (an empty one, a color swatch, or one with a value, a hint or actions of its own is an element itself; a pressable row is read
+  by its cells, which carry its selected and disabled state; `accessible` overrides both, and VoiceOver finds nothing in a view
+  without an area, whatever is drawn outside it; a table answers VoiceOver's three-finger swipe by paging the scroll view beside its cells), no level; Android a toggle
   is a checkable `ToggleButton`, `current` and mixed go in the state description, `invalid` there too and in
   `setContentInvalid`, roles without a widget class in the
   role description, no level; Windows a toggle has the Toggle pattern (and "toggle button"), landmarks
