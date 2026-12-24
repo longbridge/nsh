@@ -200,6 +200,7 @@ fn edits_replace_modules_and_keep_unrelated_state() {
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let control = engine.control();
     let mut screen = Screen::default();
     drain(&rx, &mut screen);
@@ -365,6 +366,7 @@ fn entry_edits_keep_navigation_and_state() {
             ChannelSink(tx, failed_tx, errors_tx),
         )
         .unwrap();
+        crate::wait_until(|| !rx.is_empty());
         let control = engine.control();
         let mut screen = Screen::default();
         drain(&rx, &mut screen);
@@ -513,6 +515,7 @@ fn nested_hot_components_render_the_stacks_screen() {
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let mut kinds = std::collections::HashMap::new();
     let mut parents = std::collections::HashMap::new();
     let mut screen = Screen::default();
@@ -639,6 +642,7 @@ fn modules_awaiting_at_the_top_level_start_and_update() {
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    crate::wait_until(|| !rx.is_empty());
     let control = engine.control();
     let mut screen = Screen::default();
     drain(&rx, &mut screen);
@@ -748,6 +752,8 @@ fn start_hot(
         ChannelSink(tx, failed_tx, errors_tx),
     )
     .unwrap();
+    // A bundle that fails reports it and may mount nothing.
+    crate::wait_until(|| !rx.is_empty() || !errors.is_empty());
     let mut screen = Screen::default();
     drain(&rx, &mut screen);
     let _ = std::fs::remove_dir_all(&dir);
@@ -867,6 +873,7 @@ fn entry_edits_keep_the_first_windows_launch_defaults() {
             ChannelSink(tx, failed_tx, errors_tx),
         )
         .unwrap();
+        crate::wait_until(|| !rx.is_empty());
         let batches = || {
             let mut batches = Vec::new();
             while let Ok(batch) = rx.recv_timeout(Duration::from_millis(300)) {
