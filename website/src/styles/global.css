@@ -119,7 +119,7 @@
      as they follow the page's theme. */
   --screen: var(--nsh-gallery-background);
 
-  --nav-glass: rgb(10 12 12 / 80%);
+  --nav-glass: rgb(10 12 12 / 70%);
   --nav-edge: inset 0 -1px 0 rgb(214 232 224 / 8%);
   --liquid: rgb(255 255 255 / 10%);
   --liquid-hover: rgb(255 255 255 / 17%);
@@ -215,7 +215,7 @@ html.light {
   --shadow-panel: 0 20px 50px -24px rgb(16 20 30 / 24%);
   --shadow-dialog: 0 25px 60px -12px rgb(16 20 30 / 28%);
 
-  --nav-glass: rgb(255 255 255 / 80%);
+  --nav-glass: rgb(255 255 255 / 70%);
   --nav-edge: inset 0 -1px 0 rgb(14 24 20 / 7%);
   --liquid: rgb(255 255 255 / 72%);
   --liquid-hover: rgb(255 255 255 / 96%);
