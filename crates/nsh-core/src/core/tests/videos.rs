@@ -357,7 +357,7 @@ fn a_sweep_removes_dead_sessions_and_keeps_live_ones() {
     let root = cache.0.join("media");
     let live = Session::new(root.clone());
     let _file = live.write("mp4", &[1]).unwrap();
-    let dead = root.join("dead");
+    let dead = root.join("00000000deadbeef");
     fs::create_dir_all(&dead).unwrap();
     fs::write(dead.join("1.mp4"), [2]).unwrap();
     fs::write(dead.with_extension("lock"), "").unwrap();
@@ -365,4 +365,22 @@ fn a_sweep_removes_dead_sessions_and_keeps_live_ones() {
     assert!(!dead.exists());
     assert!(!dead.with_extension("lock").exists());
     assert_eq!(cache.files().len(), 1);
+}
+
+/// The cache directory is the app's too (`process.cacheDir`).
+#[test]
+fn a_sweep_keeps_the_apps_own_folders() {
+    let cache = Cache::new();
+    let root = cache.0.join("media");
+    for name in ["song", "00000000DEADBEEF", "00000000deadbeef0"] {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("1.mp3"), [1]).unwrap();
+        fs::write(dir.with_extension("lock"), "").unwrap();
+    }
+    temp_media::sweep(&root);
+    for name in ["song", "00000000DEADBEEF", "00000000deadbeef0"] {
+        assert!(root.join(name).join("1.mp3").exists(), "{name}");
+        assert!(root.join(name).with_extension("lock").exists(), "{name}");
+    }
 }
