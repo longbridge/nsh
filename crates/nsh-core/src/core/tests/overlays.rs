@@ -345,7 +345,7 @@ fn menu_and_tray_icons_load_what_the_check_granted() {
 fn a_notification_icon_loads_what_the_check_granted() {
     use crate::notifications::Notification;
     let shown = |c: &mut Core<FakeEngine>, uri: &str| {
-        let mut notification = Notification::new("a", "T", "B").icon(uri);
+        let mut notification = Notification::new("a", "T", "B").icon(uri.to_owned());
         c.resolve_notification_icon(&mut notification);
         assert_eq!(notification.title, "T");
         notification.icon.map(|i| i.uri.to_string())
