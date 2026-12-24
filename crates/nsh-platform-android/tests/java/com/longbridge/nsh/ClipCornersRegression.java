@@ -37,7 +37,7 @@ public final class ClipCornersRegression extends Instrumentation {
     private static final String[] VIEWS = {"a box", "a box with a shadow", "continuous corners", "uneven corners", "a scroll view",
             "continuous corners with a shadow", "continuous corners over many draws"};
     private static final int SHADOW = 1, CONTINUOUS = 2, UNEVEN = 3, SCROLL = 4, CONTINUOUS_SHADOW = 5, CONTINUOUS_MANY = 6;
-    /** The children of {@link #CONTINUOUS_MANY}: more than {@code Box} clips by path while the corners move. */
+    /** The children of {@link #CONTINUOUS_MANY}. */
     private static final int MANY = 20;
     /** Px the clip on screen may be off along the corner's diagonal: a frame or two of the move, and its soft edge. */
     private static final int OFF = 3;
@@ -85,6 +85,16 @@ public final class ClipCornersRegression extends Instrumentation {
         for (int i = 0; i < at.length; i++) {
             Thread.sleep(Math.max(0, start + at[i] - android.os.SystemClock.uptimeMillis()));
             int[] corners = new int[VIEWS.length];
+            // Plain round while they move, which is what keeps these frames cheap, and exact whenever they rest.
+            boolean rests = i == 0 || i == 3;
+            onMain(() -> {
+                for (int k : new int[] {CONTINUOUS, CONTINUOUS_SHADOW, CONTINUOUS_MANY}) {
+                    Box box = (Box) host.views[k];
+                    Box clipping = k == CONTINUOUS_SHADOW ? (Box) box.getChildAt(0) : box; // its content wrapper
+                    require(clipping.decor.clipsContinuous() == rests && clipping.getClipToOutline() != rests,
+                            VIEWS[k] + ", " + (rests ? "at rest" : "moving") + ": clips to " + (rests ? "plain" : "continuous") + " corners");
+                }
+            });
             Bitmap shown = screen(corners);
             for (int k = 0; k < VIEWS.length; k++) {
                 int cut = cut(shown, k);
