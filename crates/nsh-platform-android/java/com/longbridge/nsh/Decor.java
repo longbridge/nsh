@@ -14,6 +14,7 @@ import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.view.View;
 import android.view.ViewOutlineProvider;
+import android.view.ViewParent;
 
 /**
  * Background, border, rounded corners and drop shadow of a view, drawn as
@@ -44,13 +45,18 @@ final class Decor extends Drawable {
 
     /** 0 solid, 1 dashed, 2 dotted. */
     int borderStyle;
+    static final int CLIP_INSET = 1;
+    private static final int CLIP_EVEN_ODD = 3;
     /**
-     * `clipPath` (CSS's `inset()`), or null: each edge's offset (px) top,
-     * right, bottom, left, then each edge's fraction of the width or height
-     * in the same order, then the radii (px) from the top left. As the
-     * core's `ClipInset`.
+     * `clipPath` (the core's `ClipPath`), or null. {@link #CLIP_INSET}: each
+     * edge's offset (px) top, right, bottom, left, then each edge's fraction
+     * of the width or height in the same order, then the radii (px) from the
+     * top left. A polygon: each point's offset (px) x, y, then each point's
+     * fraction of the width and height.
      */
     float[] clipPath;
+    /** Which shape {@link #clipPath} is: `encode.rs`'s `clip_path`. */
+    int clipKind = CLIP_INSET;
 
     private Path clipShape;
     private RectF clipRect;
@@ -78,6 +84,73 @@ final class Decor extends Drawable {
         if (o instanceof InputBox) return ((InputBox) o).decor;
         return null;
     }
+
+    /**
+     * Whether the view draws this itself ({@link #drawUnder}) and has no `View` background: Android records a
+     * background into a render node of its own, one more for every view to make, record, sync and walk each frame.
+     */
+    private boolean inView;
+    /** Whether a ripple without bounds is, or was, drawn onto it ({@link #UNBOUNDED_RIPPLE}). */
+    private boolean underRipple;
+
+    /**
+     * Has {@code v} show this under its content: drawn by the view itself ({@link #drawUnder}), or as its background
+     * where a ripple without bounds may be drawn onto it ({@link #UNBOUNDED_RIPPLE}), as those of the native views a
+     * box holds.
+     */
+    void decorate(View v) {
+        inView = !underRipple && !(v instanceof Box && v.getClass() != Box.class);
+        if (!inView) {
+            v.setBackground(this);
+            return;
+        }
+        v.setBackground(null);
+        setCallback(v);
+    }
+
+    /** Draws this as {@code View.draw} would its background, if {@code v} draws it itself. */
+    void drawUnder(Canvas canvas, View v) {
+        if (!inView || v.getBackground() != null) return;
+        setBounds(0, 0, v.getWidth(), v.getHeight());
+        draw(canvas);
+    }
+
+    /** What {@code v} draws under its content: its background, or the decoration it draws itself; null for nothing. */
+    static Drawable under(View v) {
+        Drawable background = v.getBackground();
+        if (background != null) return background;
+        Decor decor = of(v);
+        return decor != null && decor.inView && decor.getCallback() == v ? decor : null;
+    }
+
+    /**
+     * A ripple without bounds is drawn past its view onto the nearest background above it, which has to be a render
+     * node: the nearest view above such a ripple that draws its decoration itself gets it as its background instead.
+     */
+    static final View.OnAttachStateChangeListener UNBOUNDED_RIPPLE = new View.OnAttachStateChangeListener() {
+        @Override
+        public void onViewAttachedToWindow(View v) {
+            for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
+                View above = (View) p;
+                if (above.getBackground() != null) {
+                    // Enough for as long as it has it: without it (a ripple of its own that goes), the decoration is
+                    // the background.
+                    Decor own = of(above);
+                    if (own != null) own.underRipple = true;
+                    return;
+                }
+                Drawable decor = under(above);
+                if (decor != null) {
+                    ((Decor) decor).underRipple = true;
+                    ((Decor) decor).decorate(above);
+                    return;
+                }
+            }
+        }
+
+        @Override
+        public void onViewDetachedFromWindow(View v) {}
+    };
 
     /**
      * The clip path's rectangle in a box of {@code w} x {@code h} into
@@ -120,12 +193,50 @@ final class Decor extends Drawable {
         }
     }
 
+    /** The clip polygon's point at {@code i} of {@link #clipPath}, in a box {@code w} wide. */
+    private float clipX(int i, float w) {
+        return clipPath[i] + clipPath[clipPath.length / 2 + i] * w;
+    }
+
+    private float clipY(int i, float h) {
+        return clipPath[i + 1] + clipPath[clipPath.length / 2 + i + 1] * h;
+    }
+
+    /** Whether the clip polygon leaves ({@code x}, {@code y}) out, as the core's `ClipPath::contains`. */
+    private boolean outsidePolygon(float w, float h, float x, float y) {
+        int n = clipPath.length / 2;
+        if (n == 0) return true;
+        int crossings = 0, winding = 0;
+        float ax = clipX(n - 2, w), ay = clipY(n - 2, h);
+        for (int i = 0; i < n; i += 2) {
+            float bx = clipX(i, w), by = clipY(i, h);
+            if (ay <= y != by <= y && x < ax + (bx - ax) * ((y - ay) / (by - ay))) {
+                crossings++;
+                winding += by > ay ? 1 : -1;
+            }
+            ax = bx;
+            ay = by;
+        }
+        return clipKind == CLIP_EVEN_ODD ? crossings % 2 == 0 : winding == 0;
+    }
+
     /** The clip path's outline in a box of {@code w} x {@code h}. */
     Path clipShape(float w, float h) {
-        resolveClip(w, h);
         Path p = clipShape;
         if (p == null) clipShape = p = new Path();
         else p.reset();
+        if (clipKind != CLIP_INSET) {
+            p.setFillType(clipKind == CLIP_EVEN_ODD ? Path.FillType.EVEN_ODD : Path.FillType.WINDING);
+            for (int i = 0; i < clipPath.length / 2; i += 2) {
+                float x = clipX(i, w), y = clipY(i, h);
+                if (i == 0) p.moveTo(x, y);
+                else p.lineTo(x, y);
+            }
+            p.close();
+            return p;
+        }
+        p.setFillType(Path.FillType.WINDING);
+        resolveClip(w, h);
         p.addRoundRect(clipRect, clipRadii, Path.Direction.CW);
         return p;
     }
@@ -136,6 +247,7 @@ final class Decor extends Drawable {
      */
     boolean clipsOut(View v, float x, float y) {
         if (clipPath == null) return false;
+        if (clipKind != CLIP_INSET) return outsidePolygon(v.getWidth(), v.getHeight(), x, y);
         resolveClip(v.getWidth(), v.getHeight());
         RectF b = clipRect;
         if (!(x >= b.left && y >= b.top && x < b.right && y < b.bottom)) return true;
@@ -237,9 +349,14 @@ final class Decor extends Drawable {
         return false;
     }
 
+    /** True if a CSS outline strokes outside the box's border edge. */
+    boolean hasVisibleOutline() {
+        return outlineWidth > 0 && Color.alpha(outlineColor) > 0;
+    }
+
     /** Whether this decoration draws only inside its view's bounds: no outer box shadow, no outline. */
     boolean drawsInside() {
-        return !hasOuterShadows() && !(outlineWidth > 0 && Color.alpha(outlineColor) > 0);
+        return !hasOuterShadows() && !hasVisibleOutline();
     }
 
     /** Whether this decoration draws anything of its own. */
@@ -438,6 +555,16 @@ final class Decor extends Drawable {
 
         /** Most stops {@link #place} repeats a gradient's into, as the core's `MAX_UNROLLED_STOPS`. */
         private static final int MAX_UNROLLED_STOPS = 16384;
+
+        /**
+         * The angle (degrees, CSS) of a gradient toward a corner of a {@code w} x {@code h} box, as the core's
+         * `GradientKind::linear_angle`: into that corner's quadrant, perpendicular to the diagonal through the
+         * other two, which get the 50% color (CSS Images 3).
+         */
+        static float cornerAngle(boolean right, boolean bottom, float w, float h) {
+            float a = (float) Math.toDegrees(Math.atan2(h, w));
+            return right ? (bottom ? 180 - a : a) : (bottom ? 180 + a : 360 - a);
+        }
 
         /**
          * Places the stops along a gradient line {@code line} px long ({@link #resolve}) for a
@@ -1154,10 +1281,7 @@ final class Decor extends Drawable {
             }
             default: {
                 float angle = g.angle;
-                if (g.kind == 1) {
-                    float a = (float) Math.toDegrees(Math.atan2(h, w));
-                    angle = g.right ? (g.bottom ? 90 + a : 90 - a) : (g.bottom ? 270 - a : 270 + a);
-                }
+                if (g.kind == 1) angle = Gradient.cornerAngle(g.right, g.bottom, w, h);
                 double rad = Math.toRadians(angle);
                 float sin = (float) Math.sin(rad), cos = (float) Math.cos(rad);
                 float len = Math.abs(w * sin) + Math.abs(h * cos);
@@ -1297,6 +1421,10 @@ final class Decor extends Drawable {
             p.setStrokeCap(Paint.Cap.BUTT);
             return;
         }
+        if (borderStyle != 0) {
+            drawPatternBorders(canvas, b, p);
+            return;
+        }
         // Square solid sides of one color are bands along the edges: filled as
         // rectangles, which Skia draws as such. The ring below is a path it
         // triangulates again on every frame: a list's rows with a bottom
@@ -1352,7 +1480,7 @@ final class Decor extends Drawable {
             for (int j = i; j < 4; j++) {
                 if (borderWidths[j] <= 0 || borderColors[j] != borderColors[i]) continue;
                 done |= 1 << j;
-                if (clip != null) addPart(b, j, clip);
+                if (clip != null) addPart(b, j, borderWidths, clip);
             }
             p.setColor(borderColors[i]);
             if (clip != null) {
@@ -1368,6 +1496,75 @@ final class Decor extends Drawable {
             }
             if (clip != null) canvas.restore();
         }
+    }
+
+    /**
+     * Pattern widths for pattern side parts: a side without border gets the widest width so it keeps a part
+     * of its own and hides neighbours' dashes along its unbordered edge (`pattern_widths` in `border_parts.rs`).
+     */
+    private void patternWidths(float[] out) {
+        float widest = 0f;
+        for (float w : borderWidths) widest = Math.max(widest, w);
+        for (int i = 0; i < 4; i++) out[i] = borderWidths[i] > 0 ? borderWidths[i] : widest;
+    }
+
+    /**
+     * Dashed or dotted border whose sides differ (in width or color): stroke each side's line at its own width,
+     * as macOS's `set_ring`. A square box draws each side's own straight line: a single side needs no clip at
+     * all (list row separators draw straight with square ends), and multiple sides miter on `borderWidths`
+     * without cutting a side that has no border. A rounded box strokes the rounded outline at each side's inset
+     * and clips it to that side's `patternWidths` part so neighbours do not bleed onto unbordered arcs or overlap
+     * translucent colors. Dash lengths and caps match `uniformBorder`.
+     */
+    private void drawPatternBorders(Canvas canvas, Rect b, Paint p) {
+        boolean round = rounded();
+        int sides = 0;
+        for (int i = 0; i < 4; i++) if (borderWidths[i] > 0) sides++;
+        if (round) {
+            if (patternW == null) patternW = new float[4];
+            patternWidths(patternW);
+        }
+        p.setStyle(Paint.Style.STROKE);
+        for (int i = 0; i < 4; i++) {
+            float wi = borderWidths[i];
+            if (wi <= 0 || Color.alpha(borderColors[i]) == 0) continue;
+            Path sp = path();
+            if (round) {
+                shape(b, wi / 2, sp);
+            } else {
+                sp.reset();
+                float half = wi / 2;
+                switch (i) {
+                    case 0: sp.moveTo(b.left, b.top + half); sp.lineTo(b.right, b.top + half); break;
+                    case 1: sp.moveTo(b.right - half, b.top); sp.lineTo(b.right - half, b.bottom); break;
+                    case 2: sp.moveTo(b.right, b.bottom - half); sp.lineTo(b.left, b.bottom - half); break;
+                    default: sp.moveTo(b.left + half, b.bottom); sp.lineTo(b.left + half, b.top); break;
+                }
+            }
+            p.setStrokeWidth(wi);
+            p.setColor(borderColors[i]);
+            if (borderStyle == 1) {
+                p.setPathEffect(new DashPathEffect(new float[] {wi * 3, wi * 3}, 0));
+                p.setStrokeCap(Paint.Cap.BUTT);
+            } else {
+                p.setPathEffect(new DashPathEffect(new float[] {0, wi * 2}, 0));
+                p.setStrokeCap(Paint.Cap.ROUND);
+            }
+            if (!round && sides == 1) {
+                canvas.drawPath(sp, p);
+                continue;
+            }
+            Path clip = side();
+            clip.reset();
+            addPart(b, i, round ? patternW : borderWidths, clip);
+            canvas.save();
+            canvas.clipPath(clip);
+            canvas.drawPath(sp, p);
+            canvas.restore();
+        }
+        p.setPathEffect(null);
+        p.setStrokeCap(Paint.Cap.BUTT);
+        p.setStyle(Paint.Style.FILL);
     }
 
     /**
@@ -1389,6 +1586,7 @@ final class Decor extends Drawable {
 
     private float[] partIn;
     private float[] partOut;
+    private float[] patternW;
 
     /**
      * Adds side `i`'s part of box `b` to `out`: where the distance to that
@@ -1398,7 +1596,7 @@ final class Decor extends Drawable {
      * corner's ring lies whole in the two parts beside it however far its
      * arc bends inward. A side without width has no part.
      */
-    private void addPart(Rect b, int i, Path out) {
+    private void addPart(Rect b, int i, float[] widths, Path out) {
         if (partIn == null) {
             partIn = new float[16];
             partOut = new float[16];
@@ -1415,10 +1613,10 @@ final class Decor extends Drawable {
         p[6] = 0;
         p[7] = h;
         int n = 4;
-        float wi = borderWidths[i];
+        float wi = widths[i];
         for (int k = 0; k < 4 && n > 0; k++) {
             if (k == i) continue;
-            float wk = borderWidths[k];
+            float wk = widths[k];
             // Keeps distance(i) * wk <= distance(k) * wi (always true for a
             // side `k` without width).
             n = clipHalf(p, n, partOut, sideDx(i) * wk - sideDx(k) * wi, sideDy(i) * wk - sideDy(k) * wi,

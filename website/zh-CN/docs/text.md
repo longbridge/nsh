@@ -219,6 +219,7 @@ text("Made with ")
 | `textDecorationThickness`、`textUnderlineOffset` | 点或 `"auto"`（粗细还可以是 `"from-font"`） | `.text_decoration_thickness(px(..))`、`.underline_offset(px(..))` |
 | `textShadow` | CSS 的 `text-shadow`，字形后面的阴影：`"2px 2px 4px rgb(0 0 0 / 0.6)"`（偏移、模糊、颜色），或以数字写出的各层，`[{ x: 2, y: 2, blur: 4, color: "#00000099" }]`；多层按最宽的一层绘制 | `.text_shadow([TextShadow { .. }])`、`.text_shadow_sm()` 等、`.text_shadow_color(..)` |
 | `fontVariant` | OpenType 特性：`["tabular-nums"]`、`"small-caps"`、`"oldstyle-nums"`、`"lining-nums"`、`"proportional-nums"` | `.tabular_nums()`、`.small_caps()`、`.oldstyle_nums()`、`.lining_nums()`、`.proportional_nums()` |
+| `fontFeatureSettings`、`fontVariationSettings` | CSS 文本：按标签设置 OpenType 特性（`"'liga' off"`），以及可变字体的轴（`"'GRAD' 150, 'wdth' 75"`）；见[字体](./fonts.md#可变字体) | `.font_feature_settings(..)`、`.font_variation_settings(..)` |
 | `writingDirection` | `"auto"`、`"ltr"`、`"rtl"`：段落的基础方向 | `.writing_direction(WritingDirection::Rtl)` |
 | `fontSmoothing` | 字形渲染方式，会继承。默认值 `"auto"` 使用平台原有的渲染方式。选用 `"antialiased"` 可在 macOS 上开启灰度抗锯齿，笔画看起来更轻。 | `.font_smoothing(FontSmoothing::Antialiased)` |
 
@@ -285,6 +286,8 @@ text(move || total.get())
 ```
 
 Tailwind 类 `line-clamp-*`、`text-ellipsis` 和 `text-clip` 设置同样的键，`truncate`（`.truncate()`）是单行并以省略号截断；作为样式键，它们也能用在状态样式和变体中。
+
+在桌面平台和桌面浏览器中，指针停在被截断的文字上时，会用提示显示它的全文；放得下的文字不显示。应用不需要添加或判断任何东西，AppKit 的 expansion tooltip 也是这样做的。提示使用主题的 popover 外观。文字本身或外层元素设置了 [`tooltip`](../elements/tooltip.md) 时显示应用自己的提示，链接则显示它的目标地址；设置了 `textOverflow: "clip"` 的文字不显示提示。
 
 宽度由内容决定的文本（绝对定位，或在列中靠一侧对齐而不是拉伸铺满）不会比它最长的单词更窄，与网页一致：空间不够时单词保持完整，文本取最长单词的宽度。给定了宽度的文本（设置了宽度、最大宽度，或拉伸铺满所在的列）保持这个宽度，比它更长的单词在字符之间断开。
 
@@ -362,7 +365,7 @@ text(move || body.get()).on(EventKind::TextLayout, move |e: &EventPayload| {
 })
 ```
 
-每一行包含 `text`、`x`、`y`、`width`、`height`、`ascender`、`descender`、`capHeight` 和 `xHeight`（Rust 中为 `cap_height` 和 `x_height`）。可以用它在文字被截断时才显示“阅读更多”按钮，或让其他内容与基线对齐。
+每一行包含 `text`、`x`、`y`、`width`、`height`、`ascender`、`descender`、`capHeight` 和 `xHeight`（Rust 中为 `cap_height` 和 `x_height`）。可以用它让其他内容与基线对齐，或了解文字占了几行。`text` 是这一行对应的原文，包括被省略号代替的字符；被截断的文字会[自己显示全文](#截断)。
 
 ## 无障碍
 

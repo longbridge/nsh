@@ -260,7 +260,10 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   `android::Reverse`) and removes that rule, and only that one (`adb reverse --remove tcp:<port>`), however the run
   ends: normally, by an error, by Ctrl-C or SIGTERM, or for a restart of an app with a Rust crate (`rust_app::Restart`;
   the next run sets it again). Otherwise a host left on the device keeps reaching whatever dev server listens on that port
-  next, of any app. Ctrl-C reaches the run through `element::Stoppable`: while one is held, the signal handler records
+  next, of any app. Host-process Android runtimes (`apksim` / `droidsim`, identified by `ro.droidsim=1`) share this
+  machine's `127.0.0.1` directly (`DevRoute::HostLoopback`) and skip `adb reverse`; the run still holds
+  `ui::Stoppable`, so Ctrl-C or SIGTERM stops the host app before exiting. Ctrl-C reaches the run through
+  `element::Stoppable`: while one is held, the signal handler records
   SIGINT / SIGTERM instead of ending the process, the dev session's watch loop returns, the command undoes what it set
   up, and `main` then ends the process by the same signal; a second signal ends it at once. `nsh dev --server-only` serves hosts started separately. Mobile targets
   use an explicit `--target ios` or `--target android`.
@@ -336,6 +339,9 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   makes the host reload. Verified on the iOS simulator, the Android emulator and Mac Catalyst.
 - Stacks are symbolicated with source maps: bundling produces a hidden source map (the TSX→JSX→JS maps are composed with
   `rolldown_sourcemap::collapse_sourcemaps`), sent along with the bundle; the engine rewrites `bundle.js:L:C` to `App.tsx:L:C` before reporting.
+  `nsh package` compiles with `nsh_js::Strip::Source`, as `publish` does, and writes the map to
+  `<out>/<Name>-<target>.map` (`source_map_path`) instead of into the app: the app logs `bundle.js:L:C` and
+  `nsh symbolicate` maps it.
 
 ## `nsh build --split`
 
@@ -383,7 +389,8 @@ a string the driver matches on its own thread, or a real host's agent on the dev
 looks inside the previous part's matches, `nth=<n>`
 keeps one. A part starting with a lowercase word and a colon (`[a-z][a-z0-9-]*:`) that is no known prefix is a parse
 error, never a bare string, so adding a prefix cannot change what an existing selector matches; such a text is
-written `text:tapped: solo`. `Screen::resolve` lists the matches where a user would look first: the top modal, then the rest in tree
+written `text:tapped: solo`. `Screen::resolve` lists the matches where a user would look first: the top modal (the last one
+presented, wherever it is in the tree, for presses, Tab and backs too), then the rest in tree
 order below the root (a scroll view's content in the order it is on screen, as the platforms' Tab and
 screen readers take it: a list's recycled cells are not in their rows' order in the tree), of a stack only its top screen, and only the views that show (`Screen::shown`, as Playwright's
 visibility): with an area (a `display: none` view has none), outside `visibility: hidden` (`ViewStyle::hidden`), not
@@ -425,7 +432,8 @@ views that report it:
   is that point in the view the selector names, in points from its top left corner, checked against what draws over
   it there as the center is (`Screen::covering`, `Native::covered`); headless, the press and what covers it go by
   where the views are drawn, their transforms applied (animated entries at their value now), as the platforms hit
-  test; presses of one view within 500 ms count up
+  test, and each view takes a pointer in its `hitSlop` too, cut where a view around it clips
+  (`nsh_core::input::hit_area`, the desktops' own rule); presses of one view within 500 ms count up
   (`clicks` 2 is a double press), as the platforms count them; `TestStep::PressAt` carries a point to a real host,
   `Headless::press_with` places it headless;
 - `long_press`: the match or its nearest ancestor hearing long presses or presses gets `PressIn`, then after its
@@ -509,8 +517,17 @@ views that report it:
 - `press_key` (`headless/keyboard.rs`, `app.keyboard.press`): the keystroke as `nsh`'s `keymap` parses it for the
   environment's OS; on every environment (a hardware keyboard: phones and tablets have one too) the root's keymap
   (`MountItem::Keymap`, `Screen::keymap`) finds the binding that fires where the focus is, among the focused
-  window's and those of no window (`Keymap::find_in`), and the root hears `KeyCommand`; then, on a desktop, the
-  application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`) chooses its item with that shortcut
+  window's and those of no window (`Keymap::find_in`), and the root hears `KeyCommand`; then, on every platform but in a
+  terminal, whose host delivers its own (`Headless::delivers_raw_input`), the focused view hears `KeyDown`, which the
+  core bubbles, and nothing below runs for a key a rule captures (`Headless::captures_key`). `KeyUp` comes last, after
+  what the key does below, to the view focused by then (`Headless::send_release`), and also for a keystroke the keymap
+  took. iOS and Android do this for a hardware keyboard's keys too, as UIKit and Android report them: iOS sends a held
+  key's `KeyDown` once, and no `KeyUp` of a keystroke the keymap took or of a captured Tab; on both a focused input
+  keeps every key, where the desktops and the web pass a function key and a single-line input's Tab on to the views
+  around it (`Headless::input_passes_key`). Text typed into a view with `onTextInput` sends no `KeyDown`, only `KeyUp`,
+  and on Android neither, and does nothing below; focused native content (a web view) hears neither, and on Linux keeps
+  every key. Any other key goes on: on a desktop, the application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`)
+  chooses its item with that shortcut
   (`MenuItem::find_shortcut`, keeping `MenuAction::fires_while_editing` while an input has the focus) and the root
   hears `Menu`, as the platforms' menus do after the keymap; else, on the desktops (macOS, Windows, Linux), the web and in a
   terminal, Tab / Shift+Tab move the keyboard focus between the stops
@@ -518,7 +535,8 @@ views that report it:
   `focusable={false}` and `focusable={true}` views that take no presses, in tree order, around; only the newest
   dialog's while one is shown over the focus' window, `Screen::focus_scope`, as the platforms keep Tab inside it; on the
   desktops and the web a dialog presented takes the focus off the view under it and gives it back when it goes,
-  `Headless::modals_closed`), telling the
+  `Headless::modals_closed`; there a view a batch hides, `visibility: hidden` or `display: none` on it or around it,
+  gives the focus up, `Headless::leave_hidden_views`), telling the
   views `Blur` / `Focus` and the view its `FOCUSED` state, and Return or Space presses the view it is on when it takes
   presses (a press of the pointer takes it off; on such a view they reach only the focus' own bindings in the keymap
   above, `Keymap::find_at`, and the application menu not at all), and on the web and Linux Shift+F10 raises `ContextMenu` with no pointer on
@@ -716,7 +734,10 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   synchronous ones (`texts`, `shows`, `value`) read the screen after `catch_up`. A route's JS function stays on the
   VM: its `StubHandler` sends the request and its `StubReply` over a channel (`RouteServer`), and `serve` answers them
   while the step that is waiting on the blocking thread runs (`open`, each step, `waitUntil`), so a request made in a
-  step is answered within it; a function that throws fails the request and the step. With
+  step is answered within it, when its function answers within 2 s (`ANSWER_WAIT`, the headless driver's own limit). The
+  step itself runs on meanwhile, and an answer held longer is owed (`RouteServer::owed`) and passed on in a later step;
+  `nsh/host` and module fakes are answered the same way. A function that throws fails the request and the step it throws
+  in. With
   `TestRun::trace` every app observes its batches and prints them under their step (`print_batch`).
 - `expect` checks values as Jest does, in Rust over the VM's values (`values.rs`), never through JSON: the value it was
   given and each matcher's argument are kept as JS made them (`Kept`, a value `JsHost::retain` keeps, as
@@ -1042,8 +1063,10 @@ the header's back button (the bar button carrying the back chevron's mask); dial
 The system's appearance is the simulator's: the CLI switches it (`simctl ui appearance`) and restores it after the
 app; the screen keeps its device's size. Android (`nsh-platform-android`, feature `dev`; `TestAgent.java`;
 `nsh-cli/src/test_android.rs`): the CLI installs the host on the device `--device` or `ANDROID_SERIAL` names, else the
-first one `adb devices` lists (`android::device`). Local Android Emulator tests (`emulator-<port>`) reach the
-loopback server at `10.0.2.2` for the test WebSocket and HTTP assets. Other devices use `adb reverse` and
+first one `adb devices` lists (`android::device`). Host-process runtimes (`apksim` / `droidsim`, `ro.droidsim=1`)
+share this machine's `127.0.0.1` directly without `adb reverse`, even when their `adbd` serial is `emulator-<port>`,
+and use the same `"loopback"` cleartext stamp as `adb reverse` devices. Local Android Emulator tests (`emulator-<port>`)
+reach the loopback server at `10.0.2.2` for the test WebSocket and HTTP assets. Other devices use `adb reverse` and
 `127.0.0.1`. The route selects the test APK's network security configuration and is part of its build stamp.
 Each `open` starts the host with a data directory of its own in the host's cache
 (`dataDir`, emptied as it starts and kept when Android restores the activity after killing its process). As `nsh run --target android` does for a TSX app, it passes the variables of its
@@ -1227,8 +1250,12 @@ program that describes them, builds the hosts and runners with them, and does ev
   than a build failing later on two `nsh-core`s. They build in the app's own `target/`, as a Cargo project in the app's
   directory does (`nsh init` ignores it), or in `CARGO_TARGET_DIR` when it is set (one directory several checkouts or
   CI jobs share). When the app's own crates share one Cargo workspace and their dependencies are not retargeted,
-  NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. Cargo can reuse compatible
-  versions and resolve additional host dependencies. Later changes to the app lock do not replace the generated lock.
+  NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. An app whose `"rust"` lists no
+  crate starts from the lock of the nshm it takes by path (`ext/`), on the same conditions; nshm from crates.io or Git
+  never give theirs. Cargo can reuse compatible versions and resolve additional host dependencies. Later changes to
+  the source lock do not replace the generated one. Reading an nshm's lock for this never writes one beside it.
+  An app or nshm crate whose requirement accepts several NSH releases (`nsh-core = ">=0.7"`) takes the one of the
+  running `nsh` in the generated lock (`nsh_lock.rs`), so the app links one `nsh-core`.
   Every crate those workspaces depend on
   is published to crates.io by the release (publisher `nsh.yml`), the hosts and runners included; the binaries are named after the app
   (`nsh-app-<package>-describe`; with several crates the first one's package and the first 8 hex digits of the SHA-256

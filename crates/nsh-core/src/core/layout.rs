@@ -358,7 +358,7 @@ impl<M: TextEngine> Core<M> {
     /// Android); without one ([`crate::NO_NATIVE_HEADER`]) a screen's
     /// `header` slot is placed at its top.
     pub(super) fn native_header(&self) -> bool {
-        self.header_heights != crate::NO_NATIVE_HEADER
+        self.header_heights.get() != crate::NO_NATIVE_HEADER
     }
 
     /// Whether the screen's native header draws a large title: only UIKit
@@ -499,9 +499,9 @@ impl<M: TextEngine> Core<M> {
                     measured
                 } else {
                     let bar = if large_title {
-                        self.header_heights.1
+                        self.header_heights().1
                     } else {
-                        self.header_heights.0
+                        self.header_heights().0
                     };
                     bar.0 + self.top_overlap(parent)
                 };
@@ -793,11 +793,10 @@ impl<M: TextEngine> Core<M> {
             };
             *target = Some(child.id);
         }
-        if let Some(style) = self.part_resolved(key, classes::Part::Header) {
-            let background = style.view.background_color;
-            config.background_color = (background.0 & 0xff != 0).then_some(background);
-            config.title_color = style.text.color;
-            config.tint_color = style.view.tint_color;
+        if let Some(colors) = self.header_colors(key) {
+            config.background_color = colors.background;
+            config.title_color = colors.title;
+            config.tint_color = colors.tint;
         }
         Some(config)
     }
@@ -816,7 +815,8 @@ impl<M: TextEngine> Core<M> {
             let l = self.rounded_layout(list_layout);
             let size = l.size;
             let cross = if !state.parent {
-                if horizontal { size.height } else { size.width }
+                let size = if horizontal { size.height } else { size.width };
+                (size - self.list_border(key, &l).1.1).max(0.0)
             } else if horizontal {
                 // In its parent's viewport: the cells fill its content box.
                 (size.height - l.border.top - l.border.bottom - l.padding.top - l.padding.bottom)
@@ -924,17 +924,12 @@ impl<M: TextEngine> Core<M> {
     /// Prepares the texts under `roots` that are about to be measured for
     /// the first time, together ([`TextEngine::prepare_batch`]): a page of
     /// new texts is prepared on several threads where the engine can, not
-    /// one by one as the layout reaches each. Texts with a layout already
-    /// or far from the screen (estimated, `cull.rs`) are left to the
-    /// layout, which may not need to prepare them.
-    ///
-    /// A text takes the typesetting state an equal text of this commit
-    /// already has ([`crate::text::SharedPrepared`]). Equal texts that are
-    /// still to be prepared make one request, and share the state the
-    /// batch returns for it.
+    /// one by one as the layout reaches each. Texts with a layout already,
+    /// those whose size is kept for the width their style gives them (the
+    /// cells of a page shown again) or far from the screen (estimated,
+    /// `cull.rs`) are left to the layout, which may not need to prepare
+    /// them.
     pub(super) fn prepare_new_texts(&mut self, roots: &[LayoutId]) {
-        /// Below this many, the batch costs more than it saves.
-        const MIN_BATCH: usize = 8;
         let mut found = Vec::new();
         for &root in roots {
             self.layout.each_dirty_context(root, |node, cx| {
@@ -944,6 +939,11 @@ impl<M: TextEngine> Core<M> {
                     && t.cache.is_none()
                     && !t.deferred
                     && !t.text.text.is_empty()
+                    && !styled_content_width(self.layout.style(node)).is_some_and(|width| {
+                        self.measure_cache
+                            .get(t.layout_hash, Some(Points(width)))
+                            .is_some()
+                    })
                 {
                     found.push(node);
                 }
@@ -952,6 +952,19 @@ impl<M: TextEngine> Core<M> {
         // Nested boundaries reach a text twice.
         found.sort_unstable_by_key(|&node| u64::from(node));
         found.dedup();
+        self.prepare_texts(found);
+    }
+
+    /// Prepares `found`, distinct text blocks about to be measured, as one
+    /// batch, unless they are few: those are prepared as they are measured.
+    ///
+    /// A text takes the typesetting state an equal text of this commit
+    /// already has ([`crate::text::SharedPrepared`]). Equal texts that are
+    /// still to be prepared make one request, and share the state the
+    /// batch returns for it.
+    pub(super) fn prepare_texts(&mut self, found: Vec<LayoutId>) {
+        /// Below this many, the batch costs more than it saves.
+        const MIN_BATCH: usize = 8;
         if found.len() < MIN_BATCH {
             return;
         }
@@ -1181,6 +1194,7 @@ impl<M: TextEngine> Core<M> {
             let Some(LeafContext::Text(cx)) = self.layout.get_node_context_mut(layout) else {
                 continue;
             };
+            cx.content_box = content;
             // The width its text was last laid out at. Out of the layout
             // (`display: none`, below) it was laid out at none: shown again,
             // it takes a width, which continues no burst of widths.
@@ -1441,7 +1455,11 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
+        // The texts in attachments that took another size above
+        // (`fit_attachments`) were queued meanwhile: they make their final
+        // layouts in the next round, with the blocks around them.
         pending.clear();
+        pending.append(&mut self.pending_text);
         self.pending_text = pending;
         // Also release `prepared` for any text or input node that was measured
         // during this commit without entering `pending_text` (e.g. inputs,

@@ -41,7 +41,7 @@ The table is a body, a hit layer over it and a header (`view.rs`), from the bott
   `sticky`). The cells a scroll needs come with the next commit, which moves the body with them;
 - the *hit layer* over it is a vertical scroll view of a horizontal one of an empty box of the content's size (no
   shorter than the viewport, so the columns scroll from below the last row, and from the body of a table with no rows; over what the app put in the `empty` slot, which lies above the layer, a wheel
-  moves the columns from the slot's box). The
+  moves the columns from the slot's box, and over what it put in `loadingView` the rows and the columns). The
   platforms scroll it as they scroll any scroll view (inertia, scroll bars, wheel, touch), and its box takes presses,
   hovers and the context menu. It draws nothing but its scroll bars (the platform's indicator, or the built-in
   `Scrollbar` of the app's theme, both the scroll view's own), which lie over the rows' backgrounds this way: with
@@ -52,6 +52,9 @@ A press on a cell `renderCell` draws is passed on into it first (`Dt::press_with
 row and column (`CustomCells`), gets `ElementRef::press_at` with the press, and the core presses the innermost view of
 the app's there that hears presses, with the commit's layout (`Core::press_target`). Only when none takes it does the
 press select and report `onRowPress`. That view gets `onPress`, not press states: the pointer stays on the hit layer.
+An input there takes the focus and the caret instead (`Command::FocusInPlace`, then `Command::SetSelectionAt`): the
+platform puts the caret where a press on the uncovered input would (macOS, iOS, Android and the web; the others leave it
+where the focus put it).
 The pointer moving over the body is passed on the same way (`Dt::hover_at`): the cell under it gets
 `ElementRef::hover_at`, and the core hovers the app's views there with the last layout (`Core::pass_hovers`), so their
 `hover:` classes apply and they hear `onMouseEnter`, `onMouseMove` and `onMouseLeave`; the cell it left, or the hit

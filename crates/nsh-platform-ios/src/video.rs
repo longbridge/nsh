@@ -242,6 +242,8 @@ pub(crate) struct VideoHost {
     poster_request: Option<Arc<str>>,
     time_observer: Option<Retained<AnyObject>>,
     end_observer: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    /// Hears that the item ran out of data.
+    stall_observer: Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
     status: Rc<Status>,
     props: VideoProps,
     repeat: Rc<Cell<bool>>,
@@ -272,6 +274,7 @@ impl VideoHost {
             poster_request: None,
             time_observer: None,
             end_observer: None,
+            stall_observer: None,
             status: Rc::default(),
             props: VideoProps::default(),
             repeat: Rc::default(),
@@ -505,8 +508,29 @@ impl VideoHost {
                 &block,
             )
         });
-        self.player = Some(player);
         self.status = Rc::default();
+        // Data that stops coming while the video plays (its connection
+        // drops) freezes it, and no time passes to report that it waits.
+        // Once it plays on, the time observer reports so.
+        let (control, status) = (self.control.clone(), self.status.clone());
+        let stalled = RcBlock::new(move |_: NonNull<NSNotification>| {
+            if !status.failed.get() {
+                report_buffering(&control, id, &status, true);
+            }
+        });
+        // SAFETY: a documented notification; the observer is removed in
+        // `close`.
+        self.stall_observer = Some(unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(&NSString::from_str(
+                    "AVPlayerItemPlaybackStalledNotification",
+                )),
+                item.as_deref(),
+                Some(&NSOperationQueue::mainQueue()),
+                &stalled,
+            )
+        });
+        self.player = Some(player);
         self.attach(self.props.controls);
         self.time_observer = None;
         self.observe(self.props.progress_interval_ms);
@@ -521,7 +545,10 @@ impl VideoHost {
             // SAFETY: removes the observer this host added.
             let _: () = unsafe { msg_send![player, removeTimeObserver: &*token] };
         }
-        if let Some(observer) = self.end_observer.take() {
+        for observer in [self.end_observer.take(), self.stall_observer.take()]
+            .into_iter()
+            .flatten()
+        {
             // SAFETY: an observer token of the default center.
             unsafe { NSNotificationCenter::defaultCenter().removeObserver(observer.as_ref()) };
         }
@@ -720,6 +747,17 @@ fn item_duration(player: &AnyObject) -> f64 {
     }
 }
 
+/// Reports whether the video waits for data, when that changed.
+fn report_buffering(control: &EngineControl, id: NodeId, status: &Status, waiting: bool) {
+    if status.buffering.replace(waiting) != waiting {
+        control.dispatch_event(
+            id,
+            EventKind::Buffer,
+            EventPayload::Map(vec![("isBuffering", PayloadValue::Bool(waiting))]),
+        );
+    }
+}
+
 /// Reports a finished load (once), a failure (once) and buffering changes.
 fn report(player: &AnyObject, control: &EngineControl, id: NodeId, status: &Status) {
     // SAFETY: AVPlayer / AVPlayerItem getters.
@@ -756,15 +794,61 @@ fn report(player: &AnyObject, control: &EngineControl, id: NodeId, status: &Stat
                 EventPayload::Map(vec![("message", PayloadValue::Str(message))]),
             );
         }
-        // 1: waiting to play at the requested rate.
+        // 1: waiting to play at the requested rate, which a player whose
+        // item failed goes on doing: nothing is on its way then.
         let control_status: isize = msg_send![player, timeControlStatus];
-        let waiting = control_status == 1;
-        if status.buffering.replace(waiting) != waiting {
-            control.dispatch_event(
-                id,
-                EventKind::Buffer,
-                EventPayload::Map(vec![("isBuffering", PayloadValue::Bool(waiting))]),
+        let waiting = control_status == 1 && !status.failed.get();
+        report_buffering(control, id, status, waiting);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{MountBatch, prelude::*};
+
+    use super::*;
+
+    /// A video that runs out of data freezes: no time passes for the time
+    /// observer to report that it waits, only a notification says so.
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn a_video_out_of_data_waits() {
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let mut video = VideoHost::new(mtm, 1, engine.control(), None);
+        let clip = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/video_file/clip.mp4");
+        let mut props = VideoProps::default();
+        props.source = Some(clip.into());
+        props.paused = true;
+        video.configure(props);
+        assert!(!video.status.buffering.get());
+        // SAFETY: AVPlayer's documented API; the notification as AVFoundation
+        // posts it, for the player's own item.
+        unsafe {
+            let player = video.player.as_ref().expect("a player");
+            let item: Option<Retained<AnyObject>> = msg_send![player, currentItem];
+            NSNotificationCenter::defaultCenter().postNotificationName_object(
+                &NSString::from_str("AVPlayerItemPlaybackStalledNotification"),
+                item.as_deref(),
             );
         }
+        assert!(video.status.buffering.get());
     }
 }

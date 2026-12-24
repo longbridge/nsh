@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use super::{
-    Accessible, AnyElement, Interactive, IntoReactive,
-    builder::{ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
+    Accessible, AnyElement, Interactive, IntoReactive, Reactive,
+    builder::{BoundAttrs, ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
     events::{
         self, CaretEvent, Composition, HintReason, NativeEvent, OverlayPosition, Selection,
         ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
@@ -69,6 +69,7 @@ crate::static_reactive!(Vec<crate::HeaderItem>: Vec<crate::HeaderItem>);
 crate::static_reactive!(super::header::HeaderItem: super::header::HeaderItem);
 crate::static_reactive!(Vec<super::header::HeaderItem>: Vec<super::header::HeaderItem>);
 crate::static_reactive!(Vec<super::desktop::MenuItem>: Vec<super::desktop::MenuItem>);
+crate::static_reactive!(Option<Vec<super::desktop::MenuItem>>: Vec<super::desktop::MenuItem>);
 crate::static_reactive!(SheetDetent: SheetDetent);
 crate::static_reactive!(Vec<SheetDetent>: Vec<SheetDetent>);
 crate::static_reactive!(KeyboardAppearance: KeyboardAppearance);
@@ -514,6 +515,8 @@ pub fn shader_effect() -> ShaderView {
 /// drew, `sample_to` what they draw now, `nsh.progress` how far it is.
 /// Without a program it cross-fades ([`ShaderView::fallback`]).
 pub fn shader_transition() -> ShaderView {
+    // The default cross-fade compiles in the core.
+    crate::shader::link_compiler();
     shader_view(Tag::ShaderTransition)
 }
 
@@ -527,6 +530,8 @@ pub fn screen_effect() -> ShaderView {
 /// [`ShaderView::value`] changes, as [`shader_transition`] does for its
 /// children. It takes no space and has no children.
 pub fn screen_transition() -> ShaderView {
+    // The default cross-fade compiles in the core.
+    crate::shader::link_compiler();
     shader_view(Tag::ScreenTransition)
 }
 
@@ -755,8 +760,12 @@ pub fn native(name: &str) -> NativeView {
 impl Input {
     /// The text, when the component controls it (update it from
     /// [`Self::on_change`]).
-    pub fn value(self, text: impl IntoReactive<String>) -> Self {
-        self.bind_prop(text, |text: String| Prop::Value(text))
+    pub fn value(mut self, text: impl IntoReactive<String>) -> Self {
+        match text.into_reactive() {
+            Reactive::Static(text) => set_in(&mut self.0.attrs.props, Prop::Value(text)),
+            Reactive::Bound(text) => self.0.bound_attrs.push(BoundAttrs::Value(text)),
+        }
+        self
     }
 
     /// The first text, when the input keeps its own.
@@ -1277,7 +1286,9 @@ impl NavPage {
         self.bind_prop(pop, |v| Prop::Screen(ScreenProp::PopOnBack(v)))
     }
 
-    /// How the screen enters and leaves.
+    /// How the screen enters and leaves (default
+    /// [`ScreenAnimation::Default`]: the system's transition on mobile, no
+    /// animation on desktop).
     pub fn animation(self, animation: impl IntoReactive<ScreenAnimation>) -> Self {
         self.bind_prop(animation, |a| Prop::Screen(ScreenProp::Animation(a)))
     }
@@ -1897,7 +1908,9 @@ impl WebView {
     /// ([`WebResourceRequest::respond`](crate::web_resource::WebResourceRequest::respond)),
     /// now or later and from any thread, and the web engine loads them as
     /// it loads any subresource, with no `data:` URL or script in between
-    /// (iOS and macOS, Linux, Windows). The platform calls `handler` on its main
+    /// (iOS and macOS, Linux, Windows). A page of the scheme that the app
+    /// itself shows (`web_view("app-assets://app/")`, or as a base URL)
+    /// needs no `webview.hosts` entry. The platform calls `handler` on its main
     /// thread, so it returns at once and leaves slow work to a thread of
     /// its own. Several schemes are several calls; one called again
     /// replaces its handler. `scheme` is a letter followed by letters,

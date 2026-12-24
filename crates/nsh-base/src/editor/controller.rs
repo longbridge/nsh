@@ -23,7 +23,7 @@ use super::{
     state::{Composing, Font, State},
     types::{Selection, Selections},
 };
-use crate::sink_text::{sink_edit, utf16_to_byte};
+use crate::sink_text::{COMPOSITION_END_WAIT, HeldPress, sink_edit, utf16_to_byte};
 
 /// The sink is emptied once it holds this many bytes (and no composition
 /// is in progress).
@@ -159,6 +159,8 @@ pub(crate) struct Ed {
     /// What the sink input holds (its controlled value).
     pub(crate) sink_value: Signal<String>,
     sink: Rc<RefCell<Sink>>,
+    /// The press that waits for a composition to end.
+    held_press: HeldPress<Ed>,
     drag: Rc<Cell<Option<Drag>>>,
     /// The last text copied from carets (whole lines), to paste it as
     /// lines again.
@@ -271,6 +273,7 @@ impl Ed {
             blink: signal(true),
             sink_value: signal(String::new()),
             sink: Rc::default(),
+            held_press: HeldPress::default(),
             drag: Rc::default(),
             line_copy: Rc::default(),
             highlighting: Rc::default(),
@@ -1200,6 +1203,28 @@ impl Ed {
             self.composition_rev.update(|r| *r += 1);
         }
         self.bump_selection();
+        if !composing && let Some(turn) = self.held_press.turn() {
+            self.held_press.make(self, &turn);
+        }
+    }
+
+    /// Makes `press` once what an input method composes, if anything, has
+    /// ended where it was typed ([`HeldPress`]).
+    pub(super) fn after_composition(&self, press: impl FnOnce(&Self) + 'static) {
+        if !(self.sink.borrow().composing) {
+            return press(self);
+        }
+        let turn = self.held_press.hold(press);
+        let ed = self.clone();
+        self.owner.run(|| {
+            drop(set_timeout(COMPOSITION_END_WAIT, move || {
+                ed.held_press.make(&ed, &turn);
+            }));
+        });
+        // Now, not with the press: a browser's touch closes the keyboard
+        // unless the press that starts it focuses the field.
+        self.focus();
+        self.input.commit_composition();
     }
 
     /// A key the sink reports (soft keyboards: Backspace in an empty
@@ -1358,6 +1383,9 @@ impl Ed {
 
     /// The pointer moved to `page` (in the root view) while pressed.
     pub(crate) fn drag_to(&self, page: Point<Points>) {
+        if self.held_press.is_held() {
+            return;
+        }
         let Some(drag) = self.drag.get() else { return };
         let at = page + drag.shift + (self.scroll_offset() - drag.scroll);
         if let Some(from) = drag.block {
@@ -1407,6 +1435,9 @@ impl Ed {
 
     /// The press ended.
     pub(crate) fn release(&self) {
+        if self.held_press.let_go(Self::release) {
+            return;
+        }
         self.autoscroll.borrow_mut().stop();
         if self.drag.take().is_some() {
             // What the drag selected is a step `undoSelection` goes back from.
@@ -1467,6 +1498,7 @@ impl Ed {
             EditorEvent::Blur
         });
         if !focused {
+            self.held_press.forget();
             self.drag.set(None);
             self.completion_blurred();
         }
@@ -1558,14 +1590,13 @@ impl Ed {
             }
             let primary = st.selections.primary();
             let index = if forward {
-                // From after the match the selection is on, else from the
-                // selection.
-                let from = if st.current_match().is_some() {
-                    primary.end()
-                } else {
-                    primary.start()
-                };
-                search::next_match(&st.matches, from)
+                // Advance past the match the selection is already on (including
+                // a zero-length one, whose end equals its start); otherwise
+                // take the first match at or after the selection.
+                match st.current_match() {
+                    Some(current) => Some((current + 1) % st.matches.len()),
+                    None => search::next_match(&st.matches, primary.start()),
+                }
             } else {
                 search::previous_match(&st.matches, primary.start())
             };
@@ -1800,6 +1831,11 @@ impl Ed {
 
     /// Scrolls the primary caret into view.
     pub(crate) fn show_caret(&self) {
+        // The press that ended a composition shows the caret where it lands,
+        // not where the commit leaves it.
+        if self.held_press.is_held() {
+            return;
+        }
         let (point, height) = {
             let st = self.st.borrow();
             st.caret_box(st.primary_head())

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { createDom } from "./dom.js";
+import { createDom, FOLLOWED } from "./dom.js";
 
 /** The methods of nsh-js's nodes (`NODE_METHODS` in `src/dom.rs`). */
 async function nativeNodeMethods() {
@@ -19,6 +19,13 @@ test("a node has every method of the native backends' nodes", async () => {
   createDom(() => { throw new Error("unexpected native operation"); }, values, { getOwner: () => null }, () => false, () => {});
   const node = values.makeNode(2);
   for (const name of names) assert.equal(typeof node[name], "function", `a node's \`${name}\``);
+});
+
+test("the props that take an element are the native backends'", async () => {
+  const source = await readFile(new URL("../../../nsh-js/src/dom.rs", import.meta.url), "utf8");
+  const names = source.match(/^const ELEMENT_PROPS: .* = (\[.*\]);$/m)?.[1];
+  assert.ok(names, "dom.rs has no ELEMENT_PROPS");
+  assert.deepEqual([...FOLLOWED], JSON.parse(names));
 });
 
 test("animateLayout sends the node a layout animation with the transition as its update phase", () => {
@@ -102,7 +109,7 @@ test("platform props skip unchanged keys unless a base prop wrote over them", ()
 function propsRuntime(invoke = () => { throw new Error("unexpected native operation"); }) {
   const values = { nodeIds: new WeakMap(), nodes: new Map(), signals: new Map(), memos: new Map() };
   const runs = [];
-  const reactive = { getOwner: () => null, untracked: run => run(), renderEffect: run => { runs.push(run); run(); } };
+  const reactive = { getOwner: () => null, untracked: run => run(), sharedReads: run => run(), runWithOwner: (_, run) => run(), renderEffect: run => { runs.push(run); run(); } };
   const { rt } = createDom(invoke, values, reactive, () => true, () => {});
   return { rt, node: values.makeNode(2), runs };
 }
@@ -197,4 +204,68 @@ test("an attribute written after a spread wins over it whenever the spread runs"
   runs[0]();
   assert.deepEqual(sets, [["cursor", "pointer"], ["testID", "own"], ["cursor", "pointer"], ["cursor", undefined]]);
   assert.equal(reads, 0);
+});
+
+test("an element among spread props is built once however often the others are set", () => {
+  const sets = [];
+  const { rt, node, runs } = propsRuntime((op, [, name, value]) => { assert.equal(op, 303); sets.push([name, value]); });
+  let label = "a", built = 0;
+  // What a wrapper's `<View {...props} />` gets for `<Card testID={label()}
+  // tooltip={<Tooltip />} dragPreview={<Preview />} />`: a read builds one.
+  rt.spread(node, {
+    get testID() { return label; },
+    get tooltip() { return `tooltip ${++built}`; },
+    get dragPreview() { return `preview ${++built}`; },
+  });
+  assert.deepEqual(sets.splice(0), [["testID", "a"], ["tooltip", "tooltip 1"], ["dragPreview", "preview 2"]]);
+  const [others, tooltip] = runs;
+  label = "b";
+  others();
+  others();
+  assert.deepEqual(sets.splice(0), [["testID", "b"], ["testID", "b"]]);
+  // A signal of the tooltip's changed: it alone is built again.
+  tooltip();
+  assert.deepEqual(sets, [["tooltip", "tooltip 3"]]);
+});
+
+test("an element a spread's function gives is built once, and goes and comes with what the function gives", () => {
+  const sets = [];
+  const { rt, node, runs } = propsRuntime((op, [, name, value]) => { assert.equal(op, 303); sets.push([name, value]); });
+  let label = "a", built = 0;
+  let props = { get testID() { return label; }, get tooltip() { return `tooltip ${++built}`; } };
+  rt.spread(node, () => props);
+  label = "b";
+  runs[0]();
+  assert.deepEqual(sets.splice(0), [["testID", "a"], ["tooltip", "tooltip 1"], ["testID", "b"]]);
+  // It gives other props: every effect that called it runs.
+  for (props of [{}, { get tooltip() { return "again"; } }, { tooltip: "plain" }]) {
+    for (const run of [...runs]) run();
+  }
+  assert.deepEqual(sets.splice(0), [["testID", undefined], ["tooltip", undefined], ["tooltip", "again"], ["tooltip", "plain"]]);
+
+  // An element that is a plain value is of one call of the function, which is
+  // not called once more for it.
+  let calls = 0;
+  runs.length = 0;
+  rt.spread(node, () => ({ testID: "card", tooltip: `call ${++calls}` }));
+  runs[0]();
+  assert.deepEqual(sets.splice(0), [["testID", "card"], ["tooltip", "call 1"], ["testID", "card"], ["tooltip", "call 2"]]);
+
+  // Such an element goes for a getter that gives none.
+  let own = true;
+  runs.length = 0;
+  rt.spread(node, () => own ? { tooltip: "own" } : { get tooltip() {} });
+  own = false;
+  runs[0]();
+  assert.deepEqual(sets, [["tooltip", "own"], ["tooltip", undefined]]);
+});
+
+test("disposing an owner wakes the engine to release its nodes", () => {
+  const log = [];
+  const cleanups = [];
+  const values = { nodeIds: new WeakMap(), nodes: new Map() };
+  createDom(op => { log.push(op); }, values, { getOwner: () => [1, 1], cleanup: fn => cleanups.push(fn) }, () => true, () => log.push("wake"));
+  values.makeNode(2);
+  for (const fn of cleanups) fn();
+  assert.deepEqual(log, [317, "wake"]);
 });

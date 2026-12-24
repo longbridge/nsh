@@ -57,7 +57,7 @@ A web view takes the props of a [view](./view.md) (it has no children) plus:
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
 | `src` | `web_view(url)` | `string` | | The URL of the page to show. |
-| `html` | `web_view_html(html, base_url)`, `.html(html, base_url)` | `string` | | Inline HTML, shown instead of `src`. |
+| `html` | `web_view_html(html, base_url)`, `.html(html, base_url)` | `string` | | Inline HTML, shown instead of `src`. A new value loads the page again; to update a page in place, [send it messages](#messaging). |
 | `baseUrl` | `base_url` of `web_view_html` / `.html` | `string` | | What `html`'s relative links resolve against. It needs the same grant as a page there (`webview.hosts`); without it the HTML loads with no base URL and `onError` reports `ERR_ACCESS_DENIED`. |
 | `allowOrigin` | `.allow_origin(..)` | `string` | | One more origin this web view may show and navigate to besides `webview.hosts`, for an origin known only while the app runs (a server the user named): `scheme://host[:port]`, `http` or `https`, matched exactly (same scheme, host and port; never a subdomain). Needs `"runtimeOrigin": true` in [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview); another value is refused with a message. Set in the same render as `src`, it applies to it; changed later, from the next navigation. Other web views and the windows a page opens do not have it. |
 | `allowNavigation` | `.allow_navigation(..)` | `string[]` | | Narrows the hosts this web view may show and navigate to, with the same host patterns as `webview.hosts` (`*`, `*.example.com`, a host name). A page outside them is refused before its request is made and reported to `onError` with `code` `ERR_ACCESS_DENIED` and its `url`. It never widens the app's grant, an empty list refuses every web page, and a pattern that does not read is refused with a message. Other schemes (`about:blank`, the app's files and URL schemes) keep the app's own rules. |
@@ -254,4 +254,6 @@ to a host that is not granted is cancelled before it is requested. A download of
 - iOS loads WebKit the first time a web view is created, so it costs an app something only once it shows one.
 - On macOS `onDownload` saves downloads with WebKit's `WKDownload`.
 - On Android the page's `postMessage` calls arrive on a background thread and are forwarded to the app in order.
+- On Android the page's `prefers-color-scheme` is the appearance the app shows: the system's, or the one
+  `setColorScheme` set.
 - To round the corners of a web view, give it a corner radius and `overflow: "hidden"` (`.overflow_hidden()`).

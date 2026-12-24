@@ -5,6 +5,7 @@ mod commit;
 mod components;
 mod config;
 mod cull;
+mod cut_text;
 mod drag;
 mod edge_pin;
 mod focus;
@@ -42,6 +43,8 @@ mod shared_layout;
 mod slots;
 mod sticky;
 mod style;
+#[cfg(not(target_arch = "wasm32"))]
+mod temp_media;
 mod terminal_layout;
 #[cfg(test)]
 mod tests;
@@ -50,11 +53,16 @@ mod text_measure;
 mod touch;
 mod tree;
 mod ui_scale;
+#[cfg(not(target_arch = "wasm32"))]
+mod video_source;
 mod viewport;
 mod views;
 mod watch;
 mod web_evaluation;
 mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use video_source::VideoWritten;
+
 use self::{helpers::*, text_measure::*};
 
 /// The most network image checks [`Core`] remembers for its canvases; past
@@ -112,6 +120,7 @@ type ZeroAdvanceKey = (
     bool,
     crate::style::FontVariant,
     crate::style::FontFeatureSettings,
+    crate::style::FontVariationSettings,
 );
 
 /// A font file registered while the WOFF decoder loads
@@ -815,6 +824,10 @@ impl Positional {
     const SPACING: Self = Self(8);
     /// It is styled with the margin its parent's `space-*` gives it.
     const SPACED: Self = Self(16);
+    /// Detached from an `@container` subtree (`Core::detach`): its classes
+    /// and those under it are resolved again on the next insert
+    /// (`Core::container_moved`), not on detach.
+    const LEFT_CONTAINER: Self = Self(32);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -1201,6 +1214,11 @@ impl Node {
         self.positional.has(Positional::SPACED)
     }
 
+    /// Detached from an `@container` subtree (`Core::detach`).
+    fn left_container(&self) -> bool {
+        self.positional.has(Positional::LEFT_CONTAINER)
+    }
+
     /// Its rare parts, the defaults while it has set none.
     fn rare(&self) -> &Rare {
         match &self.rare {
@@ -1294,7 +1312,8 @@ impl Node {
         {
             events.set(EventKind::PressOutside, false);
         }
-        if self.overlay_watched != 0 || self.drag_source {
+        // A text that can be cut only hears the pointer.
+        if self.overlay_watched & !overlay::watch::CUT != 0 || self.drag_source {
             events.set(EventKind::Touch, true);
         }
         // The core raises a drag's events itself (`drag.rs`).
@@ -1310,7 +1329,7 @@ impl Node {
             }
         }
         // A disabled view still shows its hint, as the desktops' do.
-        if self.overlay_watched & overlay::watch::HINT != 0 {
+        if self.overlay_watched & (overlay::watch::HINT | overlay::watch::CUT) != 0 {
             events.set(EventKind::MouseEnter, true);
             events.set(EventKind::MouseLeave, true);
         }
@@ -1584,6 +1603,11 @@ struct TextContext<P> {
     /// Last final layout sent to the platform and the content box it was
     /// made for (where in the view the text goes).
     laid_out: Option<LaidText>,
+    /// The content box of its view when [`Core::flush_text`] last placed it:
+    /// another one in the same frame (its padding or border changed) places
+    /// it again ([`Core::emit_frames_in`]). [`LaidText::content`] is where
+    /// its lines went, which can differ (`align-middle`, `text-nowrap`).
+    content_box: Bounds<Points>,
     /// The width of the content box its attachments are laid out in (that
     /// of its last final layout, [`Core::fit_attachments`]); `None` until
     /// it has one, when they take their max-content width.
@@ -1744,6 +1768,7 @@ impl<P> TextContext<P> {
             cache: None,
             baseline: None,
             laid_out: None,
+            content_box: Bounds::default(),
             attachment_width: None,
             metadata_changed: false,
             pretty: None,
@@ -1773,6 +1798,7 @@ impl<P> TextContext<P> {
             deferred: self.deferred,
             estimated_at: self.estimated_at,
             laid_out: None,
+            content_box: Bounds::default(),
             attachment_width: self.attachment_width,
             metadata_changed: false,
             pretty: self.pretty.as_ref().map(|_| Box::new(Pretty::new())),
@@ -1828,6 +1854,11 @@ enum LeafContext<P> {
 }
 
 impl<P> LeafContext<P> {
+    /// Whether it measures an image, or a drawing sized as one.
+    fn is_image(&self) -> bool {
+        matches!(self, LeafContext::Image(_))
+    }
+
     /// A context measuring as this one does, for a copy of its node
     /// ([`TextContext::copy_for_layout`]).
     fn copy_for_layout(&self) -> Self {
@@ -2183,6 +2214,9 @@ pub struct Core<M: TextEngine> {
     /// The `@container` views, with the content width their descendants'
     /// `@md:` classes were last resolved at (`Core::sync_containers`).
     containers: Vec<classes::Container>,
+    /// Detached nodes with `Node::left_container` set, so apps without
+    /// containers skip the container check on insert and detach.
+    left_containers: usize,
     /// The scroll views such lists asked to scroll in this commit.
     outer_asked: Vec<Key>,
     /// The scroll views pinned to an edge (`edge_pin.rs`).
@@ -2248,7 +2282,8 @@ pub struct Core<M: TextEngine> {
     detached_shader_refusals: Vec<(NodeId, u64)>,
     /// Web views whose URL `webview.hosts` does not grant, set while the
     /// app may add an origin at run time (`webview.runtimeOrigin`): their
-    /// `allowOrigin` may come later in the same render, so they are
+    /// `allowOrigin` may come later in the same render, as may the
+    /// `url_scheme` that serves a URL of the app's own scheme, so they are
     /// checked when their props go out ([`Self::settle_web_urls`]).
     web_unchecked: rustc_hash::FxHashSet<(Key, NodeId)>,
     /// Shader transitions this commit starts ([`MountItem::ShaderTransition`]),
@@ -2269,7 +2304,10 @@ pub struct Core<M: TextEngine> {
     /// Attached input accessories by `nativeID`.
     accessories: rustc_hash::FxHashMap<Box<str>, NodeId>,
     /// Height of the native header bar of screens: normal and large title.
-    header_heights: (Points, Points),
+    header_heights: std::cell::Cell<(Points, Points)>,
+    /// Measures `header_heights` the first time a layout reads them
+    /// ([`Core::__set_header_heights_source`]); taken by that read.
+    header_heights_source: std::cell::RefCell<Option<crate::HeaderHeightsSource>>,
     /// Natural sizes of the platform's controls.
     /// The surface's safe-area insets (stacks at the top extend their
     /// headers under the status bar).
@@ -2420,6 +2458,9 @@ pub struct Core<M: TextEngine> {
     /// between them, is one change of `focus-within`, not a leave and a
     /// new enter.
     blur_held: bool,
+    /// The view the core blurred as it left the window, until it takes the
+    /// focus again (`classes::blur_detached_focus`).
+    blur_told: Option<NodeId>,
     /// The chain changed since the focus watches last looked
     /// (`ElementRef::on_focus_in`).
     focus_within_changed: bool,
@@ -2519,6 +2560,9 @@ pub struct Core<M: TextEngine> {
     /// between calls for its capacity.
     inheriting: Vec<(Key, Rc<Inherited>)>,
     queue: Vec<Key>,
+    /// Texts changed in this flush whose boxes may resize, with the width
+    /// each was last measured in (`Core::remeasure_changed_texts`).
+    remeasure: Vec<(LayoutId, Option<Option<f32>>)>,
     /// Parents whose children moved, each once: their children's positions
     /// are looked at before the next flush (`classes.rs` `flush_positions`),
     /// once however many joined or left.
@@ -2594,6 +2638,9 @@ pub struct Core<M: TextEngine> {
     /// The launch defaults were given to the first window that opened this
     /// run: a later window after every window closed is not the first.
     launch_defaults_applied: bool,
+    /// The open window that has the launch defaults: one replacing it under
+    /// the same id within a commit gets them too. `None` once it closed.
+    launch_window: Option<NodeId>,
     /// Content size override for the first `WindowKind::Normal` app window
     /// opened this run ([`Core::__set_first_window_size`]): set by
     /// `nsh test --target` when `open(entry, { width, height })` gave both
@@ -2629,11 +2676,16 @@ pub struct Core<M: TextEngine> {
     overlay_state: overlay::Overlays,
     /// Drag sources, drop destinations and the drag going on (`drag.rs`).
     drag: drag::DragState,
+    /// The files of the videos given a `blob:` URL or a `data:` URI.
+    #[cfg(not(target_arch = "wasm32"))]
+    videos: video_source::Videos,
 }
 
 impl<M: TextEngine + 'static> Core<M> {
     /// Creates a core whose root view (id [`ROOT_ID`]) fills `viewport`.
     pub fn new(text_engine: M, viewport: Size<Points>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        temp_media::sweep_at_start();
         let mut core = Self::with_engine(text_engine, viewport);
         core.geometry_engine = Some(core.text_engine.clone());
         // Components that run once measure text with it.

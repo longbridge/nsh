@@ -51,12 +51,12 @@ pub(crate) enum Handlers {
     HeaderLeft,
     /// A screen's `ios.headerRightItems`.
     HeaderRight,
-    /// A view's `selectionMenu`.
-    SelectionMenu,
+    /// A view's `contextMenu`.
+    ContextMenu,
 }
 
 impl Handlers {
-    const ALL: [Self; 3] = [Self::HeaderLeft, Self::HeaderRight, Self::SelectionMenu];
+    const ALL: [Self; 3] = [Self::HeaderLeft, Self::HeaderRight, Self::ContextMenu];
 }
 
 pub(crate) struct MenuReleases {
@@ -1127,19 +1127,16 @@ pub(crate) fn set_header_items(
     )
 }
 
-/// Sets `selectionMenu` on view `id` from JS value `value`: assigns the
-/// items' ids and keeps their `onSelect` functions by the view's id (in
-/// the slot header items use), freed when the prop changes or the view
-/// goes.
-pub(crate) fn set_selection_menu(
-    cx: *mut JsContext,
-    id: u32,
-    value: JsValue,
-) -> Result<(), JsValue> {
+/// Sets `contextMenu` on view `id` from JS value `value`: nullish unsets it
+/// (the platform's own selection menu), and an array assigns the items' ids
+/// and keeps their `onSelect` functions by the view's id (in the slot header
+/// items use), freed when the prop changes or the view goes. An empty array
+/// replaces the menu with none.
+pub(crate) fn set_context_menu(cx: *mut JsContext, id: u32, value: JsValue) -> Result<(), JsValue> {
     listen(cx)?;
-    let items = if nullish(value) {
-        clear_header(cx, id, Handlers::SelectionMenu);
-        Vec::new()
+    let prop = if nullish(value) {
+        clear_header(cx, id, Handlers::ContextMenu);
+        Prop::ContextMenu(None)
     } else {
         let mut decoder = Decoder {
             cx,
@@ -1153,27 +1150,21 @@ pub(crate) fn set_selection_menu(
                 keep_header(
                     cx,
                     id,
-                    Handlers::SelectionMenu,
+                    Handlers::ContextMenu,
                     vec![HeaderBinding {
                         lifetime: None,
                         functions: std::mem::take(&mut decoder.functions),
                     }],
                 );
-                items
+                Prop::ContextMenu(Some(items))
             }
             Err(message) => {
                 decoder.free();
-                return Err(throw(cx, &format!("nsh: selectionMenu: {message}")));
+                return Err(throw(cx, &format!("nsh: contextMenu: {message}")));
             }
         }
     };
-    dom::push_op(
-        cx,
-        Op::SetProp {
-            id,
-            prop: Prop::SelectionMenu(items),
-        },
-    )
+    dom::push_op(cx, Op::SetProp { id, prop })
 }
 
 /// `Tray.set(options | null)`.
@@ -1837,6 +1828,8 @@ export type MenuItem =
        * menu bar show their titles alone, and so do GPUI's native menus on
        * macOS. GTK's menus show no icon beside a label: GTK draws a menu
        * item's icon only when it has no text. A terminal shows no images.
+       * Android's own selection menu shows none either;
+       * some manufacturers' versions show them in its overflow.
        * For an SF Symbol name in iOS header menus and macOS menus, use
        * `symbol` instead. */
       icon?: ImageAsset | string;

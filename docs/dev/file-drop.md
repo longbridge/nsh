@@ -80,9 +80,10 @@ the read files in `files` or classified web links in `links` at the drop, and
   `page_position` on drop (`None` on entry). When one dragged item offers
   several representations, it arrives as a file only: local file URL >
   promised file > inline image data > web link; across separate items, each
-  item arrives in its own field in the drag's order. (GTK takes no picture
-  data or file promises and Win32 does not read `FILEDESCRIPTOR`/`FILECONTENTS`,
-  so a browser image without a local file arrives as its link there; on Web
+  item arrives in its own field in the drag's order. (GTK takes no picture data
+  or file promises and Win32 takes inline image data and local `file:` URLs from
+  `UniformResourceLocatorW`/`A` but not `FILEDESCRIPTOR`/`FILECONTENTS`, so a
+  browser image offered only as file contents arrives as its link there; on Web
   and Win32, the URL flavour carries no per-item association with files, so a
   drag carrying files delivers files only.) A drag offering only web links is
   accepted by a destination listening to `on_file_drop` (Copy operation), and

@@ -28,6 +28,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::VecDeque,
     ffi::c_void,
+    path::Path,
     rc::{Rc, Weak},
     sync::{
         Arc, Mutex,
@@ -58,34 +59,39 @@ use windows::{
                 ID2D1DeviceContext, ID2D1Effect, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
             },
             DirectWrite::{
-                DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL, DWRITE_FONT_FEATURE,
-                DWRITE_FONT_FEATURE_TAG, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL,
-                DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_WEIGHT, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
-                DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_GRID_FIT_MODE_DEFAULT,
-                DWRITE_HIT_TEST_METRICS, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
-                DWRITE_INLINE_OBJECT_METRICS, DWRITE_LINE_METRICS,
-                DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
-                DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS, DWRITE_PIXEL_GEOMETRY_FLAT,
-                DWRITE_READING_DIRECTION, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
-                DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_RENDERING_MODE_ALIASED,
-                DWRITE_RENDERING_MODE_DEFAULT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-                DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_BREAK_CONDITION, DWRITE_BREAK_CONDITION_NEUTRAL, DWRITE_FONT_AXIS_TAG,
+                DWRITE_FONT_AXIS_VALUE, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG,
+                DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE,
+                DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+                DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN, DWRITE_GLYPH_RUN_DESCRIPTION,
+                DWRITE_GRID_FIT_MODE_DEFAULT, DWRITE_HIT_TEST_METRICS,
+                DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, DWRITE_INLINE_OBJECT_METRICS,
+                DWRITE_LINE_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX,
+                DWRITE_MEASURING_MODE, DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS,
+                DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_READING_DIRECTION,
+                DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
+                DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_DEFAULT,
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH,
+                DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_TEXT_ALIGNMENT_JUSTIFIED, DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
                 DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                 DWRITE_TRIMMING_GRANULARITY_NONE, DWRITE_UNDERLINE, DWRITE_UNICODE_RANGE,
                 DWRITE_WORD_WRAPPING_EMERGENCY_BREAK, DWRITE_WORD_WRAPPING_NO_WRAP,
-                IDWriteFactory2, IDWriteFactory5, IDWriteFont, IDWriteFontCollection,
-                IDWriteFontCollection1, IDWriteFontFace, IDWriteFontFace2, IDWriteFontFallback,
+                IDWriteFactory2, IDWriteFactory6, IDWriteFont, IDWriteFontCollection,
+                IDWriteFontCollection2, IDWriteFontFace, IDWriteFontFace2, IDWriteFontFallback,
                 IDWriteFontFile, IDWriteInMemoryFontFileLoader, IDWriteInlineObject,
                 IDWriteInlineObject_Impl, IDWriteLocalizedStrings, IDWriteNumberSubstitution,
                 IDWritePixelSnapping_Impl, IDWriteRenderingParams, IDWriteRenderingParams1,
                 IDWriteRenderingParams2, IDWriteTextAnalysisSource, IDWriteTextAnalysisSource_Impl,
                 IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout, IDWriteTextLayout1,
-                IDWriteTextRenderer, IDWriteTextRenderer_Impl, IDWriteTypography,
+                IDWriteTextLayout4, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+                IDWriteTypography,
             },
-            Gdi::{AddFontMemResourceEx, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow},
+            Gdi::{
+                AddFontMemResourceEx, AddFontResourceExW, FR_PRIVATE, HMONITOR,
+                MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+            },
         },
     },
     core::{BOOL, HSTRING, IUnknown, Interface, PCWSTR, Ref, implement},
@@ -99,6 +105,7 @@ use crate::{
     view::{NshView, ViewState},
 };
 
+mod font_set;
 mod grown;
 
 /// The line pitch DirectWrite lays lines out on, and the baseline in each
@@ -145,27 +152,30 @@ unsafe impl<T> Sync for Shared<T> {}
 
 // --- Custom fonts ---------------------------------------------------------------------
 
-/// Fonts registered by any engine (`register_font`): one collection every
-/// engine searches before the system's.
+/// Fonts registered by any engine (`register_font` or `register_font_file`):
+/// one collection every engine searches before the system's.
 struct Registry {
     /// The loader of in-memory font files (registered once with the
     /// shared factory).
     loader: Option<IDWriteInMemoryFontFileLoader>,
-    /// The registered files, with a hash of their data.
-    files: Vec<(u64, IDWriteFontFile)>,
-    /// A collection of all of them.
-    collection: Option<IDWriteFontCollection1>,
+    /// Hashes of the registered files' data.
+    files: Vec<u64>,
+    /// The faces of all of them, the last registered first.
+    faces: Option<font_set::Faces>,
+    /// The families of `faces`.
+    collection: Option<IDWriteFontCollection2>,
     /// Process-private GDI font handles for windowless RichEdit (`<Input>`),
     /// kept alive for the process lifetime.
     gdi_handles: Vec<HANDLE>,
     /// Lowercased family names successfully loaded into GDI via
-    /// `AddFontMemResourceEx`.
+    /// `AddFontMemResourceEx` or `AddFontResourceExW`.
     gdi_families: Option<FxHashSet<String>>,
 }
 
 static REGISTRY: Mutex<Shared<Registry>> = Mutex::new(Shared(Registry {
     loader: None,
     files: Vec::new(),
+    faces: None,
     collection: None,
     gdi_handles: Vec::new(),
     gdi_families: None,
@@ -179,6 +189,24 @@ pub(crate) fn font_generation() -> u64 {
     FONT_GENERATION.load(Ordering::Acquire)
 }
 
+/// The tests share the process's registered fonts: each registration holds this
+/// exclusively, a test that needs the fonts to stay the same holds it shared.
+#[cfg(test)]
+static TEST_FONTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Keeps parallel tests from registering a font until dropped. A test holds
+/// one at a time, and registers none itself meanwhile (it would wait forever).
+#[cfg(test)]
+pub(crate) fn hold_fonts() -> std::sync::RwLockReadGuard<'static, ()> {
+    TEST_FONTS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits until no test holds the fonts, and keeps them from it until dropped.
+#[cfg(test)]
+fn hold_fonts_exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
+    TEST_FONTS.write().unwrap_or_else(|e| e.into_inner())
+}
+
 fn hash(data: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -186,22 +214,133 @@ fn hash(data: &[u8]) -> u64 {
     hasher.finish()
 }
 
+/// Records every family name of the font or font collection in `data` as
+/// registered in GDI.
+fn record_gdi_families(r: &mut Registry, data: &[u8]) {
+    let Ok(fonts) = skrifa::raw::FileRef::new(data) else {
+        return;
+    };
+    let set = r.gdi_families.get_or_insert_with(FxHashSet::default);
+    for font in fonts.fonts().flatten() {
+        for s in font_family_names(&font) {
+            set.insert(s.to_lowercase());
+        }
+    }
+}
+
+/// Exposes `data` to GDI privately via `AddFontMemResourceEx` so windowless
+/// RichEdit (`<Input>`) can resolve process-private memory fonts. A GDI
+/// rejection never fails DirectWrite registration.
+fn register_gdi_mem(r: &mut Registry, data: &[u8]) {
+    let Ok(len) = u32::try_from(data.len()) else {
+        return;
+    };
+    let mut installed = 0u32;
+    // SAFETY: `AddFontMemResourceEx` copies `data` into session memory and
+    // writes the installed count to our local `u32`.
+    let handle = unsafe {
+        AddFontMemResourceEx(
+            data.as_ptr().cast(),
+            len,
+            None,
+            (&raw mut installed).cast_const(),
+        )
+    };
+    if !handle.is_invalid() && installed > 0 {
+        r.gdi_handles.push(handle);
+        record_gdi_families(r, data);
+    } else {
+        log::debug!("GDI AddFontMemResourceEx could not register custom font");
+    }
+}
+
+/// Exposes the font file at `wide` to GDI privately via `AddFontResourceExW`
+/// so windowless RichEdit (`<Input>`) can resolve it without copying bytes
+/// into session memory, falling back to [`register_gdi_mem`] if GDI rejects
+/// the path. A GDI rejection never fails DirectWrite registration.
+fn register_gdi_file_or_mem(r: &mut Registry, wide: &HSTRING, data: &[u8]) {
+    // SAFETY: `wide` is a live null-terminated UTF-16 path and `FR_PRIVATE`
+    // scopes the registration to this process.
+    let installed = unsafe { AddFontResourceExW(wide, FR_PRIVATE, None) };
+    if installed > 0 {
+        record_gdi_families(r, data);
+    } else {
+        log::debug!(
+            "GDI AddFontResourceExW could not register custom font file, falling back to memory"
+        );
+        register_gdi_mem(r, data);
+    }
+}
+
+/// Adds `file` (whose bytes are `data`) to DirectWrite's custom font
+/// collection under `key`.
+fn register_in_dwrite(
+    factory: &IDWriteFactory6,
+    r: &mut Registry,
+    key: u64,
+    file: &IDWriteFontFile,
+    data: &[u8],
+) -> Result<(), String> {
+    let faces = font_set::add_faces(factory, file, data, r.faces.as_ref())
+        .map_err(|e| format!("font rejected: {e}"))?;
+    let collection = font_set::collection(factory, &faces).map_err(|e| e.to_string())?;
+    r.files.push(key);
+    r.faces = Some(faces);
+    r.collection = Some(collection);
+    Ok(())
+}
+
+/// Resolves `path` to an absolute Win32 path for DirectWrite and GDI.
+///
+/// Strips a verbatim local drive prefix (`\\?\X:\…`) when the plain path is
+/// shorter than `MAX_PATH` (260 UTF-16 code units) because
+/// `AddFontResourceExW` can reject `\\?\` on some Windows configurations,
+/// while keeping verbatim paths for long paths and UNC shares.
+fn win32_font_path(path: &Path) -> Result<HSTRING, String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    const MAX_PATH: usize = 260;
+    const BACKSLASH: u16 = b'\\' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    const COLON: u16 = b':' as u16;
+
+    let abs = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let units: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    let wide = match units.as_slice() {
+        [
+            BACKSLASH,
+            BACKSLASH,
+            QUESTION,
+            BACKSLASH,
+            drive,
+            COLON,
+            BACKSLASH,
+            ..,
+        ] if u8::try_from(*drive).is_ok_and(|c| c.is_ascii_alphabetic())
+            && units.len() - 4 < MAX_PATH =>
+        {
+            &units[4..]
+        }
+        _ => units.as_slice(),
+    };
+    Ok(HSTRING::from_wide(wide))
+}
+
 /// Adds the font in `data` to the registry's collection.
 fn add_font(data: &[u8]) -> Result<(), String> {
-    let factory: IDWriteFactory5 = crate::gfx::dwrite()
+    let factory: IDWriteFactory6 = crate::gfx::dwrite()
         .cast()
-        .map_err(|_| "custom fonts need Windows 10 1703 or later".to_owned())?;
+        .map_err(|_| "custom fonts need Windows 10 1803 or later".to_owned())?;
     let key = hash(data);
+    #[cfg(test)]
+    let _fonts = hold_fonts_exclusive();
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let r = &mut registry.0;
-    if r.files.iter().any(|(k, _)| *k == key) {
+    if r.files.contains(&key) {
         return Ok(());
     }
-    // SAFETY: COM calls on live objects; without an owner object
-    // DirectWrite copies the font data, which only has to live through the
-    // call. `AddFontMemResourceEx` likewise copies `data` into session memory
-    // and writes the installed count to our local `u32`.
-    unsafe {
+    // SAFETY: COM calls on live objects; without an owner object DirectWrite
+    // copies the font data, which only has to live through the call.
+    let file = unsafe {
         if r.loader.is_none() {
             let loader = factory
                 .CreateInMemoryFontFileLoader()
@@ -214,57 +353,92 @@ fn add_font(data: &[u8]) -> Result<(), String> {
         let Some(loader) = &r.loader else {
             return Err("no font loader".to_owned());
         };
-        let file = loader
-            .CreateInMemoryFontFileReference(
-                &factory,
-                data.as_ptr() as *const c_void,
-                data.len() as u32,
-                None::<&IUnknown>,
-            )
-            .map_err(|e| e.to_string())?;
-        let builder = factory.CreateFontSetBuilder().map_err(|e| e.to_string())?;
-        builder
-            .AddFontFile(&file)
-            .map_err(|e| format!("font rejected: {e}"))?;
-        for (_, f) in &r.files {
-            let _ = builder.AddFontFile(f);
-        }
-        let set = builder.CreateFontSet().map_err(|e| e.to_string())?;
-        let collection = factory
-            .CreateFontCollectionFromFontSet(&set)
-            .map_err(|e| e.to_string())?;
-        r.files.push((key, file));
-        r.collection = Some(collection);
-        // Also expose the decoded TrueType/OpenType bytes to GDI so windowless
-        // RichEdit (`<Input>`) can resolve process-private memory fonts. A GDI
-        // rejection never fails DirectWrite registration.
-        if let Ok(len) = u32::try_from(data.len()) {
-            let mut installed = 0u32;
-            let handle = AddFontMemResourceEx(
-                data.as_ptr().cast(),
-                len,
-                None,
-                (&raw mut installed).cast_const(),
-            );
-            if !handle.is_invalid() && installed > 0 {
-                r.gdi_handles.push(handle);
-                if let Ok(font) = parse_font(data) {
-                    let set = r.gdi_families.get_or_insert_with(FxHashSet::default);
-                    for s in font_family_names(&font) {
-                        set.insert(s.to_lowercase());
-                    }
-                }
-            } else {
-                log::debug!("GDI AddFontMemResourceEx could not register custom font");
-            }
-        }
-    }
+        let len = u32::try_from(data.len()).map_err(|_| "font data too large".to_owned())?;
+        loader
+            .CreateInMemoryFontFileReference(&factory, data.as_ptr().cast(), len, None::<&IUnknown>)
+            .map_err(|e| e.to_string())?
+    };
+    register_in_dwrite(&factory, r, key, &file, data)?;
+    register_gdi_mem(r, data);
     FONT_GENERATION.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
+/// Registers a local TrueType / OpenType font file directly by path so
+/// DirectWrite and GDI map it from disk instead of keeping duplicate copies in
+/// private memory.
+///
+/// Returns `Ok(true)` if the font was registered (or was already registered by
+/// content hash), `Ok(false)` if the file must go through the in-memory bytes
+/// path (WOFF / WOFF2, shorter than a header, or larger than
+/// [`nsh_core::image::loader::MAX_BYTES`]), and `Err` if reading or
+/// registering the path failed.
+fn add_font_file(path: &Path) -> Result<bool, String> {
+    use std::io::Read as _;
+
+    let max_bytes = nsh_core::image::loader::MAX_BYTES;
+    let mut disk_file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file_len = disk_file.metadata().map_err(|e| e.to_string())?.len();
+    if file_len > max_bytes {
+        return Ok(false);
+    }
+    let mut magic = [0u8; 4];
+    match disk_file.read_exact(&mut magic) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    }
+    if matches!(&magic, b"wOFF" | b"wOF2") {
+        return Ok(false);
+    }
+    // Allocate one extra byte so `read_to_end`'s final EOF probe fits without
+    // doubling a large CJK font buffer.
+    let cap = usize::try_from(file_len)
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(magic.len());
+    let mut data = Vec::with_capacity(cap);
+    data.extend_from_slice(&magic);
+    let remaining_limit = max_bytes - magic.len() as u64 + 1;
+    disk_file
+        .take(remaining_limit)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() as u64 > max_bytes {
+        return Ok(false);
+    }
+
+    let font = parse_font(&data)?;
+    if font_family_names(&font).next().is_none() {
+        return Err("the font has no family name".to_owned());
+    }
+    let key = hash(&data);
+    let wide = win32_font_path(path)?;
+    let factory: IDWriteFactory6 = crate::gfx::dwrite()
+        .cast()
+        .map_err(|_| "custom fonts need Windows 10 1803 or later".to_owned())?;
+
+    #[cfg(test)]
+    let _fonts = hold_fonts_exclusive();
+    let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let r = &mut registry.0;
+    if r.files.contains(&key) {
+        return Ok(true);
+    }
+    // SAFETY: COM call on a live factory with a null-terminated UTF-16 path.
+    let file = unsafe {
+        factory
+            .CreateFontFileReference(&wide, None)
+            .map_err(|e| e.to_string())?
+    };
+    register_in_dwrite(&factory, r, key, &file, &data)?;
+    register_gdi_file_or_mem(r, &wide, &data);
+    FONT_GENERATION.fetch_add(1, Ordering::Release);
+    Ok(true)
+}
+
 /// Whether `family` was successfully registered in GDI via
-/// `AddFontMemResourceEx`.
+/// `AddFontMemResourceEx` or `AddFontResourceExW`.
 fn has_gdi_family(family: &str) -> bool {
     let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     registry
@@ -736,6 +910,18 @@ thread_local! {
     static PRESENTATION_FONTS: RefCell<Option<Option<PresentationFonts>>> = const { RefCell::new(None) };
 }
 
+/// Drops the system fonts this UI thread keeps for emoji presentation. They
+/// belong to DirectWrite, not to the graphics device, so losing the device
+/// keeps them.
+pub(crate) fn clear_presentation_fonts() {
+    let _ = PRESENTATION_FONTS.try_with(|fonts| fonts.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn presentation_fonts_cached() -> bool {
+    PRESENTATION_FONTS.with_borrow(Option::is_some)
+}
+
 #[derive(Debug)]
 struct PresentationFamily {
     name: HSTRING,
@@ -955,9 +1141,10 @@ pub(crate) struct ResolvedFamily {
     pub(crate) name: HSTRING,
     /// The face name for RichEdit `CHARFORMAT2W.szFaceName`.
     pub(crate) gdi_name: String,
-    /// True when `gdi_name` is an app-registered memory font loaded via GDI
-    /// `AddFontMemResourceEx` (RichEdit must render in GDI mode because
-    /// `TXTBIT_D2DDWRITE` only sees DirectWrite's system font collection).
+    /// True when `gdi_name` is an app-registered font loaded via GDI
+    /// (`AddFontMemResourceEx` or `AddFontResourceExW`; RichEdit must render in
+    /// GDI mode because `TXTBIT_D2DDWRITE` only sees DirectWrite's system font
+    /// collection).
     pub(crate) gdi_custom: bool,
     /// The custom font collection when the primary family is app-registered.
     pub(crate) collection: Option<IDWriteFontCollection>,
@@ -1305,6 +1492,12 @@ pub(crate) fn fallback_faces(
             {
                 let lower = name.to_lowercase();
                 if lower != primary && lower != gdi {
+                    // GDI has its own names for registered fonts.
+                    let name = if has_gdi_family(&name) {
+                        win32_family_name(&font).unwrap_or(name)
+                    } else {
+                        name
+                    };
                     match out.last_mut() {
                         Some((start, n, face)) if *start + *n == pos && *face == name => {
                             *n += mapped;
@@ -2498,6 +2691,35 @@ fn create_typography(
     }
 }
 
+/// Sets the variable font axes of `style` on a range of `layout`. The weight
+/// and the italic go with them: axis values take the place of the weight and
+/// style set on the layout.
+fn apply_axes(layout: &IDWriteTextLayout, style: &ResolvedTextStyle, r: DWRITE_TEXT_RANGE) {
+    let axes = style.font_variation_settings.axes();
+    if axes.is_empty() {
+        return;
+    }
+    // Windows 10 1709 and later: any Windows NSH runs on.
+    let Ok(layout) = layout.cast::<IDWriteTextLayout4>() else {
+        return;
+    };
+    let mut values = vec![(*b"wght", f32::from(style.font_weight))];
+    if style.italic {
+        values.extend([(*b"ital", 1.0), (*b"slnt", -20.0)]);
+    }
+    values.retain(|(tag, _)| axes.iter().all(|(set, _)| set != tag));
+    values.extend_from_slice(axes);
+    let values: Vec<_> = values
+        .into_iter()
+        .map(|(tag, value)| DWRITE_FONT_AXIS_VALUE {
+            axisTag: DWRITE_FONT_AXIS_TAG(u32::from_le_bytes(tag)),
+            value,
+        })
+        .collect();
+    // SAFETY: a COM call on a live object with a range of its text.
+    let _ = unsafe { layout.SetFontAxisValues(&values, r) };
+}
+
 /// Inputs draw their placeholders with DirectWrite, separately from the
 /// native RichEdit body. Keep the legacy placeholder typography unchanged
 /// when only `fontVariant` is set.
@@ -2512,6 +2734,7 @@ pub(crate) fn apply_placeholder_typography(
         // SAFETY: COM calls on live objects with the placeholder's text range.
         let _ = unsafe { layout.SetTypography(&typography, range(0, len)) };
     }
+    apply_axes(layout, style, range(0, len));
 }
 
 impl DWriteTextEngine {
@@ -2974,6 +3197,7 @@ impl DWriteTextEngine {
                 {
                     let _ = layout.SetTypography(&typography, r);
                 }
+                apply_axes(&layout, style, r);
             };
             // A merge walk: spans and pieces in order, whatever their
             // number (an indented text has a piece per paragraph).
@@ -4846,7 +5070,8 @@ impl TextEngine for DWriteTextEngine {
     type Prepared = Prepared;
 
     fn supports_input_font_features(&self) -> bool {
-        // Native RichEdit inputs do not apply explicit OpenType features.
+        // Native RichEdit inputs do not apply explicit OpenType features or
+        // variable font axes.
         false
     }
 
@@ -4957,6 +5182,20 @@ impl TextEngine for DWriteTextEngine {
         add_font(data)?;
         self.fonts.borrow_mut().clear();
         Ok(())
+    }
+
+    fn register_font_file(
+        &self,
+        resolve: &mut dyn FnMut() -> Option<std::path::PathBuf>,
+    ) -> Result<bool, String> {
+        let Some(path) = resolve() else {
+            return Ok(false);
+        };
+        if add_font_file(&path)? {
+            self.fonts.borrow_mut().clear();
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -8364,6 +8603,505 @@ mod tests {
         assert_eq!(digits(variant, "normal"), proportional);
     }
 
+    /// Adwaita Sans (OFL), subset to H with the `wght` and `opsz` axes, and
+    /// without a `STAT` table.
+    const BARE_VARIABLE: &[u8] =
+        include_bytes!("../../nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf");
+
+    #[test]
+    fn font_variations_apply() {
+        for (family, data) in [
+            ("Adwaita Sans", BARE_VARIABLE),
+            ("NSH Test Variable", VARIABLE),
+        ] {
+            add_font(data).unwrap();
+            let engine = engine();
+            let width = |axes: &str, weight| {
+                let style = ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new(family)),
+                    font_weight: weight,
+                    font_variation_settings: nsh_core::FontVariationSettings::parse(axes).unwrap(),
+                    ..plain(40.0)
+                };
+                engine
+                    .measure(&engine.prepare(&text(&[("HHHHHHHH", style)])), None)
+                    .width
+            };
+            let normal = width("normal", 400);
+            // Both ends of the axis: the platform may pick one by the font size.
+            let small = width("'opsz' 14", 400);
+            let display = width("'opsz' 32", 400);
+            assert!((display - small).abs() > px(1.0), "{display} {small}");
+            // The weight stays, and a `wght` axis wins over it, as in CSS.
+            let bold = width("normal", 900);
+            assert!((bold - normal).abs() > px(1.0), "{bold} {normal}");
+            assert_eq!(width("'opsz' 14", 900), bold);
+            assert!((width("'opsz' 32", 900) - display).abs() > px(1.0));
+            let wght = width("'wght' 900", 400);
+            assert!((wght - bold).abs() < px(0.5), "{wght} {bold}");
+            // An axis the font lacks does nothing.
+            assert!((width("'GRAD' 150", 400) - normal).abs() < px(0.5));
+            assert_eq!(width("normal", 400), normal);
+        }
+    }
+
+    /// Subsets of Inter (OFL), renamed: H and Δ with the `wght` and `opsz` axes
+    /// and a `STAT` table, H in Black, and H in a family with a static face for
+    /// display sizes.
+    const VARIABLE: &[u8] = include_bytes!("../tests/fonts/InterVariable-Stat-Subset.ttf");
+    const BLACK: &[u8] = include_bytes!("../tests/fonts/Inter-Black-Subset.ttf");
+    const REGULAR: &[u8] = include_bytes!("../tests/fonts/Inter-Regular-Subset.ttf");
+    const DISPLAY: &[u8] = include_bytes!("../tests/fonts/Inter-Display-Subset.ttf");
+
+    #[test]
+    fn registered_variable_fonts_take_the_weights_of_the_file() {
+        use skrifa::{MetadataProvider as _, instance::Size};
+        // Without a `STAT` table, and with one.
+        for (family, data) in [
+            ("Adwaita Sans", BARE_VARIABLE),
+            ("NSH Test Variable", VARIABLE),
+        ] {
+            add_font(data).unwrap();
+            let engine = engine();
+            let file = parse_font(data).unwrap();
+            let glyph = file.charmap().map('H').unwrap();
+            for weight in (100..=900).step_by(100) {
+                let style = ResolvedTextStyle {
+                    font_family: Some(nsh_core::FontFamily::new(family)),
+                    font_weight: weight,
+                    ..plain(40.0)
+                };
+                let prepared = engine.prepare(&text(&[("HHHHHHHH", style)]));
+                let size = engine.measure(&prepared, None);
+                let at = file.axes().location([("wght", f32::from(weight))]);
+                let advance = file
+                    .glyph_metrics(Size::new(40.0), &at)
+                    .advance_width(glyph);
+                let expected = advance.unwrap() * 8.0;
+                assert!(
+                    (size.width.0 - expected).abs() <= 1.0,
+                    "{family} {weight}: {size:?}, {expected} in the file"
+                );
+                let layout = engine.layout(&prepared, size);
+                let layout = layout.downcast::<WinLayout>().unwrap();
+                // SAFETY: a COM call on a live font face.
+                let simulated = unsafe { layout.runs[0].font.face.0.GetSimulations() };
+                assert_eq!(simulated.0, 0, "{family} {weight}");
+            }
+        }
+    }
+
+    #[test]
+    fn registered_fonts_are_found_by_the_family_in_the_file() {
+        add_font(VARIABLE).unwrap();
+        add_font(BLACK).unwrap();
+        for family in ["NSH Test Variable", "NSH Test Black", "nsh test black"] {
+            for weight in [300, 400, 700] {
+                let found = resolve_family(Some(family), weight, false);
+                assert!(found.collection.is_some(), "{family} {weight}");
+                // Inputs draw it too.
+                assert!(found.gdi_custom, "{family} {weight}");
+            }
+        }
+        assert_eq!(
+            resolve_family(Some("NSH Test Black"), 400, false).gdi_name,
+            "NSH Test Black"
+        );
+        // What DirectWrite calls them.
+        for family in ["NSH Test Variable Text", "NSH Test"] {
+            let found = resolve_family(Some(family), 400, false);
+            assert!(found.collection.is_some(), "{family}");
+        }
+    }
+
+    /// DirectWrite has the display face in a family of its own, "NSH Test Serif
+    /// Display": the family in the file has it too, after its regular face.
+    #[test]
+    fn a_display_face_does_not_replace_the_regular_one() {
+        let engine = engine();
+        let width = |family| {
+            let style = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new(family)),
+                ..plain(40.0)
+            };
+            engine
+                .measure(&engine.prepare(&text(&[("HHHHHHHH", style)])), None)
+                .width
+        };
+        add_font(REGULAR).unwrap();
+        let regular = width("NSH Test Serif");
+        add_font(DISPLAY).unwrap();
+        assert_eq!(width("NSH Test Serif"), regular);
+        assert!(width("NSH Test Serif Display") < regular - px(5.0));
+    }
+
+    /// Inputs take the names GDI has for registered fonts.
+    #[test]
+    fn fallback_faces_of_registered_fonts_have_their_gdi_names() {
+        add_font(VARIABLE).unwrap();
+        add_font(BLACK).unwrap();
+        let family = resolve_family(Some("'NSH Test Black', 'NSH Test Variable'"), 400, false);
+        let text: Vec<u16> = "HΔ".encode_utf16().collect();
+        assert_eq!(
+            fallback_faces(&text, &family, 400, false, ""),
+            [(1, 1, "NSH Test Variable Text".to_owned())]
+        );
+    }
+
+    struct TempFontDir(std::path::PathBuf);
+
+    impl TempFontDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("nsh-font-test-{}-{tag}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempFontDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Clones a TrueType fixture and replaces `old_family` (plus its
+    /// space-stripped PostScript name) with `new_family` of the same length,
+    /// updating table and `head` checksums so the font stays spec-compliant.
+    fn rename_ttf(base: &[u8], old_family: &str, new_family: &str) -> Vec<u8> {
+        let mut data = base.to_vec();
+        let num_tables = u16::from_be_bytes([data[4], data[5]]) as usize;
+        let checksum = |slice: &[u8]| -> u32 {
+            let mut sum = 0u32;
+            for chunk in slice.chunks(4) {
+                let mut word = [0u8; 4];
+                word[..chunk.len()].copy_from_slice(chunk);
+                sum = sum.wrapping_add(u32::from_be_bytes(word));
+            }
+            sum
+        };
+        let encode_utf16be =
+            |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+        let replace_utf16be = |table: &mut [u8], from: &str, to: &str| -> usize {
+            let from = encode_utf16be(from);
+            let to = encode_utf16be(to);
+            assert_eq!(from.len(), to.len(), "replacement must keep byte length");
+            let mut replaced = 0;
+            let mut i = 0;
+            while i + from.len() <= table.len() {
+                if table[i..].starts_with(&from) {
+                    table[i..i + from.len()].copy_from_slice(&to);
+                    replaced += 1;
+                    i += from.len();
+                } else {
+                    i += 1;
+                }
+            }
+            replaced
+        };
+
+        let mut head_offset = None;
+        let mut name_record = None;
+        for idx in 0..num_tables {
+            let rec = 12 + idx * 16;
+            let tag = &data[rec..rec + 4];
+            let offset = u32::from_be_bytes(data[rec + 8..rec + 12].try_into().unwrap()) as usize;
+            let len = u32::from_be_bytes(data[rec + 12..rec + 16].try_into().unwrap()) as usize;
+            if tag == b"head" {
+                head_offset = Some(offset);
+            } else if tag == b"name" {
+                name_record = Some((rec, offset, len));
+            }
+        }
+        let (rec, name_off, name_len) = name_record.expect("fixture has name table");
+        let head_off = head_offset.expect("fixture has head table");
+
+        let count = replace_utf16be(
+            &mut data[name_off..name_off + name_len],
+            old_family,
+            new_family,
+        );
+        assert!(count > 0, "expected {old_family:?} in fixture name table");
+        let old_ps = old_family.replace(' ', "");
+        let new_ps = new_family.replace(' ', "");
+        if old_ps != old_family {
+            let ps_count =
+                replace_utf16be(&mut data[name_off..name_off + name_len], &old_ps, &new_ps);
+            assert!(ps_count > 0, "expected {old_ps:?} in fixture name table");
+        }
+
+        let name_sum = checksum(&data[name_off..name_off + name_len]);
+        data[rec + 4..rec + 8].copy_from_slice(&name_sum.to_be_bytes());
+        data[head_off + 8..head_off + 12].copy_from_slice(&0u32.to_be_bytes());
+        let adj = 0xB1B0_AFBAu32.wrapping_sub(checksum(&data));
+        data[head_off + 8..head_off + 12].copy_from_slice(&adj.to_be_bytes());
+        data
+    }
+
+    fn registry_key_count(key: u64) -> usize {
+        let registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        registry.0.files.iter().filter(|&&k| k == key).count()
+    }
+
+    #[test]
+    fn file_backed_variable_font_matches_weights_families_and_gdi() {
+        use skrifa::{MetadataProvider as _, instance::Size};
+
+        let var_bytes = rename_ttf(VARIABLE, "NSH Test Variable", "NSH File Variable");
+        let black_bytes = rename_ttf(BLACK, "NSH Test Black", "NSH File Black");
+        let dir = TempFontDir::new("var-file");
+        let var_path = dir.write("variable.ttf", &var_bytes);
+        let black_path = dir.write("black.ttf", &black_bytes);
+
+        let engine = engine();
+        assert_eq!(
+            engine.register_font_file(&mut || Some(var_path.clone())),
+            Ok(true)
+        );
+        assert_eq!(
+            engine.register_font_file(&mut || Some(black_path.clone())),
+            Ok(true)
+        );
+
+        let file = parse_font(&var_bytes).unwrap();
+        let glyph = file.charmap().map('H').unwrap();
+        for weight in (100..=900).step_by(100) {
+            let style = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new("NSH File Variable")),
+                font_weight: weight,
+                ..plain(40.0)
+            };
+            let prepared = engine.prepare(&text(&[("HHHHHHHH", style)]));
+            let size = engine.measure(&prepared, None);
+            let at = file.axes().location([("wght", f32::from(weight))]);
+            let advance = file
+                .glyph_metrics(Size::new(40.0), &at)
+                .advance_width(glyph);
+            let expected = advance.unwrap() * 8.0;
+            assert!(
+                (size.width.0 - expected).abs() <= 1.0,
+                "NSH File Variable {weight}: {size:?}, {expected} in the file"
+            );
+            let layout = engine.layout(&prepared, size);
+            let layout = layout.downcast::<WinLayout>().unwrap();
+            // SAFETY: a COM call on a live font face.
+            let simulated = unsafe { layout.runs[0].font.face.0.GetSimulations() };
+            assert_eq!(simulated.0, 0, "NSH File Variable {weight}");
+        }
+
+        for family in ["NSH File Variable", "NSH File Black", "nsh file black"] {
+            for weight in [300, 400, 700] {
+                let found = resolve_family(Some(family), weight, false);
+                assert!(found.collection.is_some(), "{family} {weight}");
+                assert!(found.gdi_custom, "{family} {weight}");
+                assert!(has_gdi_family(family), "{family} {weight}");
+            }
+        }
+        assert_eq!(
+            resolve_family(Some("NSH File Black"), 400, false).gdi_name,
+            "NSH File Black"
+        );
+        for family in ["NSH File Variable Text", "NSH File"] {
+            let found = resolve_family(Some(family), 400, false);
+            assert!(found.collection.is_some(), "{family}");
+        }
+
+        let family = resolve_family(Some("'NSH File Black', 'NSH File Variable'"), 400, false);
+        let units: Vec<u16> = "HΔ".encode_utf16().collect();
+        assert_eq!(
+            fallback_faces(&units, &family, 400, false, ""),
+            [(1, 1, "NSH File Variable Text".to_owned())]
+        );
+    }
+
+    #[test]
+    fn file_then_memory_registration_deduplicates() {
+        let bytes = rename_ttf(REGULAR, "NSH Test Serif", "NSH Dedup F2M1");
+        let key = hash(&bytes);
+        let dir = TempFontDir::new("dedup-f2m");
+        let path = dir.write("font.ttf", &bytes);
+
+        assert_eq!(registry_key_count(key), 0);
+
+        assert_eq!(add_font_file(&path), Ok(true));
+        assert_eq!(registry_key_count(key), 1);
+
+        add_font(&bytes).unwrap();
+        assert_eq!(registry_key_count(key), 1);
+    }
+
+    #[test]
+    fn memory_then_file_registration_deduplicates() {
+        let bytes = rename_ttf(REGULAR, "NSH Test Serif", "NSH Dedup M2F1");
+        let key = hash(&bytes);
+        let dir = TempFontDir::new("dedup-m2f");
+        let path = dir.write("font.ttf", &bytes);
+
+        assert_eq!(registry_key_count(key), 0);
+
+        add_font(&bytes).unwrap();
+        assert_eq!(registry_key_count(key), 1);
+
+        assert_eq!(add_font_file(&path), Ok(true));
+        assert_eq!(registry_key_count(key), 1);
+    }
+
+    #[test]
+    fn add_font_file_defers_woff_and_rejects_missing_or_invalid() {
+        let dir = TempFontDir::new("woff-invalid");
+        let woff = dir.write("font.woff", b"wOFF\x00\x01\x00\x00payload");
+        let woff2 = dir.write("font.woff2", b"wOF2\x00\x01\x00\x00payload");
+        let short = dir.write("short.ttf", b"ab");
+        let invalid = dir.write("invalid.ttf", b"not a valid font file");
+        let missing = dir.0.join("missing.ttf");
+
+        assert_eq!(add_font_file(&woff), Ok(false));
+        assert_eq!(add_font_file(&woff2), Ok(false));
+        assert_eq!(add_font_file(&short), Ok(false));
+        assert!(add_font_file(&missing).is_err());
+        assert!(add_font_file(&invalid).is_err());
+    }
+
+    #[test]
+    fn win32_font_path_strips_short_verbatim_drive_only() {
+        assert_eq!(
+            win32_font_path(Path::new(r"\\?\C:\fonts\demo.ttf"))
+                .unwrap()
+                .to_string_lossy(),
+            r"C:\fonts\demo.ttf"
+        );
+        let unc = r"\\?\UNC\server\share\demo.ttf";
+        assert_eq!(
+            win32_font_path(Path::new(unc)).unwrap().to_string_lossy(),
+            unc
+        );
+        let boundary_short = format!(r"C:\{}.ttf", "a".repeat(252));
+        assert_eq!(boundary_short.len(), 259);
+        assert_eq!(
+            win32_font_path(Path::new(&format!(r"\\?\{boundary_short}")))
+                .unwrap()
+                .to_string_lossy(),
+            boundary_short
+        );
+        let boundary_long = format!(r"\\?\C:\{}.ttf", "a".repeat(253));
+        assert_eq!(boundary_long.len() - 4, 260);
+        assert_eq!(
+            win32_font_path(Path::new(&boundary_long))
+                .unwrap()
+                .to_string_lossy(),
+            boundary_long
+        );
+    }
+
+    #[test]
+    fn file_backed_font_accepts_canonicalized_verbatim_path() {
+        let bytes = rename_ttf(REGULAR, "NSH Test Serif", "NSH Verbatim 1");
+        let dir = TempFontDir::new("verbatim");
+        let path = dir.write("verbatim.ttf", &bytes);
+        let canonical = std::fs::canonicalize(&path).unwrap();
+        assert!(
+            canonical.to_string_lossy().starts_with(r"\\?\"),
+            "expected verbatim path from canonicalize: {canonical:?}"
+        );
+        if canonical.as_os_str().len() - 4 < 260 {
+            assert!(
+                !win32_font_path(&canonical)
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(r"\\?\")
+            );
+        }
+
+        assert_eq!(add_font_file(&canonical), Ok(true));
+        let found = resolve_family(Some("NSH Verbatim 1"), 400, false);
+        assert!(found.collection.is_some());
+        assert!(found.gdi_custom);
+        assert!(has_gdi_family("NSH Verbatim 1"));
+    }
+
+    #[test]
+    fn file_backed_font_allows_rename_and_temp_dir_removal_while_active() {
+        use skrifa::{
+            MetadataProvider as _,
+            instance::{LocationRef, Size},
+        };
+
+        let bytes = rename_ttf(REGULAR, "NSH Test Serif", "NSH LiveMove 1");
+        let dir = TempFontDir::new("live-move");
+        let font_path = dir.write("live.ttf", &bytes);
+        let engine = engine();
+        assert_eq!(
+            engine.register_font_file(&mut || Some(font_path.clone())),
+            Ok(true)
+        );
+
+        let file = parse_font(&bytes).unwrap();
+        let glyph = file.charmap().map('H').unwrap();
+        let expected_h = file
+            .glyph_metrics(Size::new(40.0), LocationRef::default())
+            .advance_width(glyph)
+            .unwrap();
+
+        let style = ResolvedTextStyle {
+            font_family: Some(nsh_core::FontFamily::new("NSH LiveMove 1")),
+            ..plain(40.0)
+        };
+        let before_prepared = engine.prepare(&text(&[("HHHHHHHH", style)]));
+        let before_size = engine.measure(&before_prepared, None);
+        assert!(
+            (before_size.width.0 - expected_h * 8.0).abs() <= 1.0,
+            "{before_size:?}, expected {}",
+            expected_h * 8.0
+        );
+        let active_layout = engine.layout(&before_prepared, before_size);
+        let active_win = active_layout.downcast::<WinLayout>().unwrap();
+        assert!(!active_win.runs.is_empty());
+
+        let renamed_path = dir.0.join("live-renamed.ttf");
+        std::fs::rename(&font_path, &renamed_path).unwrap();
+        std::fs::remove_dir_all(&dir.0).unwrap();
+        assert!(!dir.0.exists());
+
+        let after_prepared = engine.prepare(&text(&[("HHHH", style)]));
+        let after_size = engine.measure(&after_prepared, None);
+        assert!(
+            (after_size.width.0 - expected_h * 4.0).abs() <= 1.0,
+            "{after_size:?}, expected {}",
+            expected_h * 4.0
+        );
+        let after_layout = engine.layout(&after_prepared, after_size);
+        let after_win = after_layout.downcast::<WinLayout>().unwrap();
+        assert!(!after_win.runs.is_empty());
+        drop(active_layout);
+    }
+
+    #[test]
+    fn gdi_file_failure_falls_back_to_memory_registration() {
+        let bytes = rename_ttf(REGULAR, "NSH Test Serif", "NSH Gdi Fallbk");
+        let missing = HSTRING::from(r"C:\nsh-nonexistent-gdi-fallback-test.ttf");
+
+        assert!(!has_gdi_family("NSH Gdi Fallbk"));
+        let (handles_before, handles_after) = {
+            let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let r = &mut registry.0;
+            let before = r.gdi_handles.len();
+            register_gdi_file_or_mem(r, &missing, &bytes);
+            (before, r.gdi_handles.len())
+        };
+
+        assert_eq!(handles_after, handles_before + 1);
+        assert!(has_gdi_family("NSH Gdi Fallbk"));
+    }
+
     #[test]
     fn input_placeholder_applies_explicit_font_features() {
         let engine = engine();
@@ -10580,6 +11318,8 @@ mod tests {
     #[test]
     fn prepared_lazily_builds_and_releases_dwrite_state_after_layout() {
         let engine = engine();
+        // So that no retained layout expires on a runner that stalls.
+        engine.set_hot_reflow_clock(Instant::now());
         let t = text(&[(
             "Lazy DirectWrite state should not sit on resting text nodes",
             plain(14.0),
@@ -10696,6 +11436,8 @@ mod tests {
         // nodes. The loop stamps each retention touch with a pinned clock:
         // on a busy runner it can outlast `HOT_REFLOW_TTL`, and wall-clock
         // stamps would let early entries expire before the loop ends.
+        // A parallel test's font registration would clear `hot_reflow`.
+        let _fonts = hold_fonts();
         let reflow_clock = Instant::now();
         engine.set_hot_reflow_clock(reflow_clock);
         for p in &nodes {

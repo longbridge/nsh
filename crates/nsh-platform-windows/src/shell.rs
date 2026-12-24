@@ -790,6 +790,7 @@ pub(crate) fn sync(surface: &Surface, hwnd: HWND, before: Option<Attrs>, after: 
     }
     if changed(&|b| b.capture != after.capture) && (before.is_some() || !after.capture) {
         set_capture(hwnd, after.capture);
+        crate::popup::capture_changed(surface, hwnd);
     }
     if changed(&|b| b.closable != after.closable || b.minimizable != after.minimizable) {
         crate::window::invalidate(hwnd);

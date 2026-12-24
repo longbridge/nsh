@@ -552,6 +552,13 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
             dv.st.borrow().wrap_columns
         })
     };
+    let document = {
+        let dv = dv.clone();
+        move || {
+            dv.rev.get();
+            Some(dv.st.borrow_mut().document(column.side()))
+        }
+    };
     let lh = line_height(&dv);
     let (scrolled, laid_out) = (dv.clone(), dv.clone());
     let mut el = scroll().horizontal().flex_1();
@@ -575,8 +582,10 @@ fn content(dv: Dv, column: Column, rows: Memo<Vec<usize>>) -> impl IntoElement {
             // selects the code across its rows, never into the other side
             // of a split view, and the gutter's numbers and signs, the
             // separators and the app's controls (all outside it) stay out.
+            // Only the rows in view are mounted: the document has the rest.
             view()
                 .selectable(true)
+                .__selection_document(document)
                 .relative()
                 .min_w(relative(1.0))
                 .w(width)
@@ -665,7 +674,9 @@ fn line_row(
                 // The platform's own highlight: the line selection's tint is
                 // the theme's selection color, and the two stay apart.
                 let line = text("")
-                    .when(tint != Tint::Filler, |t| t.select_text())
+                    .when(tint != Tint::Filler, |t| {
+                        t.select_text().__document_line(row as u32)
+                    })
                     // A wrapped line's later parts continue its first:
                     // a copy gives the line whole.
                     .when(index > 0, |t| t.continues_text(true))

@@ -1109,6 +1109,47 @@ fn a_press_outside_takes_the_copy_shortcut_from_the_table() {
     assert_eq!(app.screen().clipboard(), None);
 }
 
+/// A row-selectable table in a pane that F1 hides.
+#[component]
+fn HidingTable() -> impl IntoElement {
+    let hidden = signal(false);
+    on_key("f1", move |_| hidden.set(true));
+    view()
+        .style_when(move || hidden.get(), |s| s.invisible())
+        .child(
+            data_table()
+                .h(px(120.0))
+                .row_selectable(true)
+                .columns(vec![column("symbol")])
+                .data(DataTableRows::new(2).texts("symbol", ["AAPL", "MSFT"])),
+        )
+}
+
+#[test]
+fn hiding_the_table_takes_its_keys_from_it() {
+    let viewport = Size::new(px(600.0), px(300.0));
+    let mut app = Headless::start(EngineConfig {
+        viewport,
+        environment: Environment {
+            window: viewport,
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<HidingTable>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.press("text:AAPL").unwrap();
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("AAPL"));
+    app.set_clipboard(None);
+    app.press_key("f1").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), None);
+}
+
 /// [`Quotes`] whose cells are chosen, the chosen cell and where the focus
 /// is written under it, then a view Tab stops at.
 #[component]
@@ -2098,6 +2139,101 @@ fn a_wheel_over_the_empty_state_scrolls_the_columns() {
     app.wheel("text:No rows", point(px(400.0), px(0.0)))
         .unwrap();
     app.wait_for("First column 1").unwrap();
+}
+
+/// A loading table of `rows` rows and wide columns, whose `loadingView`
+/// holds a button. The text says the first row and column in view and what
+/// was pressed.
+fn loading_table(rows: u32) -> impl IntoElement {
+    let row = signal(0);
+    let col = signal(0);
+    let pressed = signal("none");
+    view()
+        .child(
+            wide(rows)
+                .data(DataTableRows::new(12).texts("a", (0..12).map(|row| format!("row {row}"))))
+                .loading(true)
+                .loading_view(
+                    view().pt(px(60.0)).items_center().child(
+                        view()
+                            .w(px(80.0))
+                            .h(px(30.0))
+                            .on_press(move || pressed.set("cancel"))
+                            .child(text("Cancel")),
+                    ),
+                )
+                .test_id("table")
+                .on_row_press(move |_: &nsh_base::DataTablePress| pressed.set("row"))
+                .on_visible_rows_change(move |range: &nsh_base::DataTableRange| {
+                    row.set(range.start)
+                })
+                .on_visible_columns_change(move |range: &nsh_base::DataTableRange| {
+                    col.set(range.start)
+                }),
+        )
+        .child(text(move || {
+            format!("At {}:{} pressed {}", row.get(), col.get(), pressed.get())
+        }))
+}
+
+#[component]
+fn LoadingMore() -> impl IntoElement {
+    loading_table(80)
+}
+
+/// More rows than a scroll view's content holds one to one.
+#[component]
+fn LoadingHuge() -> impl IntoElement {
+    loading_table(2_000_000)
+}
+
+fn loading_on<C: Component<Props = ()>>(os: Os) -> Headless {
+    let viewport = Size::new(px(600.0), px(300.0));
+    let mut app = Headless::start(EngineConfig {
+        viewport,
+        environment: Environment {
+            os,
+            idiom: Idiom::Desktop,
+            window: viewport,
+            ..Default::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<C>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.wait_for("At 0:0 pressed none").unwrap();
+    app
+}
+
+/// While a table loads more, its rows scroll and take presses around what
+/// `loadingView` draws, and scroll from over it too.
+#[test]
+fn a_loading_table_scrolls_its_rows() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+        let mut app = loading_on::<LoadingMore>(os);
+        // The table's middle is below the button.
+        app.wheel("id:table", point(px(0.0), px(90.0))).unwrap();
+        app.wait_for("At 3:0 pressed none").unwrap();
+        app.wheel("text:Cancel", point(px(0.0), px(90.0))).unwrap();
+        app.wait_for("At 6:0 pressed none").unwrap();
+        app.press("text:Cancel").unwrap();
+        app.wait_for("At 6:0 pressed cancel").unwrap();
+        app.press("text:row 10").unwrap();
+        app.wait_for("At 6:0 pressed row").unwrap();
+        app.wheel("text:Cancel", point(px(400.0), px(0.0))).unwrap();
+        app.wait_for("At 6:1 pressed row").unwrap();
+    }
+}
+
+/// Over `loadingView`'s content a wheel moves the rows of a huge table by
+/// its own distance in a browser too, not by the scaled extent's.
+#[test]
+fn a_wheel_over_the_loading_view_is_not_scaled_on_the_web() {
+    let mut app = loading_on::<LoadingHuge>(Os::Web);
+    for row in [3, 6, 9] {
+        app.wheel("text:Cancel", point(px(0.0), px(90.0))).unwrap();
+        app.wait_for(&format!("At {row}:0 pressed none")).unwrap();
+    }
 }
 
 /// A table that reports both visible axes after one diagonal wheel event.
@@ -3203,4 +3339,59 @@ fn column_move_reports_hidden_keys_but_counts_visible_positions() {
     ));
     drag_c_before_a(&mut app);
     app.wait_for("c 2->1 id,b,c,a").unwrap();
+}
+
+/// A table whose selection the app keeps, and a button that clears it.
+#[component]
+fn ClearSelected() -> impl IntoElement {
+    let selection = signal(None::<DataTableSelection>);
+    let reports = signal(0);
+    let dt = component_ref::<nsh_base::DataTable>();
+    let shown = signal(String::from("none"));
+    view()
+        .child(
+            data_table()
+                .h(px(120.0))
+                .row_selectable(true)
+                .columns(vec![column("symbol")])
+                .data(DataTableRows::new(2).texts("symbol", ["AAPL", "MSFT"]))
+                .selection(move || selection.get())
+                .on_selection_change(move |s: &Option<DataTableSelection>| {
+                    reports.update(|n| *n += 1);
+                    selection.set(*s);
+                })
+                .component_ref(&dt),
+        )
+        .child(
+            view()
+                .on_press(move || selection.set(None))
+                .child(text("Clear")),
+        )
+        .child(
+            view()
+                .on_press(move || {
+                    if let Some(api) = dt.api::<DataTableApi>() {
+                        shown.set(format!("{:?}", api.selection().and_then(|s| s.row)));
+                    }
+                })
+                .child(text("Ask")),
+        )
+        .child(text(move || {
+            format!("Table {} reports {}", shown.get(), reports.get())
+        }))
+}
+
+#[test]
+fn a_selection_the_app_clears_is_cleared_and_can_be_made_again() {
+    let mut app = start::<ClearSelected>();
+    app.wait_for("MSFT").unwrap();
+    app.press("text:MSFT").unwrap();
+    app.press("text:Ask").unwrap();
+    app.wait_for("Table Some(1) reports 1").unwrap();
+    app.press("text:Clear").unwrap();
+    app.press("text:Ask").unwrap();
+    app.wait_for("Table None reports 1").unwrap();
+    app.press("text:MSFT").unwrap();
+    app.press("text:Ask").unwrap();
+    app.wait_for("Table Some(1) reports 2").unwrap();
 }

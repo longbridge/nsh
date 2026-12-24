@@ -229,6 +229,9 @@ Mac 应用还会把日志写到它的标准错误所指向的地方：启动它�
 Android 应用写入 logcat（`adb logcat -s nsh`），Windows 应用写入调试器输出（`OutputDebugString`，DebugView 和 Visual
 Studio 会显示），Linux 应用写入标准错误。
 
+应用也可以自己收集这些日志：应用自己的 crate 在 `#[native_module]` 入口中安装的 `log` 日志器（`log::set_logger`）会取代 NSH 的日志器，
+并沿用它设置的级别，未捕获的异常和未处理的 Promise 拒绝也会交给它。macOS、iOS、Windows、Linux 和 Android 都支持。
+
 #### 桌面上的日志文件和级别
 
 打包后的 macOS、Windows、Linux 应用除了写入平台日志，还把日志写到它数据目录下的文件 `logs/app.log`。应用可以用 `nsh.json` 的 `logDir` 另选目录（见[项目结构](./project-structure.md)），下表是默认位置：
@@ -316,6 +319,29 @@ error Mac Catalyst: uncaught exception: Error: tap boom
 
 `nsh build` 把 source map 写为 `bundle.js.map`；从文件夹加载 bundle 的嵌入式应用会从 bundle 旁边读取它，
 [签名包](./signed-packages.md)中也带有它，除非把它放在包旁边、再用 `nsh symbolicate` 映射（[已发布包的报错](./signed-packages.md#已发布包的报错)）。
+
+### 打包应用的报错
+
+`nsh package` 把 source map 写到包的旁边，不放进应用，所以你分发出去的应用里没有源码：
+
+```text
+✓ Wrote the source map to .nsh/out/Notes-macos.map (6.1 KB)
+```
+
+打包后的应用在日志里记录 bundle 中的位置，用 `nsh symbolicate` 换成源码位置，一段调用栈或整个日志文件都可以：
+
+```sh
+nsh symbolicate .nsh/out/Notes-macos.map app.log
+```
+
+```text
+2026-12-23T11:01:06.399Z ERROR js: uncaught exception: Error: boom
+    at a (App.tsx:4:3)
+```
+
+文件名是 `<Name>-<target>.map`，下次为同一目标运行 `nsh package` 时会被覆盖。source map 只对应同时生成的那次构建，
+请随每个发布版本各存一份；它包含应用的原始源码，上传安装包时不要一起上传。Rust 应用没有 bundle，不会生成；
+Web 也不生成，浏览器报告的是站点自身文件中的位置。
 
 ## 调试技巧
 

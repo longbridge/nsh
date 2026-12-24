@@ -1743,6 +1743,8 @@ writeText(text: string): Promise<ClipboardWrite>;
 
 结果表示这次写入的情况：系统剪贴板接收时为 `"written"`（Windows、macOS、Web），被拒绝时为 `"failed"`（剪贴板被其他应用占用、浏览器拒绝），平台无法确认时为 `"requested"`（iOS、Android、Linux、GPUI 宿主、终端）。NSH 不会读回剪贴板来确认。只在 `"written"` 时显示“已复制”，`"failed"` 时保留手动复制入口。Rust 中返回 `ClipboardWrite`；不关心结果时直接丢弃，写入照常进行。
 
+Android 的剪贴板最多接收约 1 MB 的文本；更大的文本不会写入，剪贴板保持原样。
+
 ```tsx tabs
 import { signal, Text, View } from "nsh";
 import { Clipboard } from "nsh";
@@ -2081,7 +2083,7 @@ pickImages(options?: PickImagesOptions): Promise<PickedImage[]>;
 - **按显示的样子。** `size` 是图片显示时的像素大小，已经按拍摄方向摆正。NSH 重新编码的图片不带元数据（没有位置信息）；
   原样交出的图片保留它自己的元数据。
 
-在 Windows、Linux 和 GPUI 窗口中，对话框只提供请求接受的格式（`"compatible"` 时是 JPEG、PNG、GIF 和 WebP），文件按保存时的
+在 Linux 和 GPUI 窗口中，对话框只提供请求接受的格式（`"compatible"` 时是 JPEG、PNG、GIF 和 WebP），文件按保存时的
 样子和大小交出。
 
 聊天输入框附加一张照片，编辑消息时显示它，发送时上传：
@@ -2474,7 +2476,7 @@ const UrlScheme: {
 | 原生平台，以及 iframe 中的 Web | 最后一个打开应用的链接（启动应用的链接同时作为第一个 `open` 到达），或之后 `setUrl` 设置的地址；两者都没有时为 `null` | 为 `url()` 保存这个 URL，带 `history: "push"` 时也一样（没有可以压入的历史记录）；在 iOS 和 macOS 上，开启了的应用还会把它交给系统（[见下文](#handoff)） |
 
 URL 不是字符串、超过 16 KiB 或含有空白字符时抛出 `TypeError`；在 Web 上应用占据整个页面时，不是页面同源 URL 的地址同样抛出 `TypeError`。
-应用只有一个地址，Rust 读的也是它，`url()` 直接读取它：链接、Rust 的 `set_app_url` 和 `setUrl` 的改动都立即可见。在上表的平台上，启动应用的链接在应用的代码运行之前就已到达，所以第一次调用 `url()` 就能读到它，它同时也作为第一个 `open` 到达（在 Web 上，页面的地址从一开始就在）。
+应用只有一个地址，Rust 读的也是它，`url()` 直接读取它：链接、Rust 的 `set_app_url` 和 `setUrl` 的改动都立即可见。在上表的平台上，启动应用的链接在应用的代码运行之前就已到达，所以第一次调用 `url()` 就能读到它，它同时也作为第一个 `open` 到达（macOS 上应用的代码在系统启动它的过程中就开始运行，这个链接可能晚于第一次 `url()` 到达，但一定作为第一个 `open` 到达；在 Web 上，页面的地址从一开始就在）。
 在 Web 上，正在显示的栈里压入的每个页面都有自己的历史记录，浏览器的后退就在应用内后退：栈的页面返回，地址变为那条记录的地址，
 和应用自己弹出页面一样不发 `open`（应用用 `popOnBack={false}` 或 `onBackPress` 留下的页面保留它的历史记录和地址）。前进到栈里已经没有的页面，以及回到页面上一次加载留下的历史记录（刷新会保留它们）时，这条记录的地址像链接一样作为 `open` 到达：应用显示它指向的页面（如下例），不处理它的应用停在原处。应用用 `url()` 构建最初的路由，在栈的
 [`onChange`](../elements/nav-stack.md) 里设置顶层页面的地址，并显示链接指向的页面，它的页面就在所有平台上都有了地址：
@@ -2558,6 +2560,8 @@ UrlScheme.on("change", ({ url }) => tab.set(tabOf(url)));
 ## Sound
 
 两个原语负责出声，各管一类音频。`Sound` 是短音效（点击、提示、告警）：一次解码进内存，之后可以播放任意多次、彼此叠加，调用后一帧之内开始发声——提前加载，在事件处理里播放。`AudioPlayer` 播放长音频（语音消息、音乐、录音），边播边从源读取，具备播放器的状态：位置、时长、暂停、跳转、速率和循环。macOS 和 iOS 用 AVFoundation 播放（音效用 `AVAudioEngine`，播放器用 `AVPlayer`；iOS 上音频会话为 `ambient`，与其他应用的声音混音并遵循静音开关），Windows 用 XAudio2 和 Media Foundation，Android 用 `SoundPool` 和 `MediaPlayer`，Linux 的音效用 GStreamer、播放器用 GTK 的媒体流（播放器的速率保持为 1），Web 用 Web Audio API 和音频元素（页面上用户第一次操作之后才出声）。在平台可能不出声的地方先检查 `Sound.available()`；那里 `load` 和 `play()` 以 `"unavailable"` 失败。Rust 代码调用 `nsh_core::prelude` 的 `load_sound` 和 `audio_player`；TSX 从 `nsh` 导入 `Sound` 和 `AudioPlayer`。
+
+在 Android 上，拔下耳机或蓝牙耳机断开时播放器会暂停：`state` 变为 `"paused"`，调用 `play()` 继续播放。
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
@@ -2710,6 +2714,8 @@ Rust 函数是同步的，因为数据就在内存中：在组件运行的地方
 
 每个应用有自己的存储，键和值合计最多 5 MB。调用按应用发起的顺序执行，所以在 `setItem` 之后调用 `getItem` 无需等待写入就能读到新值。读取来自内存；写入在后台成批落盘。
 
+在 TSX 中，`setItem`、`removeItem` 和 `clear` 的 promise 在改动写入磁盘后才完成，所以等到完成的改动在应用崩溃后仍然存在。磁盘无法写入时（磁盘已满，或目录只读）promise 会 reject，`code` 是对应的 I/O 错误（`"ENOSPC"`、`"EACCES"`）：此时改动在应用运行期间留在内存中，下一次改动会尝试把两者一起写入。每次 `await` 都要等磁盘，通常是几毫秒：要保存很多键时，先同时发起调用，再用 `Promise.all` 一起等待，它们会一次写入。Rust 函数在写入之前返回，写盘出错时记录到日志。
+
 | 平台 | 数据保存位置 |
 |---|---|
 | iOS | 应用容器内的 `Library/Application Support/nsh/<app id>/storage.json` |
@@ -2721,7 +2727,7 @@ Rust 函数是同步的，因为数据就在内存中：在组件运行的地方
 
 `storage.json` 旁边的 `storage.log` 记录自上次写入文件以来的改动：每次改动只追加到这里，所以改一个键不会重写其他键；日志超过文件大小时、以及应用退出时，才会重写文件。备份或迁移时请两个文件一起。
 
-损坏的 `storage.json` 会被保留为同目录下的 `storage.json.corrupt`（日志保留为 `storage.log.corrupt`），应用从空存储开始；读不了的文件则让应用的改动只留在内存中，文件本身永远不会被覆盖。
+损坏的 `storage.json` 会被保留为同目录下的 `storage.json.corrupt`（日志保留为 `storage.log.corrupt`），应用从空存储开始；读不了的文件则让应用的改动只留在内存中，文件本身永远不会被覆盖，这些改动的 promise 会 reject。
 
 在 Web 上，应用的多个标签页共用同一份存储：其中一个标签页设置、删除或清空的内容，其他标签页随后都能读到，并会收到 [`change`](#storageon)。桌面应用的多个窗口也同样共用。浏览器拒绝保存的值（浏览器自身的配额用尽，或用户禁止了网站保存数据）会像超过 5 MB 的值一样被拒绝。
 
@@ -2749,7 +2755,7 @@ let theme = Storage::get_item("theme").unwrap_or_else(|| "system".into());
 setItem(key: string, value: string): Promise<void>;
 ```
 
-把 `key` 设为 `value`，替换原有的值。如果存储会超过 5 MB，或在 Web 上浏览器拒绝保存这个值，则 Promise 以一个 `code` 为 `"ERR_NSH_QUOTA_EXCEEDED"` 的 `Error` 拒绝，值不会被保存。Rust：`Storage::set_item(key, value)`，此时返回 `Err(StorageFull)`。值都是字符串：结构化数据保存为 JSON（Rust 用 `serde_json::to_string`，TSX 用 `JSON.stringify`），再读回（`serde_json::from_str`、`JSON.parse`）。
+把 `key` 设为 `value`，替换原有的值。如果存储会超过 5 MB，或在 Web 上浏览器拒绝保存这个值，则 Promise 以一个 `code` 为 `"ERR_NSH_QUOTA_EXCEEDED"` 的 `Error` 拒绝，值不会被保存。Rust：`Storage::set_item(key, value)`，此时返回 `Err(StorageFull)`。在 TSX 中，[磁盘无法写入](#storage)时也会拒绝，`code` 是对应的 I/O 错误。值都是字符串：结构化数据保存为 JSON（Rust 用 `serde_json::to_string`，TSX 用 `JSON.stringify`），再读回（`serde_json::from_str`、`JSON.parse`）。
 
 ```tsx tabs
 Storage.setItem("draft", JSON.stringify({ title: title(), body: body() }));
@@ -3586,6 +3592,8 @@ type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
 
 渲染器实现 `nsh-gpu` crate 的 `GpuRenderer`（该 crate 再导出了 `wgpu`）：在 `prepare` 中一次性创建管线，在 `set_prop` 中接收属性，在 `render` 中把一帧编码到 `frame.target()`。属性、视图尺寸或缩放变化时会渲染一帧；`animating()` 返回 `true` 期间每个显示帧都渲染。`frame.emit(name, data)` 发送事件：`pick` 对应 `onPick`。
 
+在原生平台上，渲染器 panic 会写入日志，并且只停止这一个渲染器：它的视图通常保留最后一帧，直到重新挂载；其他 GPU 视图继续绘制。
+
 ```tsx tabs
 import { gpuView } from "nsh";
 
@@ -3644,7 +3652,7 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI 用 `gpu_view().renderer(Spinner::default)`（或 `.renderer_named("app/spinner")`）放置 GPU 视图，用 `.prop(name, value)` 设置属性，用 `.bind_animated_prop(name, &value)` 绑定动画值，用 `.on_native_event(…)` 接收事件。
 
-帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Windows、Linux、macOS、iOS 和 Android 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
+帧的大小是 `frame.width()` × `frame.height()` 像素，格式为 `frame.format()`（8 位 RGBA 或 BGRA）：先清屏，颜色按 sRGB 编码并预乘 alpha，与 CSS 颜色一致。同一窗口的 GPU 视图共享一个设备：高性能 GPU，开启它的全部 features 和 limits。窗口里不再有 GPU 视图一段时间后，设备占用的内存会归还，之后的视图在 `prepare` 中拿到新的设备：GPU 资源在 `prepare` 中创建，不要沿用之前渲染器的。没有可用 GPU，或 `name` 下没有注册渲染器时，视图只绘制自身样式和子元素。目前 Windows、Linux、macOS、iOS 和 Android 上已能绘制 GPU 视图；其他平台在支持到来之前显示视图的样式和子元素。
 
 ## Accessibility
 

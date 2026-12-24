@@ -55,7 +55,7 @@ export const emojiPickerClasses = {
   item: terminal
     ? "w-6 h-4 items-center justify-center focus:bg-raised"
     : desktop
-    ? "size-9 items-center justify-center rounded-md text-[22px] transition-colors duration-100 motion-reduce:transition-none hover:bg-hover focus:bg-hover active:scale-90"
+    ? "size-9 items-center justify-center rounded-md text-[22px] transition-colors duration-100 motion-reduce:transition-none hover:bg-hover focus:bg-hover active:opacity-70"
     : "h-12 flex-1 items-center justify-center rounded-lg text-[28px] active:bg-raised",
 };
 
@@ -101,7 +101,7 @@ export function EmojiTones(props: { tone: EmojiSkinTone; onChange: (tone: EmojiS
       accessibilityLabel={t.label}
       accessibilityState={{ selected }}
       onPress={onPress}
-      class={`items-center justify-center rounded-md hover:bg-hover active:scale-90 ${desktop ? "size-6" : "size-8"}`}
+      class={`items-center justify-center rounded-md hover:bg-hover active:opacity-70 ${desktop ? "size-6" : "size-8"}`}
       style={selected ? { backgroundColor: colors.background } : undefined}
     >
       <Text style={{ fontSize: desktop ? 15 : 19 }}>{t.hand}</Text>

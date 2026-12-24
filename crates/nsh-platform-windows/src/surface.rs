@@ -1226,6 +1226,11 @@ impl Surface {
         self.views.get(id)
     }
 
+    /// The view of node `id`, or `None` while the view table is borrowed.
+    pub(crate) fn try_view(&self, id: NodeId) -> Option<NshView> {
+        self.views.try_get(id).flatten()
+    }
+
     /// Shows fatal app errors with `f` (development hosts).
     #[cfg(any(feature = "dev", test))]
     pub(crate) fn set_error_handler(&self, f: ErrorHandler) {
@@ -1316,9 +1321,9 @@ impl Surface {
     /// The window's client area is `pixels` big at `scale` pixels per point.
     pub(crate) fn resized(self: &Rc<Self>, pixels: (u32, u32), scale: f32) {
         self.pixels.set(pixels);
-        // No area (a minimized window's client area is empty): nothing is
-        // drawn, and the app keeps its size, as in a minimized window of its
-        // own (`app_window::resized`) and on the other platforms. Laid out
+        // No area (an embedding app gave the view none; a minimized window
+        // does not come here, `window::sync_size`): nothing is drawn, and the
+        // app keeps its size, as on the other platforms. Laid out
         // at 0 x 0 it would see `windowSize` collapse and lay itself out
         // twice, there and back, for a size nobody sees.
         if pixels.0 == 0 || pixels.1 == 0 {
@@ -1452,9 +1457,8 @@ impl Surface {
 
     /// The change stamp of the last request to draw the whole window
     /// ([`Surface::invalidate`]). What such a request redraws may have
-    /// changed without a view saying so (a video's frame, a native
-    /// component, the theme): a shader's picture of its children taken
-    /// before it is taken again.
+    /// changed without a view saying so (the theme, say): a shader's
+    /// picture of its children taken before it is taken again.
     pub(crate) fn whole_change(&self) -> u64 {
         self.whole_change.get()
     }
@@ -3473,8 +3477,8 @@ mod tests {
         assert_eq!(surface.root.state().style.cursor, Cursor::Pointer);
     }
 
-    /// A minimized window's client area is empty: the app keeps the size it
-    /// had, and nothing is drawn meanwhile.
+    /// With an empty client area the app keeps the size it had, and nothing
+    /// is drawn meanwhile.
     #[test]
     fn an_empty_client_area_keeps_the_apps_size() {
         let surface = Surface::new(Default::default());
@@ -4034,6 +4038,44 @@ mod tests {
         );
     }
 
+    /// The main window hidden and shown again is drawn before it is visible,
+    /// as the app's own windows are (#7442).
+    #[test]
+    fn a_hidden_main_window_is_drawn_before_it_shows_again() {
+        use nsh_core::desktop::{DesktopCommand, WindowRequest};
+
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH shown again", (320, 240), None, false).unwrap(),
+        );
+        let hwnd = window.0;
+        surface.main_unshown.set(false);
+        let request = |request| {
+            crate::chrome::command(&surface, &DesktopCommand::Request(request));
+        };
+        let drawn = || {
+            surface
+                .swap
+                .borrow()
+                .as_ref()
+                .filter(|chain| chain.shows_a_frame())
+                .map(|chain| chain.raw_ptr())
+        };
+        request(WindowRequest::Show);
+        pump();
+        assert!(drawn().is_some(), "shown at first");
+        for reveal in [WindowRequest::Show, WindowRequest::Focus] {
+            request(WindowRequest::Hide);
+            pump();
+            assert!(surface.swap.borrow().is_none(), "hidden, it keeps none");
+            let name = format!("{reveal:?}");
+            let seen = crate::app_window::tests::as_it_shows(hwnd, drawn, || request(reveal));
+            assert_eq!(seen.len(), 1, "{name}");
+            assert!(seen[0].is_some(), "{name}: it shows with no frame");
+            assert_eq!(drawn(), seen[0], "{name}: the frame drawn first stays");
+        }
+    }
+
     #[test]
     fn first_show_preserves_pre_painted_swap_chain() {
         use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
@@ -4421,6 +4463,10 @@ mod tests {
             };
             let gen_before = crate::gfx::generation();
             assert_eq!(weak_gfx.strong_count(), 1);
+            let backdrops = crate::backdrop::supported();
+            if backdrops {
+                crate::backdrop::compositor().expect("make the thread's compositor");
+            }
 
             // Dropping one surface while another remains alive keeps the cached
             // device intact.
@@ -4431,6 +4477,11 @@ mod tests {
                 "thread Gfx must stay cached while another Surface is live"
             );
             assert_eq!(crate::gfx::generation(), gen_before);
+            assert_eq!(
+                crate::backdrop::is_cached(),
+                backdrops,
+                "the backdrops' compositor must stay cached while another Surface is live"
+            );
 
             // Dropping the last surface on this thread releases the cached
             // device and bumps the generation so stale caches cannot reuse it.
@@ -4441,9 +4492,13 @@ mod tests {
                 "dropping the last Surface must release thread-local Gfx"
             );
             assert_ne!(crate::gfx::generation(), gen_before);
+            assert!(
+                !crate::backdrop::is_cached(),
+                "dropping the last Surface must release the backdrops' compositor"
+            );
 
             // A subsequent surface / gfx lookup on the same thread re-creates
-            // a working device cleanly, and the process-wide DirectWrite
+            // a working device and compositor cleanly, and the process-wide DirectWrite
             // factory remains usable.
             let _dwrite = crate::gfx::dwrite();
             let s3 = Surface::new(Environment::default());
@@ -4451,11 +4506,83 @@ mod tests {
             let weak_recreated = Rc::downgrade(&recreated);
             drop(recreated);
             assert_eq!(weak_recreated.strong_count(), 1);
+            if backdrops {
+                crate::backdrop::compositor()
+                    .and_then(|compositor| compositor.CreateSpriteVisual())
+                    .expect("recreate the compositor after release");
+            }
             drop(s3);
             assert_eq!(weak_recreated.strong_count(), 0);
+            assert!(!crate::backdrop::is_cached());
         })
         .join()
         .expect("isolated surface lifecycle thread panicked");
+    }
+
+    #[test]
+    fn dropping_last_surface_releases_the_threads_directwrite_objects() {
+        // What each cache's first use on the UI thread makes, and whether the
+        // cache holds it.
+        type Cache = (&'static str, fn(), fn() -> bool);
+        let caches: [Cache; 5] = [
+            (
+                "the caption buttons' glyphs",
+                || drop(crate::chrome::icon_format()),
+                crate::chrome::is_cached,
+            ),
+            (
+                "the frame rate overlay's fonts",
+                || assert!(crate::fps::fonts().is_some()),
+                crate::fps::is_cached,
+            ),
+            (
+                "a native component's placeholder",
+                || assert!(crate::native::placeholder_format().is_some()),
+                crate::native::is_cached,
+            ),
+            (
+                "the emoji presentation's fonts",
+                || {
+                    let format = crate::fps::fonts().expect("formats").label();
+                    let text: Vec<u16> = "\u{2764}\u{FE0F}".encode_utf16().collect();
+                    // SAFETY: a DirectWrite call with a live format.
+                    let layout = unsafe {
+                        crate::gfx::dwrite().CreateTextLayout(&text, &format, 99.0, 99.0)
+                    }
+                    .expect("lay out an emoji");
+                    crate::text::apply_variation_selectors_for_family(
+                        &layout, &text, None, 400, false,
+                    );
+                },
+                crate::text::presentation_fonts_cached,
+            ),
+            (
+                "a text field's line height",
+                || assert!(crate::text_input::line_pitch(&Default::default()) > 0.0),
+                crate::text_input::is_cached,
+            ),
+        ];
+        std::thread::spawn(move || {
+            // Twice: a surface made after the release fills them again.
+            for _ in 0..2 {
+                let first = Surface::new(Environment::default());
+                let last = Surface::new(Environment::default());
+                for (name, fill, cached) in caches {
+                    fill();
+                    assert!(cached(), "{name} is kept");
+                }
+                drop(first);
+                for (name, _, cached) in caches {
+                    assert!(cached(), "{name} is kept while a surface is live");
+                }
+                drop(last);
+                for (name, _, cached) in caches {
+                    assert!(!cached(), "{name} outlived the last surface");
+                }
+            }
+        })
+        .join()
+        .expect("isolated DirectWrite cache thread panicked");
     }
 
     #[test]

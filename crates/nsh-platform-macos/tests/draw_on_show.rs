@@ -447,10 +447,15 @@ mod macos {
         CHANGED.store(true, Ordering::SeqCst);
         until("the change", || value(&label).as_deref() == Some("Trades"));
         spin(0.2);
-        assert_eq!(picture(&label), before, "the text was drawn while hidden");
+        assert!(
+            !drawn(&label),
+            "stale hidden text drops its old picture and does not draw while hidden"
+        );
 
         root.setHidden(false);
-        until("the new text's drawing", || picture(&label) != before);
+        until("the new text's drawing", || {
+            drawn(&label) && picture(&label) != before
+        });
 
         app.stop();
         window.close();
@@ -490,11 +495,16 @@ mod macos {
         // The text beside, always shown, draws the change once it is mounted.
         until("the change", || picture(&beside) != beside_before);
         spin(0.2);
-        assert_eq!(picture(&label), before, "the text was drawn while hidden");
+        assert!(
+            !drawn(&label),
+            "stale hidden text drops its old picture and does not draw while hidden"
+        );
 
         INVISIBLE.store(false, Ordering::SeqCst);
         until("the view shown", || !page.isHidden());
-        until("the new text's drawing", || picture(&label) != before);
+        until("the new text's drawing", || {
+            drawn(&label) && picture(&label) != before
+        });
 
         app.stop();
         window.close();
@@ -1184,7 +1194,7 @@ mod macos {
             let mut bright = 0usize;
             for y in 0..h {
                 let row = &data[y * stride..y * stride + w * 4];
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     if px[3] > 0 && (px[0] > 30 || px[1] > 30 || px[2] > 30) {
                         bright += 1;
                     }

@@ -485,8 +485,7 @@ absent Left item
 tap text:Open thirds
 expect Third default
 prop id:third-none animation none
-# "slide" is the platform's push transition, as "default".
-prop id:third-slide animation default
+prop id:third-slide animation slide
 prop id:third-default animation default
 prop id:third-none popOnBack false
 covers [nsh/base] NavPage
@@ -845,7 +844,6 @@ covers [props] TextView.renderImage
 covers [events] TextView.onLinkPress
 covers [events] TextView.onCodeBlockAction
 covers [events] TextView.onImagePress
-covers [props] TextView.contextMenu
 # base-selectable-view
 tap id:case-base-selectable-view
 # One area around a text, a TextView, a label kept out and an inner
@@ -857,6 +855,7 @@ expect Area label
 expect Inner text
 expect Own selection
 expect Outside text
+expect App menu text
 prop id:area selectableView true
 prop id:inner selectableView true
 prop id:own selectableView true
@@ -895,6 +894,7 @@ event id:own onSelectionChange text=
 expect Own read: nothing
 expect Area selected: nothing
 covers [events] onSelectionChange
+covers [props] contextMenu
 # base-popups
 tap id:case-base-popups
 # Shown at first: a controlled popover, one with `defaultOpen`, a tooltip
@@ -5540,6 +5540,7 @@ expect Dispatch: all xy
 expect Node: true node
 expect Items: true true
 expect Takeover: true 1 ba
+expect Hooks: true filter:a append:a ba
 expect Empty: true
 expect Page: null null ab
 expect Positions: paragraph true RangeError RangeError RangeError RangeError TypeError TypeError
@@ -5730,6 +5731,8 @@ tap id:case-base-rich-editor-kit
 tap text:RunKit
 expect Kit: true true true
 expect Configure: false true unknown
+expect Block image: true false
+expect Inline image saved: true <p>a</p><img src="a.png"><p>b</p>
 expect Extension: bold mark 100 true
 expect Extend: 200 underline true
 expect Define: HEY extension xHI
@@ -5859,6 +5862,30 @@ absent Ticker IBMX selected
 tap text:UndoTicker
 expect Ticker IBMX selected
 covers [nsh/base] RichNodeViewProps
+
+# base-rich-editor-decoration-view
+tap id:case-base-rich-editor-decoration-view
+# The app's component is drawn in the text, once.
+expect 3 references
+expect DecorationViewFacts: true true missing refused
+expect DecorationViewMounts: 1 pos none
+# An edit before it moves it, and it is not in the document's text.
+tap text:TypeBeforeReferences
+tap text:ReadReferencesPos
+expect DecorationViewMounts: 1 pos 8 in Go Plan
+# Set again elsewhere with the same key, it is kept.
+tap text:MoveReferences
+tap text:ReadReferencesPos
+expect DecorationViewMounts: 1 pos 3 in Go Plan
+tap text:ClearReferences
+absent 3 references
+tap text:ReadReferencesPos
+expect DecorationViewMounts: 1 pos null in Go Plan
+# A transaction the app commits later brings the component with it.
+absent Shown later
+tap text:CommitHeld
+expect Shown later
+covers [nsh/base] RichDecorationViewProps
 
 # base-rich-editor-paste-hooks
 tap id:case-base-rich-editor-paste-hooks
@@ -6359,6 +6386,24 @@ covers [props] ContextMenu.grabberClass
 covers [props] ContextMenu.grabberStyle
 covers [props] ContextMenu.grabberContent
 covers [props] ContextMenu.grabberAccessibilityLabel
+# base-menu-header
+tap id:case-base-menu-header
+absent MhSortBy
+# The menu's sheet, from its top: the grabber (16), the header, the items.
+tap id:mh-menu
+expect MhSortBy
+expect MhName
+frame id:mh-header 0 0 390 24
+frame parent:id:mh-header 0 16 390 24
+# A choice closes it; the header comes with the next opening.
+tap text:MhName
+absent MhSortBy
+tap id:mh-menu
+expect MhSortBy
+tap text:MhName
+absent MhSortBy
+covers [props] Menu.header
+covers [props] ContextMenu.header
 # base-dropdown-presentation
 tap id:case-base-dropdown-presentation
 expect Presentation: popover
@@ -6388,6 +6433,33 @@ expect DpDateHeader
 frame parent:parent:text:DpDateHeader 20 167 120 100
 tap id:dp-date
 absent DpDateHeader
+# base-dropdown-header
+tap id:case-base-dropdown-header
+absent DhPickFood
+# The select's sheet, from its top: the header, the search field, the rows.
+tap id:dh-select
+expect DhPickFood
+frame id:dh-select-header 0 0 390 24
+frame id:dh-search 0 24 390 26
+frame scroll:label:DhApple 0 50 390 30
+# A choice closes both.
+tap text:DhApple
+absent DhPickFood
+# It is there again at the next opening.
+tap id:dh-select
+expect DhPickFood
+tap text:DhApple
+absent DhPickFood
+# The combobox's sheet: the header, the rows, the footer.
+tap id:dh-combobox
+expect DhPickTag
+frame id:dh-combobox-header 0 0 390 24
+frame scroll:label:DhRust 0 24 390 30
+frame parent:parent:id:dh-combobox-footer 0 54 390 20
+tap text:DhRust
+absent DhPickTag
+covers [props] Select.header
+covers [props] Combobox.header
 # base-text-view-search
 tap id:case-base-text-view-search
 # The plain text the ranges are of: the filler paragraph (40 times 34

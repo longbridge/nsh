@@ -697,7 +697,7 @@ fn init_tls_verifier(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
             Ok(context) => context,
             Err(err) => {
                 let _ = env.exception_clear();
-                log::error!("nsh: no Context for the TLS verifier: {err}");
+                crate::logger::early_error!("nsh: no Context for the TLS verifier: {err}");
                 return;
             }
         };
@@ -717,9 +717,11 @@ fn init_tls_verifier(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
             jni_verifier::Outcome::Ok(()) => {}
             jni_verifier::Outcome::Err(err) => {
                 let _ = env.exception_clear();
-                log::error!("nsh: TLS verifier setup failed: {err}");
+                crate::logger::early_error!("nsh: TLS verifier setup failed: {err}");
             }
-            jni_verifier::Outcome::Panic(_) => log::error!("nsh: TLS verifier setup panicked"),
+            jni_verifier::Outcome::Panic(_) => {
+                crate::logger::early_error!("nsh: TLS verifier setup panicked")
+            }
         }
     });
 }
@@ -744,6 +746,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
     crate::context::init(&mut env, &view);
     #[cfg(feature = "websocket")]
     init_tls_verifier(&mut env, &view);
+    crate::init_logger();
     let Ok(view) = env.new_global_ref(view) else {
         return 0;
     };
@@ -2368,24 +2371,25 @@ extern "system" fn Java_com_longbridge_nsh_Native_canvasImage(
     }
 }
 
-/// Folds the caret Java reports as numbers (`caretX`, `caretY`,
-/// `caretWidth`, `caretHeight`, in dp) into `onCaretMove`'s `bounds`.
-fn caret_bounds(fields: &mut Vec<(&'static str, PayloadValue)>) {
-    let mut caret = [0.0f32; 4];
+/// Folds the box Java reports as numbers (`boundsX`, `boundsY`,
+/// `boundsWidth`, `boundsHeight`, in dp) into the `bounds` of `onCaretMove`
+/// (the caret) or `onSelectionChange` (the selected text).
+fn fold_bounds(fields: &mut Vec<(&'static str, PayloadValue)>) {
+    let mut sides = [0.0f32; 4];
     fields.retain(|(key, value)| {
         let slot = match *key {
-            "caretX" => 0,
-            "caretY" => 1,
-            "caretWidth" => 2,
-            "caretHeight" => 3,
+            "boundsX" => 0,
+            "boundsY" => 1,
+            "boundsWidth" => 2,
+            "boundsHeight" => 3,
             _ => return true,
         };
         if let PayloadValue::Number(n) = value {
-            caret[slot] = *n as f32;
+            sides[slot] = *n as f32;
         }
         false
     });
-    let [x, y, width, height] = caret;
+    let [x, y, width, height] = sides;
     fields.push((
         "bounds",
         PayloadValue::Bounds(nsh_core::Bounds {
@@ -2498,10 +2502,10 @@ fn intern_event_key(key: &str) -> Option<&'static str> {
         "pressed" => "pressed",
         "reason" => "reason",
         "composing" => "composing",
-        "caretX" => "caretX",
-        "caretY" => "caretY",
-        "caretWidth" => "caretWidth",
-        "caretHeight" => "caretHeight",
+        "boundsX" => "boundsX",
+        "boundsY" => "boundsY",
+        "boundsWidth" => "boundsWidth",
+        "boundsHeight" => "boundsHeight",
         "kind" => "kind",
         "durationMs" => "durationMs",
         "positionMs" => "positionMs",
@@ -2773,8 +2777,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_eventMap(
                 fields.push((key, v));
             }
         }
-        if kind == EventKind::CaretMove {
-            caret_bounds(&mut fields);
+        // An area's selection without a place, and an input's, have none.
+        if fields.iter().any(|(key, _)| *key == "boundsX") {
+            fold_bounds(&mut fields);
         }
         if kind == EventKind::Audio {
             // `Audio.java`'s reports are the core's own typed events.

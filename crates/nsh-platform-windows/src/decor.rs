@@ -33,16 +33,17 @@ pub(crate) fn begin_frame() -> cache::FrameGuard {
     cache::FrameGuard::begin()
 }
 
-/// Drops cached decoration bitmaps and pooled offscreen device contexts.
+/// Drops cached decoration bitmaps, gradient stops and pooled offscreen
+/// device contexts.
 pub(crate) fn clear_caches() {
     cache::clear();
+    gradient::clear_thread_cache();
     layer::clear();
 }
 
 /// Drops every thread-local Direct2D resource cached by decoration drawing.
 pub(crate) fn clear_thread_cache() {
     clear_caches();
-    gradient::clear_thread_cache();
     let _ = STROKES.try_with(|s| s.borrow_mut().take());
 }
 
@@ -52,7 +53,8 @@ use std::{
 };
 
 use nsh_core::{
-    BorderStyle, Borders, Bounds, Color, CornerRadii, Outline, Points,
+    BorderStyle, Borders, Bounds, ClipPath, Color, CornerRadii, Outline, Point, Points, Size,
+    canvas::FillRule,
     shape::{self, Segment},
 };
 use rustc_hash::FxHasher;
@@ -64,7 +66,7 @@ use windows::{
                 D2D1_COMPOSITE_MODE, D2D1_COMPOSITE_MODE_DESTINATION_IN,
                 D2D1_COMPOSITE_MODE_DESTINATION_OUT, D2D1_COMPOSITE_MODE_SOURCE_OVER,
                 D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_ALTERNATE,
-                D2D1_PIXEL_FORMAT,
+                D2D1_FILL_MODE_WINDING, D2D1_PIXEL_FORMAT,
             },
             D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_OPTIONS_TARGET,
             D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_ROUND,
@@ -1555,6 +1557,44 @@ fn path(
         }
         sink.Close()?;
         path.cast()
+    }
+}
+
+/// Clips what follows to `clip`'s outline in a box of `size`, until it is
+/// popped.
+pub(crate) fn push_clip_path(cx: &mut DrawCx, clip: &ClipPath, size: Size<Points>) {
+    let b = clip.bounds(size);
+    let bounds = rect_f(b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0);
+    let geometry = (|| {
+        let v = |p: Point<Points>| Vector2 { X: p.x.0, Y: p.y.0 };
+        // SAFETY: COM calls on live objects; the sink is closed before use.
+        unsafe {
+            let path = cx.gfx.factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            sink.SetFillMode(match clip.fill_rule() {
+                FillRule::NonZero => D2D1_FILL_MODE_WINDING,
+                FillRule::EvenOdd => D2D1_FILL_MODE_ALTERNATE,
+            });
+            clip.outline(size, &mut |s| match s {
+                Segment::Move(p) => sink.BeginFigure(v(p), D2D1_FIGURE_BEGIN_FILLED),
+                Segment::Line(p) => sink.AddLine(v(p)),
+                Segment::Cubic([a, b, p]) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: v(a),
+                    point2: v(b),
+                    point3: v(p),
+                }),
+                Segment::Close => sink.EndFigure(D2D1_FIGURE_END_CLOSED),
+            });
+            sink.Close()?;
+            path.cast::<ID2D1Geometry>()
+        }
+    })();
+    match geometry {
+        Ok(geometry) => cx.push_clip_geometry(&geometry, bounds),
+        Err(e) => {
+            log::error!("render: no clip path geometry: {e}");
+            cx.push_clip_rect(b.origin.x.0, b.origin.y.0, b.size.width.0, b.size.height.0);
+        }
     }
 }
 

@@ -43,7 +43,7 @@ use nsh_core::{
     prelude::*,
 };
 
-use crate::keys::bind_while_directed;
+use crate::keys::{bind_while, bind_while_directed, bind_while_directed_in};
 
 /// What the arrow keys of a group do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +68,20 @@ pub(crate) enum Pattern {
     /// last; the other pair is left to the items (a menu's trigger opens
     /// it with Down). Tab comes back to the item the focus last left.
     Toolbar(Axis),
+}
+
+impl Pattern {
+    /// Whether this pattern binds Left and Right and therefore follows
+    /// the layout direction.
+    fn follows_direction(self) -> bool {
+        !matches!(
+            self,
+            Self::Tabs(Some(Axis::Vertical))
+                | Self::Radios(Some(Axis::Vertical))
+                | Self::Toggles(Some(Axis::Vertical))
+                | Self::Toolbar(Axis::Vertical)
+        )
+    }
 }
 
 /// A group's keys: each keystroke, whether a held key repeats it, and where
@@ -167,7 +181,7 @@ struct Inner {
 
 impl Roving {
     /// A group, with its keys bound while one of its items has the focus.
-    pub(crate) fn new(pattern: Pattern) -> Self {
+    pub(crate) fn new(pattern: Pattern, container: Option<ElementRef>) -> Self {
         let items = Rc::new(RefCell::new(Vec::<Item>::new()));
         let changed = signal(0u64);
         let focus = signal(None::<u64>);
@@ -318,7 +332,18 @@ impl Roving {
             Pattern::Radios(Some(Axis::Vertical)) => RADIO_COLUMN_KEYS,
         };
         let moved = group.clone();
-        bind_while_directed(move || focused.get(), keys, move |step| moved.step(step));
+        match container {
+            Some(node) if pattern.follows_direction() => bind_while_directed_in(
+                move || focused.get(),
+                node.layout_rtl(),
+                keys,
+                move |step| moved.step(step),
+            ),
+            None if pattern.follows_direction() => {
+                bind_while_directed(move || focused.get(), keys, move |step| moved.step(step))
+            }
+            _ => bind_while(move || focused.get(), keys, move |step| moved.step(step)),
+        }
         group
     }
 
@@ -510,6 +535,10 @@ impl Bar {
             axis,
             open_menu: Default::default(),
         }
+    }
+
+    pub(crate) fn is_disabled(&self) -> bool {
+        untracked(|| self.disabled.try_get()).unwrap_or(true)
     }
 }
 

@@ -30,6 +30,10 @@ impl CallbackBox {
             .and_then(|callback| callback.call(()).ok())
             .unwrap_or(-1)
     }
+    /// `text` read from the page and given back.
+    pub(crate) fn echo(text: String) -> String {
+        text
+    }
     pub(crate) fn clear_kept() {
         let callbacks = KEPT.with(|kept| kept.take());
         drop(callbacks);
@@ -52,9 +56,33 @@ impl CallbackBox {
     }
 }
 
+#[derive(Clone, PartialEq, Props)]
+pub(crate) struct FieldProps {
+    #[prop(default)]
+    value: nsh_core::element::Prop<String>,
+    #[prop(default)]
+    length: nsh_core::element::Prop<u32>,
+    #[prop(default)]
+    locked: nsh_core::element::Prop<bool>,
+}
+
+#[derive(Event)]
+pub(crate) enum FieldEvent {
+    #[args(value)]
+    Change(String),
+}
+
+/// A text field written in Rust.
+#[component]
+pub(crate) fn Field(props: FieldProps, cx: Scope<FieldEvent>) -> impl IntoElement {
+    nsh_core::element::input()
+        .value(props.value)
+        .on_change(move |text: &str| cx.emit(FieldEvent::Change(text.to_owned())))
+}
+
 pub(super) fn registry() -> nsh_core::element::Registry {
     let mut registry = nsh_core::element::Registry::ui_set("test/browser");
-    registry.class::<CallbackBox>();
+    registry.class::<CallbackBox>().register::<Field>();
     registry
 }
 
@@ -221,23 +249,53 @@ pub(crate) extern "C" fn nsh_browser_test_video_load_event() -> u32 {
     .into_raw()
 }
 
-/// Drains queued DOM ops for browser-host tests, returning `remove`, `release`,
-/// and `listened` ops in emission order so tests can assert deterministic cleanup.
+/// The user makes the text of input `id` `text`, as the engine tells the app.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_test_edit(id: u32, text: u32) {
+    use nsh_core::{EventKind, EventPayload, js::host::HostInput};
+    use nsh_engine::browser::Host;
+
+    use super::values::Args;
+    let runtime = super::REACTIVE.with(|slot| slot.borrow().clone().unwrap());
+    let args = Args::borrowed([text, 0, 0, 0, 0, 0]);
+    let text = args.index(0).unwrap().as_string().unwrap();
+    let edit = EventPayload::Text { text, count: 0 };
+    runtime.dispatch_event(id, EventKind::ChangeText, &edit);
+}
+
+/// The user typed into an input in the component on `host`, as the engine
+/// tells the app.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_test_typed(host: u32) {
+    use nsh_engine::browser::Host;
+
+    let runtime = super::REACTIVE.with(|slot| slot.borrow().clone().unwrap());
+    runtime.deliver(nsh_core::element::JsEvent::Typed { host });
+}
+
+/// Whether the engine has ops to take ([`nsh_browser_test_take_ops`]).
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_test_has_pending_ops() -> u32 {
+    use nsh_engine::browser::Host;
+
+    let runtime = super::REACTIVE.with(|slot| slot.borrow().clone().unwrap());
+    runtime.has_pending_ops().into()
+}
+
+/// Drains queued DOM ops for browser-host tests as the engine does, returning
+/// `remove`, `release` and `listened` ops, the `value`s inputs are given and the
+/// names of the `prop`s components are, in emission order so tests can assert
+/// deterministic cleanup.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_browser_test_take_ops() -> u32 {
-    use nsh_core::Op;
+    use nsh_core::{Op, Prop};
+    use nsh_engine::browser::Host;
 
     use super::values::Value;
-    let ops = super::REACTIVE.with(|slot| {
-        let runtime = slot.borrow();
-        let Some(runtime) = runtime.as_ref() else {
-            return Vec::new();
-        };
-        runtime.dom.flush_releases();
-        std::mem::take(&mut *runtime.bindings.ops.borrow_mut())
-    });
+    let runtime = super::REACTIVE.with(|slot| slot.borrow().clone());
+    let ops = runtime.map(|runtime| runtime.take_ops().ops);
     let mut entries = Vec::new();
-    for op in ops {
+    for op in ops.into_iter().flatten() {
         let entry = match op {
             Op::Remove { parent, child } => Value::array([
                 Value::string("remove").unwrap(),
@@ -252,6 +310,24 @@ pub(crate) extern "C" fn nsh_browser_test_take_ops() -> u32 {
                 Value::string("listened").unwrap(),
                 Value::number(host.into()),
                 Value(if listened { 3 } else { 2 }),
+            ])
+            .unwrap(),
+            Op::SetProp {
+                id,
+                prop: Prop::Value(text),
+            } => Value::array([
+                Value::string("value").unwrap(),
+                Value::number(id.into()),
+                Value::string(&text).unwrap(),
+            ])
+            .unwrap(),
+            Op::SetProp {
+                id,
+                prop: Prop::RustProp(name, _),
+            } => Value::array([
+                Value::string("prop").unwrap(),
+                Value::number(id.into()),
+                Value::string(name).unwrap(),
             ])
             .unwrap(),
             _ => continue,

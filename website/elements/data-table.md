@@ -145,7 +145,8 @@ const page = signal({ start: 0, rows: load(0) });
 
 For a list that grows at its end, set `hasMore`: `onLoadMore` fires once for each number of rows when the rows in view
 come within `loadMoreThreshold` (default `20`) of the last. While `loading` is true it waits, and the `loadingView`
-slot shows over the rows. The `empty` slot shows when there are no rows.
+slot shows over the rows, which still scroll, and take presses where it draws nothing. The `empty` slot shows when
+there are no rows.
 
 Past a few million points of content the scroll bars span a scaled range, so a million rows still scroll to every row.
 
@@ -199,11 +200,11 @@ own data.
 
 Rows count from 0 in the data, and a column is its index among `columns`, whatever order the user moved them to.
 `onSelectionChange` reports what the user selected (`null` for nothing). The `selection` prop sets the selection from
-the app; leave it unset and the table keeps it. `onDoublePress` reports a row, a cell or a title pressed twice in a
-row, and `onContextMenu` a secondary or long press with the point to open the app's [`Menu`](./menu.md) at. Both name
-the cell under the pointer (its `row` and `column`), a row's number (`row` only) or a title (`column` only). Until the
-next press, the cell a menu was asked for has the `cellActive` part, or its row the `rowActive` part where cells do
-not select.
+the app, and going from a selection to `null` clears it; leave it unset and the table keeps it. `onDoublePress`
+reports a row, a cell or a title pressed twice in a row, and `onContextMenu` a secondary or long press with the point
+to open the app's [`Menu`](./menu.md) at. Both name the cell under the pointer (its `row` and `column`), a row's
+number (`row` only) or a title (`column` only). Until the next press, the cell a menu was asked for has the
+`cellActive` part, or its row the `rowActive` part where cells do not select.
 
 Screen readers get a grid (named by `accessibilityLabel`) whose header and body rows hold their group labels,
 column headers and cells, the selected ones said to be selected.
