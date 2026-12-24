@@ -2661,7 +2661,7 @@ impl Mounter {
                     (y.0 as CGFloat).clamp(-inset.top, max_y),
                 );
                 self.target.scroll_applied(id);
-                scroll.setContentOffset_animated(offset, animated);
+                self.target.set_offset(scroll, offset, animated);
             }
             (Command::ScrollTo { y, animated, .. }, Native::Input(input)) => {
                 input.scroll_to(y, animated);

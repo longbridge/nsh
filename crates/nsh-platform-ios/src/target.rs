@@ -36,6 +36,8 @@ pub(crate) struct TargetIvars {
     /// Scrolls the core asked for that each scroll view applied, reported
     /// with its offsets (`EngineControl::scroll`).
     scrolls_applied: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u32>>,
+    /// While [`EventTarget::set_offset`] scrolls.
+    scrolling_to: std::cell::Cell<bool>,
     /// The app's keyboard shortcuts, matched as keys are pressed.
     keymap: crate::keymap::KeymapState,
     /// Hardware keys a focused custom view holds and its modifiers.
@@ -247,7 +249,7 @@ define_class!(
             // Outside the mounter: each move reports through
             // `scrollViewDidScroll:`.
             for (scroll, to, animated) in &step.offsets {
-                scroll.setContentOffset_animated(*to, *animated);
+                self.set_offset(scroll, *to, *animated);
             }
             for (scroll, kind) in &step.events {
                 self.scroll_event(scroll, *kind);
@@ -617,14 +619,22 @@ define_class!(
             self.scroll_event(scroll, EventKind::ScrollEnd);
         }
 
-        /// A handed-on drag's glide ended ([`crate::scroll_handoff`]); other
-        /// animated scrolls report no end.
+        /// An animated scroll arrived: the app's, or a handed-on drag's glide
+        /// ([`crate::scroll_handoff`]).
         #[unsafe(method(scrollViewDidEndScrollingAnimation:))]
         fn scroll_view_did_end_scrolling_animation(&self, scroll: &UIScrollView) {
+            // UIKit ends a running animation inside the call that replaces
+            // it: the view does not rest there.
+            if self.ivars().scrolling_to.get() {
+                return;
+            }
             if self.takes_handoff_glide(scroll) {
                 self.scroll_event(scroll, EventKind::MomentumEnd);
-                self.scroll_event(scroll, EventKind::ScrollEnd);
+            } else if scroll.isDragging() {
+                // The end of the drag reports the rest.
+                return;
             }
+            self.scroll_event(scroll, EventKind::ScrollEnd);
         }
 
         #[unsafe(method(scrollViewWillBeginDragging:))]
@@ -774,6 +784,7 @@ impl EventTarget {
             control,
             mounter,
             scrolls_applied: Default::default(),
+            scrolling_to: Default::default(),
             keymap: Default::default(),
             keyboard: Default::default(),
             scrolls,
@@ -795,6 +806,14 @@ impl EventTarget {
             .borrow_mut()
             .entry(id)
             .or_default() += 1;
+    }
+
+    /// Scrolls `scroll` to `offset`. The end of an animation this replaces
+    /// is not reported.
+    pub(crate) fn set_offset(&self, scroll: &UIScrollView, offset: CGPoint, animated: bool) {
+        self.ivars().scrolling_to.set(true);
+        scroll.setContentOffset_animated(offset, animated);
+        self.ivars().scrolling_to.set(false);
     }
 
     /// Reports that input `view` took or lost the focus without the
