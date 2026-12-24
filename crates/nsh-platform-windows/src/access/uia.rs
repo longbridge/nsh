@@ -5718,8 +5718,12 @@ mod tests {
         crate::text_input::focus(&input);
         for (target, option) in [(&link, &heading), (&heading_at, &text), (&link, &heading)] {
             set_focus(target).unwrap();
-            assert_eq!(changes(), Vec::<NodeId>::new());
-            assert_eq!(focused(), is(target));
+            let before = input.state().props.accessibility.active_descendant;
+            for named in [before, None, before] {
+                input.state_mut().props.accessibility.active_descendant = named;
+                assert_eq!(changes(), Vec::<NodeId>::new());
+                assert_eq!(focused(), is(target));
+            }
             input.state_mut().props.accessibility.active_descendant = Some(option.id());
             assert_eq!(changes(), vec![option.id()]);
             assert_eq!(focused(), is(&element(surface.key(), option)));

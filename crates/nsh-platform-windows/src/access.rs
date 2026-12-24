@@ -826,10 +826,10 @@ enum Focused {
 #[derive(Debug, Clone, Copy)]
 struct ExplicitFocus {
     target: Focused,
-    /// Where the keyboard was then: its control, or that one's active
-    /// descendant. Arrow keys that move it there take the focus back
+    /// The active descendant that the control with the keyboard named then.
+    /// Arrow keys that move it to another one take the focus back
     /// ([`collect_active_descendant_focus_changes`]).
-    keyboard: Option<NodeId>,
+    active_descendant: Option<NodeId>,
 }
 
 /// The currently focused accessibility target (a view or an inline text span).
@@ -1330,10 +1330,12 @@ fn record_reported_focus(surface: &Surface, window: NodeId, id: NodeId) {
 
 /// Puts the accessibility focus of `window` on `target`.
 fn set_explicit_focus(surface: &Surface, window: NodeId, target: Focused) {
-    let keyboard = keyboard_focused_in(surface, window).map(|v| v.id());
-    FOCUS.with_borrow_mut(|f| {
-        f.insert((surface.key(), window), ExplicitFocus { target, keyboard });
-    });
+    let focus = ExplicitFocus {
+        target,
+        active_descendant: keyboard_focus_owner_in(surface, window)
+            .and_then(|owner| owner.try_state()?.props.accessibility.active_descendant),
+    };
+    FOCUS.with_borrow_mut(|f| f.insert((surface.key(), window), focus));
 }
 
 fn keyboard_focus_owner_in(surface: &Surface, window: NodeId) -> Option<NshView> {
@@ -1420,11 +1422,13 @@ fn collect_active_descendant_focus_changes(surface: &Surface) -> Vec<NshView> {
         }
         // The keyboard moved to another option of its control while a client's
         // focus was elsewhere: that is the focus now, as when it moves to
-        // another control.
+        // another control. Naming none any more (its row scrolled out) is not
+        // a move.
         let explicit = FOCUS.with_borrow(|f| f.get(&(surface.key(), window)).copied());
-        if let Some(before) = explicit.and_then(|f| f.keyboard)
-            && let Some(now) = keyboard_focused_in(surface, window)
-            && now.id() != before
+        if let Some(explicit) = explicit
+            && let Some(owner) = keyboard_focus_owner_in(surface, window)
+            && let Some(now) = active_descendant(surface, &owner)
+            && owner.state().props.accessibility.active_descendant != explicit.active_descendant
         {
             FOCUS.with_borrow_mut(|f| f.remove(&(surface.key(), window)));
             record_reported_focus(surface, window, now.id());
