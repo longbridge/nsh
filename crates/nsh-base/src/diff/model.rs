@@ -262,11 +262,14 @@ impl DiffModel {
         (ra, rb)
     }
 
-    /// A model of `old` and `new` whose changes are `blocks`, those of a patch ([`FilePatch::blocks`](super::patch::FilePatch::blocks)):
-    /// each block's lines are diffed alone, as [`DiffModel::compute_with`] does,
-    /// to leave out the lines both sides have in it (ignoring whitespace when
-    /// `ignore_whitespace`). The lines between blocks are equal, or skipped by
-    /// the patch headers, so no diff runs across them.
+    /// A model of `old` and `new` whose changes lie inside `blocks`, those of a
+    /// patch ([`FilePatch::blocks`](super::patch::FilePatch::blocks) for exact
+    /// matching, or [`FilePatch::runs`](super::patch::FilePatch::runs) when
+    /// ignoring whitespace): each range's lines are diffed alone, as
+    /// [`DiffModel::compute_with`] does, to leave out the lines both sides have
+    /// in it (ignoring whitespace when `ignore_whitespace`). The lines between
+    /// ranges are equal, or skipped by the patch headers, so no diff runs
+    /// across them.
     pub(crate) fn within(
         old: &str,
         new: &str,

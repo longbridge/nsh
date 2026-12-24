@@ -238,7 +238,12 @@ pub(crate) fn join(text: &str, language: Option<&str>, ignore_whitespace: bool) 
     let (mut old_at, mut new_at, mut header_at) = (0, 0, 0);
     for (index, file) in files.iter().enumerate() {
         let (old, new, firsts) = file.texts();
-        let model = DiffModel::within(&old, &new, &file.blocks(), ignore_whitespace);
+        let ranges = if ignore_whitespace {
+            file.runs()
+        } else {
+            file.blocks()
+        };
+        let model = DiffModel::within(&old, &new, &ranges, ignore_whitespace);
         let mut headers = Vec::with_capacity(file.hunks.len());
         let starts = file.text_starts();
         let places = file.hunks.iter().zip(firsts).zip(starts.iter().copied());
@@ -1294,6 +1299,41 @@ deleted file mode 100644
             vec![(0..1, 0..0), (1..1, 0..1), (5..6, 5..6), (6..7, 6..7)]
         );
         assert_eq!(ignoring.model.stats(), (3, 3));
+    }
+
+    #[test]
+    fn ignoring_whitespace_matches_reindented_lines_across_context_lines() {
+        let single = "\
+--- a/r.rs
++++ b/r.rs
+@@ -1,5 +1,6 @@
+ if ready {
+-    load();
+-    show();
++    prepare();
+ }
++load();
++show();
+ end();
+";
+        let touching = "\
+--- a/r.rs
++++ b/r.rs
+@@ -1,3 +1,2 @@
+ if ready {
+-    load();
+-    show();
++    prepare();
+@@ -4,2 +3,4 @@
+ }
++load();
++show();
+ end();
+";
+        assert_eq!(join(single, None, false).model.stats(), (3, 2));
+        for patch in [single, touching] {
+            assert_eq!(join(patch, None, true).model.stats(), (2, 1));
+        }
     }
 
     /// `cargo test --release -p nsh-base --lib bench_diff_join -- --ignored

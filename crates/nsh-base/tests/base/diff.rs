@@ -755,6 +755,31 @@ fn ignoring_whitespace_keeps_separated_patch_hunks_as_changes() {
 }
 
 #[test]
+fn ignoring_whitespace_matches_reindented_lines_across_context() {
+    let patch = "\
+--- a/r.rs
++++ b/r.rs
+@@ -1,5 +1,6 @@
+ if ready {
+-    load();
+-    show();
++    prepare();
+ }
++load();
++show();
+ end();
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ignore_whitespace: true,
+        ..texts("", "")
+    });
+    see(&mut app, "prepare();");
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 2 1 2");
+}
+
+#[test]
 fn reverting_a_hunk_puts_its_old_lines_back_and_reports_the_texts() {
     let (old, new) = two_changes();
     let mut app = start(texts(&old, &new));
