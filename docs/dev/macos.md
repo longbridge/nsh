@@ -68,6 +68,8 @@ NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --
 NSH_TRAY_MENU_UPDATE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Inputs draw their text and placeholders in the inherited fontSmoothing (tests/native/input_smoothing.rs):
 NSH_INPUT_SMOOTHING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# What an app answers when the system or a script asks it to quit; shows no window (tests/native/quit_answer.rs):
+NSH_QUIT_ANSWER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Mounting rows that are not virtualized, measured alone (tests/native/mount.rs):
 NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 ```
@@ -893,6 +895,12 @@ delegate and event loop. This change still needs native close, minimized-close,
 Command-Q, a test's quit, process-exit status and restart validation. No tests
 were run for this change at the user's request.
 
+AppKit answers the quit Apple event of a cancelled exit with `userCanceledErr`
+(-128). A logout, restart or shutdown stops at that answer, and a script's
+`quit app` fails with it. When the app quits, `answer_quit_event` therefore
+suspends and resumes the event before the delegate returns, which sends the
+reply without an error. `tests/native/quit_answer.rs` checks the answers.
+
 Apps can opt additional exit sources into their existing quit request listener
 with `Application.setQuitRequestOptions` (Rust: `set_quit_request_options` and
 `desktop::QuitRequestOptions`). Both `system` and `mainWindowClose` default to
@@ -901,7 +909,8 @@ system quit returns `NSTerminateLater`; `Application.cancelQuitRequest()` replie
 false and keeps the engine and window alive. `Application.quit()` stops the
 engine, including its bounded quit cleanup and storage writes, then replies true.
 AppKit owns process termination for that approved system request, so hosts put
-cleanup in `on_app_quit` rather than after `run_app`. Unanswered system requests
+cleanup in `on_app_quit` rather than after `run_app`, and an update waiting for
+the quit is installed from `applicationWillTerminate:`. Unanswered system requests
 are cancelled after 110 seconds, before AppKit's two-minute logout timeout.
 Removing the last listener or changing the options also cancels a pending request.
 `Surface::stop` cancels the outgoing engine's confirmation and restores the
