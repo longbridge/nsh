@@ -613,8 +613,8 @@ fn what_can_be_told_apart_from_a_plain_page_is_released_at_once() {
     ] {
         let (mut c, host) = mount_pages(rows, first, parting);
         if first == First::Focus {
-            let row = c.nodes.iter().find(|n| n.events.contains(EventKind::Blur));
-            let row = row.expect("the row that hears a blur").id;
+            let row = c.nodes.iter().find(|n| n.1.events.contains(EventKind::Blur));
+            let row = row.expect("the row that hears a blur").1.id;
             c.component_event(row, EventKind::Focus, &EventPayload::None);
             c.commit();
         }
