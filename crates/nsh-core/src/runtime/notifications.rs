@@ -11,7 +11,7 @@ use std::{
 
 use crate::{
     element::{Callback, ImageSrc, JsError, JsObject, Local, PropEnum, Stop, System, module},
-    notifications::{Notification, NotificationPermission},
+    notifications::{Notification, NotificationAction, NotificationPermission, NotificationPress},
 };
 
 /// Whether the app may use notifications: why not when it may not.
@@ -58,7 +58,8 @@ impl Notifications {
     /// (`false` without the permission). They also show while the app is in
     /// front. Showing another with the same `id` replaces it. Rejects with
     /// `ERR_ACCESS_DENIED` when the `notifications` capability is not
-    /// granted, and with a `RangeError` for an empty `id` or `title`.
+    /// granted, and with a `RangeError` for an empty `id` or `title`, its own
+    /// or one of its `actions`' (`id` and `label`).
     pub(crate) async fn show(
         options: ShowNotificationOptions,
         sys: System,
@@ -109,8 +110,8 @@ impl Notifications {
         Ok(())
     }
 
-    /// Listens to `event`. `press`: the user pressed a notification (the
-    /// app comes to the front), the one that started the app included, which
+    /// Listens to `event`. `press`: the user pressed a notification or one of
+    /// its `actions` (the app comes to the front), the one that started the app included, which
     /// waits for the first listener. Returns a function that stops
     /// listening. Throws `ERR_ACCESS_DENIED` when the `notifications`
     /// capability is not granted.
@@ -126,7 +127,7 @@ impl Notifications {
         let id = presses.next.get();
         presses.next.set(id.wrapping_add(1));
         for pressed in presses.unheard.take() {
-            listener.post(NotificationPress { id: pressed });
+            listener.post(pressed);
         }
         presses.listeners.borrow_mut().push((id, listener));
         if !presses.started.replace(true) {
@@ -168,6 +169,12 @@ pub(crate) struct ShowNotificationOptions {
     /// place of the app's icon, and Safari shows none. The notification waits
     /// for it, and shows without it when it does not load.
     icon: Option<ImageSrc>,
+    /// Its buttons, in order: `press` reports the one pressed as its
+    /// `action`. Pressing one brings the app to the front and removes the
+    /// notification. Systems show only the first few (three on Android), so
+    /// put the important ones first, and let pressing the notification itself
+    /// lead to them too: the web and some Linux desktops show none.
+    actions: Option<Vec<NotificationAction>>,
 }
 
 impl ShowNotificationOptions {
@@ -175,6 +182,15 @@ impl ShowNotificationOptions {
         if self.id.is_empty() || self.title.is_empty() {
             return Err(JsError::Range(
                 "Notifications.show: `id` and `title` must not be empty".into(),
+            ));
+        }
+        let actions = self.actions.unwrap_or_default();
+        if actions
+            .iter()
+            .any(|a| a.id.is_empty() || a.label.is_empty())
+        {
+            return Err(JsError::Range(
+                "Notifications.show: an action's `id` and `label` must not be empty".into(),
             ));
         }
         let mut notification =
@@ -192,6 +208,7 @@ impl ShowNotificationOptions {
         if let Some(icon) = self.icon {
             notification = notification.icon(icon);
         }
+        notification.actions = actions;
         Ok(notification)
     }
 }
@@ -199,16 +216,9 @@ impl ShowNotificationOptions {
 /// `Notifications.on`'s events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
 pub(crate) enum NotificationsEvent {
-    /// The user pressed a notification.
+    /// The user pressed a notification or one of its `actions`.
     #[default]
     Press,
-}
-
-/// A notification the user pressed (the `press` event).
-#[derive(Debug, Clone, Default, PartialEq, JsObject)]
-pub(crate) struct NotificationPress {
-    /// Its `id`.
-    id: String,
 }
 
 /// The VM's `press` listeners.
@@ -220,7 +230,7 @@ struct Presses {
     /// does.
     started: Cell<bool>,
     /// Presses that came with no listener, for the next one.
-    unheard: RefCell<Vec<String>>,
+    unheard: RefCell<Vec<NotificationPress>>,
 }
 
 impl Local for Presses {
@@ -242,9 +252,7 @@ async fn deliver(presses: Weak<Presses>) {
             continue;
         }
         for (_, listener) in &*listeners {
-            listener.post(NotificationPress {
-                id: pressed.clone(),
-            });
+            listener.post(pressed.clone());
         }
     }
 }

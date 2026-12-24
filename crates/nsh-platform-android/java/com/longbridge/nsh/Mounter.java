@@ -2007,6 +2007,17 @@ final class Mounter {
         }
     }
 
+    /**
+     * The corners of {@code v} changed; {@code moving}: a transition is on its way to others still. What does not clip to
+     * continuous corners at rest (a canvas's own drawing, and before API 33 a text, an input or a scroll view) must not
+     * start to while they move.
+     */
+    private static void cornersChanged(View v, Decor decor, boolean moving) {
+        moving &= v instanceof Box ? !(v instanceof CanvasBox) : Build.VERSION.SDK_INT >= 33;
+        if (v instanceof Box) ((Box) v).cornersChanged(moving);
+        else decor.cornersChanged(v, moving);
+    }
+
     /** Animates the style change of `v` from `from` to the values just set. */
     private void transition(View v, int id, Decor decor, Snapshot from, Dynamic to, Effects fx) {
         ValueAnimator running = transitions.get(id);
@@ -2056,8 +2067,8 @@ final class Mounter {
                         decor.borderWidths[i] = Decor.snapWidth(Math.max(0, tween.value(WIDTHS + i)));
                     }
                     if (corners) {
-                        if (v instanceof Box) ((Box) v).cornersChanged();
-                        else decor.cornersChanged(v);
+                        // Not in the delay, which holds them still.
+                        cornersChanged(v, decor, a.isRunning());
                     }
                     // Same as above: the ripple's cached mask must follow the
                     // animated shape (e.g. the press corner morph).
@@ -2097,7 +2108,10 @@ final class Mounter {
             @Override
             public void onAnimationEnd(Animator animation) {
                 if (transitions.get(id) == animation) transitions.remove(id);
-                if (v instanceof Box) ((Box) v).cornersSettled();
+                if (decor != null && decor.cornersMove()) {
+                    cornersChanged(v, decor, false);
+                    Decor.owner(v).invalidate();
+                }
             }
         });
         transitions.put(id, a);

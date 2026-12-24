@@ -445,7 +445,7 @@ const Application: {
 | `on("openText", listener)` | `next_open_text()` | Another app shared text to this one ([Shared text](#shared-text)). |
 | `on("quit", listener)` | `on_app_quit(f)` | The app is quitting: its cleanup runs ([Quitting](#quitting)). |
 | `on("quitRequest", listener)` | `on_quit_request(f)` | The user asked to quit; while it listens, the app decides when to quit ([Quitting](#quitting)). |
-| `on("reopen", listener)` | `on_reopen(f)` | The OS asked the app to show itself: a macOS Dock/Finder reopen, or a later launch on Windows and Linux. The app opens or focuses the window it wants; nothing shows implicitly. |
+| `on("reopen", listener)` | `on_reopen(f)` | The OS asked the app to show itself: a macOS Dock/Finder reopen, a later launch on Windows and Linux, or a notification press on Linux. The app opens or focuses the window it wants; nothing shows implicitly. |
 | `on("lastWindowClosed", listener)` | `on_last_window_closed(f)` | The app's last window closed, after its own close path. Rust listeners run synchronously before the mode acts; JS listeners are posted asynchronously, after the decision. An app that stays alive with no windows sets `quitMode: "explicit"` at startup. |
 | `setQuitMode(quitMode)` | `set_quit_mode(QuitMode)` | When closing the last window quits: `"platform"` (macOS stays; Windows and Linux quit), `"lastWindowClosed"` (every platform quits), `"explicit"` (the app decides) ([Quitting](#quitting)). |
 
@@ -487,7 +487,7 @@ or calls `Application.setQuitMode`. The app sets it with `Application.setQuitMod
 `Application.on("lastWindowClosed")` hears the last window go, after its close path. Rust listeners run synchronously
 before the quit mode acts; JS listeners run in a later commit, after the decision.
 
-A macOS Dock or Finder reopen, or a later launch on Windows and Linux, reaches `Application.on("reopen")` (Rust:
+A macOS Dock or Finder reopen, a later launch on Windows and Linux, or a notification press on Linux reaches `Application.on("reopen")` (Rust:
 `on_reopen`): the app opens or focuses the window it wants. NSH never shows a window of its own.
 
 The application menu's `{ role: "quit" }` item and the platform's quit key (Cmd+Q, Ctrl+Q) quit at once while nothing

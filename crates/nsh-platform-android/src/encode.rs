@@ -1113,6 +1113,11 @@ pub(crate) fn encode(
                                 e.bool(notification.silent);
                                 // The app's sound as a raw resource name, "" for none.
                                 e.string(sound);
+                                e.int(notification.actions.len() as i32);
+                                for action in notification.actions {
+                                    e.string(action.id);
+                                    e.string(action.label);
+                                }
                                 // Its icon ("" for none), and whether that is a
                                 // pixel buffer, as an image's source has it.
                                 let icon = notification.icon.as_ref();

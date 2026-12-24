@@ -751,7 +751,7 @@ pub(crate) fn show_as_it_is(hwnd: HWND) {
         let _ = UpdateWindow(hwnd);
     }
     crate::shell::shown(hwnd);
-    if activate && background {
+    if activate && (background || crate::notifications::take_front(std::time::Instant::now())) {
         set_foreground(hwnd);
     }
 }

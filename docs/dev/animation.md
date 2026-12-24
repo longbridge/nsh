@@ -186,8 +186,10 @@
   layout move gets keyframes with a speed per number (`springFrames`), a CSS transition, which follows one curve, an
   easing with one speed (`goOnSpringing`). That is exact while a change goes back and forth between two values; sent
   to a third one, its numbers go on at the speed they have along their new way together, or from rest when the values
-  are of different kinds (a shadow and `none`). `web/spring-browser.test.mjs` checks both. iOS's style transitions but
-  for a text's color start from rest.
+  are of different kinds (a shadow and `none`). `web/spring-browser.test.mjs` checks both. On iOS, UIKit's layout
+  springs add up, so an interrupted one keeps its speed by itself; the springs NSH gives a layer (style transitions,
+  and what is drawn at a view's size in `Decor::apply_along`) replace each other, and take the speed over in
+  `spring.rs` as `initialVelocity`: one number per property, as in a CSS transition.
 - **Mobile backends**: style transitions are the platform's (Core Animation on iOS, `ValueAnimator`s in
   `Mounter.java` on Android), and a view's first style does not transition (the desktops' `transition::restyle` skips it,
   iOS waits for a view it has styled before, Android for one with a style to transition from). `Mounter.style` sets the

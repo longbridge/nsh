@@ -325,7 +325,13 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   starts afresh). A function passed to a top-level `mount()` is a component too (`mount#<n>`). When a module runs
   again, a `mount` call with the same component as its previous run's next one (the same proxy: `mount(App)`, or the
   inline function's) and no props keeps that mount; from the first one that differs, the rest of the previous run's
-  mounts are undone and mounted anew (`hot.rs` `reuse`). So what an update keeps:
+  mounts are undone and mounted anew (`hot.rs` `reuse`). What a run's top-level code made has no owner to go with.
+  Its effects are disposed before the module runs again (`undo_on_rerun`). Its computeds and resources may still be
+  followed by a component whose code did not change, or held by a kept signal: each stops after the first update that
+  leaves nothing following it (`park_superseded`), and runs again if it is read after that (by a timer of the old
+  code), which gives its current value. A computed that made a computation or a cleanup of its own goes on, as what it
+  made may be in use. The browser host has a runtime of its own (`crates/nsh-platform-web/web/browser/hot.js`), which
+  ends none of these. So what an update keeps:
   - an edit of a component (in any module, the entry too) renders its instances again: their own signals start
     afresh, and so does the state of the components they render (rendering a component again makes its children
     anew); everything outside them keeps its state;

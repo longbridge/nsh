@@ -586,11 +586,30 @@ in the system's secondary text (a setting's current value, what a command acts o
 iOS, and macOS 14.4 and later. Android, Windows, Linux and earlier macOS show the label alone, and a submenu's or a
 section's `subtitle` is not shown.
 
+An action closes the menu when it is chosen. With `closeOnSelect: false` the menu stays open on iOS and Android, so the
+user can turn on several checks in a row:
+
+```tsx
+<MenuButton
+  accessibilityLabel="Filter"
+  items={filters.map((f) => ({ id: f.id, label: f.label, checked: active().has(f.id), closeOnSelect: false }))}
+  onSelect={({ id }) => toggle(id)}
+>
+  <Text>Filter</Text>
+</MenuButton>
+```
+
+Each choice reports `onSelect`, and the open menu shows the `items` you set in answer at once. An open submenu is
+recognized in them by its `id`, or by its `label` when the `id` is empty, and so is a section or submenu around it:
+give one an `id` when its label may change (`"People (2)"`). iOS 15, Mac Catalyst and the desktops have no such menu:
+there every choice closes it. When several choices in a row matter on every platform, use `Menu` with
+`closeOnSelect={false}` on its items.
+
 - **iOS and Mac Catalyst**: the trigger is covered by a transparent `UIButton` whose `UIMenu` is its primary action:
   a tap, VoiceOver's activation or a hardware keyboard opens it at once, without waiting for JS. `icon` is an SF
   Symbol; `title` heads the menu. The menu grows out of the trigger, which hides while the menu is up and comes back as it
   closes, as a system button does. VoiceOver reaches the button, named by `accessibilityLabel`, and not the trigger's
-  content under it. New `items` change the menu the next time it opens. The items show top to bottom in the order
+  content under it. New `items` change the menu at once, an open one too. The items show top to bottom in the order
   given, whether the menu opens below the trigger or above it; on iOS 15 a menu opening upward lists them from the
   bottom, with the first item next to the trigger, as UIKit offers no fixed order there.
 - **Desktops (macOS, Windows, Linux)**: a press shows the items as the platform's context menu at the pointer (as
@@ -598,8 +617,8 @@ section's `subtitle` is not shown.
 - **Android**: a transparent button over the trigger opens the system's popup menu below it at once, lined up with the
   trigger's end when the trigger is in the end half of the window. `title` is the menu's first row, which cannot be
   chosen (TalkBack reads it as a disabled item); `svg`, an SVG document, is the item's icon, drawn in the item's text
-  color on Android 10 and later (`icon` is iOS's). Checks, radio buttons, submenus and sections are the system's. A
-  tap outside closes the menu as the finger lifts; the back button and the back gesture close only the menu, so a
+  color on Android 10 and later (`icon` is iOS's). Checks, radio buttons, submenus and sections are the system's. New
+  `items` change the menu at once, an open one too. A tap outside closes the menu as the finger lifts; the back button and the back gesture close only the menu, so a
   dialog under it stays open.
 - **The web**: there is no system menu for a view; the trigger shows and opens nothing. Use `Menu` there, picked by
   `platform.os`.
@@ -616,10 +635,11 @@ section's `subtitle` is not shown.
 `accessibilityHint` follows reactive values; setting it to `undefined` removes the hint. On iOS and Android, the
 hint reaches the native button that screen readers activate.
 
-`MenuButtonItem` is `{ id, label, subtitle?, icon?, svg?, checked?, disabled?, destructive?, items?, inline?, singleSelection? }`
+`MenuButtonItem` is `{ id, label, subtitle?, icon?, svg?, checked?, disabled?, destructive?, closeOnSelect?, items?, inline?, singleSelection? }`
 (Rust: `MenuButtonItem::new(id, label)`, `::submenu(label, items)`, `::section(label, items)`, then `.subtitle(..)`, `.icon(..)`,
-`.svg(..)`, `.checked(..)`, `.disabled(..)`, `.destructive(..)`, `.single_selection(..)`). Its one event is `onSelect({ id })` (Rust:
-`.on_select(|id: &SharedString| ..)`), after the menu closed.
+`.svg(..)`, `.checked(..)`, `.disabled(..)`, `.destructive(..)`, `.close_on_select(..)`, `.single_selection(..)`). `closeOnSelect` is `true` by default. Its one event is
+`onSelect({ id })` (Rust: `.on_select(|id: &SharedString| ..)`), after the menu closed, or at once from an item that keeps it
+open.
 
 ## The system's context menu on iOS and Android
 
@@ -652,10 +672,11 @@ import { ContextMenu, MenuItem } from "nsh/base";
   the menu is made from `items` (`MenuButtonItem`s, SF Symbol icons, `title` above them). `onOpenChange`, `onOpen`,
   `onSelect({ id })`, `onCancel` and `onClose` report what happened, as for the drawn menu. The system opens this menu
   only for the user: `open` set to `true` shows nothing, and `open` set to `false` closes it. The items keep their
-  order wherever the menu shows, as for `MenuButton` (iOS 16 and later).
+  order wherever the menu shows, as for `MenuButton` (iOS 16 and later). An item with `closeOnSelect: false` keeps the
+  menu open and reports only `onSelect`, and new `items` change an open menu at once; both as for `MenuButton`.
 - **Android**: a held finger opens the system's popup menu, with the system's long-press haptic, below the trigger and
   lined up with its end (below the held point when the trigger's bottom is out of sight). `title` is its first row
-  and `svg` the items' icons, as for `MenuButton`; `preview` is not used. It reports the same events, and unlike iOS
+  and `svg` the items' icons, and `closeOnSelect: false` keeps the menu open, as for `MenuButton`; `preview` is not used. It reports the same events, and unlike iOS
   the app can open it: `open` set to `true` shows it below the trigger.
 - **The desktops and the web**: `items`, `title` and `onSelect` are not used. The children are the menu, drawn as
   without `items`, and each `MenuItem`'s `onSelect` reports the choice.

@@ -41,14 +41,14 @@ use std::{
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::OnceLock,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use nsh_core::{
     EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
     notifications::{
-        Notification, NotificationCommand, NotificationEvent, NotificationPermission, WaitingIcons,
-        windows_registry,
+        Notification, NotificationCommand, NotificationEvent, NotificationPermission,
+        NotificationPress, WaitingIcons, windows_registry,
     },
 };
 use windows::{
@@ -94,11 +94,15 @@ use crate::{surface::Surface, window::UiThread};
 const GROUP: &str = "nsh";
 /// The longest tag Windows takes, in UTF-16 units.
 const MAX_TAG: usize = 64;
+/// The most buttons a toast takes: Windows refuses one with more.
+const MAX_ACTIONS: usize = 5;
 /// The longest AppUserModelID the registration takes.
 const MAX_APP_ID: usize = 129;
 /// What the system passes the app it starts for a press. The release runner
 /// reads no arguments.
 const ACTIVATED_ARG: &str = "-ToastActivated";
+/// How long after a press a window the app opens for it comes to the front.
+const FRONT_LIFETIME: Duration = Duration::from_secs(30);
 /// The largest count the overlay icon has room for.
 const MAX_BADGE: u32 = 99;
 /// The scale an icon is loaded at, over a menu icon's side: 144 pixels, the
@@ -119,7 +123,10 @@ thread_local! {
     /// The surface that listens to presses, once the app does.
     static LISTENER: RefCell<Option<Weak<Surface>>> = const { RefCell::new(None) };
     /// Presses before the app listens.
-    static PRESSES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static PRESSES: RefCell<Vec<NotificationPress>> = const { RefCell::new(Vec::new()) };
+    /// When a press found no window to bring to the front: the next one to
+    /// show takes it ([`take_front`]).
+    static FRONT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// Makes the process the app `id` ([`start`]) for an [`AppView`] that owns
@@ -203,8 +210,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &NotificationCommand) {
         }
         NotificationCommand::Listen => {
             LISTENER.with(|l| *l.borrow_mut() = Some(Rc::downgrade(surface)));
-            for id in PRESSES.with(|p| std::mem::take(&mut *p.borrow_mut())) {
-                pressed(id);
+            for press in PRESSES.with(|p| std::mem::take(&mut *p.borrow_mut())) {
+                pressed(press);
             }
         }
         _ => {}
@@ -576,8 +583,8 @@ fn close_all() -> Result<()> {
         .RemoveGroupWithId(&HSTRING::from(GROUP), &HSTRING::from(app))
 }
 
-/// The toast showing `notification`. The press hands back its `launch`
-/// exactly, which holds the id in hex: an id can be anything, XML cannot.
+/// The toast showing `notification`. A press hands back its `launch`, or its
+/// button's `arguments`, exactly: [`press_arguments`].
 fn toast_xml(notification: &Notification, icon: Option<&Path>) -> String {
     let mut lines = format!("<text>{}</text>", escape(&notification.title));
     if !notification.body.is_empty() {
@@ -594,13 +601,45 @@ fn toast_xml(notification: &Notification, icon: Option<&Path>) -> String {
     } else {
         ""
     };
+    let mut actions = String::new();
+    for action in notification.actions.iter().take(MAX_ACTIONS) {
+        actions += &format!(
+            "<action content=\"{}\" arguments=\"{}\"/>",
+            escape(&action.label),
+            press_arguments(&notification.id, Some(&action.id))
+        );
+    }
+    if !actions.is_empty() {
+        actions = format!("<actions>{actions}</actions>");
+    }
     format!(
-        "<toast launch=\"{}\"><visual><binding template=\"ToastGeneric\">{lines}</binding></visual>{audio}</toast>",
-        hex(&notification.id)
+        "<toast launch=\"{}\"><visual><binding template=\"ToastGeneric\">{lines}</binding></visual>{audio}{actions}</toast>",
+        press_arguments(&notification.id, None)
     )
 }
 
-/// `text` as XML content, without what XML cannot hold.
+/// What a press of the notification `id`, or of its button `action`, hands
+/// back: the ids in hex, as an id can be anything and XML cannot, with `:`
+/// between them.
+fn press_arguments(id: &str, action: Option<&str>) -> String {
+    match action {
+        Some(action) => format!("{}:{}", hex(id), hex(action)),
+        None => hex(id),
+    }
+}
+
+/// The press [`press_arguments`] wrote, or `None` for arguments that are not
+/// NSH's.
+fn press(arguments: &str) -> Option<NotificationPress> {
+    let (id, action) = match arguments.split_once(':') {
+        Some((id, action)) => (id, Some(from_hex(action)?)),
+        None => (arguments, None),
+    };
+    let id = from_hex(id).filter(|id| !id.is_empty())?;
+    Some(NotificationPress::new(id, action))
+}
+
+/// `text` as XML content or an attribute's value, without what XML cannot hold.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -608,6 +647,7 @@ fn escape(text: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
             '\t' | '\n' | '\r' => out.push(c),
             c if c < ' ' || matches!(c, '\u{FFFE}' | '\u{FFFF}') => {}
             c => out.push(c),
@@ -701,30 +741,31 @@ impl INotificationActivationCallback_Impl for Activator_Impl {
         } else {
             unsafe { arguments.to_string() }.unwrap_or_default()
         };
-        // The toast's `launch` (`toast_xml`); a toast of no id is not NSH's.
-        if let Some(id) = from_hex(&arguments).filter(|id| !id.is_empty()) {
+        if let Some(press) = press(&arguments) {
             // Run synchronously when COM is already on the UI thread (STA) so
             // foreground activation happens before Activate returns; marshal
             // otherwise (e.g. MTA RPC worker thread).
             if self.ui.is_current() {
-                pressed(id);
+                pressed(press);
             } else {
-                self.ui.invoke(move || pressed(id));
+                self.ui.invoke(move || pressed(press));
             }
         }
         Ok(())
     }
 }
 
-/// Reports a press to the app and brings it to the front, or keeps the press
-/// until the app listens.
-fn pressed(id: String) {
+/// Reports a press to the app and brings it to the front, with its next
+/// window when none shows, or keeps the press until the app listens.
+fn pressed(press: NotificationPress) {
     let listener = LISTENER.with(|l| l.borrow().as_ref().and_then(Weak::upgrade));
     let Some(surface) = listener else {
-        PRESSES.with(|p| p.borrow_mut().push(id));
+        FRONT.set(Some(Instant::now()));
+        PRESSES.with(|p| p.borrow_mut().push(press));
         return;
     };
     if let Some(window) = crate::app_window::activation_target(&surface, root(&surface)) {
+        FRONT.set(None);
         // SAFETY: plain calls on the chosen window.
         unsafe {
             if IsIconic(window).as_bool() {
@@ -737,12 +778,20 @@ fn pressed(id: String) {
             }
         }
         crate::window::set_foreground(window);
+    } else {
+        FRONT.set(Some(Instant::now()));
     }
-    surface.event(
-        ROOT_ID,
-        EventKind::Notification,
-        EventPayload::Map(vec![(NotificationEvent::PRESSED, PayloadValue::Str(id))]),
-    );
+    surface.event(ROOT_ID, EventKind::Notification, press.into_payload());
+}
+
+/// Whether the window showing at `now` comes to the front for a press, once.
+/// A press that started the app comes before its first window shows, and a
+/// process the system started for one does not get the foreground by showing
+/// a window.
+pub(crate) fn take_front(now: Instant) -> bool {
+    FRONT
+        .take()
+        .is_some_and(|pressed| now.saturating_duration_since(pressed) <= FRONT_LIFETIME)
 }
 
 fn answer_permission(surface: &Surface, id: u32, permission: NotificationPermission) {
@@ -937,6 +986,32 @@ mod tests {
     }
 
     #[test]
+    fn the_toast_has_a_button_for_each_action_up_to_the_systems_limit() {
+        let xml = toast_xml(
+            &Notification::new("a", "T", "")
+                .action("reply", "Say \"hi\"")
+                .action("mute", "Mute"),
+            None,
+        );
+        assert!(
+            xml.ends_with(
+                "</visual><actions>\
+                 <action content=\"Say &quot;hi&quot;\" arguments=\"61:7265706c79\"/>\
+                 <action content=\"Mute\" arguments=\"61:6d757465\"/></actions></toast>"
+            ),
+            "{xml}"
+        );
+        let many = (0..7).fold(Notification::new("a", "T", ""), |n, i| {
+            n.action(i.to_string(), "Label")
+        });
+        assert_eq!(
+            toast_xml(&many, None).matches("<action ").count(),
+            MAX_ACTIONS
+        );
+        assert!(!toast_xml(&Notification::new("a", "T", ""), None).contains("<actions>"));
+    }
+
+    #[test]
     fn a_silent_toast_plays_no_sound() {
         let xml = toast_xml(&Notification::new("a", "T", "").silent(true), None);
         assert!(
@@ -993,8 +1068,9 @@ mod tests {
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.unwrap();
         let _apartment = Apartment;
         for silent in [false, true] {
-            let notification =
-                Notification::new("chat:\"42\"\n", "<T> & \u{1}", "B\n").silent(silent);
+            let notification = Notification::new("chat:\"42\"\n", "<T> & \u{1}", "B\n")
+                .silent(silent)
+                .action("a\"b", "\"Reply\" & <more>\n");
             let document = XmlDocument::new().unwrap();
             document
                 .LoadXml(&HSTRING::from(toast_xml(
@@ -1009,11 +1085,38 @@ mod tests {
     #[test]
     fn a_press_gets_any_id_back() {
         for id in ["chat:42", "a\"<&>\n", "通知"] {
-            assert_eq!(from_hex(&hex(id)).as_deref(), Some(id));
+            for action in [None, Some("reply"), Some("a:b"), Some("回复")] {
+                assert_eq!(
+                    press(&press_arguments(id, action)),
+                    Some(NotificationPress::new(id, action.map(str::to_owned)))
+                );
+            }
+        }
+        for other in ["", ":", ":61", "61:zz", "61:61:61", "action=reply"] {
+            assert_eq!(press(other), None, "{other}");
         }
         assert_eq!(from_hex("abc"), None);
         assert_eq!(from_hex("zz"), None);
         assert_eq!(from_hex("ff"), None);
+    }
+
+    #[test]
+    fn a_press_without_a_window_brings_the_next_one_to_the_front_once() {
+        let now = Instant::now;
+        assert!(!take_front(now()));
+        // Before the app listens, as when the press started it.
+        LISTENER.with(|l| *l.borrow_mut() = None);
+        pressed(NotificationPress::new("a", None));
+        assert!(take_front(now()));
+        let surface = Surface::new(nsh_engine::Environment::default());
+        LISTENER.with(|l| *l.borrow_mut() = Some(Rc::downgrade(&surface)));
+        pressed(NotificationPress::new("a", None));
+        assert!(take_front(now()));
+        assert!(!take_front(now()));
+        // The app opened nothing for it: a later window is not its.
+        pressed(NotificationPress::new("a", None));
+        assert!(!take_front(now() + FRONT_LIFETIME * 2));
+        assert!(!take_front(now()));
     }
 
     #[test]
@@ -1100,7 +1203,7 @@ mod tests {
         unsafe { inline.Activate(PCWSTR::null(), &inline_arg, &[]) }.unwrap();
         assert_eq!(
             PRESSES.with(|p| std::mem::take(&mut *p.borrow_mut())),
-            vec!["inline-press".to_owned()]
+            vec![NotificationPress::new("inline-press", None)]
         );
 
         // Calling Activate from another thread posts to the UI thread's
@@ -1108,7 +1211,7 @@ mod tests {
         std::thread::spawn(move || {
             assert!(!ui.is_current());
             let off_thread: INotificationActivationCallback = Activator { ui }.into();
-            let arg = HSTRING::from(hex("cross-thread-press"));
+            let arg = HSTRING::from(press_arguments("cross-thread-press", Some("reply")));
             // SAFETY: valid null-terminated string and empty user-input slice.
             unsafe { off_thread.Activate(PCWSTR::null(), &arg, &[]) }.unwrap();
         })
@@ -1128,7 +1231,10 @@ mod tests {
         }
         assert_eq!(
             PRESSES.with(|p| std::mem::take(&mut *p.borrow_mut())),
-            vec!["cross-thread-press".to_owned()]
+            vec![NotificationPress::new(
+                "cross-thread-press",
+                Some("reply".into())
+            )]
         );
     }
 }
