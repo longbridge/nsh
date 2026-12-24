@@ -48,6 +48,8 @@ use std::{
 
 use anyhow::{Context as _, bail};
 
+use crate::ui;
+
 /// The Rust target of the iOS simulator on this machine: the simulator runs
 /// the processor of the Mac, so an Intel Mac's is x86_64. Which CLI runs here
 /// decides, as a distribution is installed for the machine's own processor.
@@ -327,32 +329,43 @@ fn android_existing(dir: PathBuf, dev: bool) -> anyhow::Result<PathBuf> {
     if dir.join("classes.dex").exists() {
         return Ok(dir);
     }
-    let build = format!("cargo xtask android{}", if dev { " --dev" } else { "" });
+    require_runtimes()?;
     bail!(
-        "the Android runtime is not at {}{}",
+        "the Android runtime is not at {}\nin a nsh checkout, build it with: cargo xtask android{}",
         dir.display(),
-        get_runtime(Some(&build))
+        if dev { " --dev" } else { "" }
     )
 }
 
-/// How to get a runtime that is missing, a line of its own: `build` makes
-/// it in a checkout. The CLI `cargo install nsh-cli` puts in Cargo's `bin`
-/// has no runtime beside it at all, as a release does (nsh#7757).
-fn get_runtime(build: Option<&str>) -> String {
+/// Fails when this CLI has no runtimes at all, with how to get them: `cargo
+/// install nsh-cli` puts it alone in Cargo's `bin`, where a release has a
+/// `runtime` directory beside its `bin` (nsh#7757).
+fn require_runtimes() -> anyhow::Result<()> {
     let alone = env::var_os("NSH_RUNTIME").is_none()
         && cli_build().is_none()
         && cli_exe().is_ok_and(|exe| {
             exe.parent()
                 .is_some_and(|bin| !cargo_profile_dir(bin) && !bin.join("../runtime").is_dir())
         });
-    if alone {
-        return "\nthis nsh has no runtimes beside it, as after `cargo install nsh-cli`; \
-                install a release, which has them: https://nsh.dev/docs/installation"
-            .to_owned();
+    if !alone {
+        return Ok(());
     }
-    build.map_or_else(String::new, |build| {
-        format!("\nin a nsh checkout, build it with: {build}")
-    })
+    let install = if cfg!(windows) {
+        "irm https://nsh.dev/install.ps1 | iex"
+    } else {
+        "curl -fsSL https://nsh.dev/install.sh | sh"
+    };
+    // Uninstalled first: Cargo's `bin` often comes before the release's
+    // directory on the PATH.
+    Err(ui::failure(
+        "nsh has no runtimes: `cargo install nsh-cli` builds the command only",
+        format!(
+            "\nInstall a release instead:\n\n  {}\n  {}\n\nOther ways to install: {}",
+            ui::cyan("cargo uninstall nsh-cli"),
+            ui::cyan(install),
+            ui::link("https://nsh.dev/docs/installation"),
+        ),
+    ))
 }
 
 /// The web runtime: the engine (`nsh.wasm`) and the DOM runtime that
@@ -549,10 +562,10 @@ pub(crate) fn web(kind: WebKind, build: bool) -> anyhow::Result<Option<WebRuntim
     }
     let Some(CheckoutBuild { root, bin }) = cli_build() else {
         if build {
+            require_runtimes()?;
             bail!(
-                "the web runtime is not at {}{}",
-                bin.join("../runtime/web").display(),
-                get_runtime(None)
+                "the web runtime is not at {}",
+                bin.join("../runtime/web").display()
             );
         }
         return Ok(None);
@@ -1173,11 +1186,11 @@ fn existing(
     let target = triple
         .map(|triple| format!(" --target {triple}"))
         .unwrap_or_default();
+    require_runtimes()?;
     bail!(
-        "{name} for {} not found at {}{}",
+        "{name} for {} not found at {}\nin a nsh checkout, build it with: cargo build -p {name}{target}",
         platform.dir(),
         path.display(),
-        get_runtime(Some(&format!("cargo build -p {name}{target}"))),
     )
 }
 

@@ -2941,10 +2941,12 @@ fn package_android(
     let runtime = match runtime::android(false, options.development, &abis) {
         Err(e) if own_runner => {
             crate::rust_app::clear_current();
+            // Said once there is a prebuilt one: without it, its error is all.
+            let prebuilt = runtime::android(false, options.development, &abis)?;
             ui::warn(format!(
                 "the app's own library did not build, so it has the prebuilt one, with every native feature: {e:#}"
             ));
-            runtime::android(false, options.development, &abis)?
+            prebuilt
         }
         runtime => runtime?,
     };

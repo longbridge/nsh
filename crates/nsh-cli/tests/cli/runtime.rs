@@ -511,20 +511,33 @@ fn a_cli_without_runtimes_says_to_install_a_release() {
     .unwrap();
     let nsh = bin.join("nsh");
     fs::hard_link(env!("CARGO_BIN_EXE_nsh"), &nsh).unwrap();
+    // An Android SDK as far as the package looks at it before the runtime.
+    let sdk = directory.0.join("sdk");
+    fs::create_dir_all(sdk.join("build-tools/35.0.1")).unwrap();
     for target in ["web", "android"] {
         let output = Command::new(&nsh)
             .args(["package", "App.tsx", "--target", target])
             .current_dir(&directory.0)
+            .env("ANDROID_HOME", &sdk)
             .env_remove("NSH_RUNTIME")
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{target}: {stderr}");
         assert!(
-            stderr.contains("https://nsh.dev/docs/installation"),
+            stderr.ends_with(
+                "error nsh has no runtimes: `cargo install nsh-cli` builds the command only\n\
+                 \n\
+                 Install a release instead:\n\
+                 \n\
+                 \x20 cargo uninstall nsh-cli\n\
+                 \x20 curl -fsSL https://nsh.dev/install.sh | sh\n\
+                 \n\
+                 Other ways to install: https://nsh.dev/docs/installation\n"
+            ),
             "{target}: {stderr}"
         );
-        assert!(!stderr.contains("in a nsh checkout"), "{target}: {stderr}");
+        assert!(!stderr.contains("warn"), "{target}: {stderr}");
     }
     // A release has runtimes, but not every desktop's.
     fs::create_dir(directory.0.join("runtime")).unwrap();
