@@ -291,8 +291,9 @@ source and takes the rest (`source.json`) when the reader comes to it. It covers
 running effect with its still until that has drawn and the pictures in sight have come, five
 seconds at the most (`initStage`; pictures drawn inside a `Canvas` are not waited for); in a browser without
 WebGL 2 the still stays, with a line that says so. On touch, the wall's loops load once the
-page has, for the tile in view, and not when the visitor saves data; the player loads at the
-touch on a tile there, and with a mouse as soon as the wall is idle. The Playground's list
+page has, for the tile in view, and not when the visitor saves data; the player loads after
+the first touch on the wall there, a scroll too, and with a mouse as soon as the wall is idle; in a
+worker (`loadPlayer`), so that it is never in the way of a scroll. The Playground's list
 leaves the effects out; `#demo=fx-<id>` opens one, from `/effects/<id>/source.txt`, on the effects' player.
 `src/lib/mosaic.ts` places the tiles when the page is built.
 

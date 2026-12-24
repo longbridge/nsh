@@ -40,19 +40,16 @@ export function stop(tile: HTMLElement) {
 
 export const saveData = () => (navigator as { connection?: { saveData?: boolean } }).connection?.saveData === true;
 const asked = new Set<string>();
-/** What has come of them. */
-const here = new Set<string>();
 
 /** Loads `address` into the browser's cache, once, for the page that will ask for it. */
-async function early(file: string, signal?: AbortSignal) {
+async function early(file: string) {
   const address = await inBuild(file);
   if (asked.has(address)) return;
   asked.add(address);
   try {
-    const answer = await fetch(address, { priority: signal ? 'auto' : 'low', signal } as RequestInit);
-    // Read to its end, or the cache does not keep it; kept nowhere, as the runtime is large.
+    const answer = await fetch(address, { priority: 'low' } as RequestInit);
+    // Read to its end, or the cache does not keep it.
     await answer.body?.pipeTo(new WritableStream());
-    if (answer.ok) here.add(file);
   } catch {
     asked.delete(address);
   }
@@ -96,7 +93,7 @@ export function shapeIn(width: number, height: number, stills: Opens['stills'], 
 
 /** Loads what a link's page opens with as the reader reaches for it (`opensWith`). */
 export function openEarly(opens: Opens) {
-  for (const file of opens.files) void early(file);
+  opens.files.forEach(early);
   loadStill(opens);
 }
 
@@ -161,39 +158,68 @@ function nearest() {
 
 /** The runtime's files, as the wall names them. */
 let player: string[] = [];
+let arrived = false;
 /** Whether an effect that is opened now starts at once: its runtime is in the browser's cache. */
-export const runtimeHere = () => player.length > 0 && player.every((file) => here.has(file));
+export const runtimeHere = () => arrived;
+
+/** Reads each file to its end, or the cache does not keep it, and says whether all came. */
+const LOADER = `onmessage = async ({ data: { files, priority } }) => {
+  const read = async (file) => {
+    const answer = await fetch(file, { priority });
+    const reader = answer.body.getReader();
+    while (!(await reader.read()).done);
+    return answer.ok;
+  };
+  const all = await Promise.all(files.map(read)).catch(() => [false]);
+  postMessage(all.every(Boolean));
+}`;
 
 /**
- * Loads the runtime at the touch on a tile. A touch that turns out to scroll
- * the page stops it again: the wall is nearly all tiles.
+ * Loads the runtime into the browser's cache, once. In a worker: on the page's
+ * own thread the end of a file of 20 MB is in the way of a scroll.
  */
-export function touchRuntime(tile: HTMLElement) {
-  const scrolls = new AbortController();
-  const over = new AbortController();
-  tile.addEventListener('pointercancel', () => (scrolls.abort(), over.abort()), { signal: over.signal });
-  tile.addEventListener('click', () => over.abort(), { signal: over.signal });
-  for (const file of player) void early(file, scrolls.signal);
+export async function loadPlayer(priority: 'low' | 'auto' = 'auto') {
+  const files = await Promise.all(player.map(inBuild));
+  const key = files.join();
+  if (files.length === 0 || asked.has(key)) return;
+  asked.add(key);
+  const code = URL.createObjectURL(new Blob([LOADER], { type: 'text/javascript' }));
+  const worker = new Worker(code);
+  const over = (all: boolean) => {
+    arrived = all;
+    if (!all) asked.delete(key);
+    worker.terminate();
+    URL.revokeObjectURL(code);
+  };
+  worker.onmessage = ({ data }) => over(data as boolean);
+  worker.onerror = () => over(false);
+  worker.postMessage({ files: files.map((file) => new URL(file, location.href).href), priority });
 }
+
+/** From the first touch on the wall to the runtime: a scroll has begun by then. */
+const AFTER_TOUCH = 300;
 
 /**
  * Loads what an effect's page waits for: once the wall is there and the browser
  * idle, the picture each stage opens with, and with a mouse the runtime, the
- * most of it; on an effect's own page the runtime at once. By touch many read
- * the wall on a phone and open nothing: there it waits for one (`touchRuntime`).
+ * most of it; on an effect's own page the runtime at once. By touch it waits
+ * for the first one, a scroll too: who looks at the first screen of the wall
+ * alone does not pay for it.
  */
 export function loadRuntime(root: HTMLElement) {
   const { runtime } = root.dataset;
-  if (!runtime || saveData()) return;
+  if (!runtime) return;
   player = JSON.parse(runtime) as string[];
+  if (saveData()) return;
+  if (root.matches('.effect')) return void loadPlayer('low');
   const load = () => {
-    if (!root.matches('.effect')) for (const link of root.querySelectorAll<HTMLElement>('[data-opens]')) loadStill(JSON.parse(link.dataset.opens!) as Opens);
-    if (root.matches('.effect') || !touch.matches) player.forEach((file) => void early(file));
+    for (const link of root.querySelectorAll<HTMLElement>('[data-opens]')) loadStill(JSON.parse(link.dataset.opens!) as Opens);
+    if (!touch.matches) void loadPlayer('low');
   };
   const ahead = () => (globalThis.requestIdleCallback ?? setTimeout)(load);
-  if (root.matches('.effect')) load();
-  else if (document.readyState === 'complete') ahead();
+  if (document.readyState === 'complete') ahead();
   else addEventListener('load', ahead);
+  root.addEventListener('touchstart', () => void setTimeout(() => loadPlayer(), AFTER_TOUCH), { once: true, passive: true });
 }
 
 /**
@@ -240,8 +266,8 @@ const LONGEST_WAIT = 5000;
 const SETTLE_FRAMES = 10;
 /** A player that still says "Loading…" this long after its page came is shown saying so: half a minute is not much on a slow line. */
 const LONGEST_LOAD = 180_000;
-/** The line that a demo loads comes this long after its picture stands, about a second after the press; none on a fast line. */
-const SIGN_AFTER = 700;
+/** The line that a demo loads comes this long after its picture stands, a good second after the press: one that is ready by then shows none. */
+const SIGN_AFTER = 950;
 
 /** Says that a stage waits, seen and spoken, if it still does in a moment. */
 export function waits(stage: HTMLElement) {

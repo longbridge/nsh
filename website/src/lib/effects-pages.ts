@@ -5,7 +5,7 @@
 // that stays, and the way back starts as fast. The addresses are real: each is a
 // page of its own when it is loaded, opened in a tab or without scripts.
 import { addCopyButton } from './code-copy';
-import { askAgain, beforeLoops, inBuild, initSource, initStage, initTiles, loadRuntime, openEarly, runtimeHere, saveData, schedule, shapeIn, stop, touchRuntime, waits, waitsNoMore } from './effects-client';
+import { askAgain, beforeLoops, inBuild, initSource, initStage, initTiles, loadPlayer, loadRuntime, openEarly, runtimeHere, saveData, schedule, shapeIn, stop, waits, waitsNoMore } from './effects-client';
 import type { Opens } from './effects';
 
 /** How long the picture moves, and how long everything else fades, in milliseconds. */
@@ -167,10 +167,9 @@ function know(root: ParentNode) {
     const path = pathOf(link.href);
     const what = JSON.parse(link.dataset.opens!) as Opens;
     opens.set(path, what);
-    const reach = (event: Event) => {
+    const reach = () => {
       if (saveData()) return;
       openEarly(what);
-      if (event.type === 'touchstart') touchRuntime(link);
       Promise.resolve(pageAt(path)).catch(() => {});
     };
     for (const event of ['pointerenter', 'touchstart', 'focus']) link.addEventListener(event, reach, { passive: true });
@@ -625,7 +624,7 @@ async function go(path: string, back: boolean) {
     if (id) {
       // On its way while the picture moves, for the demo to start right after.
       askAgain();
-      void inBuild(what!.files[0]);
+      void loadPlayer();
       next = layOut(path, what!);
       if (page && !(page instanceof Promise)) fill(next, page);
       // Its tiles below the stage, for the way back into one of them.
