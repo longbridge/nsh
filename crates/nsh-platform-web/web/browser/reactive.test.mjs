@@ -847,6 +847,7 @@ test("virtualized lists make no new cell for a row past the end after data shrin
       prop() {}, append() {}, insert() {},
     },
     listen() {},
+    takesElement: () => false,
   };
   const reactive = {
     getOwner: () => null,
@@ -910,6 +911,7 @@ test("a keyed row a filter leaves at another index lives in one cell", () => {
       prop() {}, append() {}, insert() {},
     },
     listen() {},
+    takesElement: () => false,
   };
   const reactive = {
     getOwner: () => null,
@@ -1094,6 +1096,7 @@ test("a list diffs rebuilt rows by keyExtractor keys and treats key errors as ch
         insert() {},
       },
       listen() {},
+      takesElement: () => false,
     };
     const lists = createLists(() => {}, values, reactive, dom, () => true, () => {});
     const data = reactive.signal(["a", "b", "c"].map(id => ({ id })));
@@ -1898,6 +1901,58 @@ test("a lazy component's children follow what their expression reads while shown
   close();
 });
 
+// `user.set(null)` closes `<Sheet open={user() !== null}>{card(user()!)}</Sheet>`:
+// its child is not read again on its way out, only when it opens again.
+test("a lazy component's children stay as they are while it closes", { skip: !path }, async () => {
+  const { api, values, components, close } = await fixture();
+  const spec = { name: "Fixture", id: 0, props: [{ name: "children", kind: "children" }], events: ["openChange"], methods: [], hostProps: [], lazy: true };
+  const Component = components.make(spec, () => {});
+  const mount = make => {
+    const result = { made: [], cleaned: [], user: undefined };
+    api.root(dispose => {
+      result.dispose = dispose;
+      result.user = api.signal({ name: "Ann" });
+      const children = () => {
+        const { name } = result.user();
+        result.made.push(name);
+        api.cleanup(() => result.cleaned.push(name));
+        return name;
+      };
+      result.id = values.nodeIds.get(Component(make(result, children)));
+    });
+    components.children(result.id, true);
+    return result;
+  };
+
+  const controlled = mount(({ user }, children) => ({ get open() { return user() !== null; }, get children() { return children(); } }));
+  controlled.user.set(null);
+  assert.deepEqual([controlled.made, controlled.cleaned], [["Ann"], []]);
+  controlled.user.set({ name: "Bob" });
+  assert.deepEqual([controlled.made, controlled.cleaned], [["Ann", "Bob"], ["Ann"]]);
+  controlled.user.set(null);
+  components.children(controlled.id, false);
+  assert.deepEqual([controlled.made, controlled.cleaned], [["Ann", "Bob"], ["Ann", "Bob"]]);
+  controlled.dispose();
+
+  // Closed by its trigger: the app clears the user as it hears of it.
+  const own = mount(({ user }, children) => ({ onOpenChange({ open }) { user.set(open ? { name: "Cid" } : null); }, get children() { return children(); } }));
+  components.component(own.id, "openChange", { open: false });
+  assert.deepEqual([own.made, own.cleaned], [["Ann"], []]);
+  components.component(own.id, "openChange", { open: true });
+  assert.deepEqual([own.made, own.cleaned], [["Ann", "Cid"], ["Ann"]]);
+  own.dispose();
+  assert.deepEqual(own.cleaned, ["Ann", "Cid"]);
+
+  // Nothing its children read changed: they are kept as it opens again.
+  let shown;
+  const kept = mount((_, children) => { shown = api.signal(true); return { get open() { return shown(); }, get children() { return children(); } }; });
+  shown.set(false);
+  shown.set(true);
+  assert.deepEqual([kept.made, kept.cleaned], [["Ann"], []]);
+  kept.dispose();
+  close();
+});
+
 test("Rust renderer getters retain their error boundary owner", { skip: !path }, async () => {
   const { api, values, components, close } = await fixture();
   const Component = components.make({ name: "Fixture", id: 0, props: [], events: [], methods: [], hostProps: [] }, () => {});
@@ -2024,6 +2079,39 @@ test("merged props answer `in` from their sources, getters included", { skip: !p
   assert.ok("style" in props);
   assert.ok(!("missing" in props));
   assert.equal(props.children, "label");
+  close();
+});
+
+test("an element prop is built again only for what it reads, and goes with its view", { skip: !path }, async () => {
+  const { api, dom, components, values, invoke, live, close } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
+  const makers = {
+    component: components.make({ name: "Fixture", id: 0, props: [], events: [], methods: [], hostProps: ["testID", "tooltip"] }, () => {}),
+    spread: props => dom.rt.spread(dom.rt.element("view"), props),
+    list: props => lists.render(Object.defineProperties({ each: [], children: () => null }, Object.getOwnPropertyDescriptors(props))),
+  };
+  // `tooltip={<Tooltip />}` is a getter that builds the element; a function
+  // (`tooltip={() => <Tooltip />}`) is a plain value, which gives it.
+  for (const name of Object.keys(makers)) for (const kind of ["get", "value"]) {
+    const label = api.signal("a"), tip = api.signal("Save");
+    let built = 0, gone = 0, dispose;
+    const build = () => {
+      if (!tip()) return undefined;
+      built++;
+      api.cleanup(() => { gone++; });
+      return dom.rt.element("view");
+    };
+    const props = Object.defineProperty({ get testID() { return label(); } }, "tooltip", { enumerable: true, [kind]: build });
+    api.root(stop => { dispose = stop; makers[name](props); });
+    const seen = [[built, gone]];
+    for (const change of [
+      () => label.set("b"), () => label.set("c"),
+      // Followed as before the other prop changed: replaced, gone, back.
+      () => tip.set("Save all"), () => tip.set(""), () => tip.set("Save"),
+      dispose, () => { tip.set("Save all"); label.set("d"); },
+    ]) { change(); seen.push([built, gone]); }
+    assert.deepEqual(seen, [[1, 0], [1, 0], [1, 0], [2, 1], [2, 2], [3, 2], [3, 3], [3, 3]], `${name}, ${kind}`);
+  }
   close();
 });
 

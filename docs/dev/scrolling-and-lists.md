@@ -110,7 +110,10 @@
   zoom scale (AppKit shows it as the container layer's scale, and hit tests and converts the zoomed children), committed
   on every move; the offset is UIKit's zoomed `contentOffset`, along both axes; trackpad pinches and Control + wheel zoom
   the innermost zoomable view around the pointer (`scroll.rs`'s `pinch`), wheels and trackpads scroll it both ways, and
-  texts and canvases are drawn again at the zoomed resolution when a zoom ends. GPUI: the zoom is `nsh_core::scroll`'s
+  texts and canvases are drawn again at the zoomed resolution when a zoom ends, and the still images in
+  sight that need no download are decoded again at their zoomed size, then and when a pan ends (`image::sharpen_in`); a
+  zoom raises none past about 64 MiB of pixels.
+  GPUI: the zoom is `nsh_core::scroll`'s
   (`ScrollState::zoom`, offsets along both axes, `pinch`, `zoomTo`), on for the backends that set
   `ScrollState::can_zoom` (GPUI, Windows and Linux); the children are drawn scaled by the zoom (`ViewState::child_matrix`,
   which hit tests follow), glyphs at the zoomed size every frame. Windows draws, hit tests and exposes to UI Automation
@@ -141,7 +144,7 @@
   `viewabilityConfig` (`itemVisibleThreshold` / `viewAreaCoverageThreshold` / `minimumViewTime`), `keyExtractor`,
   `refreshing` / `onRefresh`, `refreshIndicator`, `pullValue`, `scrollValue`. Every other prop (`testID`, accessibility, `class`, `onLayout`, touch
   props, ...) goes to the scroll view as on a `<Scroll>` (`list.rs` `OWN`: the names are read once, when the list is
-  made; their values follow their getters). Positions, columns, sticky travel and viewability are all computed in the core; sticky cells
+  made; their values follow their getters, in one effect but for an element, a `tooltip`'s: `docs/dev/elements.md`). Positions, columns, sticky travel and viewability are all computed in the core; sticky cells
   are pinned natively on every scroll (`MountItem::StickyCells`: a pinned cell anchors the two-dimensional content
 origin, while an ordinary one translates by `clamp(offset + value - start, 0, end - start)` along the scroll axis,
 `value` the cell's animated offset or 0);
@@ -200,6 +203,8 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   belong to an inverted list whose content length changed (shifting inverted coordinates relative to mounted frames),
   or the items changed, and shows them as it places them; the few untouched cells the window leaves behind while
   scrolling stay shown (skipped by screen readers via `Core::set_left_behind`).
+  Those in the render window, and those past the end of content that got shorter, also move out of the way: even a
+  hidden view keeps a browser's scroll range as long as it reaches, and the list would stay scrolled past its rows.
   If a spare cell still shows a previously measured row, the list measures it with the bound rows before
   anchoring, resolving scroll commands and choosing the window.
   A row coming back into the window takes back the spare cell that still shows it (the window shrank and grew back

@@ -321,10 +321,21 @@ impl Runtime {
             }
             105 => {
                 let func = args.index(0)?;
-                let (owner, result) = r::with_root(h, || {
+                let run = || {
                     let handle = self.handle(self.owner())?;
                     func.call1(&handle)
-                });
+                };
+                // Tracked: what `func` reads is the running computation's
+                // to follow (nsh-js's `with_tracked_root`).
+                let (owner, result) = if args.index(1)?.truthy() {
+                    let owner = unsafe { h.graph() }.root();
+                    let previous = unsafe { h.graph() }.enter_owner(owner);
+                    let result = run();
+                    unsafe { h.graph() }.leave_owner(previous);
+                    (owner, result)
+                } else {
+                    r::with_root(h, run)
+                };
                 if result.is_err() {
                     r::dispose_owner(h, owner);
                 }

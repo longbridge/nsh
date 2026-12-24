@@ -102,7 +102,9 @@ export function createReactive(invoke, live, values) {
   // what `fn` itself reads it reads for all of them (`shared_reads` in
   // `nsh-core/src/reactive.rs`).
   const sharedReads = fn => call(115, fn);
-  const root = fn => call(105, handle => fn(() => { if (handle && live()) call(106, handle); }));
+  // `tracked`: the computation running it follows what `fn` reads, and what
+  // `fn` makes outlives its next run.
+  const root = (fn, tracked = false) => call(105, handle => fn(() => { if (handle && live()) call(106, handle); }), tracked);
   const getOwner = () => call(110);
   const runWithOwner = (owner, fn) => call(111, owner, fn);
   // Calls a listener as QuickJS calls it: under no owner and with no
