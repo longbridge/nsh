@@ -332,7 +332,8 @@ export function Cells(props: { columns: number; cells: { label: string; value: (
   );
 }
 
-/** Whether the account's amounts are hidden, as in a shared room; percentages stay. */
+/** Whether the account's amounts are hidden, as in a shared room: its dollars
+ * and its share counts, which give the dollars away. Percentages stay. */
 export const amountsHidden = signal(false);
 const MASK = "••••";
 
@@ -340,6 +341,8 @@ const MASK = "••••";
 export const usd = (value: number, decimals = 2) => (amountsHidden() ? MASK : `${value < 0 ? "-" : ""}$${grouped(Math.abs(value), decimals)}`);
 /** `+$1,234.56`: an explicit sign. */
 export const usdSigned = (value: number, decimals = 2) => (amountsHidden() ? MASK : `${value < 0 ? "-" : "+"}$${grouped(Math.abs(value), decimals)}`);
+/** A count of the account's shares, `1,200`. */
+export const sharesOf = (count: number) => (amountsHidden() ? MASK : grouped(count, 0));
 /** `$354.4K`. */
 export const usdShort = (value: number) => (amountsHidden() ? MASK : `$${(value / 1000).toFixed(1)}K`);
 

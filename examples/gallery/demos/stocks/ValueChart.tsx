@@ -3,7 +3,7 @@ import { plotTooltip } from "../../../nsh-gallery-ui/look/plot";
 import { colors } from "../../ui";
 import type { Order, Point, Range } from "./account";
 import { dateOf, price, signed, time, toneOf } from "./market";
-import { alpha, amountsHidden, grid, scrub, usd, usdSigned } from "./parts";
+import { alpha, amountsHidden, grid, scrub, sharesOf, usd, usdSigned } from "./parts";
 
 const pad = { left: 0, right: 58, top: 14 };
 /** Under the plot: the orders' badges, the change per step, the dates. */
@@ -79,6 +79,11 @@ export function ValueChart(props: { points: () => Point[]; range: Range; height:
   });
 
   const cursor = signal<number | null>(null);
+  /** The readout's left edge: on the side with more room, and inside the chart. */
+  const tipX = () => {
+    const x = X(at());
+    return Math.max(0, Math.min(width() - TIP, x > plotW() / 2 ? x - TIP - 12 : x + 12));
+  };
   const cx0 = createAnimatedValue(0);
   const cy0 = createAnimatedValue(0);
   const at = () => Math.min(cursor() ?? 0, points().length - 1);
@@ -224,7 +229,7 @@ export function ValueChart(props: { points: () => Point[]; range: Range; height:
         <View style={{ pointerEvents: "none", position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}>
           <View style={{ position: "absolute", top: pad.top, bottom: DATES, left: 0, width: 1, backgroundColor: alpha(colors.text, 0.22), translate: [cx0, 0] }} />
           <View style={{ position: "absolute", top: -5, left: -5, width: 11, height: 11, borderRadius: 5.5, borderWidth: 2, borderColor: colors.surface, backgroundColor: colors.text, translate: [cx0, cy0] }} />
-          <View style={{ position: "absolute", top: pad.top, left: X(at()) > plotW() / 2 ? X(at()) - TIP - 12 : X(at()) + 12, width: TIP, ...plotTooltip(), gap: 3 }}>
+          <View style={{ position: "absolute", top: pad.top, left: tipX(), width: TIP, ...plotTooltip(), gap: 3 }}>
             <Text style={{ fontSize: 11, fontWeight: "600", color: colors.muted, fontVariant: ["tabular-nums"] }}>{when(at())}</Text>
             <Text style={{ fontSize: 15, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>{usd(points()[at()].value)}</Text>
             <If when={at() > 0}>
@@ -235,7 +240,7 @@ export function ValueChart(props: { points: () => Point[]; range: Range; height:
             <Each of={points()[at()].orders}>
               {(o) => (
                 <Text style={{ numberOfLines: 1, fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>
-                  {o().side === "buy" ? "Bought" : "Sold"} {o().shares} {o().stock.code} at {price(o().fill, o().stock)}
+                  {o().side === "buy" ? "Bought" : "Sold"} {sharesOf(o().shares)} {o().stock.code} at {price(o().fill, o().stock)}
                 </Text>
               )}
             </Each>

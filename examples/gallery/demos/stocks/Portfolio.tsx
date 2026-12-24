@@ -4,7 +4,7 @@ import { Icon, LucideIcon } from "../../icons";
 import { alpha, Badge, Button, colors, focusRing, header, hovered, PageHeader, Press, radius, Segmented, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, ToolButton } from "../../ui";
 import type { Account, Order, Position, Range } from "./account";
 import { dateOf, grouped, type Market, percent, price, type Stock, sectorColor, sectors, signed, time, toneOf } from "./market";
-import { amountsHidden, Block, Cells, Delta, LiveDot, Mark, SpringBar, usd, usdShort, usdSigned } from "./parts";
+import { amountsHidden, Block, Cells, Delta, LiveDot, Mark, sharesOf, SpringBar, usd, usdShort, usdSigned } from "./parts";
 import { Sparkline } from "./Sparkline";
 import { ValueChart } from "./ValueChart";
 
@@ -19,13 +19,13 @@ interface Props {
 const ranges: { value: Range; label: string }[] = (["1D", "1W", "1M", "3M", "6M"] as const).map((r) => ({ value: r, label: r }));
 const spans: Record<Range, string> = { "1D": "today", "1W": "past week", "1M": "past month", "3M": "past 3 months", "6M": "past 6 months" };
 
-/** A position's worth, its gain and its move today, at the last prices. */
+/** A position's worth, its gain and its price's move today, at the last prices. */
 function figures(account: Account, p: Position) {
   const last = account.last(p.stock);
   const q = untracked(() => p.stock.quote());
   const value = p.shares * last;
   const paid = p.shares * p.cost;
-  return { last, value, gain: value - paid, gainShare: ((value - paid) / paid) * 100, today: p.shares * (last - q.prevClose), todayShare: percent(q) };
+  return { last, value, gain: value - paid, gainShare: ((value - paid) / paid) * 100, todayShare: percent(q) };
 }
 
 /** What a part of the account is worth: a sector, a holding, the cash. */
@@ -72,7 +72,7 @@ const calmSlices = (props: { market: Market; account: Account }, by: () => "sect
 function SliceBar(props: { slices: Slice[]; height: number; over?: number | null }) {
   return (
     <View style={{ flexDirection: "row", gap: 2, height: props.height }}>
-      <Each of={props.slices}>
+      <Each of={props.slices} key="index">
         {(s, i) => (
           <View
             style={{
@@ -91,6 +91,8 @@ function SliceBar(props: { slices: Slice[]; height: number; over?: number | null
     </View>
   );
 }
+
+const holding = (n: number) => (n ? `${n} ${n === 1 ? "position" : "positions"} and cash` : "All in cash");
 
 /** The account in the watchlist's column: what it is worth and what it is
  * made of. It opens the portfolio. */
@@ -129,7 +131,7 @@ export function AccountCard(props: { market: Market; account: Account; active: b
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
         <View style={{ flex: 1, gap: 2 }}>
           <Text style={{ fontSize: 14, fontWeight: "600", color: colors.text }}>Portfolio</Text>
-          <Text style={{ numberOfLines: 1, fontSize: 12, color: colors.muted }}>{props.account.positions().length} positions and cash</Text>
+          <Text style={{ numberOfLines: 1, fontSize: 12, color: colors.muted }}>{holding(props.account.positions().length)}</Text>
         </View>
         <View style={{ alignItems: "flex-end", gap: 2 }}>
           <Text style={{ fontSize: 14, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>{usd(props.account.value())}</Text>
@@ -160,7 +162,7 @@ function Composition(props: { account: Account; line?: boolean }) {
   return (
     <Group title="Composition" line={props.line}>
       <SliceBar slices={parts()} height={10} />
-      <Each of={parts()}>
+      <Each of={parts()} key="index">
         {(s) => (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <View style={{ width: 9, height: 9, borderRadius: 2.5, backgroundColor: s().color }} />
@@ -179,24 +181,32 @@ function Movers(props: { account: Account; market: Market; line?: boolean; count
   // Once a second: the order would change under the pointer otherwise.
   const top = computed(() => {
     props.market.pulse();
-    return [...props.account.positions()].sort((a, b) => Math.abs(untracked(() => figures(props.account, b).today)) - Math.abs(untracked(() => figures(props.account, a).today))).slice(0, props.count);
+    props.account.positions();
+    return [...untracked(props.account.gains)].sort((a, b) => Math.abs(b[1]) - Math.abs(a[1])).slice(0, props.count).map(([stock]) => stock);
   });
   return (
     <Group title="Moved most today" line={props.line}>
       <View style={{ gap: 2, marginVertical: -4 }}>
-        <Each of={top()} key={(p) => p.stock.code}>
-          {(p) => {
-            const f = () => figures(props.account, p());
+        <Each of={top()}>
+          {(s) => {
+            const gain = () => props.account.gains().get(s()) ?? 0;
+            const share = () => {
+              props.account.last(s());
+              return untracked(() => percent(s().quote()));
+            };
             return (
-              <Press onPress={() => props.onOpen(p().stock)} accessibilityLabel={`Open ${p().stock.name}`} hoverStyle={hovered()} style={{ flexDirection: "row", alignItems: "center", gap: 9, height: 34, marginHorizontal: -8, paddingHorizontal: 8, borderRadius: radius.control, borderCurve: "continuous" }}>
-                <Mark stock={p().stock} size={22} />
-                <Text style={{ flex: 1, numberOfLines: 1, fontSize: 13, fontWeight: "500", color: colors.text }}>{p().stock.code}</Text>
-                <Text style={{ fontSize: 13, color: toneOf(f().today), fontVariant: ["tabular-nums"] }}>{usdSigned(f().today)}</Text>
-                <Text style={{ width: 54, textAlign: "right", fontSize: 12, fontWeight: "500", color: toneOf(f().todayShare), fontVariant: ["tabular-nums"] }}>{signed(f().todayShare)}%</Text>
+              <Press onPress={() => props.onOpen(s())} accessibilityLabel={`Open ${s().name}`} hoverStyle={hovered()} style={{ flexDirection: "row", alignItems: "center", gap: 9, height: 34, marginHorizontal: -8, paddingHorizontal: 8, borderRadius: radius.control, borderCurve: "continuous" }}>
+                <Mark stock={s()} size={22} />
+                <Text style={{ flex: 1, numberOfLines: 1, fontSize: 13, fontWeight: "500", color: colors.text }}>{s().code}</Text>
+                <Text style={{ fontSize: 13, color: toneOf(gain()), fontVariant: ["tabular-nums"] }}>{usdSigned(gain())}</Text>
+                <Text style={{ width: 54, textAlign: "right", fontSize: 12, fontWeight: "500", color: toneOf(share()), fontVariant: ["tabular-nums"] }}>{signed(share())}%</Text>
               </Press>
             );
           }}
         </Each>
+        <If when={!top().length}>
+          <Text style={{ fontSize: 13, color: colors.faint }}>Nothing held today</Text>
+        </If>
       </View>
     </Group>
   );
@@ -335,10 +345,10 @@ function Allocation(props: Props) {
           <SliceBar slices={slices()} height={12} over={over()} />
         </View>
       </If>
-      <Each of={rows()}>
+      <Each of={rows()} key="index">
         {(row, r) => (
           <View style={{ flexDirection: "row", borderTopWidth: terminal ? 0 : 1, borderTopColor: colors.line }}>
-            <Each of={row()}>
+            <Each of={row()} key="index">
               {(s, c) => {
                 const index = () => r() * columns() + c();
                 return (
@@ -419,15 +429,16 @@ function Holdings(props: Props) {
     );
   };
   const cell = (id: Column, p: () => Position, f: () => ReturnType<typeof figures>) => {
-    const text = (value: string, color: string = colors.text, weight: "400" | "500" | "600" = "400") => <Text style={{ numberOfLines: 1, fontSize: 13, fontWeight: weight, color, fontVariant: ["tabular-nums"] }}>{value}</Text>;
-    const under = (value: string, color: string = colors.faint) => <Text style={{ numberOfLines: 1, fontSize: 12, color, fontVariant: ["tabular-nums"] }}>{value}</Text>;
+    // Getters: the texts stay as the figures in them change.
+    const text = (value: () => string, color: () => string = () => colors.text, weight: "400" | "500" | "600" = "400") => <Text style={{ numberOfLines: 1, fontSize: 13, fontWeight: weight, color: color(), fontVariant: ["tabular-nums"] }}>{value()}</Text>;
+    const under = (value: () => string, color: () => string = () => colors.faint) => <Text style={{ numberOfLines: 1, fontSize: 12, color: color(), fontVariant: ["tabular-nums"] }}>{value()}</Text>;
     const share = () => f().value / account.value();
     switch (id) {
-      case "price": return text(price(f().last, p().stock));
-      case "today": return text(`${signed(f().todayShare)}%`, toneOf(f().todayShare), "500");
+      case "price": return text(() => price(f().last, p().stock));
+      case "today": return text(() => `${signed(f().todayShare)}%`, () => toneOf(f().todayShare), "500");
       case "trend": return <Sparkline stock={p().stock} />;
-      case "shares": return <>{text(grouped(p().shares, 0))}{under(`avg ${price(p().cost, p().stock)}`)}</>;
-      case "gain": return <>{text(usdSigned(f().gain, 0), toneOf(f().gain), "500")}{under(`${signed(f().gainShare)}%`, toneOf(f().gain))}</>;
+      case "shares": return <>{text(() => sharesOf(p().shares))}{under(() => `avg ${price(p().cost, p().stock)}`)}</>;
+      case "gain": return <>{text(() => usdSigned(f().gain, 0), () => toneOf(f().gain), "500")}{under(() => `${signed(f().gainShare)}%`, () => toneOf(f().gain))}</>;
       case "weight": return (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, width: "100%" }}>
           <View style={{ flex: 1, height: 5, borderRadius: 2.5, backgroundColor: colors.track }}>
@@ -436,7 +447,7 @@ function Holdings(props: Props) {
           <Text style={{ width: 38, textAlign: "right", fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>{(share() * 100).toFixed(1)}%</Text>
         </View>
       );
-      default: return text(usd(f().value), colors.text, "600");
+      default: return text(() => usd(f().value), () => colors.text, "600");
     }
   };
   const foot = (
@@ -476,7 +487,7 @@ function Holdings(props: Props) {
                   <Text style={{ fontSize: phone() ? 15 : 13, fontWeight: "600", color: colors.text }}>{p().stock.code}</Text>
                   <If when={!terminal}>
                     <Text style={{ numberOfLines: 1, fontSize: phone() ? 13 : 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>
-                      {phone() ? `${grouped(p().shares, 0)} at ${price(p().cost, p().stock)}` : p().stock.name}
+                      {phone() ? `${sharesOf(p().shares)} at ${price(p().cost, p().stock)}` : p().stock.name}
                     </Text>
                   </If>
                 </View>
@@ -510,10 +521,13 @@ function Holdings(props: Props) {
 /** Orders shown before the rest are asked for. */
 const RECENT = 5;
 
-/** The orders, the newest first; one still working can be cancelled. */
+/** The orders: those still working, which can be cancelled, then the newest first. */
 function Activity(props: Props) {
   const all = signal(false);
-  const orders = computed(() => [...props.account.orders()].reverse());
+  const orders = computed(() => {
+    const newest = [...props.account.orders()].reverse();
+    return [...newest.filter((o) => o.status === "working"), ...newest.filter((o) => o.status !== "working")];
+  });
   const shown = () => (all() ? orders() : orders().slice(0, RECENT));
   const toggle = () => {
     LayoutAnimation.configureNext({ duration: 320, update: { type: "spring", springDamping: 0.86 }, create: { type: "easeInEaseOut", property: "opacity" }, delete: { type: "easeInEaseOut", property: "opacity" } });
@@ -537,7 +551,7 @@ function Activity(props: Props) {
             </If>
             <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
               <Text style={{ numberOfLines: 1, fontSize: 13, fontWeight: "500", color: o().status === "cancelled" ? colors.muted : colors.text, fontVariant: ["tabular-nums"] }}>
-                {verb(o())} {grouped(o().shares, 0)} {o().stock.code}
+                {verb(o())} {sharesOf(o().shares)} {o().stock.code}
               </Text>
               <Text style={{ numberOfLines: 1, fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>
                 {o().status === "filled" ? "at" : "limit"} {price(o().fill || o().limit, o().stock)}, {o().day ? dateOf(o().day) : time(o().t)}
@@ -560,37 +574,41 @@ function Activity(props: Props) {
   );
 }
 
-/** What each holding added to today's gain or took from it. */
+/** What each stock held or traded today added to the gain or took from it. */
 function Contribution(props: Props) {
   const rows = computed(() => {
     props.market.pulse();
-    return [...props.account.positions()].sort((a, b) => untracked(() => figures(props.account, b).today - figures(props.account, a).today));
+    props.account.positions();
+    return [...untracked(props.account.gains)].sort((a, b) => b[1] - a[1]).map(([stock]) => stock);
   });
-  const today = (p: Position) => figures(props.account, p).today;
-  const most = () => Math.max(1, ...rows().map((p) => Math.abs(today(p))));
+  const today = (stock: Stock) => props.account.gains().get(stock) ?? 0;
+  const most = () => Math.max(1, ...rows().map((s) => Math.abs(today(s))));
   const total = () => props.account.value() - props.account.previous();
   return (
     <Block title="Today's gain" right={<Text style={{ paddingEnd: terminal ? 0 : 5, fontSize: 13, fontWeight: "600", color: toneOf(total()), fontVariant: ["tabular-nums"] }}>{usdSigned(total())}</Text>}>
       <View style={{ gap: terminal ? 0 : 6 }}>
-        <Each of={rows()} key={(p) => p.stock.code}>
-          {(p) => (
+        <Each of={rows()}>
+          {(s) => (
             <View style={{ flexDirection: "row", alignItems: "center", gap: terminal ? TERMINAL_GAP : 10, height: terminal ? TERMINAL_ROW : 28 }}>
-              <Text style={{ width: terminal ? 5 * TERMINAL_COLUMN : 46, fontSize: 13, fontWeight: "500", color: colors.text }}>{p().stock.code}</Text>
+              <Text style={{ width: terminal ? 5 * TERMINAL_COLUMN : 46, fontSize: 13, fontWeight: "500", color: colors.text }}>{s().code}</Text>
               <If when={!terminal} else={<View style={{ flex: 1 }} />}>
                 <View style={{ flex: 1, flexDirection: "row", alignItems: "center" }}>
                   <View style={{ flex: 1 }}>
-                    <SpringBar share={() => (today(p()) < 0 ? -today(p()) / most() : 0)} color={colors.down} from="right" height={10} radius={2.5} />
+                    <SpringBar share={() => (today(s()) < 0 ? -today(s()) / most() : 0)} color={colors.down} from="right" height={10} radius={2.5} />
                   </View>
                   <View style={{ width: 1, height: 20, marginHorizontal: 2, backgroundColor: colors.border }} />
                   <View style={{ flex: 1 }}>
-                    <SpringBar share={() => (today(p()) > 0 ? today(p()) / most() : 0)} color={colors.up} height={10} radius={2.5} />
+                    <SpringBar share={() => (today(s()) > 0 ? today(s()) / most() : 0)} color={colors.up} height={10} radius={2.5} />
                   </View>
                 </View>
               </If>
-              <Text style={{ width: terminal ? 10 * TERMINAL_COLUMN : 72, textAlign: "right", fontSize: 13, color: toneOf(today(p())), fontVariant: ["tabular-nums"] }}>{usdSigned(today(p()))}</Text>
+              <Text style={{ width: terminal ? 10 * TERMINAL_COLUMN : 72, textAlign: "right", fontSize: 13, color: toneOf(today(s())), fontVariant: ["tabular-nums"] }}>{usdSigned(today(s()))}</Text>
             </View>
           )}
         </Each>
+        <If when={!rows().length}>
+          <Text style={{ paddingVertical: 20, textAlign: "center", fontSize: 13, color: colors.muted }}>Nothing held or traded today.</Text>
+        </If>
       </View>
     </Block>
   );

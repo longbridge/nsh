@@ -68,7 +68,7 @@ export const feeOf = (amount: number) => Math.max(1, amount * 0.0003);
 /** An order's effect on the cash. */
 const cashOf = (o: Order) => (o.side === "buy" ? -1 : 1) * o.shares * o.fill - o.fee;
 
-/** What `orders` (oldest first) leave: a position per stock still held, at its average cost. */
+/** What `orders` (in the order they traded) leave: a position per stock still held, at its average cost. */
 function positionsOf(orders: Order[]): Position[] {
   const held = new Map<Stock, Position>();
   for (const o of orders) {
@@ -89,7 +89,7 @@ export type Account = ReturnType<typeof createAccount>;
 
 export function createAccount(market: Market, onFill: (order: Order) => void) {
   let ids = 0;
-  /** Oldest first. */
+  /** In the order they traded: a working one moves to the end as it fills. */
   const orders: Signal<Order[]> = signal(
     past.map(([code, side, shares, day]): Order => {
       const stock = market.stocks.find((s) => s.code === code)!;
@@ -126,6 +126,23 @@ export function createAccount(market: Market, onFill: (order: Order) => void) {
     return valueWith((o) => o.day >= 1, closeOf(1));
   });
 
+  /** What each stock held or traded today added to the value since the previous close: they sum to `value - previous`. */
+  const gains = computed(() => {
+    const all = filled();
+    const by = new Map<Stock, number>();
+    for (const stock of new Set([...positions().map((p) => p.stock), ...all.filter((o) => o.day === 0).map((o) => o.stock)])) {
+      const now = last(stock), close = closeOf(1)(stock);
+      let gain = 0;
+      for (const o of all) {
+        if (o.stock !== stock) continue;
+        const sign = o.side === "buy" ? 1 : -1;
+        gain += o.day ? sign * o.shares * (now - close) : cashOf(o) + sign * o.shares * now;
+      }
+      by.set(stock, gain);
+    }
+    return by;
+  });
+
   const history = (range: Range): Point[] => {
     const all = untracked(filled);
     if (range === "1D") {
@@ -149,7 +166,12 @@ export function createAccount(market: Market, onFill: (order: Order) => void) {
     return points;
   };
 
-  const settle = (id: number, change: Partial<Order>) => orders.set(orders().map((o) => (o.id === id ? { ...o, ...change } : o)));
+  /** Ends a working order. A press on Cancel can arrive after the fill: that order stays filled. */
+  const settle = (id: number, change: Partial<Order>) => {
+    const order = orders().find((o) => o.id === id);
+    if (order?.status !== "working") return;
+    orders.set([...orders().filter((o) => o !== order), { ...order, ...change }]);
+  };
   /** Fills the working orders the last price has reached. */
   const match = () => {
     for (const o of working()) {
@@ -175,6 +197,7 @@ export function createAccount(market: Market, onFill: (order: Order) => void) {
     invested,
     value,
     previous,
+    gains,
     history,
     /** Places a limit order: it fills at once when the price allows, else it works until it does. */
     place(stock: Stock, side: Side, shares: number, limit: number): Order {

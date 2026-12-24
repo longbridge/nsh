@@ -1,8 +1,11 @@
 // The Stocks demo on a manual clock: the portfolio, its ranges, sorting and
 // hidden amounts, a stock beside the watchlist, and orders that change the
 // account: one that fills at once, one that waits for its price and is
-// cancelled, one the account cannot pay for.
+// cancelled, one the account cannot pay for. Then the account's sums, at
+// prices the test sets.
 import { type App, expect, open, test } from "nsh/test";
+import { createAccount, type Order } from "../demos/stocks/account";
+import { createMarket } from "../demos/stocks/market";
 
 const desktop = { platform: "macos", width: 1440, height: 1000, clock: {} } as const;
 const phone = { platform: "ios", width: 390, height: 844, clock: {} } as const;
@@ -112,4 +115,64 @@ test("a phone pushes the portfolio, and a stock over it", async () => {
   await app.press("label:Open Kelpwise Foods >> nth=0");
   await app.waitFor("Order book");
   await app.waitFor("Your position");
+});
+
+/** An account over a market that stands still; `at` moves a stock's price and ticks once. */
+const still = () => {
+  const market = createMarket();
+  const fills: Order[] = [];
+  const account = createAccount(market, (o) => void fills.push(o));
+  const find = (code: string) => market.stocks.find((s) => s.code === code)!;
+  const at = (code: string, last: number) => {
+    const stock = find(code);
+    stock.quote.set({ ...stock.quote(), last });
+    // The account reads prices on every fifth tick.
+    market.ticks.set(market.ticks() + 5);
+  };
+  const held = (code: string) => account.positions().find((p) => p.stock.code === code);
+  const gains = () => [...account.gains().values()].reduce((sum, g) => sum + g, 0);
+  return { market, account, fills, find, at, held, gains };
+};
+
+test("an order that fills after a sale opens a position at its own price", () => {
+  const { account, fills, find, at, held } = still();
+  const stock = find("HRBR");
+  at("HRBR", 30);
+  account.place(stock, "buy", 100, 29);
+  account.place(stock, "sell", 500, 30);
+  expect(held("HRBR")).toBe(undefined);
+  at("HRBR", 28.5);
+  expect(fills.map((o) => o.fill)).toEqual([28.5]);
+  expect(held("HRBR")?.shares).toBe(100);
+  // The fill and its fee of $1, the least.
+  expect(held("HRBR")!.cost).toBeCloseTo(28.51, 6);
+});
+
+test("the stocks' gains today add up to the account's, bought and sold today too", () => {
+  const { account, find, at, gains } = still();
+  const total = () => account.value() - account.previous();
+  expect(gains()).toBeCloseTo(total(), 4);
+  const orbx = find("ORBX");
+  at("ORBX", orbx.quote().prevClose * 1.05);
+  account.place(orbx, "buy", 400, orbx.quote().last);
+  // It rose before it was bought: only the fee counts.
+  expect(account.gains().get(orbx)!).toBeCloseTo(-400 * orbx.quote().last * 0.0003, 4);
+  const hrbr = find("HRBR");
+  account.place(hrbr, "sell", 500, 1);
+  at("HRBR", 40);
+  expect(account.gains().has(hrbr)).toBe(true);
+  expect(gains()).toBeCloseTo(total(), 4);
+});
+
+test("a filled order cannot be cancelled, and sold shares are spoken for once", () => {
+  const { account, find, at, held } = still();
+  const stock = find("HRBR");
+  at("HRBR", 30);
+  const waiting = account.place(stock, "sell", 500, 31);
+  expect(account.sellable(stock)).toBe(0);
+  at("HRBR", 31);
+  const cash = account.cash();
+  account.cancel(waiting);
+  expect(account.cash()).toBe(cash);
+  expect(held("HRBR")).toBe(undefined);
 });

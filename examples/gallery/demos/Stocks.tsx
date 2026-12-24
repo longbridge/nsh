@@ -294,19 +294,25 @@ export function Stocks() {
   const openStock = (stock: Stock) => (wide() ? shown.set(stock) : open(market, account, stock));
   const openPortfolio = () => {
     if (wide()) shown.set(null);
-    else nav.push({ name: "page", page: () => <PortfolioPage market={market} account={account} width={() => (desktop() ? paneWidth() : windowSize().width)} onOpen={openStock} /> });
+    else nav.push({ name: "page", page: () => <PortfolioPage market={market} account={account} width={() => (desktop() ? paneWidth() : windowSize().width)} onOpen={(stock) => open(market, account, stock)} /> });
   };
+  // A phone on its side: the account scrolls with the rows, which have little height left.
+  const short = () => !terminal && windowSize().height < 480;
+  const card = () => (
+    <View style={terminal ? { paddingTop: TERMINAL_ROW } : { paddingHorizontal: wide() ? 8 : 16, paddingTop: wide() ? 8 : 12 }}>
+      <AccountCard market={market} account={account} active={wide() && shown() === null} onPress={openPortfolio} />
+    </View>
+  );
   const watchlist = () => (
     <View style={{ flex: 1, backgroundColor: colors.background }}>
-      <View style={terminal ? { paddingTop: TERMINAL_ROW } : { paddingHorizontal: wide() ? 8 : 16, paddingTop: wide() ? 8 : 12 }}>
-        <AccountCard market={market} account={account} active={wide() && shown() === null} onPress={openPortfolio} />
-      </View>
+      <If when={!short()}>{card()}</If>
       <MarketStrip market={market} clock={!slim()} />
       <View style={terminal ? { paddingHorizontal: TERMINAL_COLUMN, paddingBottom: TERMINAL_ROW } : { paddingHorizontal: wide() ? 8 : 16, paddingBottom: 6 }}>
         {/* As wide as the rows' fills under it, so the track and the fills share their edges. */}
         <Segmented options={options} value={filter()} onChange={(f) => filter.set(f)} size="small" fill />
       </View>
       <Scroll style={{ flex: 1 }}>
+        <If when={short()}>{card()}</If>
         <View>
           <Each of={rows()}>
             {(stock, i) =>

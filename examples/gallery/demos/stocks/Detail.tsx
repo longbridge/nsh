@@ -8,7 +8,7 @@ import type { Account, Side } from "./account";
 import { Depth, OrderBook } from "./Book";
 import { Chart } from "./Chart";
 import { compact, grouped, type Market, percent, price, sectors, type Stock, signed, time, toneOf } from "./market";
-import { Block, Cells, Delta, Head, LiveDot, Mark, usd, usdSigned } from "./parts";
+import { Block, Cells, Delta, Head, LiveDot, Mark, sharesOf, usd, usdSigned } from "./parts";
 import { Flow, Tape } from "./Tape";
 import { Ticket } from "./Ticket";
 
@@ -181,7 +181,7 @@ function Holding(props: { account: Account; stock: Stock }) {
         <Cells
           columns={terminal ? 2 : 4}
           cells={[
-            { label: "Shares", value: () => grouped(shares(), 0) },
+            { label: "Shares", value: () => sharesOf(shares()) },
             { label: "Avg cost", value: () => price(cost(), props.stock) },
             { label: "Value", value: () => usd(value(), 0) },
             { label: "Gain", value: () => usdSigned(gain(), 0), tone: () => toneOf(gain()) },

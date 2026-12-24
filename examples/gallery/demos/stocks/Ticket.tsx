@@ -3,7 +3,7 @@ import { Icon } from "../../icons";
 import { alpha, Button, colors, finish, Press, radius, Segmented, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, tints } from "../../ui";
 import { type Account, feeOf, type Order, type Side } from "./account";
 import { grouped, type Stock, price } from "./market";
-import { usd } from "./parts";
+import { amountsHidden, sharesOf, usd } from "./parts";
 
 const quantities = [50, 100, 500] as const;
 const sides = [
@@ -60,12 +60,16 @@ export function Ticket(props: { open: () => boolean; account: Account; stock: St
   const most = () => (buying() ? Math.max(0, Math.floor((props.account.power() - 1) / (limit() * 1.0003))) : props.account.sellable(props.stock));
   const quantity = () => chosen() ?? most();
   const cost = () => limit() * quantity();
+  // The most is an amount of the account's, a quantity picked here is not.
+  const count = () => (chosen() === null ? sharesOf(quantity()) : grouped(quantity(), 0));
+  const amount = (value: number) => (chosen() === null ? usd(value) : `$${grouped(value)}`);
   const fee = () => feeOf(cost());
   /** Why the order cannot be placed, if so. */
   const problem = () => {
     if (quantity() > 0 && quantity() <= most()) return null;
     if (buying()) return "Not enough buying power";
-    return most() ? `You can sell up to ${grouped(most(), 0)} shares` : `You hold no ${props.stock.code} to sell`;
+    if (most()) return `You can sell up to ${sharesOf(most())} shares`;
+    return props.account.positions().some((p) => p.stock === props.stock) ? "Your orders to sell already take every share" : `You hold no ${props.stock.code} to sell`;
   };
   /** The share of the buying power or of the holding it takes. */
   const share = () => (buying() ? cost() / Math.max(1, props.account.power()) : quantity() / Math.max(1, most()));
@@ -108,7 +112,7 @@ export function Ticket(props: { open: () => boolean; account: Account; stock: St
       <View style={{ gap: terminal ? 0 : 8 }}>
         <View style={{ flexDirection: "row", alignItems: "baseline" }}>
           <Text style={{ flex: 1, fontSize: 14, color: colors.muted }}>Quantity</Text>
-          <Text style={{ fontSize: 13, color: colors.faint, fontVariant: ["tabular-nums"] }}>{grouped(quantity(), 0)} {quantity() === 1 ? "share" : "shares"}</Text>
+          <Text style={{ fontSize: 13, color: colors.faint, fontVariant: ["tabular-nums"] }}>{count()} {quantity() === 1 ? "share" : "shares"}</Text>
         </View>
         <View style={{ flexDirection: "row", gap: terminal ? TERMINAL_GAP : 8 }}>
           <Each of={[...quantities, null]}>
@@ -139,15 +143,15 @@ export function Ticket(props: { open: () => boolean; account: Account; stock: St
       <View style={terminal ? undefined : { gap: 6, paddingTop: 2 }}>
         <View style={{ flexDirection: "row", alignItems: "baseline" }}>
           <Text style={{ flex: 1, fontSize: 14, color: colors.muted }}>Estimated {props.side() === "buy" ? "cost" : "proceeds"}</Text>
-          <Text style={{ fontSize: 22, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>${grouped(cost())}</Text>
+          <Text style={{ fontSize: 22, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>{amount(cost())}</Text>
         </View>
-        <If when={!terminal}>
+        <If when={!terminal && !amountsHidden()}>
           <View style={{ height: 6, borderRadius: 3, backgroundColor: colors.raised, overflow: "hidden" }}>
             <View style={{ width: `${Math.min(100, share() * 100)}%`, height: 6, borderRadius: 3, backgroundColor: problem() ? colors.danger : tone() }} />
           </View>
         </If>
         <Text style={{ fontSize: 12, color: problem() ? colors.danger : colors.faint, fontVariant: ["tabular-nums"] }}>
-          {problem() ?? (buying() ? `${(share() * 100).toFixed(1)}% of ${usd(props.account.power(), 0)} buying power` : `${grouped(quantity(), 0)} of ${grouped(most(), 0)} shares held`)}
+          {problem() ?? (buying() ? amountsHidden() ? "Within your buying power" : `${(share() * 100).toFixed(1)}% of ${usd(props.account.power(), 0)} buying power` : `${count()} of ${sharesOf(most())} shares available`)}
         </Text>
       </View>
       <If
@@ -169,14 +173,14 @@ export function Ticket(props: { open: () => boolean; account: Account; stock: St
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
             <Text style={{ flex: 1, fontSize: 15, fontWeight: "600", color: tone() }}>
-              {verb()} {grouped(quantity(), 0)} {props.stock.code}
+              {verb()} {count()} {props.stock.code}
             </Text>
             <Text style={{ fontSize: 12, color: colors.muted, fontVariant: ["tabular-nums"] }}>Limit, day</Text>
           </View>
           <View style={{ gap: terminal ? 0 : 2 }}>
             <Line label="Limit" value={p(limit())} />
-            <Line label="Fees (est.)" value={grouped(fee())} />
-            <Line label="Total" value={grouped(props.side() === "buy" ? cost() + fee() : cost() - fee())} strong />
+            <Line label="Fees (est.)" value={amount(fee())} />
+            <Line label="Total" value={amount(props.side() === "buy" ? cost() + fee() : cost() - fee())} strong />
           </View>
           <View style={{ flexDirection: "row", gap: terminal ? TERMINAL_GAP : 10, marginTop: terminal ? TERMINAL_ROW : 0 }}>
             <View style={{ flex: 1 }}>

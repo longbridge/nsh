@@ -568,7 +568,11 @@ export function compact(n: number) {
 }
 
 /** `+1.23` / `-1.23`: an explicit sign. */
-export const signed = (value: number, decimals = 2) => `${value >= 0 ? "+" : ""}${value.toFixed(decimals)}`;
+export const signed = (value: number, decimals = 2) => {
+  const text = value.toFixed(decimals);
+  // What rounds to zero is not a loss: never "-0.00".
+  return Number(text) < 0 ? text : `+${text.replace("-", "")}`;
+};
 
 /** Change against the previous close, in percent. */
 export const percent = (q: Quote) => ((q.last - q.prevClose) / q.prevClose) * 100;
