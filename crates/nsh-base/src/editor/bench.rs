@@ -26,6 +26,7 @@ use super::{
     commands::{EditOptions, Outcome},
     display::DisplayMap,
     highlight::{GUESS_CONTEXT, LOOKAHEAD, SLICE},
+    movement,
     state::{Font, State},
     types::{Selection, Selections},
 };
@@ -670,7 +671,8 @@ fn draw(st: &State, wrapped: bool, head: usize) -> usize {
 }
 
 /// One line of 1.36 MB (nsh#7749): opened, drawn, typed in at its start,
-/// middle and end, a press at its end and its highlighting.
+/// middle and end, the caret moved, scrolled, a press at its end and its
+/// highlighting.
 #[test]
 #[ignore]
 fn bench_long_line() {
@@ -717,6 +719,28 @@ fn bench_long_line() {
                     times[7].0, times[7].1, times[14].0
                 );
             }
+            let len = st.buffer.len();
+            let mut timed = |what: &str, heads: &dyn Fn(&State, usize) -> usize| {
+                let mut times: Vec<Duration> = (0..15)
+                    .map(|i| {
+                        let start = Instant::now();
+                        let head = heads(&st, i);
+                        st.selections = Selections::single(Selection::caret(head));
+                        std::hint::black_box(draw(&st, wrapped, head));
+                        start.elapsed()
+                    })
+                    .collect();
+                times.sort();
+                eprintln!(
+                    "  {what}: median {:.2?}, longest {:.2?}",
+                    times[7], times[14]
+                );
+            };
+            timed("move the caret at the end", &|st, i| match i % 2 {
+                0 => movement::prev_grapheme(&st.buffer, len),
+                _ => len,
+            });
+            timed("scroll", &|st, i| st.buffer.clip(len / 15 * i));
             let start = Instant::now();
             let at = Point::new(px(1e9), st.display.rows_height() - px(1.0));
             std::hint::black_box(st.offset_at(at));

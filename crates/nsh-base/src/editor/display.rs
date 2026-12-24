@@ -828,8 +828,7 @@ impl DisplayMap {
         }
         let measure_new = new_eager || (removed_max && new_rows <= 64);
         let mut new_max = 0.0f32;
-        for index in r0..r0 + new_rows {
-            let width = &mut widths[index];
+        for (index, width) in widths.iter_mut().enumerate().skip(r0).take(new_rows) {
             if width.is_nan() {
                 if !measure_new {
                     continue;
