@@ -375,7 +375,7 @@ export function StockView(props: { market: Market; account: Account; stock: Stoc
       onSide={(s) => side.set(s)}
       onPlaced={(o) => {
         ticket.set(false);
-        const what = `${grouped(o.shares, 0)} ${o.stock.code}`;
+        const what = `${sharesOf(o.shares)} ${o.stock.code}`;
         if (o.status === "filled") void toast({ kind: "success", title: `${o.side === "buy" ? "Bought" : "Sold"} ${what}`, description: `Filled at ${price(o.fill, o.stock)}` });
         else void toast({ kind: "info", title: `Order to ${o.side} ${what} placed`, description: `It fills when the price reaches ${price(o.limit, o.stock)}` });
       }}

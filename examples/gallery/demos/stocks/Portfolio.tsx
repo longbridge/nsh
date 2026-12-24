@@ -655,7 +655,7 @@ export function PortfolioView(props: Props & { titled?: boolean }) {
 /** The portfolio, pushed: its view under a header. */
 export function PortfolioPage(props: Props) {
   return (
-    <NavPage title="Portfolio" {...header} headerRight={<HideAmounts />} header={<PageHeader title="Portfolio" right={<HideAmounts />} />}>
+    <NavPage title="Portfolio" {...header} headerRight={<HideAmounts />} ios={{ headerRightSymbol: amountsHidden() ? "eye.slash" : "eye" }} header={<PageHeader title="Portfolio" right={<HideAmounts />} />}>
       <PortfolioView {...props} />
     </NavPage>
   );

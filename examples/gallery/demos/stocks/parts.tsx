@@ -286,8 +286,10 @@ export function Mark(props: { stock: Stock; size?: number }) {
 /** A change in percent on a tint of its direction, an arrow before it. */
 export function Delta(props: { value: number; size?: "small" | "regular" }) {
   const small = props.size === "small";
-  const text = () => `${signed(props.value)}%`;
-  if (terminal) return <Text style={{ color: toneOf(props.value) }}>{text()}</Text>;
+  // Rounded as it is read: "+0.00%" has no direction.
+  const value = () => Number(props.value.toFixed(2));
+  const text = () => `${signed(value())}%`;
+  if (terminal) return <Text style={{ color: toneOf(value()) }}>{text()}</Text>;
   return (
     <View
       style={{
@@ -298,13 +300,13 @@ export function Delta(props: { value: number; size?: "small" | "regular" }) {
         paddingHorizontal: small ? 5 : 7,
         borderRadius: 6,
         borderCurve: "continuous",
-        backgroundColor: alpha(toneOf(props.value), 0.12),
+        backgroundColor: alpha(toneOf(value()), 0.12),
       }}
     >
-      <If when={props.value !== 0}>
-        <LucideIcon name={props.value < 0 ? "arrow-down-right" : "arrow-up-right"} size={small ? 11 : 13} tint={toneOf(props.value)} />
+      <If when={value() !== 0}>
+        <LucideIcon name={value() < 0 ? "arrow-down-right" : "arrow-up-right"} size={small ? 11 : 13} tint={toneOf(value())} />
       </If>
-      <Text style={{ fontSize: small ? 12 : 13, fontWeight: "600", color: toneOf(props.value), fontVariant: ["tabular-nums"] }}>{text()}</Text>
+      <Text style={{ fontSize: small ? 12 : 13, fontWeight: "600", color: toneOf(value()), fontVariant: ["tabular-nums"] }}>{text()}</Text>
     </View>
   );
 }

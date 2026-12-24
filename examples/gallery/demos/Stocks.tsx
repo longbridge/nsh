@@ -7,7 +7,7 @@ import { toast } from "../toast";
 import { type Account, createAccount } from "./stocks/account";
 import { Detail, StockView } from "./stocks/Detail";
 import { createMarket, grouped, INDEX_BASE, ISSUES, type Market, percent, price, type Stock, sectors, signed, time, toneOf } from "./stocks/market";
-import { alpha, Mark, SpringBar } from "./stocks/parts";
+import { alpha, Mark, sharesOf, SpringBar } from "./stocks/parts";
 import { AccountCard, PortfolioPage, PortfolioView } from "./stocks/Portfolio";
 import { Sparkline } from "./stocks/Sparkline";
 
@@ -237,7 +237,7 @@ export function Stocks() {
   const stocks = market.stocks;
   // An order that waited for its price says when it got it: its ticket is long closed.
   const account = createAccount(market, (o) => {
-    void toast({ kind: "success", title: `${o.side === "buy" ? "Bought" : "Sold"} ${grouped(o.shares, 0)} ${o.stock.code}`, description: `Your limit order filled at ${price(o.fill, o.stock)}` });
+    void toast({ kind: "success", title: `${o.side === "buy" ? "Bought" : "Sold"} ${sharesOf(o.shares)} ${o.stock.code}`, description: `Your limit order filled at ${price(o.fill, o.stock)}` });
   });
   const filter = signal<Filter>("all");
   const ordered = (f: Filter) => {
