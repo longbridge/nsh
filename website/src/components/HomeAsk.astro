@@ -1,6 +1,7 @@
 ---
 // A chat, drawn as blanks: one screen on a phone, and with its list of chats beside it on a desktop.
 import { icon } from '../home/icons';
+import HomeHills from './HomeHills.astro';
 interface Props { wide?: boolean }
 const { wide = false } = Astro.props;
 const bar = (width: number) => `width:${width}px`;
@@ -8,7 +9,7 @@ const bar = (width: number) => `width:${width}px`;
 
 <div class:list={['f-ask', { 'f-wide': wide }]}>
   {wide && (
-    <aside>
+    <aside class="f-glass">
       <p class="f-dots"><i></i></p>
       <p class="f-new"><Fragment set:html={icon('plus', 14)} /><var style={bar(52)} /></p>
       <small><var style={bar(30)} /></small>
@@ -20,9 +21,9 @@ const bar = (width: number) => `width:${width}px`;
     <h4><var style={bar(64)} /></h4>
     <p class="mine"><var style={bar(116)} /></p>
     <div>
-      {[188, 144].map((width) => <p><var style={bar(width)} /></p>)}
-      <figure><figcaption>8,462<small>+12%</small></figcaption><span>{[46, 58, 52, 66, 61, 74, 70, 82, 88, 100].map((tall, i) => <i class:list={[{ on: i === 9 }]} style={`height:${tall}%`} />)}</span></figure>
+      {[188, 172, 124].map((width) => <p><var style={bar(width)} /></p>)}
+      <HomeHills id={wide ? 'hills-wide' : 'hills'} />
     </div>
-    <footer class="f-raised"><var style={bar(72)} /><b set:html={icon('up', 16)} /></footer>
+    <footer class="f-glass" data-lens="11,16,3.5"><var style={bar(72)} /><b set:html={icon('up', 16)} /></footer>
   </section>
 </div>

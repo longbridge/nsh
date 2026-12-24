@@ -29,7 +29,7 @@ const rest = [
 // The definition beside the two layouts it gives.
 const styles = paint(`<View class="flex-1 md:flex-row">
   <Chats class="hidden m-2 w-40
-    rounded-xl bg-zinc-50 md:flex" />
+    rounded-xl glass md:flex" />
   <View class="flex-1 gap-2.5 px-4">
     <Title class="font-semibold" />
     <Text class="self-end rounded-full
@@ -39,7 +39,7 @@ const styles = paint(`<View class="flex-1 md:flex-row">
     <Answer points={points} />
     <Composer class="absolute h-10
       inset-x-3 bottom-3
-      rounded-full bg-white shadow-lg" />
+      rounded-full glass" />
   </View>
 </View>`);
 // A day's line for each stock, down or up as its change is.
@@ -79,7 +79,7 @@ const typing = show.type.steps.split(' / ').map((step) => step.split(': ')).map(
     <div class="f-two">
       {rest.map((c) => (
         <article>
-          <div class={`f-show f-s-${c.id}`} aria-hidden={c.id === 'model' ? undefined : 'true'}>
+          <div class={`f-show f-s-${c.id}`} aria-hidden={c.id === 'model' || c.id === 'parts' ? undefined : 'true'}>
             {c.id === 'same' && <><pre set:html={styles} /><HomeAsk /><HomeAsk wide /></>}
             {c.id === 'parts' && <HomeParts parts={show.parts} />}
             {c.id === 'shader' && <canvas data-word={show.shader}></canvas>}

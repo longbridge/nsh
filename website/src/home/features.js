@@ -1,7 +1,5 @@
 // The features' moving parts: glass that bends what is behind it, typing with an input method, a
-// selection under a loupe, and a word drawn by a shader.
-import { glassWord } from "./glass-word.js";
-
+// selection under a loupe, components that work, and a word filled by a shader.
 (() => {
   const root = document.documentElement, calm = matchMedia("(prefers-reduced-motion: reduce)");
   const wait = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -129,6 +127,36 @@ import { glassWord } from "./glass-word.js";
     await wait(2600);
   }, () => { select(at.at(-1), pick.length); open(); });
 
+  // The components. Continue fills the progress and ends in the toast.
+  const parts = document.querySelector(".f-parts"), part = (name) => parts.querySelector(`.p-${name}`), go = part("button"), meter = part("progress"), toast = part("toast"), tip = part("tip"), says = tip.querySelector("em"), slide = parts.querySelector("[type=range]");
+  const pop = async () => { toast.classList.add("off"); await wait(260); toast.classList.remove("off"); };
+  parts.onsubmit = async (e) => {
+    e.preventDefault();
+    if (go.dataset.state) return;
+    go.dataset.state = "busy"; toast.classList.add("off");
+    await new Promise((done) => {
+      const start = performance.now();
+      (function fill(now) {
+        const k = calm.matches ? 1 : Math.min(1, Math.max(0, now - start) / 1300), full = Math.round(100 * (1 - (1 - k) ** 2.4));
+        meter.style.setProperty("--done", `${full}%`); meter.setAttribute("aria-valuenow", full);
+        if (k < 1) requestAnimationFrame(fill); else done();
+      })(start);
+    });
+    go.dataset.state = "done"; toast.classList.remove("off");
+    await wait(1100);
+    delete go.dataset.state;
+  };
+  toast.onclick = pop;
+  slide.oninput = () => { slide.parentNode.style.setProperty("--at", slide.value / 100); slide.nextElementSibling.value = slide.value; };
+  slide.oninput();
+  const offerCopy = says.textContent;
+  tip.onclick = async () => {
+    try { await navigator.clipboard.writeText(location.href); } catch { return; }
+    says.textContent = says.dataset.done; tip.classList.add("done");
+    await wait(1300);
+    tip.classList.remove("done"); await wait(160); says.textContent = offerCopy;
+  };
+
   // The to-do list: tasks are checked off and added, and the count follows.
   const todo = document.querySelector(".f-todo"), left = todo.querySelector("output"), task = todo.elements.task;
   const count = () => { left.textContent = todo.dataset.left.replace("{n}", todo.querySelectorAll("[type=checkbox]:not(:checked)").length); };
@@ -153,28 +181,35 @@ import { glassWord } from "./glass-word.js";
   });
   chart.addEventListener("pointerleave", () => { point(day.at(-1)); cross.setAttribute("d", ""); moment.textContent = ""; });
 
-  // A word on a flat ground, drawn as a picture once; the shader moves it like water, with rings from the pointer.
+  // A word whose letters are filled by a shader, as a gradient fills text: colors that flow, and part where the pointer goes.
   const canvas = document.querySelector(".f-s-shader canvas"), gl = canvas.getContext("webgl", { antialias: false });
   if (!gl) return;
   const program = gl.createProgram();
   for (const [kind, source] of [[gl.VERTEX_SHADER, "attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}"], [gl.FRAGMENT_SHADER, `precision highp float;
 uniform sampler2D word;uniform vec2 size;uniform float t;uniform vec3 drop[10];
-float height(vec2 p){
-  float h=.0035*sin(p.x*5.+p.y*3.+t*.9)+.0025*sin(p.y*7.-p.x*4.-t*1.1);
-  for(int i=0;i<10;i++){
-    float age=t-drop[i].z;if(age<0.||age>4.)continue;
-    float far=length(p-drop[i].xy),edge=age*.42;
-    h+=.011*sin((far-edge)*34.)*exp(-pow((far-edge)*6.5,2.))*exp(-age*1.1)*smoothstep(0.,.12,age);
-  }
-  return h;
+const vec3 LIME=vec3(.45,.88,.16),MINT=vec3(.04,.78,.60),SKY=vec3(.08,.62,.98),IRIS=vec3(.40,.34,.98),ROSE=vec3(.98,.36,.80),SUN=vec3(1.,.80,.22);
+float blob(vec2 p,vec2 at,float r){p-=at;return exp(-dot(p,p)/(r*r));}
+vec3 flow(vec2 p,float wide){
+  p+=.09*vec2(sin(p.y*4.2+t*.55),cos(p.x*3.1-t*.45));
+  p+=.05*vec2(sin(p.y*8.+p.x*3.-t*.7),sin(p.x*7.-p.y*4.+t*.6));
+  float x=p.x/wide+.10*sin(p.y*3.+t*.35);
+  vec3 c=mix(LIME,MINT,smoothstep(.08,.36,x));
+  c=mix(c,SKY,smoothstep(.32,.58,x));c=mix(c,IRIS,smoothstep(.58,.80,x));
+  c=mix(c,SUN,.85*blob(p,vec2(wide*(.17+.05*sin(t*.4)),.62+.10*cos(t*.5)),.17));
+  c=mix(c,ROSE,.85*blob(p,vec2(wide*(.88+.04*cos(t*.37)),.40+.10*sin(t*.46)),.22));
+  return c;
 }
 void main(){
-  vec2 p=gl_FragCoord.xy/size.y;float k=.004,h=height(p);
-  vec2 slope=vec2(height(p+vec2(k,0.))-h,height(p+vec2(0.,k))-h)/k;
-  vec2 uv=gl_FragCoord.xy/size+slope*vec2(size.y/size.x,1.)*.13;
-  vec3 color=texture2D(word,clamp(uv,0.,1.)).rgb;
-  float light=dot(slope,normalize(vec2(1.,-1.)));
-  gl_FragColor=vec4(color+max(light,0.)*.3-max(-light,0.)*.2,1.);
+  vec2 p=gl_FragCoord.xy/size.y,push=vec2(0.);float shine=0.;
+  for(int i=0;i<10;i++){
+    float age=t-drop[i].z;if(age<0.||age>2.6)continue;
+    vec2 off=p-drop[i].xy;float far=length(off),ring=exp(-pow((far-age*.34)*7.,2.))*exp(-age*1.5)*smoothstep(0.,.12,age);
+    push+=off/(far+.02)*ring;shine+=ring;
+  }
+  vec3 color=flow(p-push*.55,size.x/size.y);
+  color+=(1.-color)*min(shine*.5,.6);
+  float ink=texture2D(word,gl_FragCoord.xy/size).r;
+  gl_FragColor=vec4(color*ink,ink);
 }`]]) {
     const shader = gl.createShader(kind);
     gl.shaderSource(shader, source); gl.compileShader(shader); gl.attachShader(program, shader);
@@ -196,8 +231,8 @@ void main(){
   function draw() {
     frame = 0;
     if (!canvas.width) return;
-    // left alone, the water still gets a drop now and then
-    if (now() - last > 2.6) drip((0.2 + Math.random() * 0.6) * canvas.width / canvas.height, 0.25 + Math.random() * 0.5);
+    // left alone, a ring still runs through the colors now and then
+    if (now() - last > 3.4) drip((0.2 + Math.random() * 0.6) * canvas.width / canvas.height, 0.25 + Math.random() * 0.5);
     gl.uniform2f(size, canvas.width, canvas.height);
     gl.uniform1f(time, calm.matches ? 0 : now());
     gl.uniform3fv(dropsAt, drops);
@@ -207,9 +242,12 @@ void main(){
   const wake = () => { if (!frame) frame = requestAnimationFrame(draw); };
   function print() {
     if (!canvas.width) return;
-    const sheet = document.createElement("canvas"), w = sheet.width = canvas.width, h = sheet.height = canvas.height, ink = sheet.getContext("2d"), light = root.classList.contains("light");
-    ink.fillStyle = light ? "#f3f5f4" : "#0f1312"; ink.fillRect(0, 0, w, h);
-    glassWord(ink, canvas.dataset.word, getComputedStyle(document.querySelector(".home") ?? root).fontFamily, light);
+    const sheet = document.createElement("canvas"), w = sheet.width = canvas.width, h = sheet.height = canvas.height, ink = sheet.getContext("2d"), font = getComputedStyle(document.querySelector(".home") ?? root).fontFamily, word = canvas.dataset.word;
+    ink.fillStyle = "#000"; ink.fillRect(0, 0, w, h);
+    ink.textAlign = "center"; ink.fillStyle = "#fff";
+    ink.font = `700 100px ${font}`; ink.letterSpacing = "-0.04em";
+    const big = Math.floor((100 * w * 0.8) / ink.measureText(word).width);
+    ink.font = `700 ${big}px ${font}`; ink.fillText(word, w / 2, h / 2 + big * 0.35);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, sheet);
     wake();
   }
@@ -218,9 +256,8 @@ void main(){
     canvas.width = Math.round(entry.contentRect.width * scale); canvas.height = Math.round(entry.contentRect.height * scale);
     gl.viewport(0, 0, canvas.width, canvas.height); print();
   }).observe(canvas);
-  document.fonts.load("600 100px 'Figtree Variable'").then(print);
+  document.fonts.load("700 100px 'Figtree Variable'").then(print);
   new IntersectionObserver(([entry]) => { seen = entry.isIntersecting; if (seen) wake(); }).observe(canvas);
-  new MutationObserver(print).observe(root, { attributeFilter: ["class"] });
   canvas.addEventListener("pointermove", (e) => {
     if (now() - last < 0.16) return;
     const box = canvas.getBoundingClientRect();

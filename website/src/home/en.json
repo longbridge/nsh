@@ -210,13 +210,18 @@
       "parts": {
         "button": "Continue",
         "input": "Search",
-        "select": "Auto",
+        "select": [
+          "Auto",
+          "Light",
+          "Dark"
+        ],
         "tabs": [
           "D",
           "W",
           "M"
         ],
         "tooltip": "Copy link",
+        "copied": "Copied",
         "toast": "Saved"
       }
     }
