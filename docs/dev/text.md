@@ -284,8 +284,9 @@
   app's items alone to their popup, GTK builds the popover from `app_menu` alone, iOS 16's `menu_with` uses the app's
   items alone (groups between separators are inline sections; iOS 15 shows no menu when `contextMenu` is set), and
   Android's `SelectableView.onCreateActionMode` adds only the app's items (`encode.rs` `context_menu`, a count of `-1`
-  when unset; an empty menu hides the toolbar without clearing the selection), with their icons (`loadIcons`: AOSP's
-  toolbar shows no app's icon; ColorOS's shows every item's in the overflow and leaves a gap for an item without one).
+  when unset; an empty menu hides the toolbar without clearing the selection), with their icons (`loadIcons`: the
+  toolbar shows them in its overflow, for items of the group `android.R.id.textAssist` alone, so an item with an icon
+  is in that group; ColorOS's leaves a gap for an item without one).
   The web shows the browser's menu alone: the browser's renderer drops the prop.
 - **Color changes**: a text whose spans change only their colors (text, decoration and background) or which of them
   are hidden keeps its typesetting, measurements and layout where the platform draws colors from the text it mounts

@@ -840,9 +840,12 @@ final class SelectableView implements SelectionHandle.Owner {
 
     /**
      * The app's items ({@code contextMenu}) replacing the system's, in their
-     * order. A separator starts a new group. An item there already whose
-     * icon has loaded since is replaced: the toolbar measures its items again
-     * only for another item, not for one that changed.
+     * order. A separator starts a new group, but an item with an icon is in
+     * {@code textAssist}: the floating toolbar shows the icons of that group
+     * alone in its overflow (AOSP's and ColorOS's
+     * {@code OverflowPanelViewHelper.shouldShowIcon}). An item there already
+     * whose icon has loaded since is replaced: the toolbar measures its items
+     * again only for another item, not for one that changed.
      */
     private void addAppItems(android.view.Menu m) {
         int group = 1;
@@ -868,7 +871,7 @@ final class SelectableView implements SelectionHandle.Owner {
                 if (icon == null || shown.getIcon() != null) continue;
                 m.removeItem(APP_ITEM + i);
             }
-            m.add(group, APP_ITEM + i, 50 + i, entry.label)
+            m.add(icon == null ? group : android.R.id.textAssist, APP_ITEM + i, 50 + i, entry.label)
                     .setEnabled(entry.enabled)
                     .setIcon(icon == null ? null : drawable(icon));
         }
@@ -879,8 +882,8 @@ final class SelectableView implements SelectionHandle.Owner {
 
     /**
      * Loads the icons of the app's items, from when a long press selects: they are there as the toolbar opens, and
-     * one that takes longer joins it. Android's own floating toolbar shows no app's icon, but a manufacturer's may
-     * (ColorOS's shows every item's in the overflow and leaves a gap for an item without one).
+     * one that takes longer joins it. The toolbar shows them in its overflow; its first row stays words. ColorOS's
+     * leaves a gap there for an item without one.
      */
     private void loadIcons() {
         if (appMenu == null) return;
