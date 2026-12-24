@@ -8591,6 +8591,25 @@ mod tests {
         }
     }
 
+    /// A terminal's host reads and delivers the keys itself: the driver
+    /// gives a focused view none there, unlike in a desktop's window.
+    #[test]
+    fn a_terminal_leaves_the_focused_views_keys_to_its_host() {
+        for os in [Os::MacOs, Os::Windows, Os::Linux] {
+            for (idiom, hears) in [(Idiom::Desktop, true), (Idiom::Terminal, false)] {
+                let mut app = start_as(crate::windowed_root::<KeyBubble>(), os, idiom);
+                app.first_render().unwrap();
+                app.press_key("tab").unwrap();
+                assert!(app.screen().key_focus().is_some(), "{os:?} {idiom:?}");
+                assert!(app.shows("down none"), "{os:?} {idiom:?}");
+                app.press_key("left").unwrap();
+                for heard in ["down ArrowLeft", "ancestor ArrowLeft false", "up ArrowLeft"] {
+                    assert_eq!(app.shows(heard), hears, "{heard} on {os:?} {idiom:?}");
+                }
+            }
+        }
+    }
+
     /// A pad that captures every key and logs its presses (`+`, a repeat
     /// `*`) and releases (`-`), with `!` for a captured one; Mod+K is the
     /// app's. `typing`: it takes typed text too.

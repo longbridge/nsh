@@ -514,8 +514,17 @@ views that report it:
 - `press_key` (`headless/keyboard.rs`, `app.keyboard.press`): the keystroke as `nsh`'s `keymap` parses it for the
   environment's OS; on every environment (a hardware keyboard: phones and tablets have one too) the root's keymap
   (`MountItem::Keymap`, `Screen::keymap`) finds the binding that fires where the focus is, among the focused
-  window's and those of no window (`Keymap::find_in`), and the root hears `KeyCommand`; then, on a desktop, the
-  application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`) chooses its item with that shortcut
+  window's and those of no window (`Keymap::find_in`), and the root hears `KeyCommand`; then, on every platform but in a
+  terminal, whose host delivers its own (`Headless::delivers_raw_input`), the focused view hears `KeyDown`, which the
+  core bubbles, and nothing below runs for a key a rule captures (`Headless::captures_key`). `KeyUp` comes last, after
+  what the key does below, to the view focused by then (`Headless::send_release`), and also for a keystroke the keymap
+  took. iOS and Android do this for a hardware keyboard's keys too, as UIKit and Android report them: iOS sends a held
+  key's `KeyDown` once, and no `KeyUp` of a keystroke the keymap took or of a captured Tab; on both a focused input
+  keeps every key, where the desktops and the web pass a function key and a single-line input's Tab on to the views
+  around it (`Headless::input_passes_key`). Text typed into a view with `onTextInput` sends no `KeyDown`, only `KeyUp`,
+  and on Android neither, and does nothing below; focused native content (a web view) hears neither, and on Linux keeps
+  every key. Any other key goes on: on a desktop, the application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`)
+  chooses its item with that shortcut
   (`MenuItem::find_shortcut`, keeping `MenuAction::fires_while_editing` while an input has the focus) and the root
   hears `Menu`, as the platforms' menus do after the keymap; else, on the desktops (macOS, Windows, Linux), the web and in a
   terminal, Tab / Shift+Tab move the keyboard focus between the stops
