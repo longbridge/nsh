@@ -10,6 +10,7 @@ import {
   setProp,
   listen,
   setDispatcher,
+  setFrames,
 } from "native:nsh";
 import {
   Cell,
@@ -322,6 +323,17 @@ setDispatcher((id: number, name: string, payload: string): void => {
   });
 });
 
+/** Display frames: the `requestAnimationFrame` callbacks (`nsh:globals`),
+ * with the time the frame began (`ago` ms before now). */
+setFrames(
+  (ago: number): void => {
+    batch((): void => {
+      __nshRunFrames(Math.max(0, performance.now() - ago));
+    });
+  },
+  (): boolean => __nshWantsFrame(),
+);
+
 // ----- components and control flow -----
 
 /** A component's render (`() => Comp(props)`), untracked. */
@@ -344,6 +356,23 @@ export function cond(when: () => unknown, then: () => JSX.Element, otherwise?: (
     null,
     true,
   );
+}
+
+/** `<If when={x}>{(x) => …}</If>`: `render` gets an accessor of `when`'s
+ * value, which keeps the last truthy one (the branch may read it while it
+ * goes). */
+export function condWith<T>(
+  when: () => T,
+  render: (value: () => NonNullable<T>) => JSX.Element,
+  otherwise?: () => JSX.Element,
+): JSX.Element {
+  let last: NonNullable<T> | undefined = undefined;
+  const value = (): NonNullable<T> => {
+    const x = when();
+    if (x) last = x as NonNullable<T>;
+    return last as NonNullable<T>;
+  };
+  return cond(when, (): JSX.Element => render(value), otherwise);
 }
 
 class Row<T> {

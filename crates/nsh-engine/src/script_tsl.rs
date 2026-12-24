@@ -140,10 +140,13 @@ impl Script {
     pub(crate) fn run_system(&self) {}
 
     pub(crate) fn wants_frame(&self) -> bool {
-        false
+        self.app.borrow_mut().wants_frame()
     }
 
-    pub(crate) fn run_frame(&self, _: Instant) {}
+    pub(crate) fn run_frame(&self, at: Instant) {
+        let ago = nsh_core::time::now().saturating_duration_since(at);
+        self.app.borrow_mut().run_frame(ago);
+    }
 
     pub(crate) fn set_environment(&self, env: &Environment) {
         self.app.borrow_mut().set_environment(env);
