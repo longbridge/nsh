@@ -1573,6 +1573,9 @@ fn context_menu_for(
     modifiers: Modifiers,
     pointer_type: nsh_core::PointerType,
 ) -> bool {
+    if crate::system::context_menu(surface, x, y) {
+        return true;
+    }
     let Some(hit) = pick(&surface.input_root(), x, y, true) else {
         return false;
     };
@@ -2204,6 +2207,12 @@ pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
 /// of its own over NSH's).
 pub(crate) fn keyboard_context_menu_opened(surface: &Surface) -> bool {
     surface.input.context_key.replace(false)
+}
+
+/// Notes that a keyboard shortcut opened a context menu so the follow-up
+/// `WM_CONTEXTMENU` (`lparam == -1`) is swallowed.
+pub(crate) fn mark_keyboard_context_menu_opened(surface: &Surface) {
+    surface.input.context_key.set(true);
 }
 
 /// Tab and Shift + Tab move the keyboard focus between the stops, in tree
