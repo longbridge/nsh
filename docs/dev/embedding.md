@@ -445,7 +445,8 @@
   `-dead_strip` the linker only warns and keeps one of them, which the other runtime then unwinds with).
   Hiding the symbols is not always enough: an image's compact unwind table encodes at most three personality routines,
   and an app that already has the Objective-C and C++ ones plus another Rust library's (`rust_eh_personality`, which
-  NSH's local copy then adds to) fails to link with "Too many personality routines for compact unwind". `--dynamic`
+  NSH's local copy then adds to) fails to link with "Too many personality routines for compact unwind". NSH uses the
+  Objective-C one too (`nsh-platform-apple/src/sound_calls.m`), so it counts even when the app has none. `--dynamic`
   builds dynamic frameworks instead (the Swift module and the runtime object linked with `swiftc -emit-library`,
   `-dead_strip`, installed at `@rpath/NativeShell.framework/NativeShell`), which the app embeds: the runtime gets an
   image, and an unwind table, of its own.

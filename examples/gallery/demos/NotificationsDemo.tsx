@@ -6,8 +6,8 @@ import { Badge, Button, Caption, Card, DemoPage, Row } from "../ui";
  * `Notifications` of `nsh`: the permission asked for when the user wants
  * notifications (and, on iOS and Android, `nsh/mobile`'s `AppSettings`: the
  * app's page in the system's settings, where a denied permission is turned
- * back on), one shown and replaced under its id, its press, the badge on
- * the app's icon.
+ * back on), one shown and replaced under its id, its buttons, their press,
+ * the badge on the app's icon.
  */
 export function NotificationsDemo() {
   const permission = signal("…");
@@ -17,13 +17,21 @@ export function NotificationsDemo() {
   void AppSettings.available().then((yes) => settings.set(yes));
   const asked = (value: Promise<string>) => void value.then((p) => permission.set(p));
   asked(Notifications.permission());
-  Notifications.on("press", ({ id }) => last.set(`Pressed ${id}`));
+  Notifications.on("press", ({ id, action }) => last.set(action ? `Pressed ${action} on ${id}` : `Pressed ${id}`));
   const setBadge = (count: number) => {
     badge.set(count);
     Notifications.setBadge(count);
   };
   const show = (id: string, title: string, body: string) =>
-    void Notifications.show({ id, title, body }).then((shown) => {
+    void Notifications.show({
+      id,
+      title,
+      body,
+      actions: [
+        { id: "reply", label: "Reply" },
+        { id: "later", label: "Later" },
+      ],
+    }).then((shown) => {
       if (!shown) last.set("Not shown: allow notifications first");
     });
   return (
@@ -49,7 +57,7 @@ export function NotificationsDemo() {
           </Card>
         ),
         () => (
-          <Card title="A message" subtitle="The same id replaces it; a press reports it">
+          <Card title="A message" subtitle="Its press reports its id and the button pressed">
             <Row first>
               <Button label="Show" onPress={() => show("chat:ada", "Ada", "Are you coming tonight?")} />
               <Button label="Replace" variant="secondary" onPress={() => show("chat:ada", "Ada", "I saved you a seat.")} />

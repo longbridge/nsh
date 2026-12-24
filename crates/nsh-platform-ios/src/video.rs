@@ -539,8 +539,15 @@ impl VideoHost {
     }
 
     fn close(&mut self) {
-        audio_playing(self.audio_key, None);
+        self.silence();
         self.clear_poster();
+        self.player = None;
+        self.detach();
+    }
+
+    /// Stops playing and reporting; the frame it stopped at still shows.
+    pub(crate) fn silence(&mut self) {
+        audio_playing(self.audio_key, None);
         if let (Some(player), Some(token)) = (&self.player, self.time_observer.take()) {
             // SAFETY: removes the observer this host added.
             let _: () = unsafe { msg_send![player, removeTimeObserver: &*token] };
@@ -552,11 +559,10 @@ impl VideoHost {
             // SAFETY: an observer token of the default center.
             unsafe { NSNotificationCenter::defaultCenter().removeObserver(observer.as_ref()) };
         }
-        if let Some(player) = self.player.take() {
+        if let Some(player) = &self.player {
             // SAFETY: AVPlayer's documented API.
-            let _: () = unsafe { msg_send![&player, pause] };
+            let _: () = unsafe { msg_send![player, pause] };
         }
-        self.detach();
     }
 
     /// Shows the player in a layer, or with the platform's controls.

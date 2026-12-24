@@ -2615,6 +2615,9 @@ fn set_prop(
     if let Ok(Some(Op::SetProp { prop, .. })) = &mut decoded {
         // A `blob:` URL's bytes are in this VM: they go with the source.
         crate::web::blob::resolve_image_source(cx, prop);
+        if tag == Some(nsh_core::Tag::Video) {
+            crate::web::blob::resolve_video_source(cx, prop);
+        }
     }
     // A native component's prop that was an animated value and is not any
     // more is unbound first (its new value is sent, not kept for later).
@@ -8012,6 +8015,153 @@ mod tests {
         .unwrap();
         // The old version's effect does not run for the write.
         assert_eq!(reported(&host), [r#"["a0","b0","b1"]"#]);
+    }
+
+    /// A module with computeds of `count` at its top level, for the tests of
+    /// what those of an earlier run do: `start(shown)` runs it, then
+    /// `edit(version)` runs it again.
+    const COMPUTEDS: &str = r#"
+        import "nsh:hot";
+        import { computed, mount, signal } from "nsh";
+        import { append, element, insert, text } from "nsh:rt";
+        const count = signal(0);
+        const log = [];
+        const main = (version) => () => {
+            const double = computed(() => {
+                log.push(`${version} ${count()}`);
+                return count() * 2;
+            });
+            const label = computed(() => `${version}: ${double()}`);
+            if (version === "bad") throw new Error("half-way");
+            globalThis.label ??= label;
+            // A signal at the top level keeps the value the first run gave it.
+            const kept = __nsh_hot.keep("main", "kept", "same", signal({ double }));
+            const show = (value) => () => {
+                const t = element("text");
+                insert(t, value);
+                return t;
+            };
+            const Same = __nsh_hot.component("main", "Same", show(() => `same ${double()}`), "same");
+            const Edited = __nsh_hot.component(
+                "main", "Edited", show(() => `edited ${kept().double()}`), version);
+            if (globalThis.shown) {
+                mount(Same);
+                mount(Edited);
+            }
+        };
+        globalThis.count = count;
+        globalThis.report = () => text(JSON.stringify(log.splice(0)));
+        globalThis.log = log;
+        globalThis.start = (shown) => {
+            globalThis.shown = shown;
+            __nsh_hot.define("main", main("a"), false);
+            __nsh_hot.start("main", {});
+        };
+        globalThis.edit = (version) => __nsh_hot.update({ main: main(version) });
+    "#;
+
+    /// A computed a module's top-level code made has no owner either: the
+    /// next run of the module stops it, unless something follows it.
+    #[test]
+    fn hot_updates_stop_the_computeds_a_module_made_at_its_top_level() {
+        let host = Host::new().unwrap();
+        host.eval_source(COMPUTEDS).unwrap();
+        host.eval_source(r#"start(false); try { edit("bad"); } catch {} edit("b"); report();"#)
+            .unwrap();
+        assert_eq!(reported(&host), [r#"["a 0","bad 0","b 0"]"#]);
+        host.eval_source("count.set(1); report();").unwrap();
+        assert_eq!(reported(&host), [r#"["b 1"]"#]);
+        // What still holds the first one (a timer) reads what it is now.
+        host.eval_source("log.push(label()); report();").unwrap();
+        assert_eq!(reported(&host), [r#"["a 1","a: 2"]"#]);
+    }
+
+    /// A component whose code did not change keeps the computed it reads, and
+    /// so does one that reads it from a signal kept across the update.
+    #[test]
+    fn hot_updates_keep_the_computeds_that_are_still_read() {
+        let host = Host::new().unwrap();
+        host.eval_source(COMPUTEDS).unwrap();
+        host.eval_source(r#"start(true); edit("b");"#).unwrap();
+        texts(&host);
+        host.eval_source("count.set(1);").unwrap();
+        assert_eq!(texts(&host), ["set edited 2", "set same 2"]);
+    }
+
+    /// A resource stops loading as a computed stops, and loads again when it
+    /// is read.
+    #[test]
+    fn hot_updates_stop_the_resources_a_module_made_at_its_top_level() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import "nsh:hot";
+            import {{ resource, signal }} from "nsh";
+            const id = signal(0);
+            const log = [];
+            const main = (version) => () => {{
+                const user = resource(() => id() + 1, (n, {{ signal }}) => {{
+                    log.push(version + n);
+                    signal.addEventListener("abort", () => log.push(version + n + " aborted"));
+                    return new Promise((loaded) => (globalThis.loaded = () => loaded(version + n)));
+                }});
+                globalThis.user ??= user;
+            }};
+            globalThis.id = id;
+            globalThis.log = log;
+            globalThis.report = () => report(log.splice(0));
+            globalThis.edit = (version) => __nsh_hot.update({{ main: main(version) }});
+            __nsh_hot.define("main", main("a"), false);
+            __nsh_hot.start("main", {{}});
+            "#
+        ))
+        .unwrap();
+        host.eval_source(r#"edit("b"); id.set(1); report();"#)
+            .unwrap();
+        assert_eq!(
+            reported(&host),
+            [r#"["a1","b1","a1 aborted","b1 aborted","b2"]"#]
+        );
+        host.eval_source("log.push(user.loading()); loaded();")
+            .unwrap();
+        host.eval_source("log.push(user()); report();").unwrap();
+        assert_eq!(reported(&host), [r#"["a2",true,"a2"]"#]);
+    }
+
+    /// What earlier runs computed goes with them, a store that holds its own
+    /// computeds too.
+    #[test]
+    fn hot_updates_leave_no_computeds_behind() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import "nsh:hot";
+            import { computed, resource, signal } from "nsh";
+            const count = signal(0);
+            const main = () => () => {
+                class Store {
+                    factor = signal(2);
+                    double = computed(() => count() * this.factor());
+                    items = resource(count, () => this);
+                }
+                new Store();
+            };
+            globalThis.edit = () => __nsh_hot.update({ main: main() });
+            __nsh_hot.define("main", main(), false);
+            __nsh_hot.start("main", {});
+            "#,
+        )
+        .unwrap();
+        let nodes = || {
+            host.collect_garbage();
+            // SAFETY: no JS runs meanwhile.
+            host.with_raw(|cx| unsafe { crate::reactive::graph(cx) }.slots().0)
+        };
+        host.eval_source("edit(); edit();").unwrap();
+        let before = nodes();
+        host.eval_source("for (let i = 0; i < 10; i++) edit();")
+            .unwrap();
+        assert_eq!(nodes(), before);
     }
 
     #[test]

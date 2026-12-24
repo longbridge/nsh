@@ -48,7 +48,7 @@ use self::{
 };
 use super::{
     commands::CommandRegistry,
-    extensions::{ExtensionManager, history, starter},
+    extensions::{ExtensionManager, clear_document::replace_document, history, starter},
     formats::{DocFormat, MarkdownFormat, MarkdownNames, PlainTextFormat, doc_to_html},
     model::{Node, Schema, SchemaSpec},
     state::{EditorState, EditorStateConfig, PluginKey, Selection, Transaction, TransactionOrigin},
@@ -929,8 +929,7 @@ impl RichEditorSession {
         let doc = doc_of(&schema, &content, format)?;
         let state = session.state();
         let mut tr = state.tr();
-        tr.replace_with(0, state.doc().content().size(), doc.content().clone())
-            .map_err(|e| e.to_string())?;
+        replace_document(&mut tr, &doc).map_err(|e| e.to_string())?;
         tr.set_selection(Selection::at_start(tr.doc()));
         tr.set_origin(TransactionOrigin::Api);
         let _guard = CallGuard::enter();
