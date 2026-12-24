@@ -172,8 +172,12 @@ test("the player's files are asked for in the build the site has now, past every
     answer = () => new Response('0a1b2c3d4e5f\n');
     expect(await client.inBuild('/effects/play/index.html?theme=dark#fx-some')).toBe('/effects/play/0a1b2c3d4e5f/index.html?theme=dark#fx-some');
     expect(await client.inBuild('/effects/play/nsh.wasm')).toBe('/effects/play/0a1b2c3d4e5f/nsh.wasm');
-    // Once for a page: all it loads is of one build.
-    expect(asked).toEqual([0, 1].map(() => ['/effects/play/build.txt', { cache: 'no-store' }]));
+    // Once for what is opened: all it loads is of one build. A page that stays open asks again for the next.
+    answer = () => new Response('ffffffffffff\n');
+    expect(await client.inBuild('/effects/play/nsh.js')).toBe('/effects/play/0a1b2c3d4e5f/nsh.js');
+    client.askAgain();
+    expect(await client.inBuild('/effects/play/nsh.js')).toBe('/effects/play/ffffffffffff/nsh.js');
+    expect(asked).toEqual([0, 1, 2].map(() => ['/effects/play/build.txt', { cache: 'no-store' }]));
   } finally {
     globalThis.fetch = before;
   }

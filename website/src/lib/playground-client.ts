@@ -9,7 +9,7 @@ import { javascript } from '@codemirror/lang-javascript';
 import { syntaxHighlighting } from '@codemirror/language';
 import { classHighlighter } from '@lezer/highlight';
 import { onThemeChange, siteTheme } from './demo-client';
-import { inBuild } from './effects-client';
+import { askAgain, inBuild } from './effects-client';
 import { inlineGalleryUi } from './inline-gallery-ui';
 import { BASE } from './site';
 import { mountSelect } from './ui/select';
@@ -189,6 +189,7 @@ export async function mountPlayground(root: HTMLElement) {
     player = next;
     ready = false;
     setStatus(t.loading);
+    askAgain();
     const address = await inBuild(next);
     if (player === next) frame!.src = address.replace(/theme=(dark|light)/, `theme=${siteTheme()}`);
   }

@@ -51,6 +51,9 @@ async function early(file: string) {
 
 let build: Promise<string> | undefined;
 
+/** Lets the next `inBuild` ask again: the site may have been deployed since this page was opened. */
+export const askAgain = () => void (build = undefined);
+
 /**
  * A file of the Effects' player (`PLAYER`) in the build the site has now. The
  * name of that build is asked for past every cache: a page the browser kept

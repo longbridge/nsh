@@ -266,7 +266,7 @@ run on main's player with the effects built for it, also in the Playground: an e
 need what no release has yet. The site has that player once (`scripts/effects.js`), in
 `/effects/play/<build>/`, a folder named after what is in it, so that a browser never puts
 files of two deployments together. Pages and links name `/effects/play/` alone; the build
-is asked for past every cache when a page is open (`inBuild`), and by the page at that
+is asked for past every cache as an effect is opened (`inBuild`), and by the page at that
 address, so a page kept from before a deployment still finds a whole player. The dev server
 runs the effects on `/play/`. The site's root also serves the files for both, from its own build
 (`src/pages/effects/[id]/[file].ts`): `/effects/<id>/still.webp`, `loop.mp4`,

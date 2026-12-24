@@ -5,7 +5,7 @@
 // that stays, and the way back starts as fast. The addresses are real: each is a
 // page of its own when it is loaded, opened in a tab or without scripts.
 import { addCopyButton } from './code-copy';
-import { initSource, initStage, initTiles, loadRuntime, openEarly, saveData, shapeIn } from './effects-client';
+import { askAgain, inBuild, initSource, initStage, initTiles, loadRuntime, openEarly, saveData, shapeIn } from './effects-client';
 import type { Opens } from './effects';
 
 /** How long the picture moves, and how long everything else fades, in milliseconds. */
@@ -421,6 +421,9 @@ async function go(path: string, back: boolean) {
     let page = pages.get(path);
     let next: View;
     if (id) {
+      // On its way while the picture moves, for the demo to start right after.
+      askAgain();
+      void inBuild(what!.files[0]);
       next = layOut(path, what!);
       if (page && !(page instanceof Promise)) fill(next, page);
       // Its tiles below the stage, for the way back into one of them.
