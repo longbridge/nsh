@@ -183,29 +183,172 @@
     tip.classList.remove("done"); await wait(160); says.textContent = offerCopy;
   };
 
-  // The to-do list: tasks are checked off and added, and the count follows.
-  const todo = document.querySelector(".f-todo"), left = todo.querySelector("output"), task = todo.elements.task;
-  const count = () => { left.textContent = todo.dataset.left.replace("{n}", todo.querySelectorAll("[type=checkbox]:not(:checked)").length); };
-  todo.onchange = count;
-  todo.onsubmit = (e) => {
-    e.preventDefault();
-    const name = task.value.trim(), last = todo.querySelector("fieldset label:last-of-type");
-    if (!name) return;
-    const row = last.cloneNode(true);
-    row.querySelector("input").checked = false; row.querySelector("span").textContent = name; row.querySelector("small").textContent = "";
-    last.after(row); row.scrollIntoView({ block: "nearest" }); task.value = ""; count();
-  };
-  count();
+  // One design: a part pointed at, in the code or in either picture, stands out in all three, and an underlined class
+  // is swapped for the next one, which both pictures take.
+  {
+    const same = document.querySelector(".f-s-same"), pieces = [...same.querySelectorAll("[data-part]")];
+    const single = (name) => { for (const piece of pieces) piece.classList.toggle("dim", !!name && piece.dataset.part !== name); };
+    same.addEventListener("pointerover", (e) => single(e.target.closest("[data-part]")?.dataset.part));
+    same.addEventListener("pointerleave", () => single());
+    same.addEventListener("focusin", (e) => { if (e.target.matches(":focus-visible")) single(e.target.closest("[data-part]")?.dataset.part); });
+    same.addEventListener("focusout", () => single());
+    same.addEventListener("click", (e) => {
+      const word = e.target.closest("[data-swap]");
+      if (!word) return;
+      const all = word.dataset.swap.split(" "), next = all[(all.indexOf(word.textContent) + 1) % all.length];
+      word.textContent = next; same.dataset[word.dataset.sets] = next;
+    });
+  }
 
-  // The price chart: a line at the pointer, and that moment's price above.
-  const chart = document.querySelector(".f-line"), day = chart.dataset.day.split(",").map((moment) => moment.split(" ")), cross = chart.querySelector(".cross"), dot = chart.querySelector("circle"), moment = document.querySelector(".f-trade output");
-  const point = ([x, y]) => { dot.setAttribute("cx", x); dot.setAttribute("cy", y); };
-  chart.addEventListener("pointermove", (e) => {
-    const box = chart.getBoundingClientRect(), view = chart.viewBox.baseVal, x = (e.clientX - box.left) / box.width * view.width;
-    const near = day.reduce((best, one) => (Math.abs(one[0] - x) < Math.abs(best[0] - x) ? one : best));
-    point(near); cross.setAttribute("d", `M${near[0]} 0V${view.height - 20}`); moment.textContent = `${near[3]}  ${near[2]}`;
-  });
-  chart.addEventListener("pointerleave", () => { point(day.at(-1)); cross.setAttribute("d", ""); moment.textContent = ""; });
+  // The list a model made. Rows that change places slide to them.
+  {
+    const maker = document.querySelector(".f-maker"), todo = maker.querySelector(".f-todo"), left = todo.querySelector("output"), task = todo.elements.task, list = todo.querySelector(".f-list"), far = todo.querySelector(".f-far"), log = maker.querySelector("main"), tray = maker.querySelector("footer"), asks = [...tray.querySelectorAll("button")], again = tray.querySelector(".again");
+    const has = new Set(), firstRows = [...list.children], firstTicks = firstRows.map((row) => !!row.querySelector("input")?.checked), firstLog = [...log.children];
+    const shift = (change) => {
+      const before = new Map([...list.children].filter((row) => !row.hidden).map((row) => [row, row.offsetTop]));
+      change();
+      if (calm.matches) return;
+      for (const row of list.children) {
+        if (row.hidden) continue;
+        const was = before.get(row), move = was === undefined ? null : was - row.offsetTop;
+        if (move === null) row.animate([{ opacity: 0, translate: "0 8px" }, {}], { duration: 260, easing: "ease-out" });
+        else if (move) row.animate([{ translate: `0 ${move}px` }, {}], { duration: 420, easing: "cubic-bezier(.3,1.15,.5,1)" });
+      }
+    };
+    const ticked = (row) => (row.querySelector("input")?.checked ? 1 : 0);
+    function arrange() {
+      const rows = [...list.children].filter((row) => row.tagName === "LABEL"), heads = [...list.querySelectorAll("h5")];
+      // the order they were made in, then what was asked for
+      rows.sort((a, b) => a.dataset.made - b.dataset.made);
+      if (has.has("last")) rows.sort((a, b) => ticked(a) - ticked(b));
+      for (const head of heads) head.hidden = !has.has("group");
+      list.append(...(has.has("group") ? heads.flatMap((head) => [head, ...rows.filter((row) => row.dataset.group === head.dataset.group)]) : [...heads, ...rows]));
+    }
+    const count = () => {
+      const ticks = [...todo.querySelectorAll("[type=checkbox]")], open = ticks.filter((tick) => !tick.checked).length;
+      left.textContent = todo.dataset.left.replace("{n}", open);
+      far.classList.toggle("on", has.has("bar")); far.style.setProperty("--done", `${(1 - open / ticks.length) * 100}%`);
+    };
+    let made = 0;
+    for (const row of firstRows) if (row.tagName === "LABEL") row.dataset.made = made++;
+    todo.onchange = (e) => {
+      count();
+      if (!has.has("last") || e.target.type !== "checkbox") return;
+      // the tick is seen before its row moves; moved rows lose the focus, so it is given back
+      setTimeout(() => { const at = document.activeElement; shift(arrange); if (list.contains(at)) at.focus({ preventScroll: true }); }, calm.matches ? 0 : 260);
+    };
+    todo.onsubmit = (e) => {
+      e.preventDefault();
+      const name = task.value.trim();
+      if (!name) return;
+      const row = list.querySelector("label").cloneNode(true);
+      row.querySelector("input").checked = false; row.querySelector("span").textContent = name; row.querySelector("small").textContent = "";
+      row.dataset.group = 0; row.dataset.made = made++;
+      shift(() => { list.append(row); arrange(); });
+      list.scrollTo({ top: row.offsetTop - list.offsetTop - list.clientHeight / 2, behavior: calm.matches ? "auto" : "smooth" }); task.value = ""; count();
+    };
+    count();
+    const tell = (piece) => { piece.classList.add("f-come"); log.append(piece); log.scrollTo({ top: log.scrollHeight, behavior: calm.matches ? "auto" : "smooth" }); return piece; };
+    const say = (text, name = "") => { const p = document.createElement("p"); p.textContent = text; p.className = name; return p; };
+    async function ask(button) {
+      if (tray.classList.contains("busy")) return;
+      const { does, reply, code } = button.dataset;
+      if (does === "again") {
+        has.clear(); log.replaceChildren(...firstLog);
+        shift(() => { list.replaceChildren(...firstRows); firstRows.forEach((row, i) => { const tick = row.querySelector("input"); if (tick) tick.checked = firstTicks[i]; }); arrange(); });
+        count(); asks.forEach((one) => { one.hidden = one === button; });
+        return;
+      }
+      tray.classList.add("busy");
+      tell(say(button.textContent, "mine"));
+      await wait(calm.matches ? 0 : 420);
+      const dots = document.createElement("p"); dots.className = "f-wait"; dots.append(...[0, 1, 2].map(() => document.createElement("i"))); dots.ariaHidden = "true";
+      tell(dots);
+      await wait(calm.matches ? 0 : 900);
+      dots.remove();
+      const answer = say(reply), wrote = document.createElement("code"); wrote.textContent = code; answer.append(wrote); tell(answer);
+      has.add(does); shift(arrange); count();
+      const held = document.activeElement === button;
+      button.hidden = true; again.hidden = false;
+      if (held) (asks.find((one) => one !== again && !one.hidden) ?? again).focus({ preventScroll: true });
+      tray.classList.remove("busy");
+    }
+    tray.onclick = (e) => { const button = e.target.closest("button"); if (button) { asked = true; ask(button); } };
+    // seen for the first time, the model answers one request by itself
+    let asked = false;
+    const first = new IntersectionObserver(async ([entry]) => {
+      if (!entry.isIntersecting) return;
+      first.disconnect();
+      await wait(1200);
+      if (!asked && !calm.matches) ask(asks.find((one) => one !== again));
+    }, { threshold: 0.7 });
+    first.observe(maker);
+  }
+
+  // The price chart: one day's prices, seen whole or closer, as a line or, after its update, as candles.
+  {
+    const chart = document.querySelector(".f-line"), figure = chart.closest("figure"), day = chart.dataset.day.split(",").map((moment) => moment.split(" ").map(Number)), moment = figure.querySelector("output"), W2 = 318, H2 = 108, CLOSE = Number(chart.dataset.close);
+    const spans = [...figure.querySelectorAll(".f-spans button")], versions = [...figure.querySelectorAll("figcaption button")], ease = (k) => (k < 0.5 ? 4 * k ** 3 : 1 - (2 - 2 * k) ** 3 / 2);
+    const look = (from) => {
+      const seen = day.filter(([minute]) => minute >= from).map(([, price]) => price), low = Math.min(...seen), high = Math.max(...seen), room = (high - low) * 0.12;
+      return { from, low: low - room, high: high + room, candles: chart.dataset.now === "1" ? 1 : 0 };
+    };
+    const clock = (minute) => `${Math.floor((570 + minute) / 60)}:${String(Math.round(570 + minute) % 60).padStart(2, "0")}`;
+    let view = look(0), pointed = null, moving = 0;
+    function sketch() {
+      const { from, low, high, candles } = view, x = (minute) => (minute - from) / (390 - from) * W2, y = (price) => (high - price) / (high - low) * H2, f = (n) => n.toFixed(1);
+      const size = high - low > 4 ? 2 : 0.5, each = 390 - from > 240 ? 15 : 390 - from > 90 ? 6 : 3;
+      let rules = "", bars = "";
+      for (let price = Math.ceil(low / size) * size; price < high; price += size) if (y(price) > 4) rules += `<path class="rule" d="M0 ${f(y(price))}H${W2}"/><text x="${W2 + 34}" y="${f(y(price) + 3.5)}" text-anchor="end">${price.toFixed(size < 1 ? 1 : 0)}</text>`;
+      [from, (from + 390) / 2, 390].forEach((minute, i) => { rules += `<text x="${f(x(minute))}" y="${H2 + 17}" text-anchor="${["start", "middle", "end"][i]}">${clock(minute)}</text>`; });
+      // one point past the left edge, so the line comes in from it
+      const start = Math.max(0, day.findIndex(([minute]) => minute >= from) - 1), shown = day.slice(start), trace = shown.map(([minute, price], i) => `${i ? "L" : "M"}${f(x(minute))} ${f(y(price))}`).join("");
+      if (candles > 0) for (let at = 0, before = CLOSE; at < 390; at += each) {
+        const part = day.filter(([minute]) => minute > at && minute <= at + each).map(([, price]) => price);
+        if (!part.length) continue;
+        const opened = before, ended = part.at(-1), top = Math.max(opened, ...part), bottom = Math.min(opened, ...part), middle = x(at + each / 2), wide = Math.max(2, (x(at + each) - x(at)) * 0.62);
+        before = ended;
+        if (at < from) continue;
+        // each candle grows from its middle, a little after the one before it
+        const grow = Math.min(1, Math.max(0, candles * 1.6 - (at - from) / (390 - from) * 0.6)), waist = (y(opened) + y(ended)) / 2, to = (price) => waist + (y(price) - waist) * grow, a = to(Math.max(opened, ended)), b = Math.max(a + 1, to(Math.min(opened, ended)));
+        if (grow) bars += `<path class="${ended >= opened ? "rise" : "fall"}" d="M${f(middle)} ${f(to(top))}V${f(to(bottom))}M${f(middle - wide / 2)} ${f(a)}h${f(wide)}V${f(b)}h${f(-wide)}Z"/>`;
+      }
+      const near = pointed === null ? day.at(-1) : day.filter(([minute]) => minute >= from).reduce((best, one) => (Math.abs(x(one[0]) - pointed) < Math.abs(x(best[0]) - pointed) ? one : best)), dot = `cx="${f(x(near[0]))}" cy="${f(y(near[1]))}"`;
+      moment.textContent = pointed === null ? "" : `${clock(near[0])}  ${near[1].toFixed(2)}`;
+      chart.querySelector(".base").setAttribute("d", CLOSE > low && CLOSE < high ? `M0 ${f(y(CLOSE))}H${W2}` : "");
+      chart.querySelector(".rules").innerHTML = rules; chart.querySelector(".bars").innerHTML = bars;
+      chart.querySelector(".trace").style.opacity = 1 - candles;
+      chart.querySelector(".fill").setAttribute("d", `${trace}V${H2}H${f(x(shown[0][0]))}Z`); chart.querySelector(".price").setAttribute("d", trace);
+      chart.querySelector(".cross").setAttribute("d", pointed === null ? "" : `M${f(x(near[0]))} 0V${H2}`);
+      for (const circle of chart.querySelectorAll("circle")) { circle.setAttribute("cx", f(x(near[0]))); circle.setAttribute("cy", f(y(near[1]))); }
+      chart.querySelector(".pulse").style.display = pointed === null ? "" : "none";
+    }
+    function moveTo(to) {
+      const was = view, begun = performance.now(), mine = ++moving;
+      (function step(now) {
+        if (mine !== moving) return;
+        const k = calm.matches ? 1 : Math.min(1, Math.max(0, now - begun) / 620), e = ease(k);
+        view = Object.fromEntries(Object.keys(to).map((key) => [key, was[key] + (to[key] - was[key]) * e]));
+        sketch();
+        if (k < 1) requestAnimationFrame(step);
+      })(begun);
+    }
+    const choose = (buttons, one) => { buttons.forEach((button) => { button.ariaPressed = String(button === one); }); one.parentNode.style.setProperty("--at", buttons.indexOf(one)); };
+    let from = 0;
+    spans.forEach((button) => { button.onclick = () => { choose(spans, button); from = Number(button.dataset.from); moveTo(look(from)); }; });
+    versions.forEach((button, i) => { button.onclick = () => {
+      if (chart.dataset.now === String(i)) return;
+      choose(versions, button); chart.dataset.now = i;
+      figure.classList.remove("fresh"); void figure.offsetWidth; figure.classList.add("fresh");
+      moveTo(look(from));
+    }; });
+    chart.addEventListener("pointermove", (e) => {
+      const box = chart.getBoundingClientRect();
+      pointed = Math.max(0, Math.min(W2, (e.clientX - box.left) / box.width * chart.viewBox.baseVal.width)); sketch();
+    });
+    chart.addEventListener("pointerleave", () => { pointed = null; sketch(); });
+    sketch();
+  }
 
   // A word whose letters are filled by a shader, as a gradient fills text: colors that fold like silk, dragged along by
   // the pointer. How far each spot of color has been dragged is kept on a small grid that the shader reads.

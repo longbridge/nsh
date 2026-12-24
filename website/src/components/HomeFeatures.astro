@@ -42,6 +42,16 @@ const styles = paint(`<View class="flex-1 md:flex-row">
       rounded-full glass" />
   </View>
 </View>`);
+// The lines of each part, which features.js ties to that part of the pictures, and the classes that can be swapped.
+const parts: [string, number, number][] = [['chats', 1, 3], ['title', 4, 5], ['said', 5, 9], ['answer', 9, 10], ['composer', 10, 13]];
+const swaps: [string, string, string][] = [['rounded-full', 'turn', 'rounded-full rounded-xl rounded-md'], ['bg-lime-200', 'said', 'bg-lime-200 bg-sky-200 bg-violet-200 bg-amber-200'], ['glass', 'bar', 'glass bg-white']];
+const swap = (code: string, [name, sets, all]: [string, string, string]) => code.replace(name, `<button type="button" data-sets="${sets}" data-swap="${all}">${name}</button>`);
+const rows = styles.split('\n');
+const linked = rows.map((row, i) => {
+  const part = parts.find(([, from, to]) => i >= from && i < to);
+  const text = i >= 5 && i < 9 ? swaps.slice(0, 2).reduce(swap, row) : i === 12 ? swap(row, swaps[2]) : row;
+  return part ? `<span data-part="${part[0]}">${text}</span>` : text;
+}).join('\n');
 // A day's line for each stock, down or up as its change is.
 const spark = (change: string, i: number) => {
   const fall = change[0] !== '+';
@@ -79,8 +89,8 @@ const typing = show.type.steps.split(' / ').map((step) => step.split(': ')).map(
     <div class="f-two">
       {rest.map((c) => (
         <article>
-          <div class={`f-show f-s-${c.id}`} aria-hidden={c.id === 'model' || c.id === 'parts' ? undefined : 'true'}>
-            {c.id === 'same' && <><pre set:html={styles} /><HomeAsk /><HomeAsk wide /></>}
+          <div class={`f-show f-s-${c.id}`} aria-hidden={c.id === 'shader' ? 'true' : undefined}>
+            {c.id === 'same' && <><pre set:html={linked} /><HomeAsk /><HomeAsk wide /></>}
             {c.id === 'parts' && <HomeParts parts={show.parts} />}
             {c.id === 'shader' && <canvas data-word={show.shader}></canvas>}
             {c.id === 'embed' && <HomeTrade trade={show.embed} stock={stocks[1]} />}
@@ -88,6 +98,7 @@ const typing = show.type.steps.split(' / ').map((step) => step.split(': ')).map(
           </div>
           <h3>{c.title}</h3>
           <p>{c.body} <a class="h-link" href={link(c.href)}>{c.cta}</a></p>
+          <p class="f-hint">{c.hint}</p>
         </article>
       ))}
     </div>

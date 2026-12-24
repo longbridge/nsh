@@ -7,9 +7,9 @@ const { wide = false } = Astro.props;
 const bar = (width: number) => `width:${width}px`;
 ---
 
-<div class:list={['f-ask', { 'f-wide': wide }]}>
+<div class:list={['f-ask', { 'f-wide': wide }]} aria-hidden="true">
   {wide && (
-    <aside class="f-glass">
+    <aside class="f-glass" data-part="chats">
       <p class="f-dots"><i></i></p>
       <p class="f-new"><Fragment set:html={icon('plus', 14)} /><var style={bar(52)} /></p>
       <small><var style={bar(30)} /></small>
@@ -18,12 +18,12 @@ const bar = (width: number) => `width:${width}px`;
   )}
   <section>
     {!wide && <header>9:41<i></i></header>}
-    <h4><var style={bar(64)} /></h4>
-    <p class="mine"><var style={bar(116)} /></p>
-    <div>
+    <h4 data-part="title"><var style={bar(64)} /></h4>
+    <p class="mine" data-part="said"><var style={bar(116)} /></p>
+    <div data-part="answer">
       {[188, 172, 124].map((width) => <p><var style={bar(width)} /></p>)}
       <HomeHills id={wide ? 'hills-wide' : 'hills'} />
     </div>
-    <footer class="f-glass" data-lens="11,16,3.5"><var style={bar(72)} /><b set:html={icon('up', 16)} /></footer>
+    <footer class="f-glass" data-part="composer" data-lens="11,16,3.5"><var style={bar(72)} /><b set:html={icon('up', 16)} /></footer>
   </section>
 </div>
