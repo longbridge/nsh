@@ -138,8 +138,8 @@ keeps `columns` in sync with that event: passing the previous input sequence aga
 
 The header window lists definition indexes, not column identities. A retained index can point at a different
 key. Its title and controls are rebuilt when the key, title, alignment, sortability or resize setting changes,
-not for width changes alone. The texts of native cells follow `Dt::columns_rev`, which moves with the definitions
-only: hovers, selections and width drags read no text again.
+not for width changes alone. The texts of native cells follow `Dt::columns_rev`, which moves when the sequence of
+keys changes: hovers, selections and width drags read no text again, nor do widths the app writes back.
 
 ## Hidden columns
 
