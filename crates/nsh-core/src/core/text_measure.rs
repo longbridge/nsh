@@ -545,19 +545,54 @@ pub(super) fn text_lines<M: TextEngine>(
     EventPayload::TextLayout(lines)
 }
 
-/// `text` with its fonts scaled down (to at least `min`) until it fits
-/// `size` within its line limit: the largest scale that fits, by
-/// bisection. Adds the texts it prepares to `prepares`.
+/// How many equal steps there are from the smallest scale of a fitted text
+/// to its full size.
+const FIT_STEPS: u32 = 128;
+
+/// The scale at `step` of the [`FIT_STEPS`] from `min` up to the full size
+/// (not included), by halving the range as a bisection does. Its rounding
+/// matters: near the size of its box, a scale of the same step worked out
+/// another way may fit where this one does not.
+fn fit_scale(min: f32, step: u32) -> f32 {
+    debug_assert!(step < FIT_STEPS);
+    let (mut low, mut high) = ((0, min), (FIT_STEPS, 1.0));
+    while low.0 < step {
+        let half = ((low.0 + high.0) / 2, (low.1 + high.1) / 2.0);
+        if step < half.0 {
+            high = half;
+        } else {
+            low = half;
+        }
+    }
+    low.1
+}
+
+/// How far past its box a fitted text may go: the rounding of the box and
+/// of the measured size to device pixels.
+const FIT_SLACK: Points = Points(0.5);
+
+/// `cx`'s text with its fonts scaled down (to at least `min`) until it fits
+/// `size` within its line limit, and its typesetting state: the scale of a
+/// step ([`fit_scale`]) that fits while the next does not, which is the
+/// largest that fits as long as a smaller text never takes more room.
+///
+/// Each scale tried is a new typesetting, most of a text's cost, so the
+/// first is the one the text's size at full scale gives ([`fitting_scale`]).
+/// A text on one line then goes by the widths it had at the last two: fonts
+/// are not quite as wide as their size says (San Francisco is spaced by its
+/// size). Lines that wrap tell less, and their heights are rounded, so
+/// others look around the last scale, further each time.
 pub(super) fn fitted<M: TextEngine>(
     engine: &M,
-    text: &AttributedText,
-    alignments: &crate::AttachmentAlignments,
-    options: &crate::TextOptions,
+    cache: &mut MeasureCache<M::Prepared>,
+    cx: &mut TextContext<M::Prepared>,
     size: Size<Points>,
     min: f32,
-    prepares: &std::cell::Cell<u64>,
-) -> AttributedText {
-    let scaled = |scale: f32| {
+) -> (Arc<AttributedText>, Rc<M::Prepared>) {
+    if min >= 1.0 {
+        return (cx.text.clone(), prepared_of(engine, cache, cx));
+    }
+    let scaled = |text: &AttributedText, scale: f32| {
         let mut t = text.clone();
         if let Some(strut) = &mut t.paragraph_strut {
             strut.font_size *= scale;
@@ -570,48 +605,147 @@ pub(super) fn fitted<M: TextEngine>(
         }
         t
     };
-    let fits = |t: &AttributedText| {
-        // Untruncated, the text must be no taller than its truncated self
-        // (nothing cut) and than the box.
-        let all = AttributedText {
-            max_lines: 0,
-            ..t.clone()
-        };
-        prepares.set(prepares.get() + 1);
-        let full = engine.measure(
-            &engine.prepare_with(&all, alignments, options),
-            Some(size.width),
-        );
-        let limited = if t.max_lines > 0 {
-            prepares.set(prepares.get() + 1);
-            engine
-                .measure(
-                    &engine.prepare_with(t, alignments, options),
-                    Some(size.width),
-                )
-                .height
-        } else {
-            Points(f32::INFINITY)
-        };
-        full.height <= size.height.min(limited) + Points(0.5)
-            && full.width <= size.width + Points(0.5)
+    let limited = cx.text.max_lines > 0;
+    // More paragraphs than lines are cut at any size, unless their lines are
+    // as low as the slack.
+    let breaks = cx.text.text.trim_end_matches('\n').matches('\n').count();
+    let lowest = |s: &crate::TextSpan| match s.style.line_height.0 {
+        height if height > 0.0 => height,
+        _ => s.style.font_size.0,
     };
-    if fits(text) {
-        return text.clone();
+    if limited
+        && breaks >= cx.text.max_lines as usize
+        && (cx.text.spans.iter()).all(|s| lowest(s) * min > 2.0 * FIT_SLACK.0)
+    {
+        let t = scaled(&cx.text, min);
+        cache.prepares += 1;
+        let prepared = Rc::new(engine.prepare_with(&t, &cx.alignments, &cx.options));
+        return (Arc::new(t), prepared);
     }
-    let (mut lo, mut hi) = (min, 1.0f32);
-    if !fits(&scaled(lo)) {
-        return scaled(lo);
+    let own = prepared_of(engine, cache, cx);
+    let (text, alignments, options) = (&cx.text, &cx.alignments, &cx.options);
+    let mut prepare = |t: &AttributedText| {
+        cache.prepares += 1;
+        Rc::new(engine.prepare_with(t, alignments, options))
+    };
+    let in_box = |all: Size<Points>| {
+        all.height <= size.height + FIT_SLACK && all.width <= size.width + FIT_SLACK
+    };
+
+    // Without its limit, the text must be no taller than with it (nothing
+    // is cut) and than the box.
+    let all = if limited {
+        prepare(&AttributedText {
+            max_lines: 0,
+            ..AttributedText::clone(text)
+        })
+    } else {
+        own.clone()
+    };
+    let full = engine.measure(&all, Some(size.width));
+    let limit = if limited {
+        engine.measure(&own, Some(size.width)).height
+    } else {
+        Points(f32::INFINITY)
+    };
+    if in_box(full) && full.height <= limit + FIT_SLACK {
+        return (text.clone(), own);
     }
-    for _ in 0..7 {
-        let mid = (lo + hi) / 2.0;
-        if fits(&scaled(mid)) {
-            lo = mid;
+
+    let step_of = |scale: f32| ((scale - min) / (1.0 - min) * FIT_STEPS as f32) as u32;
+    let line = engine.measure(&all, None);
+    let one_line = text.no_wrap || text.max_lines == 1;
+    // A text on one line, in a box as tall as it: its width alone decides.
+    let by_width = text.max_lines == 1 && in_box(Size::new(Points::ZERO, line.height));
+
+    // The steps not known to fit or not to, and the largest that fits.
+    let mut open = 0..FIT_STEPS;
+    let mut best = None;
+    let mut step = step_of(fitting_scale(line, size, text.max_lines, one_line));
+    // The scale tried last and the text's width on one line there.
+    let mut last = (1.0, line.width.0);
+    let (mut tries, mut stride) = (0, 8);
+    let smallest = loop {
+        step = step.clamp(open.start, open.end - 1);
+        let scale = fit_scale(min, step);
+        let mut t = scaled(text, scale);
+        t.max_lines = 0;
+        let all = prepare(&t);
+        t.max_lines = text.max_lines;
+        let full = engine.measure(&all, Some(size.width));
+        // One too large for the box needs no comparison with its limited
+        // self.
+        let own = if !in_box(full) {
+            None
+        } else if limited {
+            let own = prepare(&t);
+            let height = engine.measure(&own, Some(size.width)).height;
+            (full.height <= height + FIT_SLACK).then_some(own)
         } else {
-            hi = mid;
+            Some(all.clone())
+        };
+        let fits = own.is_some();
+        match own {
+            Some(own) => {
+                best = Some((t, own));
+                open.start = step + 1;
+            }
+            None => open.end = step,
         }
+        if open.is_empty() {
+            break all;
+        }
+        tries += 1;
+        step = if by_width && tries < 4 {
+            // One that fits is on one line already.
+            let width = if fits {
+                full.width.0
+            } else {
+                engine.measure(&all, None).width.0
+            };
+            let per_scale = (width - last.1) / (scale - last.0);
+            last = (scale, width);
+            step_of(scale + (size.width.0 - width) / per_scale)
+        } else {
+            let half = (open.end - open.start) / 2;
+            let next = match (fits, &best) {
+                (true, _) => open.start + half.min(stride - 1),
+                (false, Some(_)) => open.start + half,
+                (false, None) => open.end.saturating_sub(stride),
+            };
+            stride *= 2;
+            next
+        };
+    };
+    let (text, prepared) = best.unwrap_or_else(|| {
+        // Not even the smallest fits, which was typeset last: cut at that
+        // size.
+        let t = scaled(text, min);
+        let prepared = if limited { prepare(&t) } else { smallest };
+        (t, prepared)
+    });
+    (Arc::new(text), prepared)
+}
+
+/// About how much a text has to be scaled to fit `room` in `max_lines`
+/// (0: any number), from its size on one line at full scale.
+fn fitting_scale(line: Size<Points>, room: Size<Points>, max_lines: u32, one_line: bool) -> f32 {
+    /// How much of their width lines broken between words fill.
+    const FILLED: f32 = 0.93;
+    let (width, height) = (
+        room.width.0 / line.width.0,
+        (room.height + FIT_SLACK).0 / line.height.0,
+    );
+    // Scaled, a text that wraps has lower lines and also fewer.
+    let wrapped = (width * height * FILLED).sqrt();
+    if one_line || wrapped <= width {
+        return width.min(height);
     }
-    scaled(lo)
+    if max_lines > 0 {
+        wrapped.min(width * FILLED * max_lines as f32)
+    } else {
+        wrapped
+    }
 }
 
 /// Min-content keeps every unbreakable segment intact. Measure the styled

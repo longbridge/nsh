@@ -1297,18 +1297,7 @@ impl<M: TextEngine> Core<M> {
                     if matches!(&cx.laid_out, Some(l) if l.content == content) {
                         break 'text;
                     }
-                    let trials = std::cell::Cell::new(0);
-                    let text = Arc::new(fitted(
-                        engine,
-                        &cx.text,
-                        &cx.alignments,
-                        &cx.options,
-                        size,
-                        min,
-                        &trials,
-                    ));
-                    cache.prepares += trials.get() + 1;
-                    let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
+                    let (text, prepared) = fitted(engine, cache, cx, size, min);
                     let text_layout = engine.layout(&prepared, size);
                     commit_text(
                         engine,
