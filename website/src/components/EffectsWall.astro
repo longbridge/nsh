@@ -2,8 +2,10 @@
 // The Effects wall: the page's head, then the tiles in a mosaic
 // (`lib/mosaic.ts`), laid out when the page is built.
 import Button from './ui/Button.astro';
+import EffectMoves from './EffectMoves.astro';
 import EffectTile from './EffectTile.astro';
-import type { Effect } from '../lib/effects';
+import { hasPlayer } from '../lib/demo.js';
+import { RUNTIME, type Effect } from '../lib/effects';
 import { mosaic } from '../lib/mosaic';
 import { EFFECTS_URL } from '../lib/site';
 
@@ -16,7 +18,8 @@ const submitUrl = `${EFFECTS_URL}/blob/main/CONTRIBUTING.md#adding-one`;
 const tiles = mosaic(effects.length);
 ---
 
-<div class="effects" lang="en">
+<EffectMoves />
+<div class="effects" lang="en" data-runtime={hasPlayer() ? JSON.stringify(RUNTIME) : undefined}>
   <div class="effects__head page-head">
     <h1>Effects</h1>
     <p class="page-head__lead">Cards, glass and type in motion. Open one to try it and read its source.</p>

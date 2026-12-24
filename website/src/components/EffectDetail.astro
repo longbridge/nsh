@@ -5,12 +5,13 @@
 // reader's own device; a `phone` one runs as on a phone, in a drawn frame, and
 // on a phone's screen fills the stage without it. The effect's still covers the
 // demo until it has drawn (`initStage`).
+import EffectMoves from './EffectMoves.astro';
 import EffectTile from './EffectTile.astro';
 import Badge from './ui/Badge.astro';
 import Button from './ui/Button.astro';
 import { hasPlayer } from '../lib/demo.js';
 import { sourceParts } from '../lib/effect-source';
-import { CREDITED, effectSource, mediaHref, photographers, moreEffects, sourcesOf, type Effect } from '../lib/effects';
+import { CREDITED, effectSource, mediaHref, opensWith, photographers, RUNTIME, stagedPlayer, moreEffects, sourcesOf, type Effect } from '../lib/effects';
 import { BASE, url } from '../lib/site';
 
 export interface Props {
@@ -25,7 +26,8 @@ const around = (step: number) => effects[(at + step + effects.length) % effects.
 const more = moreEffects(effect, effects);
 const player = `${BASE}play/index.html?theme=dark#${effect.demo}`;
 const framed = effect.stage === 'phone';
-const staged = framed ? player.replace('?', '?idiom=phone&') : player;
+const staged = stagedPlayer(effect);
+const opens = (other: Effect) => (hasPlayer() ? JSON.stringify(opensWith(other)) : undefined);
 // The demo's own opening, where the catalog has it, falls on what the demo then
 // draws; the tile's picture is shown whole.
 const { poster, stage: opening, tall, square } = effect.media;
@@ -38,7 +40,8 @@ const arrow = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="curre
 const external = arrow('M7 7h10v10M7 17 17 7');
 ---
 
-<div class="effect" lang="en">
+<EffectMoves />
+<div class="effect" lang="en" data-runtime={hasPlayer() ? JSON.stringify(RUNTIME) : undefined}>
   <div class="effect__bar">
     <Button variant="ghost" size="sm" href={url('effects')}>
       <Fragment set:html={arrow('m12 19-7-7 7-7M19 12H5')} />
@@ -46,11 +49,11 @@ const external = arrow('M7 7h10v10M7 17 17 7');
     </Button>
     {effects.length > 1 && (
       <nav aria-label="Effects">
-        <Button variant="ghost" size="sm" href={url(`effects/${around(-1).id}`)} rel="prev" title={around(-1).name}>
+        <Button variant="ghost" size="sm" href={url(`effects/${around(-1).id}`)} rel="prev" title={around(-1).name} data-opens={opens(around(-1))}>
           <Fragment set:html={arrow('m15 18-6-6 6-6')} />
           Previous
         </Button>
-        <Button variant="ghost" size="sm" href={url(`effects/${around(1).id}`)} rel="next" title={around(1).name}>
+        <Button variant="ghost" size="sm" href={url(`effects/${around(1).id}`)} rel="next" title={around(1).name} data-opens={opens(around(1))}>
           Next
           <Fragment set:html={arrow('m9 18 6-6-6-6')} />
         </Button>
@@ -60,12 +63,12 @@ const external = arrow('M7 7h10v10M7 17 17 7');
 
   <div class="effect__stage" data-stage={effect.stage}>
     {hasPlayer()
-      ? <div class="effect__device"><iframe src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
+      ? <div class="effect__device"><iframe data-src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
           {still && (
             <div class="effect__still" data-scene={effect.scene}>
               {openings
-                ? Object.entries(openings).map(([shape, src]) => <img data-opening={shape} src={mediaHref(src)} alt="" loading="lazy" fetchpriority="high" draggable="false" />)
-                : <img src={mediaHref(still)} alt="" fetchpriority="high" draggable="false" />}
+                ? Object.entries(openings).map(([shape, src]) => <img data-opening={shape} src={mediaHref(src)} alt="" loading="lazy" decoding="sync" fetchpriority="high" draggable="false" />)
+                : <img src={mediaHref(still)} alt="" decoding="sync" fetchpriority="high" draggable="false" />}
             </div>
           )}
         </div>
@@ -154,7 +157,10 @@ const external = arrow('M7 7h10v10M7 17 17 7');
      name shows under it on the first screen. `svh`: a phone's address bar
      coming and going does not resize the app. */
   .effect__stage {
+    /* What a low window shows under the bar and the row of links, with room below to scroll the page past the demo. */
+    --seen: max(16rem, 100svh - var(--nav-height) - 4.25rem);
     position: relative;
+    max-height: var(--seen);
     height: clamp(38rem, 100svh - var(--nav-height) - 11rem, 48rem);
     overflow: hidden;
     border: 1px solid var(--border);
@@ -164,11 +170,11 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   /* On a tablet held upright it is not higher than wide, and has a little more of the width. */
   @media (min-width: 641px) and (max-width: 800px) {
     .effect { width: calc(100% - 2rem); }
-    .effect__stage:not([data-stage="phone"]) { max-height: calc(100vw - 2.25rem); }
+    .effect__stage:not([data-stage="phone"]) { max-height: min(100vw - 2.25rem, var(--seen)); }
   }
   /* Nor higher for its width than the wide pictures are, on one held across. */
   @media (min-width: 900px) {
-    .effect__stage:not([data-stage="phone"], :has([data-scene="fixed"])) { max-height: calc((100vw - 3rem) * 0.597); }
+    .effect__stage:not([data-stage="phone"], :has([data-scene="fixed"])) { max-height: min((100vw - 3rem) * 0.597, var(--seen)); }
   }
   .effect__device { position: relative; height: 100%; }
   /* Over the demo until it has drawn; without JavaScript it stays. */
@@ -195,8 +201,28 @@ const external = arrow('M7 7h10v10M7 17 17 7');
     .effect__still:has([data-opening="square"]) [data-opening="tall"] { display: block; }
   }
   .effect__still[data-drawn] { visibility: hidden; opacity: 0; }
+  /* While the demo loads the pointer says so, and so does a thin line, when it takes longer than a moment. */
+  .effect__still[data-loading] { pointer-events: auto; cursor: progress; }
+  .effect__still[data-loading]::after {
+    content: "";
+    position: absolute;
+    inset: auto auto 0 0;
+    width: 30%;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, rgb(255 255 255 / 75%), transparent);
+    opacity: 0;
+    animation: effect-loading 1.6s ease-in-out 600ms infinite;
+  }
+  @keyframes effect-loading {
+    from { opacity: 1; transform: translateX(-100%); }
+    to { opacity: 1; transform: translateX(334%); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .effect__still[data-loading]::after { width: 100%; background: rgb(255 255 255 / 45%); animation: effect-waits 1ms 600ms forwards; }
+    @keyframes effect-waits { to { opacity: 1; } }
+  }
   @media (prefers-reduced-motion: no-preference) {
-    .effect__still { transition: opacity 180ms ease, visibility 180ms; }
+    .effect__still { transition: opacity 200ms ease, visibility 200ms; }
   }
   .effect__stage .effect__needs:not([hidden]) {
     position: absolute;
@@ -259,6 +285,8 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   .effect__code { margin-top: 0.75rem; }
   .effect__code pre { margin: 0; }
   .effect__code pre code { max-height: 36rem; overflow: auto; }
+  /* A block of lines (`lib/effect-source.ts`): out of sight it only takes its room. */
+  .effect__code .b { display: block; content-visibility: auto; contain-intrinsic-block-size: auto calc(var(--lines) * 1lh); }
   /* `lib/effect-source.ts` writes these classes for the site's code colors. */
   .effect__code .k { color: var(--code-keyword) !important; }
   .effect__code .s { color: var(--code-string) !important; }
@@ -285,9 +313,8 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   }
   @media (max-width: 640px) {
     .effect { width: calc(100% - 2rem); }
-    /* As high for its width on every phone, so a scene has one shape there and falls on its still.
-       Room beside and below to scroll the page past the demo. */
-    .effect__stage, .effect__stage[data-stage="phone"] { height: auto; max-height: 50rem; aspect-ratio: 358 / 720; }
+    /* As high for its width on every phone whose window has room for it. */
+    .effect__stage, .effect__stage[data-stage="phone"] { width: 100%; height: auto; max-height: min(50rem, var(--seen)); aspect-ratio: 358 / 720; }
     /* On a phone's own screen the app has a phone's width as well, scaled to the stage's. */
     [data-stage="phone"] .effect__device { container-type: size; }
     [data-stage="phone"] :is(iframe, .effect__still) {

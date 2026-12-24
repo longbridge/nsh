@@ -6,6 +6,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { effectsRoot } from './demo.js';
+import { BASE, url } from './site';
 import { currentVersion, isLatestVersion } from './versions';
 
 /** How a page shows the running demo: filling the stage, or in a phone's frame. */
@@ -38,6 +39,12 @@ export interface Photo {
 }
 
 export type Platform = 'iOS' | 'Android' | 'macOS' | 'Windows' | 'Linux' | 'Web';
+
+/** The addresses `opensWith` gives, and the stills by the stage's shape. */
+export interface Opens {
+  files: string[];
+  stills: { wide?: string; tall?: string; square?: string };
+}
 
 export interface Effect {
   /** The page's address: `/effects/<id>`. */
@@ -179,6 +186,22 @@ export function mediaFiles(): { id: string; file: string; path: string }[] {
 
 /** A media file's address. The site holds the files once, at its root, whatever the version's base. */
 export const mediaHref = (path: string) => `/${path}`;
+
+/** The address of the player with the demo of `effect` as its page shows it, dark as the effects are. */
+export const stagedPlayer = (effect: Effect) => `${BASE}play/index.html?${effect.stage === 'phone' ? 'idiom=phone&' : ''}theme=dark#${effect.demo}`;
+
+/** What the page of `effect` loads first, for `initTiles` to load as the reader reaches for its tile. */
+export const opensWith = (effect: Effect): Opens => {
+  const { stage, tall, square, poster } = effect.media;
+  const href = (path?: string) => path && mediaHref(path);
+  return {
+    files: [url(`effects/${effect.id}`), stagedPlayer(effect).split('#')[0], `${BASE}play/demos/${effect.demo}.js`],
+    stills: { wide: href(stage ?? poster), tall: href(effect.stage === 'phone' ? undefined : tall), square: href(effect.stage === 'phone' ? undefined : square) },
+  };
+};
+
+/** The player's runtime, the same for every effect. */
+export const RUNTIME = [`${BASE}play/nsh.js`, `${BASE}play/nsh.wasm`];
 
 /** Photographs by who took them. */
 export function photographers(photos: Photo[]): { name: string; pages: string[] }[] {

@@ -79,7 +79,7 @@ function stage(canvases: ReturnType<typeof canvasAt>[]) {
     getElementById: (id: string) => (id === 'app' ? app : status),
   };
   const still = { dataset: {} as Record<string, string> };
-  client.initStage({ dataset: { stage: 'desktop' }, querySelector: (what: string) => (what === 'iframe' ? { contentDocument: page } : what === '.effect__still' ? still : null) } as never);
+  client.initStage({ dataset: { stage: 'desktop' }, querySelector: (what: string) => (what === 'iframe' ? { contentDocument: page, dataset: { src: '/play/index.html#fx-some' } } : what === '.effect__still' ? still : null) } as never);
   let now = 0;
   return (ms: number) => {
     for (const end = now + ms; now < end; ) {
@@ -106,6 +106,27 @@ test('a shader that is never drawn does not hold the still for good', () => {
   expect(run(1000)).toBe(true);
 });
 
+test('the demo starts after the tile has grown into the stage, and the page says that it loads', async () => {
+  let grown = () => {};
+  (globalThis as { effectMoved?: Promise<void> }).effectMoved = new Promise((done) => (grown = done));
+  globalThis.requestAnimationFrame = ((frame: (now: number) => void) => frames.push(frame)) as never;
+  const frame = { dataset: { src: '/play/index.html#fx-some' }, contentDocument: { getElementById: () => null, URL: 'about:blank' } } as { src?: string };
+  const still = { dataset: {} as Record<string, string> };
+  client.initStage({ dataset: { stage: 'wide' }, querySelector: (what: string) => (what === 'iframe' ? frame : what === '.effect__still' ? still : null) } as never);
+  for (const next of frames.splice(0)) next(16);
+  await Bun.sleep(0);
+  expect([frame.src, still.dataset.loading]).toEqual([undefined, '']);
+  grown();
+  await Bun.sleep(0);
+  expect(frame.src).toBe('/play/index.html#fx-some');
+  delete (globalThis as { effectMoved?: Promise<void> }).effectMoved;
+});
+
+test('the still that is loaded ahead has the shape of the stage it will open on', () => {
+  const windows = [[360, 640], [390, 664], [430, 932], [744, 1133], [820, 1180], [844, 390], [1024, 768], [1440, 780], [1440, 900], [1920, 1080]];
+  expect(windows.map(([width, height]) => client.shapeIn(width, height))).toEqual(['tall', 'tall', 'tall', 'square', 'square', 'wide', 'wide', 'wide', 'wide', 'wide']);
+});
+
 test('without WebGL 2 the still stays, with a line that says why', () => {
   const asked = globalThis.document;
   try {
@@ -113,11 +134,11 @@ test('without WebGL 2 the still stays, with a line that says why', () => {
       globalThis.document = { createElement: () => ({ getContext: () => (webgl ? {} : null) }) } as never;
       globalThis.requestAnimationFrame = ((frame: (now: number) => void) => frames.push(frame)) as never;
       frames = [];
-      const frame = { removed: false, remove: () => void (frame.removed = true) };
+      const frame = { dataset: {}, removed: false, remove: () => void (frame.removed = true) };
       const needs = { hidden: true, textContent: '', dataset: { text: 'It needs WebGL 2.' } };
       const parts: Record<string, unknown> = { iframe: frame, '.effect__still': { dataset: {} }, '.effect__needs': needs };
       client.initStage({ dataset: { stage: 'wide' }, querySelector: (what: string) => parts[what] } as never);
-      expect([webgl, frame.removed, needs.hidden, needs.textContent, frames.length]).toEqual(webgl ? [true, false, true, '', 1] : [false, true, false, 'It needs WebGL 2.', 0]);
+      expect([webgl, frame.removed, needs.hidden, needs.textContent, frames.length]).toEqual(webgl ? [true, false, true, '', 2] : [false, true, false, 'It needs WebGL 2.', 0]);
     }
   } finally {
     globalThis.document = asked;

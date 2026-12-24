@@ -4,7 +4,8 @@
 // middle of the screen (`lib/effects-client.ts`), and below the picture the
 // effect's name and how it is made.
 import type { HTMLAttributes } from 'astro/types';
-import { mediaHref, type Effect } from '../lib/effects';
+import { mediaHref, opensWith, type Effect } from '../lib/effects';
+import { hasPlayer } from '../lib/demo.js';
 import { url } from '../lib/site';
 
 export interface Props extends HTMLAttributes<'a'> {
@@ -17,7 +18,7 @@ const { effect, eager = false, ...rest } = Astro.props;
 const { poster, loop } = effect.media;
 ---
 
-<a class="effect-tile" href={url(`effects/${effect.id}`)} data-effect={effect.id} {...rest}>
+<a class="effect-tile" href={url(`effects/${effect.id}`)} data-effect={effect.id} data-opens={hasPlayer() ? JSON.stringify(opensWith(effect)) : undefined} {...rest}>
   <span class="effect-tile__picture">
     {poster && <img src={mediaHref(poster)} alt="" loading={eager ? 'eager' : 'lazy'} decoding="async" draggable="false" />}
     {loop && <video data-src={mediaHref(loop)} muted loop playsinline preload="none" disablepictureinpicture tabindex="-1" aria-hidden="true"></video>}
@@ -50,6 +51,8 @@ const { poster, loop } = effect.media;
   }
   .effect-tile :is(img, video) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
   .effect-tile video { opacity: 0; pointer-events: none; }
+  /* It answers in the frame of the press. */
+  .effect-tile:active .effect-tile__picture { transform: scale(0.985); }
   .effect-tile video[data-playing] { opacity: 1; }
   /* The edge is drawn over the picture: a picture of the page's own tone keeps its shape. */
   .effect-tile__picture::after {

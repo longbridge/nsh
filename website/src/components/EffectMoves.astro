@@ -1,0 +1,79 @@
+---
+// Between the wall and an effect's page the tile's picture grows into the
+// stage, and back (a view transition across the two pages). On each page the
+// one element that takes part is named as the browser changes pages and at no
+// other time: names are unique on a page, and the change of theme has none.
+// Without the feature, or with reduced motion, the pages change as any others.
+// Inline: the browser asks as it first shows the page, before modules run.
+---
+
+<script is:inline>
+  (function () {
+    var NAME = 'effect-stage';
+    var root = document.documentElement;
+    var opened = null;
+    var named = null;
+    var still = matchMedia('(prefers-reduced-motion: reduce)');
+    var idOf = function (address) {
+      var parts = new URL(address, location.href).pathname.replace(/\/$/, '').split('/');
+      return parts[parts.length - 2] === 'effects' ? parts[parts.length - 1] : null;
+    };
+    var pictureOf = function (tile) { return tile && tile.querySelector('.effect-tile__picture'); };
+    var name = function (element) {
+      if (named) named.style.viewTransitionName = '';
+      named = null;
+      delete root.dataset.effectMoves;
+      if (!element || still.matches) return;
+      var box = element.getBoundingClientRect();
+      // From or to a place out of sight it would fly across the page.
+      if (box.bottom <= 0 || box.top >= innerHeight) return;
+      named = element;
+      element.style.viewTransitionName = NAME;
+      root.dataset.effectMoves = '';
+    };
+    addEventListener('click', function (event) {
+      opened = event.target.closest ? event.target.closest('.effect-tile') : null;
+    }, true);
+    addEventListener('pageswap', function (event) {
+      if (event.viewTransition) name(pictureOf(opened) || document.querySelector('.effect__stage'));
+    });
+    addEventListener('pagereveal', function (event) {
+      opened = null;
+      name(null);
+      window.effectMoved = undefined;
+      if (!event.viewTransition) return;
+      var from = window.navigation && navigation.activation && navigation.activation.from;
+      var id = from && from.url && idOf(from.url);
+      name(document.querySelector('.effect__stage') || (id && pictureOf(document.querySelector('.effect-tile[data-effect="' + CSS.escape(id) + '"]'))));
+      var done = function () { name(null); };
+      // `initStage` starts the demo after it: starting blocks the page for some frames.
+      window.effectMoved = event.viewTransition.finished.then(done, done);
+    });
+  })();
+</script>
+
+<script is:inline type="speculationrules" set:html={JSON.stringify({ prefetch: [{ where: { selector_matches: '[data-opens]' }, eagerness: 'moderate' }] })} />
+
+<style is:global>
+  @view-transition { navigation: auto; }
+  /* The bar stays over the picture that grows. */
+  [data-effect-moves] .site-nav { view-transition-name: site-nav; }
+  ::view-transition-group(site-nav) { z-index: 1; }
+  ::view-transition-group(effect-stage) {
+    overflow: clip;
+    border-radius: var(--radius-card);
+    animation-duration: 320ms;
+    animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
+  }
+  /* Both pictures fill the shape between, so neither is stretched. */
+  ::view-transition-old(effect-stage), ::view-transition-new(effect-stage) {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    animation-duration: 320ms;
+    animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 120ms; }
+  }
+</style>

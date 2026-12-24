@@ -1,6 +1,8 @@
 // The Effects pages in the browser: which tile plays, and the
 // still that covers a detail page's demo while it loads.
 
+import type { Opens } from './effects';
+
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const touch = matchMedia('(hover: none)');
 
@@ -8,7 +10,7 @@ const touch = matchMedia('(hover: none)');
 function play(tile: HTMLElement) {
   const video = tile.querySelector('video');
   if (!video || tile.dataset.active !== undefined || reducedMotion.matches) return;
-  if ((navigator as { connection?: { saveData?: boolean } }).connection?.saveData) return;
+  if (saveData()) return;
   tile.dataset.active = '';
   if (!video.src) {
     video.src = video.dataset.src!;
@@ -28,6 +30,39 @@ function stop(tile: HTMLElement) {
   delete video.dataset.playing;
   video.pause();
   if (video.readyState > 0) video.currentTime = 0;
+}
+
+const saveData = () => (navigator as { connection?: { saveData?: boolean } }).connection?.saveData === true;
+const asked = new Set<string>();
+
+/** Loads `address` into the browser's cache, once, for the page that will ask for it. */
+async function early(address: string) {
+  if (asked.has(address)) return;
+  asked.add(address);
+  try {
+    const answer = await fetch(address, { priority: 'low' } as RequestInit);
+    // Read to its end, or the cache does not keep it; kept nowhere, as the runtime is large.
+    await answer.body?.pipeTo(new WritableStream());
+  } catch {
+    asked.delete(address);
+  }
+}
+
+/** Which of its stills an effect's page shows in a window of this size: the shape of its stage (`EffectDetail.astro`), nearly. */
+export function shapeIn(width: number, height: number): 'wide' | 'tall' | 'square' {
+  if (width <= 640) return 'tall';
+  const seen = Math.max(256, height - 128);
+  const ratio = Math.min(width - 48, 1280) / Math.min(Math.max(height - 232, 608), 768, seen, width <= 800 ? width - 36 : Infinity);
+  return ratio <= 0.9 ? 'tall' : ratio <= 1.2 ? 'square' : 'wide';
+}
+
+/** Loads what a link's page opens with as the reader reaches for it (`opensWith`). */
+function openEarly(link: HTMLElement) {
+  if (saveData() || !link.dataset.opens) return;
+  const { files, stills } = JSON.parse(link.dataset.opens) as Opens;
+  files.forEach(early);
+  const still = stills[shapeIn(innerWidth, innerHeight)] ?? stills.wide;
+  if (still) new Image().src = still;
 }
 
 let started = false;
@@ -79,6 +114,19 @@ export function initTiles() {
     else schedule();
   });
   addEventListener('load', schedule);
+  for (const link of document.querySelectorAll<HTMLElement>('[data-opens]')) {
+    for (const event of ['pointerenter', 'touchstart', 'focus']) link.addEventListener(event, () => openEarly(link), { passive: true });
+  }
+  // The runtime is the most of what an effect's page waits for: it comes once the wall is there and the browser idle.
+  const runtime = document.querySelector<HTMLElement>('[data-runtime]')?.dataset.runtime;
+  const load = () => (JSON.parse(runtime!) as string[]).forEach(early);
+  const ahead = () => (globalThis.requestIdleCallback ?? setTimeout)(load);
+  if (runtime && !saveData()) {
+    // An effect's own page needs it now, while the tile still grows into its stage.
+    if (document.querySelector('.effect__stage')) load();
+    else if (document.readyState === 'complete') ahead();
+    else addEventListener('load', ahead);
+  }
   schedule();
 }
 
@@ -155,6 +203,12 @@ export function initStage(stage: HTMLElement) {
     frame.remove();
     return;
   }
+  still.dataset.loading = '';
+  // After the tile has grown into the stage (`EffectMoves.astro`), which names it as the page is first shown.
+  requestAnimationFrame(async () => {
+    await (globalThis as { effectMoved?: Promise<void> }).effectMoved;
+    frame.src = frame.dataset.src!;
+  });
   let since = 0;
   let loading = 0;
   let page: Document | undefined;
@@ -201,8 +255,10 @@ export function initStage(stage: HTMLElement) {
   const look = (now: number) => {
     // Then a few frames more: an effect over other shaders shows them later than its own first frame.
     if (frames > 0 || ready(now)) frames++;
-    if (frames > SETTLE_FRAMES) still.dataset.drawn = '';
-    else requestAnimationFrame(look);
+    if (frames > SETTLE_FRAMES) {
+      still.dataset.drawn = '';
+      delete still.dataset.loading;
+    } else requestAnimationFrame(look);
   };
   requestAnimationFrame(look);
 }
