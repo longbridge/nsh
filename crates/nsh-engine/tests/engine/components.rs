@@ -14332,17 +14332,23 @@ import { MenuButton } from "nsh/base";
 import { Window } from "nsh/desktop";
 const chosen = signal("none");
 const dark = signal(false);
+const unread = signal(false);
 mount(() => <Window id="main"><View>
   <MenuButton accessibilityLabel="Account" title="me@example.com"
     accessibilityHint={dark() ? undefined : "Choose an appearance"}
     items={[
       { id: "settings", label: "Settings", icon: "gearshape" },
+      { id: "unread", label: "Unread", checked: unread(), closeOnSelect: false },
       { id: "", label: "Appearance", inline: true, singleSelection: true, items: [
         { id: "light", label: "Light", checked: !dark() },
         { id: "dark", label: "Dark", checked: dark() },
       ] },
     ]}
-    onSelect={({ id }) => { chosen.set(id); if (id === "dark") dark.set(true); }}>
+    onSelect={({ id }) => {
+      chosen.set(id);
+      if (id === "dark") dark.set(true);
+      if (id === "unread") unread.set(!unread());
+    }}>
     <Text>Account</Text>
   </MenuButton>
   <Text>{`Chosen: ${chosen()}`}</Text>
@@ -14352,7 +14358,8 @@ mount(() => <Window id="main"><View>
 /// `nsh/base`'s `MenuButton` covers its content with the system's button on
 /// iOS and Android: the menu's items, title and label reach it as data, a
 /// chosen item comes back as `onSelect({ id })`, and the new checks reach
-/// the same button. A section of one choice says so.
+/// the same button. A section of one choice says so, and an item that keeps
+/// the menu open, whose choice is reported alike.
 #[test]
 fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() {
     use nsh_core::platform::{MENU_BUTTON_COMPONENT, Os};
@@ -14371,9 +14378,10 @@ fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() 
             "the content shows"
         );
         let button = component_id(&initial, MENU_BUTTON_COMPONENT).expect("the system's button");
-        let appearance = |dark: bool| {
+        let menu = |unread: bool, dark: bool| {
             serde_json::json!([
                 { "id": "settings", "label": "Settings", "icon": "gearshape" },
+                { "id": "unread", "label": "Unread", "checked": unread, "closeOnSelect": false },
                 { "id": "", "label": "Appearance", "inline": true, "singleSelection": true, "items": [
                     { "id": "light", "label": "Light", "checked": !dark },
                     { "id": "dark", "label": "Dark", "checked": dark },
@@ -14382,7 +14390,7 @@ fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() 
         };
         assert_eq!(
             component_prop(&initial, button, "items"),
-            Some(appearance(false))
+            Some(menu(false, false))
         );
         assert_eq!(
             component_prop(&initial, button, "title"),
@@ -14396,18 +14404,27 @@ fn the_menu_button_gives_the_mobile_systems_their_menu_and_reports_the_choice() 
             component_prop(&initial, button, "accessibilityHint"),
             Some(serde_json::json!("Choose an appearance"))
         );
-        engine.control().dispatch_event(
-            button,
-            EventKind::NativeEvent,
-            EventPayload::Native {
-                name: "select".into(),
-                data: serde_json::json!("dark"),
-            },
+        let choose = |event: &str, id: &str| {
+            engine.control().dispatch_event(
+                button,
+                EventKind::NativeEvent,
+                EventPayload::Native {
+                    name: event.into(),
+                    data: serde_json::json!(id),
+                },
+            );
+        };
+        choose("selectOpen", "unread");
+        let updates = until(&rx, |batch| shows(batch, "Chosen: unread"));
+        assert_eq!(
+            component_prop(&updates, button, "items"),
+            Some(menu(true, false))
         );
+        choose("select", "dark");
         let updates = until(&rx, |batch| shows(batch, "Chosen: dark"));
         assert_eq!(
             component_prop(&updates, button, "items"),
-            Some(appearance(true))
+            Some(menu(true, true))
         );
         assert_eq!(
             component_prop(&updates, button, "accessibilityHint"),

@@ -230,6 +230,18 @@ test("apply reports an update that throws, and reports whether update applied", 
   assert.equal(await runtime.apply(async () => {}), true);
 });
 
+test("the core hears of the bundle before its first module, and of an update before the modules it runs", () => {
+  const log = [];
+  const { hot } = createHot(fakeReactive(), assert.fail, {
+    takeHotUpdates: () => log.push("takes"),
+    hotUpdate: () => log.push("update"),
+  });
+  hot.define("main", () => log.push("main 1"), false);
+  hot.start("main", {});
+  assert.equal(hot.update({ main: () => log.push("main 2") }), true);
+  assert.deepEqual(log, ["takes", "main 1", "update", "main 2"]);
+});
+
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
 test("a module that awaits at its top level runs to its end before what imports it", async () => {

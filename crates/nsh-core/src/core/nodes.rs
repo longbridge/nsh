@@ -33,6 +33,11 @@ impl<M: TextEngine> Core<M> {
             return Err(ApplyError::DuplicateNode(id));
         }
         let key = self.nodes.insert(Node::new(id, kind, &self.base_inherited)) as Key;
+        if self.hot_updates
+            && let Some(input) = self.nodes[key as usize].input.as_mut()
+        {
+            input.reports_selection = true;
+        }
         self.insert_key(idx, key);
         // An overlay's explicit anchor may name this id for the first time.
         self.note_explicit_anchor_id(id, false);
