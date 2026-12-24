@@ -48,6 +48,8 @@ NSH_TOOLTIP_HOVER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native --
 NSH_CUT_TEXT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Tooltips along a toolbar show in one panel; prints how long each takes (tests/native/tooltip_panel_reuse.rs):
 NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# The user's own presses close no overlay of an app a test drives (tests/native/user_presses.rs, needs dev):
+NSH_USER_PRESSES_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # An overlay opening leaves the keyboard focus where it is (tests/native/overlay_open_focus.rs):
 NSH_OVERLAY_OPEN_FOCUS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Settled LayoutAnimation, transform transition and AnimatedValue hover repick checks:
@@ -824,7 +826,10 @@ screenshots are still the window server's pictures of the test's windows (checke
 locked), and frames the display link no longer gives come from the surface's deadline timer, which a test's app runs as it would on screen (`Surface::keep_deadline`). The agent finds a locked screen, or a
 session that is not the console's, with `CGSessionCopyCurrentDictionary` (`system::screen_locked`): with
 `--foreground` it does not wait for the app's activation then (the system never gives it), and the app's
-`lifecycle()` does not turn `background` because the lock covers its windows. A left button press into a web view
+`lifecycle()` does not turn `background` because the lock covers its windows. A web view's
+page stays visible too when the lock or another window covers the test's (`native.rs` `show_covered_in_tests` turns off
+WebKit's own occlusion detection): WebKit would report it hidden, stop its frames and, about two seconds after it
+loaded, drop its picture, so screenshots showed it blank (`tests/host/WebCovered.test.tsx`). A left button press into a web view
 while the app is not active (`--background`, the default, or a locked screen) goes to the `WKWebView` directly,
 with its drags and release (`agent::mouse`): AppKit gives an inactive window's first click only to a view that
 accepts the first mouse, which WebKit's does not for a click. The agent looks for that web view in the window
@@ -832,7 +837,8 @@ the press targets. Over an overlay, the point belongs to the panel, so a web vie
 the press. The agent's mouse is the test window's only one: the
 root takes no pointer events but the agent's (`synth::from_agent`, by type and timestamp, which survive the copy
 AppKit makes of a posted event), so the user's mouse, and the enters and exits AppKit derives from where it really
-is, never change what a test hovers, locked or not, and the user may go on using it while tests run. Lock the screen with `pmset displaysleepnow` (with a
+is, never change what a test hovers, locked or not, and the user may go on using it while tests run. Nor do the
+user's presses, in another app or elsewhere in this one, close a test's overlays (`popup.rs`). Lock the screen with `pmset displaysleepnow` (with a
 password required right after sleep) to run tests that way.
 
 ## Not implemented, or different

@@ -1,23 +1,54 @@
 //! How Android development hosts reach the server and which local HTTP
 //! origins the APK permits for development assets.
 
-use super::{Reverse, Sdk};
+use super::{Reverse, Sdk, adb};
 
 #[cfg(test)]
 mod tests;
 
 /// The development server as seen from the Android guest. The emulator's
-/// host alias reaches the same loopback listener without an ADB transport.
+/// host alias reaches the same loopback listener without an ADB transport,
+/// and a host-process runtime (`apksim` / `droidsim`) shares this machine's
+/// `127.0.0.1` directly without `adb reverse`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DevRoute {
     Reverse,
+    HostLoopback,
     Emulator,
 }
 
 impl DevRoute {
-    /// Local Android Emulator instances have an ADB serial of the form
-    /// `emulator-<console port>`. Keep USB and network devices on ADB.
-    pub(crate) fn for_test(serial: &str) -> Self {
+    /// How `nsh run --target android` reaches the development server on
+    /// `serial`: a host-process runtime (`apksim` / `droidsim`) connects to
+    /// this machine's `127.0.0.1` directly; other devices use `adb reverse`.
+    pub(crate) fn for_run(sdk: &Sdk, serial: &str) -> anyhow::Result<Self> {
+        Ok(Self::for_run_device(is_host_loopback(sdk, serial)?))
+    }
+
+    pub(crate) fn for_run_device(host_loopback: bool) -> Self {
+        if host_loopback {
+            Self::HostLoopback
+        } else {
+            Self::Reverse
+        }
+    }
+
+    /// How `nsh test --target android` reaches the development server on
+    /// `serial`: a host-process runtime (`apksim` / `droidsim`) shares
+    /// `127.0.0.1` directly even when its `adbd` serial is `emulator-<port>`;
+    /// local Android Emulator instances use `10.0.2.2`; USB and network
+    /// devices stay on ADB.
+    pub(crate) fn for_test(sdk: &Sdk, serial: &str) -> anyhow::Result<Self> {
+        Ok(Self::for_test_device(
+            serial,
+            is_host_loopback(sdk, serial)?,
+        ))
+    }
+
+    pub(crate) fn for_test_device(serial: &str, host_loopback: bool) -> Self {
+        if host_loopback {
+            return Self::HostLoopback;
+        }
         match serial
             .strip_prefix("emulator-")
             .filter(|port| port.bytes().all(|b| b.is_ascii_digit()))
@@ -30,7 +61,7 @@ impl DevRoute {
 
     pub(crate) fn host(self) -> &'static str {
         match self {
-            Self::Reverse => "127.0.0.1",
+            Self::Reverse | Self::HostLoopback => "127.0.0.1",
             Self::Emulator => "10.0.2.2",
         }
     }
@@ -44,7 +75,7 @@ impl DevRoute {
     ) -> anyhow::Result<Option<Reverse>> {
         match self {
             Self::Reverse => Reverse::add(sdk, serial, port).map(Some),
-            Self::Emulator => Ok(None),
+            Self::HostLoopback | Self::Emulator => Ok(None),
         }
     }
 
@@ -69,6 +100,17 @@ impl DevRoute {
     }
 }
 
+/// Whether `serial` is a host-process runtime (`apksim` / `droidsim`) that
+/// shares this machine's loopback interface directly (`ro.droidsim=1`).
+fn is_host_loopback(sdk: &Sdk, serial: &str) -> anyhow::Result<bool> {
+    let value = adb(sdk, serial, &["shell", "getprop", "ro.droidsim"])?;
+    Ok(is_droidsim_prop(&value))
+}
+
+fn is_droidsim_prop(value: &str) -> bool {
+    value.trim() == "1"
+}
+
 /// Only a development host can opt into the server's local addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cleartext {
@@ -84,7 +126,7 @@ impl Cleartext {
         match self {
             Self::Default => "default",
             Self::Any => "any",
-            Self::Dev(DevRoute::Reverse) => "loopback",
+            Self::Dev(DevRoute::Reverse | DevRoute::HostLoopback) => "loopback",
             Self::Dev(route) => route.host(),
         }
     }

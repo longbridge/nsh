@@ -631,8 +631,8 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
   `dispatch`, `setContent`, …) in that call: `filterTransaction` may drop one, `appendTransaction` may return one
   more to apply with it. Both may read the editor (`editor.selection`, `editor.getJSON()`, …), which holds the state from
   before the transaction until they answered. To change it, return a transaction from `appendTransaction`: a call that
-  changes the editor from inside either hook is refused (`run` returns `false`, `dispatch`, `setContent` and
-  `setDecorations` throw). `on("revision", …)` hears every change, typing included.
+  changes the editor from inside either hook is refused (`run`, `insertContent`, `pasteText` and `pasteHTML` return
+  `false`; `dispatch`, `setContent` and `setDecorations` throw). `on("revision", …)` hears every change, typing included.
 
 #### Components in the text
 

@@ -85,6 +85,8 @@ test("a hook does not change the editor it is asked about", () => {
   const plugin = new RichEditorPlugin("writer").filterTransaction(() => {
     if (!editor || !other) return true;
     attempt(() => editor!.run(insertText("no")));
+    attempt(() => editor!.pasteText("no"));
+    attempt(() => editor!.pasteHTML("<p>no</p>"));
     attempt(() => editor!.setDecorations("writer", []));
     attempt(() => editor!.setContent("no"));
     attempt(() => editor!.applyTransaction(textStep(1, "no")));
@@ -95,7 +97,7 @@ test("a hook does not change the editor it is asked about", () => {
   editor = editorOf(plugin);
   other = createRichEditor({ extensions: [StarterKit] });
   expect(editor.run(insertContentAt(1, "a"))).toBe(true);
-  expect(answers).toEqual([false, "threw", "threw", "threw", true]);
+  expect(answers).toEqual([false, false, false, "threw", "threw", "threw", true]);
   expect(editor.getText()).toBe("a");
   expect(other.getText()).toBe("yes");
 });

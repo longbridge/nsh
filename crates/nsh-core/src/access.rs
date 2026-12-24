@@ -2496,8 +2496,7 @@ impl Access {
         f(&self.declared) && self.granted.as_ref().is_none_or(f)
     }
 
-    /// True when nothing is restricted (no check needed, redirects may be
-    /// followed by the platform).
+    /// True when nothing is restricted (no check needed).
     pub fn is_unrestricted(&self) -> bool {
         let all = Capabilities::all();
         self.declared == all && self.granted.as_ref().is_none_or(|g| *g == all)

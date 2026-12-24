@@ -850,6 +850,11 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
    Article
    ==================================================================== */
 
+@keyframes table-edge {
+  from { box-shadow: none; }
+  1%, to { box-shadow: 1px 0 var(--border); }
+}
+
 .doc-header { margin-bottom: 1.25rem; }
 .doc-header__kicker {
   margin: 0 0 0.75rem;
@@ -1087,6 +1092,30 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
      `boolean` into `boole an`. */
   td code { white-space: nowrap; overflow-wrap: normal; word-break: normal; }
   td:last-child { min-width: 16rem; }
+  /* A reference table (four columns or more): the first column names the row,
+     so it stays while the others scroll under it, with a hairline at its edge
+     from then on. It is held to a width that leaves the last column room, and
+     code wraps in both; a matrix keeps its row labels on one line until the
+     page is narrow. */
+  :where(table:has(th:nth-child(4))) {
+    :is(th, td):first-child { position: sticky; z-index: 1; inset-inline-start: 0; background: var(--card); }
+    th:first-child { background: inherit; }
+    td:last-child code { white-space: normal; }
+    @supports (animation-timeline: scroll()) {
+      :is(th, td):first-child { animation: table-edge linear both; animation-timeline: scroll(nearest inline); }
+    }
+    @media (max-width: 959px) {
+      td:last-child { min-width: min(16rem, 62vw - 2.25rem); }
+      td:last-child code { overflow-wrap: anywhere; }
+    }
+  }
+  table:has(th:nth-child(4)):not(:has(.status)) {
+    :is(th, td):first-child { max-width: min(18rem, 38vw); white-space: normal; overflow-wrap: break-word; }
+    td:first-child code { white-space: normal; overflow-wrap: break-word; }
+  }
+  @media (max-width: 959px) {
+    table:has(th:nth-child(4)):has(.status) :is(th, td):first-child { max-width: 38vw; white-space: normal; }
+  }
   /* A comparison matrix (a table with status dots): status cells and row
      labels on one line, the last column as wide as its content, NSH's
      column tinted. */
@@ -1461,6 +1490,8 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0ms !important; animation-duration: 0ms !important; }
+  /* Driven by the scroll, not by time: a table's edge line. */
+  .doc-content :is(th, td):first-child { animation-duration: auto !important; }
 }
 
 .doc-machine-notice {
