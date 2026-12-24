@@ -44,7 +44,10 @@ use crate::{
     autoscroll::{self, AutoScroll},
     rich_editor::{
         commands::base_keymap,
-        extensions::{HistoryOptions, Keymap, KeymapOptions, history, link, starter},
+        extensions::{
+            HistoryOptions, Keymap, KeymapOptions, clear_document::replace_document, history, link,
+            starter,
+        },
         formats::{DomSerializer, slice_to_text},
         js::{RichClipboardContent, SliceJson, paste_hooks, take_key_answer},
         model::{Fragment, Mark, Node, SchemaSpec, Slice, utf16_len, utf16_slice},
@@ -2865,8 +2868,7 @@ impl Rv {
             .node_from_json(json)
             .map_err(|e| format!("setDocJson: not a document of the editor's schema: {e}"))?;
         let mut tr = state.tr();
-        let size = state.doc().content().size();
-        tr.replace_with(0, size, doc.content().clone())
+        replace_document(&mut tr, &doc)
             .map_err(|e| format!("setDocJson: the document does not fit: {e}"))?;
         tr.set_origin(TransactionOrigin::Api);
         self.session
