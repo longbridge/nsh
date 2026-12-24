@@ -46,6 +46,34 @@ fn listened(ops: &[Op], kind: EventKind) -> Vec<u32> {
 }
 
 #[test]
+fn state_styles_and_header_styles_are_props() {
+    // hopper's buttons press with `activeStyle`, its pages style their
+    // header with `headerStyle`. (A big app: a deep stack in debug builds.)
+    let (active, header) = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(|| {
+            let mut app = start("hopper/App.tsx");
+            let mut ops = Vec::new();
+            app.take_ops(&mut ops);
+            let has = |f: fn(&nsh_core::Prop) -> bool| {
+                ops.iter()
+                    .any(|op| matches!(op, Op::SetProp { prop, .. } if f(prop)))
+            };
+            (
+                has(|p| matches!(p, nsh_core::Prop::ActiveStyle(Some(_)))),
+                has(|p| matches!(p, nsh_core::Prop::HeaderStyle(Some(_)))),
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(
+        active && header,
+        "activeStyle {active}, headerStyle {header}"
+    );
+}
+
+#[test]
 fn keyboard_capture_lists_key_events() {
     let mut app = start("keyboard-capture/App.tsx");
     let mut ops = Vec::new();

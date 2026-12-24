@@ -1358,6 +1358,30 @@ fn decode_prop(s: &mut Shared, id: NodeId, tag: Option<Tag>, name: &str, value: 
         s.ops.push(Op::SetStyle { id, style, patch });
         return;
     }
+    // A state style (`activeStyle`, `hoverStyle`, …) or a page's
+    // `headerStyle`: a style patch over the element's own (none when empty).
+    if let Some(make) = nsh_core::js::host::style_patch_prop(name) {
+        let mut warnings = Vec::new();
+        let (_, patch) = style::decode(&value.0, &mut |m| warnings.push(m));
+        for m in warnings {
+            s.warn(m);
+        }
+        let patch = (!patch.is_empty()).then(|| std::rc::Rc::new(patch));
+        s.ops.push(Op::SetProp {
+            id,
+            prop: make(patch),
+        });
+        return;
+    }
+    // A class list of a part (`headerClass`, a list's `contentClass`).
+    if let Some(make) = nsh_core::js::host::part_class_prop(name, tag) {
+        let classes = value.0.as_str().unwrap_or_default();
+        s.ops.push(Op::SetProp {
+            id,
+            prop: make(classes.into()),
+        });
+        return;
+    }
     let mut cx = tag.map_or_else(HostCx::default, HostCx::for_element);
     let decoded = <Prop as HostProps>::decode(name, &value, &mut cx);
     for message in cx.warnings {
