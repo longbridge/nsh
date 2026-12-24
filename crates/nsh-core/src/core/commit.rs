@@ -307,6 +307,10 @@ impl<M: TextEngine> Core<M> {
         if let Some(animation) = self.layout_animation.take() {
             self.note_list_motion(animation);
             self.mount.insert(0, MountItem::LayoutAnimation(animation));
+            // Asked for while this round rendered, after a page was parted
+            // with ([`Self::can_part`]): platforms animate a removal only
+            // while the deletion is in the animation's batch.
+            self.release_parted();
         }
         self.flush_pointer_events();
         if !self.relators.is_empty() {

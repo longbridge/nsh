@@ -510,6 +510,8 @@ enum First {
     Ref,
     Alert,
     Focus,
+    /// A plain row; the page after animates the layout once it rendered.
+    Animated,
 }
 
 thread_local! {
@@ -523,23 +525,40 @@ fn Pages() -> impl IntoElement {
     let second = signal(false);
     view()
         .on_press(move |_: &()| second.update(|v| *v = !*v))
-        .child(when(second, || view().child(text("second"))).otherwise(|| {
-            let row = element_ref();
-            view().child(each(
-                || (0..PAGE_ROWS.get()).collect::<Vec<_>>(),
-                |i: &usize| *i,
-                move |i, _| {
-                    let el = view().child(text(move || format!("row {}", i.get())));
-                    match PAGE_FIRST.get() {
-                        _ if i.get_untracked() > 0 => el,
-                        First::Plain => el,
-                        First::Ref => el.element_ref(&row),
-                        First::Alert => el.role(crate::AccessibilityRole::Alert),
-                        First::Focus => el.focusable(true).on_blur(|_: &_| {}),
-                    }
-                },
-            ))
-        }))
+        .child(
+            when(second, || {
+                if PAGE_FIRST.get() == First::Animated {
+                    crate::element::after_render(|| {
+                        crate::element::animate_layout(crate::LayoutAnimation {
+                            create: None,
+                            update: None,
+                            delete: Some(crate::LayoutTransition::new(
+                                crate::LayoutCurve::EaseOut,
+                                150.0,
+                            )),
+                        });
+                    });
+                }
+                view().child(text("second"))
+            })
+            .otherwise(|| {
+                let row = element_ref();
+                view().child(each(
+                    || (0..PAGE_ROWS.get()).collect::<Vec<_>>(),
+                    |i: &usize| *i,
+                    move |i, _| {
+                        let el = view().child(text(move || format!("row {}", i.get())));
+                        match PAGE_FIRST.get() {
+                            _ if i.get_untracked() > 0 => el,
+                            First::Plain | First::Animated => el,
+                            First::Ref => el.element_ref(&row),
+                            First::Alert => el.role(crate::AccessibilityRole::Alert),
+                            First::Focus => el.focusable(true).on_blur(|_: &_| {}),
+                        }
+                    },
+                ))
+            }),
+        )
 }
 
 /// Flips the pages and returns the counts of `Remove` and `Delete` items of
@@ -591,7 +610,7 @@ fn a_large_page_replaced_is_released_by_the_commit_after() {
         flip_page(&mut c, host);
         c.commit();
     }
-    // Flipped back before it was released: a new page all the same.
+    // Flipped back by the commit that releases it: a new page all the same.
     c.component_event(host, EventKind::Press, &EventPayload::None);
     c.commit();
     c.component_event(host, EventKind::Press, &EventPayload::None);
@@ -610,16 +629,23 @@ fn what_can_be_told_apart_from_a_plain_page_is_released_at_once() {
         (100, First::Ref, true),
         (100, First::Alert, true),
         (100, First::Focus, true),
+        (100, First::Animated, true),
     ] {
         let (mut c, host) = mount_pages(rows, first, parting);
         if first == First::Focus {
-            let row = c.nodes.iter().find(|n| n.1.events.contains(EventKind::Blur));
+            let row = c
+                .nodes
+                .iter()
+                .find(|n| n.1.events.contains(EventKind::Blur));
             let row = row.expect("the row that hears a blur").1.id;
             c.component_event(row, EventKind::Focus, &EventPayload::None);
             c.commit();
         }
-        let (_, deleted, left) = flip_page(&mut c, host);
+        let (removed, deleted, left) = flip_page(&mut c, host);
         assert_eq!((deleted, left), (2 * rows, false), "{rows} {first:?}");
+        // The animation comes once the page was parted with.
+        let parted = if first == First::Animated { rows } else { 0 };
+        assert_eq!(removed, parted, "{rows} {first:?}");
     }
 }
 
