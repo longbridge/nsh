@@ -17,7 +17,7 @@ use nsh_engine::{App, Bundle, ColorScheme, EngineConfig, Environment, Idiom, Lim
 use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
-    runtime::{AnyClass, AnyObject, ProtocolObject},
+    runtime::{AnyObject, ProtocolObject},
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
@@ -25,7 +25,8 @@ use objc2_app_kit::{
     NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL,
+    NSAppleEventManager, NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect,
+    NSSize, NSString, NSURL,
 };
 
 use crate::{
@@ -1031,6 +1032,7 @@ define_class!(
                 return reply;
             }
             finish_running(app);
+            answer_quit_event();
             // The caller owns process termination after run_app returns.
             NSApplicationTerminateReply::TerminateCancel
         }
@@ -1098,6 +1100,8 @@ define_class!(
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
             stop_running();
+            // AppKit ends the process after this: `run_app` does not return.
+            nsh_core::restart::run_at_exit();
         }
     }
 
@@ -1407,25 +1411,26 @@ pub(crate) fn cancel_quit_request(key: u64) {
 fn system_quit() -> bool {
     /// `keyAEQuitReason`, `'why?'`.
     const QUIT_REASON: u32 = u32::from_be_bytes(*b"why?");
-    let Some(class) = AnyClass::get(c"NSAppleEventManager") else {
-        return false;
-    };
-    // SAFETY: Foundation's shared Apple event manager and the event it
-    // handles now (nil outside one), on the main thread.
-    let event: Option<Retained<AnyObject>> = unsafe {
-        let manager: Option<Retained<AnyObject>> = msg_send![class, sharedAppleEventManager];
-        match manager {
-            Some(manager) => msg_send![&manager, currentAppleEvent],
-            None => None,
-        }
-    };
-    let Some(event) = event else {
+    let Some(event) = NSAppleEventManager::sharedAppleEventManager().currentAppleEvent() else {
         return false;
     };
     // SAFETY: an `NSAppleEventDescriptor`'s attribute, nil when absent.
     let reason: Option<Retained<AnyObject>> =
         unsafe { msg_send![&event, attributeDescriptorForKeyword: QUIT_REASON] };
     reason.is_some()
+}
+
+/// Tells the sender of the quit Apple event AppKit is handling, if one
+/// asked, that the app quits. For our `TerminateCancel` AppKit would
+/// answer `userCanceledErr`, which stops a logout, restart or shutdown.
+fn answer_quit_event() {
+    let manager = NSAppleEventManager::sharedAppleEventManager();
+    let event = manager.suspendCurrentAppleEvent();
+    if !event.is_null() {
+        // Resuming sends the reply, which holds no error yet.
+        // SAFETY: the id the manager just returned, used once.
+        unsafe { manager.resumeWithSuspensionID(event) };
+    }
 }
 
 /// Ends the standalone event loop, returning process ownership to its caller.
