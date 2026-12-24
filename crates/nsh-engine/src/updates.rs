@@ -673,6 +673,11 @@ fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
             }
             Err(Refused::Unavailable(err)) => {
                 log::error!("updates: the downloaded package waits for the next launch: {err}");
+                // The assets it has written so far leave the installed one,
+                // whose own may be gone, no room for them.
+                clean_packages(&packages.join(&shipped.app_id), |assets| {
+                    assets.join(crate::COMPLETE).exists()
+                });
             }
             Err(Refused::Invalid(err)) => {
                 log::warn!("updates: downloaded package refused: {err}");
@@ -702,15 +707,32 @@ fn choose(dir: &Path, shipped: &Shipped, host: &HostProfile) -> Option<Chosen> {
         }
     }
     // Only the running package's assets stay.
-    let keep = chosen.as_ref().map(|c| c.loaded.receipt.sha256.clone());
-    if let Ok(entries) = std::fs::read_dir(packages.join(&shipped.app_id)) {
-        for entry in entries.flatten() {
-            if keep.as_deref() != entry.file_name().to_str() {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
+    let keep = chosen.as_ref().map(|c| c.loaded.receipt.sha256.as_str());
+    clean_packages(&packages.join(&shipped.app_id), |assets| {
+        keep.is_some() && keep == assets.file_name().and_then(|name| name.to_str())
+    });
+    chosen
+}
+
+/// Deletes the extracted assets in `dir`, a directory for each package, but
+/// those to `keep`.
+fn clean_packages(dir: &Path, keep: impl Fn(&Path) -> bool) {
+    let _unpacked = crate::UNPACKED.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !keep(&entry.path()) {
+            remove_unpacked(&entry.path());
         }
     }
-    chosen
+}
+
+/// Deletes `dir`, a package's extracted assets, the mark that they are all
+/// there first: interrupted, it leaves none that a launch takes for whole.
+fn remove_unpacked(dir: &Path) {
+    let done = dir.join(crate::COMPLETE);
+    remove(&done);
+    if !done.exists() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 /// [`choose`] for a launch that may not change the updates: the installed
@@ -1013,12 +1035,21 @@ impl PackageTrial {
         (!self.done.swap(true, Ordering::SeqCst)).then_some(guard)
     }
 
-    /// Installs it. Accepting its build first would have the launch after a
-    /// crash in between refuse the package installed before as too old,
-    /// having deleted this one as never proven.
+    /// Installs it, unless it was revoked meanwhile: the package installed
+    /// before stays. Accepting its build first would have the launch after a
+    /// crash in between refuse that one as too old, having deleted this one
+    /// as never proven.
     fn accept(&self) -> Result<(), String> {
-        std::fs::rename(self.dir.join(TRYING), self.dir.join(CURRENT))
-            .map_err(|e| e.to_string())?;
+        let trying = self.dir.join(TRYING);
+        // It is not lost to files that cannot be read now: each launch
+        // verifies it again.
+        if let Ok(trust) = self.shipped.trust(&self.dir)
+            && let Ok(bytes) = std::fs::read(&trying)
+            && let Err(err @ nsh_package::Error::Revoked(_)) = trust.verify(&bytes, "")
+        {
+            return Err(err.to_string());
+        }
+        std::fs::rename(&trying, self.dir.join(CURRENT)).map_err(|e| e.to_string())?;
         accept_installed(&self.dir, &self.shipped.roots, &self.receipt);
         Ok(())
     }
@@ -1830,7 +1861,7 @@ fn unpack_extension(
     let assets_root = ensure_confined_dir(dir, &[ASSETS]).map_err(Refused::Unavailable)?;
     let base = assets_root.join(&package.sha256);
     reject_symlink(&base).map_err(Refused::Unavailable)?;
-    let done = base.join(".complete");
+    let done = base.join(crate::COMPLETE);
     if let Ok(meta) = std::fs::symlink_metadata(&done)
         && meta.file_type().is_file()
         && !meta.file_type().is_symlink()
@@ -1879,7 +1910,7 @@ fn unpack_extension(
         let mut marker = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(stage.join(".complete"))
+            .open(stage.join(crate::COMPLETE))
             .map_err(|e| Refused::Unavailable(format!("{}: {e}", stage.display())))?;
         std::io::Write::write_all(&mut marker, b"")
             .map_err(|e| Refused::Unavailable(e.to_string()))?;
@@ -1915,7 +1946,7 @@ fn clean_assets(dir: &Path, keep: Option<&str>) {
                 {
                     let _ = std::fs::remove_file(&path);
                 } else {
-                    let _ = std::fs::remove_dir_all(&path);
+                    remove_unpacked(&path);
                 }
             }
         }
@@ -2034,7 +2065,7 @@ impl Trial for ExtensionTrial {
         );
         remove(&self.dir.join(&self.trying_file));
         if let Some(failed_assets) = &self.failed_assets {
-            let _ = std::fs::remove_dir_all(failed_assets);
+            remove_unpacked(failed_assets);
         }
     }
 }
@@ -2215,7 +2246,7 @@ pub(crate) fn install_extension_runtime(
     let trying_file = format!("{TRYING_PREFIX}{}.nshpkg", package.sha256);
     if let Err(err) = write_atomic_confined(&dir, &trying_file, stored_bytes) {
         if let Some(unpacked) = &assets {
-            let _ = std::fs::remove_dir_all(unpacked);
+            remove_unpacked(unpacked);
         }
         return Err(err);
     }
@@ -3706,6 +3737,53 @@ mod tests {
         assert!(dir.join(NEXT).exists() && !next.exists());
         let chosen = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
         assert_eq!((chosen.loaded.app.build, chosen.trial.is_some()), (3, true));
+    }
+
+    #[test]
+    fn a_failed_unpacking_deletes_nothing_others_may_be_writing() {
+        let (keys, dir) = (Keys::new(), temp("unpacking"));
+        let trust = keys.shipped(1).trust(&dir).unwrap();
+        let bytes = keys.package(ID, 2);
+        let package = trust.verify(&bytes, crate::BYTECODE_VERSION).unwrap();
+        let unpacked = dir.join(ID).join(&package.sha256);
+        // An asset another process wrote, and one that cannot be written.
+        std::fs::create_dir_all(unpacked.join("assets/a.txt/x")).unwrap();
+        put(&unpacked, "assets/b.txt", b"b");
+        assert!(crate::verify_package(&trust, &bytes, &dir, &any_host()).is_err());
+        assert!(unpacked.join("assets/b.txt").exists());
+        assert!(!unpacked.join(crate::COMPLETE).exists());
+    }
+
+    #[test]
+    fn assets_are_unmarked_before_they_are_deleted() {
+        let dir = temp("unmarked");
+        put(&dir, "a.txt", b"a");
+        // The mark cannot be removed: nor are the assets.
+        std::fs::create_dir_all(dir.join(crate::COMPLETE)).unwrap();
+        remove_unpacked(&dir);
+        assert!(dir.join("a.txt").exists());
+        std::fs::remove_dir(dir.join(crate::COMPLETE)).unwrap();
+        put(&dir, crate::COMPLETE, b"");
+        remove_unpacked(&dir);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_package_revoked_during_its_trial_leaves_the_one_before() {
+        let (keys, dir) = (Keys::new(), temp("revoked-trial"));
+        put(&dir, NEXT, &keys.package(ID, 2));
+        let first = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        first.trial.unwrap().healthy();
+        put(&dir, NEXT, &keys.package(ID, 3));
+        let chosen = choose(&dir, &keys.shipped(1), &any_host()).unwrap();
+        let revoked = chosen.loaded.receipt.sha256.clone();
+        let list = nsh_package::revoke(&keys.root, 1, &[], &[revoked]);
+        let mut trust = keys.shipped(1).trust(&dir).unwrap();
+        trust.update_revocations(list).unwrap();
+        chosen.trial.unwrap().healthy();
+        let back = choose(&dir, &keys.shipped(1), &any_host());
+        assert_eq!(chosen_build(&back), Some(2));
+        assert_eq!(accepted(&dir, ID), Some(2));
     }
 
     #[test]

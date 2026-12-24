@@ -111,6 +111,8 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    path, accepted as `current.nshpkg` is hashed at every launch already.
    Only a refused package is deleted: one that cannot be read, or its assets written (a full disk), stays for the
    next launch. A launch that runs `current.nshpkg` accepts its build if the trust store does not have it.
+   Extracted assets count only once `.complete` is in their directory: it is written last and deleted first
+   (`remove_unpacked`). Unpacking that fails deletes nothing, as another process may be writing the same package.
    On desktops the app may run already, which the platform finds out only later (single instance, links, files). The
    first process holds `updates/lock` until it exits. A launch that does not get it and will hand over and exit
    (`hands_over`, from `app.json`) changes nothing and picks `current.nshpkg`; another instance of an app that runs

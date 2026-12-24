@@ -991,10 +991,20 @@ pub(crate) fn runs_on(
     host.check(&package.requirements)
 }
 
+/// Held while a package's assets are written or deleted: callers at once do
+/// not write, or delete, the same ones.
+#[cfg(feature = "js-core")]
+pub(crate) static UNPACKED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// In the directory of a package's assets once they are all written.
+#[cfg(feature = "js-core")]
+pub(crate) const COMPLETE: &str = ".complete";
+
 /// Writes the assets of `package`, already verified, under `assets_root`
 /// (`<root>/<app id>/<package identity>/`, once per package): the second half
 /// of [`verify_package`], for callers that check the verified header first
-/// (`updates::open`) and so verify once.
+/// (`updates::open`) and so verify once. What a failure leaves there is not
+/// [`COMPLETE`]; it is not deleted, as another process may be writing it.
 #[cfg(feature = "js-core")]
 pub(crate) fn unpack_verified_package(
     package: nsh_package::VerifiedPackage,
@@ -1002,7 +1012,8 @@ pub(crate) fn unpack_verified_package(
 ) -> Result<LoadedPackage, UnpackError> {
     let bundle = Bundle::from_package(&package).map_err(UnpackError::Bundle)?;
     let dir = assets_root.join(&package.app.id).join(&package.sha256);
-    let done = dir.join(".complete");
+    let done = dir.join(COMPLETE);
+    let _unpacked = UNPACKED.lock().unwrap_or_else(|e| e.into_inner());
     if !done.exists() {
         let write = |path: &std::path::Path, data: &[u8]| {
             path.parent()
@@ -1011,19 +1022,12 @@ pub(crate) fn unpack_verified_package(
                 .map_err(|err| format!("{}: {err}", path.display()))
         };
         // Paths were checked (relative, no `..`) when the package was read.
-        let written = package
+        package
             .assets
             .iter()
             .try_for_each(|(path, data)| write(&dir.join("assets").join(path), data))
-            .and_then(|()| write(&done, b""));
-        if let Err(err) = written {
-            // What was written would only keep room from another package,
-            // unless another process of the app wrote them all meanwhile.
-            if !done.exists() {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-            return Err(UnpackError::Write(err));
-        }
+            .and_then(|()| write(&done, b""))
+            .map_err(UnpackError::Write)?;
     }
     Ok(LoadedPackage {
         bundle,
