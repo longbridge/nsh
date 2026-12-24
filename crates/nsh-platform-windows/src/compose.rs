@@ -443,6 +443,12 @@ impl Composition {
         }
     }
 
+    /// How many visuals the last `arrange` put in the tree.
+    #[cfg(test)]
+    pub(crate) fn arranged_count(&self) -> usize {
+        self.order.borrow().len()
+    }
+
     /// Shows `swap` (a transparent window's own swap chain, made again
     /// after a device loss) at the bottom of the tree, below the web views
     /// and their layers.
@@ -1213,13 +1219,20 @@ mod tests {
     /// composition never arranges, so they would stay on top stale.
     #[test]
     fn closing_the_last_host_takes_layers_out_of_a_kept_tree() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
         let (app, c) = see_through();
         let surface = app.surface();
         surface.compose().expect("the base is picked up");
+        let target = c.layer_target(&gfx, 0, (64, 64), 1.0).unwrap();
+        drop(target);
         // SAFETY: a visual on the test's own device.
         let visual = unsafe { c.device().CreateVisual() }.unwrap();
         c.arrange(&[Some(visual)], &[0]);
-        assert_eq!(c.order.borrow().len(), 1);
+        assert_eq!(c.order.borrow().len(), 2, "the visual and its layer");
+        let _ = surface.take_damage();
+        assert!(!surface.has_damage());
         surface.note_host_closed();
         assert!(surface.composition().is_none());
         assert!(c.order.borrow().is_empty(), "layers taken out");

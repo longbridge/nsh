@@ -570,8 +570,6 @@ impl<'a> DrawCx<'a> {
             radii_px.swap(0, 3);
             radii_px.swap(1, 2);
         }
-        // The scaled branch's matrix is translation-only: its bounds
-        // are the translation plus the size.
         let bounds = if scaled {
             D2D_RECT_F {
                 left: matrix.M31,

@@ -1864,10 +1864,12 @@ impl Surface {
     pub(crate) fn note_host_closed(&self) {
         if !self.composition_restored.get() && !crate::native::has_composed_hosts(self) {
             // A window with a `base` keeps its tree after the release:
-            // take the arranged layers out (a frame without a
-            // composition never arranges) and draw whole, so no stale
-            // layer stays on top.
-            if let Some(base) = self.base.borrow().clone() {
+            // if layers were arranged in it, take them out (a frame
+            // without a composition never arranges) and draw whole, so
+            // no stale layer stays on top.
+            if self.composition().is_some()
+                && let Some(base) = self.base.borrow().clone()
+            {
                 base.arrange(&[], &[]);
                 self.invalidate_main();
             }
@@ -1875,9 +1877,7 @@ impl Surface {
         }
     }
 
-    /// Whether this surface needs a composition now: it has one, or a
-    /// hosted item in its root window needs one. The one predicate both
-    /// transplant directions restore by.
+    /// The one predicate both transplant directions restore by.
     fn needs_composition(&self) -> bool {
         self.composition().is_some() || crate::native::has_composed_hosts(self)
     }

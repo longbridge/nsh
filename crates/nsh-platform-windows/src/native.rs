@@ -1630,7 +1630,8 @@ impl Hosted for ComponentItem {
                 let pixels = (at.size.0.max(1) as u32, at.size.1.max(1) as u32);
                 let child_scale = crate::window::dpi(child.hwnd()) as f32 / 96.0;
                 if child.pixel_size() != pixels || child.scale() != child_scale {
-                    // At the child's own DPI, as `window::sync_size` sizes it.
+                    // Every frame: `sync_size` skips embedded surfaces, so
+                    // scale drift is corrected only here, at the child's DPI.
                     child.resized(pixels, child_scale);
                 }
             }
@@ -3857,6 +3858,23 @@ mod tests {
         nsh_core::prelude::view()
     }
 
+    /// The placement the embedded tests bind a panel at.
+    fn panel_placement() -> crate::compose::Placement {
+        crate::compose::Placement {
+            matrix: windows_numerics::Matrix3x2::translation(20.0, 20.0),
+            size: (120, 80),
+            clip: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: 300.0,
+                bottom: 200.0,
+            },
+            radii: [0.0; 4],
+            continuous: false,
+            alpha: 1.0,
+        }
+    }
+
     /// A host window with a `demo.panel`-style component (node 60 at
     /// 20,20,120x80) returning a child `AppView`'s window, not yet
     /// painted: `(host, child surface, item, child window)`.
@@ -4046,9 +4064,6 @@ mod tests {
     /// window closing afterwards leaves the new binding alone.
     #[test]
     fn an_embedded_app_view_moves_with_its_view_to_another_window() {
-        use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-        use windows_numerics::Matrix3x2;
-
         let Some((host, child_surface, item, _child_hwnd)) = embedded_setup("test/embedded-move")
         else {
             return;
@@ -4070,19 +4085,7 @@ mod tests {
         let view = host_surface.view(60).expect("component view");
         view.insert_before(&root_b, None);
 
-        let at = crate::compose::Placement {
-            matrix: Matrix3x2::translation(20.0, 20.0),
-            size: (120, 80),
-            clip: D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: 300.0,
-                bottom: 200.0,
-            },
-            radii: [0.0; 4],
-            continuous: false,
-            alpha: 1.0,
-        };
+        let at = panel_placement();
         assert!(item.compose_at_in(owner_b, Some(&at), &[]));
         let (_, composition_b) =
             crate::app_window::compose(host_surface, 7).expect("B composition");
@@ -4236,19 +4239,7 @@ mod tests {
         // Its bind nests it (driven at the seam, as in the move test:
         // after the failed bind created and dropped a composition, the
         // hidden window's frame target can sit in retry).
-        let at = crate::compose::Placement {
-            matrix: windows_numerics::Matrix3x2::translation(20.0, 20.0),
-            size: (120, 80),
-            clip: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: 300.0,
-                bottom: 200.0,
-            },
-            radii: [0.0; 4],
-            continuous: false,
-            alpha: 1.0,
-        };
+        let at = panel_placement();
         assert!(
             item_b.compose_at_in(hwnd_b, Some(&at), &[]),
             "binds after the holder let go"
@@ -4276,8 +4267,8 @@ mod tests {
 
     /// Same batch, create-first: a new view takes the same child in the
     /// batch that deletes the old view. The old view's detach lets the
-    /// child go, and the new view's next frame nests it (not stranded as
-    /// a plain child window until remounted).
+    /// child go, and the new view's bind nests it (not stranded as a
+    /// plain child window until remounted).
     #[test]
     fn a_same_batch_takeover_nests_the_new_view() {
         use nsh_core::{MountBatch, MountItem, ViewKind};
@@ -4314,22 +4305,11 @@ mod tests {
         });
         assert!(!child_surface.is_embedded(), "the old view let go");
         let item_b = component_item(host_surface, 61).unwrap();
-        // Driven at the bind seam (as in the wake test): after the
-        // same-batch transplant churn the hidden window's frame target
-        // can sit in retry for several paints.
-        let at = crate::compose::Placement {
-            matrix: windows_numerics::Matrix3x2::translation(20.0, 20.0),
-            size: (120, 80),
-            clip: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: 300.0,
-                bottom: 200.0,
-            },
-            radii: [0.0; 4],
-            continuous: false,
-            alpha: 1.0,
-        };
+        host_surface.paint();
+        // Driven at the bind seam: after the same-batch transplant
+        // churn the hidden window's frame target can sit in retry for
+        // several paints.
+        let at = panel_placement();
         assert!(
             item_b.compose_at_in(host.hwnd(), Some(&at), &[]),
             "the new view bound"
@@ -4440,21 +4420,9 @@ mod tests {
                 },
             ],
         };
-        // Driven at the bind seam (as in the wake test): a hidden test
-        // window's frame can sit in target retry for several paints.
-        let at = crate::compose::Placement {
-            matrix: windows_numerics::Matrix3x2::translation(20.0, 20.0),
-            size: (120, 80),
-            clip: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: 300.0,
-                bottom: 200.0,
-            },
-            radii: [0.0; 4],
-            continuous: false,
-            alpha: 1.0,
-        };
+        // Driven at the bind seam: a hidden test window's frame can sit
+        // in target retry for several paints.
+        let at = panel_placement();
         host_surface.apply(&mount(60));
         assert!(
             component_item(host_surface, 60)
@@ -4480,6 +4448,26 @@ mod tests {
         assert!(
             child_surface.composition().is_some(),
             "restored at the remount's embed: the web view never re-asks"
+        );
+        for _ in 0..5 {
+            child_surface.paint();
+            let nested = child_surface
+                .base
+                .borrow()
+                .clone()
+                .expect("the nested tree");
+            if nested.arranged_count() >= 1 {
+                break;
+            }
+        }
+        let nested = child_surface
+            .base
+            .borrow()
+            .clone()
+            .expect("the nested tree");
+        assert!(
+            nested.arranged_count() >= 1,
+            "the web portal is arranged in the nested tree"
         );
 
         host_surface.apply(&MountBatch {
