@@ -966,7 +966,18 @@ pub fn verify_package(
         .verify(bytes, BYTECODE_VERSION)
         .map_err(|e| e.to_string())?;
     runs_on(&package, host).map_err(|e| e.to_string())?;
-    unpack_verified_package(package, assets_root)
+    unpack_verified_package(package, assets_root).map_err(|e| match e {
+        UnpackError::Bundle(e) | UnpackError::Write(e) => e,
+    })
+}
+
+/// Why [`unpack_verified_package`] failed.
+#[cfg(feature = "js-core")]
+pub(crate) enum UnpackError {
+    /// The package's bundle cannot be read.
+    Bundle(String),
+    /// Its assets could not be written: they may be another time.
+    Write(String),
 }
 
 /// Whether `host` meets `package`'s requirements. Its minimum runtime was
@@ -988,22 +999,31 @@ pub(crate) fn runs_on(
 pub(crate) fn unpack_verified_package(
     package: nsh_package::VerifiedPackage,
     assets_root: &std::path::Path,
-) -> Result<LoadedPackage, String> {
-    let bundle = Bundle::from_package(&package)?;
+) -> Result<LoadedPackage, UnpackError> {
+    let bundle = Bundle::from_package(&package).map_err(UnpackError::Bundle)?;
     let dir = assets_root.join(&package.app.id).join(&package.sha256);
     let done = dir.join(".complete");
     if !done.exists() {
-        let assets = dir.join("assets");
-        for (path, data) in &package.assets {
-            // Paths were checked (relative, no `..`) when the package was read.
-            let dest = assets.join(path);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let write = |path: &std::path::Path, data: &[u8]| {
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(path, data))
+                .map_err(|err| format!("{}: {err}", path.display()))
+        };
+        // Paths were checked (relative, no `..`) when the package was read.
+        let written = package
+            .assets
+            .iter()
+            .try_for_each(|(path, data)| write(&dir.join("assets").join(path), data))
+            .and_then(|()| write(&done, b""));
+        if let Err(err) = written {
+            // What was written would only keep room from another package,
+            // unless another process of the app wrote them all meanwhile.
+            if !done.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
             }
-            std::fs::write(&dest, data).map_err(|e| format!("{}: {e}", dest.display()))?;
+            return Err(UnpackError::Write(err));
         }
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(&done, b"").map_err(|e| e.to_string())?;
     }
     Ok(LoadedPackage {
         bundle,
