@@ -464,8 +464,10 @@ async function show(next: View, y: number, seek: boolean): Promise<boolean> {
 
 /** The reader did something this long ago at the latest, or a rehearsal waits. */
 const QUIET = 250;
-/** Between two steps of a rehearsal: what one draws for the first time is drawn before the next. */
+/** Between two steps of a rehearsal, at least: what one draws for the first time is drawn before the next. */
 const STEP = 60;
+/** The browser gives out no more frames than this while one is still being drawn. */
+const FRAMES = 4;
 const atMost = (waits: Promise<unknown>, time: number) => Promise.race([waits, new Promise((done) => setTimeout(done, time))]);
 let touched = 0;
 let rehearsal: HTMLElement | undefined;
@@ -492,15 +494,20 @@ function open(...parts: HTMLElement[]) {
 }
 
 /**
- * Shows `part` of what moves in `room` as it is `at` so many milliseconds, for as long as it takes to be drawn; false
+ * Shows `parts` of what moves in `room` as it is `at` so many milliseconds, for as long as it takes to be drawn; false
  * when the reader has gone on.
  */
-async function draw(room: HTMLElement, part: HTMLElement, moving: Animation[], at: number) {
+async function draw(room: HTMLElement, parts: HTMLElement[], moving: Animation[], at: number) {
   if (rehearsal !== room) return false;
-  part.hidden = false;
-  part.style.visibility = 'visible';
+  for (const part of parts) {
+    part.hidden = false;
+    part.style.visibility = 'visible';
+  }
   for (const animation of moving) animation.currentTime = at;
-  await new Promise((done) => setTimeout(done, STEP));
+  const drawn = (async () => {
+    for (let i = 0; i < FRAMES; i++) await new Promise(requestAnimationFrame);
+  })();
+  await Promise.all([atMost(drawn, 10 * STEP), new Promise((done) => setTimeout(done, STEP))]);
   return rehearsal === room;
 }
 
@@ -570,16 +577,18 @@ async function rehearse() {
     if (to) stage.querySelector('.effect__still')?.remove();
     if (to) fly(stage, large, small, tile, 1);
     else fly(stage, small, large, tile);
-    for (const part of [stage, ...stage.querySelectorAll('*'), tile.parentElement!, old.firstElementChild!, ...others, old] as HTMLElement[]) {
+    // What is drawn together is compiled side by side: few steps, for the first loop to start soon.
+    for (const parts of [[stage, ...stage.querySelectorAll<HTMLElement>('*')], others, all.filter((each) => each !== tile)]) {
       await quiet();
-      if (part === old) for (const each of all) if (each !== tile) each.style.visibility = 'visible';
-      if (part === old || others.includes(part)) fade(part, part === old ? to : to ? 0 : 1);
-      if (!(on = on && (await draw(room, part, running, to ? MOVE - CROSS / 2 : CROSS / 2)))) break;
-      if (part !== old || to) continue;
+      const last = parts.includes(old);
+      if (last) fade(old, to);
+      else if (parts === others) for (const part of others) fade(part, to ? 0 : 1);
+      if (!(on = on && (await draw(room, parts, running, to ? MOVE - CROSS / 2 : CROSS / 2)))) break;
+      if (!last || to) continue;
       // The wall scrolled on, with the pictures of its first row cut off by the screen's edge.
       const { top } = old.style;
       old.style.top = `${parseFloat(top) - small.y - small.height / 2}px`;
-      if (!(on = await draw(room, old, running, CROSS / 2))) break;
+      if (!(on = await draw(room, [old], running, CROSS / 2))) break;
       old.style.top = top;
     }
     undo.forEach((step) => step());
@@ -602,7 +611,7 @@ async function rehearse() {
     if (plays > 1) film.style.scale = `${plays}`;
     // Taken along, it shows nothing until its next frame.
     if (plays && film.requestVideoFrameCallback) await atMost(new Promise((done) => film.requestVideoFrameCallback(done)), 4 * STEP);
-    on = await draw(room, stage, running, CROSS / 2);
+    on = await draw(room, [stage], running, CROSS / 2);
     undo.forEach((step) => step());
     running.forEach((animation) => animation.cancel());
     film.remove();
@@ -615,7 +624,7 @@ async function rehearse() {
     const { y, height } = boxOf(next.root.querySelector('.effect__about')!);
     next.root.style.top = `${Math.min(0, innerHeight - y - height)}px`;
     fade(next.root, 1);
-    await draw(room, next.root, running, FADE / 2);
+    await draw(room, [next.root], running, FADE / 2);
   }
   room.remove();
   if (rehearsal === room) rehearsal = undefined;
