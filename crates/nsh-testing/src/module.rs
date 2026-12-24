@@ -1121,6 +1121,9 @@ pub struct WorkCounts {
     pub layouts: f64,
     /// Texts measured anew: measurements not taken from a cache.
     pub text_measures: f64,
+    /// Text preparations recorded by the core. Preparing the same text
+    /// with and without a line limit counts twice.
+    pub text_prepares: f64,
 }
 
 impl From<nsh_core::WorkCounts> for WorkCounts {
@@ -1131,6 +1134,7 @@ impl From<nsh_core::WorkCounts> for WorkCounts {
             mount_items: counts.mount_items as f64,
             layouts: counts.layouts as f64,
             text_measures: counts.text_measures as f64,
+            text_prepares: counts.text_prepares as f64,
         }
     }
 }
@@ -3339,9 +3343,10 @@ impl App {
 
     /// The work the app's core did since the app opened, every step
     /// taken so far included: ops applied, commits and their mount items,
-    /// views laid out and texts measured anew. They depend on the app and
-    /// the steps alone, so a test holds a change to them, where a timing
-    /// would vary with the machine:
+    /// views laid out, texts measured anew and text preparations recorded by
+    /// the core. Preparing the same text with and without a line limit counts twice.
+    /// The counts depend on the app and steps alone, so a test holds a change to
+    /// them, where a timing would vary with the machine:
     /// `const before = app.workCounts(); await app.press("id:more");`
     /// `expect(app.workCounts().textMeasures - before.textMeasures).toBe(1)`.
     /// Headless runs only.

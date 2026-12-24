@@ -8,6 +8,7 @@ test("work counts only grow, and reading them is no work", async () => {
   expect(first.mountItems).toBeGreaterThan(0);
   expect(first.layouts).toBeGreaterThan(0);
   expect(first.textMeasures).toBeGreaterThan(0);
+  expect(first.textPrepares).toBeGreaterThan(0);
   expect(app.workCounts()).toEqual(first);
 });
 
@@ -23,6 +24,7 @@ test("a step's work is the difference of two readings", async () => {
   expect(after.mountItems - before.mountItems).toBe(1);
   expect(after.layouts - before.layouts).toBe(0);
   expect(after.textMeasures - before.textMeasures).toBe(0);
+  expect(after.textPrepares - before.textPrepares).toBe(0);
   // A new text of the same size: it alone is measured, and nothing moves.
   before = after;
   await app.press("id:more");
@@ -31,4 +33,17 @@ test("a step's work is the difference of two readings", async () => {
   expect(after.mountItems - before.mountItems).toBe(1);
   expect(after.layouts - before.layouts).toBe(0);
   expect(after.textMeasures - before.textMeasures).toBe(1);
+  expect(after.textPrepares - before.textPrepares).toBe(1);
+});
+
+test("shrinking a text to fit counts repeated preparations", async () => {
+  const app = await open("./App.tsx");
+  const before = app.workCounts();
+  await app.press("id:price");
+  const after = app.workCounts();
+  // Fitting can require several preparations for a single measurement.
+  expect(after.textMeasures - before.textMeasures).toBeLessThanOrEqual(1);
+  expect(after.textPrepares - before.textPrepares).toBeGreaterThan(2);
+  // This upper bound is specific to this single-line price.
+  expect(after.textPrepares - before.textPrepares).toBeLessThanOrEqual(20);
 });

@@ -688,9 +688,12 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
   `{ opened: false }` for those matching the globs of `Headless::fail_open_urls` (`app.failOpenUrls`);
 - `Headless::work_counts` (`app.workCounts()`) asks the engine for its core's `WorkCounts` once the messages sent
   before are handled (`EngineControl::work_counts`): ops applied, commits and their mount items (`Core::commit`),
-  layouts computed rather than taken from a cache (`LayoutTree::computed`) and texts the text engine measured
-  (`MeasureCache::measures`, which no clearing resets). They are always counted, an add each, so a test reads them
-  without turning anything on. The Rust `WorkCounts` also counts the layout, text and class style cache hits and the
+  layouts computed rather than taken from a cache (`LayoutTree::computed`), texts the text engine measured
+  (`MeasureCache::measures`, which no clearing resets) and the text preparations the core records
+  (`MeasureCache::prepares`). Preparing the same text with and without a line limit counts twice. The two direct
+  calls to `prepare_with` in `cut_text.rs` to check for truncation do not update this counter.
+  The counters are always on, so a test can read them without enabling tracing. The Rust `WorkCounts` also
+  counts the layout, text and class style cache hits and the
   list cells handed out to bind (`app.workCounts()` does not carry these yet); a driver on a real platform does not have them (`headless_only`);
 - the platform has no eyedropper (`Environment::screen_color` false) until a Rust test calls
   `Headless::on_screen_color(color)`: then `Command::PickScreenColor` is answered with `onScreenColor`, that color (or
