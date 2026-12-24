@@ -114,8 +114,9 @@ const FADE_OUT: f64 = 120.0;
 /// user's `~/.config/gtk-4.0/gtk.css`, where many GTK themes are installed.
 /// Of two sheets GTK takes the one of the higher priority, however specific
 /// the other's selectors are, so a theme's `textview > text` or `.background`
-/// would paint over what the app chose. GTK's menus keep the theme
-/// ([`crate::menu_style`]), as do the widgets apps host.
+/// would paint over what the app chose. The sheets of GTK's menus and window
+/// buttons ([`crate::menu_style`]) and of the development overlays stay
+/// below the user's.
 ///
 /// Sheets that go over others take the next ones: [`UNCOMPOSITED_CSS`] and an
 /// input's own `+ 1`, its animated color and a popup's reset `+ 2`, a popup's
@@ -146,6 +147,7 @@ button.nsh-dialog-button {
   background-image: none; background-color: #ffffff; color: #0a0a0a;
   box-shadow: none; font-size: 14px; font-weight: 500;
 }
+button.nsh-dialog-button > label { color: inherit; }
 button.nsh-dialog-button:hover { background-color: #f5f5f5; }
 button.nsh-dialog-button:active { background-color: #e5e5e5; }
 .nsh-dark button.nsh-dialog-button { background-color: #171717; color: #fafafa; border-color: #262626; }

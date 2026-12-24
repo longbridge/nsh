@@ -2374,7 +2374,7 @@ mod tests {
                             },
                             MountItem::Frame {
                                 id: 2,
-                                frame: frame(0.0, 0.0, 160.0, 40.0),
+                                frame: frame(0.0, 0.0, 160.0, 60.0),
                             },
                             MountItem::Input {
                                 id: 2,
@@ -2386,7 +2386,7 @@ mod tests {
                             },
                             MountItem::InputContent {
                                 id: 2,
-                                content: frame(0.0, 0.0, 160.0, 40.0),
+                                content: frame(0.0, 0.0, 160.0, 60.0),
                             },
                         ],
                     );
