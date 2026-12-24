@@ -12,7 +12,7 @@ import android.graphics.Shader;
 import android.os.Build;
 import android.view.PointerIcon;
 import android.view.View;
-import android.animation.TimeInterpolator;
+import android.animation.Animator;
 import android.view.animation.PathInterpolator;
 import java.nio.ByteBuffer;
 
@@ -192,26 +192,16 @@ final class Effects {
     }
 
     /**
-     * The transition's curve: its cubic Bézier (a {@code y} outside 0..1 overshoots), or its spring
-     * released at rest over the time it settles in, as `nsh_core`'s {@code Spring::progress}.
+     * The transition's motion from what shows to the values just set, on its cubic Bézier (a {@code y} outside 0..1
+     * overshoots) or its spring, going on at the speed of the spring {@code running} runs, if any.
      */
-    TimeInterpolator transitionInterpolator() {
+    AnimatorTween transition(Animator running, float[] from, float[] to, int[] fromColors, int[] toColors) {
         float[] c = transitionEasing;
-        if (!transitionSpring) return new PathInterpolator(c[0], c[1], c[2], c[3]);
-        final double k = c[0], m = c[2], seconds = transitionDuration / 1000.0;
-        final double omega = Math.sqrt(k / m), zeta = c[1] / (2 * Math.sqrt(k * m));
-        return t -> {
-            if (t >= 1) return 1;
-            double s = Math.max(t, 0) * seconds;
-            if (Math.abs(zeta - 1) < 1e-3) return (float) (1 - (1 + omega * s) * Math.exp(-omega * s));
-            if (zeta < 1) {
-                double decay = zeta * omega, wd = omega * Math.sqrt(1 - zeta * zeta);
-                return (float) (1 - Math.exp(-decay * s) * (Math.cos(wd * s) + decay / wd * Math.sin(wd * s)));
-            }
-            double root = omega * Math.sqrt(zeta * zeta - 1);
-            double slow = zeta * omega - root, fast = zeta * omega + root;
-            return (float) (1 - (fast * Math.exp(-slow * s) - slow * Math.exp(-fast * s)) / (fast - slow));
-        };
+        Spring spring = transitionSpring ? Spring.physical(c[0], c[1], c[2], transitionDuration) : null;
+        PathInterpolator curve = transitionSpring ? null : new PathInterpolator(c[0], c[1], c[2], c[3]);
+        AnimatorTween tween = new AnimatorTween(curve, spring, from, to, fromColors, toColors);
+        tween.takeOver(AnimatorTween.of(running), transitionDelay > 0);
+        return tween;
     }
 
     /** Filters and the blend mode of `v`: render effects (API 31+) or a layer paint. */

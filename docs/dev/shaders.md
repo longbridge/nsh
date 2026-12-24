@@ -258,7 +258,9 @@ clipped by its ancestors that clip, with its shadow, meets the box and `overflow
 and after it), or a shader's frame showed there; one with the pixels of the last is not given to the shader again
 (`picture_hash`). A view that comes back into sight takes the pictures that fell due while it was out of it (`shown`).
 What pictures cost on the main thread is in [macos.md](macos.md) "Shader pictures". `renderInContext:` draws no video or
-web page, nor backdrop blur or glass. The pictures of views AppKit has just shown again (navigation hides the screens
+web page, nor backdrop blur or glass. Every picture is drawn through
+`nsh_platform_apple::layer_picture`, which leaves out the layers that would erase the rest of it (tinted glass has
+one). The pictures of views AppKit has just shown again (navigation hides the screens
 under the top one) wait for the next display frame: until AppKit displays the window their layers are out of the tree,
 where they draw y up.
 
@@ -272,7 +274,8 @@ its program reads (`reads_children`: a screen effect that never calls `sample_co
 when a view in it changes; one already due takes no `isDescendantOfView` look at the view that changed); a transition
 pictures its children (or its running frame) as its `from` when it starts and takes `to` again as its children change.
 Each picture draws into a bitmap context it keeps (`Canvas`), made again only when its size changes.
-`renderInContext:` draws no video or web page, nor backdrop blur or glass. A shader view
+`renderInContext:` draws no video or web page, nor backdrop blur or glass; as on macOS, `layer_picture` leaves out the
+layers that would erase the rest of the picture. A shader view
 outside any window keeps its pictures due and takes them once a page shows again or the surface moves to a window
 (`Shaders::revisit`). The app usually releases a page or a dialog it removes in the same batch: the mounter keeps the
 page's shader and animation and the picture of what showed from the removal on (`Mounter::remove_hosted`), and a
@@ -407,7 +410,7 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   read back (`render::Readback`) only once a view in them changed since the last picture (`NshView::changed` stamps
   the view and every view it is in, `NshView::changes`, and a `ShaderInput` item stamps the shader's view; a shader's
   own frame only `redraw`s, which stamps the views it is in) or the whole window was asked to draw again
-  (`Surface::whole_change`: a video's frame, a native component, the theme), and given to the shader when their pixels
+  (`Surface::whole_change`: the theme, say), and given to the shader when their pixels
   changed. A shader reading `nsh.time` over still children reads them once
   (`shader.rs`'s `an_effect_reads_its_children_back_only_after_a_change`). The target and the CPU-readable bitmap
   they are read through, and the pixels, are kept while the size, the scale and the device stay; Direct2D maps the
