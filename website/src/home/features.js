@@ -70,7 +70,9 @@
     await wait(2000);
   }, () => { offer(steps.at(-1)); keys.forEach((key) => key.classList.remove("on")); });
 
-  const note = document.querySelector(".f-note"), pick = note.dataset.pick, line = [...note.querySelectorAll(":scope > p")].find((p) => p.textContent.includes(pick));
+  const note = document.querySelector(".f-note"), lines = [...note.querySelectorAll(":scope > p")].filter((p) => p.textContent.trim());
+  // a translation may word the line so that it no longer holds the words to select: its first ones are taken then
+  const line = lines.find((p) => p.textContent.includes(note.dataset.pick)) ?? lines[0], pick = line.textContent.includes(note.dataset.pick) ? note.dataset.pick : line.textContent.slice(0, note.dataset.pick.length);
   const mark = note.querySelector(".f-mark"), loupe = note.querySelector(".f-loupe"), menu = note.querySelector(".f-edit"), glyphs = loupe.querySelector("p");
   const knobs = [0, 1].map(() => note.appendChild(document.createElement("i"))), from = line.textContent.indexOf(pick), ZOOM = 1.25;
   // where the letters stand, in the note's own pixels
@@ -135,7 +137,8 @@
   function show(speed) {
     const now = Math.round(full);
     meter.style.setProperty("--done", full.toFixed(2)); meter.style.setProperty("--lean", `${Math.max(-26, Math.min(26, speed * -0.16)).toFixed(1)}deg`);
-    meter.setAttribute("aria-valuenow", now); meter.querySelector("b").textContent = now;
+    if (!speed) meter.setAttribute("aria-valuenow", now);
+    meter.querySelector("b").textContent = now;
   }
   const load = (steps, anew) => new Promise((done) => {
     const mine = ++turn, end = steps.at(-1)[1], stop = () => { full = end; still = performance.now(); show(0); meter.classList.toggle("full", end === 100); done(); };
@@ -217,11 +220,14 @@
 
   // The list a model made. Rows that change places slide to them.
   {
-    const maker = document.querySelector(".f-maker"), todo = maker.querySelector(".f-todo"), left = todo.querySelector("output"), task = todo.elements.task, list = todo.querySelector(".f-list"), far = todo.querySelector(".f-far"), log = maker.querySelector("main"), tray = maker.querySelector("footer"), asks = [...tray.querySelectorAll("button")], again = tray.querySelector(".again");
+    const maker = document.querySelector(".f-maker"), todo = maker.querySelector(".f-todo"), left = todo.querySelector("output"), task = todo.elements.task, list = todo.querySelector(".f-list"), far = todo.querySelector(".f-far"), log = maker.querySelector(".f-log"), tray = maker.querySelector("footer"), asks = [...tray.querySelectorAll("button")], again = tray.querySelector(".again");
     const has = new Set(), firstRows = [...list.children], firstTicks = firstRows.map((row) => !!row.querySelector("input")?.checked), firstLog = [...log.children];
     const shift = (change) => {
       const before = new Map([...list.children].filter((row) => !row.hidden).map((row) => [row, row.offsetTop]));
+      // a row that is moved loses the focus, so it is given back
+      const at = document.activeElement;
       change();
+      if (list.contains(at)) at.focus({ preventScroll: true });
       if (calm.matches) return;
       for (const row of list.children) {
         if (row.hidden) continue;
@@ -241,7 +247,8 @@
     }
     const count = () => {
       const ticks = [...todo.querySelectorAll("[type=checkbox]")], open = ticks.filter((tick) => !tick.checked).length;
-      left.textContent = todo.dataset.left.replace("{n}", open);
+      const text = todo.dataset.left.replace("{n}", open);
+      if (left.textContent !== text) left.textContent = text;
       far.classList.toggle("on", has.has("bar")); far.style.setProperty("--done", `${(1 - open / ticks.length) * 100}%`);
     };
     let made = 0;
@@ -249,8 +256,8 @@
     todo.onchange = (e) => {
       count();
       if (!has.has("last") || e.target.type !== "checkbox") return;
-      // the tick is seen before its row moves; moved rows lose the focus, so it is given back
-      setTimeout(() => { const at = document.activeElement; shift(arrange); if (list.contains(at)) at.focus({ preventScroll: true }); }, calm.matches ? 0 : 260);
+      // the tick is seen before its row moves
+      setTimeout(() => shift(arrange), calm.matches ? 0 : 260);
     };
     todo.onsubmit = (e) => {
       e.preventDefault();
@@ -271,7 +278,9 @@
       if (does === "again") {
         has.clear(); log.replaceChildren(...firstLog);
         shift(() => { list.replaceChildren(...firstRows); firstRows.forEach((row, i) => { const tick = row.querySelector("input"); if (tick) tick.checked = firstTicks[i]; }); arrange(); });
+        const held = document.activeElement === button;
         count(); asks.forEach((one) => { one.hidden = one === button; });
+        if (held) asks.find((one) => one !== again).focus({ preventScroll: true });
         return;
       }
       tray.classList.add("busy");
@@ -288,7 +297,7 @@
       if (held) (asks.find((one) => one !== again && !one.hidden) ?? again).focus({ preventScroll: true });
       tray.classList.remove("busy");
     }
-    tray.onclick = (e) => { const button = e.target.closest("button"); if (button) { asked = true; ask(button); } };
+    tray.onclick = (e) => { const button = e.target.closest("button"); if (button) { asked = true; log.setAttribute("aria-live", "polite"); ask(button); } };
     // seen for the first time, the model answers one request by itself
     let asked = false;
     const first = new IntersectionObserver(async ([entry]) => {
@@ -303,7 +312,7 @@
   // The price chart plays the last two hours of a real day as if it were now: the line or the
   // candles grow with each trade. A range of the last hours moves along with the time.
   {
-    const chart = document.querySelector(".f-line"), figure = chart.closest("figure"), day = chart.dataset.day.split(",").map((moment) => moment.split(" ").map(Number)), moment = figure.querySelector("output"), W = 318, H = 108, OPEN = 270, END = 390, CLOSE = Number(chart.dataset.close);
+    const chart = document.querySelector(".f-line"), figure = chart.closest("figure"), day = chart.dataset.day.split(",").map((moment) => moment.split(" ").map(Number)), moment = figure.querySelector(".f-when"), W = 318, H = 108, OPEN = 270, END = 390, CLOSE = Number(chart.dataset.close);
     const spans = [...figure.querySelectorAll(".f-spans button")], looks = [...figure.querySelectorAll("figcaption button")], quote = figure.querySelector("strong"), change = quote.nextElementSibling;
     const ease = (k) => (k < 0.5 ? 4 * k ** 3 : 1 - (2 - 2 * k) ** 3 / 2), f = (n) => n.toFixed(1), clock = (minute) => `${Math.floor((570 + minute) / 60)}:${String(Math.floor(570 + minute) % 60).padStart(2, "0")}`;
     // the day's prices are three minutes apart; between two of them the trades waver a little
@@ -395,7 +404,7 @@
   // A word whose letters are filled by a shader, as a gradient fills text: colors that fold like silk, dragged along by
   // the pointer. How far each spot of color has been dragged is kept on a small grid that the shader reads.
   const canvas = document.querySelector(".f-s-shader canvas"), gl = canvas.getContext("webgl", { antialias: false });
-  if (!gl) return;
+  if (!gl) { canvas.replaceWith(Object.assign(document.createElement("b"), { className: "f-word", textContent: canvas.dataset.word })); return; }
   const program = gl.createProgram();
   for (const [kind, source] of [[gl.VERTEX_SHADER, "attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}"], [gl.FRAGMENT_SHADER, `precision highp float;
 uniform sampler2D word,drag;uniform vec2 size;uniform vec3 press;uniform float t,dark;

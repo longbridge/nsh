@@ -20,7 +20,7 @@ const bar = (width: string) => `width:${width}`;
     <p class="f-dots"><i></i></p>
     {['62%', '78%', '54%', '70%', '58%', '74%'].map((width) => <p><i></i><i style={bar(width)}></i></p>)}
   </aside>
-  <main>
+  <div class="f-body">
     <div class="f-blank" aria-hidden="true"><i style={bar('84px')}></i><i style={bar('44px')}></i><i style={bar('44px')}></i></div>
     <figure>
       <figcaption><b>{stock[0]}</b><strong>{stock[2]}</strong><span class={stock[3].startsWith('−') ? 'down' : 'up'}>{stock[3]}</span><span class="f-pick" style="--of:2">{trade.looks.map((name, i) => <button type="button" aria-pressed={i === 0 ? 'true' : 'false'}>{name}</button>)}</span></figcaption>
@@ -37,8 +37,8 @@ const bar = (width: string) => `width:${width}`;
         <circle class="pulse" cx={at.at(-1)!.x} cy={at.at(-1)!.y} r="3.5" />
         <circle cx={at.at(-1)!.x} cy={at.at(-1)!.y} r="3.5" />
       </svg>
-      <div class="f-spans"><span class="f-pick" style="--of:3">{trade.spans.map((span, i) => <button type="button" data-span={[390, 120, 60][i]} aria-pressed={i === 0 ? 'true' : 'false'}>{span}</button>)}</span><output></output></div>
+      <div class="f-spans"><span class="f-pick" style="--of:3">{trade.spans.map((span, i) => <button type="button" data-span={[390, 120, 60][i]} aria-pressed={i === 0 ? 'true' : 'false'}>{span}</button>)}</span><span class="f-when"></span></div>
     </figure>
     <div class="f-blank" aria-hidden="true"><i style="flex:1"></i><i style="flex:1"></i></div>
-  </main>
+  </div>
 </div>

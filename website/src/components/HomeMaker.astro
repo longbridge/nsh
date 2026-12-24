@@ -11,7 +11,7 @@ const wrote = [['group', '<Section title={day}>'], ['last', '{[...open, ...done]
 <div class="f-window f-maker">
   <div>
     <header class="f-dots" aria-hidden="true"><i></i></header>
-    <main aria-live="polite"><p class="mine">{make.chat[0]}</p><p>{make.chat[1]}</p></main>
+    <div class="f-log"><p class="mine">{make.chat[0]}</p><p>{make.chat[1]}</p></div>
     <footer><small>{make.more}</small><button type="button" class="again" data-does="again" hidden>{make.again}</button>{make.requests.map(([ask, reply], i) => <button type="button" data-does={wrote[i][0]} data-reply={reply} data-code={wrote[i][1]}>{ask}</button>)}</footer>
   </div>
   <form class="f-todo" data-left={make.left}>

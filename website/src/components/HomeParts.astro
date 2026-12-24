@@ -17,6 +17,6 @@ const { parts } = Astro.props;
   <div><p class="p-tabs">{parts.tabs.map((tab, i) => <label><input type="radio" name="tab" checked={i === 0} />{tab}</label>)}</p><span>Tabs</span></div>
   <div><p class="p-progress" role="progressbar" aria-label="Progress" aria-valuenow="64"><u><i></i></u><em><b>64</b><Fragment set:html={icon('check', 13)} /></em></p><span>Progress</span></div>
   <div><p class="p-faces">{['E', 'N', 'T'].map((name) => <i>{name}</i>)}</p><span>Avatar</span></div>
-  <div><button type="button" class="p-tip" aria-label={parts.tooltip}><Fragment set:html={icon('link', 16)} /><em data-done={parts.copied}>{parts.tooltip}</em></button><span>Tooltip</span></div>
+  <div><button type="button" class="p-tip"><Fragment set:html={icon('link', 16)} /><em aria-live="polite" data-done={parts.copied}>{parts.tooltip}</em></button><span>Tooltip</span></div>
   <div><button type="button" class="p-toast"><i set:html={icon('check', 10)} />{parts.toast}</button><span>Toast</span></div>
 </form>
