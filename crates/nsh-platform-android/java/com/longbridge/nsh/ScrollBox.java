@@ -546,7 +546,9 @@ final class ScrollBox extends FrameLayout implements Node {
             return;
         }
         int x = v.getScrollX(), y = v.getScrollY(), w = v.getWidth(), h = v.getHeight();
-        FadingEdges.edges(fadeStart, fadeEnd, horizontal ? w : h, range, horizontal ? x : y, fades);
+        // A mirrored list is drawn flipped: its left is at the right here.
+        boolean flip = mounter.mirrored(id);
+        FadingEdges.edges(flip ? fadeEnd : fadeStart, flip ? fadeStart : fadeEnd, horizontal ? w : h, range, horizontal ? x : y, fades);
         boolean start = FadingEdges.visible(fades, FadingEdges.START_LENGTH);
         boolean end = FadingEdges.visible(fades, FadingEdges.END_LENGTH);
         if (start || end) {

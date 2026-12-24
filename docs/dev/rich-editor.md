@@ -380,6 +380,8 @@ does, the sink belongs to that destination as any input does, and the document a
 `clipboard_text_serializer`, else `slice_to_text`; the HTML by the schema's `DomSerializer` and
 `serialize_for_clipboard`, which records the slice's open depths and context in `data-pm-slice` as ProseMirror does,
 so ProseMirror and Tiptap editors read it back too.
+A press while an input method composes first ends the composition where it was typed (`Rv::after_composition`), as in a native
+text field, and is made once the text is laid out with the commit.
 
 Touch screens (`view/touch.rs`, after the code `Editor`'s `touch.rs`): a tap places the caret as a press does, a
 double tap (two taps within 300 ms and 24 points, or the platform's click count) selects a word and a triple tap the

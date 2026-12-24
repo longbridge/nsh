@@ -134,11 +134,12 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
       rt.prop(node, "count", len);
     });
     if (!live() || lists.get(id) !== state) return node;
-    const previous = new Map();
+    const previous = new Map(), bound = new Set();
     reactive.renderEffect(() => {
       const keys = ["viewport", ...Object.keys(props).filter(k => k !== "viewport" && !own.has(k))];
       for (const key of previous.keys()) if (!keys.includes(key)) { rt.prop(node, key, undefined); previous.delete(key); }
       for (const key of keys) {
+        if (dom.takesElement(key)) { dom.bindElement(bound, node, key, props); continue; }
         const value = props[key];
         if (!previous.has(key) || previous.get(key) !== value) { rt.prop(node, key, value); previous.set(key, value); }
       }

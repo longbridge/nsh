@@ -429,6 +429,7 @@ fn content(rv: Rv) -> impl IntoElement {
     .on_responder_terminate(
         move |_: &ResponderEvent| match desktop || end_mouse.replace(false) {
             true => {
+                end.held_press.forget();
                 end.cancel_table_press();
                 end.release()
             }

@@ -189,6 +189,24 @@ pub(crate) fn font_generation() -> u64 {
     FONT_GENERATION.load(Ordering::Acquire)
 }
 
+/// The tests share the process's registered fonts: each registration holds this
+/// exclusively, a test that needs the fonts to stay the same holds it shared.
+#[cfg(test)]
+static TEST_FONTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Keeps parallel tests from registering a font until dropped. A test holds
+/// one at a time, and registers none itself meanwhile (it would wait forever).
+#[cfg(test)]
+pub(crate) fn hold_fonts() -> std::sync::RwLockReadGuard<'static, ()> {
+    TEST_FONTS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits until no test holds the fonts, and keeps them from it until dropped.
+#[cfg(test)]
+fn hold_fonts_exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
+    TEST_FONTS.write().unwrap_or_else(|e| e.into_inner())
+}
+
 fn hash(data: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -313,6 +331,8 @@ fn add_font(data: &[u8]) -> Result<(), String> {
         .cast()
         .map_err(|_| "custom fonts need Windows 10 1803 or later".to_owned())?;
     let key = hash(data);
+    #[cfg(test)]
+    let _fonts = hold_fonts_exclusive();
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let r = &mut registry.0;
     if r.files.contains(&key) {
@@ -398,6 +418,8 @@ fn add_font_file(path: &Path) -> Result<bool, String> {
         .cast()
         .map_err(|_| "custom fonts need Windows 10 1803 or later".to_owned())?;
 
+    #[cfg(test)]
+    let _fonts = hold_fonts_exclusive();
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let r = &mut registry.0;
     if r.files.contains(&key) {
@@ -11284,6 +11306,8 @@ mod tests {
     #[test]
     fn prepared_lazily_builds_and_releases_dwrite_state_after_layout() {
         let engine = engine();
+        // So that no retained layout expires on a runner that stalls.
+        engine.set_hot_reflow_clock(Instant::now());
         let t = text(&[(
             "Lazy DirectWrite state should not sit on resting text nodes",
             plain(14.0),
@@ -11400,25 +11424,13 @@ mod tests {
         // nodes. The loop stamps each retention touch with a pinned clock:
         // on a busy runner it can outlast `HOT_REFLOW_TTL`, and wall-clock
         // stamps would let early entries expire before the loop ends.
-        // A parallel test's font registration bumps `FONT_GENERATION` and
-        // clears `hot_reflow`; retry if the generation moved mid-loop.
-        let mut reflow_clock = Instant::now();
-        loop {
-            engine.set_hot_reflow_clock(reflow_clock);
-            let generation = font_generation();
-            for p in &nodes {
-                let m = engine.measure(p, Some(px(300.0)));
-                let _ = engine.layout(p, m);
-            }
-            if font_generation() == generation {
-                break;
-            }
-            for p in &nodes {
-                let m = engine.measure(p, Some(px(180.0)));
-                let _ = engine.layout(p, m);
-            }
-            reflow_clock += HOT_REFLOW_TTL + Duration::from_secs(1);
-            engine.sweep_hot_reflow_at(reflow_clock);
+        // A parallel test's font registration would clear `hot_reflow`.
+        let _fonts = hold_fonts();
+        let reflow_clock = Instant::now();
+        engine.set_hot_reflow_clock(reflow_clock);
+        for p in &nodes {
+            let m = engine.measure(p, Some(px(300.0)));
+            let _ = engine.layout(p, m);
         }
         engine.clear_hot_reflow_clock();
         assert_eq!(

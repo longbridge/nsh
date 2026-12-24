@@ -1681,6 +1681,17 @@ pub(crate) fn with_root<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> (u32, R
     r::with_root(Js::new(cx), f)
 }
 
+/// [`with_root`] for a computation that tracks what `f` reads, and keeps
+/// what `f` makes past its own next run.
+pub(crate) fn with_tracked_root<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> (u32, R) {
+    // SAFETY: the context's graph; not held across `f`.
+    let root = unsafe { graph(cx) }.root();
+    let previous = unsafe { graph(cx) }.enter_owner(root);
+    let r = f();
+    unsafe { graph(cx) }.leave_owner(previous);
+    (root, r)
+}
+
 /// Runs `f` under an existing owner, without making an independent root.
 pub(crate) fn with_owner<R>(cx: *mut JsContext, owner: u32, f: impl FnOnce() -> R) -> R {
     r::with_owner(Js::new(cx), owner, f)
