@@ -222,7 +222,8 @@ fn surface_of(key: u64) -> Result<Rc<Surface>> {
 impl Target {
     /// Refuses what a client asks of a disabled element, or of one a modal
     /// covers: a client may still hold such an element, though the tree no
-    /// longer has it.
+    /// longer has it. [`target`] already refused one a drawn alert or action
+    /// sheet covers.
     fn accepts_actions(&self) -> Result<()> {
         if self.view.state().props.accessibility.state.disabled {
             return Err(not_enabled());
@@ -5830,8 +5831,161 @@ mod tests {
         set_focus(&link).unwrap();
         assert_eq!(focused(), is(&link));
 
+        // 4. So does one a drawn alert or action sheet covers; the dialog's
+        // own buttons take the focus and answer it.
+        for sheet in [false, true] {
+            crate::system::show_dialog(
+                &surface,
+                ROOT_ID,
+                &nsh_core::AlertDialogRequest {
+                    id: 7,
+                    title: Some("Delete draft?".into()),
+                    message: None,
+                    buttons: ["Cancel", "Delete"]
+                        .map(|text| nsh_core::DialogButton {
+                            text: text.into(),
+                            style: nsh_core::DialogButtonStyle::Default,
+                        })
+                        .into(),
+                    cancelable: true,
+                    sheet,
+                    input: None,
+                },
+            );
+            for at in [&link, &heading_at, &input_at, &button_at] {
+                assert_eq!(
+                    set_focus(at).unwrap_err().code(),
+                    HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+                );
+                assert_ne!(focused(), is(at));
+            }
+            for at in [&link, &button_at] {
+                let covered: IInvokeProvider = at.cast().unwrap();
+                // SAFETY: a COM call on a live provider of this thread.
+                assert_eq!(
+                    unsafe { covered.Invoke() }.unwrap_err().code(),
+                    HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+                );
+            }
+            let dialog = &walk_children(&root.cast().unwrap())[0];
+            let delete = walk_children(dialog)
+                .into_iter()
+                .find(|c| read_prop(c, UIA_NamePropertyId) == VarVal::Str("Delete".to_owned()))
+                .expect("the dialog's button");
+            set_focus(&delete).unwrap();
+            assert_eq!(focused(), is(&delete));
+            let answer: IInvokeProvider = delete.cast().unwrap();
+            // SAFETY: as above.
+            unsafe { answer.Invoke() }.unwrap();
+            set_focus(&heading_at).unwrap();
+            assert_eq!(focused(), is(&heading_at));
+            set_focus(&link).unwrap();
+        }
+
+        crate::system::clear(&surface);
         crate::access::clear_focus(&surface, ROOT_ID);
         crate::text_input::destroyed(&surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    /// A tree that keeps the keyboard marks its current row with
+    /// `AccessibilityFocus`. Giving the tree the focus it already has keeps
+    /// the mark, whose row the tree then stands for; an element outside the
+    /// tree, or a mark that shows no more, still gives way to the tree.
+    #[test]
+    fn focusing_the_control_that_has_the_keyboard_keeps_the_row_the_app_marked_in_it() {
+        use nsh_core::{Accessibility, AccessibilityRole as Role, MountItem, ViewProps};
+
+        use crate::access::{FocusedBy, focus};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for (id, parent, role, focusable) in [
+                (10, ROOT_ID, Role::List, Some(true)),
+                (11, 10, Role::Button, Some(false)),
+                (12, ROOT_ID, Role::Header, None),
+            ] {
+                let props = ViewProps {
+                    focusable,
+                    accessibility: Accessibility {
+                        role,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                for item in [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props),
+                    },
+                ] {
+                    m.apply(&surface, &item);
+                }
+            }
+        }
+        let [tree, row, heading] = [10, 11, 12].map(|id| surface.view(id).unwrap());
+        for (i, view) in [&tree, &row, &heading].into_iter().enumerate() {
+            view.state_mut().frame = crate::geom::rect(0.0, 40.0 * i as f32, 300.0, 32.0);
+        }
+        let focused = || match super::super::focused_item_in(&surface, ROOT_ID) {
+            Some(super::super::FocusedItem::View(v)) => Some(v.id()),
+            _ => None,
+        };
+        let focus_tree = || assert!(crate::keyboard::focus_control(&surface, &tree));
+
+        focus_tree();
+        focus(&surface, &row, FocusedBy::App);
+        assert_eq!(focused(), Some(tree.id()));
+        // Announcing the tree again would record it here (or nothing, without
+        // a client on the machine).
+        super::super::record_reported_focus(&surface, ROOT_ID, row.id());
+        focus_tree();
+        assert_eq!(
+            super::super::REPORTED_FOCUS.with_borrow(|r| r.get(&(surface.key(), ROOT_ID)).copied()),
+            Some(row.id())
+        );
+        assert_eq!(focused(), Some(tree.id()));
+        // The tree hid the mark behind itself; without the keyboard it shows.
+        crate::keyboard::blur(&surface, &tree);
+        assert_eq!(focused(), Some(row.id()));
+
+        // What a client focused, in the tree or outside it, gives way.
+        for (view, by) in [
+            (&row, FocusedBy::Client),
+            (&heading, FocusedBy::Client),
+            (&heading, FocusedBy::App),
+        ] {
+            focus_tree();
+            focus(&surface, view, by);
+            assert_eq!(focused(), Some(view.id()));
+            focus_tree();
+            assert_eq!(focused(), Some(tree.id()));
+            crate::keyboard::blur(&surface, &tree);
+            assert_eq!(focused(), None);
+        }
+
+        // So does an element hidden meanwhile, which must not take the focus
+        // from the tree when it shows again.
+        focus_tree();
+        focus(&surface, &heading, FocusedBy::Client);
+        heading.state_mut().style.hidden = true;
+        focus_tree();
+        heading.state_mut().style.hidden = false;
+        assert_eq!(focused(), Some(tree.id()));
+
+        crate::access::clear_focus(&surface, ROOT_ID);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
