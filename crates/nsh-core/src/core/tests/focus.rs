@@ -2329,4 +2329,59 @@ fn a_disabled_input_keeps_the_focus_only_for_an_input_that_takes_it() {
             assert!(blurred(auto, Some(hide)), "autoFocus {auto}, {hide:?}");
         }
     }
+
+    // Input 3 in the tree, out of it (held by a ref), and in another
+    // window (4), whose field leaves this one's its focus.
+    let mut c = core();
+    for (id, parent, tag) in [
+        (2, ROOT_ID, Tag::Input),
+        (3, ROOT_ID, Tag::Input),
+        (4, ROOT_ID, Tag::Modal),
+        (5, 4, Tag::Input),
+    ] {
+        c.apply(Op::Create { id, tag }).unwrap();
+        c.apply(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        })
+        .unwrap();
+    }
+    c.commit().unwrap();
+    let key = c.key(3).unwrap();
+    assert!(c.takes_text_now(key));
+    c.apply(Op::Remove {
+        parent: ROOT_ID,
+        child: 3,
+    })
+    .unwrap();
+    assert!(!c.takes_text_now(key));
+    c.set_states(2, crate::tailwind::state::FOCUSED);
+    c.commit();
+    for (window, blurs) in [(false, 0), (true, 1)] {
+        if window {
+            c.window_ids.insert("other".into(), (4, true));
+        }
+        c.apply(Op::SetProp {
+            id: 2,
+            prop: Prop::Native(NativeProp::Disabled(true)),
+        })
+        .unwrap();
+        c.mount.clear();
+        c.mount.push(MountItem::Command {
+            id: 5,
+            command: Command::Focus,
+        });
+        c.blur_disabled_input();
+        let blurred = |i: &&MountItem| {
+            matches!(
+                i,
+                MountItem::Command {
+                    id: 2,
+                    command: Command::Blur,
+                }
+            )
+        };
+        assert_eq!(c.mount.iter().filter(blurred).count(), blurs, "{window}");
+    }
 }

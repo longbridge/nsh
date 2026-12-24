@@ -440,7 +440,8 @@ impl<M: TextEngine> Core<M> {
     /// comes, which may be after that (a dialog closing gives it back).
     /// Before the commit's own focuses, so those stay; one to an input that
     /// takes it needs no blur, and a phone's keyboard stays up between the
-    /// two.
+    /// two. One in another window does: AppKit has a first responder in
+    /// each.
     pub(super) fn blur_disabled_input(&mut self) {
         let Some(key) = self.focused_input().filter(|&k| self.input_disabled(k)) else {
             return;
@@ -453,7 +454,7 @@ impl<M: TextEngine> Core<M> {
             let Some(to) = to else {
                 continue;
             };
-            if self.takes_text_now(to) {
+            if self.window_of(to) == self.window_of(key) && self.takes_text_now(to) {
                 return;
             }
             first.get_or_insert(at);
@@ -478,19 +479,25 @@ impl<M: TextEngine> Core<M> {
             .flatten()
     }
 
-    /// Whether `key` is an input that takes the focus and text at once. A
-    /// hidden one does not: Android keeps the focus where it is until the
-    /// input shows, and it may never.
-    fn takes_text_now(&self, mut key: Key) -> bool {
+    /// Whether `key` is an input that takes the focus and text at once. One
+    /// hidden or out of the tree does not: Android keeps the focus where it
+    /// is until the input shows, and it may never.
+    pub(super) fn takes_text_now(&self, mut key: Key) -> bool {
         let input = self.nodes[key as usize].input.as_ref();
-        if !input.is_some_and(|input| input.config.editable) {
+        if !input.is_some_and(|input| input.config.editable) || self.out_of_window(key) {
             return false;
         }
+        // A popup or a dialog is not in the view the app put it in, so
+        // `visibility: hidden` there leaves it shown.
+        let mut inside = true;
         while key != NO_KEY {
             let node = &self.nodes[key as usize];
-            if node.view_style.hidden || node.layout.is_some_and(|l| self.layout.displays_none(l)) {
+            if (inside && node.view_style.hidden)
+                || node.layout.is_some_and(|l| self.layout.displays_none(l))
+            {
                 return false;
             }
+            inside &= !matches!(node.kind, Kind::Modal | Kind::Overlay);
             key = node.parent;
         }
         true
