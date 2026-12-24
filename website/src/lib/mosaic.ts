@@ -1,7 +1,8 @@
 // The Effects wall's layout: a set mosaic of whole rows, so its outer edges
 // stay flush for any number of effects. It holds on wide screens; narrower
 // ones show the same tiles in the same order: large ones across and small
-// ones in pairs, or one below the other.
+// ones in pairs, or one below the other. A banner, the season's effect, stands
+// above it across the whole row; the mosaic is the same without it.
 
 /** The wall's columns. A large tile takes 7 of them, a small one 5. */
 export const COLUMNS = 12;
@@ -15,13 +16,20 @@ export interface Place {
   rows: 1 | 2;
   /** Whether its picture has its own proportion; the others fill what their row gives them. */
   sets: boolean;
+  /** Across the whole row above the mosaic. */
+  banner?: boolean;
 }
 
 /**
  * Places `count` tiles in order: one large beside two small, the next such row
  * turned round, and a pair of a wide and a small one where three do not go up.
+ * With `banner` the first tile has a row of its own above them.
  */
-export function mosaic(count: number): Place[] {
+export function mosaic(count: number, banner = false): Place[] {
+  if (banner && count > 0) {
+    const rest = mosaic(count - 1).map((place) => ({ ...place, row: place.row + 1 }));
+    return [{ column: [1, COLUMNS + 1], row: 1, rows: 1, sets: true, banner }, ...rest];
+  }
   const places: Place[] = [];
   let row = 1;
   let turned = false;

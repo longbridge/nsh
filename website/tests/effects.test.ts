@@ -144,6 +144,15 @@ test('eight effects: a large one beside two, the same turned round, and a pair',
   ]);
 });
 
+test('a banner stands above the mosaic, which is the same without it', () => {
+  for (const count of [1, 2, 9]) {
+    const [banner, ...rest] = mosaic(count, true);
+    expect(banner).toEqual({ column: [1, COLUMNS + 1], row: 1, rows: 1, sets: true, banner: true });
+    expect(rest.map((place) => ({ ...place, row: place.row - 1 }))).toEqual(mosaic(count - 1));
+  }
+  expect(mosaic(0, true)).toEqual([]);
+});
+
 test('the built pages, sitemap and llms.txt list the same effects', () => {
   const dist = join(website, process.env.SITE_TEST_DIST ?? 'dist');
   // What the catalog says is compared as text: a page writes `'` and `&` as entities.

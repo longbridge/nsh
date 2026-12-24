@@ -10,10 +10,14 @@ export interface Props {
 }
 
 const { effects } = Astro.props;
-const places = mosaic(effects.length).map(({ column, row, rows }) => `--column:${column.join('/')};--row:${row}/span ${rows}`);
-const sets = mosaic(effects.length).map((place) => place.sets);
-const large = mosaic(effects.length).map(({ rows }) => rows > 1);
-const alone = mosaic(effects.length).map(({ column }) => column[1] - column[0] === COLUMNS);
+const flag = (is: unknown) => (is ? '' : undefined);
+const places = mosaic(effects.length, effects[0]?.banner).map(({ column, row, rows, sets, banner }) => ({
+  style: `--column:${column.join('/')};--row:${row}/span ${rows}`,
+  'data-fills': flag(!sets),
+  'data-large': flag(rows > 1),
+  'data-alone': flag(column[1] - column[0] === COLUMNS),
+  'data-banner': flag(banner),
+}));
 ---
 
 <div class="effects" lang="en">
@@ -23,7 +27,7 @@ const alone = mosaic(effects.length).map(({ column }) => column[1] - column[0] =
   </div>
   <div class="effects__columns">
     <div class="effects__wall">
-      {effects.map((effect, i) => <EffectTile effect={effect} eager={i < 3} style={places[i]} data-fills={sets[i] ? undefined : ''} data-large={large[i] ? '' : undefined} data-alone={alone[i] ? '' : undefined} />)}
+      {effects.map((effect, i) => <EffectTile effect={effect} eager={i < 3} {...places[i]} />)}
     </div>
   </div>
 </div>
@@ -41,7 +45,11 @@ const alone = mosaic(effects.length).map(({ column }) => column[1] - column[0] =
   .effects__wall { display: grid; gap: 1.5rem; }
   /* Below the mosaic's width a small tile keeps its own shape, so nothing in it is cut off. */
   @container (max-width: 899.98px) {
-    .effects__wall > .effect-tile:not([data-large]) { --picture: 15 / 8; }
+    .effects__wall > .effect-tile:not([data-large], [data-banner]) { --picture: 15 / 8; }
+  }
+  /* On a phone a banner is 4 to 3, as the large tiles are: the middle of its picture. */
+  @container (min-width: 560px) {
+    .effects__wall > .effect-tile[data-banner] { --picture: 21 / 9; }
   }
   /* In two columns a large tile has the row to itself, and the small ones go in pairs. */
   @container (min-width: 560px) and (max-width: 899.98px) {
@@ -52,7 +60,8 @@ const alone = mosaic(effects.length).map(({ column }) => column[1] - column[0] =
      pictures and names end on the same lines. */
   @container (min-width: 900px) {
     .effects__wall { grid-template-columns: repeat(12, minmax(0, 1fr)); }
-    .effects__wall > .effect-tile { grid-area: auto; grid-column: var(--column); grid-row: var(--row); --picture: 15 / 8; }
+    .effects__wall > .effect-tile { grid-area: auto; grid-column: var(--column); grid-row: var(--row); }
+    .effects__wall > .effect-tile:not([data-banner]) { --picture: 15 / 8; }
     .effects__wall > .effect-tile[data-fills] { --picture: auto; }
   }
 

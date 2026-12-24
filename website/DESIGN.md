@@ -355,6 +355,8 @@ ground it was made on, inside its tile or its stage.
   rows end together. Narrower screens show the same order, large tiles 4 to 3 and
   small ones in their own 15 to 8: in two columns a large one takes the row and
   the small ones go in pairs, on a phone all stand one below the other. There are few effects, chosen: no filter.
+- A season's effect can stand first, across the whole row above the mosaic (`banner` in its
+  `effect.json`): 21 to 9, on a phone 4 to 3. The mosaic below is the same with and without it.
 - A tile shows one thing, large and centred, with quiet space round it: no whole
   screens, lists or small text. It is a still, taken in the middle of the
   action. A short silent loop plays while it is pointed at or focused, and on
