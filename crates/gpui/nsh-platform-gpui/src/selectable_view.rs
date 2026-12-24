@@ -27,7 +27,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use nsh_core::{
     AttributedText, Bounds, EventKind, EventPayload, NodeId, PayloadValue, Points,
     geometry::{Point, point},
-    selection::{KeptRows, SelectionModel, SelectionTexts, marker_of},
+    selection::{KeptRows, SelectionDocument, SelectionModel, SelectionTexts, marker_of},
 };
 use rustc_hash::FxHashSet;
 
@@ -51,15 +51,22 @@ thread_local! {
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
 }
 
+/// What an area showed: its texts with their content, and its document.
+#[derive(Default)]
+struct Seen {
+    texts: Vec<(NshView, Arc<AttributedText>)>,
+    document: Option<SelectionDocument>,
+}
+
 /// The selection of one area.
 struct Active {
     /// Its surface's key.
     surface: u64,
     area: NshView,
     model: SelectionModel,
-    /// The texts and their content when the model last saw them: a batch
-    /// that changes them tells the model.
-    seen: Vec<(NshView, Arc<AttributedText>)>,
+    /// The texts, their content and their document when the model last saw
+    /// them: a batch that changes them tells the model.
+    seen: Seen,
     /// The texts with a highlighted range.
     highlighted: Vec<NshView>,
     /// The mouse button is down in the area.
@@ -106,6 +113,8 @@ struct AreaTexts {
     /// From the area's coordinates to the root's.
     area: Mat4,
     texts: Vec<AreaText>,
+    /// Every line the area shows, when it mounts only those in view.
+    document: Option<SelectionDocument>,
 }
 
 impl SelectionTexts for AreaTexts {
@@ -145,6 +154,14 @@ impl SelectionTexts for AreaTexts {
     fn continues(&self, i: usize) -> bool {
         self.texts[i].view.state().props.continues_text
     }
+
+    fn document(&self) -> Option<SelectionDocument> {
+        self.document.clone()
+    }
+
+    fn document_line(&self, i: usize) -> Option<u32> {
+        self.texts[i].view.state().props.document_line
+    }
 }
 
 impl AreaTexts {
@@ -156,6 +173,7 @@ impl AreaTexts {
         Some(AreaTexts {
             area: to_root,
             texts,
+            document: area.state().props.selection_document.clone(),
         })
     }
 
@@ -165,17 +183,23 @@ impl AreaTexts {
         point(Points(x), Points(y))
     }
 
-    fn seen(&self) -> Vec<(NshView, Arc<AttributedText>)> {
-        self.texts
-            .iter()
-            .map(|t| (t.view.clone(), t.text.clone()))
-            .collect()
+    fn seen(&self) -> Seen {
+        Seen {
+            texts: self
+                .texts
+                .iter()
+                .map(|t| (t.view.clone(), t.text.clone()))
+                .collect(),
+            document: self.document.clone(),
+        }
     }
 
-    /// Whether these are the texts `seen` lists, saying the same.
-    fn same(&self, seen: &[(NshView, Arc<AttributedText>)]) -> bool {
-        self.texts.len() == seen.len()
-            && self.texts.iter().zip(seen).all(|(t, (view, text))| {
+    /// Whether these are the texts `seen` lists, saying the same, of the
+    /// same document.
+    fn same(&self, seen: &Seen) -> bool {
+        self.document == seen.document
+            && self.texts.len() == seen.texts.len()
+            && self.texts.iter().zip(&seen.texts).all(|(t, (view, text))| {
                 t.view == *view && (Arc::ptr_eq(&t.text, text) || t.text.text == text.text)
             })
     }
@@ -299,7 +323,7 @@ fn with_area<R>(surface: u64, area: &NshView, f: impl FnOnce(&mut Active) -> R) 
             surface,
             area: area.clone(),
             model: SelectionModel::new(),
-            seen: Vec::new(),
+            seen: Seen::default(),
             highlighted: Vec::new(),
             gesture: None,
             reported: String::new(),
@@ -787,26 +811,38 @@ fn selected_text(surface: u64) -> Option<String> {
     })
 }
 
-/// The app's items of `area`'s selection menu (`selectionMenu`), after a
-/// separator: each reports its id as the root's `Menu` event.
-fn app_items(area: &NshView, out: &mut Vec<crate::chrome::LocalItem>) {
-    use nsh_core::desktop::MenuItem;
+/// The app's items of `area`'s context menu (`contextMenu`): Copy and Select
+/// All act on that area; an app's action reports its id as the root's `Menu`.
+fn context_items(area: &NshView, selected: bool, out: &mut Vec<crate::chrome::LocalItem>) {
+    use nsh_core::desktop::{MenuItem, MenuRole};
 
     use crate::chrome::LocalItem;
-    let menu = area.state().props.selection_menu.clone();
-    if menu.is_empty() {
+    let Some(menu) = area.state().props.context_menu.clone() else {
         return;
-    }
-    out.push(LocalItem::Separator);
+    };
     for item in menu.iter() {
         match item {
             MenuItem::Action(action) => {
                 let id = action.id;
+                let role = action.role;
+                let target = area.clone();
                 out.push(LocalItem::Item {
-                    role: None,
+                    role,
                     label: action.label.clone().into(),
-                    enabled: action.enabled,
+                    enabled: action.enabled && (role != Some(MenuRole::Copy) || selected),
                     action: Rc::new(move |s| {
+                        if let Some(role) = role {
+                            match role {
+                                MenuRole::Copy => {
+                                    if let Some(text) = selected_text(s.key()) {
+                                        crate::system::set_clipboard_text(&text);
+                                    }
+                                }
+                                MenuRole::SelectAll => select_all(s.key(), &target),
+                                _ => {}
+                            }
+                            return;
+                        }
                         if id != 0 {
                             s.event(
                                 nsh_core::ROOT_ID,
@@ -823,7 +859,9 @@ fn app_items(area: &NshView, out: &mut Vec<crate::chrome::LocalItem>) {
     }
 }
 
-/// A right click in `area`: Copy (its selection), Select All and the app's items.
+/// A right click in `area`: the app's `contextMenu` when set (no system
+/// items merged; an empty menu opens nothing), else Copy (its selection)
+/// and Select All.
 pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
     use nsh_core::desktop::MenuRole;
 
@@ -831,8 +869,17 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
     // The area becomes the active one, for Select All and the keys.
     let key = surface.key();
     let selected = with_area(key, area, |a| !a.model.is_empty());
+    if let Some(menu) = area.state().props.context_menu.clone() {
+        if menu.is_empty() {
+            return;
+        }
+        let mut items = Vec::new();
+        context_items(area, selected, &mut items);
+        crate::chrome::popup_actions(surface, items);
+        return;
+    }
     let all = area.clone();
-    let mut items = vec![
+    let items = vec![
         LocalItem::Item {
             role: Some(MenuRole::Copy),
             label: "".into(),
@@ -850,7 +897,6 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
             action: Rc::new(move |s| select_all(s.key(), &all)),
         },
     ];
-    app_items(area, &mut items);
     crate::chrome::popup_actions(surface, items);
 }
 
@@ -873,6 +919,10 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     }) else {
         return false;
     };
+    // A dialog over the selection has keys of its own.
+    if !crate::navigation::in_focus_scope(surface, &area) {
+        return false;
+    }
     let m = event.modifiers;
     let command = if cfg!(target_os = "macos") {
         m.meta && !m.ctrl

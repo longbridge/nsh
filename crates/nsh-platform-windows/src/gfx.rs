@@ -156,6 +156,7 @@ pub(crate) fn trim() {
     }
     crate::render::clear_motion_caches();
     crate::decor::clear_caches();
+    crate::canvas::clear_spare_tiles();
     crate::image::clear_bitmaps();
     // Drop unleased decoded CPU images after releasing GPU bitmaps so both
     // driver pools and process heaps can reclaim the freed buffers below.
@@ -204,12 +205,21 @@ pub(crate) fn lost() {
     let _ = TRIMMED.try_with(|t| t.set(false));
 }
 
-/// Drops this UI thread's cached Direct2D / Direct3D resources once its last
-/// surface closes, so main-thread callers never release COM devices inside
-/// `ExitProcess` TLS destructors or after `OleUninitialize`.
+/// Drops every COM object this UI thread's caches keep (Direct2D / Direct3D
+/// resources, DirectWrite formats and fonts, WebView2 environments, the
+/// backdrops' compositor) once its last surface closes, so main-thread callers
+/// never release COM objects inside `ExitProcess` TLS destructors or after
+/// `OleUninitialize`. A new `thread_local!` that keeps one on the UI thread is
+/// cleared here too. The exception is `web::WATCHES`: a running download is
+/// kept until it ends.
 pub(crate) fn release_thread_resources() {
     clear_device_caches();
+    crate::chrome::clear_thread_cache();
+    crate::fps::clear_thread_cache();
+    crate::text::clear_presentation_fonts();
+    crate::text_input::clear_thread_cache();
     crate::native::clear_thread_cache();
+    crate::backdrop::clear_thread_cache();
     let _ = GFX.try_with(|g| g.borrow_mut().take());
     let _ = GENERATION.try_with(|g| g.set(g.get() + 1));
     let _ = TRIMMED.try_with(|t| t.set(false));

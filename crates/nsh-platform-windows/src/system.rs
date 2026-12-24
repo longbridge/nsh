@@ -2985,6 +2985,26 @@ fn encode_bgra_to_png_wic(
     }
 }
 
+/// Encodes a BMP, TIFF, or other image decoded by WIC (or the `image` crate
+/// fallback) to lossless PNG, preserving straight alpha and applying EXIF
+/// orientation.
+pub(crate) fn image_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    use windows::Win32::{
+        Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory},
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+    };
+    with_com_mta(|| {
+        // SAFETY: COM is initialized on this thread; `wic` drops before
+        // `with_com_mta` calls `CoUninitialize`.
+        let wic: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+                .ok()?;
+        let (w, h, _row_bytes, dib) = decode_straight_bgra_wic(&wic, bytes)
+            .or_else(|| decode_straight_bgra_fallback(bytes))?;
+        encode_bgra_to_png_wic(&wic, &dib[40..], w, h)
+    })
+}
+
 /// Decodes a non-PNG image via WIC (with an `image` crate fallback), encodes it
 /// to lossless PNG preserving straight alpha, and produces a bottom-up 32-bit
 /// `CF_DIB` composited over white. If PNG encoding fails after decoding, keeps
@@ -3119,20 +3139,26 @@ fn set_clipboard_formats(owner: HWND, formats: &[(u32, &[u8])]) -> bool {
     }
 }
 
-/// Encoded clipboard image formats checked before falling back to `CF_DIB`.
-fn registered_image_formats() -> [u32; 6] {
+/// Registered encoded image clipboard/OLE formats and their advertised MIME
+/// types, checked in priority order before `CF_DIBV5` / `CF_DIB`.
+pub(crate) fn image_drop_formats() -> [(u32, &'static str); 6] {
     use windows::{Win32::System::DataExchange::RegisterClipboardFormatW, core::w};
     // SAFETY: plain registrations of constant format names.
     unsafe {
         [
-            png_format(),
-            RegisterClipboardFormatW(w!("image/png")),
-            RegisterClipboardFormatW(w!("JPEG")),
-            RegisterClipboardFormatW(w!("image/jpeg")),
-            RegisterClipboardFormatW(w!("image/gif")),
-            RegisterClipboardFormatW(w!("image/webp")),
+            (png_format(), "image/png"),
+            (RegisterClipboardFormatW(w!("image/png")), "image/png"),
+            (RegisterClipboardFormatW(w!("JPEG")), "image/jpeg"),
+            (RegisterClipboardFormatW(w!("image/jpeg")), "image/jpeg"),
+            (RegisterClipboardFormatW(w!("image/gif")), "image/gif"),
+            (RegisterClipboardFormatW(w!("image/webp")), "image/webp"),
         ]
     }
+}
+
+/// Encoded clipboard image formats checked before falling back to `CF_DIB`.
+fn registered_image_formats() -> [u32; 6] {
+    image_drop_formats().map(|(format, _)| format)
 }
 
 /// True when the clipboard has an image (an encoded image format or a bitmap).
@@ -3171,26 +3197,40 @@ pub(crate) fn clipboard_image() -> Option<Vec<u8>> {
     })
 }
 
-/// A BMP file of a packed device-independent bitmap (`CF_DIB`): the file
-/// header, which says where the pixels start, before it.
-fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
+/// A BMP file of a packed device-independent bitmap (`CF_DIB` or `CF_DIBV5`):
+/// the file header, which says where the pixels start, before it.
+pub(crate) fn bmp_file(dib: &[u8]) -> Option<Vec<u8>> {
     let u32_at = |i: usize| Some(u32::from_le_bytes(dib.get(i..i + 4)?.try_into().ok()?));
     let header = u32_at(0)? as usize;
+    if header < 40 || header > dib.len() {
+        return None;
+    }
     let bit_count = u32::from(u16::from_le_bytes(dib.get(14..16)?.try_into().ok()?));
     let compression = u32_at(16)?;
     let colors_used = u32_at(32)? as usize;
-    // BI_BITFIELDS after a BITMAPINFOHEADER: three masks follow it.
-    let masks = if header == 40 && compression == 3 {
-        12
+    // BI_BITFIELDS (3) and BI_ALPHABITFIELDS (6) after a BITMAPINFOHEADER (40)
+    // place 3 or 4 channel masks after it; V4/V5 headers include them inside `header`.
+    let masks = if header == 40 {
+        match compression {
+            3 => 12,
+            6 => 16,
+            _ => 0,
+        }
     } else {
         0
     };
     let palette = match colors_used {
-        0 if bit_count <= 8 => (1usize << bit_count) * 4,
-        n => n * 4,
+        0 if bit_count > 0 && bit_count <= 8 => (1usize << bit_count) * 4,
+        n => n.checked_mul(4)?,
     };
-    let offset = 14 + header + masks + palette;
-    let size = 14 + dib.len();
+    let offset = 14usize
+        .checked_add(header)?
+        .checked_add(masks)?
+        .checked_add(palette)?;
+    let size = 14usize.checked_add(dib.len())?;
+    if offset > size {
+        return None;
+    }
     let mut file = Vec::with_capacity(size);
     file.extend_from_slice(b"BM");
     file.extend_from_slice(&u32::try_from(size).ok()?.to_le_bytes());
@@ -4310,6 +4350,57 @@ mod tests {
 
         let huge_gif = b"GIF89a\xFF\xFF\xFF\xFF\x00\x00\x00\x3B".to_vec();
         assert!(prepare_clipboard_image("image/gif", huge_gif).is_none());
+    }
+
+    #[test]
+    fn bmp_file_validates_bounds_and_image_to_png_handles_dib_and_dibv5() {
+        assert!(bmp_file(&[]).is_none());
+        let mut short_header = vec![0u8; 40];
+        short_header[0..4].copy_from_slice(&12u32.to_le_bytes());
+        assert!(bmp_file(&short_header).is_none());
+
+        let mut oversize_header = vec![0u8; 40];
+        oversize_header[0..4].copy_from_slice(&124u32.to_le_bytes());
+        assert!(bmp_file(&oversize_header).is_none());
+
+        // Header claims BI_BITFIELDS masks that are missing from the buffer.
+        let mut missing_masks = vec![0u8; 40];
+        missing_masks[0..4].copy_from_slice(&40u32.to_le_bytes());
+        missing_masks[14..16].copy_from_slice(&32u16.to_le_bytes());
+        missing_masks[16..20].copy_from_slice(&3u32.to_le_bytes());
+        assert!(bmp_file(&missing_masks).is_none());
+
+        // 1x1 32bpp BI_RGB CF_DIB (BGRX with 0 alpha byte).
+        let mut dib = Vec::with_capacity(44);
+        write_dib_header(&mut dib, 1, 1, 4);
+        dib.extend_from_slice(&[0x10, 0x20, 0xE0, 0x00]);
+        let bmp = bmp_file(&dib).expect("valid CF_DIB");
+        let png = image_to_png(&bmp).expect("CF_DIB encodes to PNG");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(decoded.dimensions(), (1, 1));
+        assert_eq!(decoded.get_pixel(0, 0).0, [0xE0, 0x20, 0x10, 0xFF]);
+
+        // 1x1 32bpp BI_BITFIELDS BITMAPV5HEADER CF_DIBV5 with partial alpha.
+        let mut dibv5 = vec![0u8; 124 + 4];
+        dibv5[0..4].copy_from_slice(&124u32.to_le_bytes()); // bV5Size
+        dibv5[4..8].copy_from_slice(&1i32.to_le_bytes()); // bV5Width
+        dibv5[8..12].copy_from_slice(&1i32.to_le_bytes()); // bV5Height (bottom-up)
+        dibv5[12..14].copy_from_slice(&1u16.to_le_bytes()); // bV5Planes
+        dibv5[14..16].copy_from_slice(&32u16.to_le_bytes()); // bV5BitCount
+        dibv5[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dibv5[20..24].copy_from_slice(&4u32.to_le_bytes()); // bV5SizeImage
+        dibv5[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // bV5RedMask
+        dibv5[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // bV5GreenMask
+        dibv5[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // bV5BlueMask
+        dibv5[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // bV5AlphaMask
+        dibv5[56..60].copy_from_slice(&0x7352_4742u32.to_le_bytes()); // LCS_sRGB
+        dibv5[124..128].copy_from_slice(&[0x10, 0x40, 0xC0, 0x80]); // BGRA
+        let bmp5 = bmp_file(&dibv5).expect("valid CF_DIBV5");
+        let png5 = image_to_png(&bmp5).expect("CF_DIBV5 encodes to PNG");
+        let decoded5 = image::load_from_memory(&png5).unwrap().into_rgba8();
+        assert_eq!(decoded5.dimensions(), (1, 1));
+        assert_eq!(decoded5.get_pixel(0, 0).0, [0xC0, 0x40, 0x10, 0x80]);
     }
 
     #[test]

@@ -21,6 +21,9 @@ thread_local! {
     /// the GLSL ES translation is naga's, which a runtime linked for an app
     /// without shaders leaves out.
     static ENCODE: std::cell::Cell<Option<Encode>> = const { std::cell::Cell::new(None) };
+    /// Whether [`encode_layer`] warned of a layer without [`ENCODE`].
+    #[cfg(not(feature = "rust-parts"))]
+    static WARNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Links shaders: the core's compiler of their sources and their
@@ -64,13 +67,24 @@ pub(crate) fn available() -> bool {
 }
 
 /// [`encode`] when the runtime has shaders; `null` (no layer) otherwise,
-/// which is all a runtime without a compiler can have.
+/// with a warning, once, for a layer the page then does not draw.
 pub(crate) fn encode_layer(layer: Option<&ShaderLayer>) -> String {
     #[cfg(feature = "shader")]
     {
         match ENCODE.with(|e| e.get()) {
             Some(encode) => encode(layer),
-            None => "null".into(),
+            None => {
+                // A Rust app's page loads the gate once it has a layer
+                // ([`note`]); any other has it before the code that needs it.
+                #[cfg(not(feature = "rust-parts"))]
+                if layer.is_some() && !WARNED.with(|w| w.replace(true)) {
+                    log::warn!(
+                        "shaders draw nothing: this web runtime was linked without them, or its \
+                         page did not load them (`nsh_feature_shader`)"
+                    );
+                }
+                "null".into()
+            }
         }
     }
     #[cfg(not(feature = "shader"))]
@@ -217,4 +231,95 @@ fn encode(layer: Option<&ShaderLayer>) -> String {
         encoded["frameRate"] = hz.into();
     }
     encoded.to_string()
+}
+
+#[cfg(all(test, feature = "shader"))]
+mod tests {
+    use nsh_core::{
+        ApproxTextEngine, Core, MountItem, Op, Prop, ROOT_ID, Size, Tag,
+        shader::{Shader, ShaderError, TransitionShader},
+    };
+
+    /// This thread as before the shader gate ran: no compiler, however many
+    /// tests ran it before.
+    fn without_the_gate() {
+        nsh_core::shader::set_compile(|_| Err(ShaderError::default()));
+    }
+
+    /// A Rust app's page asks for the shader gate only once it has a layer
+    /// ([`super::note`]), so its layers cannot wait for the gate's compiler.
+    #[test]
+    fn a_dialog_s_transition_shader_has_a_layer_before_the_gate_ran() {
+        without_the_gate();
+        let source = "fn shade(uv: vec2f) -> vec4f { return sample_from(uv); }";
+        let wipe = TransitionShader::new(Shader::compile(source).unwrap());
+        let mut core = Core::new(ApproxTextEngine, Size::default());
+        for op in [
+            Op::Create {
+                id: 2,
+                tag: Tag::Modal,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::TransitionShader(Some(wipe.into())),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ] {
+            core.apply(op).unwrap();
+        }
+        let batch = core.commit().expect("a batch");
+        assert!(
+            batch.items.iter().any(|item| matches!(
+                item,
+                MountItem::NavShader {
+                    id: 2,
+                    shader: Some(_)
+                }
+            )),
+            "{:?}",
+            batch.items
+        );
+    }
+
+    #[test]
+    fn the_default_cross_fade_compiles_before_the_gate_ran() {
+        without_the_gate();
+        let _ = nsh_core::element::shader_transition();
+        assert!(nsh_core::shader::crossfade().is_some());
+    }
+
+    #[cfg(not(feature = "rust-parts"))]
+    #[test]
+    fn a_layer_without_the_shader_gate_warns_once() {
+        use super::{ENCODE, WARNED, encode_layer};
+        use crate::test_log::warnings_of;
+
+        let shader =
+            Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }").unwrap();
+        let layer = nsh_core::shader::ShaderLayer::new(shader, &[], &mut Vec::new());
+        // Another test may have run the gate on this thread.
+        let gate = ENCODE.with(|e| e.replace(None));
+        WARNED.with(|w| w.set(false));
+
+        assert_eq!(
+            warnings_of(|| assert_eq!(encode_layer(None), "null")),
+            [""; 0]
+        );
+        let warnings = warnings_of(|| {
+            assert_eq!(encode_layer(Some(&layer)), "null");
+            assert_eq!(encode_layer(Some(&layer)), "null");
+        });
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("nsh_feature_shader"), "{warnings:?}");
+
+        WARNED.with(|w| w.set(false));
+        super::nsh_feature_shader();
+        let warnings = warnings_of(|| assert_ne!(encode_layer(Some(&layer)), "null"));
+        assert_eq!(warnings, [""; 0]);
+        ENCODE.with(|e| e.set(gate));
+    }
 }

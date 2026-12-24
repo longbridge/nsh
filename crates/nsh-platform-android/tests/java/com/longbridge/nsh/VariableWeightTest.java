@@ -5,7 +5,7 @@ import android.widget.EditText;
 
 /**
  * A registered variable font draws Text and Input at the requested weight, not its default instance (Android 12
- * failed). Built and run as {@link SelectionGeometryTest} (package {@code com.longbridge.nsh.weighttest}).
+ * failed), and with the axes `fontVariationSettings` sets. Built and run as {@link SelectionGeometryTest} (package {@code com.longbridge.nsh.weighttest}).
  */
 public final class VariableWeightTest extends android.app.Instrumentation {
     /** {@code nsh-platform-web/tests/fonts/AdwaitaSans-Var-Subset.ttf}: an "H", {@code wght} 100 to 900. */
@@ -64,6 +64,10 @@ public final class VariableWeightTest extends android.app.Instrumentation {
         failed += run("Text draws each weight", () -> weights(FAMILY, this::textInk));
         failed += run("Input draws each weight", () -> weights(FAMILY, this::inputInk));
         failed += run("a fallback chain draws each weight", () -> weights(FAMILY + ", serif", this::textInk));
+        failed += run("axes apply, a wght among them over the weight", () -> axes(FAMILY));
+        failed += run("a fallback chain takes axes", () -> axes(FAMILY + ", serif"));
+        failed += run("the system font takes the axes it has", VariableWeightTest::systemAxes);
+        failed += run("each run has its own axes", VariableWeightTest::runs);
         report.append(failed == 0 ? "ok" : failed + " failed").append('\n');
         android.os.Bundle result = new android.os.Bundle();
         result.putString(android.app.Instrumentation.REPORT_KEY_STREAMRESULT, report.toString());
@@ -95,6 +99,52 @@ public final class VariableWeightTest extends android.app.Instrumentation {
         int i400 = ink.of(TextLayouts.typeface(family, 400, false));
         int i500 = ink.of(TextLayouts.typeface(family, 500, false));
         return i200 < i400 && i400 < i500 ? null : "ink at 200/400/500: " + i200 + ", " + i400 + ", " + i500;
+    }
+
+    private String axes(String family) {
+        int normal = textInk(TextLayouts.typeface(family, 400, false, null));
+        int display = textInk(TextLayouts.typeface(family, 400, false, "'opsz' 32"));
+        int bold = textInk(TextLayouts.typeface(family, 900, false, null));
+        int wght = textInk(TextLayouts.typeface(family, 400, false, "'wght' 900"));
+        int lacking = textInk(TextLayouts.typeface(family, 400, false, "'GRAD' 150"));
+        return display != normal && bold > normal && wght == bold && lacking == normal ? null
+                : "ink normal " + normal + ", opsz 32 " + display + ", weight 900 " + bold + ", wght 900 " + wght
+                        + ", GRAD 150 " + lacking;
+    }
+
+    /** Roboto has a width axis since Android 12. */
+    private static String systemAxes() {
+        float normal = systemWidth(null), narrow = systemWidth("'wdth' 75"), again = systemWidth(null);
+        boolean varies = android.os.Build.VERSION.SDK_INT < 31 || narrow < normal * 0.95f;
+        return varies && normal == again ? null : "widths " + normal + ", " + narrow + ", " + again;
+    }
+
+    private static float systemWidth(String axes) {
+        android.text.TextPaint paint = new android.text.TextPaint();
+        paint.setTextSize(100);
+        paint.setTypeface(TextLayouts.typeface(null, 400, false, axes));
+        paint.setFontVariationSettings(TextLayouts.paintAxes(400, axes));
+        return paint.measureText("Selected item");
+    }
+
+    /** "Selected" twice in the system font, the first with a width of 75: the second is as wide as without it. */
+    private static String runs() {
+        String word = "Selected";
+        int n = word.length();
+        float[] widths = new float[2];
+        for (int i = 0; i < 2; i++) {
+            int[] ints = {0, n, 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0, i == 0 ? 0 : -1,
+                          n, 2 * n, 400, 0, 0xff000000, 0, -1, -1, 0, 0, 0, -1};
+            float[] floats = {24, 0, 0, 0, 0, 0, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0};
+            TextLayouts.Prepared text = (TextLayouts.Prepared) TextLayouts.prepare(word + word, ints, floats,
+                    new String[] {"'wdth' 75"}, TextLayouts.ALIGN_LEFT, 0, 0, 2.5f, 0, 0, 0, 0, 0, new float[0], null,
+                    400, false, 24, 0);
+            widths[i] = text.desired();
+        }
+        // Half of the text narrows by up to a quarter.
+        boolean varies = android.os.Build.VERSION.SDK_INT < 31
+                || (widths[0] < widths[1] * 0.98f && widths[0] > widths[1] * 0.86f);
+        return varies ? null : "widths " + widths[0] + ", " + widths[1];
     }
 
     private int textInk(Typeface typeface) {

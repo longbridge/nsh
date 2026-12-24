@@ -69,8 +69,9 @@ set (`language` is every file's). A patch's texts are excerpts, so reverting and
 
 Files (`files.rs`): each file's texts are diffed on their own, then joined into the view's two texts, so the rows,
 cells and ref work as for one file. A patch is compared block by block (`FilePatch::blocks`: a run of changed lines
-between context lines, ended also by lines the headers show the patch skips); `ignoreWhitespace` compares the whole
-texts, and applies to each file's diff the same way: a hunk that changes
+between context lines, ended also by lines the headers show the patch skips); `ignoreWhitespace` compares each
+contiguous run of hunks between header gaps (`FilePatch::runs`, context lines included), so lines that only changed
+indentation can match across context lines while skipped lines between hunks keep them apart, and a hunk that changes
 only whitespace shows its header and lines with no change counted. Indexes stay coherent this way:
 
 - **Lines.** File `i`'s lines start at its `old_at` / `new_at` in the joined texts; each file's text ends with a line
@@ -161,9 +162,12 @@ The gutter (numbers, signs, bars), the separators, file headers, hunk actions an
 so a copy holds only code, its lines joined by line breaks; a tab copies as the spaces the line shows it as (`expand_tabs`).
 With `softWrap`, a wrapped line's later rows continue its first (`Element::continues_text`): a copy gives the line
 whole, with no break where the wrap cut it, and a triple click selects all of its rows. A split view has two areas, one per side, so a selection
-stays on the side it began on; a unified view has one. Line selection on the gutter is independent of it. Rows leaving
-the row window take their texts with them, as for any selectable view whose texts go: a selection whose end leaves
-is cleared.
+stays on the side it began on; a unified view has one. Line selection on the gutter is independent of it. Only the rows in view are mounted, so each area carries every line its side shows (`State::document`, a
+`SelectionDocument` made once per layout of the rows, sharing the sides' texts) and each mounted line names its row
+(`Element::__selection_document`, `__document_line`): the selection is kept in that document, so Select All, a copy
+and an end that scrolled away cover the lines no row shows. Lines hidden behind a separator or in a collapsed file are
+not in it. A `DiffView` inside an app's `selectable` view is part of that one area and selects only its mounted rows,
+and so does the web, whose selection is the browser's.
 
 **Navigation.** `nextHunk` / `previousHunk` go on from the change navigated to last until the user drags the view or turns the
 wheel and the view moves (`Dv::user_scrolled` ends the aim, `Dv::scrolled_to` the navigation) or the view leaves the place it reached, the aim alive or not (a key, a bar, the platform:

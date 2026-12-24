@@ -19,7 +19,7 @@ Every tag is a component in scope (`native-pipeline.md`): the primitives `View`,
 | `<Dialog>` | presented UIViewController | `open` (default true), `animation`, `onOpen`, `onClose`, `onCancel` (every close attempt), `onOpenChange({ open, reason })` (`"cancel"` / `"backdropPress"` / `"swipe"`); `autoFocus` (default true: on the desktops and the web the core gives an opening dialog's first control the focus; `false` focuses none, Tab moves in); `closeOnEscape` / `closeOnBackdropPress` / `closeOnSwipe` (default true; iOS sheets swipe away, Escape and Android back close natively, then `onCancel` + `onOpenChange({ open: false, reason })` + `onClose`; on iOS, a dismissal by other code (AVKit's close button of a video filling it) is reported as Escape's, `"cancel"`, from `ModalController`'s `viewDidDisappear:`; the renderer keeps a removed dialog's `onClose` until the platform reports it, `dom.rs` `dismissed`); `class` / `style` style the popup (the view holding the children), `backdropClass` / `backdropStyle` add a backdrop part behind it (none otherwise) whose presses are close attempts; `presentation` (iOS: `fullScreen` over a clear background, `pageSheet` / `formSheet` keep the system's sheet background; ignored on Android, the desktops and the web, where a dialog is a transparent layer over the whole window); `detents` / `detent` / `defaultDetent` / `grabber` / `largestUndimmedDetent` / `onDetentChange({ detent })` (iOS sheets: the sheet presentation controller's detents and grabber, the core's `SheetDetent` that `Sheet` shares; ignored elsewhere, where `Sheet` is the app's sheet); a `NavStack` inside a dialog is the dialog controller's child navigation controller; `statusBar` (below); `ios={{ supportedOrientations }}`, `android={{ statusBarTranslucent }}` (otherwise the content starts below the status bar) |
 | `<Overlay>` | a `NshView` in the root view (the surface's, or the dialog's around it) | its children on top of that root view, outside the parent's layout and clipping; `anchor` (a ref, `{ x, y }` or `{ origin, size }`), `placement`, `align`, `offset`, `margin`, `onPosition`, `onPressOutside`, `onCancel` ("Overlays" below) |
 | `<InputAccessoryView>` | a NshView set as `inputAccessoryView` | `nativeID`; inputs name it with `ios={{ inputAccessoryViewID }}`. A layout root as wide as the window and as tall as its content; the core resolves the id (`InputConfig::accessory`). Renders nothing on Android |
-| `<WebView>` | WKWebView (WebKit loaded on first use) | `src` (a URL) or `html` (inline HTML, shown instead of `src`) + `baseUrl`, `injectedJavaScript(BeforeContentLoaded)`, `onMessage` (pages call `window.nsh.postMessage`), `onLoad*`, `onNavigationStateChange`, `onDownload` (iOS/macOS's `WKDownload`, WebKitGTK's session downloads or WebView2's `DownloadStarting` into the app's data directory's `downloads/<id>/`, only with a listener; a Rust `onDownloadPending` listener chooses destinations instead), `incognito` (website data of its own, in memory: each platform makes the web view from its first props, and the core keeps the prop from changing afterwards), Rust's `url_scheme(scheme, handler)` (URL schemes the page loads from the app, `nsh_core::web_resource`: the handler is called on the main thread with a request answered once, from any thread; read when the web view is made, as `incognito`; iOS and macOS `WKURLSchemeHandler` in `nsh-platform-apple`, Linux `webkit_web_context_register_uri_scheme`, Windows WebView2's custom scheme registrations, fixed with the environment, and `WebResourceRequested`); ref: `reload()`, `goBack()`, `goForward()`, `postMessage(data)`, `injectJavaScript(js)`, `load({ src, headers })` (headers on the document request only: `NSMutableURLRequest` + `loadRequest`) |
+| `<WebView>` | WKWebView (WebKit loaded on first use) | `src` (a URL) or `html` (inline HTML, shown instead of `src`) + `baseUrl`, `injectedJavaScript(BeforeContentLoaded)`, `onMessage` (pages call `window.nsh.postMessage`), `onLoad*`, `onNavigationStateChange`, `onDownload` (iOS/macOS's `WKDownload`, WebKitGTK's session downloads or WebView2's `DownloadStarting` into the app's data directory's `downloads/<id>/`, only with a listener; a Rust `onDownloadPending` listener chooses destinations instead), `incognito` (website data of its own, in memory: each platform makes the web view from its first props, and the core keeps the prop from changing afterwards), Rust's `url_scheme(scheme, handler)` (URL schemes the page loads from the app, `nsh_core::web_resource`: the handler is called on the main thread with a request answered once, from any thread; read when the web view is made, as `incognito`; iOS and macOS `WKURLSchemeHandler` in `nsh-platform-apple`, Linux `webkit_web_context_register_uri_scheme`, Windows WebView2's custom scheme registrations, fixed with the environment, and `WebResourceRequested`; the scheme of the page the app itself opened last is open to the page's navigations without a `webview.hosts` entry, `web_resource::AppPage`, which each of these backends keeps beside its `file://` folder rule); ref: `reload()`, `goBack()`, `goForward()`, `postMessage(data)`, `injectJavaScript(js)`, `load({ src, headers })` (headers on the document request only: `NSMutableURLRequest` + `loadRequest`) |
 | `gpuView` (`nsh`'s `gpuView`) | `NshView` + the renderer's frame under the children | a renderer the app's Rust crate registered by name draws the box with wgpu on a render thread; own props, animated props and events as `nativeComponent`'s; see [gpu-views.md](gpu-views.md) |
 | `nativeComponent` (`nsh`'s `nativeComponent`) | a `NshView` box filled by the registered component's view; own props may be bound to animated values | see [embedding.md](embedding.md) |
 | `<Video>` | AVPlayerLayer / AVPlayerViewController (AVFoundation loaded on first use) | `src` (a URL), `paused`, `muted`, `volume`, `rate`, `repeat`, the `objectFit` style (`object-*`), `controls`, `onLoad` / `onProgress` / `onEnd` / `onBuffer` / `onError`; ref: `seek(seconds)` |
@@ -113,7 +113,7 @@ therefore report the URL of the response actually downloaded, after redirects: t
 and Linux (`offer_of`, the response's URI) do, and the Apple transport also refuses such a redirect before WebKit
 requests it. Windows reports `ICoreWebView2DownloadOperation::Uri`, not checked to be the URL after redirects; a web view with
 neither download listener nor `defer_downloads` still checks that URL against `webview` capabilities, `allowOrigin`,
-`allowNavigation`, and its loaded `file://` folder scope (`allows_default_download`, allowing page-owned `data:` and
+`allowNavigation`, its `AppPage` and its loaded `file://` folder scope (`allows_default_download`, allowing page-owned `data:` and
 `blob:` content while web views are granted) and cancels and hides WebView2's own download UI when refused.
 
 `DownloadDestination` is an absolute file path with an existing parent; overwrite is opt-in. The core allocates an
@@ -159,7 +159,8 @@ answered natively from props mounted beforehand, never by asking JS (blocking th
 and reorders fast input). Events tell JS afterwards. Existing answers: input `maxLength` (`shouldChangeCharactersIn`,
 `InputFilter`), `submitBehavior` (`textFieldShouldReturn`, `textView:shouldChangeTextInRange:`, Android's `OnEditorActionListener` and input connection, AppKit's `doCommandBySelector:`), `popOnSwipe` / `popOnBack` (`gestureRecognizerShouldBegin`,
 `navigationBar:shouldPopItem:`, Android `wantsBack()`: the `OnBackInvokedCallback` registration, or, where the window dispatches the back key instead (below 13, `enableOnBackInvokedCallback` off), taking the key in `NshView`'s unhandled key listener, before the activity's `onBackPressed`), `closeOnEscape` / `closeOnBackdropPress` / `closeOnSwipe`
-(`presentationControllerShouldDismiss`, the dialog's back), `pan` / `pinch` / `hitSlop` / the `pointerEvents` style /
+(`presentationControllerShouldDismiss`, the dialog's back; on Android also a keyboard's Escape that nothing in the
+dialog's window took, `ModalHost`'s `onKeyDown`), `pan` / `pinch` / `hitSlop` / the `pointerEvents` style /
 `keyboardShouldPersistTaps` / `panActivation` (recognizers), capabilities (`decidePolicyForNavigationAction`, `shouldOverrideUrlLoading`),
 `AlertDialog`'s `closeOnEscape` / `closeOnBackdropPress`. A new capability with such a callback gets a prop (a menu's items, a rule, a flag); what a prop cannot
 express is let through and corrected in the event afterwards (a controlled `value` in `onChange`). `BackHandler` is
@@ -185,8 +186,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   underlay of their own. Background colors that would be hidden by a gradient replace it (`docs/dev/styles.md`,
   Effects). Safe areas and the keyboard are CSS environment variables in padding and margin
   (`env(safe-area-inset-top)`, `env(keyboard-inset-height)`, `docs/dev/styles.md` "Environment variables"); a view
-  with `selectable` makes its texts select together (`text.md` "Selectable views"), and `selectionMenu` adds the
-  app's items to their selection menu (`text.md` "Selection menu").
+  with `selectable` makes its texts select together (`text.md` "Selectable views"), and `contextMenu` replaces their
+  selection menu with the app's items, or none when empty, so the app can draw its own (`text.md` "Selection menu").
 - **Platform modules**: `platform` (`nsh`'s environment, a constant: `os`: `ios` / `android` / `macos` / `windows` / `linux` / `web`, from the platform's
   `Environment::os` (`nsh_engine::Os`; the default is the build's mobile OS, so `nsh test` is iOS); `version` (a string,
   Android's API level), `idiom` (`phone` / `pad` / `mac` / `tv` / `desktop` / `terminal`: `Environment::reported_idiom()`, `terminal` in the terminal idiom, else `desktop` exactly where `Environment::desktop()` holds, else the platform's idiom, so a test's `Os::Linux` + `Idiom::Phone` reports `desktop`), `desktop` (`Environment::desktop()`), `catalyst` (`Os::is_catalyst()`: an iOS build for `target_abi = "macabi"`, in the iPad and the Mac idiom alike), `select` (the OS, then `desktop` / `mobile` by `Environment::desktop()`, `native` (not on the web), `default`); NSH's one definition of desktop (`api-naming.md`): `Environment::desktop()`, a desktop OS, the web in the desktop idiom, or the terminal idiom, which `platform.desktop`, the `desktop` idiom (outside a terminal), `select`'s `desktop` and `desktop={{…}}` all follow; Mac Catalyst is mobile (the iOS backend, `ios={{…}}`, its idiom `pad` or `mac`); `nsh/desktop`'s `isAvailable` is `Os::is_desktop()`, where its window and menu APIs work), `pixelRatio()` (an accessor: the window moving to another screen writes it), `nsh`'s
@@ -380,6 +381,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   scrolled page where it is, near what Android's own default focus picks (`ViewRootImpl`'s `restoreDefaultFocus`:
   the first focusable in tree order, in a scroll view the first one below its scrolled top that is on screen); from
   there Android's directional navigation moves the focus. Enter and the D-pad centre keep Android's default.
+  Android's scroll views scroll with the keyboard only while the focus is inside them, so a key that neither the app
+  nor Android took scrolls the page last (`KeyDispatch.scroll`, `ScrollKeys`), by the desktops' steps: an arrow (40
+  points) and Space (0.875 of a page) while nothing has the focus, Page Up / Down, Home and End also from a focused
+  control. An input and a hosted native view keep them. It moves the innermost scroll view in the middle of the
+  window (no mouse says which) that can go that way, in a dialog without one there the one that shows the most.
   A shown overlay's content is in the Tab order where the app put the overlay, not where its native view is (at the
   end of its root view), as WAI-ARIA's non-modal popups have it: a popover's content right after its trigger, so
   Shift+Tab from it goes back to the trigger and Tab past its last stop goes on to what follows the popover. A list
@@ -558,12 +564,16 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `UIA_LevelPropertyId`, `current` and `invalid` in `AriaProperties`, `invalid` also as `IsDataValidForForm` false;
   Linux GTK's roles, `Pressed` on buttons, `Level`, `Invalid` (AT-SPI's invalid entry); GPUI AccessKit's roles,
   `toggled`, `level`, `aria_current`, `invalid`; the web the ARIA attributes (`aria-invalid` on an input's field
-  too). `accessibilityActiveDescendant` and `accessibilityControls` (`aria-activedescendant`, `aria-controls`) name
+  too; `selected` on a button as `aria-pressed`, ARIA having no `aria-selected` there: `false` once it has been
+  selected, an explicit `pressed` wins, and one with `current`, `has_popup` or `expanded` gets none).
+  `accessibilityActiveDescendant` and `accessibilityControls` (`aria-activedescendant`, `aria-controls`) name
   another element by its ref: the item active inside a focused control, the element it controls. The core looks the
   refs up each round into the native ids of `Accessibility::active_descendant` / `controls` (`core/relations.rs`),
   so what is named may render later or go away; the web sets the ARIA attributes on the focused element (an input's
   field), macOS answers them as `AXSelectedChildren` / `AXLinkedUIElements` and tells VoiceOver when the active item
-  changes (an input that is a combo box is its field's `AXComboBox`). `Environment::reads_active_descendants` says
+  changes (an input that is a combo box is its field's `AXComboBox`), and Windows UIA reports the valid active
+  descendant as the focused element (`GetFocus`, `HasKeyboardFocus`, and `UIA_AutomationFocusChangedEventId`) while
+  keyboard focus stays on the owning control. `Environment::reads_active_descendants` says
   the platform reads them; elsewhere `nsh-base`'s `Select`, `Combobox` and `Command` announce the highlighted item
   themselves. `accessibilityControls` also accepts an ordered array of refs (`AccessibilityProp::Controls` holds a
   `Vec<ElementTarget>`, resolved into `Accessibility::controls: Vec<NodeId>` in declaration order without duplicates).
@@ -747,6 +757,23 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   While an input method composes, a `value` is held natively and applied when the composition ends, if no edit came
   after it: setting a field's text ends its composition on every platform, so an app that uppercases or filters its
   value would otherwise commit the pinyin as typed (#170).
+  The input follows the writes to the signals its `value` reads, not only the changes of the value: once the user has
+  typed, any such write gives the input its value back, however late, also when it leaves the value as it was (a letter
+  a digits field rejects, a text cut to its limit). An edit that no write answers stays as typed, so an app may take it
+  later or never. A write that changes nothing runs no effect, so the graph keeps the bindings the user has typed over
+  (`Graph::edited`, `nsh-core/src/reactive.rs`; almost always none), and only those are looked at: by a write that
+  changes nothing, and by a binding that ran and gave the same text. A signal that holds an object counts as a whole.
+  In a spread, the text has an effect of its own, as when it is written as an attribute, so a write for another prop
+  is not one for the text; each run of the spread makes that effect again, and an edit goes over to the new one
+  (`Graph::rebound`). A function that reads the signals of all its props when it is called (`() => ({ value: code(),
+  placeholder: hint() })`, spread or merged) is left out (`shared_reads`): which prop a write is for cannot be told, and
+  a rejected letter that stays is better than lost text. The hosts then send `Prop::Value` again
+  (`Host::take_ops` in `nsh-js` and on the web, `Core::drain_views` for Rust views), so the edit count, the
+  composition and the caret are handled as for any `value`. When JS gives the text to a Rust component as a prop, the
+  core tells JS that the component's input was edited (`JsEvent::Typed`, only for a component with both props and a
+  listener from JS), and JS watches the component's string and number props in the same way. A component must
+  therefore not write a signal its input's text reads for an edit it only reports: that write would answer the edit
+  before the app does, and take the letter back (`shows_query` in `combobox.rs`).
 - **Caret**: `onCaretMove` reports where the caret is, for what opens at it (an `@` mention's suggestions):
   `bounds`, a `Bounds` in the input (its border box: padding, border and the input's own scrolling applied), as wide
   as the platform draws the caret and as tall as its line, at the selection's `end` (on Windows, GPUI and Linux,
@@ -760,7 +787,7 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   shipped (`compatibility.md`). Each platform asks its editor: UIKit `caretRectForPosition:` (the shown caret's,
   even with `caret={false}`, through the input classes' `nshCaretRectForPosition:`), converted to the input's
   container; Android the EditText's `Layout` (`getPrimaryHorizontal`, the line's top and bottom, the total padding
-  and scroll; Java reports `caretX` / `caretY` / `caretWidth` / `caretHeight`, which `Native.eventMap` folds
+  and scroll; Java reports `boundsX` / `boundsY` / `boundsWidth` / `boundsHeight`, which `Native.eventMap` folds
   into `bounds`); AppKit the editing text view's `firstRectForCharacterRange:` (the field editor while a field
   edits), from the screen to the input view; GTK `gtk_text_compute_cursor_extents` and
   `gtk_text_view_get_cursor_locations`; Windows and GPUI their own editors' caret (`caret_rect`); the web a hidden
@@ -978,7 +1005,17 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   into the overlay, detached again when the prop changes). The core takes elements only: it draws no bubble, the look
   is the app's. A function given as the prop (in a development bundle an app's component is its hot proxy's memo) is
   followed by each renderer with a binding of its own (`followed` in nsh-js' `dom.rs`, `prop` in the browser runtime's
-  `browser/dom.js`), so the core gets the element it gives, again whenever that changes. An element that is a hint
+  `browser/dom.js`), so the core gets the element it gives, again whenever that changes. Reading the prop builds the
+  element (`tooltip={<Tooltip>…</Tooltip>}` is a getter in a props object), so what reads a whole props object in one
+  effect (a component's props, a `List`'s, a spread on a host element) leaves the props the spec types as elements,
+  `tooltip` and `dragPreview` (`ELEMENT_PROPS`, `FOLLOWED` in `browser/dom.js`), to a binding of their own, made only
+  where one is given and owned by the view's owner (`bind_element`, `bindElement`), as an attribute written on a host
+  element has. The element is built once, replaced when what it reads itself changes and let go with the view. Read
+  with the other props, it would be built again whenever one of them changes: a `Tooltip` on screen goes with the one
+  replaced, and one the pointer rests for never comes, as a new hint overlay waits for the pointer to come in again.
+  Two cases still build it again with other props: a function spread (`{...look()}`) that gives the element as a plain
+  value, which is of that call, and an element prop under a later function spread of the same component
+  (`<Button tooltip={…} {...look()}>`), as `merge` calls the function to answer each read. An element that is a hint
   overlay itself (`nsh/base`'s `Tooltip`, once its view
   made its root one) replaces the core's overlay, with its own placement, delay, look and events
   (`adopt_hint_tooltips`, each commit before the overlays are shown). Released with the element. It counts for nothing else: text skips overlays, and
@@ -1012,12 +1049,15 @@ next `reload()`, `load()` or new source shows a page again. Android's `WebBox` h
 same web view.
 
 `injectedJavaScriptBeforeContentLoaded` runs as each document starts: WebKit's user scripts and WebView2's
-document-created scripts do this themselves. Android's WebView has no such script, so `WebBox` writes it into the
-`html` source as its first `<script>` (after a doctype, which must stay first; `WebBox.withBefore`), as the web
-backend writes it into `srcdoc`, and does not run it again when that document starts, is reloaded or comes back from
-the history (the URL Android reports for it: `about:blank` or its base URL; a link to that URL is a page of its own).
-Every other document gets it from `evaluateJavascript` in `onPageStarted`, which runs after the document's first
-scripts; run there for the `html` document, it landed in the blank document before it and never ran.
+document-created scripts do this themselves. Android's framework has no such script, but the WebView package offers
+one to androidx.webkit (`addDocumentStartJavaScript`); `WebStartScript` calls the same interfaces without the
+dependency, wrapped to skip frames as on Windows. Where it cannot (before Android 9, an old WebView package), `WebBox`
+writes the script into the `html` source as its first `<script>` (after a doctype, which must stay first;
+`WebBox.withBefore`), as the web backend writes it into `srcdoc`, and does not run it again when that document starts,
+is reloaded or comes back from the history (the URL Android reports for it: `about:blank` or its base URL; a link to
+that URL is a page of its own). Every other document then gets it from `evaluateJavascript` in `onPageStarted`, which
+runs after the document's first scripts; run there for the `html` document, it landed in the blank document before it
+and never ran.
 
 A ref's `sendInput` (`Command::SendInput`, where `Environment::web_input` is set) gives the page trusted input. macOS
 sends the `WKWebView` AppKit events, Windows goes through the composition controller's mouse input and DevTools' key

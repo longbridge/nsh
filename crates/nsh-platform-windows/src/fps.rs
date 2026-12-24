@@ -6,7 +6,8 @@
 //! `fps 120/120 frame 1.21/1.10/2.40/3.90 gap 8.33/8.33/8.40/16.70 over 0%
 //! tick 0.10/… drain 0.20/… paint 1.00/… present 6.50/… canvas 0.10/…
 //! commits 20 js 0.30/… core 0.50/… items 42 engine 3% cpu 24% mem 92.4 MB
-//! drawn 4% whole 0`:
+//! heap 85.0 MB objects 640000 nodes 6100 ids 8192 drawn 4% whole 0 gc 2/94.1
+//! auto 0/0.0`:
 //! frames shown in the second over the display's rate, the main thread's
 //! time per shown frame (the ticker's work, batches applied and the tree
 //! drawn: presenting is not counted as work), the gaps
@@ -299,7 +300,7 @@ fn count(n: u64) -> String {
 }
 
 /// The text formats the panel draws with, made once per thread.
-struct Fonts {
+pub(crate) struct Fonts {
     rate: IDWriteTextFormat,
     unit: IDWriteTextFormat,
     label: IDWriteTextFormat,
@@ -327,20 +328,41 @@ fn format(family: &str, size: f32, weight: DWRITE_FONT_WEIGHT) -> Option<IDWrite
     }
 }
 
-fn fonts() -> Option<Rc<Fonts>> {
-    thread_local! {
-        static FONTS: Option<Rc<Fonts>> = (|| {
-            Some(Rc::new(Fonts {
-                rate: format("Segoe UI", 22.0, DWRITE_FONT_WEIGHT_BOLD)?,
-                unit: format("Segoe UI", 11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-                label: format("Segoe UI", 9.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-                value: format("Consolas", 9.5, DWRITE_FONT_WEIGHT_NORMAL)?,
-                pill: format("Segoe UI", 13.0, DWRITE_FONT_WEIGHT_BOLD)?,
-                pill_unit: format("Segoe UI", 9.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-            }))
-        })();
+#[cfg(test)]
+impl Fonts {
+    pub(crate) fn label(&self) -> IDWriteTextFormat {
+        self.label.clone()
     }
-    FONTS.with(Clone::clone)
+}
+
+thread_local! {
+    /// [`fonts`], kept from their first use.
+    static FONTS: RefCell<Option<Option<Rc<Fonts>>>> = const { RefCell::new(None) };
+}
+
+/// Drops this UI thread's fonts of the overlay.
+pub(crate) fn clear_thread_cache() {
+    let _ = FONTS.try_with(|fonts| fonts.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn is_cached() -> bool {
+    FONTS.with_borrow(Option::is_some)
+}
+
+pub(crate) fn fonts() -> Option<Rc<Fonts>> {
+    FONTS.with_borrow_mut(|fonts| fonts.get_or_insert_with(make_fonts).clone())
+}
+
+fn make_fonts() -> Option<Rc<Fonts>> {
+    Some(Rc::new(Fonts {
+        rate: format("Segoe UI", 22.0, DWRITE_FONT_WEIGHT_BOLD)?,
+        unit: format("Segoe UI", 11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+        label: format("Segoe UI", 9.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+        value: format("Consolas", 9.5, DWRITE_FONT_WEIGHT_NORMAL)?,
+        pill: format("Segoe UI", 13.0, DWRITE_FONT_WEIGHT_BOLD)?,
+        pill_unit: format("Segoe UI", 9.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+    }))
 }
 
 /// The advance and baseline (from the top) of `s` in `format`.
@@ -667,7 +689,7 @@ fn line(s: &PerfSnapshot, phases: &[Stat; 5], drawn: Drawn) -> String {
     let process = &s.process;
     format!(
         "fps {:.0}/{:.0} frame {} gap {} over {:.0}% tick {} drain {} paint {} present {} canvas {} \
-         commits {:.0} js {} core {} items {:.0} engine {:.0}% cpu {} mem {} drawn {:.0}% whole {} gc {}/{:.1} auto {}/{:.1}",
+         commits {:.0} js {} core {} items {:.0} engine {:.0}% cpu {} mem {} {} drawn {:.0}% whole {} gc {}/{:.1} auto {}/{:.1}",
         s.fps,
         s.refresh_rate.unwrap_or(0.0),
         ms(&s.frame),
@@ -687,6 +709,7 @@ fn line(s: &PerfSnapshot, phases: &[Stat; 5], drawn: Drawn) -> String {
         process
             .memory
             .map_or("-".into(), |m| format!("{:.1} MB", m as f64 / 1e6)),
+        nsh_engine::perf::memory_fields(s.memory.as_ref()),
         drawn.mean * 100.0,
         drawn.whole,
         s.gc.count,

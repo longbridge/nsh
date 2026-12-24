@@ -6,11 +6,13 @@ import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.ContextThemeWrapper;
 import android.view.InputDevice;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
@@ -68,6 +70,11 @@ final class WebBox extends WidgetBox {
     /** Source kind (0 none, 1 uri, 2 html) and fields; null before the first load. */
     private Object[] source;
     private String injected, injectedBefore, userAgent;
+    /**
+     * {@code injectedBefore}, run by the WebView as each document starts. Null where it cannot, and the fields below
+     * stand in.
+     */
+    private WebStartScript startScript;
     /**
      * The {@code html} source's document carries {@code injectedBefore} as its first script ({@link #withBefore}):
      * pending until its load starts, then the URL Android reports for it, whose loads (a reload, the history) run
@@ -183,9 +190,37 @@ final class WebBox extends WidgetBox {
      */
     static final class Page extends WebView {
         WebBox box;
+        private final ContextThemeWrapper themed;
+        private boolean night;
 
-        Page(Context context) {
-            super(context);
+        Page(Context context, boolean night) {
+            this(new ContextThemeWrapper(context, theme(night)), night);
+        }
+
+        private Page(ContextThemeWrapper themed, boolean night) {
+            super(themed);
+            this.themed = themed;
+            this.night = night;
+        }
+
+        private static int theme(boolean night) {
+            return night ? android.R.style.Theme_DeviceDefault : android.R.style.Theme_DeviceDefault_Light;
+        }
+
+        /**
+         * The page's {@code prefers-color-scheme}, and the look of its selects' lists. WebView reads it from its
+         * context's theme ({@code isLightTheme}), not from the configuration: the activity's, which stays the one the
+         * app started with, says nothing of the appearance shown. It reads the theme again only as one of its settings
+         * changes.
+         */
+        void setNight(boolean value) {
+            if (value == night) return;
+            night = value;
+            themed.setTheme(theme(value));
+            WebSettings settings = getSettings();
+            boolean gesture = settings.getMediaPlaybackRequiresUserGesture();
+            settings.setMediaPlaybackRequiresUserGesture(!gesture);
+            settings.setMediaPlaybackRequiresUserGesture(gesture);
         }
 
         @Override
@@ -216,6 +251,19 @@ final class WebBox extends WidgetBox {
             // ({@link Box#drawChildren}): it records its drawing anew.
             if (p instanceof Box) ((View) p).invalidate();
         }
+        // Out of the window (a covered page) it heard nothing of a change.
+        appearanceChanged();
+    }
+
+    @Override
+    protected void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        appearanceChanged();
+    }
+
+    /** The appearance shown changed (the system's, or the app's): the page's follows. */
+    void appearanceChanged() {
+        if (!disposed && !processGone) web.setNight(mounter.night());
     }
 
     /**
@@ -260,7 +308,7 @@ final class WebBox extends WidgetBox {
     static Box make(Context context, Mounter mounter, int id) {
         Page web;
         try {
-            web = new Page(context);
+            web = new Page(context, mounter.night());
         } catch (RuntimeException e) {
             android.util.Log.w("nsh", "WebView is not available: " + e);
             mounter.eventMap(id, Native.ERROR, new String[] {"message", "code"},
@@ -314,7 +362,7 @@ final class WebBox extends WidgetBox {
                 inlinePending = false;
                 inlineUrl = url;
             }
-            if (injectedBefore != null && !inline) view.evaluateJavascript(injectedBefore, null);
+            if (injectedBefore != null && startScript == null && !inline) view.evaluateJavascript(injectedBefore, null);
             state(Native.LOAD_START, url, true);
         }
 
@@ -570,7 +618,9 @@ final class WebBox extends WidgetBox {
         boolean scriptsChanged = !Objects.equals(injected, this.injected)
                 || !Objects.equals(injectedBefore, this.injectedBefore);
         this.injected = injected;
+        boolean beforeChanged = !Objects.equals(injectedBefore, this.injectedBefore);
         this.injectedBefore = injectedBefore;
+        if (beforeChanged) setStartScript();
         // The page shown takes the change now; pages loaded later as they start.
         if (this.source != null && scrollable != this.scrollable) web.evaluateJavascript(noScroll(scrollable), null);
         this.scrollable = scrollable;
@@ -606,6 +656,12 @@ final class WebBox extends WidgetBox {
         settings.setDisplayZoomControls(false);
     }
 
+    /** Before a page loads: the script counts from the next document on. */
+    private void setStartScript() {
+        if (startScript != null) startScript.remove();
+        startScript = injectedBefore == null ? null : WebStartScript.add(web, injectedBefore);
+    }
+
     private void loadSource() {
         switch ((int) source[0]) {
             case 1:
@@ -615,7 +671,7 @@ final class WebBox extends WidgetBox {
                 break;
             case 2:
                 String html = (String) source[1];
-                inlinePending = injectedBefore != null;
+                inlinePending = injectedBefore != null && startScript == null;
                 inlineUrl = null;
                 if (inlinePending) html = withBefore(html, injectedBefore);
                 web.loadDataWithBaseURL((String) source[2], html, "text/html", "UTF-8", null);
@@ -635,8 +691,8 @@ final class WebBox extends WidgetBox {
             java.util.regex.Pattern.compile("</script", java.util.regex.Pattern.CASE_INSENSITIVE);
 
     /**
-     * {@code html} with {@code script} as its first script, after its doctype, as the web backend writes it: Android
-     * has no script that runs as a document starts, and {@code evaluateJavascript} in {@code onPageStarted} runs
+     * {@code html} with {@code script} as its first script, after its doctype, as the web backend writes it: for a
+     * WebView without {@link WebStartScript}, where {@code evaluateJavascript} in {@code onPageStarted} runs
      * after the document's first scripts.
      */
     static String withBefore(String html, String script) {
@@ -654,7 +710,7 @@ final class WebBox extends WidgetBox {
     private boolean revive() {
         Page fresh;
         try {
-            fresh = new Page(getContext());
+            fresh = new Page(getContext(), mounter.night());
         } catch (RuntimeException e) {
             android.util.Log.w("nsh", "WebView is not available: " + e);
             mounter.eventMap(id, Native.ERROR, new String[] {"message", "code"},
@@ -674,6 +730,9 @@ final class WebBox extends WidgetBox {
         if (zoomable) zoom(settings);
         settings.setJavaScriptEnabled(javaScriptEnabled);
         if (userAgent != null) settings.setUserAgentString(userAgent);
+        // The former one went with the WebView it was added to.
+        startScript = null;
+        setStartScript();
         fresh.setVerticalScrollBarEnabled(scrollable);
         fresh.setHorizontalScrollBarEnabled(scrollable);
         return true;

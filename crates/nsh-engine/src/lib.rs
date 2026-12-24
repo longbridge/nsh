@@ -152,10 +152,11 @@ const IDLE_GC_QUIET: Duration = Duration::from_millis(300);
 /// The longest time between idle collections, quiet or not.
 const IDLE_GC_LONGEST: Duration = Duration::from_secs(5);
 
-/// The longest time between idle collections while display frames come
-/// one after another (an animation, a frame callback every frame): a
-/// collection there costs frames, one per [frame budget] it takes, so it
-/// waits for the frames to stop (then [`IDLE_GC_QUIET`]) up to this long.
+/// The longest time between idle collections while the engine answers one
+/// display frame after another ([`Message::paces_frames`]: an animation, a
+/// frame callback every frame, a scroll or a drag): a collection there
+/// costs frames, one per [frame budget] it takes, so it waits for them to
+/// stop (then [`IDLE_GC_QUIET`]) up to this long.
 /// Detached subtrees keep their views until then.
 ///
 /// [frame budget]: nsh_core::time::FRAME
@@ -1147,6 +1148,15 @@ pub trait MountSink: Send + 'static {
     /// thread).
     fn run_on_main_thread(&self, task: MainThreadTask) {
         task.run();
+    }
+
+    /// Measures the platform's header bar when a layout first needs its
+    /// height, in place of [`EngineConfig::header_heights`]: for a platform
+    /// where measuring is slow enough to delay the first frame. Called on
+    /// the engine's thread. `None` (the default): the configured heights.
+    #[doc(hidden)]
+    fn header_heights_source(&self) -> Option<nsh_core::HeaderHeightsSource> {
+        None
     }
 
     /// The engine laid the app out at `size` ([`EngineControl::resize`]):
@@ -2338,6 +2348,35 @@ enum Message {
     Shutdown,
 }
 
+impl Message {
+    /// Whether the platform sends this once a display frame while something
+    /// moves, for the engine to answer within that frame: a frame it asked
+    /// for, a scroll, a zoom, a window being resized, a gesture or a mouse
+    /// moving over a view that listens. A collection between two of them
+    /// drops frames ([`IDLE_GC_LONGEST_ANIMATING`]).
+    fn paces_frames(&self) -> bool {
+        matches!(
+            self,
+            Message::Frame(_)
+                | Message::Scroll(..)
+                | Message::InputScroll(..)
+                | Message::Zoom(..)
+                | Message::Resize(_)
+                | Message::RootSize(..)
+                | Message::Event(
+                    _,
+                    EventKind::Touch
+                        | EventKind::MouseMove
+                        | EventKind::Wheel
+                        | EventKind::Pinch
+                        | EventKind::BackProgress
+                        | EventKind::FloatingCursor,
+                    ..
+                )
+        )
+    }
+}
+
 /// A development update that replaces the app's changed modules in place,
 /// keeping the JS context, the views and the state of everything else
 /// (made by `nsh_bundler::HotBundle::patch`).
@@ -3480,8 +3519,8 @@ struct Driver<M: TextEngine + 'static> {
     /// When a message or a due timer last gave the engine work
     /// ([`IDLE_GC_QUIET`]).
     last_active: Instant,
-    /// When the platform's last display frame ran on the engine
-    /// ([`IDLE_GC_LONGEST_ANIMATING`]).
+    /// When the engine last took a message of a display frame
+    /// ([`Message::paces_frames`], [`IDLE_GC_LONGEST_ANIMATING`]).
     last_display_frame: Option<Instant>,
     /// The queue of the JS calls Rust posts: its notify wakes the engine,
     /// as the core's task notify does ([`LocalEngine::set_wake`]).
@@ -3603,6 +3642,8 @@ impl<M: TextEngine + 'static> Driver<M> {
             App::Js(bundle) => bundle.trial.clone(),
             App::Rust(_) => None,
         };
+        #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+        updates::started();
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
         let system_tx = tx.clone();
         #[cfg(any(feature = "js-core", all(feature = "browser", target_arch = "wasm32")))]
@@ -3733,6 +3774,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         core.set_font_scale(app_env.font_scale);
         core.set_class_environment(class_environment(&app_env));
         core.set_header_heights(config.header_heights.0, config.header_heights.1);
+        if let Some(source) = sink.header_heights_source() {
+            core.__set_header_heights_source(source);
+        }
         core.set_safe_area(insets(&app_env));
         core.set_environment(ui_environment(&app_env, config.viewport / app_env.ui_scale));
         // After the environment: a surface without a window takes no
@@ -3802,11 +3846,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 message: format!("font failed: {uri}: {err}"),
                 package: late,
             });
-            let result = match config.assets.as_deref() {
-                Some(assets) => assets.read(font.uri),
-                None => Err("this host cannot load assets".to_owned()),
-            }
-            .and_then(|data| core.register_font_or_report(&data, report));
+            let result = register_asset_font(&mut core, config.assets.as_deref(), font.uri, report);
             if let Err(err) = result {
                 log::error!("font failed: {}: {err}", font.uri);
                 let message = format!("font failed: {}: {err}", font.uri);
@@ -4404,7 +4444,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// Handles one message; false on shutdown.
     fn handle(&mut self, message: Message, rx: &Receiver<Message>) -> bool {
         self.last_active = Instant::now();
-        if matches!(message, Message::Frame(_)) {
+        if message.paces_frames() {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
@@ -4965,7 +5005,8 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
     }
 
-    /// Whether display frames come one after another.
+    /// Whether the engine answers one display frame after another
+    /// ([`Message::paces_frames`]).
     fn animating(&self) -> bool {
         self.last_display_frame
             .is_some_and(|at| at.elapsed() < ANIMATING_GAP)
@@ -5140,6 +5181,57 @@ impl LateFontErrors {
     fn take(&self) -> Vec<LateFontError> {
         std::mem::take(&mut *self.0.borrow_mut())
     }
+}
+
+/// Whether `uri` targets an extension asset (`asset:/ext/…`) or contains a
+/// parent traversal segment (`..`) that could reach `ext/`, so font loading
+/// stays on [`Assets::read`] (and `DynamicAssets`'s extension confinement)
+/// instead of searching launch-time asset directories on disk.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_extension_asset_uri(uri: &str) -> bool {
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let rel = path
+        .split_at_checked(7)
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("asset:/"))
+        .map_or(path, |(_, rest)| rest)
+        .trim_start_matches(['/', '\\']);
+    let mut segments = rel
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != ".");
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("ext") || first == ".." || segments.any(|segment| segment == "..")
+}
+
+/// Registers an `asset:/` font: tries file-backed registration lazily when
+/// the [`TextEngine`] supports it and `uri` is not an extension asset,
+/// falling back to reading the bytes into memory via [`Assets::read`].
+fn register_asset_font<M: TextEngine>(
+    core: &mut Core<M>,
+    assets: Option<&dyn Assets>,
+    uri: &str,
+    report: impl FnOnce(String) + 'static,
+) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(assets) = assets
+        && !is_extension_asset_uri(uri)
+    {
+        match core.register_font_file(|| assets.base()?.asset_file(uri)) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(err) => {
+                log::debug!(
+                    "font file registration failed for {uri}, falling back to bytes: {err}"
+                );
+            }
+        }
+    }
+    match assets {
+        Some(assets) => assets.read(uri),
+        None => Err("this host cannot load assets".to_owned()),
+    }
+    .and_then(|data| core.register_font_or_report(&data, report))
 }
 
 struct State<M: TextEngine> {
@@ -5464,17 +5556,21 @@ impl Net {
             self.asset(who, request);
             return Ok(());
         }
-        if self.access.is_unrestricted() {
-            self.start(who, request, None);
-            return Ok(());
+        let unrestricted = self.access.is_unrestricted();
+        if !unrestricted {
+            // The request goes out with the URL the check granted: Rust's and
+            // `registerFont`'s URLs come as written, `fetch`'s already parsed.
+            match self.access.http_url(&request.method, &request.url) {
+                Some(url) => request.url = url.into_owned(),
+                None => return Err(access::refused(&request.method, &request.url)),
+            }
         }
-        // The request goes out with the URL the check granted: Rust's and
-        // `registerFont`'s URLs come as written, `fetch`'s already parsed.
-        match self.access.http_url(&request.method, &request.url) {
-            Some(url) => request.url = url.into_owned(),
-            None => return Err(access::refused(&request.method, &request.url)),
-        }
-        if request.follow_redirects {
+        // Followed here, by the same rules on every platform: their stacks
+        // disagree on methods, bodies and credentials. A browser follows as
+        // Fetch says and hides the redirects it does not follow, so on the
+        // web only hops to check are followed here.
+        let browser_follows = unrestricted && cfg!(target_arch = "wasm32");
+        if request.follow_redirects && !browser_follows {
             let hop = access::hop(&request);
             let followed = access::Followed { request, hops: 0 };
             self.start(who, hop, Some(followed));
@@ -5687,7 +5783,11 @@ impl Net {
                     return Some(Ok(FetchEvent::Head(head)));
                 };
                 match access::next(&self.access, followed, head) {
-                    access::Next::Done(head) => Some(Ok(FetchEvent::Head(head))),
+                    access::Next::Done(head) => {
+                        // Frees the request's body while the response's comes.
+                        inflight.followed = None;
+                        Some(Ok(FetchEvent::Head(head)))
+                    }
                     access::Next::Fail(message) => {
                         if let Some(i) = self.inflight.remove(&id) {
                             i.task.cancel();
@@ -5982,11 +6082,7 @@ impl<M: TextEngine> State<M> {
             let report = self
                 .late_fonts
                 .reporter(move |err| LateFontError::Script(format!("{late}: {err}")));
-            let result = match assets {
-                Some(assets) => assets.read(&uri),
-                None => Err("this host cannot load assets".to_owned()),
-            }
-            .and_then(|data| self.core.register_font_or_report(&data, report));
+            let result = register_asset_font(&mut self.core, assets, &uri, report);
             if let Err(err) = result {
                 script.report(
                     sink,
@@ -6844,6 +6940,9 @@ fn handle<M: TextEngine>(
                     return true;
                 }
             }
+            if state.core.blur_told(id, event) {
+                return true;
+            }
             // A built-in menu yields to the app's around it, to a JS
             // listener as to a Rust one.
             let (id, payload) = state.core.event_target(id, event, payload);
@@ -7221,19 +7320,32 @@ fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::Mount
 /// the paced ones) relay and restyle the same cells. Frames apart from
 /// each other by a layout animation are all kept: the platform animates
 /// each with the one before it (a list's rows set where they showed, then
-/// slide: `nsh_core`'s `list_motion.rs`). Once per turn, with `last` the
+/// slide: `nsh_core`'s `list_motion.rs`). A view focused in between keeps
+/// what was last set before its focus too: a platform may refuse a focus to
+/// a view without an area, or one that takes no focus yet, and nothing asks
+/// again once the later item places it. Once per turn, with `last` the
 /// reused buffer.
 fn keep_last_sets(
     frame: &mut Vec<nsh_core::MountItem>,
     last: &mut FxHashMap<(u8, NodeId, u32), usize>,
 ) {
+    use nsh_core::{Command, MountItem};
     last.clear();
+    let mut before_focus = Vec::new();
     let mut repeated = false;
     let mut run = 0;
     for (k, item) in frame.iter().enumerate() {
-        run += matches!(item, nsh_core::MountItem::LayoutAnimation(_)) as u32;
+        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
         if let Some(key) = sets_whole(item, run) {
             repeated |= last.insert(key, k).is_some();
+        } else if let MountItem::Command {
+            id,
+            command: Command::Focus | Command::FocusInPlace,
+        } = *item
+        {
+            // Its frame, style and events: what a focus depends on.
+            let sets = [(0, id, run), (2, id, 0), (4, id, 0)];
+            before_focus.extend(sets.iter().filter_map(|key| last.remove(key)));
         }
     }
     if !repeated {
@@ -7242,8 +7354,9 @@ fn keep_last_sets(
     let (mut k, mut run) = (0, 0);
     frame.retain(|item| {
         k += 1;
-        run += matches!(item, nsh_core::MountItem::LayoutAnimation(_)) as u32;
-        sets_whole(item, run).is_none_or(|key| last[&key] == k - 1)
+        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
+        sets_whole(item, run)
+            .is_none_or(|key| last.get(&key) == Some(&(k - 1)) || before_focus.contains(&(k - 1)))
     });
 }
 
@@ -7809,6 +7922,183 @@ mod tests {
             })
             .collect();
         assert_eq!(frames, [50.0, 20.0]);
+    }
+
+    #[test]
+    fn a_focused_view_keeps_what_was_set_before_its_focus() {
+        use nsh_core::{Bounds, Command, EventMask, Point};
+        let set = |id, y: f32| {
+            [
+                MountItem::Frame {
+                    id,
+                    frame: Bounds::new(
+                        Point::new(Points(0.0), Points(y)),
+                        Size::new(Points(10.0), Points(10.0)),
+                    ),
+                },
+                MountItem::Events {
+                    id,
+                    events: EventMask::default(),
+                },
+            ]
+        };
+        let focus = |id| MountItem::Command {
+            id,
+            command: Command::Focus,
+        };
+        // Each item as its view, and where its frame is (`None`: events,
+        // or the focus).
+        let kept = |mut frame: Vec<MountItem>| -> Vec<(char, u32, f32)> {
+            super::keep_last_sets(&mut frame, &mut Default::default());
+            frame
+                .iter()
+                .map(|m| match m {
+                    MountItem::Frame { id, frame } => ('f', *id, frame.origin.y.0),
+                    MountItem::Events { id, .. } => ('e', *id, 0.0),
+                    MountItem::Command { id, .. } => ('c', *id, 0.0),
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        // Only the last set before the focus and the last of all, and only
+        // for the view focused.
+        let mut frame = Vec::new();
+        for y in [1.0, 2.0] {
+            frame.extend(set(4, y));
+            frame.extend(set(6, y));
+        }
+        frame.push(focus(4));
+        for y in [3.0, 4.0] {
+            frame.extend(set(4, y));
+            frame.extend(set(6, y));
+        }
+        assert_eq!(
+            kept(frame),
+            [
+                ('f', 4, 2.0),
+                ('e', 4, 0.0),
+                ('c', 4, 0.0),
+                ('f', 4, 4.0),
+                ('e', 4, 0.0),
+                ('f', 6, 4.0),
+                ('e', 6, 0.0),
+            ]
+        );
+        // Nothing set after the focus: nothing sent twice.
+        let mut frame = Vec::new();
+        frame.extend(set(4, 1.0));
+        frame.extend(set(4, 2.0));
+        frame.extend([focus(4), focus(4)]);
+        assert_eq!(
+            kept(frame),
+            [('f', 4, 2.0), ('e', 4, 0.0), ('c', 4, 0.0), ('c', 4, 0.0)]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn register_asset_font_skips_base_probes_on_byte_only_engine_and_extension_uris() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use nsh_core::{ApproxTextEngine, AttributedText, Points, Size, TextEngine, TextLayout};
+
+        use super::{Assets, Core, is_extension_asset_uri, register_asset_font};
+
+        for uri in [
+            "asset:/ext/demo/Old.ttf",
+            "asset:///EXT/demo/Old.ttf?v=1#frag",
+            "ASSET:/ext/demo/Old.ttf",
+            "asset:/\\ext\\demo\\Old.ttf",
+            "asset:/./ext/demo/Old.ttf",
+            "asset:/fonts/../ext/demo/Old.ttf",
+            "asset:/../ext/demo/Old.ttf",
+        ] {
+            assert!(is_extension_asset_uri(uri), "expected extension URI: {uri}");
+        }
+        for uri in [
+            "asset:/@app/fonts/Script.ttf",
+            "asset:/extra/Font.ttf",
+            "asset:/fonts/ext/Font.ttf",
+            "asset:/fonts/a..b.ttf",
+            "asset:/fonts/Script.ttf?next=../ext",
+            "asset:/",
+        ] {
+            assert!(
+                !is_extension_asset_uri(uri),
+                "expected non-extension URI: {uri}"
+            );
+        }
+
+        struct ByteOnlyFonts(ApproxTextEngine, Arc<Mutex<Vec<Vec<u8>>>>);
+
+        impl TextEngine for ByteOnlyFonts {
+            type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+            fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+                self.0.prepare(text)
+            }
+
+            fn measure(
+                &self,
+                prepared: &Self::Prepared,
+                max_width: Option<Points>,
+            ) -> Size<Points> {
+                self.0.measure(prepared, max_width)
+            }
+
+            fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+                self.0.layout(prepared, size)
+            }
+
+            fn register_font(&self, data: &[u8]) -> Result<(), String> {
+                self.1.lock().unwrap().push(data.to_vec());
+                Ok(())
+            }
+        }
+
+        struct ProbeAssets {
+            base_calls: Arc<AtomicUsize>,
+            reads: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Assets for ProbeAssets {
+            fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+                self.reads.lock().unwrap().push(uri.to_owned());
+                Ok(b"fake-font-bytes".to_vec())
+            }
+
+            fn base(&self) -> Option<nsh_core::image::loader::AssetBase> {
+                self.base_calls.fetch_add(1, Ordering::SeqCst);
+                Some(nsh_core::image::loader::AssetBase::Directory(
+                    std::path::PathBuf::from("/nonexistent"),
+                ))
+            }
+        }
+
+        let registered = Arc::new(Mutex::new(Vec::new()));
+        let base_calls = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let assets = ProbeAssets {
+            base_calls: base_calls.clone(),
+            reads: reads.clone(),
+        };
+        let mut core = Core::new(
+            ByteOnlyFonts(ApproxTextEngine, registered.clone()),
+            Size::new(Points(100.0), Points(100.0)),
+        );
+        register_asset_font(
+            &mut core,
+            Some(&assets),
+            "asset:/@app/fonts/Script.ttf",
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(base_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*reads.lock().unwrap(), ["asset:/@app/fonts/Script.ttf"]);
+        assert_eq!(*registered.lock().unwrap(), [b"fake-font-bytes".to_vec()]);
     }
 }
 
@@ -8828,6 +9118,31 @@ mount(App);
         );
     }
 
+    /// Starts `config`'s app and returns the first start that asks for no
+    /// display frame, or the last of 20. The budgets of the initial mount
+    /// ([`STARTUP_PACED_BIND_TIME`], and the core's for views) also end after
+    /// some milliseconds of the machine's time, so on a busy runner a start
+    /// that loses the processor leaves overscan for a display frame. One
+    /// over the budgets' counts leaves it on every start, so these tests
+    /// watch the counts, not the speed.
+    fn start_within_time(
+        config: impl Fn() -> EngineConfig,
+    ) -> (LocalEngine<ApproxTextEngine>, Arc<Seen>) {
+        let start = || {
+            let seen = Arc::new(Seen::default());
+            let engine = LocalEngine::start(config(), ApproxTextEngine, FrameSink(seen.clone()))
+                .expect("the app starts");
+            (engine, seen)
+        };
+        for _ in 1..20 {
+            let (engine, seen) = start();
+            if !seen.frame.load(Ordering::SeqCst) {
+                return (engine, seen);
+            }
+        }
+        start()
+    }
+
     /// Initial mount of a JS `<List>` settles its viewport and overscan on
     /// Frame 1 (before any display frame has been delivered) without trailing
     /// 5-7 extra post-first-present frames.
@@ -8867,13 +9182,13 @@ mount(App);
         let _ = std::fs::remove_dir_all(&dir);
         let bytecode = nsh_js::compile_bytecode(&bundled.unwrap().code, false).unwrap();
         // SAFETY: compiled just now by this runtime.
-        let mut config = EngineConfig::new(App::Js(unsafe { Bundle::bytecode(bytecode) }));
-        config.viewport = Size::new(Points(400.0), Points(600.0));
-        config.content_culling = true;
-
-        let seen = Arc::new(Seen::default());
-        let engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
-            .expect("the app starts");
+        let bundle = unsafe { Bundle::bytecode(bytecode) };
+        let (engine, seen) = start_within_time(|| {
+            let mut config = EngineConfig::new(App::Js(bundle.clone()));
+            config.viewport = Size::new(Points(400.0), Points(600.0));
+            config.content_culling = true;
+            config
+        });
         let mut texts = FxHashMap::default();
         let mut pressable = None;
         receive(&seen, &mut texts, &mut pressable);
@@ -8928,15 +9243,14 @@ mount(App);
             }
         }
 
-        let mut config = EngineConfig::new(App::Rust(
-            nsh_core::element::Root::new::<RustBenchList>(|| ()),
-        ));
-        config.viewport = Size::new(Points(400.0), Points(600.0));
-        config.content_culling = true;
-
-        let seen = Arc::new(Seen::default());
-        let engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
-            .expect("the app starts");
+        let (engine, seen) = start_within_time(|| {
+            let mut config = EngineConfig::new(App::Rust(nsh_core::element::Root::new::<
+                RustBenchList,
+            >(|| ())));
+            config.viewport = Size::new(Points(400.0), Points(600.0));
+            config.content_culling = true;
+            config
+        });
         let mut texts = FxHashMap::default();
         let mut pressable = None;
         receive(&seen, &mut texts, &mut pressable);

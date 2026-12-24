@@ -1798,6 +1798,8 @@ platform does not say (iOS, Android, Linux, a GPUI host, a terminal). NSH never 
 Show "Copied" only for `"written"`, and keep a way to copy by hand for `"failed"`. In Rust the answer is a
 `ClipboardWrite`; drop it when the result does not matter, the write happens either way.
 
+Android's clipboard takes a text of up to about 1 MB; a larger one leaves it as it was.
+
 ```tsx tabs
 import { signal, Text, View } from "nsh";
 import { Clipboard } from "nsh";
@@ -2161,7 +2163,7 @@ The images come ready to send:
 - **What it shows.** `size` is the image's size in pixels as it shows, its camera orientation applied. An image NSH
   encodes again carries no metadata (no location); one that comes as it is keeps its own.
 
-On Windows, Linux and in GPUI windows, the dialog offers the formats the request takes (with `"compatible"`: JPEG, PNG,
+On Linux and in GPUI windows, the dialog offers the formats the request takes (with `"compatible"`: JPEG, PNG,
 GIF and WebP) and the files come as they are stored, at their own size.
 
 A chat composer attaches a photo, shows it while the message is written, and uploads it when it is sent:
@@ -2613,6 +2615,8 @@ A URL that is not a string, longer than 16 KiB or with whitespace is a `TypeErro
 the whole page, is one that is not a URL of the page's origin. The app keeps one address, which Rust reads too, and `url()` reads it as it is: a link,
 Rust's `set_app_url` and `setUrl` show at once. On the platforms
 above, the link that launched the app is there before its code runs, so the first `url()` reads it, and it also comes as the first `open`
+(on macOS the app's code starts while the system is still launching it, so that link can come after the first `url()`:
+the first `open` always brings it)
 (on the web the page's address is there from the start). Every page pushed
 on a shown stack keeps its own history entry on the web, so the browser's back goes back in the app: the stack's pages
 go back and the address becomes the entry's, with no `open`, as for any page the app pops (a page the app keeps, with
@@ -2716,6 +2720,9 @@ audio and following the silent switch), Windows with XAudio2 and Media Foundatio
 audio element (sound starts after the user's first gesture on the page). Check `Sound.available()` where the platform may have no sound; there `load`
 and `play()` fail with `"unavailable"`. Rust code calls `load_sound` and `audio_player` of `nsh_core::prelude`; TSX
 imports `Sound` and `AudioPlayer` from `nsh`.
+
+On Android a player pauses when the headphones are unplugged or a Bluetooth headset disconnects: its `state` becomes
+`"paused"`, and `play()` goes on.
 
 ```tsx tabs
 import { AudioPlayer, Sound } from "nsh";
@@ -2889,7 +2896,9 @@ const Storage: {
 
 The Rust functions are synchronous, as the entries are in memory: call them where components run (their bodies, handlers and tasks).
 
-Each app has a storage of its own, up to 5 MB of keys and values. Calls run in the order the app makes them, so a `getItem` after a `setItem` sees the new value without waiting for the write. Reads come from memory; writes reach the disk in the background, a few at a time.
+Each app has a storage of its own, up to 5 MB of keys and values. Calls run in the order the app makes them, so a `getItem` after a `setItem` sees the new value without waiting for the write. Reads come from memory; writes go to the disk in the background, a few at a time.
+
+In TSX, the promise of `setItem`, `removeItem` and `clear` resolves once the change is on the disk, so what you awaited is still there after a crash. It rejects when the disk cannot be written (it is full, or the directory is read-only), with the I/O error's `code` (`"ENOSPC"`, `"EACCES"`): the change then stays in memory for as long as the app runs, and the next change tries to write both. Each `await` waits for the disk, usually a few milliseconds: to save many keys, start the calls together and wait for them all with `Promise.all`, which writes them at once. The Rust functions return before the write, and an error writing the disk is logged.
 
 | Platform | Where the data is kept |
 |---|---|
@@ -2902,7 +2911,7 @@ Each app has a storage of its own, up to 5 MB of keys and values. Calls run in t
 
 Next to `storage.json`, a `storage.log` holds the changes made since the file was last written: a change is appended there, so changing one key never rewrites the others, and the file is rewritten when the log grows past it and when the app quits. Back up or move both together.
 
-A `storage.json` that is damaged is kept as `storage.json.corrupt` next to it (its log as `storage.log.corrupt`), and the app starts with an empty storage; one that cannot be read leaves the app's changes in memory, so the file is never replaced.
+A `storage.json` that is damaged is kept as `storage.json.corrupt` next to it (its log as `storage.log.corrupt`), and the app starts with an empty storage; one that cannot be read leaves the app's changes in memory, so the file is never replaced, and their promises reject.
 
 On the web, the app's other tabs share its storage: what one of them sets, removes or clears, the others read from then on, and hear as [`change`](#storageon). Windows of a desktop app share it the same way. A value the browser refuses to keep (its own quota, or site data the user blocked) is refused as one past 5 MB is.
 
@@ -2930,7 +2939,7 @@ let theme = Storage::get_item("theme").unwrap_or_else(|| "system".into());
 setItem(key: string, value: string): Promise<void>;
 ```
 
-Sets `key` to `value`, replacing what it held. Rejects with an `Error` whose `code` is `"ERR_NSH_QUOTA_EXCEEDED"` when the storage would grow past 5 MB, or when the browser refuses to keep the value on the web; the value is not kept then. Rust: `Storage::set_item(key, value)`, which returns `Err(StorageFull)` then. Values are strings: keep structured data as JSON (`serde_json::to_string` in Rust, `JSON.stringify` in TSX) and read it back (`serde_json::from_str`, `JSON.parse`).
+Sets `key` to `value`, replacing what it held. Rejects with an `Error` whose `code` is `"ERR_NSH_QUOTA_EXCEEDED"` when the storage would grow past 5 MB, or when the browser refuses to keep the value on the web; the value is not kept then. Rust: `Storage::set_item(key, value)`, which returns `Err(StorageFull)` then. In TSX it also rejects when [the disk cannot be written](#storage), with the I/O error's `code`. Values are strings: keep structured data as JSON (`serde_json::to_string` in Rust, `JSON.stringify` in TSX) and read it back (`serde_json::from_str`, `JSON.parse`).
 
 ```tsx tabs
 Storage.setItem("draft", JSON.stringify({ title: title(), body: body() }));
@@ -3767,6 +3776,8 @@ In `prepare`, a renderer can borrow the original wgpu adapter and instance with 
 
 The renderer implements `GpuRenderer` from the `nsh-gpu` crate, which re-exports `wgpu`. It builds its pipelines once in `prepare`, takes its props in `set_prop`, and encodes a frame into `frame.target()` in `render`. A frame is rendered when a prop, the view's size or its scale changed, and on every display frame while `animating()` returns `true`. `frame.emit(name, data)` sends an event: `pick` reaches `onPick`.
 
+On native platforms, a panic in a renderer is logged and stops that renderer alone: its view usually keeps the last frame until it is mounted again, and the other GPU views keep drawing.
+
 ```tsx tabs
 import { gpuView } from "nsh";
 
@@ -3825,7 +3836,7 @@ fn scenes(registry: &mut Registry) {
 
 Rust UI places one with `gpu_view().renderer(Spinner::default)` (or `.renderer_named("app/spinner")`), sets props with `.prop(name, value)`, binds them with `.bind_animated_prop(name, &value)` and hears events with `.on_native_event(…)`.
 
-The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS and Android today; the other platforms show their style and children while their support lands.
+The frame is `frame.width()` × `frame.height()` pixels of `frame.format()`, 8-bit RGBA or BGRA: clear it first, and write sRGB-encoded colors with premultiplied alpha, as CSS colors. The device is shared by the views of a window: a high-performance GPU, with all of its features and limits. A window left without GPU views gives the device's memory back after a while, and the next view gets a new device in `prepare`: create GPU resources there rather than keeping them from an earlier renderer. Where no GPU is available, or nothing is registered under `name`, the view draws only its own style and children. GPU views draw on Windows, Linux, macOS, iOS and Android today; the other platforms show their style and children while their support lands.
 
 ## Accessibility
 

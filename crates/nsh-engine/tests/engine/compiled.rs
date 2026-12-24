@@ -89,10 +89,9 @@ fn start() -> (Engine, Receiver<MountBatch>) {
         login_item: None,
         data_dir: None,
     };
-    (
-        Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
-        rx,
-    )
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::wait_until(|| !rx.is_empty());
+    (engine, rx)
 }
 
 fn texts(batch: &MountBatch) -> Vec<String> {
@@ -269,10 +268,9 @@ fn start_app_culling(
         login_item: None,
         data_dir: None,
     };
-    (
-        Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
-        rx,
-    )
+    let engine = Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap();
+    crate::wait_until(|| !rx.is_empty());
+    (engine, rx)
 }
 
 /// The next batch `wanted` accepts (releases of popped screens' views may
@@ -2099,7 +2097,7 @@ mount(() => <View style={{ flex: 1 }}>
     next(&rx, |b| log_of(b).as_deref() == Some("log 02"));
 }
 
-const SELECTION_MENU: &str = r##"import { mount, signal, Text, View } from "nsh";
+const CONTEXT_MENU: &str = r##"import { mount, signal, Text, View } from "nsh";
 
 const log = signal<string[]>([]);
 const label = signal("Highlight");
@@ -2109,7 +2107,7 @@ mount(() => (
     <Text>{`log ${log().join(",")}`}</Text>
     <View
       selectable
-      selectionMenu={[
+      contextMenu={[
         { label: label(), onSelect: () => { log.update((l) => [...l, label()]); label.set("Unhighlight"); } },
         { type: "separator" },
         { label: "Define", disabled: true },
@@ -2121,20 +2119,20 @@ mount(() => (
 ));
 "##;
 
-/// The items of a selectable view's `selectionMenu` reach its view props;
-/// a chosen item's `onSelect` runs when the platform reports its id as the
+/// The items of a selectable view's `contextMenu` reach its view props; a
+/// chosen item's `onSelect` runs when the platform reports its id as the
 /// root's `Menu` event, and items set again get new ids (stale ones do
 /// nothing).
 #[test]
-fn selection_menu_items_run_when_chosen() {
+fn context_menu_items_run_when_chosen() {
     use nsh_core::desktop::MenuItem;
 
-    let (engine, rx) = start_app(SELECTION_MENU);
+    let (engine, rx) = start_app(CONTEXT_MENU);
     let control = engine.control();
     let menu_of = |batch: &MountBatch| {
         batch.items.iter().rev().find_map(|i| match i {
             MountItem::ViewProps { props, .. } if props.selectable_view => {
-                Some(props.selection_menu.clone())
+                props.context_menu.clone()
             }
             _ => None,
         })
@@ -2182,6 +2180,77 @@ fn selection_menu_items_run_when_chosen() {
     next(&rx, |b| {
         log_of(b).as_deref() == Some("log Highlight,Unhighlight")
     });
+}
+
+const CONTEXT_MENU_ROLES: &str = r##"import { mount, Text, View } from "nsh";
+
+mount(() => (
+  <View selectable contextMenu={[{ role: "copy" }, { role: "selectAll" }, { role: "quit" }]}>
+    <Text>Some words</Text>
+  </View>
+));
+"##;
+
+/// Copy and Select All stay in a selectable view's custom menu even without
+/// app labels; unrelated application / window roles stay out.
+#[test]
+fn context_menu_keeps_the_selection_roles() {
+    use nsh_core::desktop::{MenuItem, MenuRole};
+
+    let (_engine, rx) = start_app(CONTEXT_MENU_ROLES);
+    let first = next(&rx, |b| {
+        b.items.iter().any(|i| {
+            matches!(i, MountItem::ViewProps { props, .. } if props.selectable_view && props.context_menu.is_some())
+        })
+    });
+    let menu = first
+        .items
+        .iter()
+        .rev()
+        .find_map(|i| match i {
+            MountItem::ViewProps { props, .. } if props.selectable_view => {
+                props.context_menu.clone()
+            }
+            _ => None,
+        })
+        .expect("the selectable view's menu");
+    let [MenuItem::Action(copy), MenuItem::Action(select_all)] = &menu[..] else {
+        panic!("only Copy and Select All remain: {menu:?}");
+    };
+    assert_eq!(copy.role, Some(MenuRole::Copy));
+    assert!(copy.label.is_empty());
+    assert_eq!(select_all.role, Some(MenuRole::SelectAll));
+    assert!(select_all.label.is_empty());
+}
+
+const CONTEXT_MENU_EMPTY: &str = r##"import { mount, Text, View } from "nsh";
+
+mount(() => (
+  <View selectable contextMenu={[]}>
+    <Text>Some words</Text>
+  </View>
+));
+"##;
+
+/// `contextMenu={[]}` reaches the selectable view's props as an empty
+/// menu, distinct from unset (`None`), so the app's empty menu replaces the
+/// system's.
+#[test]
+fn context_menu_empty_replaces_the_system_menu() {
+    let (_engine, rx) = start_app(CONTEXT_MENU_EMPTY);
+    let menu_of = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::ViewProps { props, .. } if props.selectable_view => {
+                Some(props.context_menu.clone())
+            }
+            _ => None,
+        })
+    };
+    let first = next(&rx, |b| menu_of(b).is_some());
+    let menu = menu_of(&first)
+        .expect("the selectable view's props")
+        .expect("its context menu");
+    assert!(menu.is_empty());
 }
 
 const PAGE_HEADER: &str = r#"import { mount, Text, View } from "nsh";

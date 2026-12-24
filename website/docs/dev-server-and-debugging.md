@@ -266,6 +266,10 @@ console shows them while Xcode runs it, also with `OS_ACTIVITY_MODE=disable` in 
 Android apps log to logcat (`adb logcat -s nsh`), Windows apps to the debugger's output (`OutputDebugString`, which
 DebugView and Visual Studio show) and Linux apps to their standard error.
 
+An app can collect these lines itself: a `log` logger its own crate installs in its `#[native_module]` entry
+(`log::set_logger`) takes the place of NSH's in the app, with the level it sets, and also gets the app's uncaught
+exceptions and unhandled rejections. This works on macOS, iOS, Windows, Linux and Android.
+
 #### Log files and levels on the desktop
 
 A packaged macOS, Windows or Linux app also writes its log lines to a file in its data directory, `logs/app.log`,
@@ -363,6 +367,32 @@ error Mac Catalyst: uncaught exception: Error: tap boom
 `nsh build` writes the map as `bundle.js.map`; an embedding app that loads a bundle from a folder reads it from next to
 the bundle, and [signed packages](./signed-packages.md) carry it too, unless it is kept next to the package and applied
 with `nsh symbolicate` ([Errors from published packages](./signed-packages.md#errors-from-published-packages)).
+
+### Errors from a packaged app
+
+`nsh package` writes the map next to the package and leaves it out of the app, so what you hand out does not contain
+your sources:
+
+```text
+✓ Wrote the source map to .nsh/out/Notes-macos.map (6.1 KB)
+```
+
+The packaged app logs positions in the bundle. `nsh symbolicate` turns them into yours, in one stack or a whole log
+file:
+
+```sh
+nsh symbolicate .nsh/out/Notes-macos.map app.log
+```
+
+```text
+2026-12-23T11:01:06.399Z ERROR js: uncaught exception: Error: boom
+    at a (App.tsx:4:3)
+```
+
+The file is named `<Name>-<target>.map`, and the next `nsh package` for that target replaces it. A map fits only the
+build it was written with, so keep it with each release, and leave it out when you upload the packages: it holds your
+app's original sources. A Rust app has no bundle and gets no map; neither does the web, where the browser reports
+positions in the site's own files.
 
 ## Debugging tips
 

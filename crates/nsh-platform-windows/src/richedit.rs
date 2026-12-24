@@ -49,11 +49,14 @@ use windows::{
         UI::{
             Controls::RichEdit::{
                 CHARFORMAT2W, CHARFORMATW, CHARRANGE, EM_EXGETSEL, EM_EXSETSEL, EM_GETSCROLLPOS,
-                EM_SETSCROLLPOS, ITextServices2, PARAFORMAT, PARAFORMAT2, TXTBACK_TRANSPARENT,
-                TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_RICHTEXT, TXTNS_FITTOCONTENT,
-                TXTVIEW_ACTIVE,
+                EM_REDO, EM_SETSCROLLPOS, EM_STOPGROUPTYPING, ITextServices2, PARAFORMAT,
+                PARAFORMAT2, TXTBACK_TRANSPARENT, TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE,
+                TXTBIT_RICHTEXT, TXTNS_FITTOCONTENT, TXTVIEW_ACTIVE,
             },
-            Input::Ime::{HIMC, ImmGetContext, ImmReleaseContext},
+            Input::Ime::{
+                CFS_POINT, COMPOSITIONFORM, HIMC, ImmGetContext, ImmReleaseContext,
+                ImmSetCompositionWindow,
+            },
             WindowsAndMessaging::{
                 HCURSOR, KillTimer, SetTimer, WM_CHAR, WM_IME_CHAR, WM_IME_ENDCOMPOSITION,
                 WM_IME_STARTCOMPOSITION, WM_PASTE, WM_TIMER, WM_UNICHAR,
@@ -192,6 +195,8 @@ const EN_SELCHANGE: u32 = 0x0702;
 const EN_STARTCOMPOSITION: u32 = 0x0713;
 /// `EN_ENDCOMPOSITION` (RichEdit 8).
 const EN_ENDCOMPOSITION: u32 = 0x0714;
+/// `EM_EMPTYUNDOBUFFER`.
+const EM_EMPTYUNDOBUFFER: u32 = 0x00CD;
 
 /// What `msftedit.dll` gives: the factory and the interfaces' IIDs.
 struct Lib {
@@ -474,11 +479,18 @@ pub(crate) struct Notes {
     /// `NOTES_LATER` still wakes `process()` to flush any deferred updates
     /// (`pending` values or `pending_gdi` font switches) without emitting
     /// spurious composition events.
-    composition_ended_unseen: bool,
+    pub(crate) composition_ended_unseen: bool,
+    /// UTF-16 `(start, end)` of committed composition text recorded
+    /// synchronously on `EN_ENDCOMPOSITION`, before any coalesced next
+    /// `EN_STARTCOMPOSITION`.
+    pub(crate) composition_ended_span: Option<(u32, u32)>,
     /// Native UTF-16 range inserted or replaced by non-composing edit messages
     /// (`WM_CHAR`, `WM_UNICHAR`, `WM_IME_CHAR`, `WM_PASTE`, `EM_REPLACESEL`)
     /// since the last `take_notes()`, computed in O(1) from pre/post `EM_EXGETSEL`.
     pub(crate) inserted: Option<(u32, u32)>,
+    /// The text change came from `EM_UNDO` or `EM_REDO`, which must restore
+    /// earlier text (including an over-length programmatic value) verbatim.
+    pub(crate) from_undo_redo: bool,
 }
 
 impl Notes {
@@ -489,6 +501,8 @@ impl Notes {
             && self.composition_start.is_none()
             && !self.composition_end
             && !self.composition_ended_unseen
+            && self.composition_ended_span.is_none()
+            && !self.from_undo_redo
     }
 }
 
@@ -496,6 +510,10 @@ impl Notes {
 /// they sent outside its messages ([`notes_later`]); their own ids are
 /// small.
 const NOTES_LATER: u32 = u32::MAX;
+
+/// The timer id [`place_ime`] is called back with, after the field moved
+/// or got the focus.
+const MOVED_LATER: u32 = u32::MAX - 1;
 
 /// Our `ITextHost2`.
 #[repr(C)]
@@ -520,10 +538,11 @@ struct Host {
     /// `EN_ENDCOMPOSITION`, before the deferred `NOTES_LATER` timer reaches
     /// `InputState::process`.
     en_composing: Cell<bool>,
-    /// UTF-16 start offset recorded synchronously on `EN_STARTCOMPOSITION`
-    /// and consumed on `EN_ENDCOMPOSITION` to capture the exact committed span
-    /// even when compositions coalesce or end before `take_notes()`.
-    active_comp_start: Cell<Option<u32>>,
+    /// UTF-16 `(start, after)` recorded synchronously on `EN_STARTCOMPOSITION`
+    /// (`after` counted from the end of the text) and consumed on
+    /// `EN_ENDCOMPOSITION` to capture the exact committed span even when
+    /// compositions coalesce or end before `take_notes()`.
+    active_comp: Cell<Option<(u32, u32)>>,
     /// Set synchronously while an IMM32 composition message sequence
     /// (`WM_IME_STARTCOMPOSITION` .. `WM_IME_ENDCOMPOSITION`) is active.
     ime_composing: Cell<bool>,
@@ -638,7 +657,7 @@ impl Editor {
             caret: Cell::new(Caret::default()),
             notes: Cell::new(Notes::default()),
             en_composing: Cell::new(false),
-            active_comp_start: Cell::new(None),
+            active_comp: Cell::new(None),
             ime_composing: Cell::new(false),
             ui_active: Cell::new(false),
             services: Cell::new(std::ptr::null_mut()),
@@ -823,6 +842,11 @@ impl Editor {
                     );
                 }
             });
+            // Later: this may run inside the window's paint, and the input
+            // method answers with messages to the window.
+            if (mask & TXTBIT_CLIENTRECTCHANGE) != 0 && self.host().ui_active.get() {
+                call_later(self.host, MOVED_LATER);
+            }
         }
     }
 
@@ -1123,8 +1147,18 @@ impl Editor {
     /// it (else the window's default handling applies).
     pub(crate) fn send(&self, msg: u32, wparam: usize, lparam: isize) -> (LRESULT, bool) {
         const EM_REPLACESEL: u32 = 0x00C2;
+        const EM_UNDO: u32 = 0x00C7;
+        #[cfg(test)]
+        tests::note_key_down(msg, wparam, lparam);
+        let host = self.host();
         if msg == WM_IME_STARTCOMPOSITION {
-            self.host().ime_composing.set(true);
+            let _ = send_raw(
+                self.services.as_raw(),
+                EM_STOPGROUPTYPING,
+                WPARAM(0),
+                LPARAM(0),
+            );
+            host.ime_composing.set(true);
         }
         let track_insert = matches!(
             msg,
@@ -1139,19 +1173,27 @@ impl Editor {
                 None => (LRESULT(0), false),
             };
         if msg == WM_IME_ENDCOMPOSITION {
-            self.host().ime_composing.set(false);
+            host.ime_composing.set(false);
         }
         if let Some((start, _)) = before
             && !self.is_composing()
         {
             let (_, end) = self.raw_selection();
             if end > start {
-                let mut notes = self.host().notes.get();
+                let mut notes = host.notes.get();
+                notes.from_undo_redo = false;
                 notes.inserted = Some(match notes.inserted {
                     Some((s, e)) => (s.min(start), e.max(end)),
                     None => (start, end),
                 });
-                self.host().notes.set(notes);
+                host.notes.set(notes);
+            }
+        }
+        if matches!(msg, EM_UNDO | EM_REDO) && result.0 != 0 {
+            let mut notes = host.notes.get();
+            if notes.changed {
+                notes.from_undo_redo = true;
+                host.notes.set(notes);
             }
         }
         (result, handled)
@@ -1172,6 +1214,12 @@ impl Editor {
     /// agent's `compose`).
     #[cfg(any(test, feature = "dev"))]
     pub(crate) fn start_composition(&self) {
+        let _ = send_raw(
+            self.services.as_raw(),
+            EM_STOPGROUPTYPING,
+            WPARAM(0),
+            LPARAM(0),
+        );
         // SAFETY: `self.host` is a live `Host` for the lifetime of `self`.
         unsafe {
             let _ = tx_notify(
@@ -1359,6 +1407,176 @@ impl Editor {
             0
         };
         self.try_selection(len).unwrap_or((0, 0))
+    }
+
+    /// Undoes back to `expected_before` (UTF-16 with `\n` line breaks) and
+    /// replays only the fitted replacement `fit` across `orig_start..orig_end`,
+    /// preserving earlier undo entries while preventing Undo from resurrecting
+    /// the clipped edit. Zero-room no-op clips return `false` immediately so
+    /// `delete_range` clears the undo buffer rather than leaving discarded
+    /// preedit/commit entries on RichEdit's redo stack (which destabilizes
+    /// subsequent `EM_REPLACESEL` undo recording in `msftedit.dll`).
+    ///
+    /// Returns `false` after replaying `EM_REDO` when `expected_before` cannot
+    /// be reached within the undo bound. If `EM_REDO` fails to restore the
+    /// exact pre-undo text, rewrites the clipped text directly, clears the undo
+    /// buffer, and returns `true` so `delete_range` never runs on shifted text.
+    pub(crate) fn replace_via_undo(
+        &self,
+        expected_before: &[u16],
+        orig_start: u32,
+        orig_end: u32,
+        fit: &str,
+    ) -> bool {
+        const EM_CANUNDO: u32 = 0x00C6;
+        const EM_UNDO: u32 = 0x00C7;
+        const EM_REPLACESEL: u32 = 0x00C2;
+        const MAX_UNDO_STEPS: usize = 64;
+        if orig_start == orig_end && fit.is_empty() {
+            return false;
+        }
+        let saved_notes = self.host().notes.get();
+        let _drawing = self.drawing();
+        let matches = |units: &[u16]| {
+            units.len() == expected_before.len()
+                && units.iter().zip(expected_before).all(|(&a, &b)| {
+                    (if a == u16::from(b'\r') {
+                        u16::from(b'\n')
+                    } else {
+                        a
+                    }) == b
+                })
+        };
+        let orig_units = self.text_units();
+        let mut undone = 0usize;
+        let mut matched = false;
+        while undone < MAX_UNDO_STEPS && self.send(EM_CANUNDO, 0, 0).0.0 != 0 {
+            let (res, _) = self.send(EM_UNDO, 0, 0);
+            if res.0 == 0 {
+                break;
+            }
+            undone += 1;
+            if matches(&self.text_units()) {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            for _ in 0..undone {
+                let _ = self.send(EM_REDO, 0, 0);
+            }
+            if self.text_units() != orig_units {
+                let s = (orig_start as usize).min(expected_before.len());
+                let e = (orig_end as usize).clamp(s, expected_before.len());
+                let mut clipped = Vec::with_capacity(expected_before.len() - (e - s) + fit.len());
+                clipped.extend_from_slice(&expected_before[..s]);
+                clipped.extend(fit.encode_utf16());
+                clipped.extend_from_slice(&expected_before[e..]);
+                let clipped_text = String::from_utf16_lossy(&clipped).replace('\n', "\r");
+                let _ = self.try_set_text(&clipped_text);
+                let _ = self.send(EM_EMPTYUNDOBUFFER, 0, 0);
+                let caret = orig_start.saturating_add(fit.encode_utf16().count() as u32);
+                let _ = self.try_set_selection(caret, caret);
+                self.invalidate_empty();
+                self.host().notes.set(saved_notes);
+                return true;
+            }
+            self.host().notes.set(saved_notes);
+            return false;
+        }
+        let _ = self.send(EM_STOPGROUPTYPING, 0, 0);
+        let _ = self.try_set_selection(orig_start, orig_end);
+        let wide: Vec<u16> = fit
+            .replace('\n', "\r")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let _ = self.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+        self.invalidate_empty();
+        self.host().notes.set(saved_notes);
+        true
+    }
+
+    /// Deletes the UTF-16 range `start..end` without pushing an undo entry
+    /// (clearing the undo buffer so undo cannot resurrect clipped text or
+    /// apply stale offsets), preserving formatting on surrounding runs and
+    /// suppressing self-inflicted `Notes` updates.
+    ///
+    /// When `move_caret` is `true`, replaces via `EM_EXSETSEL` +
+    /// `EM_REPLACESEL(0, "")`, leaving the caret at `start`. When `false`
+    /// (a newer composition is already active after `end`), deletes through
+    /// `ITextRange::Delete` so the active selection stays untouched, falling
+    /// back to saving and restoring the shifted selection if TOM is absent.
+    pub(crate) fn delete_range(&self, start: u32, end: u32, move_caret: bool) {
+        use windows::{
+            Win32::UI::Controls::RichEdit::{ITextDocument, tomCharacter},
+            core::Interface,
+        };
+        const EM_REPLACESEL: u32 = 0x00C2;
+        if start >= end {
+            return;
+        }
+        let saved_notes = self.host().notes.get();
+        let _drawing = self.drawing();
+        let empty = [0u16];
+        let deleted_via_tom = if !move_caret {
+            if let Ok(doc) = self.services.cast::<ITextDocument>()
+                && let Some(range) = tom_range(&doc, start as i32, end as i32)
+            {
+                let mut delta = 0i32;
+                // SAFETY: live `ITextRange` with a writable out-pointer; with
+                // count 0, `Delete` removes the range's text regardless of unit.
+                let hr = unsafe {
+                    guarded_vtable!(
+                        "ITextRange::Delete",
+                        Interface::vtable(&range).Delete,
+                        (
+                            this: *mut c_void = range.as_raw(),
+                            unit: i32 = tomCharacter.0,
+                            count: i32 = 0,
+                            delta: *mut i32 = &mut delta,
+                        ) -> HRESULT,
+                    )
+                };
+                hr.is_some_and(|h| h.is_ok())
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !deleted_via_tom {
+            let saved_sel = (!move_caret).then(|| self.raw_selection());
+            let mut range = CHARRANGE {
+                cpMin: start.min(i32::MAX as u32) as i32,
+                cpMax: end.min(i32::MAX as u32) as i32,
+            };
+            let _ = self.send(EM_EXSETSEL, 0, &mut range as *mut _ as isize);
+            let _ = self.send(EM_REPLACESEL, 0, empty.as_ptr() as isize);
+            if let Some((sel_start, sel_end)) = saved_sel {
+                let removed = end - start;
+                let shift = |offset: u32| {
+                    if offset <= start {
+                        offset
+                    } else if offset >= end {
+                        offset - removed
+                    } else {
+                        start
+                    }
+                };
+                let _ = self.try_set_selection(shift(sel_start), shift(sel_end));
+            }
+        }
+        let _ = self.send(EM_EMPTYUNDOBUFFER, 0, 0);
+        let removed = end - start;
+        if let Some((cs, ca)) = self.host().active_comp.get()
+            && cs >= start
+        {
+            let new_cs = if cs >= end { cs - removed } else { start };
+            self.host().active_comp.set(Some((new_cs, ca)));
+        }
+        self.invalidate_empty();
+        self.host().notes.set(saved_notes);
     }
 
     /// Selects the whole document text without rich text's implicit trailing
@@ -1584,6 +1802,63 @@ impl Editor {
             }
         }
         Some(rect)
+    }
+
+    /// Forces RichEdit to finish line breaking before reading scroll limits
+    /// or off-screen line positions.
+    pub(crate) fn ensure_layout(&self) {
+        self.send(windows::Win32::UI::Controls::EM_GETLINECOUNT, 0, 0);
+    }
+
+    /// The current scroll offset in RichEdit client pixels.
+    pub(crate) fn scroll_pos(&self) -> POINT {
+        let mut scroll = POINT::default();
+        self.send(EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
+        scroll
+    }
+
+    /// Sets the scroll offset in RichEdit client pixels and returns the
+    /// clamped position RichEdit settled on.
+    pub(crate) fn set_scroll_pos(&self, mut pos: POINT) -> POINT {
+        self.send(EM_SETSCROLLPOS, 0, &mut pos as *mut _ as isize);
+        self.scroll_pos()
+    }
+
+    /// Vertical bounds `(top, bottom)` of the display line containing `at`,
+    /// in RichEdit client pixels, without clipping off-screen lines.
+    pub(crate) fn point_vertical_bounds(&self, at: u32) -> Option<(i32, i32)> {
+        use windows::Win32::{
+            Graphics::Gdi::{TA_BOTTOM, TA_TOP},
+            UI::Controls::RichEdit::{
+                ITextDocument, tomAllowOffClient, tomClientCoord, tomConstants, tomStart,
+            },
+        };
+        let doc = self.services.cast::<ITextDocument>().ok()?;
+        let pos = at.try_into().ok()?;
+        let span = tom_range(&doc, pos, pos)?;
+        let get_y = |edge: i32| -> Option<i32> {
+            let flags = tomConstants(tomClientCoord.0 | tomAllowOffClient.0 | tomStart.0 | edge);
+            let (mut x, mut y) = (0, 0);
+            // SAFETY: temporary range on this thread's live document, with
+            // distinct out parameters. This never changes the selection.
+            let hr = unsafe {
+                guarded_vtable!(
+                    "ITextRange::GetPoint",
+                    Interface::vtable(&span).GetPoint,
+                    (
+                        this: *mut c_void = span.as_raw(),
+                        flags: tomConstants = flags,
+                        x: *mut i32 = &mut x,
+                        y: *mut i32 = &mut y,
+                    ) -> HRESULT,
+                )
+            }?;
+            hr.ok().ok()?;
+            Some(y)
+        };
+        let top = get_y(TA_TOP.0 as i32)?;
+        let bottom = get_y(TA_BOTTOM.0 as i32)?;
+        (bottom > top).then_some((top, bottom))
     }
 
     /// The top left of the character at `at` (UTF-16; the text's length:
@@ -1814,6 +2089,8 @@ impl Editor {
         if focused {
             call0(raw, "OnTxUIActivate", vtbl.base__.OnTxUIActivate);
             self.send(windows::Win32::UI::WindowsAndMessaging::WM_SETFOCUS, 0, 0);
+            // The window's input method was last told of another field's place.
+            call_later(self.host, MOVED_LATER);
         } else {
             self.send(windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS, 0, 0);
             call0(raw, "OnTxUIDeactivate", vtbl.base__.OnTxUIDeactivate);
@@ -2215,6 +2492,14 @@ unsafe extern "system" fn timer_proc(_: HWND, _: u32, id: usize, _: u32) {
                 }
                 return;
             }
+            if re_id == MOVED_LATER {
+                let _ = TIMERS.try_with(|t| t.borrow_mut().retain(|e| e.0 != id));
+                let _ = KillTimer(None, id);
+                if !services.is_null() {
+                    place_ime(host);
+                }
+                return;
+            }
             if services.is_null() {
                 return;
             }
@@ -2261,12 +2546,55 @@ unsafe extern "system" fn tx_set_timer(this: This, id: u32, ms: u32) -> BOOL {
 /// field's: its composition, and the text it commits, waited for the next
 /// key the field sent (a commit showed only once another key was typed).
 fn notes_later(host: *const Host) {
+    call_later(host, NOTES_LATER);
+}
+
+/// Tells the input method where the caret is, between compositions.
+///
+/// The services tell it of an edit, never that their client rectangle
+/// moved, and it has no reason to ask until the next composition starts.
+/// Microsoft Pinyin opens its candidates in a process of its own then, at
+/// times before the new place got there: they showed where the last
+/// composition ended. While one composes, the services place it.
+fn place_ime(host: &Host) {
+    if !host.ui_active.get() || host.en_composing.get() || host.ime_composing.get() {
+        return;
+    }
+    let caret = host.caret.get();
+    if caret.height == 0 {
+        // The services have placed none yet.
+        return;
+    }
+    let at = POINT {
+        x: caret.x,
+        y: caret.y,
+    };
+    let Some(at) = host.client_transform.get().client_to_window(at) else {
+        return;
+    };
+    let hwnd = host.shown_in.get();
+    // SAFETY: plain calls on a window of this thread and its context, which
+    // is released after use; the form is fully initialized.
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return;
+        }
+        let form = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: at,
+            rcArea: RECT::default(),
+        };
+        let _ = ImmSetCompositionWindow(himc, &form);
+        let _ = ImmReleaseContext(hwnd, himc);
+    }
+}
+
+/// Calls `host` back with timer `id` (one of ours) once the thread is back
+/// in its message loop, unless such a call is already waiting.
+fn call_later(host: *const Host, id: u32) {
     // `try_with`: none during thread teardown (#1767).
-    let pending = TIMERS.try_with(|t| {
-        t.borrow()
-            .iter()
-            .any(|&(_, h, re)| h == host && re == NOTES_LATER)
-    });
+    let pending = TIMERS.try_with(|t| t.borrow().iter().any(|&(_, h, re)| h == host && re == id));
     if !matches!(pending, Ok(false)) {
         return;
     }
@@ -2274,7 +2602,7 @@ fn notes_later(host: *const Host) {
     // `Editor`'s drop kills it with the services' timers.
     let sys = unsafe { SetTimer(None, 0, 0, Some(timer_proc)) };
     if sys != 0 {
-        let _ = TIMERS.try_with(|t| t.borrow_mut().push((sys, host, NOTES_LATER)));
+        let _ = TIMERS.try_with(|t| t.borrow_mut().push((sys, host, id)));
     }
 }
 
@@ -2523,31 +2851,30 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
                     let len = text_of(services, host.props.borrow().bits).len() as u32;
                     let at = |cp: i32| (cp.max(0) as u32).min(len);
                     let start = at(range.cpMin);
-                    host.active_comp_start.set(Some(start));
-                    notes.composition_start = Some((start, at(range.cpMax), len));
+                    let end = at(range.cpMax);
+                    host.active_comp.set(Some((start, len.saturating_sub(end))));
+                    notes.composition_start = Some((start, end, len));
                 }
             }
             EN_ENDCOMPOSITION => {
                 host.en_composing.set(false);
                 host.visual_dirty.set(true);
                 host.bump_text();
-                if let Some(start) = host.active_comp_start.take() {
+                if let Some((start, after)) = host.active_comp.take() {
                     let services = host.services.get();
                     if !services.is_null() {
-                        let mut range = CHARRANGE::default();
-                        send_raw(
-                            services,
-                            EM_EXGETSEL,
-                            WPARAM(0),
-                            LPARAM(&mut range as *mut _ as isize),
-                        );
-                        let end = range.cpMax.max(0) as u32;
+                        let len = text_of(services, host.props.borrow().bits).len() as u32;
+                        let end = len.saturating_sub(after).max(start).min(len);
                         if end > start {
                             notes.inserted = Some(match notes.inserted {
                                 Some((s, e)) => (s.min(start), e.max(end)),
                                 None => (start, end),
                             });
                         }
+                        notes.composition_ended_span = Some(match notes.composition_ended_span {
+                            Some((s, e)) => (s.min(start), e.max(end)),
+                            None => (start, end),
+                        });
                     }
                 }
                 // A composition that started since the field last looked ended
@@ -2689,7 +3016,7 @@ fn vertical_dpi(dc: HDC) -> f32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::rc::Rc;
 
     use windows::Win32::UI::{
@@ -2701,6 +3028,23 @@ mod tests {
 
     /// `EM_REPLACESEL`.
     const EM_REPLACESEL: u32 = 0x00C2;
+
+    thread_local! {
+        static KEY_DOWNS: RefCell<Vec<(usize, isize)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records a key down sent to the services.
+    pub(super) fn note_key_down(msg: u32, wparam: usize, lparam: isize) {
+        if msg == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
+            KEY_DOWNS.with_borrow_mut(|k| k.push((wparam, lparam)));
+        }
+    }
+
+    /// The key downs (`wParam`, `lParam`) this thread's editors got since the
+    /// last call.
+    pub(crate) fn take_key_downs() -> Vec<(usize, isize)> {
+        KEY_DOWNS.take()
+    }
 
     /// Runs the thread's message loop for `ms`.
     fn pump(ms: u64) {
@@ -2950,6 +3294,102 @@ mod tests {
         pump(60);
         assert_eq!(handed.get(), 0);
         assert!(TIMERS.with(|t| t.borrow().is_empty()));
+    }
+
+    #[test]
+    fn the_input_method_hears_where_the_field_moved_to() {
+        use windows::Win32::UI::{
+            Input::Ime::ImmGetCompositionWindow,
+            WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP},
+        };
+
+        // SAFETY: a hidden window of this thread, destroyed below.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("test hwnd")
+        };
+        // Where the window's input method was last told to compose.
+        let told = || {
+            let mut form = COMPOSITIONFORM::default();
+            // SAFETY: the window's context, released after use.
+            unsafe {
+                let himc = ImmGetContext(hwnd);
+                assert!(!himc.is_invalid(), "the window has an input context");
+                let set = ImmGetCompositionWindow(himc, &mut form).as_bool();
+                let _ = ImmReleaseContext(hwnd, himc);
+                (set && form.dwStyle == CFS_POINT)
+                    .then_some((form.ptCurrentPos.x, form.ptCurrentPos.y))
+            }
+        };
+        let at = |x: i32, y: i32| RECT {
+            left: x,
+            top: y,
+            right: x + 100,
+            bottom: y + 20,
+        };
+        let place = |e: &Editor, x: i32, y: i32| {
+            let old = e.props().client;
+            e.shift_caret(x - old.left, y - old.top);
+            e.update(|p| p.client = at(x, y), TXTBIT_CLIENTRECTCHANGE);
+            pump(60);
+        };
+        let make = |x: i32, y: i32| {
+            Editor::new(
+                hwnd,
+                Props {
+                    client: at(x, y),
+                    bits: TXTBIT_RICHTEXT,
+                    ..Props::default()
+                },
+                Box::new(|| {}),
+                Box::new(|| {}),
+            )
+            .expect("RichEdit")
+        };
+        let caret = |e: &Editor| (e.caret().x, e.caret().y);
+
+        let e = make(200, 40);
+        place(&e, 210, 40);
+        assert_eq!(told(), None, "a field without the focus says nothing");
+        e.set_focus(true);
+        pump(60);
+        assert_eq!(told(), Some(caret(&e)));
+        let before = caret(&e);
+        place(&e, 30, 80);
+        assert_eq!(caret(&e), (before.0 - 180, before.1 + 40));
+        assert_eq!(told(), Some(caret(&e)), "the field moved");
+
+        // The services place a composition themselves.
+        let before = told();
+        e.start_composition();
+        place(&e, 90, 80);
+        assert_eq!(told(), before);
+        e.end_composition();
+
+        // Another field of the window gets the focus, where it already was.
+        let other = make(20, 200);
+        e.set_focus(false);
+        other.set_focus(true);
+        pump(60);
+        assert_eq!(told(), Some(caret(&other)));
+
+        drop(other);
+        drop(e);
+        // SAFETY: the window made above.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 
     #[test]

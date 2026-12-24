@@ -109,6 +109,11 @@ final class Net {
             c.setConnectTimeout(30_000);
             c.setReadTimeout(60_000);
             for (int i = 0; i + 1 < headers.length; i += 2) c.addRequestProperty(headers[i], headers[i + 1]);
+            // HttpURLConnection names a body whose type nobody gave a submitted form, which servers then parse as one.
+            // It cannot send none, so the type that stands for an unknown one (RFC 9110, 8.3).
+            if ((streamed || body != null) && c.getRequestProperty("Content-Type") == null) {
+                c.setRequestProperty("Content-Type", "application/octet-stream");
+            }
             if (streamed) {
                 c.setDoOutput(true);
                 c.setChunkedStreamingMode(0);

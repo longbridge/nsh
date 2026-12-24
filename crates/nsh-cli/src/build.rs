@@ -288,7 +288,9 @@ pub(crate) fn compile_with_id(
 /// as [`compile_split`] does, for web apps), giving it `config`'s version
 /// and build number (`--version`, `--build`). Web packages execute JS source
 /// natively in the browser and skip unused QuickJS bytecode compilation;
-/// native packages and `nsh build --split` keep it.
+/// native packages and `nsh build --split` keep it. A native package's
+/// has its line tables: the errors the app logs have positions, which the
+/// source map `nsh package` writes next to it maps (`nsh symbolicate`).
 pub(crate) fn compile_package(
     entry: &Path,
     split: bool,
@@ -299,7 +301,7 @@ pub(crate) fn compile_package(
         true,
         split,
         split,
-        true.into(),
+        nsh_js::Strip::Source,
         app_info(entry, config),
     )
 }
@@ -758,6 +760,47 @@ mod tests {
         let entry = dir.join("tests/SubApp.tsx");
         check(&super::compile(&entry, false).unwrap());
         check(&super::compile_hot(&entry).unwrap().0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A packaged app logs `bundle.js:LINE:COL`, not `<null>:0:1`, and
+    /// there is a map to turn that into the app's sources
+    /// (`published_bytecode_keeps_positions_for_the_source_map` in
+    /// nsh-engine runs such bytecode).
+    #[test]
+    fn a_native_package_keeps_line_tables_and_has_a_source_map() {
+        let dir = std::env::temp_dir().join(format!("nsh-cli-package-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            r#"import { Text, mount } from "nsh";
+function fail() {
+  throw new Error("boom");
+}
+setTimeout(fail, 100);
+mount(() => <Text>errors</Text>);
+"#,
+        )
+        .unwrap();
+        let config = crate::package::AppConfig::default();
+        let built = super::compile_package(&entry, false, &config).unwrap();
+        let compiled =
+            |strip| nsh_js::compile_bytecode_with(&built.code, strip, &crate::ui_sets()).unwrap();
+        assert!(built.bytecode == compiled(nsh_js::Strip::Source));
+        assert!(built.bytecode.len() > compiled(nsh_js::Strip::All).len());
+
+        // `fail`'s throw, as a stack names it: 1-based in the bundle.
+        let throws = built.code.find("Error(").expect("the throw");
+        let before = &built.code[..throws];
+        let line = before.matches('\n').count() + 1;
+        let column = throws - before.rfind('\n').map_or(0, |at| at + 1) + 1;
+        let mapped = nsh_engine::symbolicate(
+            built.source_map.as_deref().expect("a source map"),
+            &format!("at a (bundle.js:{line}:{column})"),
+        );
+        assert!(mapped.contains("App.tsx:3:"), "{mapped}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

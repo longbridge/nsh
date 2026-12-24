@@ -196,7 +196,9 @@ pub(super) fn centers_content(behavior: &ScrollBehavior) -> bool {
 /// rectangle is CSS's scrollable overflow, measured from the padding box
 /// origin: a scroll container's in-flow content reaches its trailing
 /// padding there (an empty one is its padding), and an absolutely
-/// positioned child its own box, so only the leading border is added. The
+/// positioned child its own box. The borders on both sides are added: the
+/// platforms scroll over the content less the whole view, borders and all,
+/// so without the trailing one the end of the content stays under it. The
 /// cross axis keeps the viewport's length, which the content spans (a
 /// vertical scroll view's width, a horizontal one's height). The main axis
 /// is the content's own extent, below the viewport too: a platform adds its
@@ -209,7 +211,10 @@ pub(super) fn centers_content(behavior: &ScrollBehavior) -> bool {
 /// extent would leave at the leading edge.
 pub(super) fn scroll_extent(l: &taffy::Layout, horizontal: bool, centers: bool) -> Size<Points> {
     let o = l.scrollable_overflow_rect;
-    let (width, height) = (l.border.left + o.right(), l.border.top + o.bottom());
+    let (width, height) = (
+        l.border.left + o.right() + l.border.right,
+        l.border.top + o.bottom() + l.border.bottom,
+    );
     if centers {
         size_pt(width, height)
     } else if horizontal {
@@ -977,6 +982,21 @@ pub(super) fn leaf_measure<'a, M: TextEngine>(
         }
         output
     }
+}
+
+/// The width of a leaf's content box when its style alone says it: a width
+/// in points, less the padding and border in points. It is the width its
+/// text is measured in unless its parent shrinks or grows it.
+pub(super) fn styled_content_width(style: &taffy::Style) -> Option<f32> {
+    use taffy::{MaybeResolve as _, ResolveOrZero as _};
+    let width: f32 = style.size.width.maybe_resolve(None, |_, _| 0.0)?;
+    let inset = (style.padding.resolve_or_zero(None, |_, _| 0.0)
+        + style.border.resolve_or_zero(None, |_, _| 0.0))
+    .horizontal_axis_sum();
+    Some(match style.box_sizing {
+        taffy::BoxSizing::BorderBox => (width - inset).max(0.0),
+        taffy::BoxSizing::ContentBox => width,
+    })
 }
 
 /// A leaf's layout (`taffy::compute_leaf_layout`): Taffy resolves its

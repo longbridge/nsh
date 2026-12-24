@@ -6,12 +6,19 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Path;
 import android.graphics.Rect;
+import android.text.InputType;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.HorizontalScrollView;
 import android.widget.ScrollView;
 
@@ -33,13 +40,171 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     long events;
     final Decor decor = new Decor();
 
-    /** An outer box shadow draws outside the bounds, and compositing the
+    /** Explicit custom IME composition state while this view listens with `onTextInput`. */
+    private boolean customComposing;
+    private String customComposed = "";
+
+    boolean wantsTextInput() {
+        return !contentWrapper && mounter.wants(id, Native.TEXT_INPUT);
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (wantsTextInput()
+                && !customComposing
+                && !event.isCtrlPressed()
+                && !event.isAltPressed()
+                && !event.isMetaPressed()) {
+            int ch = event.getUnicodeChar(event.getMetaState());
+            if (ch != 0
+                    && (ch & KeyCharacterMap.COMBINING_ACCENT) == 0
+                    && !Character.isISOControl(ch)
+                    && Character.isValidCodePoint(ch)) {
+                commitCustomText(new String(Character.toChars(ch)));
+                return true;
+            }
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    boolean isCustomComposing() {
+        return customComposing;
+    }
+
+    @Override
+    public boolean onCheckIsTextEditor() {
+        return wantsTextInput() || super.onCheckIsTextEditor();
+    }
+
+    @Override
+    public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+        if (!wantsTextInput()) return null;
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT;
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+        return new CustomTextInputConnection(this);
+    }
+
+    @Override
+    protected void onFocusChanged(boolean gainFocus, int direction, Rect previouslyFocusedRect) {
+        // Before the system hears of the loss: it finishes the composition, which would commit it.
+        if (!gainFocus) cancelCustomComposition();
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
+        if (gainFocus && wantsTextInput()) {
+            InputMethodManager imm = (InputMethodManager)
+                    getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.restartInput(this);
+                imm.showSoftInput(this, 0);
+            }
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        if (!hasWindowFocus) cancelCustomComposition();
+        super.onWindowFocusChanged(hasWindowFocus);
+    }
+
+    void textInputEventsChanged(boolean nowWants) {
+        if (!nowWants) {
+            cancelCustomComposition();
+        }
+        if (isFocused()) {
+            InputMethodManager imm = (InputMethodManager)
+                    getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.restartInput(this);
+                if (nowWants) imm.showSoftInput(this, 0);
+            }
+        }
+    }
+
+    void setCustomComposition(String text) {
+        boolean now = !text.isEmpty();
+        if (now == customComposing && text.equals(customComposed)) return;
+        customComposing = now;
+        customComposed = now ? text : "";
+        sendCustomComposition(now, customComposed);
+    }
+
+    void commitCustomText(String text) {
+        boolean wasComposing = customComposing;
+        customComposing = false;
+        customComposed = "";
+        if (!text.isEmpty() && mounter.wants(id, Native.TEXT_INPUT)) {
+            mounter.eventMap(id, Native.TEXT_INPUT, new String[] {"text"}, new Object[] {text});
+        }
+        if (wasComposing) {
+            sendCustomComposition(false, "");
+        }
+    }
+
+    void cancelCustomComposition() {
+        if (!customComposing) return;
+        customComposing = false;
+        customComposed = "";
+        sendCustomComposition(false, "");
+    }
+
+    private void sendCustomComposition(boolean composing, String text) {
+        if (mounter.wants(id, Native.COMPOSITION_CHANGE)) {
+            mounter.eventMap(id, Native.COMPOSITION_CHANGE, new String[] {"composing", "text"},
+                    new Object[] {composing, text});
+        }
+    }
+
+    private final class CustomTextInputConnection extends BaseInputConnection {
+        CustomTextInputConnection(Box target) {
+            super(target, false);
+        }
+
+        @Override
+        public boolean setComposingText(CharSequence text, int newCursorPosition) {
+            if (!wantsTextInput()) return false;
+            setCustomComposition(text == null ? "" : text.toString());
+            return true;
+        }
+
+        @Override
+        public boolean commitText(CharSequence text, int newCursorPosition) {
+            if (!wantsTextInput()) return false;
+            commitCustomText(text == null ? "" : text.toString());
+            return true;
+        }
+
+        @Override
+        public boolean finishComposingText() {
+            // The composed text stays, as an EditText keeps it. What cancels a composition
+            // forgets its text first, so this commits nothing then.
+            commitCustomText(customComposed);
+            return true;
+        }
+
+        @Override
+        public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+            if (customComposing) return false;
+            if (beforeLength > 0 && afterLength == 0) {
+                sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL));
+                sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL));
+                return true;
+            }
+            return super.deleteSurroundingText(beforeLength, afterLength);
+        }
+
+        @Override
+        public void closeConnection() {
+            cancelCustomComposition();
+            super.closeConnection();
+        }
+    }
+
+    /** An outer box shadow or outline draws outside the bounds, and compositing the
      * view at alpha < 1 into the bounds-clipped offscreen buffer would cut
      * it; such a view reports no overlapping rendering, so the alpha
-     * applies per draw op and the shadow fades with the content. */
+     * applies per draw op and the decoration fades with the content. */
     @Override
     public boolean hasOverlappingRendering() {
-        if (decor.hasOuterShadows()) return false;
+        if (decor.hasOuterShadows() || decor.hasVisibleOutline()) return false;
         if (getClass() == Box.class
                 && getChildCount() == 0
                 && !hasShader()
@@ -187,7 +352,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         this.id = id;
         setClipChildren(false);
         setClipToPadding(false);
-        setBackground(decor);
+        decor.decorate(this);
         setWillNotDraw(false);
     }
 
@@ -802,6 +967,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         super.invalidateDrawable(drawable);
     }
 
+    @Override
+    protected boolean verifyDrawable(android.graphics.drawable.Drawable who) {
+        return who == decor || super.verifyDrawable(who);
+    }
+
     private void changedAnywhere() {
         insideOnly = false;
         View outer = this;
@@ -866,6 +1036,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     @Override
     protected void onDetachedFromWindow() {
+        cancelCustomComposition();
         // Its subtree left the window, maybe before its node is deleted:
         // the surface shows as it is (moved, it takes it back when attached).
         giveUpScreen();
@@ -1095,7 +1266,6 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             // Clipping this view would clip its shadow: children move into a
             // content box that clips instead.
             content = new Box(getContext(), mounter, id);
-            content.setBackground(null);
             content.setClickable(false);
             content.contentWrapper = true;
             if (shaderTexture != null) removeView(shaderTexture);
@@ -1126,21 +1296,45 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             content.decor.clip(content, true);
             decor.clip(this, false);
         } else {
-            decor.clip(this, clip);
+            decor.clip(this, clip && !outlinePathClip());
         }
         invalidate();
+    }
+
+    /**
+     * Whether an `overflow: hidden` (or move-clipped) box that draws a visible outline and no
+     * outer shadow clips its children and self-drawn content by path while its render node stays
+     * unclipped. Unlike the shadow's content wrapper this never moves children, so a focus/active
+     * outline toggle cannot drop an input's focus, close the keyboard or cancel a touch.
+     */
+    boolean outlinePathClip() {
+        return clip && content == null && !decor.hasOuterShadows() && decor.hasVisibleOutline();
     }
 
     @Override
     public void draw(Canvas canvas) {
         insideOnly = false;
-        decor.drawClipped(canvas, this, () -> super.draw(canvas));
+        decor.drawClipped(canvas, this, () -> {
+            decor.drawUnder(canvas, this);
+            super.draw(canvas);
+        });
     }
 
     @Override
     protected void dispatchDraw(Canvas canvas) {
         // An effect, or a running transition, shows its frame instead (the
         // children still take touches and stay accessible).
+        if (!screen() && outlinePathClip()) {
+            // clipToOutline is off while the outline shows, and drawFrame reaches
+            // into shaderOverflow with no clip of its own: clip it to the shape.
+            int save = canvas.save();
+            canvas.clipPath(decor.shape(new Rect(0, 0, getWidth(), getHeight()), 0, clipPath()));
+            boolean drawn = drawFrame(canvas);
+            canvas.restoreToCount(save);
+            if (drawn) return;
+            drawChildren(canvas);
+            return;
+        }
         if (!screen() && drawFrame(canvas)) return;
         drawChildren(canvas);
     }
@@ -1152,7 +1346,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         // The outline clips at the border's outer edge, so children would cover
         // the border at the corners: like CSS, a uniform border clips inside it.
         float inset = clip && decor.rounded() && decor.hasBorder() && decor.uniformBorder() ? decor.borderWidths[0] : 0;
-        if ((decor.needsPathClip(clip) || inset > 0) && content == null) {
+        if ((decor.needsPathClip(clip) || outlinePathClip() || inset > 0) && content == null) {
             Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), inset, clipPath());
             // Not over a web view: {@link #drawInCorners} draws the children once per piece, a
             // corner's through a layer, and the WebView's Vulkan functor aborts when a frame

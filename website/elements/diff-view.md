@@ -634,6 +634,11 @@ and annotations stay out of the selection, so a copy holds only code. With `soft
 without a line break where it wraps, and a triple click selects all of its rows. Selecting lines on the line numbers
 works as below, beside it.
 
+Select All takes every line of the side (or of the unified view), and a selection keeps the lines that scroll out of
+view, although only the rows in view are mounted. Lines hidden behind a separator or in a collapsed file are left out.
+On the web, and in a `DiffView` inside a `selectable` view of the app's, a selection covers only the rows that are
+mounted.
+
 ## Review comments
 
 The line numbers select lines of a side: a press selects one, a Shift-press extends the selection to it, and dragging

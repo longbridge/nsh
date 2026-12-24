@@ -69,15 +69,15 @@ use nsh_core::{
     geometry::point,
     input::{
         self, AuxClickTracker, Candidate, Gate, Grab, GrabOptions, HitArea, Link, PAN_SLOP,
-        PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, TOUCHPAD_IDLE, VelocityTracker, WheelLatch,
-        WheelStep, ZOOM_IDLE, ZOOM_NOTCH, has_press, laid_out, latch_holds, touchpad_wait,
-        transforms,
+        PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, TOUCHPAD_IDLE, TapCounter, VelocityTracker,
+        WheelLatch, WheelStep, ZOOM_IDLE, ZOOM_NOTCH, has_press, laid_out, latch_holds,
+        touchpad_wait, transforms,
     },
     platform::InputModality,
     tailwind::state::{HOVERED, PRESSED},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::{Foundation::HWND, UI::Input::KeyboardAndMouse::GetDoubleClickTime};
 
 use crate::{
     surface::Surface,
@@ -313,6 +313,8 @@ pub(crate) struct Input {
     /// ([`PointerEvent::buttons`]): presses of the right, middle and side
     /// buttons hold no pointer.
     mouse_buttons: Cell<u8>,
+    /// The taps of fingers, for their presses' click count.
+    taps: RefCell<TapCounter>,
     /// Non-primary mouse button presses tracked for `onAuxClick`.
     aux_clicks: RefCell<AuxClickTracker<NshView, NodeId, Key>>,
     /// Two fingers pinching / rotating on the touchscreen.
@@ -609,6 +611,8 @@ struct Pointer {
     x: f32,
     y: f32,
     start: (f32, f32),
+    /// When it went down (ms).
+    start_time: f64,
     /// When it last moved (ms).
     time: f64,
     velocity: VelocityTracker,
@@ -692,6 +696,7 @@ pub(crate) fn reset(surface: &Surface) {
     crate::chrome::reset_hover(surface);
     input.pointers.borrow_mut().clear();
     input.mouse_buttons.set(0);
+    input.taps.take();
     input.aux_clicks.borrow_mut().cancel_all();
     input.two.borrow_mut().take();
     input.zoom.borrow_mut().take();
@@ -764,8 +769,9 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
 /// animation keeps them in the tree), with hover/focus states cleared
 /// without a leave or blur, as a removed DOM element. A JS cycle through a
 /// ref can keep a removed view, and its gone component's handlers, alive
-/// until a collection.
-pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
+/// until a collection. Returns the view that had the focus, which hears the
+/// blur only if the batch puts it back (`Mounter::report_moved_blurs`).
+pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) -> Option<NshView> {
     let input = &surface.input;
     if matches!(
         view.state().style.cursor,
@@ -774,6 +780,16 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
         input.cursor_changed.set(true);
     }
     crate::file_drop::invalidate_subtree(surface, view);
+    // Before the presses and the hover: a state report carries every state of
+    // its view, and the core, which blurred the removed view, would take
+    // `FOCUSED` for a new focus. A modal reports the blur in it as it is
+    // dismissed.
+    let focused = if view.kind() == ViewKind::Modal {
+        None
+    } else {
+        crate::keyboard::forget(surface, view)
+    };
+    let focused = crate::text_input::removed(surface, view).or(focused);
     clear_removed_captures(surface, view);
     let mut left = Vec::new();
     input.hovered.borrow_mut().retain(|v| {
@@ -807,7 +823,7 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
         input.last_key.set(Key::Mouse);
         input.last_pen.set(None);
     }
-    crate::text_input::removed(surface, view);
+    focused
 }
 
 /// Whether node `id` is `root` or a mounted descendant of `root`.
@@ -1437,6 +1453,59 @@ fn menu_area(view: &NshView) -> Option<NshView> {
     None
 }
 
+pub(crate) fn show_context_menu_span(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    node: Option<NodeId>,
+    range: std::ops::Range<u32>,
+) -> bool {
+    if let Some(link_node) = node {
+        let rtl = surface.mounter.try_borrow().is_ok_and(|m| m.rtl);
+        let anchor = {
+            let s = view.state();
+            let listens = s.text.as_ref().is_some_and(|t| {
+                t.text
+                    .links
+                    .iter()
+                    .any(|l| l.node == link_node && l.events.contains(EventKind::ContextMenu))
+            });
+            listens.then(|| {
+                crate::text::range_bounds(&s, range.start, range.end).map_or_else(
+                    || nsh_core::input::context_menu_anchor(s.frame.size, rtl),
+                    |b| {
+                        let x = if rtl {
+                            b.origin.x + b.size.width
+                        } else {
+                            b.origin.x
+                        };
+                        point(x, b.origin.y + b.size.height)
+                    },
+                )
+            })
+        };
+        if let Some(position) = anchor {
+            surface.chrome.context_area.replace(menu_area(view));
+            let (page_x, page_y) = view
+                .to_root()
+                .and_then(|m| m.map(position.x.0, position.y.0))
+                .unwrap_or((position.x.0, position.y.0));
+            let event = nsh_core::ContextMenuEvent::new(
+                position,
+                point(Points(page_x), Points(page_y)),
+                Default::default(),
+                None,
+            );
+            surface.event(
+                link_node,
+                EventKind::ContextMenu,
+                EventPayload::ContextMenu(event),
+            );
+            return true;
+        }
+    }
+    show_context_menu(surface, view)
+}
+
 /// A context menu asked for on `view` without a pointer (UI Automation's
 /// `ShowContextMenu`): the view, or the nearest around it that listens to
 /// `onContextMenu`, hears it with no pointer at its bottom-start corner
@@ -1698,9 +1767,12 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 }
                 return;
             }
-            // Any press elsewhere clears a text selection.
-            crate::text::window_pressed(surface, x, y);
-            crate::selectable_view::window_pressed(surface, x, y);
+            // Any press elsewhere clears a text selection, except on a
+            // control, which may act on it.
+            if !keeps_selection(surface, x, y, key != Key::Mouse) {
+                crate::text::window_pressed(surface, x, y);
+                crate::selectable_view::window_pressed(surface, x, y);
+            }
             if hovers {
                 surface.input.last.set(Some((root_id, x, y)));
                 match event.button {
@@ -2084,6 +2156,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
         surface.chrome.context_area.take();
         // Only the `WM_CONTEXTMENU` of this key is NSH's to answer.
         input.context_key.set(false);
+        crate::access::key_pressed(surface);
     }
     // The window's shortcuts (full screen, the dev host's reload) work
     // wherever the focus is, except on a view that captures the key (a
@@ -2529,6 +2602,7 @@ fn down(
             x,
             y,
             start: (x, y),
+            start_time: time,
             time,
             velocity: VelocityTracker::default(),
             target: view.clone(),
@@ -2668,8 +2742,25 @@ fn down(
         } else {
             &views[..]
         };
-        find_press(surface, &hit.view, pressable, x, y).map(|p| p.clicked(modifiers.core(), clicks))
+        find_press(surface, &hit.view, pressable, x, y).map(|p| {
+            // The window counts the mouse's and a pen's clicks, not a
+            // finger's: its taps count here, for the press's events only (a
+            // text field's editing and a hosted item get single clicks).
+            let clicks = if matches!(key, Key::Touch(_)) {
+                // SAFETY: a plain system query.
+                let interval = unsafe { GetDoubleClickTime() };
+                let start = point(Points(x), Points(y));
+                let mut taps = input.taps.borrow_mut();
+                taps.press(p.node, start, time, interval as f64)
+            } else {
+                clicks
+            };
+            p.clicked(modifiers.core(), clicks)
+        })
     };
+    if matches!(key, Key::Touch(_)) && press.is_none() {
+        input.taps.take();
+    }
     let id = input.next_id.get();
     input.next_id.set(id.wrapping_add(1));
     let mut p = Pointer {
@@ -2680,6 +2771,7 @@ fn down(
         x,
         y,
         start: (x, y),
+        start_time: time,
         time,
         velocity: VelocityTracker::default(),
         target: hit.view,
@@ -2913,6 +3005,14 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
                         press_in(surface, &mut press, at);
                     }
                     let inside = can_release && released_inside(&press.view, p.x, p.y);
+                    if matches!(p.key, Key::Touch(_)) && inside && !press.long {
+                        surface.input.taps.borrow_mut().tapped(
+                            press.node,
+                            point(Points(p.start.0), Points(p.start.1)),
+                            p.start_time,
+                            press.clicks,
+                        );
+                    }
                     press_out(surface, &mut press, inside, at);
                 }
             }
@@ -3040,6 +3140,35 @@ fn release_pressed(surface: &Surface, p: &mut Pointer) {
 }
 
 // --- Presses ------------------------------------------------------------------------
+
+/// Whether a press at `(x, y)` (root coordinates) leaves the text selected
+/// elsewhere selected: it is on a link or a control
+/// ([`nsh_core::input::keeps_selection`]) and selects no text itself.
+fn keeps_selection(surface: &Surface, x: f32, y: f32, touch: bool) -> bool {
+    let Some(hit) = pick(&surface.input_root(), x, y, true) else {
+        return false;
+    };
+    if hit.item.is_some()
+        || !touch
+            && (crate::selectable_view::target(&hit.view).is_some()
+                || crate::text::selectable(&hit.view.state()))
+    {
+        return false;
+    }
+    let (lx, ly) = local(&hit.view, x, y);
+    let link = {
+        let s = hit.view.state();
+        s.text
+            .as_ref()
+            .filter(|text| !text.text.links.is_empty())
+            .and_then(|text| text.text.link_at(crate::text::char_at(&s, lx, ly)?))
+            .is_some_and(|l| has_press(l.events))
+    };
+    link || nsh_core::input::keeps_selection(chain(&hit.view).iter().map(|v| {
+        let s = v.state();
+        (s.kind, s.events, s.props.focusable)
+    }))
+}
 
 /// The press a pointer down at `(x, y)` on `target` starts: the pressable
 /// text span under it, else the innermost enabled view listening to
@@ -4721,6 +4850,96 @@ mod tests {
         assert_eq!(touches[2].phase, TouchPhase::Cancel);
     }
 
+    /// A finger's quick taps on a view count up in its presses' `clicks`, as
+    /// on iOS and Android.
+    #[test]
+    fn a_fingers_consecutive_taps_count_up() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        for (id, y) in [(2, 0.0), (4, 100.0)] {
+            let v = view(
+                &surface.root,
+                id,
+                ViewKind::View,
+                rect(0.0, y, 200.0, 100.0),
+            );
+            v.state_mut().events.set(EventKind::Press, true);
+            v.state_mut().events.set(EventKind::PressDown, true);
+        }
+        surface.record_events();
+        // SAFETY: a plain system query.
+        let interval = f64::from(unsafe { GetDoubleClickTime() }) / 1000.0;
+        let send = |kind, finger, x, y, time| {
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button: 0,
+                    buttons: u8::from(kind != PointerKind::Up),
+                    pointer: finger,
+                    touch: true,
+                    pen: false,
+                    time,
+                    // What the window sends for every finger.
+                    clicks: 1,
+                    modifiers: Modifiers::default(),
+                },
+            );
+            let clicks = |events: Vec<(NodeId, EventKind, EventPayload)>| {
+                events
+                    .into_iter()
+                    .filter_map(|(_, _, payload)| match payload {
+                        EventPayload::Press(press) => Some(press.clicks),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            clicks(surface.take_events())
+        };
+        let tap = |x, y, time| {
+            let mut clicks = send(PointerKind::Down, 3, x, y, time);
+            clicks.extend(send(PointerKind::Up, 3, x, y, time + 0.02));
+            clicks
+        };
+        // Quick taps at one place (as near as a finger lands), a pause: the
+        // press in and the press of each.
+        let quick = interval / 2.0;
+        assert_eq!(tap(50.0, 50.0, 0.0), [1, 1]);
+        assert_eq!(tap(62.0, 56.0, quick), [2, 2]);
+        assert_eq!(tap(50.0, 50.0, quick + interval + 0.1), [1, 1]);
+        // Elsewhere on the view, then on another one close by.
+        assert_eq!(tap(50.0, 50.0, 100.0), [1, 1]);
+        assert_eq!(tap(150.0, 95.0, 100.0 + quick), [1, 1]);
+        assert_eq!(tap(150.0, 105.0, 100.0 + interval), [1, 1]);
+        // A tap on nothing pressable between two breaks the run.
+        assert_eq!(tap(50.0, 50.0, 150.0), [1, 1]);
+        assert!(tap(300.0, 300.0, 150.05).is_empty());
+        assert_eq!(tap(50.0, 50.0, 150.1), [1, 1]);
+        // Two fingers down together are no double tap.
+        assert_eq!(send(PointerKind::Down, 3, 50.0, 50.0, 200.0), [1]);
+        assert_eq!(send(PointerKind::Down, 4, 55.0, 50.0, 200.01), [1]);
+        assert_eq!(send(PointerKind::Up, 3, 50.0, 50.0, 200.02), [1]);
+        assert_eq!(send(PointerKind::Up, 4, 55.0, 50.0, 200.03), [1]);
+        // A drag is no tap to count on from.
+        assert_eq!(send(PointerKind::Down, 3, 50.0, 50.0, 300.0), [1]);
+        send(PointerKind::Move, 3, 50.0, 80.0, 300.01);
+        send(PointerKind::Up, 3, 50.0, 80.0, 300.02);
+        assert_eq!(tap(50.0, 50.0, 300.0 + quick), [1, 1]);
+        // Nor is a long press.
+        assert_eq!(send(PointerKind::Down, 3, 50.0, 50.0, 400.0), [1]);
+        let long = |p: &mut Pointer| p.press.as_mut().unwrap().long = true;
+        surface
+            .input
+            .pointers
+            .borrow_mut()
+            .iter_mut()
+            .for_each(long);
+        assert!(send(PointerKind::Up, 3, 50.0, 50.0, 400.02).is_empty());
+        assert_eq!(tap(50.0, 50.0, 400.0 + quick), [1, 1]);
+    }
+
     /// Selectable text shows its edit menu, unless its selectable view, or
     /// a view between them, listens to `onContextMenu`, which hears the
     /// menu asked for instead; a listener around the selectable view does
@@ -5270,7 +5489,11 @@ mod tests {
         let item: Rc<dyn Hosted> = Rc::new(Square);
         a.set_native(&item, rect(0.0, 0.0, 100.0, 100.0));
         a.state_mut().style.effects = Some(Arc::new(nsh_core::Effects {
-            clip_path: Some(nsh_core::ClipInset::new().left(nsh_core::geometry::percentage(0.5))),
+            clip_path: Some(
+                nsh_core::ClipInset::new()
+                    .left(nsh_core::geometry::percentage(0.5))
+                    .into(),
+            ),
             ..Default::default()
         }));
 
@@ -5914,6 +6137,7 @@ mod tests {
                 x: 10.0,
                 y: 10.0,
                 start: (10.0, 10.0),
+                start_time: 0.0,
                 time: 0.0,
                 velocity: VelocityTracker::default(),
                 target: text_view.clone(),
@@ -6098,6 +6322,7 @@ mod tests {
                 x: 20.0,
                 y: 20.0,
                 start: (20.0, 20.0),
+                start_time: 0.0,
                 time: 0.0,
                 velocity: VelocityTracker::default(),
                 path: vec![target.id()],
@@ -9765,6 +9990,79 @@ mod tests {
             events,
             focus_stop: false,
         }
+    }
+
+    /// A press on a button leaves what is selected elsewhere selected, for
+    /// its action; one on a view that takes the keyboard or on blank space
+    /// ends it.
+    #[test]
+    fn a_press_on_a_button_keeps_the_selection_it_acts_on() {
+        std::thread::spawn(|| {
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+            let add = |id: NodeId, y: f32| {
+                let view = NshView::new(id, ViewKind::View);
+                view.state_mut().frame = rect(0.0, y, 100.0, 20.0);
+                view.insert_before(&surface.root, None);
+                view
+            };
+            let area = add(70, 0.0);
+            area.state_mut().props.selectable_view = true;
+            let text = NshView::new(71, ViewKind::Text);
+            text.state_mut().frame = rect(0.0, 0.0, 100.0, 20.0);
+            text.insert_before(&area, None);
+            crate::text::set(
+                &text,
+                &std::sync::Arc::new(nsh_core::AttributedText {
+                    text: "Quoted passage".into(),
+                    ..Default::default()
+                }),
+                &nsh_core::TextLayout(std::sync::Arc::new(())),
+                rect(0.0, 0.0, 100.0, 20.0),
+            );
+            let button = add(72, 40.0);
+            button.state_mut().events.set(EventKind::Press, true);
+            let editor = add(73, 80.0);
+            editor.state_mut().events.set(EventKind::PressDown, true);
+            editor.state_mut().props.focusable = Some(true);
+
+            let selected = || crate::selectable_view::has_selection(surface);
+            let select = || {
+                crate::selectable_view::select_in(surface, &area);
+                assert!(selected());
+            };
+            let click = |y: f32| {
+                for kind in [PointerKind::Down, PointerKind::Up] {
+                    pointer(
+                        surface,
+                        PointerEvent {
+                            kind,
+                            x: 10.0,
+                            y,
+                            button: 0,
+                            buttons: u8::from(kind == PointerKind::Down),
+                            pointer: 1,
+                            touch: false,
+                            pen: false,
+                            time: 1.0,
+                            modifiers: Modifiers::default(),
+                            clicks: 1,
+                        },
+                    );
+                }
+            };
+            select();
+            click(50.0);
+            assert!(selected(), "the button ended the selection");
+            click(90.0);
+            assert!(!selected(), "the editor kept the selection");
+            select();
+            click(130.0);
+            assert!(!selected(), "blank space kept the selection");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

@@ -19,6 +19,38 @@ fn buffer_utf16be_labels_use_big_endian_code_units() {
 }
 
 #[test]
+fn buffer_byte_length_counts_utf16_code_units_for_all_utf16_labels() {
+    let out = run(r#"
+        import { Buffer } from 'buffer';
+        const labels = ['utf16le', 'utf-16le', 'ucs2', 'UCS-2', 'utf-16', 'utf16be', 'UTF-16BE'];
+        const results = labels.map((label) => {
+            const asciiLen = Buffer.byteLength('hello', label);
+            const cjkLen = Buffer.byteLength('你好', label);
+            const emojiLen = Buffer.byteLength('A中🌍', label);
+            const alloc = Buffer.alloc(asciiLen);
+            const written = alloc.write('hello', label);
+            return [
+                asciiLen,
+                Buffer.from('hello', label).byteLength,
+                cjkLen,
+                Buffer.from('你好', label).byteLength,
+                emojiLen,
+                written,
+                alloc.toString(label),
+            ];
+        });
+        const nonString = [
+            Buffer.byteLength(Buffer.alloc(3), 'utf16le'),
+            Buffer.byteLength(new Uint8Array(5), 'ucs2'),
+        ];
+        globalThis.out = { results, nonString };
+    "#);
+    let row = r#"[10,10,4,4,8,10,"hello"]"#;
+    let rows = [row; 7].join(",");
+    assert_eq!(out, format!(r#"{{"results":[{rows}],"nonString":[3,5]}}"#));
+}
+
+#[test]
 fn buffers_round_trip_cjk_and_binary_without_losing_zero_bytes() {
     let out = run(r#"
         import { Buffer } from 'buffer';

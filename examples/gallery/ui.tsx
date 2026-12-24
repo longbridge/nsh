@@ -146,7 +146,7 @@ export function DirectionToggle(props: { bar?: boolean }) {
   };
   if (props.bar) {
     return (
-      <Press onPress={flip} scale={0.92} accessibilityLabel={label()} accessibilityState={{ selected: rtl() }}>
+      <Press onPress={flip} accessibilityLabel={label()} accessibilityState={{ selected: rtl() }}>
         <View style={{ width: 34, height: 34, alignItems: "center", justifyContent: "center" }}>
           <LucideIcon name="pilcrow" size={18} tint={rtl() ? colors.accent : colors.text} />
         </View>
@@ -178,7 +178,6 @@ export function ThemeToggle(props: { bar?: boolean }) {
           play("toggle", { rate: isDark() ? 1 : 0.9 });
           setAppearance(isDark() ? "light" : "dark");
         }}
-        scale={0.92}
         accessibilityLabel={isDark() ? "Light appearance" : "Dark appearance"}
       >
         <View style={{ width: 34, height: 34, alignItems: "center", justifyContent: "center" }}>
@@ -215,7 +214,7 @@ export function SoundToggle(props: { bar?: boolean }) {
   };
   if (props.bar) {
     return (
-      <Press onPress={flip} scale={0.92} accessibilityLabel={label()}>
+      <Press onPress={flip} accessibilityLabel={label()}>
         <View style={{ width: 34, height: 34, alignItems: "center", justifyContent: "center" }}>
           <Icon name={soundsOn() ? "volume-high" : "volume-off"} size={18} tint={colors.text} />
         </View>

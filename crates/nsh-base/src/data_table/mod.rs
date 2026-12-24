@@ -512,7 +512,8 @@ pub struct DataTableProps {
     #[prop(default = true)]
     pub select_on_modifier_press: Prop<bool>,
     /// What is selected, when the app sets it (a user's selection is
-    /// reported by `onSelectionChange` either way). A selection of a kind
+    /// reported by `onSelectionChange` either way). Going from a selection
+    /// to `null` clears the table's. A selection of a kind
     /// that does not select (a column when `columnSelectable` is false, ...)
     /// is cleared.
     pub selection: Prop<Option<DataTableSelection>>,

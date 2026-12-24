@@ -4473,6 +4473,172 @@ fn released_provider_first<P: Component>() {
     assert_eq!(ORPHAN_READS.with(|r| r.take()), Vec::<String>::new());
 }
 
+/// Its children are in a component of its view's ([`ChildrenPlacer`]).
+#[component]
+fn NestedPlacer(props: WithChildren) -> impl IntoElement {
+    view().child(view().child(children_placer().child(props.children)))
+}
+
+/// [`NestedPlacer`], but the component its children are in goes and comes
+/// back at each press.
+#[component]
+fn FoldingPlacer(props: WithChildren) -> impl IntoElement {
+    let folded = signal(false);
+    view()
+        .on_press(move |_: &()| folded.update(|f| *f = !*f))
+        .child(when(
+            move || !folded.get(),
+            move || children_placer().child(props.children),
+        ))
+}
+
+/// [`FoldingPlacer`] providing an accent to its children, which it keeps
+/// while they are folded.
+#[component]
+fn FoldingTheming(props: WithChildren) -> impl IntoElement {
+    let folded = signal(false);
+    provide_context(signal(Accent(0)));
+    view()
+        .on_press(move |_: &()| folded.update(|f| *f = !*f))
+        .child(when(
+            move || !folded.get(),
+            move || children_placer().child(props.children),
+        ))
+}
+
+/// Its view's root is the component its children are in, twice.
+#[component]
+fn RootedPlacer(props: WithChildren) -> impl IntoElement {
+    rooted_once().child(props.children)
+}
+
+#[component]
+fn RootedOnce(props: WithChildren) -> impl IntoElement {
+    children_placer().child(props.children)
+}
+
+/// `<P><view><Swatch/></view></P>` as nodes 2, 4 and 6, shown.
+fn placed_swatch<P: Component>() -> Core<FakeEngine> {
+    let mut c = core();
+    let mut registry = Registry::new();
+    registry.register::<P>().register::<AccentSwatch>();
+    c.set_components(registry);
+    let mut ops = component_at::<P>(2);
+    ops.push(Op::Create {
+        id: 4,
+        tag: Tag::View,
+    });
+    ops.extend(component_at::<AccentSwatch>(6));
+    ops.extend([insert(4, 6), insert(2, 4), insert(ROOT_ID, 2)]);
+    apply(&mut c, ops);
+    assert_eq!(texts(&c.commit().unwrap()), ["accent 0 clicks 0"]);
+    c
+}
+
+fn component_at<C: Component>(id: NodeId) -> Vec<Op> {
+    vec![
+        Op::Create { id, tag: Tag::View },
+        Op::SetProp {
+            id,
+            prop: Prop::Component(std::any::type_name::<C>().into()),
+        },
+    ]
+}
+
+fn insert(parent: NodeId, child: NodeId) -> Op {
+    Op::Insert {
+        parent,
+        child,
+        before: None,
+    }
+}
+
+/// Swatch 6 takes a press and shows it.
+fn swatch_answers(c: &mut Core<FakeEngine>, clicks: u32, what: &str) {
+    assert!(
+        c.component_event(6, EventKind::Press, &EventPayload::None),
+        "{what}"
+    );
+    assert_eq!(
+        texts(&c.commit().unwrap()),
+        [format!("accent 0 clicks {clicks}")],
+        "{what}"
+    );
+}
+
+/// JS makes a component again around content it keeps
+/// (`{bar(height(), content)}` when the height changes): the components in
+/// the content, moved into the new one, go on when the old one is released
+/// (#7518). They read nothing of it.
+#[test]
+fn components_js_moves_to_another_component_outlive_the_first() {
+    fn moved<P: Component>() {
+        let what = std::any::type_name::<P>();
+        let mut c = placed_swatch::<P>();
+        let mut ops = component_at::<P>(8);
+        ops.extend([
+            insert(8, 4),
+            insert(ROOT_ID, 8),
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 2,
+            },
+            Op::Release { id: 2 },
+        ]);
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        swatch_answers(&mut c, 1, what);
+    }
+    moved::<ChildrenPlacer>();
+    moved::<NestedPlacer>();
+    moved::<RootedPlacer>();
+}
+
+/// [`components_js_moves_to_another_component_outlive_the_first`] where the
+/// first is long gone when JS places the content again.
+#[test]
+fn components_js_places_again_after_theirs_went_go_on() {
+    fn again<P: Component>() {
+        let what = std::any::type_name::<P>();
+        let mut c = placed_swatch::<P>();
+        apply(
+            &mut c,
+            vec![
+                Op::Remove {
+                    parent: ROOT_ID,
+                    child: 2,
+                },
+                Op::Release { id: 2 },
+            ],
+        );
+        c.commit().unwrap();
+        let mut ops = component_at::<P>(8);
+        ops.extend([insert(8, 4), insert(ROOT_ID, 8)]);
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        swatch_answers(&mut c, 1, what);
+    }
+    again::<ChildrenPlacer>();
+    again::<NestedPlacer>();
+    again::<RootedPlacer>();
+}
+
+/// A view that takes away the component its children are in and makes it
+/// again shows the same children, which go on.
+#[test]
+fn components_js_placed_go_on_in_a_component_made_again() {
+    fn folded<P: Component>() {
+        let mut c = placed_swatch::<P>();
+        for _ in 0..2 {
+            assert!(c.component_event(2, EventKind::Press, &EventPayload::None));
+            c.commit().unwrap();
+        }
+        swatch_answers(&mut c, 1, std::any::type_name::<P>());
+    }
+    folded::<FoldingPlacer>();
+    folded::<FoldingTheming>();
+}
+
 /// A sheet that follows drags natively and springs back when let go.
 #[component]
 fn Sheet(_props: FormProps) -> impl IntoElement {
@@ -8137,15 +8303,15 @@ fn UnavailableWeb() -> impl IntoElement {
     )
 }
 
-/// What [`UnavailableWeb`] shows once the core's events reached it,
+/// What `root` ([`UnavailableWeb`]) shows once the core's events reached it,
 /// on a platform that does (`platform`) or does not show web views.
-fn unavailable_web_with(platform: bool) -> Vec<String> {
+fn unavailable_web_with(root: &crate::element::Root, platform: bool) -> Vec<String> {
     let mut c = core();
     c.set_environment(crate::element::Environment {
         web_views: platform,
         ..Default::default()
     });
-    c.mount_root(&crate::element::Root::new::<UnavailableWeb>(|| ()));
+    c.mount_root(root);
     let mut shown = texts(&c.commit().unwrap());
     let mut events = Vec::new();
     c.take_events(&mut events);
@@ -8162,12 +8328,45 @@ fn unavailable_web_with(platform: bool) -> Vec<String> {
 
 #[test]
 fn a_web_view_where_the_platform_shows_none_fails_at_once() {
-    let shown = unavailable_web_with(false);
-    assert!(
-        shown.last().unwrap().starts_with("unavailable: "),
-        "{shown:?}"
-    );
-    assert_eq!(unavailable_web_with(true), ["waiting"]);
+    for root in [
+        crate::element::Root::new::<UnavailableWeb>(|| ()),
+        crate::element::Root::new::<UnavailableRootWeb>(|| ()),
+    ] {
+        let shown = unavailable_web_with(&root, false);
+        assert!(
+            shown.last().unwrap().starts_with("unavailable: "),
+            "{shown:?}"
+        );
+        assert_eq!(unavailable_web_with(&root, true), ["waiting"]);
+    }
+}
+
+thread_local! {
+    /// What [`UnavailableRootWeb`] shows.
+    static ROOT_WEB: Cell<Option<crate::element::Signal<String>>> = const { Cell::new(None) };
+}
+
+/// A web view as a component's root.
+#[component]
+fn RootWeb() -> impl IntoElement {
+    let heard = ROOT_WEB.get().unwrap();
+    web_view("https://example.com/")
+        .on_unavailable(move |message: &str| heard.set(format!("unavailable: {message}")))
+}
+
+/// [`RootWeb`] as the root of another component.
+#[component]
+fn NestedRootWeb() -> impl IntoElement {
+    root_web()
+}
+
+#[component]
+fn UnavailableRootWeb() -> impl IntoElement {
+    let heard = signal(String::from("waiting"));
+    ROOT_WEB.set(Some(heard));
+    view()
+        .child(text(move || heard.get()))
+        .child(nested_root_web())
 }
 
 /// A web view that says when its page's process ended.
@@ -8316,6 +8515,168 @@ fn a_shader_and_an_effect_report_their_first_frame_once_per_source() {
         assert_eq!(c.shader_first_frame(id, revision), None, "once per source");
     }
     assert_eq!(texts(&c.commit().unwrap()), ["ready 11"]);
+}
+
+thread_local! {
+    /// What the [`RootShader`]s made next draw as, and the value of the last
+    /// one made.
+    static ROOT_SHADER: Cell<fn() -> crate::element::ShaderView> = const { Cell::new(shader) };
+    static ROOT_VALUE: Cell<Option<crate::element::Signal<u64>>> = const { Cell::new(None) };
+}
+
+/// A component whose root is a shader element.
+#[component]
+fn RootShader() -> impl IntoElement {
+    let value = signal(0u64);
+    ROOT_VALUE.set(Some(value));
+    let program = crate::shader::Shader::compile(
+        "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, nsh.progress, 1.); }",
+    )
+    .unwrap();
+    ROOT_SHADER.get()()
+        .source(program)
+        .value(move || crate::shader::TransitionKey::Number(value.get()))
+}
+
+/// [`RootShader`] in a view, and as the root of another component.
+#[component]
+fn RootShaderInView() -> impl IntoElement {
+    view().child(root_shader())
+}
+
+#[component]
+fn RootShaderAsRoot() -> impl IntoElement {
+    root_shader()
+}
+
+/// Every shader element, and the role its layer has.
+fn shader_elements() -> [(
+    fn() -> crate::element::ShaderView,
+    crate::shader::ShaderRole,
+); 5] {
+    use crate::shader::ShaderRole as R;
+    [
+        (shader, R::Fill),
+        (shader_effect, R::Effect),
+        (shader_transition, R::Transition),
+        (screen_effect, R::Screen),
+        (screen_transition, R::ScreenTransition),
+    ]
+}
+
+/// The layers `batch` mounts.
+fn layers(batch: &MountBatch) -> Vec<(NodeId, crate::shader::ShaderRole)> {
+    batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Shader {
+                id,
+                layer: Some(layer),
+            } => Some((*id, layer.role)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_components_root_draws_as_any_shader_element() {
+    use crate::shader::ShaderRole as R;
+    let roots = [
+        crate::element::Root::new::<RootShader>(|| ()),
+        crate::element::Root::new::<RootShaderInView>(|| ()),
+        crate::element::Root::new::<RootShaderAsRoot>(|| ()),
+    ];
+    for (element, role) in shader_elements() {
+        for (at, root) in roots.iter().enumerate() {
+            ROOT_SHADER.set(element);
+            let mut c = core();
+            c.mount_root(root);
+            let batch = c.commit().unwrap();
+            let shown = layers(&batch);
+            let [(id, shown)] = shown[..] else {
+                panic!("{role:?} in root {at}: {shown:?}");
+            };
+            assert_eq!(shown, role, "root {at}");
+            // Only a transition runs when its value changes.
+            let value = ROOT_VALUE.get().unwrap();
+            {
+                let _entered = c.components.runtime.enter();
+                value.set(1);
+            }
+            let runs = c.commit().is_some_and(|batch| {
+                batch.items.iter().any(
+                    |item| matches!(item, MountItem::ShaderTransition { id: at, .. } if *at == id),
+                )
+            });
+            assert_eq!(
+                runs,
+                matches!(role, R::Transition | R::ScreenTransition),
+                "{role:?} in root {at}"
+            );
+        }
+    }
+}
+
+/// JS makes the host, and gives it a style: in the batch the component is
+/// made in, or in one sent before, where the host stays a view with the
+/// shader inside it.
+#[test]
+fn a_shader_root_draws_on_a_host_js_makes() {
+    for (element, role) in shader_elements() {
+        for sent in [false, true] {
+            ROOT_SHADER.set(element);
+            let mut c = core();
+            let mut registry = crate::element::Registry::new();
+            registry.register::<RootShader>();
+            c.set_components(registry);
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id: 2,
+                        tag: Tag::View,
+                    },
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                ],
+            );
+            if sent {
+                c.commit().unwrap();
+            }
+            apply(
+                &mut c,
+                vec![
+                    Op::SetProp {
+                        id: 2,
+                        prop: Prop::Component(std::any::type_name::<RootShader>().into()),
+                    },
+                    style_op(
+                        2,
+                        &[
+                            ("width", StyleValue::Number(40.0)),
+                            ("height", StyleValue::Number(30.0)),
+                        ],
+                    ),
+                ],
+            );
+            let batch = c.commit().unwrap();
+            let shown = layers(&batch);
+            let [(id, shown)] = shown[..] else {
+                panic!("{role:?}, sent {sent}: {shown:?}");
+            };
+            assert_eq!(shown, role);
+            assert_eq!(id != 2, sent, "{role:?}");
+            assert_eq!(
+                frame_of(&batch, 2).unwrap().size,
+                size_pt(40.0, 30.0),
+                "{role:?}, sent {sent}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -9174,4 +9535,19 @@ fn a_span_takes_its_hover_and_press_styles_where_the_pointer_is() {
     c.component_event(this.node, EventKind::MouseLeave, &mouse);
     let t = paragraph(&mut c).expect("the pointer left");
     assert!(!style_at(&t, 17).decoration.underline);
+}
+
+/// The ids never wrap onto the root's and live nodes' (#7460).
+#[test]
+fn running_out_of_node_ids_panics_and_hands_out_no_more() {
+    let mut c = core();
+    c.components.next_id = u32::MAX - 2;
+    assert_eq!(c.components.alloc(), u32::MAX - 2);
+    assert_eq!(c.components.alloc(), u32::MAX);
+    for _ in 0..2 {
+        let stopped =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.components.alloc()));
+        let message = crate::element::component::panic_message(stopped.expect_err("no id is left"));
+        assert!(message.contains("NSH node ids ran out"), "{message}");
+    }
 }

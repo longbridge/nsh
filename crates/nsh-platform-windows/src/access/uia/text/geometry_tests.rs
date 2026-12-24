@@ -456,3 +456,413 @@ fn editor_document_never_uses_the_keyboard_sinks_geometry() {
         );
     }
 }
+
+fn span_of(field: &Field, text: &str, needle: &str) -> ITextRangeProvider {
+    let start = text.find(needle).expect("needle in text");
+    let u16_start = text[..start].encode_utf16().count() as u32;
+    let u16_len = needle.encode_utf16().count() as u32;
+    field.span(u16_start, u16_start + u16_len)
+}
+
+fn selection_ranges(field: &Field) -> Vec<ITextRangeProvider> {
+    // SAFETY: the provider returns an owned VT_UNKNOWN array of text ranges.
+    unsafe {
+        let array = field.provider.GetSelection().unwrap();
+        let mut result = Vec::new();
+        for i in 0..=SafeArrayGetUBound(array, 1).unwrap() {
+            let mut item: Option<ITextRangeProvider> = None;
+            SafeArrayGetElement(array, &i, (&raw mut item).cast()).unwrap();
+            result.push(item.unwrap());
+        }
+        SafeArrayDestroy(array).unwrap();
+        result
+    }
+}
+
+fn scroll_range(span: &ITextRangeProvider, align_to_top: bool) {
+    // SAFETY: the range belongs to a live mounted input on this thread.
+    unsafe { span.ScrollIntoView(align_to_top).unwrap() };
+}
+
+#[test]
+fn scroll_into_view_aligns_offscreen_multiline_ranges_to_top_and_bottom() {
+    let text = "first\nsecond\nthird\nfourth\nfifth\nlast";
+    let field = Field::new(text, 180., 40., true);
+    let first = span_of(&field, text, "first");
+    let second = span_of(&field, text, "second");
+    let fourth = span_of(&field, text, "fourth");
+    let last = span_of(&field, text, "last");
+
+    let initial_first = rectangles(&first);
+    assert_eq!(initial_first.len(), 1, "{initial_first:?}");
+    let full_h = initial_first[0][3];
+    let initial_second = rectangles(&second);
+    assert_eq!(initial_second.len(), 1, "{initial_second:?}");
+    assert!(
+        initial_second[0][3] < full_h,
+        "expected second row clipped initially: {initial_second:?} vs {full_h}"
+    );
+    assert!(rectangles(&fourth).is_empty());
+
+    // Off-screen line aligned to top.
+    scroll_range(&fourth, true);
+    let shown = field.visible().concat();
+    assert!(
+        shown.starts_with("fourth")
+            && !shown.contains("first")
+            && !shown.contains("second")
+            && !shown.contains("third"),
+        "{shown:?}"
+    );
+    let rows = rectangles(&fourth);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] - 30.).abs() <= 1., "{rows:?}");
+    assert!((rows[0][3] - full_h).abs() <= 1., "{rows:?} vs {full_h}");
+    assert!(rectangles(&first).is_empty());
+
+    // Same line aligned to bottom.
+    scroll_range(&fourth, false);
+    let shown = field.visible().concat();
+    assert!(
+        shown.contains("fourth") && !shown.contains("fifth") && !shown.contains("last"),
+        "{shown:?}"
+    );
+    let rows = rectangles(&fourth);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] + rows[0][3] - 70.).abs() <= 1., "{rows:?}");
+    assert!((rows[0][3] - full_h).abs() <= 1., "{rows:?} vs {full_h}");
+
+    // Last line aligned to bottom and clamped when asked to align to top.
+    scroll_range(&last, false);
+    let shown = field.visible().concat();
+    assert!(
+        shown.ends_with("last") && !shown.contains("first"),
+        "{shown:?}"
+    );
+    let rows = rectangles(&last);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] + rows[0][3] - 70.).abs() <= 1., "{rows:?}");
+    assert!((rows[0][3] - full_h).abs() <= 1., "{rows:?} vs {full_h}");
+
+    scroll_range(&last, true);
+    let shown = field.visible().concat();
+    assert!(
+        shown.ends_with("last") && !shown.contains("first"),
+        "{shown:?}"
+    );
+    let rows = rectangles(&last);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] + rows[0][3] - 70.).abs() <= 1., "{rows:?}");
+    assert!((rows[0][3] - full_h).abs() <= 1., "{rows:?} vs {full_h}");
+
+    // Scroll back up to first line (clamped at 0).
+    scroll_range(&first, true);
+    let shown = field.visible().concat();
+    assert!(
+        shown.starts_with("first") && !shown.contains("last"),
+        "{shown:?}"
+    );
+    let rows = rectangles(&first);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] - 30.).abs() <= 1., "{rows:?}");
+    assert!((rows[0][3] - full_h).abs() <= 1., "{rows:?} vs {full_h}");
+
+    scroll_range(&first, false);
+    let rows = rectangles(&first);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] - 30.).abs() <= 1., "{rows:?}");
+
+    // Partially clipped bottom line scrolls fully into view flush with bottom.
+    scroll_range(&second, false);
+    let rows = rectangles(&second);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] + rows[0][3] - 70.).abs() <= 1., "{rows:?}");
+    assert!((rows[0][3] - full_h).abs() <= 1., "{rows:?} vs {full_h}");
+
+    // Partially clipped top line scrolls fully into view flush with top.
+    scroll_range(&first, true);
+    let rows = rectangles(&first);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] - 30.).abs() <= 1., "{rows:?}");
+    assert!((rows[0][3] - full_h).abs() <= 1., "{rows:?} vs {full_h}");
+}
+
+#[test]
+fn scroll_into_view_preserves_focus_and_selection() {
+    use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+    let text = "first\nsecond\nthird\nfourth\nfifth\nlast";
+    let field = Field::new(text, 180., 40., true);
+    let fifth = span_of(&field, text, "fifth");
+    let last = span_of(&field, text, "last");
+    let first = span_of(&field, text, "first");
+    let fourth = span_of(&field, text, "fourth");
+
+    let assert_selection = |expected: (u32, u32)| {
+        assert_eq!(
+            text_input::accessible_utf16(&field.view).unwrap().1,
+            expected
+        );
+        let sel = selection_ranges(&field);
+        assert_eq!(sel.len(), 1);
+        // SAFETY: both ranges belong to the same live mounted input.
+        unsafe {
+            assert!(
+                sel[0]
+                    .Compare(&field.span(expected.0, expected.1))
+                    .unwrap()
+                    .as_bool()
+            );
+        }
+    };
+
+    // Unfocused field keeps focus None and its selection unchanged.
+    text_input::set_selection(&field.view, 1, 4);
+    assert!(text_input::focused(&field.surface).is_none());
+    scroll_range(&fifth, true);
+    assert!(text_input::focused(&field.surface).is_none());
+    assert_selection((1, 4));
+    scroll_range(&fifth, false);
+    assert!(text_input::focused(&field.surface).is_none());
+    assert_selection((1, 4));
+
+    // Another focused input keeps focus while this field scrolls.
+    let other_id = 3;
+    for item in [
+        MountItem::Create {
+            id: other_id,
+            kind: ViewKind::Input,
+        },
+        MountItem::Insert {
+            parent: ROOT_ID,
+            child: other_id,
+            before: None,
+        },
+    ] {
+        field
+            .surface
+            .mounter
+            .borrow_mut()
+            .apply(&field.surface, &item);
+    }
+    let other = field.surface.view(other_id).unwrap();
+    text_input::value(&other, "other", 0);
+    text_input::focus(&other);
+    assert_eq!(text_input::focused(&field.surface).as_ref(), Some(&other));
+    scroll_range(&last, false);
+    scroll_range(&first, true);
+    assert_eq!(text_input::focused(&field.surface).as_ref(), Some(&other));
+    assert_selection((1, 4));
+
+    // Focusing this field itself preserves both focus and selection.
+    text_input::focus(&field.view);
+    text_input::set_selection(&field.view, 2, 5);
+    assert_eq!(
+        text_input::focused(&field.surface).as_ref(),
+        Some(&field.view)
+    );
+    scroll_range(&last, false);
+    assert_eq!(
+        text_input::focused(&field.surface).as_ref(),
+        Some(&field.view)
+    );
+    assert_selection((2, 5));
+    scroll_range(&fourth, true);
+    assert_eq!(
+        text_input::focused(&field.surface).as_ref(),
+        Some(&field.view)
+    );
+    assert_selection((2, 5));
+}
+
+#[test]
+fn scroll_into_view_handles_multiline_spans_wrapped_lines_and_carets() {
+    let text = "first\nsecond\nthird\nfourth\nfifth\nlast";
+    let field = Field::new(text, 180., 40., true);
+    let third = span_of(&field, text, "third");
+    let fifth = span_of(&field, text, "fifth");
+    let multi = span_of(&field, text, "third\nfourth\nfifth");
+
+    // Multi-line span aligns its start row to top and end row to bottom.
+    scroll_range(&multi, true);
+    let rows = rectangles(&third);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] - 30.).abs() <= 1., "{rows:?}");
+
+    scroll_range(&multi, false);
+    let rows = rectangles(&fifth);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] + rows[0][3] - 70.).abs() <= 1., "{rows:?}");
+
+    // Expanded line ending after its trailing break aligns that line, not the next.
+    let fourth = span_of(&field, text, "fourth");
+    // SAFETY: range belongs to this thread's live mounted input.
+    let expanded = unsafe { fourth.Clone().unwrap() };
+    unsafe { expanded.ExpandToEnclosingUnit(TextUnit_Line).unwrap() };
+    let expanded_text = unsafe { expanded.GetText(-1).unwrap().to_string() };
+    assert!(
+        expanded_text.ends_with('\r') || expanded_text.ends_with('\n'),
+        "{expanded_text:?}"
+    );
+    scroll_range(&expanded, false);
+    let rows = rectangles(&fourth);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] + rows[0][3] - 70.).abs() <= 1., "{rows:?}");
+    assert!(
+        !field.visible().concat().contains("fifth"),
+        "{:?}",
+        field.visible()
+    );
+
+    // Degenerate caret range at start of "fourth".
+    let fourth_start = text.find("fourth").unwrap() as u32;
+    let caret = field.span(fourth_start, fourth_start);
+    scroll_range(&caret, true);
+    let rows = rectangles(&fourth);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] - 30.).abs() <= 1., "{rows:?}");
+
+    scroll_range(&caret, false);
+    let rows = rectangles(&fourth);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] + rows[0][3] - 70.).abs() <= 1., "{rows:?}");
+
+    // Soft-wrapped multiline paragraph without explicit breaks.
+    let wrapped = "alpha bravo charlie delta echo foxtrot golf hotel india juliet";
+    let wrapped_field = Field::new(wrapped, 110., 40., true);
+    let head = span_of(&wrapped_field, wrapped, "alpha");
+    let tail = span_of(&wrapped_field, wrapped, "juliet");
+    assert!(rectangles(&tail).is_empty());
+
+    scroll_range(&tail, false);
+    let rows = rectangles(&tail);
+    assert!(!rows.is_empty(), "{rows:?}");
+    assert!((rows[0][1] + rows[0][3] - 70.).abs() <= 1., "{rows:?}");
+    assert!(
+        wrapped_field.visible().concat().ends_with("juliet"),
+        "{:?}",
+        wrapped_field.visible()
+    );
+
+    scroll_range(&head, true);
+    let rows = rectangles(&head);
+    assert!(!rows.is_empty(), "{rows:?}");
+    assert!((rows[0][1] - 30.).abs() <= 1., "{rows:?}");
+    assert!(
+        wrapped_field.visible().concat().starts_with("alpha"),
+        "{:?}",
+        wrapped_field.visible()
+    );
+}
+
+#[test]
+fn scroll_into_view_handles_single_line_clipped_and_special_fields() {
+    use nsh_core::{MountItem, ViewKind};
+
+    // Single-line horizontal overflow.
+    let text = "0123456789".repeat(20);
+    let single = Field::new(&text, 80., 35., false);
+    text_input::set_selection(&single.view, 10, 15);
+    let tail = single.span(190, 200);
+    let head = single.span(0, 5);
+    assert!(rectangles(&tail).is_empty());
+
+    scroll_range(&tail, false);
+    assert!(!rectangles(&tail).is_empty());
+    assert!(rectangles(&head).is_empty());
+    assert!(
+        single.visible().concat().ends_with("6789"),
+        "{:?}",
+        single.visible()
+    );
+    assert!(
+        !single.visible().concat().starts_with("01234"),
+        "{:?}",
+        single.visible()
+    );
+    assert_eq!(
+        text_input::accessible_utf16(&single.view).unwrap().1,
+        (10, 15)
+    );
+
+    scroll_range(&head, true);
+    assert!(!rectangles(&head).is_empty());
+    assert!(rectangles(&tail).is_empty());
+    assert!(
+        single.visible().concat().starts_with("01234"),
+        "{:?}",
+        single.visible()
+    );
+    assert_eq!(
+        text_input::accessible_utf16(&single.view).unwrap().1,
+        (10, 15)
+    );
+
+    // Ancestor-clipped multiline input aligns to the clipped visible bottom.
+    let lines = "first\nsecond\nthird\nfourth\nfifth\nsixth\nseventh\neighth\nninth\ntenth";
+    let clipped = Field::new(lines, 180., 120., true);
+    let parent = NshView::new(3, ViewKind::View);
+    parent.state_mut().style.overflow_hidden = true;
+    parent.state_mut().frame = rect(0., 0., 220., 70.);
+    parent.insert_before(&clipped.surface.root, None);
+    clipped.view.insert_before(&parent, None);
+    let fourth = span_of(&clipped, lines, "fourth");
+    scroll_range(&fourth, false);
+    assert!(
+        clipped.visible().concat().contains("fourth"),
+        "{:?}",
+        clipped.visible()
+    );
+    let rows = rectangles(&fourth);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!((rows[0][1] + rows[0][3] - 70.).abs() <= 1., "{rows:?}");
+
+    // Empty field, secure field, and editor sink return Ok without changes.
+    let empty = Field::new("", 180., 50., true);
+    scroll_range(&empty.document(), true);
+    scroll_range(&empty.document(), false);
+
+    let secure = Field::new("private", 180., 50., true);
+    text_input::set_selection(&secure.view, 1, 3);
+    text_input::config(
+        &secure.surface,
+        &secure.view,
+        &InputConfig {
+            multiline: true,
+            secure: true,
+            ..Default::default()
+        },
+    );
+    scroll_range(&secure.document(), true);
+    scroll_range(&secure.document(), false);
+    assert_eq!(
+        text_input::accessible_utf16(&secure.view).unwrap().1,
+        (0, 0)
+    );
+
+    let sink = Field::new("keyboard context", 180., 50., true);
+    sink.view.state_mut().props.accessibility.value = Some(nsh_core::AccessibilityValue {
+        text: Some(Arc::from("the editor document")),
+        text_selection: Some((4, 8)),
+        ..Default::default()
+    });
+    scroll_range(&sink.document(), true);
+    scroll_range(&sink.document(), false);
+    assert_eq!(text_input::accessible_utf16(&sink.view).unwrap().1, (4, 8));
+
+    // Removed input returns UIA_E_ELEMENTNOTAVAILABLE.
+    let removed = Field::new("gone", 180., 50., true);
+    let span = removed.document();
+    let id = removed.view.id();
+    removed
+        .surface
+        .mounter
+        .borrow_mut()
+        .apply(&removed.surface, &MountItem::Remove { id });
+    // SAFETY: live COM range whose backing view was removed.
+    let err = unsafe { span.ScrollIntoView(true).unwrap_err() };
+    assert_eq!(
+        err.code(),
+        windows::core::HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+    );
+}

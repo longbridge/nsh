@@ -9,12 +9,12 @@ import { LucideIcon, type LucideIconName } from "./RichEditorUi";
 // Which toggles are pressed is the app's: any number (bold, italic), or
 // exactly one (an alignment, a view). The look and the motion are the
 // gallery's: the toggles' shared look (`toggleLook`: an on fill that fades
-// in, a press that sinks), a thumb that springs between two views, a star
+// in, a press that lightens), a thumb that springs between two views, a star
 // that pops; none of the motion with reduced motion.
 
 const pointer = platform.desktop;
 
-/** The fades and the sink of the view switcher's segments; nothing moves with reduced motion. */
+/** The fades of the view switcher's segments; nothing moves with reduced motion. */
 const transition = (): ViewStyle => ({
   transitionProperty: "background-color, border-color, box-shadow, transform, opacity",
   transitionDuration: reduceMotion() ? 0 : 140,
@@ -261,7 +261,7 @@ export function ToggleDemo() {
         onChange={({ pressed }) => choose(value, pressed)}
         style={{ width: terminal ? undefined : seg, height: terminal ? undefined : seg - 2 * inset, alignItems: "center", justifyContent: "center", borderRadius: 7, ...transition() }}
         hoverStyle={view() === value ? undefined : hovered()}
-        activeStyle={{ transform: [{ scale: 0.9 }] }}
+        activeStyle={{ opacity: 0.7 }}
         focusVisibleStyle={focusRing(1)}
       >
         {glyph(view() === value ? colors.text : colors.muted)}

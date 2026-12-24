@@ -587,6 +587,10 @@ pub(crate) fn key(p: &EventPayload) -> Option<Cow<'_, str>> {
     string(p, "key").map(Cow::Borrowed)
 }
 
+pub(crate) fn text_input(p: &EventPayload) -> Option<Cow<'_, str>> {
+    string(p, "text").map(Cow::Borrowed)
+}
+
 pub(crate) fn action(p: &EventPayload) -> Option<Cow<'_, str>> {
     string(p, "actionName").map(Cow::Borrowed)
 }

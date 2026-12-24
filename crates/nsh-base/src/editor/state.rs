@@ -711,8 +711,16 @@ impl State {
 
     // Search.
 
-    /// Finds the search's matches again: after an edit only on the lines it
-    /// changed when no match can hold a line break (`search::find_all`).
+    fn search_scope_ranges(&self) -> Option<Vec<Range<usize>>> {
+        self.search_scope
+            .as_ref()
+            .map(|scope| scope.iter().map(|m| m.range.clone()).collect())
+    }
+
+    /// Finds the search's matches again: within the selection scope when
+    /// `in_selection` is active (so the limit applies inside it), else over
+    /// the whole buffer (only on changed lines after an edit when no match can
+    /// hold a line break, `search::find_all`).
     pub(crate) fn find(&mut self) {
         self.matches.clear();
         self.search_error = None;
@@ -720,35 +728,44 @@ impl State {
         if search.query.is_empty() {
             return;
         }
-        match search::find_all(&self.buffer, search, &mut self.compiled, MATCH_LIMIT) {
-            Ok(found) => match &self.search_scope {
-                Some(scope) => {
-                    self.matches = search::within(found, scope.iter().map(|m| &m.range));
-                }
-                None => self.matches.extend_from_slice(found),
-            },
+        let scope = self.search_scope_ranges();
+        match search::find_all(
+            &self.buffer,
+            search,
+            &mut self.compiled,
+            scope.as_deref(),
+            MATCH_LIMIT,
+        ) {
+            Ok(found) => self.matches.extend_from_slice(found),
             Err(error) => self.search_error = Some(error),
         }
     }
 
     /// Every match replace all changes: the matches found, or, when the
-    /// limit cut the search off, all of them in the buffer (and the search
-    /// scope) found again without the limit.
+    /// limit cut the search off, all of them in the search scope (or the
+    /// buffer) found again without the limit.
     pub(crate) fn matches_to_replace(&mut self) -> Vec<Range<usize>> {
         let Some(search) = &self.search else {
             return Vec::new();
         };
+        if search.query.is_empty() || self.search_error.is_some() {
+            return Vec::new();
+        }
         if self.compiled.complete() {
             return self.matches.clone();
         }
+        let scope = self.search_scope_ranges();
         let mut compiled = search::Compiled::default();
-        let Ok(found) = search::find_all(&self.buffer, search, &mut compiled, usize::MAX) else {
+        let Ok(found) = search::find_all(
+            &self.buffer,
+            search,
+            &mut compiled,
+            scope.as_deref(),
+            usize::MAX,
+        ) else {
             return Vec::new();
         };
-        match &self.search_scope {
-            Some(scope) => search::within(found, scope.iter().map(|m| &m.range)),
-            None => found.to_vec(),
-        }
+        found.to_vec()
     }
 
     /// The match the primary selection is on. The matches are sorted and
@@ -2555,17 +2572,45 @@ mod tests {
         let mut st = state(&text);
         st.set_search(Some(EditorSearch::new("x".to_owned())));
         assert_eq!(st.matches.len(), MATCH_LIMIT);
+        assert_eq!(st.search_result().count, MATCH_LIMIT as u32);
         assert_eq!(st.matches_to_replace().len(), lines);
 
-        // A search in a selection past the limit finds every match in it.
+        // A search in a selection past the limit counts, highlights, finds,
+        // and replaces every match in that selection.
         let from = (MATCH_LIMIT + 1_000) * 2;
         st.selections = Selections::single(Selection::new(from, text.len()));
         let mut scoped = EditorSearch::new("x".to_owned());
         scoped.in_selection = true;
-        st.set_search(Some(scoped));
+        st.set_search(Some(scoped.clone()));
+        assert_eq!(st.matches.len(), 1_000);
+        assert!(st.matches.iter().all(|r| r.start >= from));
+        assert_eq!(
+            st.search_result(),
+            EditorSearchResult {
+                count: 1_000,
+                current: None,
+                error: None,
+            }
+        );
+        assert!(st.compiled.complete());
+        assert!(st.match_rects(0..lines - 1_000).is_empty());
+        assert_eq!(st.match_rects(lines - 1_000..lines).len(), 1_000);
         let ranges = st.matches_to_replace();
         assert_eq!(ranges.len(), 1_000);
         assert!(ranges.iter().all(|r| r.start >= from));
+
+        // A selection larger than the limit still caps display matches while
+        // replace all covers the whole selection.
+        let wide_from = 1_000 * 2;
+        st.search_scope = None;
+        st.selections = Selections::single(Selection::new(wide_from, text.len()));
+        st.set_search(Some(scoped));
+        assert_eq!(st.matches.len(), MATCH_LIMIT);
+        assert_eq!(st.search_result().count, MATCH_LIMIT as u32);
+        assert!(!st.compiled.complete());
+        let wide_ranges = st.matches_to_replace();
+        assert_eq!(wide_ranges.len(), lines - 1_000);
+        assert!(wide_ranges.iter().all(|r| r.start >= wide_from));
     }
 
     fn pairs(folds: &[FoldRange]) -> Vec<(usize, usize)> {
