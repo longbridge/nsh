@@ -500,16 +500,23 @@ impl<'a> DrawCx<'a> {
         let t = m.to_3x2();
         // An embedded surface lays out at the scaled size, so the
         // transform's scale is in its texture, not in the visual: only
-        // the translation remains. Positive axis-aligned affine only —
-        // flips and 3D diagonals take the generic path below, where the
-        // matrix carries them as it does a web view's page.
+        // the translation remains (the scaled bounds' corner, as on
+        // `main` where the child window takes the scaled bounds).
+        // Axis-aligned affine only (any sign: a flip's bounds are its
+        // AABB); rotations and 3D transforms take the generic path
+        // below, where the matrix carries them as it does a web view's
+        // page and the child window rect is only an approximation.
         let scaled = keeps_child_window
             && m.is_affine()
             && t.M12 == 0.0
             && t.M21 == 0.0
-            && t.M11 > 0.0
-            && t.M22 > 0.0;
-        let (fx, fy) = if scaled { (t.M11, t.M22) } else { (1.0, 1.0) };
+            && t.M11 != 0.0
+            && t.M22 != 0.0;
+        let (fx, fy) = if scaled {
+            (t.M11.abs(), t.M22.abs())
+        } else {
+            (1.0, 1.0)
+        };
         // The page's pixels are the view's points times the scale: the
         // linear part stays, the translation is in pixels.
         let mut matrix = Matrix3x2 {
@@ -524,8 +531,23 @@ impl<'a> DrawCx<'a> {
             matrix.M32 = matrix.M32.round();
         }
         if scaled {
-            matrix.M11 = 1.0;
-            matrix.M22 = 1.0;
+            // The scaled bounds' corner (a flip's AABB minimum).
+            let scaled_size = (
+                (size.0 * fx * s).round() as i32,
+                (size.1 * fy * s).round() as i32,
+            );
+            let bounds = crate::compose::map_bounds(
+                &matrix,
+                &rect_f(0.0, 0.0, scaled_size.0 as f32, scaled_size.1 as f32),
+            );
+            matrix = Matrix3x2 {
+                M11: 1.0,
+                M12: 0.0,
+                M21: 0.0,
+                M22: 1.0,
+                M31: bounds.left.round(),
+                M32: bounds.top.round(),
+            };
         }
         let c = self.clip_bounds();
         let clip = D2D_RECT_F {
@@ -1884,17 +1906,19 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
 }
 
 /// The window rectangle of a composed item that keeps a child window:
-/// its placement's translation and pixel size. The child's surface lays
-/// out at this size; for an axis-aligned transform its visual only
+/// its placement's axis-aligned bounds. The child's surface lays out
+/// at this size; for an axis-aligned transform its visual only
 /// translates, so the transform is applied once, by the layout.
 fn windowed_rect(at: &Placement) -> RECT {
-    let left = at.matrix.M31.round() as i32;
-    let top = at.matrix.M32.round() as i32;
+    let bounds = crate::compose::map_bounds(
+        &at.matrix,
+        &rect_f(0.0, 0.0, at.size.0 as f32, at.size.1 as f32),
+    );
     RECT {
-        left,
-        top,
-        right: left + at.size.0,
-        bottom: top + at.size.1,
+        left: bounds.left.floor() as i32,
+        top: bounds.top.floor() as i32,
+        right: bounds.right.ceil() as i32,
+        bottom: bounds.bottom.ceil() as i32,
     }
 }
 

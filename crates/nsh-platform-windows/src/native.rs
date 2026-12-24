@@ -772,9 +772,10 @@ pub(crate) fn style_changed(surface: &Surface, view: &NshView) {
     let _ = (surface, view);
 }
 
-/// Whether any hosted item of `surface` needs its composition (a web
-/// view or a composed component): leaving an embedding restores a
-/// composition only then, or when the surface had one before.
+/// Whether a hosted item in `surface`'s root window needs its
+/// composition (a web view or a composed component): leaving an
+/// embedding restores a composition only then, or when the surface
+/// had one before.
 pub(crate) fn has_composed_hosts(surface: &Surface) -> bool {
     surface.native.hosts.borrow().values().any(|host| {
         if !host.item().composed() {
@@ -1344,10 +1345,22 @@ impl ComponentItem {
                 // Another view holds the child: not this owner's failure
                 // to retry boundedly or fall back from — it nests here
                 // whenever that view lets go, staying hidden until then.
-                Err(err) if err.code() == windows::Win32::Foundation::E_INVALIDARG => {
+                Err(crate::surface::EmbedRefusal::HeldByOther) => {
+                    if self.embed_retries.get() < EMBED_RETRIES {
+                        self.embed_retries.set(self.embed_retries.get() + 1);
+                        view.changed();
+                    }
                     return false;
                 }
-                Err(_) => None,
+                Err(crate::surface::EmbedRefusal::Cycle) => {
+                    log::warn!("native: an embedded AppView would nest in a cycle");
+                    self.mark_fallback_owner(owner);
+                    view.changed();
+                    return false;
+                }
+                Err(
+                    crate::surface::EmbedRefusal::Busy | crate::surface::EmbedRefusal::Failed(_),
+                ) => None,
             }
         } else {
             match self.with_component(|component| component.visual(composition.device())) {
@@ -1417,22 +1430,22 @@ impl ComponentItem {
         child: &Rc<Surface>,
         surface: &Rc<Surface>,
         composition: &Rc<Composition>,
-    ) -> Result<Rc<crate::compose::Portal>, windows::core::Error> {
+    ) -> Result<Rc<crate::compose::Portal>, crate::surface::EmbedRefusal> {
         let portal = Rc::new(
             crate::compose::Portal::new(composition.clone()).map_err(|err| {
                 log::warn!("native: no portal for an embedded AppView: {err}");
-                err
+                crate::surface::EmbedRefusal::Failed(err)
             })?,
         );
-        child
-            .embed_under(surface, self.id, composition, &portal)
-            .map_err(|err| {
-                if err.code() != windows::Win32::Foundation::E_INVALIDARG {
-                    log::warn!("native: an embedded AppView cannot nest in this window: {err}");
+        match child.embed_under(surface, self.id, composition, &portal) {
+            Ok(()) => Ok(portal),
+            Err(err) => {
+                if let crate::surface::EmbedRefusal::Failed(inner) = &err {
+                    log::warn!("native: an embedded AppView cannot nest in this window: {inner}");
                 }
-                err
-            })?;
-        Ok(portal)
+                Err(err)
+            }
+        }
     }
 
     fn notify_placement(&self) {
@@ -1676,10 +1689,9 @@ impl Hosted for ComponentItem {
         // under another view is never stolen by this placement. An
         // owner that fell back after bounded retries instead places the
         // window plainly (its child is nested nowhere then).
-        let pending_embed =
-            self.embedded.borrow().as_ref().is_some_and(|child| {
-                !self.nested_here(child, &surface) && !self.is_fallback(owner)
-            });
+        let pending_embed = self.embedded.borrow().as_ref().is_some_and(|child| {
+            !self.nested_here(child, &surface) && (!self.is_fallback(owner) || child.is_embedded())
+        });
         if pending_embed {
             if self.placement.apply(&surface, owner, None, hwnd, None) {
                 self.notify_placement();

@@ -568,11 +568,22 @@ pub(crate) struct Surface {
     pub(crate) input_root: RefCell<Option<NshView>>,
 }
 
-/// A surface mid-frame cannot be transplanted yet (ERROR_BUSY, 170).
-fn busy_error() -> windows::core::Error {
-    windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
-        windows::Win32::Foundation::ERROR_BUSY.0,
-    ))
+/// Why a surface could not be nested (see [`Surface::embed_under`]).
+pub(crate) enum EmbedRefusal {
+    /// A frame owns the surface: retry at the next frame.
+    Busy,
+    /// Another view holds the surface: nest when it lets go.
+    HeldByOther,
+    /// The host chain cycles back to this surface: never.
+    Cycle,
+    /// The composition could not be made.
+    Failed(windows::core::Error),
+}
+
+impl From<windows::core::Error> for EmbedRefusal {
+    fn from(err: windows::core::Error) -> Self {
+        EmbedRefusal::Failed(err)
+    }
 }
 
 impl Surface {
@@ -1918,7 +1929,7 @@ impl Surface {
         view: NodeId,
         host: &Rc<crate::compose::Composition>,
         portal: &crate::compose::Portal,
-    ) -> windows::core::Result<()> {
+    ) -> Result<(), EmbedRefusal> {
         // One host view per embedded surface, rechecked here: two views
         // mounting the same child in one batch both pass registration.
         if let Some((current, current_view)) = self.embedded_in()
@@ -1927,23 +1938,19 @@ impl Surface {
                     .upgrade()
                     .is_some_and(|h| Rc::ptr_eq(&h, host_surface)))
         {
-            return Err(windows::core::Error::from_hresult(
-                windows::Win32::Foundation::E_INVALIDARG,
-            ));
+            return Err(EmbedRefusal::HeldByOther);
         }
         // One host chain per surface: nesting under a surface that is
         // itself nested in this one would cycle the release recursion.
         let mut chain = Some(host_surface.clone());
         while let Some(current) = chain {
             if current.key() == self.key() {
-                return Err(windows::core::Error::from_hresult(
-                    windows::Win32::Foundation::E_INVALIDARG,
-                ));
+                return Err(EmbedRefusal::Cycle);
             }
             chain = current.embedded_in().and_then(|(h, _)| h.upgrade());
         }
         if self.painting.get() {
-            return Err(busy_error());
+            return Err(EmbedRefusal::Busy);
         }
         let nested = crate::compose::Composition::new_nested(host, portal.target())?;
         let had = self.composition().is_some();
@@ -1953,7 +1960,7 @@ impl Surface {
             had.then(|| nested.clone()),
         ) {
             nested.detach();
-            return Err(busy_error());
+            return Err(EmbedRefusal::Busy);
         }
         self.had_composition.set(had);
         crate::native::composition_rebound(self, &nested);
@@ -2059,6 +2066,11 @@ impl Surface {
             host.nested
                 .borrow_mut()
                 .retain(|weak| weak.upgrade().is_none_or(|s| s.key() != self.key()));
+            // A view waiting to take this surface over (same batch, other
+            // surface) nests at its next frame: ask its host to draw one.
+            if !Rc::ptr_eq(&host, self) {
+                host.invalidate_main();
+            }
         }
         if let Some((host, _)) = &embedded
             && let Some(host) = host.upgrade()
