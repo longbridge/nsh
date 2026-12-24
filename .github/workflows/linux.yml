@@ -152,23 +152,14 @@ jobs:
       - name: Check without optional features
         run: cargo clippy -p nsh-linux-app --no-default-features --features js -- -D warnings
 
-      # Each optional feature alone, so that none leans on another. Checking
-      # one is a chain of crates that keeps one core busy: one per core.
+      # Each optional feature alone, so that none leans on another. One after
+      # another: Cargos that build the same crates at once can wait for each
+      # other's locks forever when the cache does not hold the dependencies.
       - name: Check each optional feature alone
         run: |
-          check() {
-            log="$RUNNER_TEMP/feature-$1.txt"
-            if cargo clippy -p nsh-linux-app --no-default-features --features "$1" -- -D warnings > "$log" 2>&1; then
-              echo "$1: ok"
-            else
-              echo "::error::nsh-linux-app fails with the feature $1 alone"
-              cat "$log"
-              return 1
-            fi
-          }
-          export -f check
-          printf '%s\n' shader editor rich-editor plot highlight math zlib crypto websocket updater svg net sound |
-            CARGO_BUILD_JOBS=2 xargs -P "$(nproc)" -I {} bash -c 'check {}'
+          for feature in shader editor rich-editor plot highlight math zlib crypto websocket updater svg net sound; do
+            cargo clippy -p nsh-linux-app --no-default-features --features "$feature" -- -D warnings
+          done
 
       - name: Test without optional features
         run: xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features js --lib without_the_feature
