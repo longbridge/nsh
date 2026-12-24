@@ -39,6 +39,10 @@ use crate::{
 /// cleared when full.
 const STYLE_CACHE: usize = 4096;
 
+/// The fewest nodes a page has for its release to wait for the next commit
+/// ([`Core::release_or_part`]): under it, a commit of its own costs more.
+const MIN_PARTED: usize = 64;
+
 /// Rounds of polls and updates per run of the tasks, at most.
 const MAX_TASK_ROUNDS: u32 = 64;
 
@@ -1562,6 +1566,12 @@ pub(super) struct Components {
     /// itself): slot nodes as JS's are, their props going to the fill's one
     /// element ([`Core::reconcile_wrapper`]).
     pub(super) fill_holders: FxHashSet<NodeId>,
+    /// Pages out of the tree, to release in the next commit
+    /// ([`Core::release_or_part`]).
+    pub(super) parted: Vec<Expanded>,
+    /// The engine commits again right after a commit that left some
+    /// ([`Core::set_page_parting`]).
+    pub(super) parts_pages: bool,
     styles: FxHashMap<StyleRefinement, std::rc::Rc<ClassList>>,
     /// The styles a component on another's host gets from each above it,
     /// merged (by the lists', which the entry keeps).
@@ -1844,6 +1854,8 @@ impl Default for Components {
             slot_placement_generation: 0,
             adopted: FxHashMap::default(),
             fill_holders: FxHashSet::default(),
+            parted: Vec::new(),
+            parts_pages: false,
             styles: FxHashMap::default(),
             merges: FxHashMap::default(),
             filling: None,
@@ -5895,7 +5907,7 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             self.unplace_children(&o, inst);
-            self.release_expanded(o);
+            self.release_or_part(o);
         }
         (out, placeholder)
     }
@@ -7893,6 +7905,81 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Release { id });
         if let Some(holder) = holder {
             self.retarget_slot(holder, None);
+        }
+    }
+
+    /// [`Self::release_expanded`] for what a view no longer has. A large
+    /// plain page (the one a tab switch leaves) only leaves the tree now and
+    /// is released by the next commit, which the engine runs once this one
+    /// is on its way to the screen: freeing a thousand nodes is work the new
+    /// page need not wait for.
+    fn release_or_part(&mut self, e: Expanded) {
+        let mut nodes = 0;
+        if !self.components.parts_pages
+            || e.part != Part::Node
+            // A shared element's move and an animated removal read how a
+            // view goes (deleted, with what it holds).
+            || self.has_shared_ends()
+            || !self.shared.views.is_empty()
+            || self.layout_animation.is_some()
+            || !self.parts_with(&e, &mut nodes)
+            || nodes < MIN_PARTED
+        {
+            return self.release_expanded(e);
+        }
+        let Ok(key) = self.key(e.id) else {
+            return self.release_expanded(e);
+        };
+        // The focus in the page is dropped with its view: a blur of a view
+        // out of the window goes round the app first, the release with it.
+        if self.focus.is_some_and(|(k, _)| self.is_within(k, key)) {
+            return self.release_expanded(e);
+        }
+        if self.nodes[key as usize].parent != NO_KEY {
+            self.unlink(key, true);
+        }
+        self.components.parted.push(e);
+    }
+
+    /// Whether `e` is views and texts of its own view only, none of them
+    /// reachable from the app (a ref) or with more to it than its node:
+    /// nothing can tell when they are freed. An alert can: one deleted in
+    /// the batch that shows its text again is not read twice. Counts them
+    /// into `nodes`.
+    fn parts_with(&self, e: &Expanded, nodes: &mut usize) -> bool {
+        *nodes += 1;
+        match e.part {
+            Part::Raw => true,
+            Part::Region(region) => self.components.regions.get(&region).is_none_or(|r| {
+                r.fill.is_none() && r.children.iter().all(|c| self.parts_with(c, nodes))
+            }),
+            Part::Node => {
+                matches!(e.tag, Tag::View | Tag::Text)
+                    && !self.is_alias(e.id)
+                    && e.attrs.element_ref().is_none()
+                    && e.attrs.component_ref().is_none()
+                    && !self.components.fill_holders.contains(&e.id)
+                    && !self.is_alert(e.id)
+                    && e.children.iter().all(|c| self.parts_with(c, nodes))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_alert(&self, id: NodeId) -> bool {
+        self.key(id).is_ok_and(|key| {
+            self.nodes[key as usize]
+                .props
+                .as_ref()
+                .is_some_and(|p| p.accessibility.role == crate::AccessibilityRole::Alert)
+        })
+    }
+
+    /// Releases the pages the last commit took out of the tree
+    /// ([`Self::release_or_part`]).
+    pub(super) fn release_parted(&mut self) {
+        for e in std::mem::take(&mut self.components.parted) {
+            self.release_expanded(e);
         }
     }
 

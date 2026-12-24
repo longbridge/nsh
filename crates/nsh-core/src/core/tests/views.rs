@@ -503,6 +503,125 @@ fn if_makes_the_branch_it_flips_to_in_place_and_drops_the_other() {
     assert_eq!(CLEANED.with(Cell::get), 1, "the branch's cleanup ran");
 }
 
+/// What the first row of a page has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum First {
+    Plain,
+    Ref,
+    Alert,
+    Focus,
+}
+
+thread_local! {
+    static PAGE_ROWS: Cell<usize> = const { Cell::new(0) };
+    static PAGE_FIRST: Cell<First> = const { Cell::new(First::Plain) };
+}
+
+/// Two pages, the first of `PAGE_ROWS` rows.
+#[component]
+fn Pages() -> impl IntoElement {
+    let second = signal(false);
+    view()
+        .on_press(move |_: &()| second.update(|v| *v = !*v))
+        .child(when(second, || view().child(text("second"))).otherwise(|| {
+            let row = element_ref();
+            view().child(each(
+                || (0..PAGE_ROWS.get()).collect::<Vec<_>>(),
+                |i: &usize| *i,
+                move |i, _| {
+                    let el = view().child(text(move || format!("row {}", i.get())));
+                    match PAGE_FIRST.get() {
+                        _ if i.get_untracked() > 0 => el,
+                        First::Plain => el,
+                        First::Ref => el.element_ref(&row),
+                        First::Alert => el.role(crate::AccessibilityRole::Alert),
+                        First::Focus => el.focusable(true).on_blur(|_: &_| {}),
+                    }
+                },
+            ))
+        }))
+}
+
+/// Flips the pages and returns the counts of `Remove` and `Delete` items of
+/// the commit, and whether it left a page to release.
+fn flip_page(c: &mut Core<FakeEngine>, host: NodeId) -> (usize, usize, bool) {
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    let (removed, deleted) = gone(&batch);
+    (removed, deleted, c.has_parted_pages())
+}
+
+fn gone(batch: &MountBatch) -> (usize, usize) {
+    let count = |f: fn(&MountItem) -> bool| batch.items.iter().filter(|i| f(i)).count();
+    (
+        count(|i| matches!(i, MountItem::Remove { .. })),
+        count(|i| matches!(i, MountItem::Delete { .. })),
+    )
+}
+
+fn mount_pages(rows: usize, first: First, parting: bool) -> (Core<FakeEngine>, NodeId) {
+    PAGE_ROWS.set(rows);
+    PAGE_FIRST.set(first);
+    let mut c = core();
+    c.set_page_parting(parting);
+    c.mount_root(&Root::of::<Pages>());
+    let host = root_host(&c.commit().unwrap());
+    (c, host)
+}
+
+#[test]
+fn a_large_page_replaced_is_released_by_the_commit_after() {
+    let (mut c, host) = mount_pages(100, First::Plain, true);
+    let nodes = c.nodes.len();
+    // The page and its 100 rows of a view and a text: out in one item.
+    assert_eq!(flip_page(&mut c, host), (1, 0, true));
+    let batch = c.commit().expect("the release");
+    assert_eq!(gone(&batch), (0, 201));
+    assert_eq!(batch.items.len(), 201, "nothing else changes");
+    assert!(!c.has_parted_pages());
+    assert!(c.commit().is_none(), "nothing is left to do");
+    assert!(c.components.regions.len() <= 2, "its regions went");
+    let second = c.nodes.len();
+    // There and back again: nothing is kept of either page.
+    for _ in 0..3 {
+        flip_page(&mut c, host);
+        c.commit();
+        assert_eq!(c.nodes.len(), nodes);
+        flip_page(&mut c, host);
+        c.commit();
+    }
+    // Flipped back before it was released: a new page all the same.
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    c.commit();
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    c.commit();
+    assert!(c.has_parted_pages());
+    c.commit();
+    assert_eq!(c.nodes.len(), second);
+}
+
+#[test]
+fn what_can_be_told_apart_from_a_plain_page_is_released_at_once() {
+    // Small, not asked for, or one something may still look at.
+    for (rows, first, parting) in [
+        (10, First::Plain, true),
+        (100, First::Plain, false),
+        (100, First::Ref, true),
+        (100, First::Alert, true),
+        (100, First::Focus, true),
+    ] {
+        let (mut c, host) = mount_pages(rows, first, parting);
+        if first == First::Focus {
+            let row = c.nodes.iter().find(|n| n.events.contains(EventKind::Blur));
+            let row = row.expect("the row that hears a blur").id;
+            c.component_event(row, EventKind::Focus, &EventPayload::None);
+            c.commit();
+        }
+        let (_, deleted, left) = flip_page(&mut c, host);
+        assert_eq!((deleted, left), (2 * rows + 1, false), "{rows} {first:?}");
+    }
+}
+
 /// Flips its branch there and back in one listener: each branch is a
 /// component with a prop.
 #[derive(Default)]

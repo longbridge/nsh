@@ -33,6 +33,9 @@ impl<M: TextEngine> Core<M> {
     /// [`Core::commit`] without counting it.
     pub(super) fn commit_items(&mut self) -> Option<MountBatch> {
         self.start_laps();
+        if !self.components.parted.is_empty() {
+            self.release_parted();
+        }
         self.measure_cache.commit_seq += 1;
         self.attachments_fitted.clear();
         self.flush_detached_all();
@@ -207,6 +210,22 @@ impl<M: TextEngine> Core<M> {
         self.track_tree_order = enabled;
         self.tree_order_changed = enabled;
         self.tree_order_on_restack = enabled;
+    }
+
+    /// Leave the release of a large page a view replaces to the next commit,
+    /// so that the page in its place is not kept waiting for it. Whoever sets
+    /// it commits again once it sent a batch while
+    /// [`Self::has_parted_pages`].
+    #[doc(hidden)]
+    pub fn set_page_parting(&mut self, enabled: bool) {
+        self.components.parts_pages = enabled;
+    }
+
+    /// Whether the last commit left pages to release
+    /// ([`Self::set_page_parting`]).
+    #[doc(hidden)]
+    pub fn has_parted_pages(&self) -> bool {
+        !self.components.parted.is_empty()
     }
 
     /// Mount the states views show as parts of a control
