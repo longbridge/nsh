@@ -41,6 +41,7 @@ const codeName = (code: string) => (code === "" ? "—" : code);
 function Keycap(props: { label: string; name?: string; down?: boolean; wide?: boolean }) {
   return (
     <View
+      accessible
       accessibilityLabel={props.name ?? props.label}
       style={{
         minWidth: props.wide ? 56 : 32,

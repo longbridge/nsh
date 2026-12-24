@@ -733,7 +733,10 @@ define_class!(
 
         #[unsafe(method(accessibilityContainerType))]
         fn accessibility_container_type(&self) -> UIAccessibilityContainerType {
-            container_type(&self.ivars().props.borrow().accessibility)
+            // The subclass's answer: a labelled text is one element.
+            // SAFETY: this view's own method.
+            let element: bool = unsafe { msg_send![self, isAccessibilityElement] };
+            container_type(&self.ivars().props.borrow().accessibility, element)
         }
 
         #[unsafe(method(accessibilityElementsHidden))]
@@ -1091,6 +1094,7 @@ impl NshView {
         is_element(
             &self.ivars().props.borrow().accessibility,
             self.ivars().pressable.get(),
+            || holds_elements(self),
         )
     }
 
@@ -1104,7 +1108,12 @@ impl NshView {
         if is_container(&props.accessibility) && props.accessibility.accessible != Some(true) {
             return None;
         }
+        // So does a pressable row, whose cells are read.
+        let row = is_table_structure(&props.accessibility);
         drop(props);
+        if row && !self.a11y_element() {
+            return None;
+        }
         // Like React Native: an element without a label reads the text
         // inside it.
         let mut text = String::new();
@@ -1659,11 +1668,82 @@ fn steps(a: &Accessibility) -> bool {
 
 /// Whether a view is one element for VoiceOver, which then does not move
 /// into it. A container's label names the group VoiceOver enters, not one
-/// element that would hide what is inside it.
-fn is_element(a: &Accessibility, pressable: bool) -> bool {
-    !a.hidden
-        && a.accessible
-            .unwrap_or_else(|| pressable || (a.label.is_some() && !is_container(a)))
+/// element that would hide what is inside it. `holds_elements` tells whether
+/// anything inside the view is read ([`holds_elements`]), asked only of the
+/// views it decides for.
+fn is_element(a: &Accessibility, pressable: bool, holds_elements: impl FnOnce() -> bool) -> bool {
+    if a.hidden {
+        return false;
+    }
+    if let Some(accessible) = a.accessible {
+        return accessible;
+    }
+    // A table's rows are read cell by cell, also when the row is pressed as
+    // a whole: activating a cell taps it, which presses the row.
+    if pressable && !(is_table_structure(a) && names_content(a)) {
+        return true;
+    }
+    (pressable || a.label.is_some()) && !is_container(a) && !(names_content(a) && holds_elements())
+}
+
+/// Whether VoiceOver finds an element inside `view`. It passes over views
+/// that are not shown and, with all they hold, views without an area.
+fn holds_elements(view: &UIView) -> bool {
+    view.subviews().iter().any(|child| {
+        let size = child.bounds().size;
+        if child.isHidden() || child.alpha() == 0.0 || size.width <= 0.0 || size.height <= 0.0 {
+            return false;
+        }
+        // SAFETY: UIAccessibility's informal protocols, which every NSObject
+        // answers.
+        let (hidden, element): (bool, bool) = unsafe {
+            (
+                msg_send![&*child, accessibilityElementsHidden],
+                msg_send![&*child, isAccessibilityElement],
+            )
+        };
+        if hidden {
+            return false;
+        }
+        // SAFETY: as above.
+        let listed: Option<Retained<NSArray>> =
+            unsafe { msg_send![&*child, accessibilityElements] };
+        element || listed.is_some_and(|l| !l.is_empty()) || holds_elements(&child)
+    })
+}
+
+/// The parts of a table above its cells.
+fn is_table_structure(a: &Accessibility) -> bool {
+    matches!(
+        a.role,
+        AccessibilityRole::Grid
+            | AccessibilityRole::Table
+            | AccessibilityRole::RowGroup
+            | AccessibilityRole::Row
+    )
+}
+
+/// Whether the label of a view names what it holds, as on macOS, Windows
+/// and Android, rather than standing for it (a button's, an image's). Such
+/// a view is an element only while nothing inside it is one: an empty view
+/// with a label (a color swatch) is still read. One with a value or
+/// actions of its own (a stepper) stays an element, the only place
+/// VoiceOver has for them.
+fn names_content(a: &Accessibility) -> bool {
+    if a.value.is_some() || !a.actions.is_empty() {
+        return false;
+    }
+    is_table_structure(a)
+        || matches!(
+            a.role,
+            AccessibilityRole::None
+                | AccessibilityRole::Alert
+                | AccessibilityRole::Status
+                | AccessibilityRole::Cell
+                | AccessibilityRole::ColumnHeader
+                | AccessibilityRole::Menu
+                | AccessibilityRole::Menubar
+        )
 }
 
 /// Roles of groups whose elements stay VoiceOver's own: a semantic
@@ -1691,11 +1771,15 @@ fn is_container(a: &Accessibility) -> bool {
 }
 
 /// How VoiceOver presents a container: a list as a list (it says where
-/// the list starts and ends), the other containers as semantic groups.
-fn container_type(a: &Accessibility) -> UIAccessibilityContainerType {
+/// the list starts and ends), the other containers as semantic groups, and
+/// so a labelled view whose content is read (`element`: it is one element).
+fn container_type(a: &Accessibility, element: bool) -> UIAccessibilityContainerType {
     match a.role {
         AccessibilityRole::List | AccessibilityRole::Listbox => UIAccessibilityContainerType::List,
         _ if is_container(a) => UIAccessibilityContainerType::SemanticGroup,
+        _ if !element && a.label.is_some() && a.accessible.is_none() && names_content(a) => {
+            UIAccessibilityContainerType::SemanticGroup
+        }
         _ => UIAccessibilityContainerType::None,
     }
 }
@@ -1969,28 +2053,138 @@ mod tests {
             props.accessibility
         };
         for role in [AccessibilityRole::List, AccessibilityRole::Listbox] {
-            assert!(!is_element(&labelled(role), false), "{role:?}");
+            assert!(!is_element(&labelled(role), false, || true), "{role:?}");
             // Made one element, or pressed as a whole, it stays one.
             let mut one = labelled(role);
             one.accessible = Some(true);
-            assert!(is_element(&one, false), "{role:?}");
-            assert!(is_element(&labelled(role), true), "{role:?}");
+            assert!(is_element(&one, false, || true), "{role:?}");
+            assert!(is_element(&labelled(role), true, || true), "{role:?}");
             assert_eq!(
-                container_type(&labelled(role)),
+                container_type(&labelled(role), false),
                 UIAccessibilityContainerType::List,
                 "{role:?}"
             );
         }
         // A labelled view that is not a container is still one element.
-        assert!(is_element(&labelled(AccessibilityRole::Image), false));
+        assert!(is_element(
+            &labelled(AccessibilityRole::Image),
+            false,
+            || true
+        ));
         assert_eq!(
-            container_type(&labelled(AccessibilityRole::Group)),
+            container_type(&labelled(AccessibilityRole::Group), false),
             UIAccessibilityContainerType::SemanticGroup
         );
         assert_eq!(
-            container_type(&labelled(AccessibilityRole::Button)),
+            container_type(&labelled(AccessibilityRole::Button), false),
             UIAccessibilityContainerType::None
         );
+    }
+
+    /// A label names the views that hold content without standing for it,
+    /// as on the other platforms; the other roles stay one element.
+    #[test]
+    fn a_label_leaves_the_content_of_a_container_reachable() {
+        use AccessibilityRole as Role;
+        let labelled = |role| {
+            let mut props = props(role, &[]);
+            props.accessibility.label = Some(Arc::from("Harvest"));
+            props.accessibility
+        };
+        for role in [
+            Role::None,
+            Role::Alert,
+            Role::Status,
+            Role::Grid,
+            Role::Table,
+            Role::RowGroup,
+            Role::Row,
+            Role::Cell,
+            Role::ColumnHeader,
+            Role::Menu,
+            Role::Menubar,
+        ] {
+            let a = labelled(role);
+            assert!(!is_element(&a, false, || true), "{role:?}");
+            assert_eq!(
+                container_type(&a, false),
+                UIAccessibilityContainerType::SemanticGroup,
+                "{role:?}"
+            );
+            // With nothing to read inside, the label is.
+            assert!(is_element(&a, false, || false), "{role:?}");
+            assert_eq!(
+                container_type(&a, true),
+                UIAccessibilityContainerType::None,
+                "{role:?}"
+            );
+            // `accessible` decides when it is given.
+            let mut one = a.clone();
+            one.accessible = Some(true);
+            assert!(is_element(&one, false, || true), "{role:?}");
+            one.accessible = Some(false);
+            assert!(!is_element(&one, true, || false), "{role:?}");
+            // Without a label or a press it is no element.
+            assert!(!is_element(&props(role, &[]).accessibility, false, || {
+                false
+            }));
+        }
+        for role in [Role::Button, Role::Header, Role::Option, Role::Switch] {
+            assert!(is_element(&labelled(role), false, || true), "{role:?}");
+        }
+        // A pressable row is read by its cells, other pressable views whole.
+        let row = props(Role::Row, &[]).accessibility;
+        assert!(!is_element(&row, true, || true));
+        assert!(is_element(&row, true, || false));
+        assert!(is_element(
+            &props(Role::Cell, &[]).accessibility,
+            true,
+            || true
+        ));
+        assert!(is_element(
+            &props(Role::None, &[]).accessibility,
+            true,
+            || true
+        ));
+    }
+
+    /// VoiceOver has only an element to say a value on and act on.
+    #[test]
+    fn a_labelled_view_with_a_value_or_actions_stays_an_element() {
+        let mut stepper = props(AccessibilityRole::None, &["increment", "decrement"]);
+        stepper.accessibility.label = Some(Arc::from("Guests"));
+        assert!(is_element(&stepper.accessibility, false, || true));
+        let row = props(AccessibilityRole::Row, &["delete"]);
+        assert!(is_element(&row.accessibility, true, || true));
+        let mut level = props(AccessibilityRole::None, &[]);
+        level.accessibility.label = Some(Arc::from("Level"));
+        level.accessibility.value = Some(Default::default());
+        assert!(is_element(&level.accessibility, false, || true));
+    }
+
+    /// What VoiceOver finds in a view: nothing in one that is hidden or
+    /// has no area, whatever it holds.
+    #[test]
+    fn elements_are_looked_for_where_voiceover_looks() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = |w, h| {
+            UIView::initWithFrame(
+                UIView::alloc(mtm),
+                CGRect::new(CGPoint::ZERO, CGSize::new(w, h)),
+            )
+        };
+        let (root, holder, leaf) = (view(100.0, 100.0), view(0.0, 40.0), view(20.0, 20.0));
+        // SAFETY: UIAccessibility's setter, on a view of this thread.
+        let _: () = unsafe { msg_send![&*leaf, setIsAccessibilityElement: true] };
+        root.addSubview(&holder);
+        assert!(!holds_elements(&root));
+        holder.addSubview(&leaf);
+        assert!(!holds_elements(&root), "a holder without a width");
+        holder.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(20.0, 40.0)));
+        assert!(holds_elements(&root));
+        holder.setHidden(true);
+        assert!(!holds_elements(&root), "a hidden holder");
     }
 
     /// Fading edges fade the content alone, by the core's fades, as it

@@ -135,6 +135,106 @@ fn header_and_body_rows_carry_the_row_role() {
     );
 }
 
+/// VoiceOver passes over a view without an area and all it holds, wherever
+/// that is drawn: every view around a title and a cell has one, also when
+/// the table has fixed columns and row numbers and has scrolled.
+#[test]
+fn every_view_around_a_cell_has_an_area() {
+    let mut app = start::<PinnedQuotes>();
+    app.wait_for("row 0").unwrap();
+    let check = |app: &Headless, shown: &[&str]| {
+        let nodes = app.screen().layout_nodes();
+        for shown in shown {
+            let mut node = nodes
+                .iter()
+                .find(|n| {
+                    n.text
+                        .as_ref()
+                        .is_some_and(|t| t.text.visible_text() == *shown)
+                })
+                .unwrap_or_else(|| panic!("{shown} is laid out"));
+            loop {
+                let size = node.bounds.size;
+                assert!(
+                    size.width.0 > 0.0 && size.height.0 > 0.0,
+                    "a view around {shown} is {size:?}"
+                );
+                let Some(parent) = nodes.iter().find(|n| n.id == node.parent) else {
+                    break;
+                };
+                node = parent;
+            }
+        }
+    };
+    check(&app, &["name", "last", "end", "row 0", "0.5", "e0", "1"]);
+    app.scroll("id:pinned", px(60_000.0)).unwrap();
+    app.wait_for("row 2000").unwrap();
+    check(
+        &app,
+        &["name", "last", "end", "row 2000", "2000.5", "e2000"],
+    );
+}
+
+/// The layer that takes the table's presses is no element on iOS, where it
+/// was a button without a name over the cells; elsewhere it is what it was.
+#[test]
+fn the_hit_layer_is_no_element_on_ios() {
+    for (os, expected) in [(Os::Ios, 1), (Os::Android, 0), (Os::MacOs, 0)] {
+        let viewport = Size::new(px(600.0), px(300.0));
+        let mut app = Headless::start(EngineConfig {
+            viewport,
+            environment: Environment {
+                window: viewport,
+                os,
+                ..Environment::default()
+            },
+            ..EngineConfig::new(nsh_testing::windowed_root::<Quotes>())
+        })
+        .unwrap();
+        let passed_over = Arc::new(Mutex::new(HashMap::new()));
+        let into = passed_over.clone();
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                if let MountItem::ViewProps { id, props } = item {
+                    let accessible = props.accessibility.accessible;
+                    into.lock().unwrap().insert(*id, accessible == Some(false));
+                }
+            }
+        });
+        app.first_render().unwrap();
+        app.wait_for("AAPL").unwrap();
+        let passed_over = passed_over.lock().unwrap();
+        assert_eq!(
+            passed_over.values().filter(|p| **p).count(),
+            expected,
+            "{os:?}"
+        );
+    }
+}
+
+/// A column fixed at each side of a scrolling one, with row numbers, past
+/// the first chunk of rows.
+#[component]
+fn PinnedQuotes() -> impl IntoElement {
+    const ROWS: usize = 3000;
+    let mut name = column("name");
+    name.fixed = nsh_base::data_table::ColumnFixed::Left;
+    let mut end = column("end");
+    end.fixed = nsh_base::data_table::ColumnFixed::Right;
+    data_table()
+        .test_id("pinned")
+        .h(px(200.0))
+        .row_height(px(30.0))
+        .row_header(true)
+        .columns(vec![name, column("last"), end])
+        .data(
+            DataTableRows::new(ROWS)
+                .texts("name", (0..ROWS).map(|i| format!("row {i}")))
+                .numbers("last", (0..ROWS).map(|i| i as f64 + 0.5))
+                .texts("end", (0..ROWS).map(|i| format!("e{i}"))),
+        )
+}
+
 #[test]
 fn a_hidden_column_shows_no_title_or_cells() {
     let mut app = start::<HiddenQuote>();

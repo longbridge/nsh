@@ -29,7 +29,8 @@ use std::{
 
 use nsh_core::{
     TouchEvent, TouchPhase,
-    element::{EventKind, EventPayload, Style},
+    element::{EventKind, EventPayload, Style, os},
+    platform::Os,
     prelude::*,
 };
 
@@ -523,6 +524,11 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                 .min_h(relative(1.0))
                                 .h(move || Length::from(px(strip_dt.geo().y.extent() as f32)))
                                 .element_ref(&hit_view)
+                                // The cells under it are what is read:
+                                // activating one taps the table there. iOS
+                                // would add a button without a name; on the
+                                // desktops it is the focused element.
+                                .when(os() == Os::Ios, |v| v.accessible(false))
                                 // A custom cell's own cursor (#4971).
                                 .cursor({
                                     let cursor = dt.cell_cursor;
@@ -927,6 +933,15 @@ fn region_width<E: Element>(el: E, dt: Dt, which: Region) -> E {
     }
 }
 
+/// The width of what region `which` places its rows and titles in: that of
+/// its columns. VoiceOver finds nothing in a view without an area.
+fn columns_width<E: Element>(el: E, dt: Dt, which: Region, w: Windows) -> E {
+    match which {
+        Region::Scroll => el.w(move || Length::from(px(w.span.get()))),
+        _ => region_width(el, dt, which),
+    }
+}
+
 fn body(dt: Dt, custom: bool) -> impl IntoElement {
     let props = dt.props;
     let w = windows(&dt);
@@ -1061,6 +1076,7 @@ fn region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoElement {
         );
         let x_dt = content_dt.clone();
         let sel_dt = content_dt.clone();
+        let (holder_w_dt, holder_h_dt) = (content_dt.clone(), content_dt.clone());
         view()
             .absolute()
             .top_0()
@@ -1088,6 +1104,14 @@ fn region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoElement {
                             on_pixel(origin - g.cx)
                         }
                         _ => Length::from(px(0.0)),
+                    })
+                    .map(move |v| columns_width(v, holder_w_dt.clone(), which, w))
+                    // As tall as the rows placed from its origin can reach,
+                    // which stays the same while they scroll.
+                    .h(move || {
+                        let left = holder_h_dt.row_count().saturating_sub(w.row_origin.get());
+                        let rows = left.min(ROW_CHUNK + w.row_slots.count.get());
+                        Length::from(px(rows as f32 * holder_h_dt.row_height()))
                     })
                     .child(each(
                         w.row_slots.list(),
@@ -1868,6 +1892,7 @@ fn header_region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoEl
             x_dt.clone(),
             row_dt.clone(),
         );
+        let holder_dt = x_dt.clone();
         let list = match which {
             Region::Fixed => w.fixed_cols,
             Region::End => w.end_cols,
@@ -1893,6 +1918,7 @@ fn header_region(dt: Dt, which: Region, w: Windows, custom: bool) -> impl IntoEl
                         }
                         _ => Length::from(px(0.0)),
                     })
+                    .map(move |v| columns_width(v, holder_dt.clone(), which, w))
                     .child(each(
                         levels,
                         |row: &usize| *row,
