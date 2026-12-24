@@ -3491,9 +3491,9 @@
 		};
 		const batch = (fn) => call(107, fn);
 		const untracked = (fn) => call(108, fn);
-		const root = (fn) => call(105, (handle) => fn(() => {
+		const root = (fn, tracked = false) => call(105, (handle) => fn(() => {
 			if (handle && live()) call(106, handle);
-		}));
+		}), tracked);
 		const getOwner = () => call(110);
 		const runWithOwner = (owner, fn) => call(111, owner, fn);
 		const listen = (owner, fn) => {
@@ -4300,6 +4300,7 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/components.js
+	const CLOSING = 2;
 	function createComponents(invoke, values, reactive, dom, wake) {
 		const write = (op, args) => {
 			const result = invoke(op, args);
@@ -4323,6 +4324,33 @@
 				return value == null ? null : Object.getPrototypeOf(Object(value));
 			}
 		});
+		const lazyChildren = (props, shown) => {
+			const when = reactive.computed(() => Boolean(shown()));
+			const closing = () => {
+				const open = props.open;
+				return open == null ? shown() === CLOSING : !open;
+			};
+			let made;
+			const dispose = () => {
+				const last = made;
+				made = void 0;
+				last?.dispose();
+			};
+			reactive.cleanup(dispose);
+			return reactive.computed(() => {
+				if (!when()) return void dispose();
+				if (made && reactive.untracked(closing)) {
+					closing();
+					return made.children;
+				}
+				dispose();
+				made = reactive.root((dispose) => ({
+					dispose,
+					children: props.children
+				}), true);
+				return made.children;
+			});
+		};
 		const make = (spec, call) => function(props = {}) {
 			const rt = dom.rt;
 			const node = rt.element("view");
@@ -4409,7 +4437,7 @@
 				reactive.untracked(() => props.ref(api));
 			}
 			if (spec.props.some((prop) => prop.kind === "children") && "children" in props) {
-				const children = reactive.computed(() => spec.lazy && !state.lazy() ? void 0 : props.children);
+				const children = spec.lazy ? lazyChildren(props, state.lazy) : reactive.computed(() => props.children);
 				rt.insert(node, children, anchor);
 			}
 			return node;
@@ -4423,10 +4451,13 @@
 			component(id, name, value) {
 				const current = state(id);
 				if (!current) return;
-				reactive.batch(() => reactive.listen(current.owner, () => {
-					const fn = current.props[handler(name)];
-					if (typeof fn === "function") return fn(value);
-				}));
+				reactive.batch(() => {
+					if (name === "openChange" && typeof value?.open === "boolean" && reactive.untracked(current.lazy)) current.lazy.set(value.open || CLOSING);
+					reactive.listen(current.owner, () => {
+						const fn = current.props[handler(name)];
+						if (typeof fn === "function") return fn(value);
+					});
+				});
 			},
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);

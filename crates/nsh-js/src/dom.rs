@@ -4585,13 +4585,6 @@ pub(crate) fn cond_value(cx: *mut JsContext, when: JsValue, then: JsValue) -> Js
     cond_with(cx, [when, then, UNDEFINED], false)
 }
 
-/// What `reader` ([`prop_reader`], borrowed) reads while `when()` is
-/// truthy, read again when what the prop's expression reads changes;
-/// nothing otherwise (owned; an exception value when it throws).
-pub(crate) fn cond_prop(cx: *mut JsContext, when: JsValue, reader: JsValue) -> JsValue {
-    cond_with(cx, [when, reader, UNDEFINED], true)
-}
-
 unsafe extern "C" fn cond_run(
     cx: *mut JsContext,
     _this: JsValue,
