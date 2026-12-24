@@ -167,34 +167,25 @@ final class Mounter {
     private static final class Transition {
         int curve; // 0 linear, 1 ease in, 2 ease out, 3 ease in-out, 4 fitted spring, 5 the keyboard's, 6 spring, 7 cubic Bézier
         float damping;
-        /** A spring's progress (6), sampled evenly over the time it settles in (the duration), ending at 1. */
-        float[] samples;
+        /** A spring's stiffness, damping and mass (6), which settles in the duration. */
+        float[] physics;
         /** A cubic Bézier's control points (7): x1, y1, x2, y2. */
         float[] bezier;
         int property; // 0 opacity, 1 scale
         long duration, delay;
 
-        /** The curve's interpolator; the keyboard's (5) is {@link Mounter#interpolator}'s. */
+        /** The spring of its curve, or {@code null}. */
+        Spring spring() {
+            if (curve == 4) return Spring.fitted(damping, duration);
+            return curve == 6 ? Spring.physical(physics[0], physics[1], physics[2], duration) : null;
+        }
+
+        /** The curve's interpolator when it is no {@link #spring}; the keyboard's (5) is {@link Mounter#tween}'s. */
         TimeInterpolator interpolator() {
             switch (curve) {
                 case 0: return new LinearInterpolator();
                 case 1: return new AccelerateInterpolator();
                 case 2: return new DecelerateInterpolator();
-                case 4: {
-                    // React Native's spring interpolator.
-                    float d = damping;
-                    return t -> (float) (1 + Math.pow(2, -10 * t) * Math.sin((t - d / 4) * Math.PI * 2 / d));
-                }
-                case 6: {
-                    float[] p = samples;
-                    int last = p.length - 1;
-                    return t -> {
-                        if (t >= 1) return 1;
-                        float x = Math.max(t, 0) * last;
-                        int i = (int) x;
-                        return p[i] + (p[i + 1] - p[i]) * (x - i);
-                    };
-                }
                 case 7: return new PathInterpolator(bezier[0], bezier[1], bezier[2], bezier[3]);
                 default: return new AccelerateDecelerateInterpolator();
             }
@@ -997,8 +988,11 @@ final class Mounter {
         keyboardStart = AnimationUtils.currentAnimationTimeMillis();
     }
 
-    private TimeInterpolator interpolator(Transition t) {
-        return t.curve == 5 ? keyboardInterpolator : t.interpolator();
+    /** What moves {@code from} to {@code to} on {@code t}'s curve, from rest. */
+    private AnimatorTween tween(Transition t, float[] from, float[] to) {
+        Spring spring = t.spring();
+        TimeInterpolator curve = spring != null ? null : t.curve == 5 ? keyboardInterpolator : t.interpolator();
+        return new AnimatorTween(curve, spring, from, to, null, null);
     }
 
     /**
@@ -1023,8 +1017,8 @@ final class Mounter {
         t.curve = b.getInt();
         t.damping = b.getFloat();
         if (t.curve == 6) {
-            t.samples = new float[b.getInt()];
-            for (int i = 0; i < t.samples.length; i++) t.samples[i] = b.getFloat();
+            t.physics = new float[3];
+            for (int i = 0; i < 3; i++) t.physics[i] = b.getFloat();
         }
         if (t.curve == 7) {
             t.bezier = new float[4];
@@ -1357,7 +1351,7 @@ final class Mounter {
         ValueAnimator a = ValueAnimator.ofFloat(0, 1);
         a.setDuration(t.duration);
         a.setStartDelay(t.delay);
-        a.setInterpolator(interpolator(t));
+        a.setInterpolator(tween(t, null, null));
         float alpha = v.getAlpha(), sx = v.getScaleX(), sy = v.getScaleY();
         a.addUpdateListener(x -> {
             float f = 1 - (float) x.getAnimatedValue();
@@ -1408,7 +1402,7 @@ final class Mounter {
             ValueAnimator a = ValueAnimator.ofFloat(0, 1);
             a.setDuration(t.duration);
             a.setStartDelay(t.delay);
-            a.setInterpolator(interpolator(t));
+            a.setInterpolator(tween(t, null, null));
             a.addUpdateListener(x -> {
                 float f = (float) x.getAnimatedValue();
                 // Toward the bound values as they are now (the batch's
@@ -1652,7 +1646,6 @@ final class Mounter {
         // A view never placed has no frame to move from; one placed zero
         // high (a collapsed reveal) or zero wide grows from it, as on iOS.
         boolean moves = t != null && !created.contains(id) && (f.right > f.left || f.bottom > f.top);
-        int[] from = {f.left, f.top, f.right, f.bottom};
         int[] to = {px(x), px(y), px(x + w), px(y + h)};
         Animator running = layoutAnimators.get(id);
         if (running != null && !moves) running.cancel();
@@ -1660,13 +1653,15 @@ final class Mounter {
             ValueAnimator a = ValueAnimator.ofFloat(0, 1);
             a.setDuration(t.duration);
             a.setStartDelay(t.delay);
-            a.setInterpolator(interpolator(t));
+            AnimatorTween tween = tween(t, new float[] {f.left, f.top, f.right, f.bottom}, new float[] {to[0], to[1], to[2], to[3]});
+            // A removal's fade moves no frame.
+            if (running != null && f.mover == running) tween.takeOver(AnimatorTween.of(running), t.delay > 0);
+            a.setInterpolator(tween);
             a.addUpdateListener(x2 -> {
-                float k = (float) x2.getAnimatedValue();
-                f.left = Math.round(from[0] + (to[0] - from[0]) * k);
-                f.top = Math.round(from[1] + (to[1] - from[1]) * k);
-                f.right = Math.round(from[2] + (to[2] - from[2]) * k);
-                f.bottom = Math.round(from[3] + (to[3] - from[3]) * k);
+                f.left = Math.round(tween.value(0));
+                f.top = Math.round(tween.value(1));
+                f.right = Math.round(tween.value(2));
+                f.bottom = Math.round(tween.value(3));
                 Box.place(v);
             });
             if (running != null) running.cancel();
@@ -1768,7 +1763,8 @@ final class Mounter {
         statics.put(id, d);
         Decor decor = decor(v);
         // A transition animates from what is on screen now.
-        Snapshot from = fx.transitionProps != 0 && old != null && v.isAttachedToWindow() ? new Snapshot(v, decor, old) : null;
+        Snapshot from = fx.transitionProps != 0 && old != null && v.isAttachedToWindow()
+                ? new Snapshot(v, decor, old, AnimatorTween.of(transitions.get(id))) : null;
         if (decor != null) {
             for (int i = 0; i < 4; i++) {
                 decor.radii[i] = radii[i] * density;
@@ -1840,66 +1836,55 @@ final class Mounter {
     private final SparseArray<ValueAnimator> keyframeAnimators = new SparseArray<>();
     private final SparseArray<Effects.Motion> motions = new SparseArray<>();
 
+    /**
+     * The numbers a style transition moves, in its {@link Tween}: these, then those of the clip path. Its colors are the
+     * fill and the four borders.
+     */
+    private static final int OPACITY = 0, TX = 1, TY = 2, SX = 3, SY = 4, ROTATE = 5, SKEW = 6, RADII = 7, WIDTHS = 11, CLIP = 15;
+
     /** What a transition starts from. */
     private static final class Snapshot {
-        final int fill;
-        final int[] borderColors = new int[4];
-        final float[] radii = new float[4];
-        final float[] borderWidths = new float[4];
+        final float[] numbers = new float[CLIP];
+        final int[] colors = new int[5];
         /** The clip path on screen (mid-transition included), or null. */
         final float[] clipPath;
         final int clipKind;
-        final float opacity, tx, ty, sx, sy, rotate, skew;
 
-        Snapshot(View v, Decor decor, Dynamic d) {
-            fill = decor != null ? decor.fill : 0;
+        /** {@code running}: the transition {@code v} is on, whose numbers are what shows; else those of {@code d}. */
+        Snapshot(View v, Decor decor, Dynamic d, Tween running) {
             clipPath = decor != null && decor.clipPath != null ? decor.clipPath.clone() : null;
             clipKind = decor != null ? decor.clipKind : 0;
-            if (decor != null) {
-                System.arraycopy(decor.borderColors, 0, borderColors, 0, 4);
-                System.arraycopy(decor.radii, 0, radii, 0, 4);
-                System.arraycopy(decor.borderWidths, 0, borderWidths, 0, 4);
+            if (decor != null) look(decor, colors);
+            if (running != null) {
+                for (int i = 0; i < CLIP; i++) numbers[i] = running.value(i);
+            } else {
+                look(decor, d, numbers);
+                numbers[OPACITY] = v.getAlpha();
             }
-            // Mid-transition values are on the view already.
-            opacity = v.getAlpha();
-            tx = d.tx;
-            ty = d.ty;
-            sx = d.sx;
-            sy = d.sy;
-            rotate = d.rotate;
-            skew = d.skew;
         }
-    }
 
-    /**
-     * Interpolates two colors in premultiplied ARGB, as CSS and the core's
-     * `lerp_color` (`transition.rs`) do, so that transparent ends do not pass
-     * through black. The progress is clamped: an overshooting easing (a bouncy
-     * spring's projection) must not carry a channel past its ends, where the
-     * packed byte would wrap into a garbage color for a frame.
-     */
-    static int lerpColor(int a, int b, float t) {
-        if (a == b) return a;
-        t = Math.max(0f, Math.min(1f, t));
-        float alphaA = (a >>> 24) & 0xff, alphaB = (b >>> 24) & 0xff;
-        float alpha = alphaA + (alphaB - alphaA) * t;
-        int out = Math.round(Math.max(0, Math.min(255, alpha))) << 24;
-        if (alpha <= 0) return out;
-        for (int shift = 0; shift <= 16; shift += 8) {
-            float x = ((a >>> shift) & 0xff) * alphaA, y = ((b >>> shift) & 0xff) * alphaB;
-            out |= Math.round(Math.max(0, Math.min(255, (x + (y - x) * t) / alpha))) << shift;
+        static void look(Decor decor, int[] colors) {
+            colors[0] = decor.fill;
+            System.arraycopy(decor.borderColors, 0, colors, 1, 4);
         }
-        return out;
+
+        static void look(Decor decor, Dynamic d, float[] numbers) {
+            numbers[OPACITY] = d.opacity;
+            numbers[TX] = d.tx;
+            numbers[TY] = d.ty;
+            numbers[SX] = d.sx;
+            numbers[SY] = d.sy;
+            numbers[ROTATE] = d.rotate;
+            numbers[SKEW] = d.skew;
+            if (decor == null) return;
+            System.arraycopy(decor.radii, 0, numbers, RADII, 4);
+            System.arraycopy(decor.borderWidths, 0, numbers, WIDTHS, 4);
+        }
     }
 
     /** Animates the style change of `v` from `from` to the values just set. */
     private void transition(View v, int id, Decor decor, Snapshot from, Dynamic to, Effects fx) {
         ValueAnimator running = transitions.get(id);
-        if (running != null) running.cancel();
-        final int fill = decor != null ? decor.fill : 0;
-        final int[] borders = decor != null ? decor.borderColors.clone() : new int[4];
-        final float[] radii = decor != null ? decor.radii.clone() : new float[4];
-        final float[] widths = decor != null ? decor.borderWidths.clone() : new float[4];
         final int props = fx.transitionProps;
         boolean colors = (props & 1) != 0, opacity = (props & 2) != 0, transform = (props & 4) != 0, shape = (props & 16) != 0;
         // The clip path moves edge by edge, or point by point
@@ -1910,46 +1895,61 @@ final class Mounter {
                 && decor.clipKind == from.clipKind && clipTo.length == from.clipPath.length
                 && !java.util.Arrays.equals(clipTo, from.clipPath);
         final float[] clipNow = clip ? from.clipPath.clone() : null;
+        float[] ends = new float[clip ? CLIP + clipTo.length : CLIP];
+        Snapshot.look(decor, to, ends);
+        // What does not transition is where it goes.
+        float[] starts = ends.clone();
+        if (opacity) starts[OPACITY] = from.numbers[OPACITY];
+        if (transform) System.arraycopy(from.numbers, TX, starts, TX, RADII - TX);
+        if (shape) System.arraycopy(from.numbers, RADII, starts, RADII, CLIP - RADII);
+        if (clip) {
+            System.arraycopy(from.clipPath, 0, starts, CLIP, clipTo.length);
+            System.arraycopy(clipTo, 0, ends, CLIP, clipTo.length);
+        }
+        int[] fills = new int[5];
+        if (decor != null) Snapshot.look(decor, fills);
+        final AnimatorTween tween = fx.transition(running, starts, ends, colors ? from.colors : fills, fills);
+        if (running != null) running.cancel();
         ValueAnimator a = ValueAnimator.ofFloat(0, 1);
         a.setDuration((long) fx.transitionDuration);
         a.setStartDelay((long) fx.transitionDelay);
-        a.setInterpolator(fx.transitionInterpolator());
+        a.setInterpolator(tween);
         Dynamic now = new Dynamic();
         a.addUpdateListener(animation -> {
-            float t = (float) animation.getAnimatedValue();
             if (decor != null) {
                 if (colors) {
-                    decor.fill = lerpColor(from.fill, fill, t);
-                    for (int i = 0; i < 4; i++) decor.borderColors[i] = lerpColor(from.borderColors[i], borders[i], t);
+                    decor.fill = tween.color(0);
+                    for (int i = 0; i < 4; i++) decor.borderColors[i] = tween.color(1 + i);
                     filled(v);
                 }
                 if (shape) {
                     for (int i = 0; i < 4; i++) {
-                        decor.radii[i] = from.radii[i] + (radii[i] - from.radii[i]) * t;
-                        decor.borderWidths[i] = Decor.snapWidth(from.borderWidths[i] + (widths[i] - from.borderWidths[i]) * t);
+                        decor.radii[i] = Math.max(0, tween.value(RADII + i));
+                        decor.borderWidths[i] = Decor.snapWidth(Math.max(0, tween.value(WIDTHS + i)));
                     }
                     // Same as above: the ripple's cached mask must follow the
                     // animated shape (e.g. the press corner morph).
                     rippleMaskDirty(id);
                 }
                 if (clip) {
-                    for (int i = 0; i < clipNow.length; i++) clipNow[i] = from.clipPath[i] + (clipTo[i] - from.clipPath[i]) * t;
+                    for (int i = 0; i < clipNow.length; i++) clipNow[i] = tween.value(CLIP + i);
                     if (from.clipKind == Decor.CLIP_INSET) {
                         for (int i = 8; i < 12; i++) clipNow[i] = Math.max(0, clipNow[i]);
                     }
                     decor.clipPath = clipNow;
                 }
             }
-            now.opacity = opacity ? from.opacity + (to.opacity - from.opacity) * t : to.opacity;
-            now.tx = transform ? from.tx + (to.tx - from.tx) * t : to.tx;
-            now.ty = transform ? from.ty + (to.ty - from.ty) * t : to.ty;
-            now.sx = transform ? from.sx + (to.sx - from.sx) * t : to.sx;
-            now.sy = transform ? from.sy + (to.sy - from.sy) * t : to.sy;
-            now.rotate = transform ? from.rotate + (to.rotate - from.rotate) * t : to.rotate;
+            // Its speed can carry it past an end.
+            now.opacity = Math.max(0, Math.min(1, tween.value(OPACITY)));
+            now.tx = tween.value(TX);
+            now.ty = tween.value(TY);
+            now.sx = tween.value(SX);
+            now.sy = tween.value(SY);
+            now.rotate = tween.value(ROTATE);
             now.rotateX = to.rotateX;
             now.rotateY = to.rotateY;
             now.perspective = to.perspective;
-            now.skew = transform ? from.skew + (to.skew - from.skew) * t : to.skew;
+            now.skew = tween.value(SKEW);
             now.background = decor != null ? decor.fill : to.background;
             // The frame's border colors are what the decor now carries; a
             // fresh Dynamic's all-transparent array would have applyDynamic
@@ -1969,8 +1969,8 @@ final class Mounter {
         transitions.put(id, a);
         // Start from the old look in this frame.
         if (decor != null && colors) {
-            decor.fill = from.fill;
-            System.arraycopy(from.borderColors, 0, decor.borderColors, 0, 4);
+            decor.fill = from.colors[0];
+            System.arraycopy(from.colors, 1, decor.borderColors, 0, 4);
             filled(v);
         }
         if (clip) decor.clipPath = clipNow;
