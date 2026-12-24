@@ -36,7 +36,9 @@ use crate::{Json, Shared};
 
 /// The runtime's listener: `(what, node, JSON)`, `what` one of `"menu"`
 /// (the root's menu event), `"window"` (a window's event), `"state"` and
-/// `"titleBar"` (the main window's, from the environment).
+/// `"titleBar"` (the main window's, from the environment), `"app"`
+/// (`Application`'s events: the root's quit request and reopen) and
+/// `"quit"` (the app quits).
 type Listener = TsFunc<(String, f64, String), ()>;
 
 /// `nsh/desktop`'s part of [`Shared`].
@@ -50,6 +52,11 @@ pub(crate) struct Desktop {
     /// While `mount` renders into it: what the app set and asked of it,
     /// sent with its `OpenWindow` (nsh-js's `pending`).
     pending: Option<(WindowAttributes, Vec<WindowRequest>)>,
+    /// `Application.on("quit")` has listeners: the engine tells the
+    /// runtime as the app quits ([`crate::App::quit`]).
+    pub(crate) quit_listeners: bool,
+    /// The promises the quit listeners returned have not settled.
+    pub(crate) quit_pending: bool,
 }
 
 /// The most items a menu has, submenus counted together (nsh-js's
@@ -226,6 +233,26 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let module = module.func(
         "application",
         move |name: String, json: String| -> Result<(), HostError> {
+            // The runtime's own: what `Application.on` listens to.
+            let flag = || json == "true";
+            match name.as_str() {
+                "listenQuit" => {
+                    s.borrow_mut().desktop.quit_listeners = flag();
+                    return Ok(());
+                }
+                "quitPending" => {
+                    s.borrow_mut().desktop.quit_pending = flag();
+                    return Ok(());
+                }
+                // While the app listens, the platform's quit requests come
+                // to it (the root's `WindowEvent::QuitRequest`).
+                "listenQuitRequest" => {
+                    let command_of = DesktopCommand::SetQuitOnRequest(!flag());
+                    s.borrow_mut().ops.push(command(ROOT_ID, command_of));
+                    return Ok(());
+                }
+                _ => {}
+            }
             let command_of = match name.as_str() {
                 "quit" => DesktopCommand::Quit,
                 "restart" => DesktopCommand::Restart,
@@ -383,8 +410,9 @@ pub(crate) fn event(
                 .to_string(),
             ),
             WindowEvent::Closed { .. } => ("window", json!({ "type": "close" }).to_string()),
-            // `Application`'s events, not there yet.
-            _ => return None,
+            // `Application`'s, the root's.
+            WindowEvent::QuitRequest => ("app", json!({ "type": "quitRequest" }).to_string()),
+            WindowEvent::Reopen => ("app", json!({ "type": "reopen" }).to_string()),
         }),
         _ => None,
     }

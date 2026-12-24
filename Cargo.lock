@@ -4756,6 +4756,7 @@ dependencies = [
  "nsh-core",
  "nsh-dev",
  "nsh-engine",
+ "nsh-extra",
  "nsh-gpu",
  "nsh-testing",
  "rustc-hash 2.1.3",

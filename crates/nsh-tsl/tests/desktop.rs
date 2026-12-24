@@ -260,3 +260,45 @@ fn tray_sets_its_icon_and_answers() {
     let tray = last_tray(&take(&mut app)).expect("the tray again");
     assert!(action(&tray.menu, "Hide Focus").is_some(), "{tray:#?}");
 }
+
+#[test]
+fn application_hears_quit_requests_and_quitting() {
+    let mut app = start("../crates/nsh-tsl/tests/fixtures/quit.tsx", &desktop());
+    let ops = take(&mut app);
+    // Listening to quit requests: the platform's come to the app.
+    assert!(
+        commands(&ops)
+            .iter()
+            .any(|(id, c)| *id == ROOT_ID && matches!(c, DesktopCommand::SetQuitOnRequest(false))),
+        "{ops:#?}"
+    );
+    let window = |app: &mut nsh_tsl::App, event: WindowEvent| {
+        app.dispatch_event(
+            ROOT_ID,
+            EventKind::Window,
+            &EventPayload::Window(Box::new(event)),
+        );
+    };
+    window(&mut app, WindowEvent::QuitRequest);
+    assert!(texts(&take(&mut app)).iter().any(|t| t == "asked 1"));
+    // The second stops listening: quit requests quit again.
+    window(&mut app, WindowEvent::QuitRequest);
+    let ops = take(&mut app);
+    assert!(texts(&ops).iter().any(|t| t == "asked 2"), "{ops:#?}");
+    assert!(
+        commands(&ops)
+            .iter()
+            .any(|(_, c)| matches!(c, DesktopCommand::SetQuitOnRequest(true))),
+        "{ops:#?}"
+    );
+    window(&mut app, WindowEvent::Reopen);
+    assert!(texts(&take(&mut app)).iter().any(|t| t == "reopened 1"));
+    // The app quits: its listener's promise keeps it pending until the
+    // timer it waits for runs.
+    assert!(app.has_quit_listeners());
+    app.quit();
+    assert!(app.quit_pending());
+    let at = app.next_timer().expect("the listener's timer");
+    app.run_timers(at + std::time::Duration::from_millis(60));
+    assert!(!app.quit_pending());
+}

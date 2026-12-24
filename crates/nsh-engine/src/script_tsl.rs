@@ -130,6 +130,19 @@ impl Script {
         self.app.borrow().has_posted()
     }
 
+    pub(crate) fn has_quit_listeners(&self) -> bool {
+        self.app.borrow().has_quit_listeners()
+    }
+
+    /// The app quits: the runtime's quit listeners run.
+    pub(crate) fn quit(&self) {
+        self.app.borrow_mut().quit();
+    }
+
+    pub(crate) fn quit_pending(&self) -> bool {
+        self.app.borrow().quit_pending()
+    }
+
     pub(crate) fn has_pending_ops(&self) -> bool {
         self.app.borrow().has_pending_ops()
     }

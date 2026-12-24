@@ -4964,9 +4964,28 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// Tells the [`Engine`] whether the app has quit listeners now.
     fn sync_quit_listeners(&self) {
         self.quit_listeners.store(
-            self.state.core.has_quit_listeners(),
+            self.has_quit_listeners(),
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// Whether the app listens to its quitting: the core's listeners, or
+    /// (ts-lite's runtime keeps its own) the script's.
+    fn has_quit_listeners(&self) -> bool {
+        #[cfg(all(feature = "tsl", not(feature = "js-core")))]
+        if self.script.as_ref().is_some_and(Script::has_quit_listeners) {
+            return true;
+        }
+        self.state.core.has_quit_listeners()
+    }
+
+    /// Whether the work the app's quit listeners started still runs.
+    fn quit_pending(&self) -> bool {
+        #[cfg(all(feature = "tsl", not(feature = "js-core")))]
+        if self.script.as_ref().is_some_and(Script::quit_pending) {
+            return true;
+        }
+        self.state.core.quit_pending()
     }
 
     /// The engine stops: runs the app's quit listeners and what they wait
@@ -4975,16 +4994,20 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// stay queued behind the shutdown, for the next app.
     #[cfg(not(target_arch = "wasm32"))]
     fn quit(&mut self, rx: &Receiver<Message>) {
-        if !self.state.core.has_quit_listeners() {
+        if !self.has_quit_listeners() {
             return;
         }
         let deadline = Instant::now() + QUIT_TIMEOUT;
         self.quitting = true;
         with_autorelease_pool(|| self.state.core.start_quit());
+        #[cfg(all(feature = "tsl", not(feature = "js-core")))]
+        if let Some(script) = &self.script {
+            script.quit();
+        }
         loop {
             let done = with_autorelease_pool(|| {
                 self.turn();
-                !self.state.core.quit_pending() || self.stopped
+                !self.quit_pending() || self.stopped
             });
             if done {
                 break;

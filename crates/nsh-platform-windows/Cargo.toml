@@ -104,6 +104,8 @@ nsh-testing = { workspace = true, features = ["agent"], optional = true }
 # A GPU view's renderer (`src/gpu_view.rs`'s tests).
 nsh-gpu.workspace = true
 env_logger.workspace = true
+# The UI set `tsl_run` registers beside `nsh-base` (`examples/extra`).
+nsh-extra = { path = "../nsh-extra", features = ["share", "speech", "location"] }
 
 # A TypeScript app on ts-lite: `--no-default-features --features tsl,...`.
 [[example]]

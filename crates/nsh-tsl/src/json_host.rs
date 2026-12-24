@@ -12,7 +12,7 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use nsh_core::{
-    JsonValue, NodeId, Style, StylePatch, StyleValue,
+    JsonValue, NodeId, StylePatch,
     element::{CallbackHandle, ClassInstance, JsCall, JsHost, JsKind, JsRaw, PropError},
 };
 
@@ -184,47 +184,6 @@ impl JsonHost {
     }
 }
 
-/// The style patch JSON object `value` sets (`warn` hears what it does not
-/// take).
-pub(crate) fn style_patch(
-    value: &JsonValue,
-    warn: &mut dyn FnMut(String),
-) -> (Box<Style>, StylePatch) {
-    let mut style = Box::<Style>::default();
-    let mut patch = StylePatch::default();
-    let mut add = |value: &JsonValue| {
-        let JsonValue::Object(map) = value else {
-            return;
-        };
-        for (key, v) in map {
-            let r = match v {
-                JsonValue::Number(n) => patch.set(
-                    &mut style,
-                    key,
-                    StyleValue::Number(n.as_f64().unwrap_or(0.0) as f32),
-                ),
-                JsonValue::String(t) => patch.set(&mut style, key, StyleValue::Str(t)),
-                JsonValue::Null => continue,
-                _ => {
-                    warn(format!(
-                        "style `{key}`: structured values are not supported yet"
-                    ));
-                    continue;
-                }
-            };
-            if let Err(e) = r {
-                warn(format!("style `{key}`: {e:?}"));
-            }
-        }
-    };
-    match value {
-        // `style={[a, b]}`: later ones win.
-        JsonValue::Array(items) => items.iter().for_each(&mut add),
-        v => add(v),
-    }
-    (style, patch)
-}
-
 impl JsHost for JsonHost {
     fn kind(&self, v: JsRaw) -> JsKind {
         // Slots past the arena (`undefined()`) are `undefined`.
@@ -313,7 +272,9 @@ impl JsHost for JsonHost {
     fn style(&self, v: JsRaw) -> Result<StylePatch, PropError> {
         let value = self.get(v);
         let mut warnings = Vec::new();
-        let (_, patch) = style_patch(&value, &mut |m| warnings.push(m));
+        // The same decoding as a host element's `style` (transform lists,
+        // shadow layers, animated values).
+        let (_, patch) = crate::style::decode(&value, &mut |m| warnings.push(m));
         for m in warnings {
             log::warn!("{m}");
         }

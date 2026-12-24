@@ -793,6 +793,27 @@ impl App {
         }
     }
 
+    /// Whether the app listens to its quitting (`Application.on("quit")`).
+    pub fn has_quit_listeners(&self) -> bool {
+        self.shared.borrow().desktop.quit_listeners
+    }
+
+    /// The app quits: its quit listeners run (`Application.on("quit")`).
+    pub fn quit(&mut self) {
+        desktop::call(
+            &mut self.vm,
+            &self.shared,
+            "quit",
+            nsh_core::ROOT_ID,
+            String::new(),
+        );
+    }
+
+    /// Whether the promises the quit listeners returned have not settled.
+    pub fn quit_pending(&self) -> bool {
+        self.shared.borrow().desktop.quit_pending
+    }
+
     /// Whether calls of TypeScript functions are waiting
     /// ([`App::run_posted`]).
     pub fn has_posted(&self) -> bool {

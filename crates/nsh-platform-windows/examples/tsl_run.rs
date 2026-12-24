@@ -22,7 +22,7 @@ fn main() -> std::process::ExitCode {
         env_logger::Env::default().default_filter_or("info,cranelift_jit=warn,cranelift=warn"),
     )
     .init();
-    nsh_platform_windows::set_ui_sets(vec![nsh_base::registry()]);
+    nsh_platform_windows::set_ui_sets(vec![nsh_base::registry(), nsh_extra::registry()]);
 
     let Some(arg) = std::env::args().nth(1) else {
         eprintln!("usage: tsl_run <App.tsx>");
@@ -86,7 +86,31 @@ fn main() -> std::process::ExitCode {
         asset_base: assets.map(AssetBase::Directory),
         ..defaults
     };
-    run_app(AppSource::Bundle(Bundle::ts_lite(shown, source)), options)
+    // The rest of `nsh.json` as `nsh dev` hands it to the engine: the main
+    // window's attributes (its title bar), the lifecycle options, the URL
+    // schemes and the declared capabilities.
+    let json = |key: &str| manifest.get(key).map(serde_json::Value::to_string);
+    let schemes: Vec<String> = manifest["schemes"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|s| s.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let bundle = Bundle::ts_lite(shown, source)
+        .with_main_window(json("window").as_deref())
+        .with_application(json("application").as_deref())
+        .with_url_schemes(schemes)
+        .with_app_id(manifest["id"].as_str());
+    let bundle = match bundle.with_capabilities_json(json("capabilities").as_deref()) {
+        Ok(bundle) => bundle,
+        Err(err) => {
+            eprintln!("nsh.json capabilities: {err}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    run_app(AppSource::Bundle(bundle), options)
 }
 
 #[cfg(not(target_os = "windows"))]

@@ -604,12 +604,85 @@ class ApplicationImpl implements ApplicationModule {
     return Promise.reject(error);
   }
 
-  // Its overloads' events and listeners.
+  // Its overloads' events and listeners: `quit`, `quitRequest` and
+  // `reopen` are heard; the others are not reported on ts-lite yet.
   on(event: any, listener: any): () => void {
     const name: string = event;
-    notYet(`Application.on("${name}")`);
-    return (): void => {};
+    if (name !== "quit" && name !== "quitRequest" && name !== "reopen") {
+      notYet(`Application.on("${name}")`);
+      return (): void => {};
+    }
+    const f: () => any = listener;
+    let list: Array<() => any> | undefined = appListeners.get(name);
+    if (list === undefined) {
+      list = [];
+      appListeners.set(name, list);
+    }
+    list.push(f);
+    if (list.length === 1) appListening(name, true);
+    let listening = true;
+    return (): void => {
+      if (!listening) return;
+      listening = false;
+      const l: Array<() => any> = appListeners.get(name)!;
+      const i = l.indexOf(f);
+      if (i >= 0) l.splice(i, 1);
+      if (l.length === 0) appListening(name, false);
+    };
   }
+}
+
+/** `Application.on`'s listeners by event, oldest first. */
+const appListeners: Map<string, Array<() => any>> = new Map<string, Array<() => any>>();
+
+/** Tells the host whether anything listens to `name`: the engine runs the
+ * quit listeners as the app quits; the platform's quit requests come to
+ * the app while it listens to them. */
+function appListening(name: string, on: boolean): void {
+  if (name === "quit") application("listenQuit", on ? "true" : "false");
+  else if (name === "quitRequest") application("listenQuitRequest", on ? "true" : "false");
+}
+
+/** `Application`'s event `name`: each listener runs, oldest first. */
+function appEvent(name: string): void {
+  const list: Array<() => any> | undefined = appListeners.get(name);
+  if (list === undefined) return;
+  for (const f of list.slice()) {
+    try {
+      handle((): void => {
+        f();
+      });
+    } catch (e) {
+      console.error(`an Application "${name}" listener failed: ${String(e)}`);
+    }
+  }
+}
+
+/** The app quits: each quit listener runs; the engine waits for the
+ * promises they return (200 ms at most, as nsh's). */
+function appQuit(): void {
+  const list: Array<() => any> | undefined = appListeners.get("quit");
+  if (list === undefined || list.length === 0) return;
+  const waits: Array<Promise<void>> = [];
+  for (const f of list.slice()) {
+    try {
+      const result: any = untracked((): any => f());
+      waits.push(
+        Promise.resolve(result).then(
+          (): void => {},
+          (e: any): void => {
+            console.error(`an Application "quit" listener failed: ${String(e)}`);
+          },
+        ),
+      );
+    } catch (e) {
+      console.error(`an Application "quit" listener failed: ${String(e)}`);
+    }
+  }
+  application("quitPending", "true");
+  Promise.all(waits).then((): void => {
+    application("quitPending", "false");
+  });
 }
 
 export const Application: ApplicationModule = new ApplicationImpl();
@@ -620,6 +693,15 @@ setDesktopListener((what: string, id: number, payload: string): void => {
   if (what === "menu") {
     const menu: MenuEventJson = payload === "" || payload === "null" ? {} : JSON.parse(payload);
     menuEvent(menu);
+    return;
+  }
+  if (what === "app") {
+    const e: { type: string } = JSON.parse(payload);
+    appEvent(e.type);
+    return;
+  }
+  if (what === "quit") {
+    appQuit();
     return;
   }
   // (The root's: the environment's state and title bar; the implicit
