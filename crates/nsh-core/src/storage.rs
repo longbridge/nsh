@@ -8,7 +8,10 @@
 //! disk. Every change is handed to the
 //! backend, which writes it where it may block (the file backend on a
 //! thread of its own). A value the backend refuses at once (the browser's
-//! `localStorage`) is not kept, as one past the quota. What another writer
+//! `localStorage`) is not kept, as one past the quota. The promises of TS
+//! changes settle once the backend has the change on the device
+//! ([`StorageBackend::flush`]); one it could not write stays in memory,
+//! where others may have read it already. What another writer
 //! changes in the backend's entries (another browser tab of the app) the
 //! platform hands in ([`changed_elsewhere`]). Every app has its storage:
 //! what the host decides is where it is kept. The quota is checked here, in
@@ -56,6 +59,14 @@ pub trait StorageBackend: Send + Sync {
     /// the entries stay as they were); a removal stays done in memory
     /// (logged), as the app asked.
     fn write(&self, change: StorageChange) -> Result<(), String>;
+    /// Calls `done`, on any thread, once every change written so far is on
+    /// the device, or with the error that keeps one of them off it. TS
+    /// changes wait for this, so `done` must be called. The default is for
+    /// a backend whose [`write`](Self::write) returns once the change is
+    /// kept: there is nothing to wait for.
+    fn flush(&self, done: Box<dyn FnOnce(std::io::Result<()>) + Send>) {
+        done(Ok(()));
+    }
 }
 
 /// Names the backend only, so that platforms' options holding one can
@@ -88,7 +99,8 @@ impl Storage {
 
     /// Sets `key` to `value` (TS: `setItem`); fails when the storage would
     /// grow past [`QUOTA`] or the device refuses the value (the browser's
-    /// own quota, storage the user blocked), keeping what it held.
+    /// own quota, storage the user blocked), keeping what it held. The disk
+    /// is written after this returns, where an error is logged.
     pub fn set_item(key: impl Into<String>, value: impl Into<String>) -> Result<(), StorageFull> {
         crate::element::with_storage(|s| s.set(key.into(), value.into()))
     }
@@ -194,45 +206,47 @@ pub(crate) struct Store {
     view: u64,
 }
 
-/// The changes made elsewhere one watch has not taken yet: filled under
-/// the entries' lock from any thread, taken on its core's engine thread.
-#[derive(Default)]
-struct Inbox {
-    state: Mutex<InboxState>,
+/// What one core's task waits for and has not taken yet (the changes made
+/// elsewhere, a flush's outcome): filled from any thread, taken on its
+/// core's engine thread.
+struct Inbox<T> {
+    state: Mutex<InboxState<T>>,
 }
 
-#[derive(Default)]
-struct InboxState {
-    changes: VecDeque<StorageChange>,
+struct InboxState<T> {
+    items: VecDeque<T>,
     waker: Option<Waker>,
 }
 
-impl Inbox {
-    fn push(&self, change: StorageChange) {
+impl<T> Default for Inbox<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(InboxState {
+                items: VecDeque::new(),
+                waker: None,
+            }),
+        }
+    }
+}
+
+impl<T> Inbox<T> {
+    fn push(&self, item: T) {
         let waker = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.changes.push_back(change);
+            state.items.push_back(item);
             state.waker.take()
         };
         if let Some(waker) = waker {
             waker.wake();
         }
     }
-}
 
-/// A watch of the changes made to the entries elsewhere ([`Store::watch`]),
-/// until dropped.
-pub(crate) struct Watch {
-    inbox: Arc<Inbox>,
-}
-
-impl Watch {
-    /// The next change made elsewhere, in order.
-    pub(crate) async fn next(&self) -> StorageChange {
+    /// The next item, in order.
+    async fn next(&self) -> T {
         std::future::poll_fn(|cx| {
-            let mut state = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
-            match state.changes.pop_front() {
-                Some(change) => Poll::Ready(change),
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.items.pop_front() {
+                Some(item) => Poll::Ready(item),
                 None => {
                     state.waker = Some(cx.waker().clone());
                     Poll::Pending
@@ -241,12 +255,25 @@ impl Watch {
         })
         .await
     }
+}
+
+/// A watch of the changes made to the entries elsewhere ([`Store::watch`]),
+/// until dropped.
+pub(crate) struct Watch {
+    inbox: Arc<Inbox<StorageChange>>,
+}
+
+impl Watch {
+    /// The next change made elsewhere, in order.
+    pub(crate) async fn next(&self) -> StorageChange {
+        self.inbox.next().await
+    }
 
     /// The next change made elsewhere, if one came.
     #[cfg(test)]
     fn try_next(&self) -> Option<StorageChange> {
         let mut state = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.changes.pop_front()
+        state.items.pop_front()
     }
 }
 
@@ -254,7 +281,7 @@ impl Watch {
 struct Watcher {
     /// The [`Store::view`] it watches from: its changes are its own.
     view: u64,
-    inbox: Weak<Inbox>,
+    inbox: Weak<Inbox<StorageChange>>,
 }
 
 /// The next [`Store::view`].
@@ -348,6 +375,21 @@ impl Store {
     /// Removes every entry.
     pub(crate) fn clear(&self) {
         self.entries().clear(self.view)
+    }
+
+    /// Waits until every change made so far is on the device
+    /// ([`StorageBackend::flush`]), asked now: the future only waits.
+    pub(crate) fn flush(&self) -> impl Future<Output = std::io::Result<()>> + use<> {
+        let outcome = Arc::new(Inbox::default());
+        let backend = self.entries().backend.clone();
+        match backend {
+            Some(backend) => {
+                let outcome = outcome.clone();
+                backend.flush(Box::new(move |kept| outcome.push(kept)));
+            }
+            None => outcome.push(Ok(())),
+        }
+        async move { outcome.next().await }
     }
 
     /// Watches the changes made to the entries elsewhere: by other cores,
