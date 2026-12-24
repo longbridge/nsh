@@ -2037,9 +2037,18 @@ final class Mounter {
         Dynamic old = statics.get(id);
         statics.put(id, d);
         Decor decor = decor(v);
-        // A transition animates from what is on screen now.
+        // A transition animates from what is on screen now: during another one, what its last frame showed.
+        ValueAnimator running = transitions.get(id);
+        Dynamic shown = transitionLooks.get(id);
         Snapshot from = fx.transitionProps != 0 && old != null && v.isAttachedToWindow()
-                ? new Snapshot(v, decor, old, AnimatorTween.of(transitions.get(id))) : null;
+                ? new Snapshot(v, decor, shown != null ? shown : old, AnimatorTween.of(running)) : null;
+        // A running transition ends here for a style without a transition: its remaining frames would put the look it
+        // was heading for back over this one, and leave it there. (When `from != null`, `transition` reads `running`
+        // for velocity handoff and cancels it there.)
+        if (from == null && running != null) {
+            running.cancel();
+            transitionLooks.remove(id);
+        }
         if (decor != null) {
             for (int i = 0; i < 4; i++) {
                 decor.radii[i] = radii[i] * density;
@@ -2108,6 +2117,8 @@ final class Mounter {
     /** The effects last applied to each view. */
     final SparseArray<Effects> effects = new SparseArray<>();
     private final SparseArray<ValueAnimator> transitions = new SparseArray<>();
+    /** What the last frame of each running transition showed. */
+    private final SparseArray<Dynamic> transitionLooks = new SparseArray<>();
     private final SparseArray<ValueAnimator> keyframeAnimators = new SparseArray<>();
     private final SparseArray<Effects.Motion> motions = new SparseArray<>();
 
@@ -2263,13 +2274,16 @@ final class Mounter {
             // back).
             if (decor != null) System.arraycopy(decor.borderColors, 0, now.borderColors, 0, 4);
             applyDynamic(v, now);
+            transitionLooks.put(id, now);
             Decor.owner(v).invalidate();
         };
         a.addUpdateListener(animation -> show.run());
         a.addListener(new AnimatorListenerAdapter() {
             @Override
             public void onAnimationEnd(Animator animation) {
-                if (transitions.get(id) == animation) transitions.remove(id);
+                if (transitions.get(id) != animation) return;
+                transitions.remove(id);
+                transitionLooks.remove(id);
                 if (decor != null && decor.cornersMove()) {
                     cornersChanged(v, decor, false);
                     Decor.owner(v).invalidate();
@@ -2308,6 +2322,7 @@ final class Mounter {
     private void stopEffects(int id) {
         ValueAnimator transition = transitions.get(id);
         transitions.remove(id);
+        transitionLooks.remove(id);
         if (transition != null) transition.cancel();
         ValueAnimator keyframes = keyframeAnimators.get(id);
         keyframeAnimators.remove(id);
@@ -2329,6 +2344,7 @@ final class Mounter {
         // Their end listeners remove them from these maps: clear first.
         layoutAnimators.clear();
         transitions.clear();
+        transitionLooks.clear();
         keyframeAnimators.clear();
         heldKeyframes.clear();
         motions.clear();
