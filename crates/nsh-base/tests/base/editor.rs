@@ -2932,6 +2932,83 @@ fn the_gutter_fits_line_numbers_in_a_proportional_font() {
     assert_eq!(layout.expect("a number").bounds.size.width, px(480.0));
 }
 
+/// A font registered after the editor shows makes the digits wider: the
+/// next edit gives them the room, with the editor's own numbers too.
+#[test]
+fn the_gutter_fits_line_numbers_in_a_font_that_comes_late() {
+    use super::rich_editor::sizing::ProportionalWrapEngine;
+
+    /// Its digits are as wide as `W`s once it has a font.
+    struct Late(std::cell::Cell<bool>);
+
+    impl nsh_core::TextEngine for Late {
+        type Prepared = <ProportionalWrapEngine as nsh_core::TextEngine>::Prepared;
+
+        fn prepare(&self, text: &nsh_core::AttributedText) -> Self::Prepared {
+            let mut text = text.clone();
+            if self.0.get() {
+                text.text = text.text.replace(|c: char| c.is_ascii_digit(), "W");
+            }
+            ProportionalWrapEngine.prepare(&text)
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, width: Option<Points>) -> Size<Points> {
+            ProportionalWrapEngine.measure(prepared, width)
+        }
+
+        fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> nsh_core::TextLayout {
+            ProportionalWrapEngine.layout(prepared, size)
+        }
+
+        fn lines(&self, layout: &nsh_core::TextLayout) -> Vec<nsh_core::TextLine> {
+            ProportionalWrapEngine.lines(layout)
+        }
+
+        fn caret_rect(
+            &self,
+            layout: &nsh_core::TextLayout,
+            position: nsh_core::TextPosition,
+        ) -> Option<Bounds<Points>> {
+            ProportionalWrapEngine.caret_rect(layout, position)
+        }
+
+        fn register_font(&self, _: &[u8]) -> Result<(), String> {
+            self.0.set(true);
+            Ok(())
+        }
+    }
+
+    #[component]
+    fn LateNumbered() -> impl IntoElement {
+        view()
+            .test_id("editor")
+            .w(px(900.0))
+            .h(px(200.0))
+            .child(editor().default_value("one\ntwo\nthree").size_full())
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(900.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<LateNumbered>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start_with_text_engine(config, || Late(std::cell::Cell::new(false)))
+        .expect("the engine starts");
+    see(&mut app, "three");
+    let width = |app: &Headless| {
+        let layout = app.screen().layout("text:2").unwrap();
+        layout.expect("a number").bounds.size.width
+    };
+    // Room for two digits.
+    assert_eq!(width(&app), px(40.0));
+    app.engine().control().register_font(b"a font".to_vec());
+    app.settle();
+    app.type_text("id:editor", "x").unwrap();
+    app.settle();
+    assert_eq!(width(&app), px(240.0));
+}
+
 /// With soft wrap a wider gutter wraps the lines sooner, which moves lines
 /// out of the rows made. A wide text among those must not make the gutter
 /// narrow again, and so back and forth.

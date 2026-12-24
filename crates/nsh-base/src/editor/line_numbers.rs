@@ -226,6 +226,7 @@ struct Widest {
     function: u32,
     lines: usize,
     css: String,
+    zero: Points,
     width: Points,
 }
 
@@ -237,6 +238,7 @@ impl Widest {
         let grows = self.function == function
             && self.lines == lines
             && self.css == ruler.css
+            && self.zero == ruler.zero
             && texts.iter().all(same);
         let now = texts.values().map(|text| ruler.width(text));
         let now = now.fold(px(0.0), Points::max);
@@ -244,6 +246,7 @@ impl Widest {
         self.function = function;
         self.lines = lines;
         self.css.clone_from(&ruler.css);
+        self.zero = ruler.zero;
         self.texts = texts.clone();
         self.width
     }
@@ -266,11 +269,14 @@ impl Ruler {
     /// The most texts `measured` holds.
     const MEASURED: usize = 4096;
 
+    /// The texts are measured in `css` from now on. The digit is measured
+    /// each time: a font registered late gives the same `css` other widths.
     fn set_font(&mut self, css: String) {
-        if self.css == css {
+        let zero = text_width(&css, "0");
+        if self.css == css && self.zero == zero {
             return;
         }
-        self.zero = text_width(&css, "0");
+        self.zero = zero;
         let same = |text: &str| (text_width(&css, text) - self.zero).0.abs() < 0.05;
         self.monospaced = same("i") && same("W");
         self.measured.clear();
