@@ -31,6 +31,7 @@ pub(crate) mod language;
 pub(crate) mod languages;
 pub(crate) mod layout;
 pub(crate) mod line_break;
+mod line_numbers;
 mod movement;
 mod parts;
 mod search;
@@ -59,6 +60,7 @@ pub use highlighter::{
 pub use hooks::{EditorBounds, EditorHoverEvent, EditorTextPressEvent};
 pub use languages::{EditorLanguage, register_highlighter, register_language};
 pub use layout::EditorScrollBeyond;
+pub use line_numbers::EditorLineNumbers;
 use nsh_core::prelude::*;
 pub use parts::{EditorClasses, EditorPart, EditorStyles};
 pub use touch::EditorRect;
@@ -92,9 +94,10 @@ pub struct EditorProps {
     /// The editor takes the focus when it appears.
     #[prop(default)]
     pub auto_focus: Prop<bool>,
-    /// The gutter's line numbers (default true).
-    #[prop(default = true)]
-    pub line_numbers: Prop<bool>,
+    /// The gutter's line numbers (default true), or the text a function
+    /// gives each line, counted from 0.
+    #[prop(default)]
+    pub line_numbers: Prop<EditorLineNumbers>,
     /// Long lines wrap at the editor's width, rather than scrolling
     /// sideways.
     #[prop(default)]

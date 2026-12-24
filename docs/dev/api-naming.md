@@ -1066,6 +1066,8 @@ and `Input`'s React Native names follow the rules as well.
 | **Editor ref methods** (`nsh/base`) | | | |
 | Monaco `revealLine` | `scrollToLine(line)` (Rust `scroll_to_line`) | Scrolls a zero-based buffer line into view | Unfolds the folds that hide the line |
 | Monaco `revealRangeAtTop` / `revealLineNearTop` | `revealLineAtTop(line)` (Rust `reveal_line_at_top`) | Places a buffer line at the top | Lines start at 0 as in `scrollToLine`. The editor holds the line at the top while layout settles. A hidden line resolves to the start of its fold. |
+| **Editor's line numbers** (`nsh/base`) | | | |
+| `EditorState::line_number(bool)`; the text is always the row's number | `lineNumbers: boolean \| ((line: number) => string)`; Rust `EditorLineNumbers` (`From<bool>`, `EditorLineNumbers::from_fn`) | Monaco `lineNumbers: (lineNumber: number) => string`; CodeMirror `lineNumbers({ formatNumber })` | The released prop takes a function, as `scrollBeyondLastLine` takes a number, rather than a second prop. Lines start at 0 as in `onLineNumberPress`, where Monaco's start at 1. No `"relative"` or `"interval"` as Monaco has: a function says them. `from_fn` is `TickFormat`'s |
 | **Editor's completion** (`nsh/base`) | | | |
 | Monaco and LSP `CompletionItem.additionalTextEdits` | `EditorCompletionItem.additionalTextEdits?: (EditorEdit)[] \| null` | `Editor.edit` | The same optional field as Monaco and LSP. It reuses the editor's `{ range, text }` for replacements in one undo step. `onCompletionAccept` runs after insertion. |
 | **Editor's decorations** (`nsh/base`) | | | |
