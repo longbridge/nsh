@@ -1035,6 +1035,19 @@ fn context(font_map: &pango::FontMap, rendering: FontRendering, draw: bool) -> p
     context
 }
 
+/// The height of a line of `font` and its line gap, as a text is measured.
+/// A widget's own context may round them: GTK 4.14 hints its metrics.
+pub(crate) fn line_height_and_gap(
+    font_map: &pango::FontMap,
+    font: &pango::FontDescription,
+) -> (f32, f32) {
+    let context = context(font_map, font_rendering(), false);
+    let metrics = context.metrics(Some(font), None);
+    let height = metrics.ascent() + metrics.descent();
+    let pixels = |units: i32| units as f32 / pango::SCALE as f32;
+    (pixels(height), pixels((metrics.height() - height).max(0)))
+}
+
 /// `PangoLogAttr::is_line_break` and `is_mandatory_break`: the first two
 /// bits of each attribute (a `guint` of bit fields, which the bindings do
 /// not expose; low bits first on little-endian targets).

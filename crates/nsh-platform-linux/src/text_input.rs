@@ -1532,9 +1532,11 @@ impl LineBoxes {
         }
         self.fonts.clear();
         self.main = font_line(view, &measured.1, "Ag");
-        let metrics = view.pango_context().metrics(Some(&measured.1), None);
-        let gap = metrics.height() - metrics.ascent() - metrics.descent();
-        self.natural = natural_line(self.main.1, gap.max(0) as f32 / gtk::pango::SCALE as f32);
+        let map = view.pango_context().font_map();
+        let (line, gap) = map.map_or((self.main.1, 0.0), |map| {
+            crate::text::line_height_and_gap(&map, &measured.1)
+        });
+        self.natural = natural_line(line, gap);
         let main = self.plain_box(height);
         view.set_pixels_above_lines(main.above);
         view.set_pixels_below_lines(main.below);
@@ -1664,6 +1666,8 @@ impl LineBoxes {
         let (mut above, mut below) = natural_pixels(self.natural, self.main, lead);
         let inside = above + below;
         let height = self.natural - inside as f32;
+        let font_size = font.size() as f32 / gtk::pango::SCALE as f32;
+        let center = shared_center(self.natural, lead, &runs, font_size);
         if composing {
             // GTK does not shrink the composition: its line takes them.
             (above, below) = (0, 0);
@@ -1675,7 +1679,7 @@ impl LineBoxes {
                 above,
                 below,
                 inside,
-                shrink: natural_factor(height, lead, font),
+                shrink: natural_factor(height, center, font),
             };
             if boxes.last().is_none_or(|(_, last)| *last != b) {
                 boxes.push((start, b));
@@ -1791,11 +1795,7 @@ fn leading_font(main: (f32, f32), runs: &[(FontMetrics, i32)]) -> Option<FontMet
     const SHORT: i32 = 16;
     let fonts = runs.iter().map(|(font, _)| *font);
     let highest = fonts.clone().max_by(|a, b| a.height.total_cmp(&b.height))?;
-    let (mut longest, mut stretch) = (0, 0);
-    for (font, chars) in runs {
-        stretch = if *font == highest { 0 } else { stretch + chars };
-        longest = longest.max(stretch);
-    }
+    let longest = longest_without(highest, runs);
     let main = fonts.clone().find(|font| font.height == main.1);
     Some(main.filter(|_| longest > SHORT).unwrap_or(highest))
 }
@@ -1820,18 +1820,53 @@ fn natural_pixels(height: f32, main: (f32, f32), lead: FontMetrics) -> (i32, i32
     if off > 0.0 { (0, pixels) } else { (pixels, 0) }
 }
 
-/// The line height factor of `font` in a paragraph whose `lead` font makes
-/// lines `height` high. The factor scales a run around its center.
-fn natural_factor(height: f32, lead: FontMetrics, font: FontMetrics) -> f32 {
-    let center = lead.center();
+/// The center above the baseline of a paragraph's lines, `line` high: that of
+/// the `lead` font. A higher font whose center is far from it, as Chinese
+/// beside Liberation Mono, has little left of its height, and lines of it
+/// alone would overlap. Where so much of it stands together that it may fill a
+/// line, the center moves towards the higher font's, up to halfway: it gets
+/// what the lead loses.
+fn shared_center(line: f32, lead: FontMetrics, runs: &[(FontMetrics, i32)], font_size: f32) -> f32 {
+    // Chinese characters are an em wide, and a little lower than one.
+    const SHORT: i32 = 8;
+    let least = 0.95 * font_size;
+    let fonts = runs.iter().map(|(font, _)| *font);
+    let highest = fonts.max_by(|a, b| a.height.total_cmp(&b.height));
+    let Some(highest) = highest.filter(|font| *font != lead) else {
+        return lead.center();
+    };
+    if longest_without(lead, runs) <= SHORT {
+        return lead.center();
+    }
+    let away = highest.center() - lead.center();
+    // A line loses the distance to its center on both sides.
+    let short = least - (line - 2.0 * away.abs());
+    lead.center() + (short / 2.0).clamp(0.0, away.abs() / 2.0).copysign(away)
+}
+
+/// The most characters that stand together in `runs` without `font`.
+fn longest_without(font: FontMetrics, runs: &[(FontMetrics, i32)]) -> i32 {
+    let (mut longest, mut stretch) = (0, 0);
+    for (other, chars) in runs {
+        stretch = if *other == font { 0 } else { stretch + chars };
+        longest = longest.max(stretch);
+    }
+    longest
+}
+
+/// The line height factor of `font` in a paragraph whose lines are `height`
+/// high around `center` above the baseline ([`shared_center`]). The factor
+/// scales a run around its own center.
+fn natural_factor(height: f32, center: f32, font: FontMetrics) -> f32 {
     // A line reaches to its baseline, also from a run scaled off it.
     let scaled = height.min(2.0 * (height - center.abs())).max(1.0);
-    if font == lead {
-        return scaled / font.height.max(1.0);
-    }
     // As much as fits on either side of its center; 0 is no factor.
     let half = (scaled / 2.0 - (center - font.center()).abs()).max(0.0);
-    (2.0 * half / font.height.max(1.0)).clamp(0.01, 1.0)
+    let factor = (2.0 * half / font.height.max(1.0)).max(0.01);
+    if font.center() == center {
+        return factor;
+    }
+    factor.min(1.0)
 }
 
 /// The box of a paragraph whose line has `metrics` (ascent, height) among
@@ -2591,7 +2626,7 @@ mod tests {
         // How far a line of `fonts` reaches above and below its baseline.
         let reach = |height: f32, lead: FontMetrics, fonts: &[FontMetrics]| {
             fonts.iter().fold((0f32, 0f32), |(above, below), font| {
-                let half = font.height * natural_factor(height, lead, *font) / 2.0;
+                let half = font.height * natural_factor(height, lead.center(), *font) / 2.0;
                 (
                     above.max(half + font.center()),
                     below.max(half - font.center()),
@@ -2609,7 +2644,7 @@ mod tests {
         // Beside the main font the others shrink into its box, which is as
         // on a line of its own.
         assert_eq!(natural_pixels(18.5, main, latin), (0, 0));
-        assert_eq!(natural_factor(18.5, latin, latin), 18.5 / 18.0);
+        assert_eq!(natural_factor(18.5, latin.center(), latin), 18.5 / 18.0);
         let (above, below) = reach(18.5, latin, &[latin, cjk, emoji]);
         assert!((above - 14.75).abs() < 0.01, "{above}");
         assert!((below - 3.75).abs() < 0.01, "{below}");
@@ -2626,6 +2661,24 @@ mod tests {
             assert!((above + below - height).abs() < 0.01, "{fonts:?}");
             assert!((over as f32 + above - main.0 - 0.25).abs() <= 0.5);
         }
+        // Centers that are close stay the lead's; far ones are shared where
+        // the higher font may fill a line, and the two fonts still fit the
+        // height together.
+        let center = shared_center(18.5, latin, &[(cjk, 40), (latin, 20)], 16.0);
+        assert_eq!(center, latin.center());
+        // Liberation Mono and Noto Sans CJK at 13 px.
+        let (mono, cjk) = (font((10.8, 14.7)), font((15.1, 18.8)));
+        let center = shared_center(14.7, mono, &[(cjk, 8), (mono, 20)], 13.0);
+        assert_eq!(center, mono.center());
+        let center = shared_center(14.7, mono, &[(cjk, 9), (mono, 20)], 13.0);
+        let reach = [mono, cjk].map(|font| {
+            let half = font.height * natural_factor(14.7, center, font) / 2.0;
+            assert!(2.0 * half > 12.3, "{half} of {font:?}");
+            (half + font.center(), half - font.center())
+        });
+        let above = reach[0].0.max(reach[1].0);
+        let below = reach[0].1.max(reach[1].1);
+        assert!(above + below < 14.71, "{above} and {below}");
     }
 
     /// Whether Chinese is drawn in a fallback font here. CI's runners have no
@@ -2777,23 +2830,105 @@ mod tests {
                     (name, *lines, end(view).expect("laid out"), *height)
                 })
                 .collect();
+            let hinted = window.pango_context().is_round_glyph_positions();
             window.destroy();
             for (name, lines, got, height) in heights {
                 // A text view's paragraphs are whole pixels high, and Pango
                 // rounds each of their lines a little.
                 let slack = 0.55 * lines.max(1) as f32;
                 let off = got as f32 - height;
+                // There fallback fonts are rounded too, over all the lines.
+                let under = if hinted { 0.01 * height } else { 0.0 };
                 // Beside more Latin text the lines of Chinese alone shrink too.
                 let least = if name.contains("\u{6587} wrapped wrapped \u{4e2d}") {
                     -0.2 * height
                 } else {
-                    -slack
+                    -slack - under
                 };
+                // The empty line at the end has no character to tag: there GTK
+                // 4.14 rounds the font's ascent and descent up.
+                let empty = name.ends_with(r#""""#) || name.ends_with(r#"\n""#);
+                let slack = if hinted && empty { slack + 1.4 } else { slack };
                 assert!(
                     (least..=slack).contains(&off),
                     "{name}: {got}, and {height} as a text"
                 );
             }
+        });
+    }
+
+    /// No line of a paragraph in two fonts runs into the next, also where the
+    /// fonts' centers are far apart, as Liberation Mono's and a Chinese one's.
+    #[test]
+    fn natural_lines_do_not_overlap() {
+        crate::gtk_test::run(|| {
+            if !has_chinese_font() {
+                return;
+            }
+            let window = gtk::Window::new();
+            let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            window.set_child(Some(&column));
+            window.present();
+            let cjk = "\u{4e2d}\u{6587}".repeat(30);
+            let mut views = Vec::new();
+            for family in ["Liberation Sans", "Liberation Mono"] {
+                for font_size in [13.0, 16.0, 20.0] {
+                    let style = ResolvedTextStyle {
+                        font_size: Points(font_size),
+                        font_family: Some(nsh_core::FontFamily::new(family)),
+                        ..Default::default()
+                    };
+                    let provider = gtk::CssProvider::new();
+                    provider.load_from_string(&css(&InputConfig {
+                        style,
+                        ..Default::default()
+                    }));
+                    for text in [
+                        // Either font leads.
+                        format!("{cjk} https://example.com/a/long/address {cjk}"),
+                        format!("{cjk} word {cjk}"),
+                        format!("{} {cjk}", "wrapped text ".repeat(12)),
+                    ] {
+                        let view = gtk::TextView::new();
+                        view.set_wrap_mode(gtk::WrapMode::WordChar);
+                        view.set_size_request(220, -1);
+                        view.set_halign(gtk::Align::Start);
+                        add_provider(&view, &provider);
+                        column.append(&view);
+                        let mut boxes = LineBoxes::default();
+                        boxes.configure(&view, &style);
+                        view.buffer().set_text(&text);
+                        boxes.apply(&view, 0, 0, "");
+                        views.push((family, font_size, text, view));
+                    }
+                }
+            }
+            assert!(crate::gtk_test::wait_until(|| {
+                views.iter().all(|(.., view)| {
+                    let start = view.buffer().start_iter();
+                    view.width() == 220 && view.line_yrange(&start).1 > 0
+                })
+            }));
+            let mut close = Vec::new();
+            for (family, size, text, view) in &views {
+                // A caret is as high as its font's run: only those of lines
+                // that start in the same font tell how far apart they are.
+                let mut at = view.buffer().start_iter();
+                let caret = |at: &gtk::TextIter| (at.char().is_ascii(), view.iter_location(at).y());
+                let mut last = caret(&at);
+                while view.forward_display_line(&mut at) && !at.is_end() {
+                    let next = caret(&at);
+                    let step = (next.1 - last.1) as f32;
+                    // Characters are a little lower than the font size, and
+                    // carets whole pixels.
+                    if next.0 == last.0 && step < 0.94 * size - 1.0 {
+                        close.push(format!("{family} at {size}: {step} in {text:?}"));
+                    }
+                    last = next;
+                }
+            }
+            window.destroy();
+            assert!(close.is_empty(), "{close:#?}");
         });
     }
 
@@ -2860,6 +2995,12 @@ mod tests {
     #[test]
     fn a_composition_keeps_the_other_lines() {
         crate::gtk_test::run(|| {
+            // GTK 4.14 asks for a composition without its caret, which the
+            // bindings write all the same.
+            if gtk::minor_version() <= 14 {
+                eprintln!("skipped: this GTK cannot test an input method");
+                return;
+            }
             if !has_chinese_font() {
                 return;
             }

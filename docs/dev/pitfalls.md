@@ -1051,7 +1051,9 @@ Things that were found the hard way. Read the section of the area you change bef
   depend on the wrapped line a run is on: that takes a second layout of the text for each width, which doubled the
   time of a resize. GTK gives an input method's composition no line height (`add_preedit_attrs`), so one in a taller
   fallback font makes its own line taller until it is committed. A tag needs a character, so the empty line at the end
-  of the text only has the view's pixels, and a paragraph's height is rounded to whole pixels. In a label a fallback
+  of the text only has the view's pixels, and a paragraph's height is rounded to whole pixels. GTK 4.14 (Ubuntu 24.04)
+  hints a text view's font metrics, so a font there is up to 2 px higher than in a text: measure the line with the text
+  engine's context (`text::line_height_and_gap`), never with the view's. In a label a fallback
   font moves the line's baseline down instead, so a multiline placeholder is placed by its baseline
   (`placeholder_lift`).
 - **A text view draws its caret with its own node's `caret-color`**, not its `text` child's: a rule that hides the caret
