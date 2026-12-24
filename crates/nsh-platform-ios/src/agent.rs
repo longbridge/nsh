@@ -598,7 +598,7 @@ impl IosNative {
 
 /// How long a menu takes to open a submenu or to close, or a screen to
 /// finish its push or pop, at most.
-const SYSTEM_MOVES: Duration = Duration::from_secs(2);
+const SYSTEM_MOVES: Duration = Duration::from_secs(5);
 
 /// The middle of `view` in `window`'s points.
 fn middle(view: &UIView, window: &UIWindow) -> (f64, f64) {

@@ -4,9 +4,9 @@
 //! or a hardware keyboard's opens the system's menu at once, without asking
 //! JS. The menu is made from the `items` prop as it changes, an open one
 //! included; a chosen action emits `select` with the app's id, or
-//! `selectOpen` when it keeps the menu open (`closeOnSelect` false). The menu grows out of the
-//! app's content around the button (its preview), which UIKit hides while
-//! the menu is up, as it does a system button.
+//! `selectOpen` when it keeps the menu open (`closeOnSelect` false). The
+//! menu grows out of the app's content around the button (its preview),
+//! which UIKit hides while the menu is up, as it does a system button.
 //!
 //! The button is what VoiceOver reaches inside the element (named by
 //! `accessibilityLabel`, with `accessibilityHint` describing its action):
@@ -369,8 +369,8 @@ fn find(menu: &UIMenu, id: &NSString) -> Option<Retained<UIMenu>> {
         .find_map(|child| find(&child, id))
 }
 
-/// The elements of the menu identified by `under`; `single` when that menu is a single
-/// selection.
+/// The elements of the menu identified by `under`; `single` when that menu
+/// is a single selection.
 fn level(
     under: &str,
     entries: &[Entry],

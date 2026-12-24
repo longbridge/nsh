@@ -1,9 +1,9 @@
 //! `nsh/base`'s `ContextMenu` given `items`, on iOS: the system's context
 //! menu (`UIContextMenuInteraction`), made from the mounted items, which
-//! change an open one too, and answered natively; the trigger is what the system lifts, or the app's
-//! preview when it has one. JS hears about it afterwards: `open`, then a
-//! chosen action's `select` with the app's id (or `previewPress`), then
-//! `close`; an action that keeps the menu open is a `selectOpen`, told at
+//! change an open one too, and answered natively; the trigger is what the
+//! system lifts, or the app's preview when it has one. JS hears about it
+//! afterwards: `open`, then a chosen action's `select` with the app's id
+//! (or `previewPress`), then `close`; an action that keeps the menu open is a `selectOpen`, told at
 //! once.
 
 use std::{
