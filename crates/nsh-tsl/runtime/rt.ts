@@ -292,23 +292,19 @@ export function bindProp(node: ViewNode, name: string, get: () => any): void {
   });
 }
 
-/** A key `for...in` gives on props as the prop's name: ts-lite gives an
- * accessor's (`Object.defineProperty`, merged props) as its slot,
- * `#get:name`; "" for its other slots. Temporary (docs/nsh-integration.md
- * in the ts-lite repository). */
-export function propKey(key: string): string {
-  if (key.length === 0 || key.charCodeAt(0) !== 35) return key;
-  return key.startsWith("#get:") ? key.slice(5) : "";
-}
-
 export function spread(node: ViewNode, source: any, skip?: any): void {
+  // (An `undefined` never sent is left out: a props object has every
+  // property its type declares, which would reset and warn of each.)
+  const sent: Set<string> = new Set<string>();
   renderEffect((): void => {
     const s: any = typeof source === "function" ? source() : source;
-    for (const key in s) {
-      const k = propKey(key);
-      if (k === "" || k === "children") continue;
+    for (const k in s) {
+      if (k === "children") continue;
       if (skip !== undefined && skip !== null && skip[k] !== undefined) continue;
-      prop(node, k, s[k]);
+      const value: any = s[k];
+      if (value === undefined && !sent.has(k)) continue;
+      sent.add(k);
+      prop(node, k, value);
     }
   });
 }
@@ -443,9 +439,7 @@ export function merge<P extends object, R>(c: (props: P) => R, ...parts: (Partia
   }
   for (let i = 0; i < sources.length; i++) {
     const src: any = sources[i]();
-    for (const key in src) {
-      const k = propKey(key);
-      if (k === "") continue;
+    for (const k in src) {
       Object.defineProperty(out, k, {
         get: (): any => {
           for (let j = sources.length - 1; j >= 0; j--) {
