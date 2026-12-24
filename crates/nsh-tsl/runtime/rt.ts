@@ -27,6 +27,7 @@ import {
   Owner,
 } from "nsh-reactive";
 import type { Bounds, InputRef, JSX, ListRef, NativeComponentRef, Point, RevealOptions, ScrollRef } from "nsh:types";
+import { installWeb } from "nsh:web";
 // The declarations' types (that module imports `nsh:impl`, which imports this
 // one: types only).
 import type { ListProps, ListSlot, ReadonlyListSource } from "nsh:decl.d.ts";
@@ -343,6 +344,9 @@ export function font(url: string, family: string): string {
   addFont(url);
   return family;
 }
+
+// The web globals' host (`fetch`, `Blob`, `URL`, `crypto`).
+installWeb();
 
 /** Display frames: the `requestAnimationFrame` callbacks (`nsh:globals`),
  * with the time the frame began (`ago` ms before now). */

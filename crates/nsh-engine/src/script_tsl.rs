@@ -1,8 +1,8 @@
 //! The VM of a TypeScript app run by ts-lite (`nsh-tsl`, feature `tsl`), in
 //! place of QuickJS's ([`crate::script`]). An experiment: the app renders
-//! and gets its events; timers, the network, chunks, hot updates and the
-//! rest are not there yet (docs/nsh-integration.md in the ts-lite
-//! repository).
+//! and gets its events, and `fetch` goes through the engine's network;
+//! timers, chunks, hot updates and the rest are not there yet
+//! (docs/nsh-integration.md in the ts-lite repository).
 
 use std::{
     cell::RefCell,
@@ -172,11 +172,17 @@ impl Script {
         self.app.borrow_mut().take_fonts(out);
     }
 
-    pub(crate) fn take_network(&self, _: &mut NetworkQueue) {}
+    pub(crate) fn take_network(&self, out: &mut NetworkQueue) {
+        self.app.borrow_mut().take_network(&mut out.ops);
+    }
 
-    pub(crate) fn fetch_event(&self, _: u32, _: crate::FetchEvent) {}
+    pub(crate) fn fetch_event(&self, id: u32, event: crate::FetchEvent) {
+        self.app.borrow_mut().fetch_event(id, event);
+    }
 
-    pub(crate) fn fetch_refused(&self, _: u32, _: &str, _: &str) {}
+    pub(crate) fn fetch_refused(&self, id: u32, message: &str, url: &str) {
+        self.app.borrow_mut().fetch_refused(id, message, url);
+    }
 
     pub(crate) fn collect_garbage(&self) {
         self.app.borrow_mut().collect_garbage();

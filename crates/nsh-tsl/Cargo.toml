@@ -15,6 +15,8 @@ log.workspace = true
 # `declarations`: the UI sets' modules are named after them (ui_sets.rs).
 nsh-core = { workspace = true, features = ["declarations"] }
 serde_json.workspace = true
+# `crypto.randomUUID` and blob URLs, from the system's secure source.
+getrandom.workspace = true
 # The default theme's design tokens, under the app's (`nsh.json` "theme"):
 # the names `token()` takes (tokens.rs).
 nsh-base.workspace = true
