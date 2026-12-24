@@ -917,7 +917,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Whether `key` is in a subtree that no window shows.
-    fn out_of_window(&self, mut key: Key) -> bool {
+    pub(super) fn out_of_window(&self, mut key: Key) -> bool {
         while self.nodes[key as usize].parent != NO_KEY {
             key = self.nodes[key as usize].parent;
         }

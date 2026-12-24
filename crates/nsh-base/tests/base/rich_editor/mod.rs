@@ -23,7 +23,7 @@ mod node_view_presses;
 mod outer_scroll;
 mod position_scrolls;
 mod selection;
-mod sizing;
+pub(crate) mod sizing;
 mod structure;
 mod tables;
 mod tiptap;
