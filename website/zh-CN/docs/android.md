@@ -31,7 +31,8 @@ nsh run App.tsx --target android       # TSX 应用
 `nsh run` 给出警告）。NSH 使用 `--device <serial>` 或 `ANDROID_SERIAL` 指定的那台，否则使用第一台；
 连着多台时会提示用的是哪一台。对 Rust 应用，`nsh` 用你的 crate 构建应用的 `libnsh.so`，
 安装 APK 并启动它；修改 crate 的 Rust 代码会重新构建并安装。对 TSX 应用，`nsh` 会安装一个开发宿主 APK（只在运行时变化时重新构建），并通过
-`adb reverse` 转发开发服务器的端口，因此通过 USB 即可工作，无需共享网络；你保存时应用会更新，日志显示在终端中。宿主以应用的包名
+`adb reverse` 转发开发服务器的端口，因此通过 USB 即可工作，无需共享网络。像 `apksim`（`droidsim`，通过 `adbd` 连接）这样的宿主进程运行时直接共用 `127.0.0.1`，不需要转发。
+你保存时应用会更新，日志显示在终端中。宿主以应用的包名
 （`nsh.json` 的 `id`）安装，启动器里显示应用的 `name` 和 Android `icon`；名称或图标变了会重新构建宿主
 （[开发宿主](./dev-server-and-debugging.md#nsh-run)）。
 

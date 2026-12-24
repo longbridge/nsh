@@ -5540,6 +5540,7 @@ expect Dispatch: all xy
 expect Node: true node
 expect Items: true true
 expect Takeover: true 1 ba
+expect Hooks: true filter:a append:a ba
 expect Empty: true
 expect Page: null null ab
 expect Positions: paragraph true RangeError RangeError RangeError RangeError TypeError TypeError

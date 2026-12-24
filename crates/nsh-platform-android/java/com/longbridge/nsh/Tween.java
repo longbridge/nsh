@@ -74,6 +74,42 @@ class Tween {
         start = elapsed = step = Math.min(old.step, FRAME);
     }
 
+    /**
+     * This move of a view's sides (left, top, right, bottom), for a view that takes its place on the way
+     * (`MountItem::FrameFrom`): as far from where that one goes as {@link #carry} says, and as fast.
+     */
+    Tween carried(int side, float[] rates) {
+        float[] way = new float[4];
+        for (int i = 0; i < 4; i++) way[i] = from[i] - to[i];
+        Tween t = new Tween(curve, spring, carry(way, side, rates), new float[4], null, null);
+        if (speeds != null) t.speeds = carry(speeds, side, rates);
+        t.start = start;
+        t.elapsed = elapsed;
+        t.step = step;
+        t.started = started;
+        t.progress = progress;
+        return t;
+    }
+
+    /**
+     * What {@code sides} (how far each side of a frame is from where it goes, or its speed) is for the view that takes
+     * its place: each of its place and size by the same one times its rate, or all by the width ({@code side} 1) or the
+     * height (2) alone.
+     */
+    static float[] carry(float[] sides, int side, float[] rates) {
+        float width = sides[2] - sides[0], height = sides[3] - sides[1];
+        float x = rates[0] * (side == 0 ? sides[0] : side == 1 ? width : height);
+        float y = rates[1] * (side == 0 ? sides[1] : side == 1 ? width : height);
+        float w = rates[2] * (side == 2 ? height : width);
+        float h = rates[3] * (side == 1 ? width : height);
+        return new float[] {x, y, x + w, y + h};
+    }
+
+    /** Where number {@code i} goes. */
+    float target(int i) {
+        return to[i];
+    }
+
     private float speed(float way, int channel, float rate, float carryRate) {
         // One that is where it goes stays there.
         if (way == 0) return 0;

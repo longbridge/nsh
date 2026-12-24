@@ -293,8 +293,13 @@ fn plain_js_root_respects_inline_opt_in(cx: &mut TestAppContext) {
     let code = nsh_bundler::compile_module(
         "App.tsx",
         r#"
-import { mount, platform, View } from "nsh";
-mount(() => <View style={{ height: platform.idiom === "desktop" ? 96 : 0, flexShrink: 0 }} />);
+import { createAnimatedValue, mount, platform, View } from "nsh";
+function App() {
+  const x = createAnimatedValue(0);
+  void x.timing(100, { duration: 60_000 });
+  return <View testID="animated" style={{ height: platform.idiom === "desktop" ? 96 : 0, flexShrink: 0, transform: [{ translateX: x }] }} />;
+}
+mount(App);
 "#,
         &[],
     )
@@ -339,11 +344,54 @@ mount(() => <View style={{ height: platform.idiom === "desktop" ? 96 : 0, flexSh
             let view = host.read_with(cx, |host, _| host.0.clone());
             let height = view.read_with(cx, |view, _| view.content_height());
             let count = cx.windows().len();
+            let (animating, wants_frames) = view.read_with(cx, |view, _| {
+                let surface = view.surface();
+                let animating = surface.anim.borrow().animating();
+                let wants_frames = surface.wants_frames();
+                let root = if inline {
+                    surface.root.clone()
+                } else {
+                    let id = surface.windows.borrow()[0].id;
+                    crate::window::root_view(surface, id).unwrap()
+                };
+                let demand = || {
+                    surface.anim.borrow().invalidate_visibility();
+                    surface.wants_frames()
+                };
+                root.state_mut().style.hidden = true;
+                assert!(!demand(), "a hidden root must not request animation frames");
+                root.state_mut().style.hidden = false;
+                assert_eq!(demand(), wants_frames, "showing restores frame demand");
+                let mut pending = vec![root.clone()];
+                let content = loop {
+                    let node = pending.pop().expect("the animated view is mounted");
+                    if node.state().props.test_id.as_deref() == Some("animated") {
+                        break node;
+                    }
+                    pending.extend(node.child_views());
+                };
+                let parent = content
+                    .parent_view()
+                    .expect("the animated view has a parent");
+                content.unparent();
+                assert!(
+                    !demand(),
+                    "a detached consumer must not request animation frames"
+                );
+                content.insert_before(&parent, None);
+                assert_eq!(demand(), wants_frames, "reattaching restores frame demand");
+                (animating, wants_frames)
+            });
             view.update(cx, |view, _| view.stop());
             cx.update(|window, _| window.remove_window());
             cx.run_until_parked();
 
             ready.expect("the embedded engine did not start");
+            assert!(animating, "the root's native animation did not start");
+            assert!(
+                wants_frames,
+                "the root's native animation needs display frames: inline={inline}, own_first={own_first}"
+            );
             let expected = if inline { (96.0, 1) } else { (0.0, 2) };
             assert_eq!(
                 (height.map_or(0.0, |height| height.0), count),

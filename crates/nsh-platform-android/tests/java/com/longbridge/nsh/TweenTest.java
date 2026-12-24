@@ -79,6 +79,7 @@ public final class TweenTest {
             sameTarget(names[i], springs[i]);
             everyFrame(names[i], springs[i]);
             settles(names[i], springs[i]);
+            takesThePlaceOf(names[i], springs[i]);
         }
         curves(springs[0]);
         delayed(springs[0]);
@@ -149,6 +150,48 @@ public final class TweenTest {
                 check(name + ": lands with a jump of " + jump, jump < 1.5f);
             }
         }
+    }
+
+    /**
+     * A view that takes the place of one on its way (`MountItem::FrameFrom`), 400 to its left and at twice its size, goes
+     * on as that one would have; so does one in its content, which only the width moves.
+     */
+    private static void takesThePlaceOf(String name, Springs springs) {
+        float[] from = {0, 10, 100, 30}, to = {300, 10, 600, 50};
+        Tween old = new Tween(null, springs.make(), from, to, null, null);
+        Tween same = new Tween(null, springs.make(), from, to, null, null);
+        float duration = springs.make().duration;
+        for (int i = 0; i < 9; i++) {
+            old.getInterpolation(i * FRAME / duration);
+            same.getInterpolation(i * FRAME / duration);
+        }
+        float[] twice = {2, 2, 2, 2}, byWidth = {1, 0, 0.5f, 0};
+        float[] shown = new float[4], now = new float[4];
+        for (int i = 0; i < 4; i++) {
+            shown[i] = old.value(i) - to[i];
+            now[i] = old.value(i);
+        }
+        float[] big = Tween.carry(shown, 0, twice), in = Tween.carry(shown, 1, byWidth);
+        float width = shown[2] - shown[0];
+        check(name + ": twice as far", big[0] == 2 * shown[0] && Math.abs(big[2] - big[0] - 2 * width) < 0.01f);
+        check(name + ": by its width", in[0] == width && in[1] == 0 && Math.abs(in[2] - 1.5f * width) < 0.01f && in[3] == 0);
+        // Where they start, then back to where the old one came from.
+        Tween back = new Tween(null, springs.make(), now, from, null, null);
+        back.takeOver(same, false);
+        Tween next = moved(springs, big, new float[] {-600, 0, -1000, -40});
+        next.takeOver(old.carried(0, twice), false);
+        Tween inside = moved(springs, in, new float[] {-200, 0, -300, 0});
+        inside.takeOver(old.carried(1, byWidth), false);
+        for (int i = 0; i < 20; i++) {
+            for (Tween t : new Tween[] {back, next, inside}) t.getInterpolation(i * FRAME / duration);
+            float x = back.value(0) - to[0], w = back.value(2) - back.value(0) - 300;
+            check(name + ": goes on twice as fast on frame " + i, Math.abs(next.value(0) - 2 * x) < 0.05f);
+            check(name + ": goes on by the width on frame " + i, Math.abs(inside.value(0) - w) < 0.05f);
+        }
+    }
+
+    private static Tween moved(Springs springs, float[] from, float[] to) {
+        return new Tween(null, springs.make(), from, to, null, null);
     }
 
     /** A curve has no speed to start with, and gives none on. */
