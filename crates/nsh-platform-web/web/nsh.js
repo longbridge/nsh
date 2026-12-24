@@ -5900,31 +5900,48 @@ class Player {
     return frames;
   }
 
+  /** The CSS transitions of `els` and their border and inset shadow, by
+   * element. Listed for the whole tree at once: asked element by element,
+   * each takes the browser as long as that. */
+  transitionsOf(els) {
+    const parts = new Map();
+    for (const el of els) for (const part of [el, el._border, el._inset]) if (part) parts.set(part, []);
+    for (const a of parts.size ? this.root.getAnimations({ subtree: true }) : []) {
+      if (a.transitionProperty) parts.get(a.effect.target)?.push(a);
+    }
+    return parts;
+  }
+
   /** Before `batch` changes them: notes the spring transitions its views are
    * on, for `goOnSpringing` to go on at their speeds. All at once, as
    * listing them has the browser style what changed since. */
   noteSprings(batch) {
     const now = document.timeline.currentTime;
+    const els = new Set();
     for (const [op, id] of batch) {
       const el = op === "s" || op === "t" ? this.views.get(id) : null;
-      if (!(el?._springing > now) || this.sprung?.has(el)) continue;
+      if (el?._springing > now) els.add(el);
+    }
+    const parts = this.transitionsOf(els);
+    for (const el of els) {
       const on = springOf(el._class);
-      const running = new Map();
-      for (const part of on ? [el, el._border, el._inset] : []) {
-        for (const a of part?.getAnimations() ?? []) {
+      if (!on) continue;
+      const running = [];
+      for (const part of [el, el._border, el._inset]) {
+        for (const a of parts.get(part) ?? []) {
           const at = a.currentTime - on.delay;
-          if (!a.transitionProperty || !(a._speed ? at >= 0 : at > 0)) continue;
+          if (!(a._speed ? at >= 0 : at > 0)) continue;
           const { p, carry, pRate, carryRate } = springAt(on.spring, at);
           const speed = a._speed ?? 0;
           const [from, to] = a.effect.getKeyframes().map((k) => k[cssProp(a.transitionProperty)]);
-          running.set(a, {
-            part, prop: a.transitionProperty, from, to,
+          running.push({
+            old: a, part, from, to,
             at: p + speed * carry, rate: pRate + speed * carryRate,
             line: a._line ?? { a: from, b: to, from: 0, to: 1 },
           });
         }
       }
-      if (running.size) (this.sprung ??= new Map()).set(el, running);
+      if (running.length) (this.sprung ??= new Map()).set(el, running);
     }
   }
 
@@ -5945,11 +5962,13 @@ class Player {
    * together, or none for values of another kind. */
   goOnSpringing() {
     const changes = [];
+    const parts = this.transitionsOf(this.sprung.keys());
     for (const [el, running] of this.sprung) {
       const on = springOf(el._class);
-      if (!on || !el.isConnected) continue;
-      for (const [old, { part, prop, from, to, at, rate, line }] of running) {
-        const a = part.getAnimations().find((a) => a.transitionProperty === prop);
+      if (!on) continue;
+      for (const { old, part, from, to, at, rate, line } of running) {
+        const prop = old.transitionProperty;
+        const a = parts.get(part)?.find((a) => a.transitionProperty === prop);
         // Still on its way to the same value, or at once.
         if (!a || a === old) continue;
         const [start, end] = a.effect.getKeyframes().map((k) => k[cssProp(prop)]);
