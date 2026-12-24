@@ -2,10 +2,10 @@
 //! backends: what shaders read, what shared elements and pages leaving a
 //! stack move as.
 
-use objc2::rc::Retained;
+use objc2::{ClassType, rc::Retained};
 use objc2_core_graphics::CGContext;
-use objc2_foundation::NSString;
-use objc2_quartz_core::{CALayer, CATransaction};
+use objc2_foundation::{NSObjectProtocol, NSString};
+use objc2_quartz_core::{CALayer, CAShapeLayer, CATransaction};
 
 /// The `compositingFilter` names of the operators that clear what is
 /// around the layer too: outside a source, `source in` and the like leave
@@ -21,17 +21,18 @@ const CLEARS_AROUND: [&str; 6] = [
 
 /// Draws `layer`'s tree into `context`, as `renderInContext:` does, but
 /// for the sublayers composited by an operator that clears what is around
-/// them ([`CLEARS_AROUND`]).
+/// them ([`CLEARS_AROUND`]) and the shadows it would blur but not draw
+/// ([`casts_unseen`]).
 ///
-/// On screen such a layer only cuts the group it is in. `renderInContext:`
+/// On screen a layer that clears around it only cuts the group it is in. `renderInContext:`
 /// makes no group of it: it applies the operator to the whole context, so
 /// one of them erases all that was drawn before it. The system's tinted
 /// Liquid Glass has one (`destIn`, the shape its tint is cut to), as may
 /// any system view, and a picture draws none of the glass around it
-/// anyway. They are hidden only while it draws.
+/// anyway. The layers left out are hidden only while it draws.
 pub fn render(layer: &CALayer, context: &CGContext) {
     let mut left_out = Vec::new();
-    clearing(layer, &mut left_out);
+    leave_out(layer, &mut left_out);
     if left_out.is_empty() {
         layer.renderInContext(context);
         return;
@@ -44,9 +45,9 @@ pub fn render(layer: &CALayer, context: &CGContext) {
     CATransaction::commit();
 }
 
-/// The shown layers under `layer` that clear what is around them, into
-/// `out`. Hidden trees draw nothing, so they are not looked through.
-fn clearing(layer: &CALayer, out: &mut Vec<Retained<CALayer>>) {
+/// The shown layers under `layer` that a picture leaves out, into `out`.
+/// Hidden trees draw nothing, so they are not looked through.
+fn leave_out(layer: &CALayer, out: &mut Vec<Retained<CALayer>>) {
     // SAFETY: a getter; the sublayers are retained while looked at.
     let Some(sublayers) = (unsafe { layer.sublayers() }) else {
         return;
@@ -55,10 +56,10 @@ fn clearing(layer: &CALayer, out: &mut Vec<Retained<CALayer>>) {
         if sublayer.isHidden() {
             continue;
         }
-        if clears_around(&sublayer) {
+        if clears_around(&sublayer) || casts_unseen(&sublayer) {
             out.push(sublayer);
         } else {
-            clearing(&sublayer, out);
+            leave_out(&sublayer, out);
         }
     }
 }
@@ -73,12 +74,31 @@ fn clears_around(layer: &CALayer) -> bool {
         })
 }
 
+/// Whether `layer` is a shadow alone, cast by its `shadowPath`, as the iOS
+/// backend's `boxShadow` layers are. `renderInContext:` ignores the path and
+/// casts the shadow of what the layer draws: nothing, so no pixel changes,
+/// but it blurs a layer's worth of them on every picture all the same.
+pub(crate) fn casts_unseen(layer: &CALayer) -> bool {
+    layer.shadowOpacity() > 0.0
+        && layer.shadowPath().is_some()
+        // Other classes (text, gradients) draw by themselves, a delegate may.
+        && (layer.class() == CALayer::class()
+            || layer
+                .downcast_ref::<CAShapeLayer>()
+                .is_some_and(|shape| shape.path().is_none()))
+        && layer.delegate().is_none()
+        && layer.backgroundColor().is_none()
+        && layer.borderWidth() <= 0.0
+        // SAFETY: getters.
+        && unsafe { layer.contents().is_none() && layer.sublayers().is_none_or(|s| s.is_empty()) }
+}
+
 #[cfg(test)]
 mod tests {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextGetData, CGColor, CGColorSpace, CGImageAlphaInfo,
-        CGImageByteOrderInfo, kCGColorSpaceSRGB,
+        CGImageByteOrderInfo, CGPath, kCGColorSpaceSRGB,
     };
 
     use super::*;
@@ -150,7 +170,7 @@ mod tests {
             let (root, _) = page(filter);
             assert!(!clears_around(&root));
             let mut out = Vec::new();
-            clearing(&root, &mut out);
+            leave_out(&root, &mut out);
             assert!(out.is_empty(), "{filter}");
         }
         let (root, cut) = page("destIn");
@@ -158,5 +178,81 @@ mod tests {
         let picture = pixels(|cx| render(&root, cx));
         assert!(picture.iter().all(|&p| p == RED));
         assert!(cut.isHidden(), "one hidden before stays hidden");
+    }
+
+    /// A red page with a black shadow cast by a path from a layer that `set`
+    /// may give something to draw.
+    fn shadowed(
+        shadow: Retained<CALayer>,
+        set: impl FnOnce(&CALayer),
+    ) -> (Retained<CALayer>, Retained<CALayer>) {
+        let root = layer(0.0, 8.0, true);
+        shadow.setFrame(CGRect::new(CGPoint::new(2.0, 2.0), CGSize::new(3.0, 3.0)));
+        // SAFETY: no transform.
+        let path = unsafe { CGPath::with_rect(shadow.bounds(), std::ptr::null()) };
+        shadow.setShadowPath(Some(&path));
+        shadow.setShadowColor(Some(&CGColor::new_srgb(0.0, 0.0, 0.0, 1.0)));
+        shadow.setShadowOpacity(1.0);
+        shadow.setShadowRadius(1.0);
+        shadow.setShadowOffset(CGSize::new(2.0, 2.0));
+        set(&shadow);
+        root.addSublayer(&shadow);
+        (root, shadow)
+    }
+
+    #[test]
+    fn a_shadow_alone_is_left_out_and_changes_no_pixel() {
+        for shadow in [CALayer::new(), Retained::into_super(CAShapeLayer::new())] {
+            let (root, shadow) = shadowed(shadow, |_| ());
+            let mut out = Vec::new();
+            leave_out(&root, &mut out);
+            assert_eq!(out.len(), 1);
+            let plain = pixels(|cx| root.renderInContext(cx));
+            assert!(plain.iter().all(|&p| p == RED), "not drawn anyway");
+            assert!(pixels(|cx| render(&root, cx)) == plain);
+            assert!(!shadow.isHidden(), "shown again");
+        }
+    }
+
+    #[test]
+    fn a_layer_that_draws_keeps_its_shadow() {
+        // In red as the page: only the shadow is darker.
+        let red = CGColor::new_srgb(1.0, 0.0, 0.0, 1.0);
+        let filled = shadowed(CALayer::new(), |l| l.setBackgroundColor(Some(&red)));
+        let bordered = shadowed(CALayer::new(), |l| {
+            l.setBorderWidth(1.0);
+            l.setBorderColor(Some(&red));
+        });
+        let parent = shadowed(CALayer::new(), |l| l.addSublayer(&layer(0.0, 3.0, true)));
+        let shape = CAShapeLayer::new();
+        // SAFETY: no transform.
+        let path = unsafe {
+            CGPath::with_rect(
+                CGRect::new(CGPoint::ZERO, CGSize::new(3.0, 3.0)),
+                std::ptr::null(),
+            )
+        };
+        shape.setPath(Some(&path));
+        shape.setFillColor(Some(&red));
+        let shape = shadowed(Retained::into_super(shape), |_| ());
+        for (root, _) in [filled, bordered, parent, shape] {
+            let mut out = Vec::new();
+            leave_out(&root, &mut out);
+            assert!(out.is_empty());
+            let picture = pixels(|cx| render(&root, cx));
+            assert!(picture.iter().any(|p| p[0] < 250), "its shadow shows");
+        }
+    }
+
+    #[test]
+    fn a_layer_that_may_draw_by_itself_is_not_a_shadow_alone() {
+        let gradient = Retained::into_super(objc2_quartz_core::CAGradientLayer::new());
+        let (_, gradient) = shadowed(gradient, |_| ());
+        assert!(!casts_unseen(&gradient));
+        let (_, image) = shadowed(CALayer::new(), |_| ());
+        assert!(casts_unseen(&image));
+        // SAFETY: any object is taken as contents; it is only looked for.
+        unsafe { image.setContents(Some(NSString::from_str("image").as_ref())) };
+        assert!(!casts_unseen(&image));
     }
 }
