@@ -10,9 +10,10 @@ starts at the scale the text's size suggests now, on the same 128 steps, and the
 is only part of the cost: measuring a typeset text in another width takes CoreText over half as long.
 
 `cargo test --release -p nsh-platform-macos --lib bench_shrink_to_fit -- --ignored --nocapture` (600 different texts in one
-commit, a text's share of it, middle of three runs' medians of 9, before and after in turn):
+commit, the time per text, median of three runs' medians of 9, before and after in turn; the counts include the one
+typesetting every text has):
 
-| Text | Before | After | Typeset before | After |
+| Text | Before | After | Typesettings before | After |
 |---|---:|---:|---:|---:|
 | One line, fits | 23.5 µs | 15.2 µs | 4 | 2 |
 | One line, shrinks | 167.0 µs | 65.1 µs | 20 | 6.6 |
@@ -21,10 +22,20 @@ commit, a text's share of it, middle of three runs' medians of 9, before and aft
 | Two lines, most too long at the minimum | 196.7 µs | 258.1 µs | 7.1 | 8.6 |
 | A box of a fixed height, shrinks | 284.9 µs | 219.4 µs | 11 | 8 |
 
-A text that wraps and is too long even at its minimum takes longer: the bisection tried the minimum first.
+Two lines, most of them too long even at the minimum, take 31% longer: the bisection tried the minimum next.
 
-On an Android phone (Redmi, Android 16, release runtime) typesetting costs far more: a commit that changes 120 figures
-shrunk to one line spends 457 ms on text, 871 ms before (`nsh test --trace --target android`, middle of 30 commits).
+On Android phones, against `d5c9c3c45`, release runtime, in an app that is not debuggable, the two builds in turn: a screen
+of 16 rows (176 texts, 48 of them with `adjustsFontSizeToFit`) from its update to Android's frame commit callback, median of
+five runs of six, and the CPU time (UI, engine, text and render threads) of changing 120 such figures, median of three runs.
+
+| | 16 rows, before | after | 120 figures, before | after |
+|---|---:|---:|---:|---:|
+| Honor BKQ-AN00, Android 17 | 84 ms | 74 ms | 131 ms | 94 ms |
+| Redmi 26020RN1AC, Android 16 | 280 ms | 188 ms | 432 ms | 224 ms |
+| Huawei WLZ-AL10, Android 12 | 230 ms | 171 ms | 314 ms | 227 ms |
+
+The app `nsh test --target android` installs is debuggable, where the same took about 1.9 times as long on the Redmi (one
+run): compare its times only with each other.
 
 Prepare a paragraph of many spans in linear time (`nsh-platform-linux` `text.rs`, 2026-12-24, Linux x86_64, this crate
 optimized, against `f8eb299a8`): `natural_line_heights` walked every span, placeholder and fallback run for each run and span,
