@@ -1112,10 +1112,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
     }
     let across = {
         let mut wheel = input.wheel.borrow_mut();
-        wheel
-            .as_mut()
-            .filter(|w| w.cross.joined().is_some_and(inside))
-            .and_then(|w| w.cross.leave())
+        wheel.as_mut().and_then(|w| w.cross.leave(inside))
     };
     if let Some(across) = across {
         crate::scroll::cancel_input(surface, &across);
