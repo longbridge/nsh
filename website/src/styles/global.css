@@ -998,7 +998,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
   pre {
     position: relative;
     overflow: hidden;
-    border-radius: var(--radius-card);
+    border-radius: var(--code-radius);
     background: var(--code-surface) !important;
     font-size: 0.8125rem;
   }
@@ -1015,7 +1015,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
     place-items: center;
     width: 2rem;
     height: 2rem;
-    border-radius: calc(var(--radius-card) - var(--code-gap));
+    border-radius: calc(var(--code-radius) - var(--code-gap));
     background: var(--code-surface);
     color: var(--muted-foreground);
     cursor: pointer;
@@ -1031,7 +1031,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
     position: relative;
     margin-block: 1rem;
     overflow: hidden;
-    border-radius: var(--radius-card);
+    border-radius: var(--code-radius);
     background: var(--code-surface);
   }
   .code-tabs__head {
@@ -1059,7 +1059,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
     background: transparent !important;
   }
   .code-tabs pre code { padding-top: 0.25rem; }
-  .code-tabs .doc-code-copy { top: var(--code-gap); right: var(--code-gap); width: 1.75rem; height: 1.75rem; }
+  .code-tabs .doc-code-copy { top: var(--code-gap); right: var(--code-gap); width: 1.5rem; height: 1.5rem; }
 
   /* Tables lie on the page: quiet labels over a hairline, hairlines between rows, no box. */
   table {
@@ -1360,7 +1360,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
 
 .demo {
   overflow: hidden;
-  border-radius: var(--radius-card);
+  border-radius: var(--code-radius);
   background: var(--code-surface);
 }
 
@@ -1420,11 +1420,12 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
 .demo--source-only .demo__bar { min-height: calc(2rem + 2 * var(--code-gap)); padding: 0 1.15rem; }
 /* The tabs of a code block and a demo: the block's ground is their well, and the shared thumb (ui.css) slides on it.
    Their words stand in line with the code. */
-:root { --code-gap: 6px; }
+:root { --code-gap: 6px; --code-radius: 14px; }
 /* What stands in the corner of a block shares the center of its corner: the block's radius less the gap. */
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) { padding: 0; border-radius: 0; background: none; }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):is(*, #_) { height: 1.5rem; }
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):is(*, #_)::before,
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { border-radius: calc(var(--radius-card) - var(--code-gap)); }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { border-radius: calc(var(--code-radius) - var(--code-gap)); }
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { padding-inline: calc(1.15rem - var(--code-gap) - 1px); font-size: 0.8125rem; }
 /* The chosen one is a flat grey fill, as in the sidebar: nothing is raised off the code's ground. */
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):is(*, #_)::before { border-color: transparent; background: color-mix(in srgb, var(--foreground) 6.5%, transparent); box-shadow: none; }

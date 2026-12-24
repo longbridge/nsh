@@ -100,7 +100,7 @@ The values below are the dark theme's.
   code share one palette. Never hand-colour a snippet.
 - Diagrams in `public/diagrams` come as a light and a dark file, each with
   `:root` tokens in its theme's palette; the page shows the one of its theme.
-- **Code blocks** are one smooth ground (`--code-surface`, radius of a card), without an edge, a header or a
+- **Code blocks** are one smooth ground (`--code-surface`, corners of 14px), without an edge, a header or a
   rule. The copy button lies over the corner in the block's own colour. Tabs lie on that ground, their
   words in line with the code, and a flat grey fill, as in the sidebar, slides to the chosen one. A demo's bar is the same.
   What stands in a corner of the block (the fill, the copy button) shares the corner's center: the block's
