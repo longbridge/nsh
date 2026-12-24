@@ -86,6 +86,8 @@ struct PropKey {
     atom: qjs::JSAtom,
     /// Its decoder; `None` for a host prop.
     decode: Option<PropDecode>,
+    /// A host prop whose value is an element ([`dom::takes_element`]).
+    element: bool,
 }
 
 /// What a component's own function rendered for a key: JS's holder, the
@@ -1138,7 +1140,12 @@ fn prop_keys(cx: *mut JsContext, index: usize, spec: &ComponentSpec) -> Option<R
             }
             return None;
         }
-        keys.push(PropKey { name, atom, decode });
+        keys.push(PropKey {
+            name,
+            atom,
+            decode,
+            element: decode.is_none() && dom::takes_element(name),
+        });
     }
     let keys: Rc<[PropKey]> = keys.into();
     let mut all = c.prop_keys.borrow_mut();
@@ -1345,7 +1352,8 @@ fn render_component(
             on.1,
         )?;
     }
-    // One effect reads every prop and sends those that changed.
+    // One effect reads every prop and sends those that changed, but an
+    // element, which gets a binding of its own (`send_props`).
     let mut pdata = [
         node,
         props,
@@ -1624,6 +1632,16 @@ unsafe fn send_props(cx: *mut JsContext, data: *mut JsValue) -> JsValue {
     };
     for (i, k) in keys.iter().enumerate() {
         let (key, decode) = (k.name, k.decode);
+        // Reading an element builds it: read here, a shown `Tooltip` would
+        // be replaced, and gone, each time another prop changed.
+        if k.element {
+            if dom::bind_element_once(cx, node, props, (key, k.atom), prev, i as u32).is_err()
+                && failed(&mut first)
+            {
+                return qjs::JS_EXCEPTION;
+            }
+            continue;
+        }
         let value = get_atom(cx, props, k.atom);
         // SAFETY: live values; the array keeps a dup of the new value.
         unsafe {

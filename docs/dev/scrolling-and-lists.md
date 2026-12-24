@@ -144,7 +144,7 @@
   `viewabilityConfig` (`itemVisibleThreshold` / `viewAreaCoverageThreshold` / `minimumViewTime`), `keyExtractor`,
   `refreshing` / `onRefresh`, `refreshIndicator`, `pullValue`, `scrollValue`. Every other prop (`testID`, accessibility, `class`, `onLayout`, touch
   props, ...) goes to the scroll view as on a `<Scroll>` (`list.rs` `OWN`: the names are read once, when the list is
-  made; their values follow their getters). Positions, columns, sticky travel and viewability are all computed in the core; sticky cells
+  made; their values follow their getters, in one effect but for an element, a `tooltip`'s: `docs/dev/elements.md`). Positions, columns, sticky travel and viewability are all computed in the core; sticky cells
   are pinned natively on every scroll (`MountItem::StickyCells`: a pinned cell anchors the two-dimensional content
 origin, while an ordinary one translates by `clamp(offset + value - start, 0, end - start)` along the scroll axis,
 `value` the cell's animated offset or 0);

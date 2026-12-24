@@ -2497,7 +2497,7 @@
 				rt.prop(node, "count", len);
 			});
 			if (!live() || lists.get(id) !== state) return node;
-			const previous = /* @__PURE__ */ new Map();
+			const previous = /* @__PURE__ */ new Map(), bound = /* @__PURE__ */ new Set();
 			reactive.renderEffect(() => {
 				const keys = ["viewport", ...Object.keys(props).filter((k) => k !== "viewport" && !own.has(k))];
 				for (const key of previous.keys()) if (!keys.includes(key)) {
@@ -2505,6 +2505,10 @@
 					previous.delete(key);
 				}
 				for (const key of keys) {
+					if (dom.takesElement(key)) {
+						dom.bindElement(bound, node, key, props);
+						continue;
+					}
 					const value = props[key];
 					if (!previous.has(key) || previous.get(key) !== value) {
 						rt.prop(node, key, value);
@@ -4207,13 +4211,24 @@
 			});
 			return props;
 		};
+		const bindElement = (bound, node, name, props, read = () => props[name]) => {
+			if (bound.has(name) || !(name in props)) return;
+			bound.add(name);
+			reactive.runWithOwner(owners.get(node), () => bindProp(node, name, read));
+		};
 		const spread = (node, source, skip = {}) => {
 			let keys = [];
+			const bound = /* @__PURE__ */ new Set();
+			const apart = (props, key) => FOLLOWED.has(key) && (typeof source !== "function" || bound.has(key) || Object.getOwnPropertyDescriptor(props, key)?.get !== void 0);
 			reactive.renderEffect(() => {
 				const props = given(source) ?? {};
 				const next = Object.keys(props).filter((key) => !Object.hasOwn(skip, key));
-				for (const key of keys) if (!next.includes(key)) prop(node, key, void 0);
-				for (const key of next) if (key !== "children") prop(node, key, props[key]);
+				for (const key of keys) if (!next.includes(key) && !bound.has(key)) prop(node, key, void 0);
+				for (const key of next) {
+					if (key === "children") continue;
+					if (apart(props, key)) bindElement(bound, node, key, props, () => given(source)?.[key]);
+					else prop(node, key, props[key]);
+				}
 				keys = next;
 			});
 		};
@@ -4247,6 +4262,8 @@
 					typeof value === "function"
 				]);
 			},
+			takesElement: (name) => FOLLOWED.has(name),
+			bindElement,
 			rt: {
 				element: (tag) => call(300, [tag]),
 				text: (value) => call(301, [String(value)]),
@@ -4400,7 +4417,7 @@
 				rt.append(node, holder);
 				anchor ??= holder;
 			}
-			const previous = /* @__PURE__ */ new Map();
+			const previous = /* @__PURE__ */ new Map(), bound = /* @__PURE__ */ new Set();
 			reactive.renderEffect(() => {
 				let failed;
 				const update = (name, set) => {
@@ -4421,7 +4438,17 @@
 						prop.name,
 						value
 					]));
-					for (const name of spec.hostProps) update(name, (value) => rt.prop(node, name, value));
+					for (const name of spec.hostProps) {
+						if (!dom.takesElement(name)) {
+							update(name, (value) => rt.prop(node, name, value));
+							continue;
+						}
+						try {
+							dom.bindElement(bound, node, name, props);
+						} catch (error) {
+							failed ??= error;
+						}
+					}
 				} finally {
 					invoke(211, []);
 				}
