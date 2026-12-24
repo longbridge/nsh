@@ -1963,6 +1963,64 @@ test("a notification press for a replaced app is dropped", () => {
   }
 });
 
+test("a notification's icon is loaded from where the app's files are", () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const icons = [];
+  globalThis.window = {
+    Notification: class {
+      static permission = "granted";
+      constructor(_title, options) {
+        icons.push(options.icon);
+      }
+    },
+  };
+  try {
+    const { player } = fakePlayer();
+    player.asset = (uri) => uri.replace("asset:/", "https://app.example/assets/");
+    player.showNotification(1, "a", "A", "", false, "asset:/ada.png");
+    player.showNotification(2, "b", "B", "", false, null);
+    assert.deepEqual(icons, ["https://app.example/assets/ada.png", undefined]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "window", saved);
+    else delete globalThis.window;
+  }
+});
+
+test("an in-memory icon stays until its notification shows", () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const shown = [];
+  globalThis.window = {
+    Notification: class {
+      static permission = "granted";
+      constructor() {
+        shown.push(this);
+      }
+    },
+  };
+  const revoke = URL.revokeObjectURL;
+  const revoked = [];
+  URL.revokeObjectURL = (url) => revoked.push(url);
+  try {
+    const { player } = fakePlayer();
+    player.inlineImages = new Map([["blob:key", "blob:image"]]);
+    player.svgTexts = new Map();
+    player.coloredSvgs = new Map();
+    player.showNotification(1, "a", "A", "", false, "blob:key");
+    // The core let go of the bytes: `release_image`.
+    player.inlineImages.delete("blob:key");
+    player.forgetInlineUrl("blob:image");
+    assert.deepEqual(revoked, [], "the browser has not loaded it yet");
+    shown[0].onshow();
+    assert.deepEqual(revoked, ["blob:image"]);
+    shown[0].onclose();
+    assert.deepEqual(revoked, ["blob:image"], "once");
+  } finally {
+    URL.revokeObjectURL = revoke;
+    if (saved) Object.defineProperty(globalThis, "window", saved);
+    else delete globalThis.window;
+  }
+});
+
 test("reset forgets a replaced app's notifications without closing them", () => {
   const { player } = fakePlayer();
   const notification = { closed: false, close() { this.closed = true; } };
