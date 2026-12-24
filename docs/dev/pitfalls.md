@@ -618,6 +618,10 @@ Things that were found the hard way. Read the section of the area you change bef
   content changes come from the views' common ancestor, which has no focus), refreshes through
   `notifySubtreeAccessibilityStateChanged` (merged by the framework). Sending while
   `AccessibilityManager.isEnabled()` is false throws on the main thread.
+- **Android, logger**: NSH installs its logger as the first view is made, once the app's UI sets were built, so an
+  app's own (`log::set_logger` in its `#[native_module]`) comes first. Not in `JNI_OnLoad`: that code may need the
+  `Context`, which the first `NshView` brings. An error NSH can log before then uses `logger::early_error!`; other
+  `log` lines from before, those of the app's first `#[native_module]` run included, are dropped.
 - **Android, JNI**: cache classes and method ids in `JNI_OnLoad`; wrap every call from the (permanently attached) engine thread in
   a local frame (`java::with_env`), or local references pile up.
 - **Android, the native handle and `NshView.destroy`**: `destroy` frees the handle on the UI thread, and a view still
