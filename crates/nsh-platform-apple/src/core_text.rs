@@ -1955,6 +1955,12 @@ pub fn placed_line_ascent(
     }
 }
 
+/// A line's ascent, descent and leading (`CTLineGetTypographicBounds`).
+pub fn line_metrics(line: &CTLine) -> (CGFloat, CGFloat, CGFloat) {
+    // SAFETY: a valid line.
+    unsafe { line_bounds(line) }
+}
+
 /// Height CoreText omitted from the last line of `frame` (laid out in a
 /// box `frame_height` tall, with measured total height `measured_height`)
 /// when a fixed `line_height` hit CoreText'''s natural-line-height fast path
