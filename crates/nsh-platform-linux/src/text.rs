@@ -739,6 +739,19 @@ pub(crate) struct PangoTextEngine {
 /// baseline is shifted.
 type StrutRuns<'a> = (&'a [(u32, u32)], Option<(i32, i32)>, bool);
 
+/// From this many line heights and rises on, [`natural_line_heights`] makes
+/// the attribute list anew instead of inserting them: about where the two
+/// take as long.
+const REBUILT_ATTRS: usize = 256;
+
+/// The first of `ranges` that ends after the byte `at`. The ranges are a
+/// paragraph's spans or its attachments' placeholders: in order, and none
+/// overlaps another. Searched, not walked: a paragraph of highlighted code
+/// has thousands, and asks for each of its runs.
+fn first_after<T>(ranges: &[T], end: impl Fn(&T) -> u32, at: u32) -> usize {
+    ranges.partition_point(|r| end(r) <= at)
+}
+
 /// Sets the line height of spans without one to their font's natural
 /// height (`natural`: byte range and [`FontMetrics::line_box`] of the spans'
 /// own fonts), around the attachments' placeholders, which keep their own.
@@ -757,6 +770,10 @@ type StrutRuns<'a> = (&'a [(u32, u32)], Option<(i32, i32)>, bool);
 /// to hold for them ([`shifted_box`]) and have their shift as a rise, which
 /// keeps their runs apart from the text around them; the rise their box
 /// needs takes its place.
+///
+/// `natural`, `placeholders` and `fixed` are each in order without overlaps
+/// ([`first_after`]). The layout's runs are not: they come in visual order,
+/// which goes backwards through right-to-left text.
 fn natural_line_heights(
     layout: &pango::Layout,
     attrs: &pango::AttrList,
@@ -780,8 +797,12 @@ fn natural_line_heights(
                 let item = run.item();
                 let start = item.offset() as u32;
                 let end = start + item.length() as u32;
-                let on_placeholder = placeholders.iter().any(|&(a, b)| a < end && b > start);
-                let span = natural.iter().find(|&&(a, b, _, _)| start >= a && end <= b);
+                let on_placeholder = placeholders
+                    .get(first_after(placeholders, |r| r.1, start))
+                    .is_some_and(|&(a, _)| a < end);
+                let span = natural
+                    .get(first_after(natural, |r| r.1, start))
+                    .filter(|&&(a, b, _, _)| start >= a && end <= b);
                 // A run of a span on the root's line height: Pango spreads
                 // that height around the run's own font (a smaller span,
                 // a CJK fallback), so its box sits off the strut's and the
@@ -791,7 +812,11 @@ fn natural_line_heights(
                 // exactly the strut's height.
                 let strut_run = strut_box
                     .filter(|_| !on_placeholder && span.is_none())
-                    .filter(|_| fixed.iter().any(|&(a, b)| start >= a && end <= b));
+                    .filter(|_| {
+                        fixed
+                            .get(first_after(fixed, |r| r.1, start))
+                            .is_some_and(|&(a, b)| start >= a && end <= b)
+                    });
                 if let Some((up, down)) = strut_run {
                     let (_, logical) = iter.run_extents();
                     let baseline = iter.baseline();
@@ -836,8 +861,8 @@ fn natural_line_heights(
             }
         }
     }
-    let insert = |start: u32, end: u32, height: i32| {
-        if end > start {
+    let line_height = |start: u32, end: u32, height: i32| {
+        (end > start).then(|| {
             let mut attr = pango::AttrInt::new_line_height_absolute(height.max(root_height));
             attr.set_start_index(start);
             // On past the text's end, for the empty line after a final
@@ -847,39 +872,69 @@ fn natural_line_heights(
             } else {
                 end
             });
-            attrs.insert(attr);
-        }
+            pango::Attribute::from(attr)
+        })
     };
+    // The line heights and rises, in the order they are applied.
+    let mut added: Vec<pango::Attribute> = Vec::new();
+    // The spans are cut around the placeholders and the fallback runs, which
+    // do not overlap either (a run on a placeholder is no fallback).
+    let mut cuts: Vec<(u32, u32)> = placeholders
+        .iter()
+        .copied()
+        .chain(fallbacks.iter().map(|&(a, b, _, _)| (a, b)))
+        .collect();
+    cuts.sort_unstable();
     for &(start, end, ascent, descent) in natural {
-        // Cut around the placeholders and the fallback runs.
-        let mut cuts: Vec<(u32, u32)> = placeholders
+        let mut from = start;
+        let inside = cuts[first_after(&cuts, |r| r.1, start)..]
             .iter()
             .copied()
-            .chain(fallbacks.iter().map(|&(a, b, _, _)| (a, b)))
-            .filter(|&(a, b)| a < end && b > start)
-            .collect();
-        cuts.sort_unstable();
-        let mut from = start;
-        for (a, b) in cuts.into_iter().chain(std::iter::once((end, end))) {
-            insert(from, a.max(from), ascent + descent);
+            .take_while(|&(a, _)| a < end);
+        for (a, b) in inside.chain(std::iter::once((end, end))) {
+            added.extend(line_height(from, a.max(from), ascent + descent));
             from = from.max(b);
         }
     }
     for &(start, end, height, rise) in &fallbacks {
         if height > 0 {
-            insert(start, end, height);
+            added.extend(line_height(start, end, height));
         }
         if rise != 0 || shifted {
             let mut attr = pango::AttrInt::new_rise(rise);
             attr.set_start_index(start);
             attr.set_end_index(end);
-            attrs.insert(attr);
+            added.push(attr.into());
         }
     }
-    // The layout holds this very list (not a copy), so setting it again
+    // Nothing to change: the layout stays as it was laid out above.
+    if added.is_empty() {
+        return;
+    }
+    // A list keeps its attributes by where they start, and looks for the
+    // place of each one inserted from its first: with thousands of spans that
+    // is most of the time to prepare them. A long one is made anew in that
+    // order instead (a stable sort: an attribute goes after the ones it
+    // starts with, as inserting puts it), which copies its attributes.
+    let list = if added.len() < REBUILT_ATTRS {
+        for attr in added {
+            attrs.insert(attr);
+        }
+        attrs.clone()
+    } else {
+        let mut all = attrs.attributes();
+        all.append(&mut added);
+        all.sort_by_key(|a| a.start_index());
+        let list = pango::AttrList::new();
+        for attr in all {
+            list.insert(attr);
+        }
+        list
+    };
+    // The layout may hold this very list (not a copy), so setting it again
     // would compare equal and change nothing: unset it first.
     layout.set_attributes(None);
-    layout.set_attributes(Some(attrs));
+    layout.set_attributes(Some(&list));
 }
 
 /// How glyphs are rasterized and measured: NSH's defaults, or the
@@ -1799,10 +1854,10 @@ impl TextEngine for PangoTextEngine {
                     fixed.push((start, end));
                 }
                 let mut from = start;
-                for (a, b) in placeholders
+                for (a, b) in placeholders[first_after(&placeholders, |r| r.1, start)..]
                     .iter()
                     .copied()
-                    .filter(|&(a, b)| a < end && b > start)
+                    .take_while(|&(a, _)| a < end)
                     .chain(std::iter::once((end, end)))
                 {
                     if a > from {
@@ -5586,6 +5641,140 @@ mod tests {
                     .collect();
                 times.sort_unstable();
                 println!("{name}, {chars} characters: {:?}", times[7]);
+            }
+        }
+    }
+
+    /// The lines of a long paragraph of many spans, whose line heights and
+    /// rises go into a list made anew ([`REBUILT_ATTRS`]), are as each is
+    /// alone: fallback fonts, shifted runs, attachments and runs in visual
+    /// order (right-to-left text) among them.
+    #[test]
+    fn lines_of_many_spans_are_as_each_alone() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let mut seed = 0x9e37_79b9_u32;
+        let mut pick = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % n
+        };
+        let words = [
+            "let ",
+            "value",
+            "\u{65b0}\u{7248} ",
+            "NSH\u{652f}",
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd} ",
+            "\u{645}\u{631}\u{62d}\u{628}\u{627} x",
+            "\u{1f389}",
+        ];
+        for line_heights in [[0.0, 0.0], [22.0, 22.0], [22.0, 0.0]] {
+            let strut = ResolvedTextStyle {
+                font_size: Points(14.0),
+                line_height: Points(line_heights[0]),
+                ..Default::default()
+            };
+            let empty = || AttributedText {
+                paragraph_strut: Some(strut),
+                writing_direction: Some(false),
+                ..Default::default()
+            };
+            let mut whole = empty();
+            let mut alone = Vec::new();
+            for i in 0..120 {
+                if i > 0 {
+                    whole.push("\n", strut);
+                }
+                let mut line = empty();
+                for _ in 0..1 + pick(8) {
+                    let style = ResolvedTextStyle {
+                        font_size: Points([14.0, 12.0, 18.0][pick(3)]),
+                        font_weight: [400, 700][pick(2)],
+                        line_height: Points(line_heights[pick(2)]),
+                        baseline_shift: Points([0.0, 0.0, 0.0, 4.0, -3.0][pick(5)]),
+                        ..strut
+                    };
+                    if pick(6) == 0 {
+                        let size =
+                            nsh_core::geometry::size(Points(20.0), Points(8.0 + pick(30) as f32));
+                        whole.push_attachment(size, style);
+                        line.push_attachment(size, style);
+                    } else {
+                        let word = words[pick(words.len())];
+                        whole.push(word, style);
+                        line.push(word, style);
+                    }
+                }
+                alone.push(line);
+            }
+            assert!(whole.spans.len() > REBUILT_ATTRS);
+            let boxes = |t: &AttributedText| {
+                let prepared = engine.prepare(t);
+                let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+                let layout = layout.downcast::<LinuxLayout>().unwrap();
+                let of = |l: &Line| (l.info.height.0, l.baseline - l.info.y.0);
+                layout.lines.iter().map(of).collect::<Vec<_>>()
+            };
+            let lines = boxes(&whole);
+            assert_eq!(lines.len(), alone.len());
+            for (i, (line, text)) in lines.iter().zip(&alone).enumerate() {
+                let one = boxes(text)[0];
+                assert!(
+                    (line.0 - one.0).abs() < 0.01 && (line.1 - one.1).abs() < 0.01,
+                    "line {i} of {line_heights:?}: {line:?}, alone {one:?}: {:?}",
+                    text.text
+                );
+            }
+        }
+    }
+
+    /// Preparing and measuring a paragraph of many spans, as highlighted
+    /// code and rich Markdown make them, takes time by their number.
+    #[test]
+    #[ignore = "micro-benchmark; run with --ignored --nocapture"]
+    fn bench_prepare_many_spans() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle {
+            font_size: Points(14.0),
+            ..Default::default()
+        };
+        let bold = ResolvedTextStyle {
+            font_weight: 700,
+            ..style
+        };
+        let fixed = |s| ResolvedTextStyle {
+            line_height: Points(22.0),
+            ..s
+        };
+        let raised = ResolvedTextStyle {
+            baseline_shift: Points(4.0),
+            ..style
+        };
+        let latin = ["let ", "value "];
+        let mixed = ["\u{65b0}\u{7248} NSH ", "\u{652f}\u{6301} "];
+        for (name, parts, styles) in [
+            ("Latin", latin, [style, bold]),
+            ("Latin, lineHeight", latin, [fixed(style), fixed(bold)]),
+            ("Latin, baselineShift", latin, [style, raised]),
+            ("Chinese and Latin", mixed, [style, bold]),
+            (
+                "Chinese and Latin, lineHeight",
+                mixed,
+                [fixed(style), fixed(bold)],
+            ),
+        ] {
+            for spans in [1, 10, 100, 500, 1000, 2000] {
+                let pieces: Vec<_> = (0..spans).map(|i| (parts[i % 2], styles[i % 2])).collect();
+                let whole = text(&pieces);
+                let mut times: Vec<_> = (0..15)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        std::hint::black_box(engine.measure(&engine.prepare(&whole), None));
+                        start.elapsed()
+                    })
+                    .collect();
+                times.sort_unstable();
+                println!("{name}, {spans} spans: {:?}", times[7]);
             }
         }
     }

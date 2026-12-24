@@ -4,6 +4,22 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Prepare a paragraph of many spans in linear time (`nsh-platform-linux` `text.rs`, 2026-12-24, Linux x86_64, this crate
+optimized, against `f8eb299a8`): `natural_line_heights` walked every span, placeholder and fallback run for each run and span,
+and inserted each line height into a `PangoAttrList` out of order, which walks the list from its start. The ranges are searched
+now, and from 256 line heights on the list is made anew in order. A paragraph with nothing to add is no longer laid out twice.
+
+`cargo test -p nsh-platform-linux --lib bench_prepare_many_spans -- --ignored --nocapture` (prepare and measure one paragraph,
+middle of three runs' medians of 15):
+
+| Spans | Latin with `lineHeight`, before | After | Chinese and Latin, before | After |
+|---:|---:|---:|---:|---:|
+| 1 | 3.6 µs | 3.5 µs | 9.5 µs | 9.7 µs |
+| 10 | 37.9 µs | 25.1 µs | 52.9 µs | 52.9 µs |
+| 100 | 0.33 ms | 0.21 ms | 0.49 ms | 0.48 ms |
+| 1,000 | 3.4 ms | 2.1 ms | 7.3 ms | 4.8 ms |
+| 2,000 | 7.2 ms | 4.3 ms | 22.1 ms | 10.8 ms |
+
 Prepare a paragraph with several fonts in linear time (`nsh-platform-linux` `text.rs`, 2026-12-23, Linux x86_64, this crate
 optimized, against `26ac11e21`): `natural_line_heights` asked Pango for the extents of the whole line once per font run, and
 Pango walks every run for them, so the time grew with the square of the length. It now takes the line's baseline from the
