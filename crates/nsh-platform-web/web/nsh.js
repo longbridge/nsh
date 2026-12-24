@@ -7369,7 +7369,10 @@ class Player {
   /** The shared WebGL 2 context; `null` where there is none (said once). */
   shaderGl() {
     if (this._shaderGl !== undefined) return this._shaderGl;
-    const canvas = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(1, 1) : document.createElement("canvas");
+    // Never in the document, but not an `OffscreenCanvas`: Firefox reads the
+    // whole of one back for each copy to a view (`drawShader`), tens of
+    // milliseconds for a large one, and copies this one on the GPU.
+    const canvas = document.createElement("canvas");
     const gl = canvas.getContext("webgl2", { premultipliedAlpha: true, antialias: false, preserveDrawingBuffer: false });
     if (!gl) {
       console.warn("[nsh] shaders: no WebGL 2; shader views draw nothing");
