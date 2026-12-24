@@ -86,7 +86,8 @@ const only = process.env.NSH_SITE_VERSIONS?.split(',').filter(Boolean).map((id) 
 // The Effects pages' stills and loops, which are not in the repository
 // (README "Effects"). They are published once, at the root, for the pages of
 // every version (`mediaHref`); the pages leave out a file that is not there,
-// so another set of files rebuilds them. A deployment has to have them all.
+// so another set of files rebuilds them. With `NSH_REQUIRE_EFFECTS_MEDIA` a
+// missing file fails the build.
 const media = join(website, 'public', 'effects');
 const effectsMedia = existsSync(media) ? readdirSync(media).filter((file) => /\.(webp|mp4)$/.test(file)).sort() : [];
 const missing = missingMedia(builtEffects(website), website);

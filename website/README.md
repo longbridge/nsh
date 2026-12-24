@@ -251,10 +251,11 @@ reader comes to it. The Playground's list leaves the effects out; `#demo=fx-<id>
 The wall's stills and loops are recorded from the running demos into
 `public/effects/<id>.webp` and `<id>.mp4`; without them a tile shows its name.
 That folder is their one place, and it is not in the repository. Record what you work
-on to see it; a pull request needs none of them. The deployment has to put all of them
-there before `scripts/versions.js` runs: with `NSH_REQUIRE_EFFECTS_MEDIA=1`, which CI
-sets for it, a missing file fails the build instead of publishing empty tiles. The
-script publishes them once, at `/effects/` of the site's root, and the pages of every
+on to see it; a pull request needs none of them. The deployment has no step that puts
+them there yet, so the published tiles show their names. That step goes before
+`scripts/versions.js` in `website.yml` and sets `NSH_REQUIRE_EFFECTS_MEDIA=1` for it: a
+missing file then fails the build instead of publishing empty tiles. The script
+publishes them once, at `/effects/` of the site's root, and the pages of every
 version read them there, so keep an effect's files while a published version shows it.
 Record an effect again after changing its demo, and give a new one a scene in the
 script: what to press and drag, ending as it began. `hand.tell()` marks its most telling
