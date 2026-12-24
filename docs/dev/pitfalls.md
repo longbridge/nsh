@@ -545,6 +545,11 @@ Things that were found the hard way. Read the section of the area you change bef
   recognizer requiring the secondary button recognized every tap, and as a tap recognizer it cancelled the presses inside
   (a `ContextMenu`'s trigger opened its menu instead of pressing). The `onContextMenu` recognizer allows only
   `UITouchTypeIndirectPointer` touches (`mount.rs`).
+- **iOS, a view removed under a layout animation**: JS releases what it removes at once, so the batch that starts the
+  `delete` phase's animation also deletes the view and everything in it. `Delete` took each view out of its superview,
+  so it vanished in one frame. `Mounter.leaving` keeps the slots deleted in a view that animates out (a nested stack
+  with its page, shaders and GPU views drawing on, media paused) and takes them down when it ends. Meanwhile `retire`
+  keeps touches, gestures, the focus and VoiceOver off it, as leaving the window did.
 - **iOS, VoiceOver's increment / decrement**: VoiceOver calls `accessibilityIncrement` / `accessibilityDecrement`
   (swipe up / down) only on elements with `UIAccessibilityTraitAdjustable`, so an element with those actions gets the
   trait on top of its role's (`native_view.rs` `traits`; an image with them is announced as an adjustable image). It
