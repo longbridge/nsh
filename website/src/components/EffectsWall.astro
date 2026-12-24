@@ -7,13 +7,14 @@ import EffectTile from './EffectTile.astro';
 import { hasPlayer } from '../lib/demo.js';
 import { RUNTIME, type Effect } from '../lib/effects';
 import { mosaic } from '../lib/mosaic';
-import { EFFECTS_URL } from '../lib/site';
+import { EFFECTS_URL, type Lang } from '../lib/site';
 
 export interface Props {
   effects: Effect[];
+  lang?: Lang;
 }
 
-const { effects } = Astro.props;
+const { effects, lang = 'en' } = Astro.props;
 const submitUrl = `${EFFECTS_URL}/blob/main/CONTRIBUTING.md#adding-one`;
 const tiles = mosaic(effects.length);
 ---
@@ -22,7 +23,7 @@ const tiles = mosaic(effects.length);
 <div class="effects" lang="en" data-runtime={hasPlayer() ? JSON.stringify(RUNTIME) : undefined}>
   <div class="effects__head page-head">
     <h1>Effects</h1>
-    <p class="page-head__lead">Cards, glass and type in motion. Open one to try it and read its source.</p>
+    <p class="page-head__lead" lang={lang}>{lang === 'zh-CN' ? '卡片、玻璃与文字的动效，点开即可试用并查看源代码。' : 'Cards, glass and type in motion. Open one to try it and read its source.'}</p>
     <div class="effects__actions">
       <Button href={submitUrl} size="sm" target="_blank" rel="noopener noreferrer">Submit an effect</Button>
     </div>
