@@ -129,9 +129,10 @@ text is dropped, a later answer for it is ignored, and it is asked again as it c
 for has no text, and the log says why, once per batch of lines.
 
 The gutter is as wide as the widest text the function gave (`Widest`), or the digits of the line count without one. That
-width only grows while the function is the same, the text has as many lines and they keep their texts. It must not follow the lines asked: with
-soft wrap, a wider gutter wraps the lines sooner, which moves the wide text out of the rows made, and a gutter narrowing
-for that brings it back, without end. In a monospaced font a text's width is its characters times a digit's (`Ruler`);
+width only grows while the function is the same, the text has as many lines and they keep their texts. It must not
+follow the lines asked: with soft wrap, a wider gutter wraps the lines sooner, which moves the wide text out of the rows
+made, and a gutter narrowing for that brings it back, without end. Nor does it narrow while a JS function still owes
+texts, or a new line would move the text left and back. In a monospaced font a text's width is its characters times a digit's (`Ruler`);
 other fonts and characters are measured, the widths kept by text. The font is the editor's: a `styles.lineNumber` with
 a larger one does not fit, as with the editor's own numbers. Without soft wrap the text keeps its layout as the gutter's
 width changes (`follow_props`: only a new wrap width lays it out again).

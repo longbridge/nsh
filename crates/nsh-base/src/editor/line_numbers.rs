@@ -165,7 +165,6 @@ pub(super) struct LineNumbers {
 
 impl LineNumbers {
     pub(super) fn new(ed: &Ed) -> Self {
-        let texts = texts(ed);
         let numbers = ed.props.line_numbers;
         // Counts the functions set: how wide one's texts are says nothing
         // of the next one's.
@@ -175,6 +174,7 @@ impl LineNumbers {
             count.set(count.get().wrapping_add(1));
             count.get()
         });
+        let (texts, settled) = texts(ed, function);
         let ed = ed.clone();
         let ruler = RefCell::new(Ruler::default());
         let widest = RefCell::new(Widest::default());
@@ -183,7 +183,7 @@ impl LineNumbers {
             if !numbers.with(EditorLineNumbers::shown) {
                 return px(0.0);
             }
-            let function = function.get();
+            let (function, settled) = (function.get(), settled.get());
             let st = ed.st.borrow();
             let mut ruler = ruler.borrow_mut();
             ruler.set_font(st.font.css());
@@ -191,7 +191,8 @@ impl LineNumbers {
             let two_digits = ruler.zero * 2.0;
             let width = texts.with(|texts| match texts {
                 Some(texts) if !texts.is_empty() => {
-                    widest.borrow_mut().of(texts, function, lines, &mut ruler)
+                    let mut widest = widest.borrow_mut();
+                    widest.of(texts, settled, function, lines, &mut ruler)
                 }
                 _ => ruler.zero * (lines.ilog10() + 1) as f32,
             });
@@ -218,7 +219,9 @@ impl LineNumbers {
 /// text has as many lines and they have the same texts: the lines asked are
 /// those in and around the view, so a width following them would move the
 /// text sideways as a wide one scrolls away, and with soft wrap each width
-/// wraps other lines into the view, back and forth.
+/// wraps other lines into the view, back and forth. Nor does it shrink for
+/// the texts a JS function still owes: a new line at the end would narrow the
+/// gutter for the batch before its text is there.
 #[derive(Default)]
 struct Widest {
     texts: Texts,
@@ -231,23 +234,34 @@ struct Widest {
 }
 
 impl Widest {
-    fn of(&mut self, texts: &Texts, function: u32, lines: usize, ruler: &mut Ruler) -> Points {
+    /// The width that holds `texts`, which are all there once `settled`.
+    fn of(
+        &mut self,
+        texts: &Texts,
+        settled: bool,
+        function: u32,
+        lines: usize,
+        ruler: &mut Ruler,
+    ) -> Points {
         let same = |(line, text): (&u32, &SharedString)| {
             self.texts.get(line).is_none_or(|before| before == text)
         };
-        let grows = self.function == function
-            && self.lines == lines
-            && self.css == ruler.css
-            && self.zero == ruler.zero
-            && texts.iter().all(same);
+        let as_before = self.function == function && self.lines == lines && texts.iter().all(same);
+        let font = self.css == ruler.css && self.zero == ruler.zero;
         let now = texts.values().map(|text| ruler.width(text));
         let now = now.fold(px(0.0), Points::max);
-        self.width = if grows { self.width.max(now) } else { now };
-        self.function = function;
-        self.lines = lines;
+        self.width = if font && (as_before || !settled) {
+            self.width.max(now)
+        } else {
+            now
+        };
         self.css.clone_from(&ruler.css);
         self.zero = ruler.zero;
-        self.texts = texts.clone();
+        if settled {
+            self.function = function;
+            self.lines = lines;
+            self.texts = texts.clone();
+        }
         self.width
     }
 }
@@ -300,10 +314,11 @@ impl Ruler {
     }
 }
 
-/// The texts the app's function gives the lines [`asked_lines`]: at once
-/// for a Rust function, in the next JS turn for a JS one. `None` without a
-/// function.
-fn texts(ed: &Ed) -> Memo<Option<Texts>> {
+/// The texts the app's function gives the lines [`asked_lines`] (`None`
+/// without a function), and whether they are all there: at once for a Rust
+/// function, in the next JS turn for a JS one. `function` counts the
+/// functions set.
+fn texts(ed: &Ed, function: Memo<u32>) -> (Memo<Option<Texts>>, Memo<bool>) {
     let numbers = ed.props.line_numbers;
     let lines = {
         let ed = ed.clone();
@@ -312,15 +327,20 @@ fn texts(ed: &Ed) -> Memo<Option<Texts>> {
             false => Vec::new(),
         })
     };
-    let answers = ask_js(numbers, lines);
-    computed(move || match numbers.get() {
+    let answers = ask_js(numbers, function, lines);
+    let texts = computed(move || match numbers.get() {
         EditorLineNumbers::None | EditorLineNumbers::Lines => None,
         EditorLineNumbers::Rust(f) => Some(lines.with(|lines| {
             let texts = lines.iter().map(|&line| (line, f(line)));
             Rc::new(texts.collect())
         })),
         EditorLineNumbers::Js(_) => Some(lines.with(|lines| Rc::new(answers.of(lines)))),
-    })
+    });
+    let settled = computed(move || {
+        !numbers.with(|numbers| matches!(numbers, EditorLineNumbers::Js(_)))
+            || lines.with(|lines| answers.all(function.get(), lines))
+    });
+    (texts, settled)
 }
 
 /// The lines a function is asked for (tracked): those of the rows made,
@@ -347,6 +367,9 @@ fn asked_lines(ed: &Ed) -> Vec<u32> {
 #[derive(Clone, Copy)]
 struct Answers {
     texts: Stored<HashMap<u32, SharedString>>,
+    /// The last function that answered (counted), and the lines it answered
+    /// for: the other texts are the function's before.
+    answered: Stored<(u32, HashSet<u32>)>,
     /// Set as new ones come.
     came: Signal<()>,
 }
@@ -361,6 +384,14 @@ impl Answers {
         self.texts
             .with(|texts| lines.iter().filter_map(|line| text(texts, line)).collect())
     }
+
+    /// Whether `function` answered for all of `lines` (tracked).
+    fn all(&self, function: u32, lines: &[u32]) -> bool {
+        self.came.get();
+        self.answered.with(|(by, answered)| {
+            *by == function && lines.iter().all(|line| answered.contains(line))
+        })
+    }
 }
 
 /// Asks the app's JS function about the lines it was not asked about yet,
@@ -368,9 +399,10 @@ impl Answers {
 /// reads is not tracked (`Calendar`'s `disabledMatcher`): its answers stay
 /// while it does, and another function is asked about all of them. A line
 /// keeps the text it has until its answer comes, and loses it as it leaves.
-fn ask_js(numbers: Prop<EditorLineNumbers>, lines: Memo<Vec<u32>>) -> Answers {
+fn ask_js(numbers: Prop<EditorLineNumbers>, function: Memo<u32>, lines: Memo<Vec<u32>>) -> Answers {
     let answers = Answers {
         texts: stored(HashMap::new()),
+        answered: stored((0, HashSet::new())),
         came: signal_with((), SignalEquals::Never),
     };
     effect(move || {
@@ -378,6 +410,7 @@ fn ask_js(numbers: Prop<EditorLineNumbers>, lines: Memo<Vec<u32>>) -> Answers {
             answers.texts.with(HashMap::clear);
             return;
         };
+        let function = function.get();
         // The lines wanted, which this function was asked about.
         let asked = stored(HashSet::<u32>::new());
         // Its answers come in even once other lines are wanted.
@@ -387,6 +420,9 @@ fn ask_js(numbers: Prop<EditorLineNumbers>, lines: Memo<Vec<u32>>) -> Answers {
             answers
                 .texts
                 .with(|texts| texts.retain(|line, _| wanted.contains(line)));
+            answers
+                .answered
+                .with(|(_, answered)| answered.retain(|line| wanted.contains(line)));
             let before = asked.replace(wanted);
             let new: Vec<u32> = lines.with(|lines| {
                 let new = lines.iter().filter(|line| !before.contains(line));
@@ -399,15 +435,23 @@ fn ask_js(numbers: Prop<EditorLineNumbers>, lines: Memo<Vec<u32>>) -> Answers {
             owner.run(|| {
                 spawn(async move {
                     let mut failed = None;
+                    let mut texts = Vec::with_capacity(new.len());
                     for (line, result) in new.into_iter().zip(results) {
                         let text = result.await.unwrap_or_else(|error| {
                             failed.get_or_insert((line, error));
                             SharedString::default()
                         });
-                        if asked.with(|asked| asked.contains(&line)) {
-                            answers.texts.with(|texts| texts.insert(line, text));
-                        }
+                        texts.push((line, text));
                     }
+                    asked.with(|asked| texts.retain(|(line, _)| asked.contains(line)));
+                    answers.answered.with(|(by, answered)| {
+                        if *by != function {
+                            *by = function;
+                            answered.clear();
+                        }
+                        answered.extend(texts.iter().map(|(line, _)| *line));
+                    });
+                    answers.texts.with(|all| all.extend(texts));
                     // One for them all: a function that always throws would
                     // fill the log.
                     if let Some((line, error)) = failed {

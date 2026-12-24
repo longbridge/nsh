@@ -593,7 +593,7 @@ editor()
   texts, the function or the number of lines change.
 - **First texts.** A Rust function's texts are there from the first frame. A TSX function's come just after the editor
   first shows, so the gutter can widen once then and move the text to the right.
-- **Errors.** If a TSX function throws for a line, that line shows no text. The first error is logged.
+- **Errors.** If a TSX function throws for a line, that line shows no text and the error is logged.
 - **Wrapped lines.** Only the first row of a wrapped line shows its text.
 
 ## Breakpoints and context menus

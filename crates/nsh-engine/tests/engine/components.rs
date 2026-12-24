@@ -8304,6 +8304,64 @@ fn an_editors_js_line_numbers_made_from_a_signal_follow_it() {
     );
 }
 
+/// Another line count or another function has texts to come, which a JS
+/// function gives a turn later: the gutter does not narrow for the batch
+/// between, moving the text left and back.
+#[test]
+fn an_editors_gutter_waits_for_the_js_line_numbers_to_narrow() {
+    let (engine, rx) = start(
+        r#"import { mount, signal, View } from "nsh";
+import { Editor } from "nsh/base";
+
+const text = signal("one\n".repeat(9998) + "end");
+const mark = signal("-");
+const numbers = (mark: string) => (line: number) => `${line + 1}${mark}`;
+
+mount(() => (
+  <View>
+    <View style={{ width: 400, height: 100 }}>
+      <Editor value={text()} lineNumbers={numbers(mark())} style={{ flex: 1 }} />
+    </View>
+    <View testID="add" onPress={() => text.set("one\n".repeat(9999) + "end")} />
+    <View testID="mark" onPress={() => mark.set("+")} />
+    <View testID="cut" onPress={() => text.set("one\ntwo")} />
+  </View>
+));
+"#,
+    );
+    let mut all = until(&rx, |b| shows(b, "1-"));
+    all.extend(settle(&rx));
+    let first = all
+        .iter()
+        .flat_map(|b| b.items.iter())
+        .filter_map(|item| match item {
+            MountItem::Text { id, text, .. } if text.text.as_str() == "1-" => Some(*id),
+            _ => None,
+        })
+        .next_back()
+        .expect("the first line's number");
+    let wide = frame_of(&all, first).expect("a frame").size.width;
+    // The widths the first line's number has after a press, batch by batch.
+    let mut widths = |name: &str| -> Vec<f32> {
+        engine.control().dispatch_event(
+            test_view(&all, name),
+            EventKind::Press,
+            EventPayload::None,
+        );
+        let batches = settle(&rx);
+        let widths = batches.iter().filter_map(|b| frame_of(std::slice::from_ref(b), first));
+        widths.map(|frame| frame.size.width.0).collect()
+    };
+    // 9 999 lines and then 10 000: a character more, and never less.
+    let added = widths("add");
+    assert!(!added.is_empty(), "the gutter widens");
+    assert!(added.iter().all(|w| *w > wide.0), "{added:?} from {wide:?}");
+    assert_eq!(widths("mark"), Vec::<f32>::new(), "as wide as before");
+    let cut = widths("cut");
+    assert!(cut.last().is_some_and(|w| *w < wide.0 / 1.5), "{cut:?}");
+    assert_eq!(cut.len(), 1, "narrower at once, not in steps");
+}
+
 /// A line the function throws for has no text, and the log says why.
 #[test]
 fn an_editors_js_line_numbers_that_throw_are_logged() {
