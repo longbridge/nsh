@@ -3666,7 +3666,7 @@ impl Headless {
     /// of the view `selector` names, turning by `dx`/`dy` points (positive:
     /// content moves up / left, as DOM's `deltaY`/`deltaX`). A pointer
     /// there reaches the innermost view at that place (a dialog over the
-    /// window first, as the screen model hit-tests a pointer): on Linux
+    /// window first, as the screen model hit-tests a pointer): on Linux and Android
     /// the nearest enabled view around it that listens hears the wheel
     /// (`onWheel`), and, when no scroll view is nearer than it nor is it
     /// one, it takes the wheel — nothing scrolls. A listener that only
@@ -3705,13 +3705,12 @@ impl Headless {
         };
         let hit = self.screen.hit_pointer_at(page, named);
         // The platforms whose views hear the wheel (`onWheel`: macOS,
-        // Windows, Linux and the web) give the nearest enabled listener
-        // around the pointer the event; the phones and tablets have no
-        // wheel.
+        // Windows, Linux, Android and the web) give the nearest enabled
+        // listener around the pointer the event.
         let mut took = false;
         if matches!(
             self.environment.os,
-            Os::MacOs | Os::Windows | Os::Linux | Os::Web
+            Os::MacOs | Os::Windows | Os::Linux | Os::Android | Os::Web
         ) && let Some((listener, takes)) = self.screen.wheel_listener(hit, delta, self.held.ctrl)
         {
             let local = self.screen.local_point(listener, page).unwrap_or_default();
@@ -8741,7 +8740,17 @@ mod tests {
 
     #[test]
     fn the_wheel_reaches_a_listener_and_otherwise_scrolls_the_scroll_view() {
-        let mut app = start_linux(crate::windowed_root::<Wheeled>());
+        check_wheel(start_linux(crate::windowed_root::<Wheeled>()));
+    }
+
+    #[test]
+    fn android_wheel_reaches_a_listener_and_otherwise_scrolls() {
+        let mut config = EngineConfig::new(crate::windowed_root::<Wheeled>());
+        config.environment.os = nsh_core::platform::Os::Android;
+        check_wheel(Headless::start(config).unwrap());
+    }
+
+    fn check_wheel(mut app: Headless) {
         app.first_render().unwrap();
         let Pick::One(rows) = app
             .screen()
