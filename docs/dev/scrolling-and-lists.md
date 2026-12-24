@@ -202,6 +202,8 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   belong to an inverted list whose content length changed (shifting inverted coordinates relative to mounted frames),
   or the items changed, and shows them as it places them; the few untouched cells the window leaves behind while
   scrolling stay shown (skipped by screen readers via `Core::set_left_behind`).
+  Those in the render window, and those past the end of content that got shorter, also move out of the way: even a
+  hidden view keeps a browser's scroll range as long as it reaches, and the list would stay scrolled past its rows.
   If a spare cell still shows a previously measured row, the list measures it with the bound rows before
   anchoring, resolving scroll commands and choosing the window.
   A row coming back into the window takes back the spare cell that still shows it (the window shrank and grew back
