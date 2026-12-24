@@ -392,6 +392,25 @@ function pixelsPerPoint(uri) {
 }
 
 /**
+ * A computed `object-position`'s two axes, each a `share` of the room left in
+ * the box and a `length` in px: `"25% 10px"`, `"calc(100% - 10px) 50%"`.
+ * The center without one.
+ */
+function objectPosition(position) {
+  const axes = position?.match(/calc\([^)]*\)|\S+/g) ?? [];
+  return [0, 1].map((i) => {
+    if (axes[i] == null) return { share: 0.5, length: 0 };
+    const axis = { share: 0, length: 0 };
+    for (const [, sign, number, unit] of axes[i].matchAll(/([+-]?)\s*(\d*\.?\d+(?:e[+-]?\d+)?)(px|%)/g)) {
+      const n = sign === "-" ? -number : +number;
+      if (unit === "%") axis.share += n / 100;
+      else axis.length += n;
+    }
+    return axis;
+  });
+}
+
+/**
  * The classes of an `<img>` showing `uri` with `object-fit: mode`. `none` and
  * `scale-down` count a file's pixels as points, so an `@3x` file is zoomed to
  * a third; its box, in percentages, stays, and its lengths are written three
@@ -6700,6 +6719,7 @@ class Player {
       measured: el.classList.contains("nsh-run") ? runFont(el.classList[1]) : null,
       color: cs.color,
       objectFit: cs.objectFit,
+      objectPosition: cs.objectPosition,
       transform: paintTransform(cs, el),
       zoom: zoomIn(cs),
     };
@@ -6800,11 +6820,21 @@ class Player {
       this._backdropMark = () => mark();
       this.root.addEventListener("scroll", this._backdropMark, true);
       this.root.addEventListener("load", this._backdropMark, true);
+      // A CSS transition (an image's fade in) changes no attribute as it ends:
+      // what is behind would keep its first moment. An effect's children are
+      // painted without theirs (`paintHost`), and one of their opacity also
+      // runs each time a picture hides them again: marking for it would
+      // take pictures without end.
+      this._backdropEnd = (e) => {
+        if (e.propertyName !== "opacity" || !e.target.parentElement?.classList.contains("nsh-fx")) mark();
+      };
+      this.root.addEventListener("transitionend", this._backdropEnd, true);
     } else if (!wanted && this._backdropObserver) {
       this._backdropObserver.disconnect();
       this.root.removeEventListener("scroll", this._backdropMark, true);
       this.root.removeEventListener("load", this._backdropMark, true);
-      this._backdropObserver = this._backdropMark = null;
+      this.root.removeEventListener("transitionend", this._backdropEnd, true);
+      this._backdropObserver = this._backdropMark = this._backdropEnd = null;
     }
   }
 
@@ -7152,10 +7182,11 @@ class Player {
     }
   }
 
-  /** An image in its box, fitted as its `object-fit` says. */
+  /** An image in its box, fitted and placed as its `object-fit` and `object-position` say. */
   paintImage(cx, img, cs, x, y, w, h, radii) {
-    // In points, as `imageClass` shows it.
-    const density = img._density ?? 1;
+    // In points, as `imageClass` shows it: where it zooms the image out, the
+    // box and the position's lengths are in the file's pixels already.
+    const density = (cs.zoom ?? 1) === 1 ? img._density ?? 1 : 1;
     const iw = img.naturalWidth / density, ih = img.naturalHeight / density;
     let dw = w, dh = h;
     const fit = cs.objectFit;
@@ -7171,7 +7202,13 @@ class Player {
     cx.beginPath();
     cx.roundRect(x, y, w, h, radii);
     cx.clip();
-    cx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+    const [px, py] = objectPosition(cs.objectPosition);
+    cx.drawImage(
+      img,
+      x + (w - dw) * px.share + px.length,
+      y + (h - dh) * py.share + py.length,
+      dw, dh,
+    );
     cx.restore();
   }
 
