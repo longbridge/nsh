@@ -828,6 +828,10 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
             t.delay,
         );
         let _ = write!(css, "transition-property:{};{timing}", props.join(","));
+        // The browser drops a comment; the player reads it from the rule it was sent (`springOf`).
+        if let Some([zeta, omega]) = t.spring.and_then(oscillator) {
+            let _ = write!(css, "/*spring {zeta} {omega} {} {}*/", t.run_ms(), t.delay);
+        }
         // The overlay draws the border.
         let mut border = Vec::new();
         if p.has(TransitionProps::COLORS) {
@@ -1365,6 +1369,18 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
     match t {
         None => "null".to_owned(),
         Some(t) => {
+            // What the player goes on from when it interrupts one
+            // (`nsh.js` `op_f`).
+            let spring = match t.curve {
+                LayoutCurve::Spring(spring) => oscillator(spring),
+                LayoutCurve::FittedSpring { damping_ratio } if t.duration_ms > 0.0 => {
+                    let spring = fitted_spring(damping_ratio);
+                    // It settles in the duration instead of in its own time.
+                    let faster = spring.settle_ms() / t.duration_ms;
+                    oscillator(spring).map(|[zeta, omega]| [zeta, omega * faster])
+                }
+                _ => None,
+            };
             // UIKit's curves, which CSS's keywords are.
             let easing = match t.curve {
                 LayoutCurve::Linear => "linear".to_owned(),
@@ -1386,11 +1402,14 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
                 }),
             };
             format!(
-                "{{\"duration\":{},\"delay\":{},\"easing\":{},\"property\":{}}}",
+                "{{\"duration\":{},\"delay\":{},\"easing\":{},\"property\":{},\"spring\":{}}}",
                 t.run_ms(),
                 t.delay_ms,
                 json_str(&easing),
-                json_str(&kebab(&format!("{:?}", t.property)))
+                json_str(&kebab(&format!("{:?}", t.property))),
+                spring.map_or("null".to_owned(), |[zeta, omega]| format!(
+                    "[{zeta},{omega}]"
+                ))
             )
         }
     }
@@ -1401,13 +1420,30 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
 /// `usingSpringWithDamping` fits a spring into the given duration (the
 /// desktops' curve).
 fn spring_easing(damping: f32) -> String {
-    let spring = Spring::from_stiffness(1.0).damping_ratio(damping.clamp(0.05, 1.0));
+    let spring = fitted_spring(damping);
     sampled_easing(|x| {
         if x >= 1.0 {
             1.0
         } else {
             spring.progress(x * spring.settle_ms())
         }
+    })
+}
+
+/// The spring whose curve, over the time it settles in, is fitted into a
+/// duration ([`spring_easing`]).
+fn fitted_spring(damping: f32) -> Spring {
+    Spring::from_stiffness(1.0).damping_ratio(damping.clamp(0.05, 1.0))
+}
+
+/// A physical spring's damping ratio and natural angular frequency (radians
+/// per ms); `None` for one that never settles.
+fn oscillator(spring: Spring) -> Option<[f32; 2]> {
+    (spring.settle_ms() > 0.0).then(|| {
+        [
+            spring.damping / (2.0 * (spring.stiffness * spring.mass).sqrt()),
+            (spring.stiffness / spring.mass).sqrt() / 1000.0,
+        ]
     })
 }
 
@@ -1511,6 +1547,17 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(frame.size.width.0)
                 .num(frame.size.height.0)
                 .end();
+        }
+        MountItem::FrameFrom { id, from, by } => {
+            out.item("ff").num(*id).num(*from).num(match by.side {
+                None => 0,
+                Some(nsh_core::geometry::Axis::Horizontal) => 1,
+                Some(nsh_core::geometry::Axis::Vertical) => 2,
+            });
+            for rate in by.rates {
+                out.num(rate);
+            }
+            out.end();
         }
         MountItem::FrameContent { id, resize, size } => {
             out.item("fc")
@@ -2556,9 +2603,49 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::desktop::{DesktopCommand, WindowAttributes, WindowRequest};
+    use nsh_core::{
+        Transition,
+        desktop::{DesktopCommand, WindowAttributes, WindowRequest},
+    };
 
     use super::*;
+
+    /// The player goes on at a spring's speed from these numbers
+    /// (`nsh.js` `springAt`), so they must give the curve it is sent.
+    #[test]
+    fn a_spring_says_its_damping_ratio_and_frequency() {
+        let physical = Spring::from_stiffness(400.0).damping_ratio(0.5);
+        let layout = |curve| transition_json(&Some(LayoutTransition::new(curve, 300.0)));
+        assert!(layout(LayoutCurve::Spring(physical)).ends_with(",\"spring\":[0.5,0.02]}"));
+        assert!(layout(LayoutCurve::EaseIn).ends_with(",\"spring\":null}"));
+        // Fitted into 300 ms, the curve is the spring's own over the time it
+        // settles in, also just under critical damping, where that is longer.
+        for damping_ratio in [0.5, 0.98, 1.0] {
+            let fitted = layout(LayoutCurve::FittedSpring { damping_ratio });
+            let omega: f32 = fitted
+                .strip_suffix("]}")
+                .and_then(|json| json.rsplit(',').next()?.parse().ok())
+                .unwrap_or_else(|| panic!("{fitted}"));
+            let own = Spring::from_stiffness(1.0).damping_ratio(damping_ratio);
+            let settles = own.settle_ms() / 1000.0;
+            assert!((omega * 300.0 - settles).abs() < 1e-4 * settles, "{fitted}");
+        }
+
+        let mut transition = Transition::default();
+        transition.spring = Some(physical);
+        let mut style = ViewStyle {
+            transition: Some(transition),
+            ..ViewStyle::default()
+        };
+        let ms = physical.settle_ms();
+        assert!(
+            view_css(&style)
+                .0
+                .contains(&format!("/*spring 0.5 0.02 {ms} 0*/"))
+        );
+        style.transition = Some(Transition::default());
+        assert!(!view_css(&style).0.contains("spring"));
+    }
 
     #[test]
     fn gestures_name_the_axes_with_a_value() {
