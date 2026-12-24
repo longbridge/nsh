@@ -4347,6 +4347,10 @@ pub enum Prop {
     /// which a plain view's `onContextMenu` leaves to the browser.
     #[doc(hidden)]
     ContextMenuTrigger(bool),
+    /// Internal (components): scales a fitted canvas's natural size by
+    /// its resolved font size over this reference font size.
+    #[doc(hidden)]
+    CanvasFontSize(Points),
     /// `activeStyle`: the style while pressed (and not disabled), over the
     /// view's style; applied natively, no JS round trip.
     ActiveStyle(Option<std::rc::Rc<StylePatch>>),

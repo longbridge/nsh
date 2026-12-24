@@ -388,6 +388,16 @@ pub fn canvas(painter: impl IntoReactive<Painter>) -> CanvasView {
 
 crate::static_reactive!(Painter: Painter, Drawing);
 
+impl CanvasView {
+    /// Scales a fitted drawing's natural size by the canvas's resolved
+    /// font size (and its enclosing text's font scale) over `base`.
+    #[doc(hidden)]
+    pub fn scale_by_font_size(mut self, base: Points) -> Self {
+        set(&mut self.0, Prop::CanvasFontSize(base));
+        self
+    }
+}
+
 /// An SVG image drawn as authored, in its own colors, as an `<svg>` written
 /// inline in a web page draws: `svg(asset!("logo.svg"))`, a URL, a file or
 /// the markup itself (`svg(ImageSrc::svg_markup(include_str!("logo.svg")))`).
@@ -2829,6 +2839,23 @@ impl Painter {
                 rule: FillRule::NonZero,
             },
             CanvasOp::Fill(None, FillRule::NonZero),
+        )
+    }
+
+    /// Fits `view_box` into the canvas's laid-out box ([`ViewPaint::Fit`]),
+    /// laying the canvas out at `view_box.size` where its style sets no
+    /// size. Record it before the operations drawn in `view_box`'s
+    /// coordinates.
+    #[doc(hidden)]
+    pub fn fit_view_box(self, view_box: Bounds<Points>) -> Self {
+        self.view_paint(
+            ViewPaint::Fit(crate::canvas::ViewBoxFit {
+                view_box,
+                align: None,
+                slice: false,
+                size: view_box.size,
+            }),
+            CanvasOp::Transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(Num::Const)),
         )
     }
 

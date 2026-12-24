@@ -1220,6 +1220,9 @@ impl<M: TextEngine> Core<M> {
             self.sticky_nodes.retain(|&k| k != key);
             self.sticky_changed = true;
         }
+        if node.rare().canvas_font_size.is_some() {
+            self.font_sized_canvases.retain(|&k| k != key);
+        }
         if node.rare().follow.is_some() {
             self.release_follower(key);
         }

@@ -4267,3 +4267,173 @@ fn streaming_ordered_list_widens_indent_when_crossing_ten_items() {
         "all items stay aligned after streaming past 9: {alpha_after} vs {juliet}"
     );
 }
+
+#[cfg(feature = "math")]
+#[test]
+fn formulas_scale_with_their_surrounding_text_and_part_styles() {
+    fn formula_size(app: &mut Headless, selector: &str) -> Size<Points> {
+        app.screen().layout(selector).unwrap().unwrap().bounds.size
+    }
+
+    fn assert_ratio(actual: Size<Points>, base: Size<Points>, ratio: f32, context: &str) {
+        // Layout rounds each frame to whole points independently, so the
+        // rounded measurement can differ from `base * ratio` by up to
+        // `0.5 + 0.5 * ratio` points on each axis.
+        let tol = 0.5 + 0.5 * ratio + 0.05;
+        let dw = (actual.width.0 - base.width.0 * ratio).abs();
+        let dh = (actual.height.0 - base.height.0 * ratio).abs();
+        assert!(
+            dw <= tol && dh <= tol,
+            "{context}: expected ratio {ratio:.3} ({}x{}), got {actual:?} vs {base:?} (diff {dw:.2}, {dh:.2}, tol {tol:.2})",
+            base.width.0 * ratio,
+            base.height.0 * ratio,
+        );
+    }
+
+    #[component]
+    fn SurroundingText() -> impl IntoElement {
+        let md = concat!(
+            "Body $x^2 + y^2 = z^2$\n\n",
+            "# Heading $x^2 + y^2 = z^2$\n\n",
+            "| Head $x^2 + y^2 = z^2$ |\n| --- |\n| Cell $x^2 + y^2 = z^2$ |\n\n",
+            "Note[^1] <small>$x^2 + y^2 = z^2$</small> <sup>$x^2 + y^2 = z^2$</sup>\n\n",
+            "[^1]: Footnote $x^2 + y^2 = z^2$",
+        );
+        view().w(px(600.0)).child(text_view().markdown(md))
+    }
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        SurroundingText,
+    >()))
+    .unwrap();
+    let sel = |i| format!("label:x^2 + y^2 = z^2 >> nth={i}");
+    app.wait_for(&sel(6)).unwrap();
+    let body = formula_size(&mut app, &sel(0));
+    let heading = formula_size(&mut app, &sel(1));
+    let table_head = formula_size(&mut app, &sel(2));
+    let table_cell = formula_size(&mut app, &sel(3));
+    let small = formula_size(&mut app, &sel(4));
+    let sup = formula_size(&mut app, &sel(5));
+    let footnote = formula_size(&mut app, &sel(6));
+    assert_ratio(heading, body, 27.0 / 15.0, "h1");
+    assert_ratio(table_head, body, 13.0 / 15.0, "table header");
+    assert_ratio(table_cell, body, 14.0 / 15.0, "table cell");
+    assert_ratio(small, body, 13.0 / 15.0, "small");
+    assert_ratio(sup, body, 12.0 / 15.0, "sup");
+    assert_ratio(footnote, body, 13.0 / 15.0, "footnote");
+
+    #[component]
+    fn DisplayOverrides() -> impl IntoElement {
+        provide_context(
+            TextViewParts::new().part(TextViewPart::MathBlock, |s| s.text_size(px(22.5))),
+        );
+        let classes = TextViewClasses {
+            math_block: Some("text-[30px]".into()),
+            ..Default::default()
+        };
+        let styles = TextViewStyles {
+            math_block: Some(
+                Style::default()
+                    .with(
+                        StyleKey::FontSize,
+                        StyleKey::FontSize.number_value(36.0).unwrap(),
+                    )
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let root_size = signal(15.0_f32);
+        let inline_classes = TextViewClasses {
+            math: Some("text-[24px]".into()),
+            ..Default::default()
+        };
+        view()
+            .w(px(600.0))
+            .child(
+                view()
+                    .test_id("double-root")
+                    .on_press(move || root_size.set(30.0))
+                    .child(text(move || {
+                        if root_size.get() > 20.0 {
+                            "doubled"
+                        } else {
+                            "double"
+                        }
+                    })),
+            )
+            .child(text_view().markdown("$$\nx^2 + y^2 = z^2\n$$"))
+            .child(
+                text_view()
+                    .markdown("$$\nx^2 + y^2 = z^2\n$$")
+                    .classes(classes.clone()),
+            )
+            .child(
+                text_view()
+                    .markdown("$$\nx^2 + y^2 = z^2\n$$")
+                    .classes(classes)
+                    .styles(styles),
+            )
+            .child(
+                text_view()
+                    .markdown("Inline $x^2 + y^2 = z^2$")
+                    .classes(inline_classes),
+            )
+            .child(
+                text_view()
+                    .text_size(move || px(root_size.get()))
+                    .markdown("Live $x^2 + y^2 = z^2$"),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DisplayOverrides,
+    >()))
+    .unwrap();
+    app.wait_for(&sel(4)).unwrap();
+    let typed_part = formula_size(&mut app, &sel(0));
+    let class_override = formula_size(&mut app, &sel(1));
+    let style_override = formula_size(&mut app, &sel(2));
+    let inline_class_override = formula_size(&mut app, &sel(3));
+    let live_before = formula_size(&mut app, &sel(4));
+    assert_ratio(class_override, typed_part, 30.0 / 22.5, "mathBlock class");
+    assert_ratio(style_override, typed_part, 36.0 / 22.5, "mathBlock style");
+    assert_ratio(inline_class_override, body, 24.0 / 15.0, "math class");
+    assert_ratio(live_before, body, 1.0, "live inline before");
+
+    app.press("id:double-root").unwrap();
+    app.wait_for("doubled").unwrap();
+    let live_after = formula_size(&mut app, &sel(4));
+    assert_ratio(live_after, live_before, 2.0, "live inline after");
+
+    #[component]
+    fn DisplayDefault() -> impl IntoElement {
+        view()
+            .w(px(600.0))
+            .child(text_view().markdown("$$\nx^2 + y^2 = z^2\n$$"))
+            .child(
+                text_view()
+                    .text_size(px(30.0))
+                    .markdown("$$\nx^2 + y^2 = z^2\n$$"),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DisplayDefault,
+    >()))
+    .unwrap();
+    app.wait_for(&sel(1)).unwrap();
+    let display_default = formula_size(&mut app, &sel(0));
+    let display_scaled = formula_size(&mut app, &sel(1));
+    assert_ratio(
+        display_scaled,
+        display_default,
+        2.0,
+        "display scales with root",
+    );
+    assert_ratio(
+        typed_part,
+        display_default,
+        22.5 / 16.5,
+        "display default is 1.1x body",
+    );
+}

@@ -519,3 +519,116 @@ fn rust_drawings_measure_text_and_use_every_paint() {
     assert_eq!(ops[5], CanvasOp::LineDashOffset(Num::Slot(0)));
     assert_eq!(drawing.slots.len(), 1);
 }
+
+#[test]
+fn font_sized_fitted_canvas_scales_with_enclosing_text_and_font_scale() {
+    #[component]
+    fn FontSizedFormula() -> impl IntoElement {
+        let font_size = signal(27.0_f32);
+        let allow_scaling = signal(true);
+        let show = signal(true);
+        view()
+            .child(
+                view()
+                    .test_id("bump-size")
+                    .on_press(move || font_size.set(30.0)),
+            )
+            .child(
+                view()
+                    .test_id("disallow-scaling")
+                    .on_press(move || allow_scaling.set(false)),
+            )
+            .child(view().test_id("hide").on_press(move || show.set(false)))
+            .child(crate::element::when(show, move || {
+                text("")
+                    .text_size(move || px(font_size.get()))
+                    .allow_font_scaling(move || allow_scaling.get())
+                    .child(
+                        view().child(
+                            canvas(
+                                Painter::new()
+                                    .fit_view_box(Bounds::new(
+                                        Point::default(),
+                                        size(px(30.0), px(15.0)),
+                                    ))
+                                    .fill_rect(0.0, 0.0, 30.0, 15.0),
+                            )
+                            .scale_by_font_size(px(15.0))
+                            .flex_none(),
+                        ),
+                    )
+            }))
+    }
+
+    let mut c = core();
+    c.mount_root(&crate::element::Root::new::<FontSizedFormula>(|| ()));
+    let batch = c.commit().unwrap();
+    let canvas_id = batch
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Create {
+                id,
+                kind: ViewKind::Canvas,
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("canvas created");
+    let last_frame = |b: &MountBatch| {
+        b.items.iter().rev().find_map(|i| match i {
+            MountItem::Frame { id, frame } if *id == canvas_id => Some(frame.size),
+            _ => None,
+        })
+    };
+    let last_transform = |b: &MountBatch| {
+        b.items.iter().rev().find_map(|i| match i {
+            MountItem::Canvas { id, drawing } if *id == canvas_id => drawing.ops.first().cloned(),
+            _ => None,
+        })
+    };
+    let assert_scale = |b: &MountBatch, expected: f32| {
+        let frame = last_frame(b).expect("canvas frame");
+        assert!((frame.width.0 - 30.0 * expected).abs() < 1e-3, "{frame:?}");
+        assert!((frame.height.0 - 15.0 * expected).abs() < 1e-3, "{frame:?}");
+        let op = last_transform(b).expect("canvas transform");
+        assert_eq!(
+            op,
+            CanvasOp::Transform([expected, 0.0, 0.0, expected, 0.0, 0.0].map(Num::Const))
+        );
+    };
+    assert_scale(&batch, 27.0 / 15.0);
+    assert_eq!(c.font_sized_canvases.len(), 1);
+
+    let press = |c: &mut Core<FakeEngine>, test_id: &str| {
+        let key = c
+            .nodes
+            .iter()
+            .find_map(|(k, n)| {
+                (n.props.as_deref().and_then(|p| p.test_id.as_deref()) == Some(test_id))
+                    .then_some(c.nodes[k].id)
+            })
+            .unwrap();
+        c.component_event(key, EventKind::Press, &EventPayload::None);
+        c.commit().unwrap()
+    };
+
+    let batch = press(&mut c, "bump-size");
+    assert_scale(&batch, 2.0);
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Text { .. })),
+        "enclosing text rebuilds with updated attachment size"
+    );
+
+    c.set_font_scale(1.5);
+    let batch = c.commit().unwrap();
+    assert_scale(&batch, 3.0);
+
+    let batch = press(&mut c, "disallow-scaling");
+    assert_scale(&batch, 2.0);
+
+    let _ = press(&mut c, "hide");
+    assert!(c.font_sized_canvases.is_empty());
+}

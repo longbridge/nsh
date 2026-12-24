@@ -601,6 +601,76 @@ impl<M: TextEngine> Core<M> {
         self.fitted_pending = pending;
     }
 
+    fn enclosing_text_font_multiplier(&self, key: Key) -> f32 {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.kind == Kind::Text && !node.inline {
+                return node.rare().paragraph.font_multiplier(self.font_scale);
+            }
+            k = node.parent;
+        }
+        self.font_scale
+    }
+
+    fn canvas_natural_size(
+        &self,
+        key: Key,
+        drawing: &crate::canvas::Drawing,
+    ) -> Option<Size<Points>> {
+        let fit = drawing.fit()?;
+        let Some(base) = self.nodes[key as usize].rare().canvas_font_size else {
+            return Some(fit.size);
+        };
+        let multiplier = self.enclosing_text_font_multiplier(key);
+        let raw = self.font_size_at(key) * multiplier / base.0;
+        let scale = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
+        Some(Size::new(
+            Points(fit.size.width.0 * scale),
+            Points(fit.size.height.0 * scale),
+        ))
+    }
+
+    pub(super) fn sync_canvas_natural_size(
+        &mut self,
+        key: Key,
+        drawing: &crate::canvas::Drawing,
+    ) -> bool {
+        let natural = self.canvas_natural_size(key, drawing);
+        let target = natural.map(|n| LeafContext::Image(Some(n)));
+        let Some(layout) = self.nodes[key as usize].layout else {
+            return false;
+        };
+        let changed = match (self.layout.get_node_context(layout), &target) {
+            (Some(LeafContext::Image(cur)), Some(LeafContext::Image(next))) => cur != next,
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            self.layout.set_node_context(layout, target);
+            self.layout.mark_dirty(layout);
+            self.needs_layout = true;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn sync_font_sized_canvases(&mut self) {
+        for i in 0..self.font_sized_canvases.len() {
+            let key = self.font_sized_canvases[i];
+            let Some(drawing) = self
+                .nodes
+                .get(key as usize)
+                .and_then(|n| n.rare().drawing.clone())
+            else {
+                continue;
+            };
+            if self.sync_canvas_natural_size(key, &drawing) {
+                self.mark(key, dirty::CANVAS);
+            }
+        }
+    }
+
     /// The paint properties canvas `key` paints with (its own over those
     /// of the views around it, as CSS inherits them) and its text color,
     /// for `currentColor`.

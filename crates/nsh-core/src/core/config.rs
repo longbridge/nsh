@@ -116,6 +116,7 @@ impl<M: TextEngine> Core<M> {
             measure_ran: Vec::new(),
             measure_runs: Vec::new(),
             fitted_pending: Vec::new(),
+            font_sized_canvases: Vec::new(),
             decorated: Vec::new(),
             sticky_changed: false,
             followers: Vec::new(),

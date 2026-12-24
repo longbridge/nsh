@@ -498,21 +498,7 @@ impl<M: TextEngine> Core<M> {
                     != drawing.paints_background();
                 // A drawing fitting a view box lays its canvas out at its
                 // natural size, as an image.
-                let natural = drawing.fit().map(|fit| fit.size);
-                if node
-                    .rare()
-                    .drawing
-                    .as_ref()
-                    .and_then(|d| d.fit())
-                    .map(|fit| fit.size)
-                    != natural
-                    && let Some(layout) = node.layout
-                {
-                    self.layout
-                        .set_node_context(layout, natural.map(|n| LeafContext::Image(Some(n))));
-                    self.layout.mark_dirty(layout);
-                    self.needs_layout = true;
-                }
+                self.sync_canvas_natural_size(key, &drawing);
                 let node = &mut self.nodes[key as usize];
                 node.set_rare(Some(drawing), |r| &mut r.drawing);
                 let flags = dirty::CANVAS
