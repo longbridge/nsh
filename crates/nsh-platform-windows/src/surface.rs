@@ -1863,8 +1863,23 @@ impl Surface {
     /// whole ones for the rest of its life.
     pub(crate) fn note_host_closed(&self) {
         if !self.composition_restored.get() && !crate::native::has_composed_hosts(self) {
+            // A window with a `base` keeps its tree after the release:
+            // take the arranged layers out (a frame without a
+            // composition never arranges) and draw whole, so no stale
+            // layer stays on top.
+            if let Some(base) = self.base.borrow().clone() {
+                base.arrange(&[], &[]);
+                self.invalidate_main();
+            }
             *self.composition.borrow_mut() = Default::default();
         }
+    }
+
+    /// Whether this surface needs a composition now: it has one, or a
+    /// hosted item in its root window needs one. The one predicate both
+    /// transplant directions restore by.
+    fn needs_composition(&self) -> bool {
+        self.composition().is_some() || crate::native::has_composed_hosts(self)
     }
 
     pub(crate) fn embedded_in(&self) -> Option<(Weak<Surface>, NodeId)> {
@@ -1990,7 +2005,7 @@ impl Surface {
             return Err(EmbedRefusal::Busy);
         }
         let nested = crate::compose::Composition::new_nested(host, portal.target())?;
-        let had = self.composition().is_some();
+        let had = self.needs_composition();
         if !self.transplant(
             Some(nested.clone()),
             Some((Rc::downgrade(host_surface), view)),
@@ -2029,7 +2044,7 @@ impl Surface {
         // has root-window hosted items needing one now) gets one back:
         // setting it unconditionally would force whole frames on a
         // surface that drew partial ones.
-        let install = self.had_composition.get() || crate::native::has_composed_hosts(self);
+        let install = self.had_composition.get() || self.needs_composition();
         if !self.transplant(Some(own.clone()), None, install) {
             log::warn!("surface: cannot leave the host composition while painting");
             return false;
@@ -2111,15 +2126,23 @@ impl Surface {
         }
         let previous = self.embedded_in.borrow_mut().take();
         *self.embedded_in.borrow_mut() = embedded.clone();
-        if let Some((host, _)) = &previous
-            && let Some(host) = host.upgrade()
+        if let Some((prev_host, _)) = &previous
+            && let Some(prev_host) = prev_host.upgrade()
         {
-            host.nested
+            prev_host
+                .nested
                 .borrow_mut()
                 .retain(|weak| weak.upgrade().is_none_or(|s| s.key() != self.key()));
             // A view waiting to take this surface over nests at its next
-            // frame: ask its host (all its windows) to draw one.
-            host.invalidate();
+            // frame: ask its host (all its windows) to draw one. A
+            // re-nest under the same host draws one anyway.
+            let re_nested_here = matches!(&embedded, Some((new_host, _))
+                if new_host
+                    .upgrade()
+                    .is_some_and(|h| Rc::ptr_eq(&h, &prev_host)));
+            if !re_nested_here {
+                prev_host.invalidate();
+            }
         }
         for waiting in std::mem::take(&mut *self.waiting_hosts.borrow_mut()) {
             if let Some(host) = waiting.upgrade() {

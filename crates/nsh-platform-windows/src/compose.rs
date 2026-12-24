@@ -1207,4 +1207,25 @@ mod tests {
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
+
+    /// Releasing the last hosted item takes the arranged layers out of a
+    /// kept (`base`) tree and queues a whole frame: a frame without a
+    /// composition never arranges, so they would stay on top stale.
+    #[test]
+    fn closing_the_last_host_takes_layers_out_of_a_kept_tree() {
+        let (app, c) = see_through();
+        let surface = app.surface();
+        surface.compose().expect("the base is picked up");
+        // SAFETY: a visual on the test's own device.
+        let visual = unsafe { c.device().CreateVisual() }.unwrap();
+        c.arrange(&[Some(visual)], &[0]);
+        assert_eq!(c.order.borrow().len(), 1);
+        surface.note_host_closed();
+        assert!(surface.composition().is_none());
+        assert!(c.order.borrow().is_empty(), "layers taken out");
+        assert!(surface.has_damage(), "a whole frame is queued");
+        app.stop();
+        // SAFETY: the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
 }

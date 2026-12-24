@@ -526,9 +526,9 @@ impl<'a> DrawCx<'a> {
             M32: t.M32 * s,
             ..t
         };
-        if scaled || (t.M11 == 1.0 && t.M22 == 1.0 && t.M12 == 0.0 && t.M21 == 0.0) {
-            // Only moved (or scaled into the layout): on whole pixels,
-            // so that the page stays sharp.
+        if !scaled && t.M11 == 1.0 && t.M22 == 1.0 && t.M12 == 0.0 && t.M21 == 0.0 {
+            // Only moved: on whole pixels, so that the page stays
+            // sharp. (The scaled branch rounds its corner below.)
             matrix.M31 = matrix.M31.round();
             matrix.M32 = matrix.M32.round();
         }
@@ -570,10 +570,21 @@ impl<'a> DrawCx<'a> {
             radii_px.swap(0, 3);
             radii_px.swap(1, 2);
         }
-        let bounds = crate::compose::map_bounds(
-            &matrix,
-            &rect_f(0.0, 0.0, size_px.0 as f32, size_px.1 as f32),
-        );
+        // The scaled branch's matrix is translation-only: its bounds
+        // are the translation plus the size.
+        let bounds = if scaled {
+            D2D_RECT_F {
+                left: matrix.M31,
+                top: matrix.M32,
+                right: matrix.M31 + size_px.0 as f32,
+                bottom: matrix.M32 + size_px.1 as f32,
+            }
+        } else {
+            crate::compose::map_bounds(
+                &matrix,
+                &rect_f(0.0, 0.0, size_px.0 as f32, size_px.1 as f32),
+            )
+        };
         if size_px.0 <= 0
             || size_px.1 <= 0
             || crate::compose::is_empty(&crate::compose::intersect(bounds, clip))
@@ -9237,6 +9248,26 @@ mod tests {
                 (-60, 20),
                 (200, 60),
                 [8.0, 16.0, 24.0, 32.0],
+            ),
+            (
+                [
+                    (nsh_core::TransformKind::ScaleX, -2.0f32),
+                    (nsh_core::TransformKind::ScaleY, 1.0f32),
+                ]
+                .as_slice(),
+                (60, 20),
+                (200, 60),
+                [16.0, 8.0, 32.0, 24.0],
+            ),
+            (
+                [
+                    (nsh_core::TransformKind::ScaleX, 1.0f32),
+                    (nsh_core::TransformKind::ScaleY, -2.0f32),
+                ]
+                .as_slice(),
+                (20, 140),
+                (100, 120),
+                [16.0, 12.0, 8.0, 4.0],
             ),
         ] {
             let surface = Surface::new(Default::default());

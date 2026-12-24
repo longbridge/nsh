@@ -984,6 +984,11 @@ fn sync_size(surface: &Rc<Surface>, hwnd: HWND) {
     if is_minimized(hwnd) {
         return;
     }
+    // An embedded surface lays out at its placement size, not its
+    // window's (the window is sized to the placement's bounds).
+    if surface.is_embedded() && hwnd == surface.hwnd() {
+        return;
+    }
     let mut rect = RECT::default();
     // SAFETY: plain call with a local out value.
     let _ = unsafe { GetClientRect(hwnd, &mut rect) };
