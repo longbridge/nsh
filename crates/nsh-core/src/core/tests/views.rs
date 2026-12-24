@@ -573,11 +573,12 @@ fn mount_pages(rows: usize, first: First, parting: bool) -> (Core<FakeEngine>, N
 fn a_large_page_replaced_is_released_by_the_commit_after() {
     let (mut c, host) = mount_pages(100, First::Plain, true);
     let nodes = c.nodes.len();
-    // The page and its 100 rows of a view and a text: out in one item.
-    assert_eq!(flip_page(&mut c, host), (1, 0, true));
+    // The page's view becomes the next page's; its 100 rows of a view and
+    // a text leave it.
+    assert_eq!(flip_page(&mut c, host), (100, 0, true));
     let batch = c.commit().expect("the release");
-    assert_eq!(gone(&batch), (0, 201));
-    assert_eq!(batch.items.len(), 201, "nothing else changes");
+    assert_eq!(gone(&batch), (0, 200));
+    assert_eq!(batch.items.len(), 200, "nothing else changes");
     assert!(!c.has_parted_pages());
     assert!(c.commit().is_none(), "nothing is left to do");
     assert!(c.components.regions.len() <= 2, "its regions went");
@@ -618,7 +619,7 @@ fn what_can_be_told_apart_from_a_plain_page_is_released_at_once() {
             c.commit();
         }
         let (_, deleted, left) = flip_page(&mut c, host);
-        assert_eq!((deleted, left), (2 * rows + 1, false), "{rows} {first:?}");
+        assert_eq!((deleted, left), (2 * rows, false), "{rows} {first:?}");
     }
 }
 

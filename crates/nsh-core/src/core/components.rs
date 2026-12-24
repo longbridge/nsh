@@ -40,7 +40,7 @@ use crate::{
 const STYLE_CACHE: usize = 4096;
 
 /// The fewest nodes a page has for its release to wait for the next commit
-/// ([`Core::release_or_part`]): under it, a commit of its own costs more.
+/// ([`Core::can_part`]): under it, a commit of its own costs more.
 const MIN_PARTED: usize = 64;
 
 /// Rounds of polls and updates per run of the tasks, at most.
@@ -1567,7 +1567,7 @@ pub(super) struct Components {
     /// element ([`Core::reconcile_wrapper`]).
     pub(super) fill_holders: FxHashSet<NodeId>,
     /// Pages out of the tree, to release in the next commit
-    /// ([`Core::release_or_part`]).
+    /// ([`Core::can_part`]).
     pub(super) parted: Vec<Expanded>,
     /// The engine commits again right after a commit that left some
     /// ([`Core::set_page_parting`]).
@@ -5892,6 +5892,7 @@ impl<M: TextEngine> Core<M> {
         // joins the nested host as JS children and slots do, so the nested
         // component's view places it.
         let nested = parent != host && self.is_host(parent);
+        let part = !nested && self.can_part(&old);
         for o in old.into_iter().flatten() {
             // What fills a slot this view placed there stays (another
             // view's): it leaves first.
@@ -5907,7 +5908,11 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             self.unplace_children(&o, inst);
-            self.release_or_part(o);
+            if part {
+                self.part_with(o);
+            } else {
+                self.release_expanded(o);
+            }
         }
         (out, placeholder)
     }
@@ -7908,35 +7913,45 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// [`Self::release_expanded`] for what a view no longer has. A large
-    /// plain page (the one a tab switch leaves) only leaves the tree now and
-    /// is released by the next commit, which the engine runs once this one
-    /// is on its way to the screen: freeing a thousand nodes is work the new
-    /// page need not wait for.
-    fn release_or_part(&mut self, e: Expanded) {
-        let mut nodes = 0;
+    /// Whether `old`, what a parent no longer has, only leaves the tree now
+    /// and is released by the next commit, which the engine runs once this
+    /// one is on its way to the screen: a large plain page, the one a tab
+    /// switch leaves. Freeing a thousand nodes is work the new page need not
+    /// wait for. (A page's own view often becomes the next page's: what is
+    /// left of the old one is then its rows, so they count together.)
+    fn can_part(&self, old: &[Option<Expanded>]) -> bool {
         if !self.components.parts_pages
-            || e.part != Part::Node
             // A shared element's move and an animated removal read how a
             // view goes (deleted, with what it holds).
             || self.has_shared_ends()
-            || !self.shared.views.is_empty()
             || self.layout_animation.is_some()
-            || !self.parts_with(&e, &mut nodes)
-            || nodes < MIN_PARTED
         {
-            return self.release_expanded(e);
+            return false;
         }
-        let Ok(key) = self.key(e.id) else {
-            return self.release_expanded(e);
-        };
-        // The focus in the page is dropped with its view: a blur of a view
-        // out of the window goes round the app first, the release with it.
-        if self.focus.is_some_and(|(k, _)| self.is_within(k, key)) {
-            return self.release_expanded(e);
-        }
-        if self.nodes[key as usize].parent != NO_KEY {
-            self.unlink(key, true);
+        let mut nodes = 0;
+        old.iter().flatten().all(|e| self.parts_with(e, &mut nodes))
+            && nodes >= MIN_PARTED
+            // The focus in the page is dropped with its view: a blur of a
+            // view out of the window goes round the app first, the release
+            // with it.
+            && self.focus.is_none_or(|(focus, _)| {
+                old.iter().flatten().all(|e| {
+                    self.placed(e)
+                        .into_iter()
+                        .all(|id| self.key(id).is_ok_and(|k| !self.is_within(focus, k)))
+                })
+            })
+    }
+
+    /// Takes `e` out of the tree, for the next commit to release
+    /// ([`Self::can_part`]).
+    fn part_with(&mut self, e: Expanded) {
+        for id in self.placed(&e) {
+            if let Ok(key) = self.key(id)
+                && self.nodes[key as usize].parent != NO_KEY
+            {
+                self.unlink(key, true);
+            }
         }
         self.components.parted.push(e);
     }
@@ -7976,7 +7991,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Releases the pages the last commit took out of the tree
-    /// ([`Self::release_or_part`]).
+    /// ([`Self::can_part`]).
     pub(super) fn release_parted(&mut self) {
         for e in std::mem::take(&mut self.components.parted) {
             self.release_expanded(e);
