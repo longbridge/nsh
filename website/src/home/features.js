@@ -90,7 +90,7 @@ import { glassWord } from "./glass-word.js";
     mark.style.cssText = `translate:${left}px ${top}px;width:${x - left}px;height:${tall}px`;
     knobs[0].style.translate = `${left - 5}px ${top - 8}px`;
     knobs[1].style.translate = `${x - 4}px ${top + tall - 1}px`;
-    const place = Math.max(6, Math.min(note.clientWidth - wide - 6, x - wide / 2)), middle = place + wide / 2 - x;
+    const place = Math.max(14, Math.min(note.clientWidth - wide - 14, x - wide / 2)), middle = place + wide / 2 - x;
     loupe.style.translate = `${place}px ${top - loupe.offsetHeight - 10}px`;
     glyphs.style.cssText = `transform:translate(${(line.offsetLeft - x) * ZOOM - middle}px,-50%) scale(${ZOOM})`;
     loupe.querySelector("i").style.marginLeft = `${-middle}px`;
@@ -104,7 +104,7 @@ import { glassWord } from "./glass-word.js";
   }
   function open() {
     const middle = (at[0] + at.at(-1)) / 2, room = note.clientWidth - menu.offsetWidth;
-    menu.style.translate = `${Math.max(8, Math.min(room - 8, middle - menu.offsetWidth / 2))}px ${line.offsetTop - menu.offsetHeight - 9}px`;
+    menu.style.translate = `${Math.max(14, Math.min(room - 14, middle - menu.offsetWidth / 2))}px ${line.offsetTop - menu.offsetHeight - 9}px`;
     menu.classList.remove("off"); loupe.classList.add("off");
   }
   const drag = (first, last, ms) => new Promise((done) => {

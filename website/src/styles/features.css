@@ -74,6 +74,7 @@ html:not(.light) .f-ask header i { box-shadow: 0 0 0 1px rgb(255 255 255 / 14%);
 .f-wide section { padding: 14px 20px 0; }
 /* the sidebar is a sheet of glass that floats inside the window */
 .f-ask aside { --pane: color-mix(in srgb, var(--well) 70%, transparent); flex: none; width: 156px; margin: 8px 0 8px 8px; padding: 0 7px; border-radius: 13px; font-size: 13px; }
+html:not(.light) .f-ask aside { --pane: rgb(255 255 255 / 5%); --blur: blur(10px); }
 .f-ask aside p:not(.f-dots) { display: flex; align-items: center; gap: 7px; height: 30px; margin-bottom: 2px; padding: 0 10px; border-radius: 9px; white-space: nowrap; }
 .f-ask aside p.on { background: color-mix(in srgb, var(--text) 8%, transparent); }
 .f-ask aside small { display: block; margin: 12px 10px 4px; }
@@ -83,9 +84,10 @@ html:not(.light) .f-ask header i { box-shadow: 0 0 0 1px rgb(255 255 255 / 14%);
 :is(.f-tile, .f-show) .down { color: var(--down); }
 .f-ask .mine { align-self: end; }
 .f-ask section > div { flex: 1; display: flex; flex-direction: column; min-height: 0; margin-top: 10px; }
-.f-ask section img { flex: 1; width: 100%; min-height: 0; margin: 10px 0 14px; border-radius: 16px; object-fit: cover; object-position: 60% 60%; }
+.f-ask section img { flex: 1; width: 100%; min-height: 0; margin: 10px 0 14px; border-radius: 16px; object-fit: cover; object-position: 66% 10%; }
 .f-ask footer { position: absolute; inset: auto 12px 12px; display: flex; align-items: center; justify-content: space-between; height: 40px; padding: 0 6px 0 16px; border-radius: 20px; }
 :is(.f-ask footer, .f-field) b { display: grid; place-items: center; border-radius: 50%; background: var(--glass-accent); box-shadow: inset 0 0 0 .5px rgb(51 150 20 / 45%), inset 0 1px 1px rgb(255 255 255 / 80%); color: #123006; }
+.f-ask footer var { background: color-mix(in srgb, var(--text) 26%, transparent); }
 .f-ask footer b { width: 28px; height: 28px; }
 
 
@@ -95,8 +97,9 @@ html:not(.light) .f-ask header i { box-shadow: 0 0 0 1px rgb(255 255 255 / 14%);
 .f-phone, .f-note, .f-mail, .f-set > div { background: var(--page); box-shadow: var(--lift); }
 /* typing on a phone: a photo sent, and over it the glass of the field and of the system's keyboard */
 .f-tile img { display: block; object-fit: cover; }
-.f-chat { position: relative; align-self: start; width: 292px; padding-top: 54px; font-size: 13px; line-height: 18px; }
-.f-chat > img { position: absolute; top: 12px; right: 0; width: 232px; height: 132px; border-radius: 20px; object-position: 50% 40%; }
+:is(.f-tile, .f-ask) img { background: linear-gradient(#4a7fc4, #d9a7b8 70%, #e8a35c); }
+.f-chat { position: relative; align-self: start; width: 292px; padding-top: 55px; font-size: 13px; line-height: 18px; }
+.f-chat > img { position: absolute; top: 10px; right: 12px; width: 212px; height: 128px; border-radius: 20px; object-position: 50% 1%; }
 .f-write { position: relative; display: flex; gap: 7px; margin-bottom: 8px; }
 .f-write > b { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 50%; }
 .f-field { flex: 1; display: flex; align-items: center; justify-content: space-between; height: 34px; padding: 0 4px 0 14px; border-radius: 17px; }
@@ -127,8 +130,8 @@ html:not(.light) .f-keys { --pane: rgb(32 40 37 / 66%); --key: rgb(255 255 255 /
 .f-keys kbd.on::after { content: attr(data-key); position: absolute; z-index: 1; bottom: 0; left: 50%; display: grid; justify-items: center; width: 36px; height: 68px; padding-top: 9px; translate: -50%; border-radius: 14px; background: #fff; box-shadow: inset 0 0 0 .5px rgb(14 24 20 / 8%), 0 6px 16px rgb(14 24 20 / 20%); font-size: 25px; }
 html:not(.light) .f-keys kbd.on::after { background: #69736f; box-shadow: inset 0 1px 0 rgb(255 255 255 / 24%), 0 6px 16px rgb(0 0 0 / 50%); }
 /* text being selected: the end handle is dragged under a loupe of glass, then the menu comes up */
-.f-note { position: relative; align-self: end; width: 268px; height: 200px; padding: 0 20px; border-radius: 30px 30px 0 0; font-size: 14px; }
-.f-note > img { width: calc(100% + 28px); max-width: none; height: 108px; margin: 0 -14px 14px; translate: 0 6px; border-radius: 24px 24px 12px 12px; object-position: 50% 70%; }
+.f-note { position: relative; align-self: end; width: 288px; height: 208px; padding: 0 20px; border-radius: 30px 30px 0 0; font-size: 14px; }
+.f-note > img { width: calc(100% + 28px); max-width: none; height: 102px; margin: 0 -14px 32px; translate: 0 6px; border-radius: 24px 24px 14px 14px; object-position: 50% 32%; }
 .f-note > p { height: 27px; line-height: 27px; white-space: nowrap; }
 .f-mark { position: absolute; top: 0; left: 0; background: color-mix(in srgb, var(--sys) 20%, transparent); }
 .f-mark::before, .f-mark::after { content: ""; position: absolute; top: 0; bottom: 0; width: 2px; background: var(--sys); }
@@ -148,6 +151,9 @@ html:not(.light) .f-keys kbd.on::after { background: #69736f; box-shadow: inset 
 /* a list that runs under a floating tab bar */
 .f-stocks { align-self: start; height: 206px; border-radius: 0 0 40px 40px; }
 .f-tabs { position: absolute; inset: auto 13px 13px; display: flex; justify-content: space-between; }
+/* the list fades as it nears the bar */
+.f-tabs::before { content: ""; position: absolute; inset: -30px -13px -13px; background: linear-gradient(transparent, color-mix(in srgb, var(--page) 95%, transparent) 60%); }
+.f-tabs > * { position: relative; }
 .f-tabs > * { --pane: rgb(255 255 255 / 58%); height: 46px; border-radius: 23px; }
 html:not(.light) .f-tabs > * { --pane: rgb(44 54 50 / 58%); }
 .f-tabs > div { display: flex; padding: 4px; }
@@ -159,6 +165,7 @@ html:not(.light) .f-tabs > * { --pane: rgb(44 54 50 / 58%); }
 .f-roll p { display: grid; grid-template-columns: 1fr auto 74px; align-items: center; padding: 7px 0; font-size: 14px; line-height: 19px; font-variant-numeric: tabular-nums; }
 .f-roll p > span { display: grid; }
 .f-roll path { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.f-roll .wash { fill: currentColor; fill-opacity: .1; stroke: none; }
 .f-roll p + p { box-shadow: 0 -1px 0 var(--rule); }
 .f-roll b { font-weight: 500; }
 .f-roll p > :last-child { text-align: right; }
@@ -170,9 +177,9 @@ html:not(.light) .f-phone s { background: rgb(255 255 255 / 42%); box-shadow: no
 .f-mail { position: relative; width: 324px; height: 196px; padding: 12px; border-radius: 24px; }
 .f-mail > p { display: flex; align-items: center; gap: 10px; padding: 0 2px; }
 .f-mail > p i { width: 32px; height: 32px; overflow: hidden; border-radius: 50%; }
-.f-mail > p img { width: 100%; height: 100%; object-position: 50% 42%; }
+.f-mail > p img { width: 100%; height: 100%; object-position: 50% 12%; }
 .f-mail > p span { display: grid; gap: 7px; }
-.f-mail > img { width: 100%; height: 130px; margin-top: 10px; border-radius: 14px; object-position: 50% 60%; }
+.f-mail > img { width: 100%; height: 130px; margin-top: 10px; border-radius: 14px; object-position: 50% 62%; }
 .f-mail var:first-child { height: 10px; background: color-mix(in srgb, var(--text) 20%, transparent); }
 .f-menu { --pane: rgb(255 255 255 / 60%); position: absolute; top: 40px; right: -14px; width: max-content; min-width: 192px; white-space: nowrap; padding: 6px; border-radius: 18px; font-size: 13px; }
 html:not(.light) .f-menu { --pane: rgb(28 36 33 / 58%); }
@@ -193,9 +200,9 @@ html:not(.light) .f-menu { --pane: rgb(28 36 33 / 58%); }
 .f-page { overflow: hidden; border-radius: 28px 28px 0 0; background: var(--page); box-shadow: -1px 0 0 var(--rule), -12px 0 28px rgb(14 24 20 / 16%); animation: f-page 5.6s cubic-bezier(.4, 0, .2, 1) infinite; }
 /* the album's photo runs to the edges, its buttons are glass over it */
 .f-page header { position: relative; height: 124px; margin-bottom: 2px; white-space: nowrap; color: #fff; }
-.f-page header img { width: 100%; height: 100%; object-position: 60% 80%; }
-.f-page header::after { content: ""; position: absolute; inset: 45% 0 0; background: linear-gradient(transparent, rgb(4 28 32 / 52%)); }
-.f-page header :is(b, em) { --pane: rgb(255 255 255 / 20%); --edge-in: inset 0 1px 0 rgb(255 255 255 / 75%), inset 0 -1px 0 rgb(255 255 255 / 38%), inset 0 0 0 1px rgb(255 255 255 / 16%), inset 0 7px 8px -6px rgb(255 255 255 / 45%), 0 4px 12px -4px rgb(4 28 32 / 40%); position: absolute; z-index: 1; }
+.f-page header img { width: 100%; height: 100%; object-position: 50% 42%; }
+.f-page header::after { content: ""; position: absolute; inset: 40% 0 0; background: linear-gradient(transparent, rgb(8 12 26 / 72%)); }
+.f-page header :is(b, em) { --pane: rgb(255 255 255 / 16%); --edge-in: inset 0 1px 0 rgb(255 255 255 / 75%), inset 0 -1px 0 rgb(255 255 255 / 38%), inset 0 0 0 1px rgb(255 255 255 / 16%), inset 0 7px 8px -6px rgb(255 255 255 / 45%), 0 4px 12px -4px rgb(8 12 26 / 45%); position: absolute; z-index: 1; }
 .f-page header b { display: grid; place-items: center; top: 11px; left: 11px; width: 32px; height: 32px; border-radius: 50%; }
 .f-page header b + b { left: auto; right: 11px; }
 .f-page header > span { position: absolute; z-index: 1; left: 18px; bottom: 11px; }
@@ -204,28 +211,31 @@ html:not(.light) .f-menu { --pane: rgb(28 36 33 / 58%); }
 .f-page em { right: 14px; bottom: 13px; display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 14px 0 11px; border-radius: 99px; font-size: 13px; font-weight: 500; font-style: normal; }
 .f-page p { display: flex; align-items: center; height: 37px; margin: 0 18px; font-size: 13px; }
 .f-page p + p { box-shadow: 0 -1px 0 var(--rule); }
-.f-page p small { margin-left: auto; }
+.f-page p small { margin-left: auto; font-weight: 400; font-variant-numeric: tabular-nums; }
 .f-page u { display: flex; align-items: end; gap: 1.5px; width: 22px; height: 11px; color: var(--soft); font-size: 12px; line-height: 11px; text-decoration: none; }
-.f-page u i { width: 2.5px; height: 45%; border-radius: 1px; background: var(--leaf); }
-.f-page u i:nth-child(2) { height: 100%; }
-.f-page u i:nth-child(3) { height: 70%; }
+.f-page u i { width: 2.5px; height: 45%; border-radius: 1px; background: var(--leaf); transform-origin: bottom; animation: f-beat 900ms ease-in-out infinite alternate; }
+.f-page u i:nth-child(2) { height: 100%; animation-duration: 640ms; }
+.f-page u i:nth-child(3) { height: 70%; animation-duration: 760ms; }
+@keyframes f-beat { to { scale: 1 .4; } }
 .f-page p.on { font-weight: 600; }
 @keyframes f-page { 0%, 24% { translate: 0; } 52%, 68% { translate: 56%; } 90%, 100% { translate: 0; } }
 @keyframes f-under { 0%, 24% { translate: -24%; } 52%, 68% { translate: 0; } 90%, 100% { translate: -24%; } }
 .f-set { position: relative; width: 316px; }
-.f-set > div { padding-bottom: 20px; border-radius: 28px; }
+.f-set > div { padding-bottom: 30px; border-radius: 28px; }
 .f-set p { position: relative; display: flex; align-items: center; gap: 12px; height: 68px; padding: 0 18px; }
-.f-set p > b { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; background: linear-gradient(#8be85a, #49c41d); box-shadow: inset 0 .5px 0 rgb(255 255 255 / 70%); color: #fff; }
+.f-set p > b { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; background: linear-gradient(#ffc04a, #ff8d1a); box-shadow: inset 0 .5px 0 rgb(255 255 255 / 70%); color: #fff; }
 .f-set b path { fill: currentColor; }
 .f-set span small { display: block; }
 .f-set p.on::after { content: ""; position: absolute; z-index: 1; inset: 5px; border-radius: 23px; border: 2px solid var(--text); }
 /* a wide thumb in a low track, and a slider with the same thumb in clear glass */
 .f-set p.on i { position: relative; flex: none; width: 54px; height: 26px; margin-left: auto; border-radius: 99px; background: linear-gradient(#4fc922, #62dc34); box-shadow: inset 0 1px 2px rgb(14 60 0 / 18%); }
 .f-set i::after { content: ""; position: absolute; top: 2px; right: 2px; width: 33px; height: 22px; border-radius: 99px; background: #fff; box-shadow: 0 0 0 .5px rgb(14 24 20 / 6%), 0 1px 4px rgb(14 24 20 / 20%); }
+.f-set .f-size { height: 48px; }
 .f-size small { font-size: 13px; }
 .f-size strong { font-size: 21px; font-weight: 500; }
-.f-size u { position: relative; flex: 1; height: 6px; border-radius: 99px; background: linear-gradient(90deg, var(--sys) 62%, color-mix(in srgb, var(--text) 11%, transparent) 0); }
-.f-size i { position: absolute; top: 50%; left: 62%; }
+.f-size u { position: relative; flex: 1; height: 6px; border-radius: 99px; background: linear-gradient(90deg, var(--sys) 66.7%, color-mix(in srgb, var(--text) 11%, transparent) 0); }
+.f-size u::before { content: ""; position: absolute; inset: 16px -8.33% auto; height: 3px; background: radial-gradient(circle, color-mix(in srgb, var(--text) 26%, transparent) 0 1.2px, transparent 1.7px) 0 0 / 14.28% 3px; }
+.f-size i { position: absolute; top: 50%; left: 66.7%; }
 .f-size i::after { top: -11px; right: -17px; }
 .f-set q { position: relative; display: flex; align-items: center; gap: 8px; width: fit-content; margin: -20px auto 0; padding: 10px 18px 10px 14px; border-radius: 99px; quotes: none; font-size: 13px; font-weight: 500; }
 .f-set q svg { color: var(--sys); }
@@ -354,6 +364,6 @@ html:not(.light) .f-menu { --pane: rgb(28 36 33 / 58%); }
   .f-mail { width: 300px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .f-field i, .f-roll, .f-phone s, .f-page, .f-under { animation: none; }
+  .f-field i, .f-roll, .f-phone s, .f-page, .f-page u i, .f-under { animation: none; }
 }
 
