@@ -10,7 +10,7 @@
 // The handlers of a page's and a dialog's native events are this module's:
 // they keep the stack in step and call the app's props (`onDismiss`,
 // `onBackPress`, `onOpen`, `onClose`, `onCancel`, `onOpenChange`).
-import { ViewNode, bindProp, each, element, insert, prop } from "nsh:rt";
+import { ViewNode, bindProp, each, element, insert, prop, propKey } from "nsh:rt";
 import {
   Cell,
   batch,
@@ -348,10 +348,11 @@ class Insets {
   }
 }
 
-/** `children` read once, with `insets` provided to what they render. */
-function withInsets(insets: Insets, children: () => JSX.Element): Accessor<JSX.Element> {
-  return memo<JSX.Element>(
-    (): JSX.Element => {
+/** `children` read once, with `insets` provided to what they render (as
+ * `any`: see `screen`). */
+function withInsets(insets: Insets, children: () => any): Accessor<any> {
+  return memo<any>(
+    (): any => {
       provide(insetsKey, insets.read);
       return untracked(children);
     },
@@ -369,8 +370,9 @@ function withInsets(insets: Insets, children: () => JSX.Element): Accessor<JSX.E
 function spreadExcept(node: ViewNode, props: any, skip: string[]): void {
   const sent: Set<string> = new Set<string>();
   renderEffect((): void => {
-    for (const k in props) {
-      if (skip.indexOf(k) >= 0) continue;
+    for (const key in props) {
+      const k = propKey(key);
+      if (k === "" || skip.indexOf(k) >= 0) continue;
       const value: any = props[k];
       if (value === undefined && !sent.has(k)) continue;
       sent.add(k);
@@ -513,18 +515,21 @@ function screen(props: NavPageProps): ViewNode {
       if (own !== undefined) own();
     });
   }
-  // The header's slots, then the content with the page's insets.
-  const left = headerItem("left", (): JSX.Element => props.headerLeft);
-  const right = headerItem("right", (): JSX.Element => props.headerRight);
-  const title = headerItem("title", (): JSX.Element => props.headerTitle);
-  const header = headerItem("header", (): JSX.Element => props.header);
-  const content = withInsets(insets, (): JSX.Element => props.children);
-  insert(node, (): JSX.Element => [left(), right(), title(), header(), content()]);
+  // The header's slots, then the content with the page's insets. Read as
+  // `any`: merged props (a spread) are read by name, and ts-lite cannot
+  // check an element (its type holds functions) read so.
+  const p: any = props;
+  const left = headerItem("left", (): any => p.headerLeft);
+  const right = headerItem("right", (): any => p.headerRight);
+  const title = headerItem("title", (): any => p.headerTitle);
+  const header = headerItem("header", (): any => p.header);
+  const content = withInsets(insets, (): any => p.children);
+  insert(node, (): any => [left(), right(), title(), header(), content()]);
   return node;
 }
 
 /** A header slot: an item holding the app's content, while it has some. */
-function headerItem(slot: string, content: () => JSX.Element): Accessor<ViewNode | null> {
+function headerItem(slot: string, content: () => any): Accessor<ViewNode | null> {
   return memo<ViewNode | null>(
     (): ViewNode | null => {
       const c = content();

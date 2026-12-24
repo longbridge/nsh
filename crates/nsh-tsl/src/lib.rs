@@ -19,11 +19,14 @@ use nsh_core::{
 use ts_lite::{HostModule, Project, Root, Transforms, TsFunc, Vm};
 
 mod assets;
+mod canvas;
 mod desktop;
 mod json_host;
 mod payload;
 mod stubs;
 mod ui_sets;
+
+pub use canvas::{LineExtentMeasurer, TextMeasurer};
 
 const REACTIVE: &str = include_str!("../runtime/reactive.ts");
 const RT: &str = include_str!("../runtime/rt.ts");
@@ -80,6 +83,8 @@ struct Shared {
     /// gives `{ ok }` / `{ error }`; `(id, "")` forgets the function. A
     /// negative id is a signal's writer (minus its id).
     callback_listener: Option<Root<CallbackListener>>,
+    /// What canvas `measureText` measures with.
+    canvas: canvas::Measurers,
 }
 
 /// See [`Shared::callback_listener`].
@@ -254,6 +259,10 @@ impl App {
             .map_err(|e| Error(e.to_string()))?;
         vm.register_module(desktop::module(&shared))
             .map_err(|e| Error(e.to_string()))?;
+        vm.register_module(canvas::module(&shared))
+            .map_err(|e| Error(e.to_string()))?;
+        vm.register_ts_module("nsh:canvas-ops", canvas::ops_module())
+            .map_err(|e| Error(format!("nsh:canvas-ops: {e}")))?;
         for (name, source) in [
             ("nsh:types", TYPES),
             ("nsh-reactive", REACTIVE),
@@ -262,6 +271,7 @@ impl App {
             ("nsh/desktop:impl", DESKTOP),
             ("nsh:components", COMPONENTS),
             ("nsh:navigation", NAVIGATION),
+            ("nsh:canvas", canvas::SOURCE),
         ] {
             vm.register_ts_module(name, source)
                 .map_err(|e| Error(format!("{name}: {e}")))?;
