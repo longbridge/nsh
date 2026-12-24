@@ -652,6 +652,11 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
   -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
 .nsh-root .nsh-area .nsh-noselect.nsh-noselect, .nsh-root .nsh-area .nsh-noselect.nsh-noselect *,
 .nsh-root .nsh-area.nsh-area img, .nsh-root .nsh-area.nsh-area video { -webkit-user-select: none; user-select: none; }
+/* While a mouse drag moves beside a text's runs (\`textDragMove\`), keep the
+   text element itself out of native drag hit-testing so the browser does
+   not snap the selection back between \`mousemove\` and \`selectionchange\`;
+   its \`.nsh-run\` children keep \`user-select: text\`. */
+.nsh-root .nsh-mending.nsh-mending.nsh-mending { -webkit-user-select: none; user-select: none; }
 /* A page's header (the app's view): above the page's content. */
 .nsh-page-header { z-index: 1; }
 .nsh-screen { isolation: isolate; }
@@ -1640,9 +1645,15 @@ function textCaretAt(text, x, y) {
   if (!runs.length) return null;
   const boxes = runs.map((run) => [run, run.getBoundingClientRect()]);
   const away = (box) => (y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0);
-  // The line: the nearest run's (the first, the upper one, of two as
-  // near), its runs in the text's order and left to right.
-  const [, near] = boxes.reduce((best, b) => (away(b[1]) < away(best[1]) ? b : best));
+  // The line: the nearest run's (the upper one of two equidistant lines
+  // across a gap, and the lower one on the shared edge of two touching
+  // lines, matching the browser's [top, bottom) hit-test box), its runs in
+  // the text's order and left to right.
+  const [, near] = boxes.reduce((best, b) => {
+    const db = away(b[1]), d = away(best[1]);
+    if (db !== d) return db < d ? b : best;
+    return d === 0 && y >= best[1].bottom && y < b[1].bottom ? b : best;
+  });
   const logical = boxes.filter(([, box]) => box.top < near.bottom && near.top < box.bottom);
   const line = [...logical].sort((a, b) => a[1].left - b[1].left);
   // The line's direction is the text's: a run's own may differ (`nsh-rtl`).
@@ -3250,6 +3261,7 @@ class Player {
     this.views.clear();
     this.mouseTracked.clear();
     this.wheelTracked.clear();
+    this.clearTextDrag();
     this.scrolls?.clear();
     this.relating = null;
     root._id = ROOT_ID;
@@ -14143,6 +14155,7 @@ class Player {
         p.scrolls = null;
         this.pointerUp({ pointerId, buttons: 0 }, true);
       }
+      this.clearTextDrag();
       if (this._selectionDrag != null) {
         this._selectionDrag = null;
         this.areaSelectionChanged();
@@ -14160,6 +14173,8 @@ class Player {
     root.addEventListener("pointerdown", (e) => this.textDragPointer(e), true);
     window.addEventListener("pointermove", (e) => this.textDragPointer(e), true);
     window.addEventListener("pointerup", (e) => this.textDragPointer(e), true);
+    window.addEventListener("pointercancel", (e) => this.textDragPointer(e), true);
+    window.addEventListener("mousemove", (e) => this.textDragMove(e), true);
     // A selectable view's `onSelectionChange`: what a copy would give.
     document.addEventListener("selectionchange", () => {
       this.mendTextSelection();
@@ -15963,6 +15978,7 @@ class Player {
       return;
     }
     if (e.button === 0 && e.detail === 3 && this.selectParagraph(e.target)) {
+      this.clearTextDrag();
       e.preventDefault();
       return;
     }
@@ -16009,24 +16025,76 @@ class Player {
     return true;
   }
 
-  /** A primary mouse button's press, moves and release: where a drag that
-   * selects text went down and where it is (viewport points) while the
+  /** Marks `el` (or clears the previous element when null) as non-selectable
+   * while a drag moves over its blank background beside its `.nsh-run` lines,
+   * so native `mousemove` drag hit-testing skips the element instead of
+   * snapping the selection back before `selectionchange` mends it. */
+  setMendingText(el) {
+    const prev = this._mendingText ?? null;
+    if (prev === el) return;
+    prev?.classList?.remove("nsh-mending");
+    el?.classList?.add("nsh-mending");
+    this._mendingText = el ?? null;
+  }
+
+  /** Ends any in-flight mouse text drag and restores its temporary class. */
+  clearTextDrag() {
+    this.setMendingText(null);
+    this.textDrag = null;
+  }
+
+  /** The selectable text element directly under viewport point (`x`, `y`)
+   * when that point is beside its `.nsh-run` lines (on the element itself,
+   * not on a run); null otherwise. */
+  textBlankAt(x, y) {
+    const el = document.elementFromPoint(x, y);
+    if (!el || !this.root.contains(el) || !el.querySelector(":scope > .nsh-run") || !this.selectableText(el)) return null;
+    return el;
+  }
+
+  /** A primary mouse button's press, moves, release and cancel: where a drag
+   * that selects text went down and where it is (viewport points) while the
    * button is held. On the release the selection is mended once more, as
    * the drag left it. */
   textDragPointer(e) {
+    if (e.type === "pointercancel") {
+      if (!e.pointerType || e.pointerType === "mouse") this.clearTextDrag();
+      return;
+    }
     if (e.pointerType !== "mouse") return;
     if (e.type === "pointerdown") {
+      this.setMendingText(null);
       this.textDrag = e.button === 0 && this.editable(e.target)
+        && !e.target?.closest?.(".nsh-field, .nsh-dialog-input, iframe, video")
         ? { from: [e.clientX, e.clientY], to: [e.clientX, e.clientY] }
         : null;
       return;
     }
     if (!this.textDrag) return;
+    if (e.type === "pointermove" && e.buttons != null && !(e.buttons & 1)) {
+      this.clearTextDrag();
+      return;
+    }
     this.textDrag.to = [e.clientX, e.clientY];
     if (e.type === "pointerup") {
       this.mendTextSelection();
-      this.textDrag = null;
+      this.clearTextDrag();
     }
+  }
+
+  /** While a mouse drag moves over the blank background of a selectable text
+   * element, suppresses native drag hit-testing on that element and mends
+   * the selection synchronously before the browser updates it. */
+  textDragMove(e) {
+    if (!this.textDrag) return;
+    if (e.buttons != null && !(e.buttons & 1)) {
+      this.clearTextDrag();
+      return;
+    }
+    this.textDrag.to = [e.clientX, e.clientY];
+    const el = getSelection()?.rangeCount ? this.textBlankAt(e.clientX, e.clientY) : null;
+    this.setMendingText(el);
+    if (el) this.mendTextSelection();
   }
 
   /** While a mouse drag selects text: an end of the selection whose point
@@ -16042,9 +16110,8 @@ class Player {
     const sel = getSelection();
     if (!drag || !sel?.rangeCount) return false;
     const mend = ([x, y]) => {
-      const el = document.elementFromPoint(x, y);
-      if (!el || !this.root.contains(el) || !el.querySelector(":scope > .nsh-run") || !this.selectableText(el)) return null;
-      return textCaretAt(el, x, y);
+      const el = this.textBlankAt(x, y);
+      return el ? textCaretAt(el, x, y) : null;
     };
     const anchor = mend(drag.from);
     const focus = mend(drag.to);

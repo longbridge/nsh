@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -78,6 +79,26 @@ test('a drag beside a text\'s lines and a triple click select as on a page', { s
         // Over a line, in the gap above its glyphs: the character there.
         const at = textCaretAt(text, box(0).left + 1, box(0).top - 2);
         if (!at || at[0] !== first(0) || at[1] > 1) throw Error('over line 1: ' + (at && at[1]));
+        // Two touching lines (line 1's bottom === line 2's top): on the
+        // shared edge, [top, bottom) belongs to line 2, not line 1.
+        const touching = document.createElement('div');
+        touching.className = 'nsh-selectable';
+        touching.style.cssText = 'position:absolute;left:0;top:350px;width:400px;height:52px;';
+        const t1 = document.createElement('span');
+        t1.className = 'nsh-run';
+        t1.style.cssText = 'left:0;top:0;line-height:26px';
+        t1.textContent = 'First long touching line of text here';
+        const t2 = document.createElement('span');
+        t2.className = 'nsh-run';
+        t2.style.cssText = 'left:0;top:26px;line-height:26px';
+        t2.textContent = 'Short tail';
+        touching.append(t1, t2);
+        document.querySelector('#root').append(touching);
+        const tb1 = t1.getBoundingClientRect();
+        const tb2 = t2.getBoundingClientRect();
+        same(textCaretAt(touching, tb2.right + 80, tb1.bottom), t2.firstChild, 'Short tail'.length, 'shared edge of touching lines');
+        same(textCaretAt(touching, tb2.right + 80, tb2.top + 1), t2.firstChild, 'Short tail'.length, 'just below shared edge');
+        touching.remove();
         // A left-to-right line that starts with a right-to-left run (whose own
         // direction is not the line's): past its right edge is still its end,
         // left of it its start.
@@ -512,4 +533,237 @@ test('an input\'s selectionColor is its selection\'s background', { skip: !chrom
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+// Moving a real mouse drag beside a short second line (over the text's
+// element rather than a run) used to snap the native selection back to the
+// end of line 1 on every `mousemove` and re-mend it on `selectionchange`,
+// making line 2 flicker. With `.nsh-mending`, the selection stays steady,
+// reverse and cross-block drags keep working, and blur / pointercancel
+// clean up `textDrag`.
+test('a mouse drag beside a short second line does not flicker and cleans up on blur and cancel', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-selection-drag-'));
+  const profile = join(dir, 'profile');
+  const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+  const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+  const pageUrl = pathToFileURL(join(dir, 'index.html')).href;
+  await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8">
+  <style>
+    body { margin:0; font:16px/26px sans-serif; }
+    #app { position:relative; width:900px; height:400px; }
+  </style>
+  <div id="app"></div>
+  <script type="module">
+    import { Player } from '${module}';
+    const p = new Player(document.querySelector('#app'), { history: false });
+    p.size = [900, 400];
+    p.wasm = new Proxy({}, { get: () => () => -1 });
+    p.call = (f) => f(p.wasm);
+    p.event = () => {};
+    window.beforeLens = [];
+    document.addEventListener('selectionchange', () => {
+      window.beforeLens.push((p.selectedText() ?? '').length);
+    });
+    p.installInput();
+    Object.assign(p.root, { _id: 1, _kind: 'root', _events: new Set(), _animation: {} });
+    p.views.set(1, p.root);
+    p.apply([
+      ['c', 2, 'view'], ['c', 4, 'view'], ['c', 6, 'view'],
+      ['i', 1, 2, null], ['i', 2, 4, null], ['i', 2, 6, null],
+      ['f', 2, 20, 20, 820, 260],
+      ['f', 4, 0, 0, 780, 52],
+      ['f', 6, 0, 80, 780, 52],
+      ['vp', 2, { pointerEvents: 'auto', hitSlop: [0, 0, 0, 0], role: 'none', selectableView: true }],
+    ]);
+    const addBlock = (id, lines) => {
+      const el = p.view(id);
+      el.classList.add('nsh-selectable');
+      let start = 0;
+      return lines.map((text, i) => {
+        const run = document.createElement('span');
+        run.className = 'nsh-run';
+        run.style.cssText = 'left:0;top:' + (i * 26) + 'px;line-height:26px;font-size:16px';
+        run.textContent = text;
+        run._start = start;
+        run._run = i;
+        start += text.length;
+        el.append(run);
+        return run;
+      });
+    };
+    window.b1 = addBlock(4, [
+      '要不要我顺手把 Tolo 的商业化定价方案（Free / Pro / Cloud / Team 四档权益切分表 + 国内外双轨定价建议）',
+      '拉成一页可直接上会讨论的方案？',
+    ]);
+    window.b2 = addBlock(6, [
+      'Second paragraph first line with enough words to be clearly wider than its tail',
+      'Short tail.',
+    ]);
+    window.player = p;
+    window.resetLog = () => { getSelection().removeAllRanges(); window.beforeLens.length = 0; };
+    window.ready = true;
+  </script>`);
+
+  const proc = spawn(chromium, [
+    '--headless', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
+    '--no-first-run', '--no-default-browser-check', '--window-size=960,500',
+    '--remote-debugging-port=0', '--user-data-dir=' + profile, pageUrl,
+  ], { stdio: 'ignore' });
+  const exit = new Promise((resolve) => proc.once('exit', resolve));
+  let ws;
+  try {
+    const portFile = join(profile, 'DevToolsActivePort');
+    for (let i = 0; i < 200 && !existsSync(portFile); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(existsSync(portFile), 'DevToolsActivePort was not created');
+    const port = readFileSync(portFile, 'utf8').split('\n')[0];
+    let target;
+    for (let i = 0; i < 100 && !target; i++) {
+      const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+      target = targets.find((t) => t.type === 'page' && t.url === pageUrl);
+      if (!target) await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(target, 'test page target not found');
+    ws = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+    let next = 0;
+    const waiting = new Map();
+    ws.onmessage = (m) => {
+      const d = JSON.parse(m.data);
+      if (d.id && waiting.has(d.id)) {
+        const { resolve, reject } = waiting.get(d.id);
+        waiting.delete(d.id);
+        if (d.error) reject(Error(d.error.message));
+        else resolve(d.result);
+      }
+    };
+    const send = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = ++next;
+      waiting.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    const evaluate = async (expression) => {
+      const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? 'evaluate failed');
+      return r.result.value;
+    };
+    const drag = async (pts) => {
+      await evaluate('resetLog()');
+      await new Promise((r) => setTimeout(r, 15));
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pts[0][0], y: pts[0][1], button: 'left', buttons: 1, clickCount: 1 });
+      await new Promise((r) => setTimeout(r, 15));
+      for (const [x, y] of pts.slice(1)) {
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'left', buttons: 1 });
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      const [ex, ey] = pts.at(-1);
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: ex, y: ey, button: 'left', buttons: 0, clickCount: 1 });
+      await new Promise((r) => setTimeout(r, 20));
+      return evaluate('({ lens: beforeLens.slice(), text: player.selectedText() ?? "", drag: player.textDrag, mending: player._mendingText !== null })');
+    };
+
+    await send('Runtime.enable');
+    await send('Page.enable');
+    await send('Page.bringToFront');
+    for (let i = 0; i < 100 && !(await evaluate('window.ready === true')); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    const boxes = await evaluate(`(() => {
+      const box = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }; };
+      return {
+        b1r0: box(b1[0]), b1r1: box(b1[1]), b2r0: box(b2[0]), b2r1: box(b2[1]),
+        l1: b1[0].textContent.length, total1: b1[0].textContent.length + b1[1].textContent.length,
+        l2_0: b2[0].textContent.length,
+      };
+    })()`);
+    const mid = (r) => Math.round((r.top + r.bottom) / 2);
+
+    // 1. Forward drag into the blank space right of the short second line and
+    // along the touching boundary y === b1r0.bottom: never snaps back to line 1 (68).
+    const fwd = await drag([
+      [Math.round(boxes.b1r0.left + 2), mid(boxes.b1r0)],
+      [Math.round(boxes.b1r1.left + 80), mid(boxes.b1r1)],
+      [Math.round(boxes.b1r1.right + 40), mid(boxes.b1r1)],
+      [Math.round(boxes.b1r1.right + 70), mid(boxes.b1r1)],
+      [Math.round(boxes.b1r1.right + 100), mid(boxes.b1r1)],
+      [Math.round(boxes.b1r1.right + 100), Math.round(boxes.b1r0.bottom)],
+      [Math.round(boxes.b1r1.right + 105), Math.round(boxes.b1r0.bottom + 1)],
+      [Math.round(boxes.b1r1.right + 110), Math.round(boxes.b1r0.bottom)],
+    ]);
+    assert.equal(fwd.text.length, boxes.total1, 'forward drag should select both lines');
+    assert.equal(fwd.lens.includes(boxes.l1), false, 'selection snapped back to end of line 1: ' + JSON.stringify(fwd.lens));
+    assert.equal(fwd.lens.filter((n) => n === boxes.total1).length, 1, 'selection re-fired while moving in blank: ' + JSON.stringify(fwd.lens));
+    assert.equal(fwd.drag, null);
+    assert.equal(fwd.mending, false);
+
+    // 2. Drag into blank, back onto line 2, then back onto line 1: native
+    // hit-testing resumes cleanly once the pointer returns over runs.
+    const back = await drag([
+      [Math.round(boxes.b1r0.left + 2), mid(boxes.b1r0)],
+      [Math.round(boxes.b1r1.right + 80), mid(boxes.b1r1)],
+      [Math.round(boxes.b1r1.left + 80), mid(boxes.b1r1)],
+      [Math.round(boxes.b1r0.left + 120), mid(boxes.b1r0)],
+    ]);
+    assert.ok(back.text.length > 0 && back.text.length < boxes.l1, 'returning over line 1 should shrink selection: ' + back.text.length);
+    assert.equal(back.lens.includes(boxes.l1), false, 'blank move snapped to line 1: ' + JSON.stringify(back.lens));
+
+    // 3. Reverse drag starting from the blank right of line 2 up into line 1.
+    const rev = await drag([
+      [Math.round(boxes.b1r1.right + 80), mid(boxes.b1r1)],
+      [Math.round(boxes.b1r1.right + 40), mid(boxes.b1r1)],
+      [Math.round(boxes.b1r1.left + 80), mid(boxes.b1r1)],
+      [Math.round(boxes.b1r0.left + 160), mid(boxes.b1r0)],
+    ]);
+    assert.ok(rev.text.endsWith('拉成一页可直接上会讨论的方案？'), 'reverse drag from blank should keep line 2 end: ' + JSON.stringify(rev.text));
+
+    // 4. Cross-block drag from block 1 into the blank right of block 2's short tail.
+    const cross = await drag([
+      [Math.round(boxes.b1r0.left + 160), mid(boxes.b1r0)],
+      [Math.round(boxes.b2r0.left + 80), mid(boxes.b2r0)],
+      [Math.round(boxes.b2r1.right + 50), mid(boxes.b2r1)],
+      [Math.round(boxes.b2r1.right + 90), mid(boxes.b2r1)],
+      [Math.round(boxes.b2r1.right + 130), mid(boxes.b2r1)],
+    ]);
+    assert.ok(cross.text.endsWith('Short tail.'), 'cross-block drag should reach block 2 end: ' + JSON.stringify(cross.text));
+    assert.equal(cross.lens.filter((n) => n === cross.text.length).length, 1, 'cross-block drag re-fired in blank: ' + JSON.stringify(cross.lens));
+
+    // 5. Double-click word and triple-click paragraph still select cleanly.
+    const wordX = Math.round(boxes.b2r0.left + 20);
+    const wordY = mid(boxes.b2r0);
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: wordX, y: wordY, button: 'left', buttons: 1, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: wordX, y: wordY, button: 'left', buttons: 0, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: wordX, y: wordY, button: 'left', buttons: 1, clickCount: 2 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: wordX, y: wordY, button: 'left', buttons: 0, clickCount: 2 });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(await evaluate('player.selectedText()'), 'Second');
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: wordX, y: wordY, button: 'left', buttons: 1, clickCount: 3 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: wordX, y: wordY, button: 'left', buttons: 0, clickCount: 3 });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      await evaluate('player.selectedText()'),
+      'Second paragraph first line with enough words to be clearly wider than its tailShort tail.',
+    );
+
+    // 6. Mid-drag window blur and pointercancel clean up textDrag and .nsh-mending.
+    for (const trigger of ['window.dispatchEvent(new Event("blur"))', 'window.dispatchEvent(new PointerEvent("pointercancel", { pointerType: "mouse" }))']) {
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: Math.round(boxes.b1r0.left + 2), y: mid(boxes.b1r0), button: 'left', buttons: 1, clickCount: 1 });
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: Math.round(boxes.b1r1.right + 60), y: mid(boxes.b1r1), button: 'left', buttons: 1 });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(
+        await evaluate('({ drag: !!player.textDrag, mending: player.view(4).classList.contains("nsh-mending") })'),
+        { drag: true, mending: true },
+      );
+      await evaluate(trigger);
+      assert.deepEqual(
+        await evaluate('({ drag: !!player.textDrag, mending: player.view(4).classList.contains("nsh-mending") })'),
+        { drag: false, mending: false },
+      );
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: Math.round(boxes.b1r1.right + 60), y: mid(boxes.b1r1), button: 'left', buttons: 0, clickCount: 1 });
+    }
+  } finally {
+    ws?.close();
+    proc.kill('SIGKILL');
+    await exit;
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });
