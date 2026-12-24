@@ -1,7 +1,12 @@
 //! Typed native events: what the `on_*` methods of elements hand their
 //! listeners, decoded from the platform's [`EventPayload`].
 
-use std::{borrow::Cow, cell::RefCell, rc::Weak, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    rc::Weak,
+    sync::Arc,
+};
 
 use super::{builder::Listener, task::Executor};
 use crate::{
@@ -336,6 +341,34 @@ impl Drop for DownloadTarget {
             *target.borrow_mut() = self.previous.take();
         });
     }
+}
+
+crate::pooled_thread_local! {
+    /// What [`scroll_landed`] answers while an `on_scroll_end` runs.
+    static SCROLL_LANDED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Restores what [`scroll_landed`] answered before when it drops.
+pub(crate) struct ScrollLanded(Option<bool>);
+
+impl Drop for ScrollLanded {
+    fn drop(&mut self) {
+        SCROLL_LANDED.with(|landed| landed.set(self.0));
+    }
+}
+
+/// Has [`scroll_landed`] answer `landed` to the event dispatched now.
+pub(crate) fn with_scroll_landed(landed: Option<bool>) -> ScrollLanded {
+    ScrollLanded(SCROLL_LANDED.with(|l| l.replace(landed)))
+}
+
+/// In a scroll view's `on_scroll_end`: whether it rests where the last
+/// `scroll_to` sent it, moved along with the content where the core kept
+/// that in place, rather than where the user took it. `None` when nothing
+/// sent it anywhere, or the end can be that of a scroll before that one.
+#[doc(hidden)]
+pub fn scroll_landed() -> Option<bool> {
+    SCROLL_LANDED.with(Cell::get)
 }
 
 /// Sets the web view a download event dispatched now belongs to.

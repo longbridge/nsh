@@ -21,6 +21,7 @@ mod long_documents;
 mod marks_clipboard_history;
 mod node_view_presses;
 mod outer_scroll;
+mod position_scrolls;
 mod selection;
 pub(crate) mod sizing;
 mod structure;

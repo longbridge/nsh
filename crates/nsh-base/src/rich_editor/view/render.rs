@@ -159,6 +159,7 @@ fn bounds_style(b: Bounds<Points>) -> Style {
 /// The editor.
 pub(crate) fn render(rv: Rv) -> impl IntoElement {
     let (scroll_rv, layout_rv) = (rv.clone(), rv.clone());
+    let (drag_rv, rest_rv) = (rv.clone(), rv.clone());
     let scroll_ref = rv.scroll;
     watch_scroll(
         move || scroll_ref.node(),
@@ -195,6 +196,8 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
                 // The editor's own taps keep its keyboard (Android's scroll
                 // views dismiss it on a tap otherwise).
                 .keyboard_taps(KeyboardTaps::Always)
+                .on_scroll_drag_start(move |_: &Point<Points>| drag_rv.position_scroll_taken())
+                .on_scroll_end(move |offset: &Point<Points>| rest_rv.scroll_rested(offset.y))
                 .on_layout(move |b: &Bounds<Points>| {
                     layout_rv.viewport.set(b.size);
                     // The viewport moving moves the content on the page
