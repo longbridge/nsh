@@ -383,6 +383,7 @@ fn set_fade_stops(mask: &CAGradientLayer, stops: &[(f32, f32); 4]) {
 /// or the zoom view of a zoomable view (`zoom`) is masked; the bars and
 /// UIKit's indicators stay above, unfaded. A view whose edges are all zero
 /// has no holder and no mask.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_fade(
     view: &UIView,
     edge: FadingEdge,
@@ -391,6 +392,7 @@ pub(crate) fn set_fade(
     zoom: Option<&UIView>,
     container: &UIView,
     pinned: &[Retained<UIView>],
+    mtm: MainThreadMarker,
 ) {
     let Some(scroll) = view.downcast_ref::<NshScrollView>() else {
         return;
@@ -425,7 +427,7 @@ pub(crate) fn set_fade(
                 None => {
                     let holder: Retained<FadeView> =
                         // SAFETY: a plain view initializer.
-                        unsafe { msg_send![FadeView::alloc(view.mtm()), init] };
+                        unsafe { msg_send![FadeView::alloc(mtm), init] };
                     let holder = Retained::into_super(holder);
                     // Below everything: the node children move in, and
                     // UIKit's views (indicators, refresh control) stay where
@@ -2066,6 +2068,7 @@ mod tests {
             None,
             &scroll,
             &pinned,
+            mtm,
         );
         let holder = fade_holder(&scroll).expect("a holder");
         assert!(content.superview().is_some_and(|s| s == holder));
@@ -2101,6 +2104,7 @@ mod tests {
             None,
             &scroll,
             &pinned,
+            mtm,
         );
         assert!(fade_holder(&scroll).is_none());
         assert!(in_scroll(&content));
