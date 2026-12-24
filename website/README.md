@@ -283,7 +283,8 @@ to an effect, between effects and back is a change within the document
 then put round the stage and the demo starts. The wall stays in memory as it was left.
 What a browser draws for the first time it compiles first, on the thread that draws
 everything. So the wall goes the way to an effect and back once unseen while the reader does
-nothing (`rehearse`), with a stand-in for the demo and without its player, and the stage moves
+nothing (`rehearse`), then a page fades as with Previous and Next, all with stand-ins for the
+demo and for a loop and without the player; the loops start after it. And the stage moves
 by one even scale (`flight`), which draws nothing in the demo anew.
 Each address is a page of its own when it is loaded, in a new tab or without JavaScript,
 and all of them have the same scripts and styles (`EffectsPages.astro`). A page that does

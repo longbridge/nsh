@@ -6,9 +6,9 @@ import type { Opens, Shape } from './effects';
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const touch = matchMedia('(hover: none)');
 
-/** What is done with a loop that can play, before it is shown (`rehearseLoop` in `effects-pages.ts`). */
-let ready: (tile: HTMLElement) => Promise<void> = async () => {};
-export const beforeLoops = (step: typeof ready) => void (ready = step);
+/** What loops wait for: `rehearse` in `effects-pages.ts`, which would make one that is seen stand still. */
+let ready: Promise<unknown> = Promise.resolve();
+export const loopsAfter = (step: Promise<unknown>) => void (ready = step);
 
 /** Shows a tile's loop over its still. The file loads the first time it plays. */
 function play(tile: HTMLElement) {
@@ -19,13 +19,12 @@ function play(tile: HTMLElement) {
   if (!video.src) {
     video.src = video.dataset.src!;
     // Shown from its first frame on, which is the still: nothing jumps.
-    video.addEventListener('playing', async () => {
-      await ready(tile);
+    video.addEventListener('playing', () => {
       if (tile.dataset.active !== undefined && !video.paused) video.dataset.playing = '';
     });
   }
   // Refused in a power-saving mode, or stopped before it started: the still stays.
-  video.play().catch(() => {});
+  void ready.then(() => tile.dataset.active !== undefined && video.play().catch(() => {}));
 }
 
 /** Puts a tile's still back over its loop. */

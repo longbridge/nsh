@@ -306,7 +306,7 @@ class Checks:
 
         Site.player.clear()
         page = self.open("/effects", **phone)
-        page.wait_for_timeout(3000)
+        page.wait_for_timeout(6000)
         self.say("the wall alone loads no player", list(Site.player))
         self.say("  nor does the rehearsal leave anything", page.locator(".effects-rehearsal").count())
         page.locator("#main > .effects h1").evaluate(touch)

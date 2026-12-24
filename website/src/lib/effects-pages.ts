@@ -5,7 +5,7 @@
 // that stays, and the way back starts as fast. The addresses are real: each is a
 // page of its own when it is loaded, opened in a tab or without scripts.
 import { addCopyButton } from './code-copy';
-import { askAgain, beforeLoops, inBuild, initSource, initStage, initTiles, loadPlayer, loadRuntime, openEarly, runtimeHere, saveData, schedule, shapeIn, stop, waits, waitsNoMore } from './effects-client';
+import { askAgain, inBuild, initSource, initStage, initTiles, loadPlayer, loadRuntime, loopsAfter, openEarly, runtimeHere, saveData, schedule, shapeIn, stop, waits, waitsNoMore } from './effects-client';
 import type { Opens } from './effects';
 
 /** How long the picture moves, and how long everything else fades, in milliseconds. */
@@ -262,8 +262,8 @@ export const suits = (one: Pick<Box, 'width' | 'height'>, other: Pick<Box, 'widt
   return Math.min(a / b, b / a) > (alike ? 0.55 : 0.7);
 };
 
-/** What moves and fades on one way, and how it is all undone. With `keeps` a loop plays on in the stage when the runtime is not here yet, unless too much of it is cut off there (`suits`). */
-function motion(keeps = false) {
+/** What moves and fades on one way, and how it is all undone. `keeps` says whether the loop of a tile plays on in a stage of the size it goes to. */
+function motion(keeps: (tile: Box, stage: Box) => boolean = () => false) {
   const running: Animation[] = [];
   const undo: (() => void)[] = [];
   const animate = (element: Element, frames: Keyframe[], options: KeyframeAnimationOptions) => {
@@ -292,7 +292,7 @@ function motion(keeps = false) {
       loop?.pause();
       const over = pictureNow(tile, loop);
       clip.append(over);
-      const playsOn = keeps && loop && !runtimeHere() && suits(boxOf(tile), b);
+      const playsOn = loop && keeps(boxOf(tile), b);
       if (playsOn) loop.play().catch(() => {});
       parts.push([over, frames.over]);
       tile.style.visibility = 'hidden';
@@ -396,7 +396,7 @@ async function show(next: View, y: number, seek: boolean): Promise<boolean> {
   if (seek && target && !inSight(boxOf(target))) target.scrollIntoView({ block: 'center' });
   style.top = `${top - boxOf(last.root).y}px`;
 
-  const { running, undo, fade, fly, late, stand } = motion(true);
+  const { running, undo, fade, fly, late, stand } = motion((tile, stage) => !runtimeHere() && suits(tile, stage));
   const layer = (view: View, z: number) => {
     view.root.style.zIndex = `${z}`;
     if (!view.root.style.position) view.root.style.position = 'relative';
@@ -466,9 +466,7 @@ async function show(next: View, y: number, seek: boolean): Promise<boolean> {
 const QUIET = 250;
 /** Between two steps of a rehearsal: what one draws for the first time is drawn before the next. */
 const STEP = 60;
-/** A loop is kept waiting no longer than this: one who scrolls all the time sees them play as well. */
-const PATIENCE = 2500;
-const atMost = (waits: Promise<unknown>) => Promise.race([waits, new Promise((done) => setTimeout(done, PATIENCE))]);
+const atMost = (waits: Promise<unknown>, time: number) => Promise.race([waits, new Promise((done) => setTimeout(done, time))]);
 let touched = 0;
 let rehearsal: HTMLElement | undefined;
 
@@ -515,6 +513,9 @@ div { left: 40%; top: 40%; padding: 8px 14px; border: 1px solid #fff2; border-ra
 </style><canvas></canvas><div style="transform: rotate(-2.6deg)">Aa</div><div style="top: 60%; opacity: .9">Aa</div>
 <script>document.querySelector('canvas').getContext('2d').fillRect(9, 9, 99, 99)</script>`;
 
+/** For a tile's loop, a grey one of its size and four frames: a film is drawn in ways of its own, and no loop has come yet. */
+const FILM = 'data:video/mp4;base64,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';
+
 /**
  * Goes once from the page that is open to an effect's. The first time a
  * browser draws something it compiles how, on the thread that draws
@@ -530,6 +531,10 @@ async function rehearse() {
   await quiet();
   if (turn) return;
   const next = layOut(path, opens.get(path)!);
+  // Without it the tile's picture does not fade, and that is drawn in a way of its own.
+  await atMost(next.root.querySelector('img')!.decode().catch(() => {}), 5000);
+  await quiet();
+  if (turn) return;
   fill(next, page);
   const old = now.root.cloneNode(true) as HTMLElement;
   const room = open(old, next.root);
@@ -543,8 +548,24 @@ async function rehearse() {
   const [small, large] = [boxOf(tile), boxOf(stage)];
   const others = [...next.root.children].filter((part) => part !== stage) as HTMLElement[];
   const all = [old, ...old.querySelectorAll<HTMLElement>('*')];
-  let on = true;
+  const film = document.createElement('video');
+  Object.assign(film, { muted: true, loop: true, playsInline: true, src: FILM });
+  film.dataset.playing = '';
+  tile.append(film);
+  // Its first frame, or none: a browser may refuse to play it.
+  await atMost(film.play().catch(() => {}), 500);
+  // A tile that is pressed, whose loop has begun.
+  const second = pictureOf(old.querySelectorAll('.effect-tile')[1]);
+  if (second) {
+    const plain = film.cloneNode() as HTMLVideoElement;
+    plain.muted = true;
+    second.append(plain);
+    second.style.transform = 'scale(0.985)';
+    plain.play().catch(() => {});
+  }
+  let on = rehearsal === room;
   for (const to of [0, 1] as const) {
+    if (!on) break;
     const { running, undo, fade, fly } = motion();
     if (to) stage.querySelector('.effect__still')?.remove();
     if (to) fly(stage, large, small, tile, 1);
@@ -554,39 +575,50 @@ async function rehearse() {
       if (part === old) for (const each of all) if (each !== tile) each.style.visibility = 'visible';
       if (part === old || others.includes(part)) fade(part, part === old ? to : to ? 0 : 1);
       if (!(on = on && (await draw(room, part, running, to ? MOVE - CROSS / 2 : CROSS / 2)))) break;
+      if (part !== old || to) continue;
+      // The wall scrolled on, with the pictures of its first row cut off by the screen's edge.
+      const { top } = old.style;
+      old.style.top = `${parseFloat(top) - small.y - small.height / 2}px`;
+      if (!(on = await draw(room, old, running, CROSS / 2))) break;
+      old.style.top = top;
     }
     undo.forEach((step) => step());
+    running.forEach((animation) => animation.cancel());
+    film.remove();
+  }
+  // A tile of another shape is cut off elsewhere, and its picture made smaller instead of larger. Then a loop that
+  // plays on, as large as it is and made larger: the two are drawn differently.
+  const shape = (each: HTMLElement) => each.dataset.tile;
+  const other = [...old.querySelectorAll<HTMLElement>('.effect-tile')].find((each) => shape(each) !== shape(tile.parentElement!) && each.querySelector('img')?.complete);
+  for (const plays of [0, 1, 8]) {
     if (!on) break;
+    await quiet();
+    if (!(on = rehearsal === room)) break;
+    const { running, undo, fly } = motion(() => plays > 0);
+    const picture = pictureOf(other) ?? tile;
+    if (plays) picture.append(film);
+    fly(stage, { ...boxOf(picture), y: small.y }, large, picture);
+    for (const part of stage.querySelectorAll<HTMLElement>('*')) part.style.visibility = 'visible';
+    if (plays > 1) film.style.scale = `${plays}`;
+    // Taken along, it shows nothing until its next frame.
+    if (plays && film.requestVideoFrameCallback) await atMost(new Promise((done) => film.requestVideoFrameCallback(done)), 4 * STEP);
+    on = await draw(room, stage, running, CROSS / 2);
+    undo.forEach((step) => step());
+    running.forEach((animation) => animation.cancel());
+    film.remove();
+  }
+  // Previous and Next: a whole page fades, not its parts. Its buttons are below the screen on a phone.
+  await quiet();
+  if (on && rehearsal === room) {
+    const { running, fade } = motion();
+    for (const part of next.root.querySelectorAll<HTMLElement>('*')) part.style.visibility = 'visible';
+    const { y, height } = boxOf(next.root.querySelector('.effect__about')!);
+    next.root.style.top = `${Math.min(0, innerHeight - y - height)}px`;
+    fade(next.root, 1);
+    await draw(room, next.root, running, FADE / 2);
   }
   room.remove();
   if (rehearsal === room) rehearsal = undefined;
-}
-
-/** The same for a loop that moves: the first one that plays does it before it is shown. */
-async function rehearseLoop(tile: HTMLElement) {
-  const video = tile.querySelector('video')!;
-  const link = tile.closest<HTMLAnchorElement>('[data-opens]');
-  await atMost(quiet());
-  if (performance.now() - touched < QUIET || rehearsal) return;
-  if (!link || turn || calm.matches || !video.isConnected || video.paused) return;
-  const next = layOut(pathOf(link.href), opens.get(pathOf(link.href))!);
-  const copy = tile.cloneNode(true) as HTMLElement;
-  const room = open(copy, next.root);
-  const { running, undo, fly } = motion();
-  const [stage, picture] = [stageOf(next)!, pictureOf(copy)!];
-  const from = boxOf(pictureOf(tile)!);
-  // The loop itself; it is not seen in its tile yet.
-  picture.querySelector('video')!.replaceWith(video);
-  video.dataset.playing = '';
-  fly(stage, from, boxOf(stage), picture);
-  for (const part of [stage, ...stage.querySelectorAll('*')] as HTMLElement[]) part.style.visibility = 'visible';
-  await draw(room, stage, running, CROSS / 2);
-  undo.forEach((step) => step());
-  delete video.dataset.playing;
-  pictureOf(tile)!.append(video);
-  room.remove();
-  if (rehearsal === room) rehearsal = undefined;
-  if (tile.dataset.active !== undefined) await video.play().catch(() => {});
 }
 
 const keyOf = () => (history.state as { effects?: string } | null)?.effects;
@@ -701,9 +733,8 @@ export function initPages() {
 
   for (const event of ['pointermove', 'pointerdown', 'wheel', 'touchmove', 'scroll', 'keydown']) addEventListener(event, () => (touched = performance.now()), { passive: true, capture: true });
   const loaded = new Promise((done) => (document.readyState === 'complete' ? done(0) : addEventListener('load', done)));
-  const rehearsed = loaded.then(rehearse).catch(() => {});
-  let loop: Promise<void> | undefined;
-  beforeLoops((tile) => (loop ??= atMost(rehearsed).then(() => rehearseLoop(tile)).catch(() => {})));
+  // No longer than that: one who scrolls all the time sees the loops as well.
+  loopsAfter(loaded.then(() => atMost(rehearse().catch(() => {}), 3500)));
 
   // It has the size of the stage it came to.
   addEventListener('resize', () => lingers?.end(true));
