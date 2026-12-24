@@ -1136,6 +1136,44 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
             }
         },
     );
+    // Method `method` of the ref of component `name` on node `id` with
+    // `args` (a JSON array): `{ call }` (its answer comes to the reply
+    // listener by that number, 0 when none waits) or `{ error }`.
+    let s = shared.clone();
+    let module = module.func(
+        "componentCall",
+        move |name: String, method: String, id: f64, args: String, wait: bool| -> String {
+            let handles = s.borrow().handles.clone();
+            let run = s
+                .borrow()
+                .specs
+                .method_call(id as NodeId, &name, &method, &args, &handles);
+            match run {
+                Ok(run) => {
+                    let mut s = s.borrow_mut();
+                    let call = if wait {
+                        s.last_call = s.last_call.wrapping_add(1).max(1);
+                        s.last_call
+                    } else {
+                        0
+                    };
+                    s.ops
+                        .push(Op::Rust(nsh_core::element::RustOp { call, run }));
+                    format!("{{\"call\":{call}}}")
+                }
+                Err(thrown) => format!("{{\"error\":{}}}", thrown_json(&thrown)),
+            }
+        },
+    );
+    // Calls the Rust function of handle `id` (`{ $function }`).
+    let s = shared.clone();
+    let module = module.func("callRustFunction", move |id: f64| {
+        let handles = s.borrow().handles.clone();
+        let f = handles.borrow().functions.get(&(id as u64)).cloned();
+        if let Some(f) = f {
+            f();
+        }
+    });
     // Disposes instance `id`: "" or why not.
     let s = shared.clone();
     let module = module.func("classDispose", move |id: f64| -> String {

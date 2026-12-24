@@ -36,6 +36,9 @@ pub(crate) struct HandleTable {
     pub(crate) blobs: HashMap<u64, nsh_core::ImageData>,
     /// The blob URLs (`URL.createObjectURL`).
     pub(crate) blob_urls: Vec<crate::web::BlobUrl>,
+    /// The Rust functions TypeScript holds (`Storage.on`'s unsubscribe),
+    /// by handle: kept until the app ends (ts-lite has no finalizers).
+    pub(crate) functions: HashMap<u64, Rc<dyn Fn()>>,
 }
 
 /// A [`HandleTable`], shared.
@@ -231,6 +234,10 @@ impl JsHost for JsonHost {
         if self.handle(v, "$callback").is_some() || self.handle(v, "$writer").is_some() {
             return JsKind::Function;
         }
+        // A UI set's class (`{ $class, name }`).
+        if self.with(v, |v| v.get("$class").is_some_and(JsonValue::is_string)) {
+            return JsKind::Function;
+        }
         self.with(v, |v| match v {
             JsonValue::Null => JsKind::Null,
             JsonValue::Bool(_) => JsKind::Bool,
@@ -359,6 +366,21 @@ impl JsHost for JsonHost {
         let read = self.push(serde_json::json!({ "$signal": id, "value": value }));
         let write = self.push(serde_json::json!({ "$writer": id }));
         Ok((read, write))
+    }
+
+    // Rust functions cross as `{ $function }`: the runtime makes a
+    // function calling it (`callRustFunction`).
+    fn new_function(&self, f: Box<dyn Fn()>) -> Result<JsRaw, PropError> {
+        let Some(handles) = &self.handles else {
+            return Err(PropError("a function cannot be made here".into()));
+        };
+        let id = {
+            let mut table = handles.borrow_mut();
+            let id = table.next();
+            table.functions.insert(id, Rc::from(f));
+            id
+        };
+        Ok(self.push(serde_json::json!({ "$function": id })))
     }
 
     fn free(&self, _v: JsRaw) {}

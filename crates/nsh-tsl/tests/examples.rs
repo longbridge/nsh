@@ -333,6 +333,58 @@ fn survey_examples() {
     println!("{started}/{} examples start", entries.len());
 }
 
+/// Which of the website's demos (`website/demos/*.tsx`) start: each
+/// one's first errors (`NSH_DEMO_FILTER` keeps the names containing it).
+#[test]
+#[ignore = "a survey, not a check"]
+fn survey_website() {
+    std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(survey_website_demos)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn survey_website_demos() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let root = format!("{}/../../website/demos", env!("CARGO_MANIFEST_DIR"));
+    let filter = std::env::var("NSH_DEMO_FILTER").unwrap_or_default();
+    let mut entries: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "tsx"))
+        .filter(|p| p.to_string_lossy().contains(&filter))
+        .collect();
+    entries.sort();
+    let mut started = 0;
+    for path in &entries {
+        let path = path.to_string_lossy().replace('\\', "/");
+        let source = std::fs::read_to_string(&path).unwrap();
+        match nsh_tsl::App::start_with(&path, &source, &[nsh_base::registry()], &desktop()) {
+            Ok(mut app) => {
+                let mut ops = Vec::new();
+                app.take_ops(&mut ops);
+                started += 1;
+                println!("ok    {path} ({} ops)", ops.len());
+            }
+            Err(e) => {
+                let mut first: Vec<_> =
+                    e.0.lines()
+                        .filter(|l| l.starts_with("error") || l.starts_with("  -->"))
+                        .take(6)
+                        .collect();
+                if first.is_empty() {
+                    first = e.0.lines().take(3).collect();
+                }
+                println!("FAIL  {path}\n      {}", first.join("\n      "));
+            }
+        }
+    }
+    println!("{started}/{} website demos start", entries.len());
+}
+
 /// Starts the example `NSH_EXAMPLE` names (`tasks/App.tsx`) and prints its
 /// errors in full (long lines cut): for looking into a survey's failure.
 #[test]

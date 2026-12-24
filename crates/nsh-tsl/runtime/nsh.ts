@@ -172,6 +172,7 @@ export function cleanup(fn: () => void): void {
 export interface Context<T> {
   (): T;
   key: object;
+  Provider: (props: { value: T; children?: JSX.Element }) => JSX.Element;
 }
 
 export function context<T>(defaultValue: T): Context<T> {
@@ -181,6 +182,18 @@ export function context<T>(defaultValue: T): Context<T> {
     return found.found ? (found.value as T) : defaultValue;
   };
   read.key = key;
+  // `<Ctx.Provider value={…}>`: an owner that sets the value, then reads
+  // the children under it (once: they do not run it again).
+  read.Provider = (props: { value: T; children?: JSX.Element }): JSX.Element =>
+    memo<JSX.Element>(
+      (): JSX.Element =>
+        untrackedFn((): JSX.Element => {
+          provide(key, props.value);
+          return props.children;
+        }),
+      null,
+      false,
+    );
   return read;
 }
 

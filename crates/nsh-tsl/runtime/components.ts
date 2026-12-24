@@ -3,7 +3,7 @@
 // spec; filled slots are holders inside it (`componentSlot`), its value
 // props are decoded in Rust by the spec (`setRustProp`), its events come
 // as `onNativeEvent` on the host.
-import { classCall, classDispose, componentSpec, setRustProp, setListened, insertNode, moduleCall, setCallbackListener, setReplyListener } from "native:nsh";
+import { callRustFunction, classCall, classDispose, componentCall, componentSpec, setRustProp, setListened, insertNode, moduleCall, setCallbackListener, setReplyListener } from "native:nsh";
 import { ViewNode, element, insert, prop, spread } from "nsh:rt";
 import { Cell, renderEffect, track, untracked, write } from "nsh-reactive";
 
@@ -30,7 +30,20 @@ function json(v: any): string {
   return s === undefined ? "" : s;
 }
 
-export function rustComponent(name: string, props: any): ViewNode {
+/** Method `method` of the ref of component `name` on `node`, run by the
+ * core in order with the UI (`void` methods). */
+export function componentOp(name: string, method: string, node: ViewNode, args: unknown[]): void {
+  const out: any = JSON.parse(componentCall(name, method, node.id, JSON.stringify(encode(args)), false));
+  if (out.error !== undefined) throw thrownError(out.error);
+}
+
+/** Method `method` of the ref of component `name` on `node`: a promise of
+ * its answer. */
+export function componentAsync<R>(name: string, method: string, node: ViewNode, args: unknown[]): Promise<R> {
+  return later<R>((): any => JSON.parse(componentCall(name, method, node.id, JSON.stringify(encode(args)), true)));
+}
+
+export function rustComponent(name: string, props: any, makeRef?: (node: ViewNode) => unknown): ViewNode {
   const spec: any = specOf(name);
   const node = element("view");
   prop(node, "component", name);
@@ -75,8 +88,10 @@ export function rustComponent(name: string, props: any): ViewNode {
     }
   });
   if (typeof props.ref === "function") {
-    const methods: string[] = spec.methods;
-    const target: any = methods.length === 0 ? node : { node: node };
+    // (The ref of a component with methods: an object of its own, which
+    // the set's module makes when the declarations name its type.)
+    const methods: any[] = spec.methods;
+    const target: any = methods.length === 0 ? node : makeRef !== undefined ? makeRef(node) : { node: node };
     untracked((): void => {
       props.ref(target);
     });
@@ -102,7 +117,7 @@ export function hostComponent<P>(tag: string, children: boolean): (props: P) => 
 
 // ----- module functions and classes of UI sets (`AlertDialog.show`, `Account`) -----
 // Arguments and results cross as JSON; class instances as `{ $instance, $class }`,
-// blobs whose bytes stay in Rust as `{ $blob }` and functions as `{ $callback }`
+// blobs whose bytes stay in Rust as `{ $blob }`, Rust functions as `{ $function }` and functions as `{ $callback }`
 // handles (docs/nsh-integration.md in the ts-lite repository). Nodes do not
 // cross.
 
@@ -165,6 +180,12 @@ function revive(v: any): any {
       return cell.value;
     };
   }
+  const fid: any = v.$function;
+  if (typeof fid === "number") {
+    // A Rust function (`Storage.on`'s unsubscribe).
+    const handle: number = fid;
+    return (): void => callRustFunction(handle);
+  }
   const blob: any = v.$blob;
   if (typeof blob === "number") {
     // A blob whose bytes stay in Rust (a picked file): a `Blob` or `File`.
@@ -205,14 +226,47 @@ export function cb(f: any): unknown {
 
 /** Argument `a` as it crosses: a function as a handle (`cb`). */
 function fnArg(a: any): any {
-  return typeof a === "function" ? cb(a) : a;
+  if (typeof a !== "function") return a;
+  // A UI set's class (`StarterKit` in `extensions`): its name, which Rust
+  // reads as the class's.
+  const name: any = a.name;
+  if (typeof name === "string" && makers.has(name)) return { $class: name, name: name };
+  return cb(a);
 }
 
-/** A call's arguments as they cross (functions as handles). Temporary:
- * functions inside objects and arrays do not cross. */
+/** Whether `a` holds a function (in arrays and objects). */
+function holdsFunction(a: any, depth: number): boolean {
+  if (typeof a === "function") return true;
+  if (depth > 16 || typeof a !== "object" || a === null) return false;
+  if (Array.isArray(a)) {
+    const n: number = a.length;
+    for (let i = 0; i < n; i++) if (holdsFunction(a[i], depth + 1)) return true;
+    return false;
+  }
+  for (const k of Object.keys(a)) if (holdsFunction(a[k], depth + 1)) return true;
+  return false;
+}
+
+/** `a` with its functions (in arrays and objects) as handles. */
+function encodeValue(a: any, depth: number): any {
+  if (!holdsFunction(a, depth)) return a;
+  if (typeof a === "function") return fnArg(a);
+  if (Array.isArray(a)) {
+    const out: any[] = [];
+    const n: number = a.length;
+    for (let i = 0; i < n; i++) out.push(encodeValue(a[i], depth + 1));
+    return out;
+  }
+  const out: any = {};
+  for (const k of Object.keys(a)) out[k] = encodeValue(a[k], depth + 1);
+  return out;
+}
+
+/** A call's arguments as they cross (functions as handles, in arrays and
+ * objects too). */
 function encode(args: unknown[]): unknown[] {
   const out: unknown[] = [];
-  for (const a of args) out.push(fnArg(a));
+  for (const a of args) out.push(encodeValue(a, 0));
   return out;
 }
 

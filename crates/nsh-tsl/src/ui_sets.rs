@@ -58,12 +58,42 @@ impl Specs {
             "slots": spec.slots().collect::<Vec<_>>(),
             "items": spec.items(),
             "events": spec.events.iter().map(|e| e.name).collect::<Vec<_>>(),
-            "methods": spec.methods.iter().map(|m| m.name).collect::<Vec<_>>(),
+            "methods": spec.methods.iter().map(|m| json!([m.name, m.promises()])).collect::<Vec<_>>(),
             "children": spec.takes_children(),
             "lazy": spec.lazy_children,
             "keys": keys,
         })
         .to_string()
+    }
+
+    /// The call of method `method` of the ref of component `name` on `id`
+    /// with `args` (a JSON array), or what its arguments throw.
+    pub(crate) fn method_call(
+        &self,
+        id: NodeId,
+        name: &str,
+        method: &str,
+        args: &str,
+        handles: &crate::json_host::Handles,
+    ) -> Result<nsh_core::element::RustCall, nsh_core::element::Thrown> {
+        use nsh_core::element::{RustCall, Thrown};
+        let spec = self
+            .by_name
+            .get(name)
+            .ok_or_else(|| Thrown::Type(format!("no component `{name}`")))?;
+        let m = spec
+            .methods
+            .iter()
+            .find(|m| m.name == method)
+            .ok_or_else(|| Thrown::Type(format!("{}.{method} is not a method", spec.export)))?;
+        let args = serde_json::from_str(args).unwrap_or(serde_json::Value::Null);
+        let host = JsonHost::for_call(args).with_handles(handles);
+        (m.call)(&host)
+            .map(|call| RustCall::Method(id, call))
+            .map_err(|e| match e {
+                Thrown::Type(message) => Thrown::Type(format!("{}.{message}", spec.export)),
+                other => other,
+            })
     }
 
     /// The op setting prop `key` of component `name` on `id` to `value`
@@ -307,7 +337,59 @@ const NAVIGATION_TYPES: &[&str] = &[
 
 /// A set's implementation module: its components, typed as declared
 /// (`dts`, whose types it imports from `decl`), rendered by their specs.
+/// The ref factory of component `spec` for `rustComponent` (`, (node) =>
+/// ({ node, write: (data: string): void => …, … })`), when it has methods
+/// and the declarations name its ref (`TerminalRef`): an object literal
+/// of typed closures calling them (empty otherwise).
+fn ref_factory(spec: &ComponentSpec, dts: &str) -> String {
+    let ty = format!("{}Ref", spec.export);
+    if spec.methods.is_empty() || !dts.contains(&format!("export interface {ty} ")) {
+        return String::new();
+    }
+    let mut members = String::from("node: node");
+    for m in &spec.methods {
+        let params: Vec<String> = m
+            .params
+            .iter()
+            .map(|(n, t, optional)| format!("{n}{}: {t}", if *optional { "?" } else { "" }))
+            .collect();
+        let args: Vec<&str> = m.params.iter().map(|(n, _, _)| *n).collect();
+        let (ret, call) = match &m.returns {
+            Some(r) => (
+                format!("Promise<{r}>"),
+                format!(
+                    "componentAsync<{r}>({:?}, {:?}, node, [{}])",
+                    spec.name,
+                    m.name,
+                    args.join(", ")
+                ),
+            ),
+            None => (
+                "void".to_owned(),
+                format!(
+                    "componentOp({:?}, {:?}, node, [{}])",
+                    spec.name,
+                    m.name,
+                    args.join(", ")
+                ),
+            ),
+        };
+        let _ = write!(
+            members,
+            ", {}: ({}): {ret} => {call}",
+            m.name,
+            params.join(", ")
+        );
+    }
+    format!(", (node: ViewNode): {ty} => ({{ {members} }})")
+}
+
 fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
+    let refs: HashMap<String, String> = set
+        .specs()
+        .iter()
+        .map(|s| (s.export.clone(), ref_factory(s, dts)))
+        .collect();
     let components: HashMap<String, &'static str> = set
         .specs()
         .iter()
@@ -315,7 +397,8 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
         .collect();
     let mut out = String::from(
         "// Made by nsh-tsl from the set's registry.\n\
-         import { rustComponent, hostComponent, rustAsync, rustOp, rustSync, takeWrapped, adopt, registerClass, classNew, classSync, classAsync, classFree } from \"nsh:components\";\n",
+         import { rustComponent, hostComponent, rustAsync, rustOp, rustSync, takeWrapped, adopt, registerClass, classNew, classSync, classAsync, classFree, componentOp, componentAsync } from \"nsh:components\";\n\
+         import type { ViewNode } from \"nsh:rt\";\n",
     );
     // What `INPUT` and the components need of `nsh:types`, and what the
     // declarations import of it.
@@ -383,9 +466,10 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
                     continue;
                 };
                 if done.insert(name.clone()) {
+                    let make = &refs[&name];
                     let _ = writeln!(
                         body,
-                        "export const {name}: {ty} = (props: any): JSX.Element => rustComponent({spec:?}, props);"
+                        "export const {name}: {ty} = (props: any): JSX.Element => rustComponent({spec:?}, props{make});"
                     );
                 }
             }
@@ -402,9 +486,10 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
                     .map(|(_, p)| p.split([':', ')']).next().unwrap_or("").trim())
                     .unwrap_or("");
                 if !param.is_empty() && done.insert(name.clone()) {
+                    let make = &refs[&name];
                     let _ = writeln!(
                         body,
-                        "export function {name}{sig} {{\n  return rustComponent({spec:?}, {param});\n}}"
+                        "export function {name}{sig} {{\n  return rustComponent({spec:?}, {param}{make});\n}}"
                     );
                 }
             }
@@ -455,8 +540,9 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
             done.insert(m.name.to_owned());
             let _ = writeln!(
                 body,
-                "export const {name}: {ty} = ((): {ty} => {{\n  const f = (props: {props}): JSX.Element => rustComponent({spec:?}, props);",
-                name = m.name
+                "export const {name}: {ty} = ((): {ty} => {{\n  const f = (props: {props}): JSX.Element => rustComponent({spec:?}, props{make});",
+                name = m.name,
+                make = refs[m.name]
             );
             for f in m.functions.iter().filter(|f| !f.getter && !f.setter) {
                 let (params, ret, call) = function_ts(m.name, f);
