@@ -1065,6 +1065,9 @@ struct Rare {
     animated: Vec<(AnimationProp, crate::animation::NodeId)>,
     /// What a canvas draws.
     drawing: Option<Arc<crate::canvas::Drawing>>,
+    /// Reference font size a fitted [`Self::drawing`]'s natural size scales
+    /// from ([`Prop::CanvasFontSize`]).
+    canvas_font_size: Option<Points>,
     /// A shader's program, uniforms and layer.
     shader: Option<Box<ShaderNode>>,
     /// The `data-*` attributes it shows as a part of a component
@@ -1182,6 +1185,7 @@ impl Default for Rare {
             data: Box::default(),
             paint: None,
             drawing: None,
+            canvas_font_size: None,
             shader: None,
             insets: None,
             env: None,
@@ -2262,6 +2266,12 @@ pub struct Core<M: TextEngine> {
     /// ([`crate::canvas::ViewPaint::Fit`]) to send once this round's
     /// layout gave them their size ([`Core::send_fitted`]).
     fitted_pending: Vec<Key>,
+    /// Font-sized canvases ([`Prop::CanvasFontSize`]) whose resolved font
+    /// size or enclosing text multiplier may have changed since the last
+    /// commit round ([`Core::sync_font_sized_canvases`]).
+    font_sized_pending: Vec<Key>,
+    /// Live canvases with [`Rare::canvas_font_size`] set.
+    font_sized_readers: usize,
     /// Scroll views and lists that show a built-in bar.
     decorated: Vec<Key>,
     /// Sticky views came, went or moved: their ranges are worked out

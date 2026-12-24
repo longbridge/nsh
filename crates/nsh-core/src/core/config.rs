@@ -116,6 +116,8 @@ impl<M: TextEngine> Core<M> {
             measure_ran: Vec::new(),
             measure_runs: Vec::new(),
             fitted_pending: Vec::new(),
+            font_sized_pending: Vec::new(),
+            font_sized_readers: 0,
             decorated: Vec::new(),
             sticky_changed: false,
             followers: Vec::new(),
@@ -405,6 +407,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.font_scale = scale;
         self.ch_changed(self.root);
+        self.font_sized_changed(self.root);
         self.relayout_text();
     }
 

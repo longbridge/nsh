@@ -99,7 +99,7 @@ colored with the theme's tokens; the app restyles each part over it.
   `math:2.0.1`, ...); content rendered for a key stays while the value is equal, so a streamed reply renders the app's
   code blocks again only while they are being written.
 - **Formulas are typeset** when the app gives no `renderMath` (`math.rs`): parsed and laid out by RaTeX (KaTeX's
-  parser and layout in Rust), drawn natively in the text's color; TeX it rejects shows as its source.
+  parser and layout in Rust), drawn natively in the text's size and color; TeX it rejects shows as its source.
 - **Links report presses**: `onLinkPress({ url })`; a heading's anchor is `#<slug>` (GitHub's slugs, `common.rs`), a
   footnote reference `#footnote-<label>`. By default nothing opens a URL: the app decides. `links="open"`
   (`TextViewLinks::Open`, opt-in) also opens a link with a scheme after reporting it (`nsh_core::element::open_url`,

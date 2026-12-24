@@ -247,6 +247,7 @@ onto the canvas's box by `preserveAspectRatio` (`xMidYMid meet` by default; an S
 image of its size) and sends such a drawing after the round's layout, and again when the layout gives the canvas
 another size (`Core::send_fitted`). The canvas lays out as an image: at the SVG's `width` × `height` (else its
 `viewBox`'s size) where its style sets no size, keeping that ratio where it sets one side (`LeafContext::Image`).
+A component canvas recorded with `Painter::fit_view_box` and `CanvasView::scale_by_font_size` (`Prop::CanvasFontSize`, used by `TextView` formulas) scales that natural size by the canvas's resolved font size and its enclosing text's font scale (`Core::sync_font_sized_canvases`).
 What a canvas has no operation for is drawn as near as it can be: a group's opacity multiplies its shapes' (exact
 where they do not overlap), a clip path of several shapes clips to them as one path, gradients pad
 (`spreadMethod` aside) and a gradient stop of `currentColor` is black; masks and filters are left out (what they
