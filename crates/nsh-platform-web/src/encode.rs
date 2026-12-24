@@ -17,7 +17,7 @@ use nsh_core::{
     MountItem, NativeProps, ObjectPosition, Points, ResizeMode, ScreenAnimation, ScrollBehavior,
     Transform, TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
     canvas::FillRule,
-    element::PropEnum,
+    element::{PropEnum, Spring},
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
     shader::ShaderLayer,
 };
@@ -1396,39 +1396,24 @@ fn transition_json(t: &Option<LayoutTransition>) -> String {
     }
 }
 
-/// A damped spring from 0 to 1 at `x` (the fraction of the duration), its
-/// stiffness chosen so that it settles by the end, as UIKit's
+/// A spring of the damping ratio `damping` as a CSS easing, its stiffness
+/// chosen so that it settles by the end, as UIKit's
 /// `usingSpringWithDamping` fits a spring into the given duration (the
-/// Linux backend's curve).
-fn spring(damping: f32, x: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if x >= 1.0 {
-        return 1.0;
-    }
-    // The envelope falls to 1/1000 by the end.
-    const SETTLE: f32 = 6.907_755; // ln(1000)
-    let zeta = damping.clamp(0.05, 1.0);
-    if zeta > 0.999 {
-        // Critically damped: (1 + w x) e^(-w x) reaches 1/1000 at w = 9.23.
-        let w = 9.233;
-        return 1.0 - (1.0 + w * x) * (-w * x).exp();
-    }
-    let w = SETTLE / zeta;
-    let wd = w * (1.0 - zeta * zeta).sqrt();
-    let envelope = (-zeta * w * x).exp();
-    1.0 - envelope * ((wd * x).cos() + zeta * w / wd * (wd * x).sin())
-}
-
-/// Samples of the spring as a CSS `linear()` easing (piecewise linear,
-/// enough points that the overshoot keeps its shape).
+/// desktops' curve).
 fn spring_easing(damping: f32) -> String {
-    sampled_easing(|x| spring(damping, x))
+    let spring = Spring::from_stiffness(1.0).damping_ratio(damping.clamp(0.05, 1.0));
+    sampled_easing(|x| {
+        if x >= 1.0 {
+            1.0
+        } else {
+            spring.progress(x * spring.settle_ms())
+        }
+    })
 }
 
-/// Samples of `curve` (progress at a fraction of the duration, from 0 to
-/// 1) as a CSS `linear()` easing.
+/// Samples of `curve` (progress, from 0 to 1, at a fraction of the
+/// duration) as a CSS `linear()` easing: piecewise linear, with enough
+/// points that an overshoot keeps its shape.
 fn sampled_easing(curve: impl Fn(f32) -> f32) -> String {
     const SAMPLES: usize = 48;
     let mut out = String::from("linear(0");
