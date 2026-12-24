@@ -19,14 +19,24 @@
       return parts[parts.length - 2] === 'effects' ? parts[parts.length - 1] : null;
     };
     var pictureOf = function (tile) { return tile && tile.querySelector('.effect-tile__picture'); };
-    var name = function (element) {
+    /** The tile of the effect at `address`. */
+    var tileOf = function (address) {
+      var id = address && idOf(address);
+      return id && pictureOf(document.querySelector('.effect-tile[data-effect="' + CSS.escape(id) + '"]'));
+    };
+    // From or to a place out of sight it would fly across the page.
+    var inSight = function (element) {
+      if (!element) return false;
+      var box = element.getBoundingClientRect();
+      return box.bottom > 0 && box.top < innerHeight;
+    };
+    /** Names the first of them that is in sight, and nothing else. */
+    var name = function (elements) {
       if (named) named.style.viewTransitionName = '';
       named = null;
       delete root.dataset.effectMoves;
-      if (!element || still.matches) return;
-      var box = element.getBoundingClientRect();
-      // From or to a place out of sight it would fly across the page.
-      if (box.bottom <= 0 || box.top >= innerHeight) return;
+      var element = still.matches ? null : elements.find(inSight);
+      if (!element) return;
       named = element;
       element.style.viewTransitionName = NAME;
       root.dataset.effectMoves = '';
@@ -35,17 +45,19 @@
       opened = event.target.closest ? event.target.closest('.effect-tile') : null;
     }, true);
     addEventListener('pageswap', function (event) {
-      if (event.viewTransition) name(pictureOf(opened) || document.querySelector('.effect__stage'));
+      if (!event.viewTransition) return;
+      // The browser's own forward and back click no tile: the address says which it is.
+      var to = event.activation && event.activation.entry && event.activation.entry.url;
+      name(opened ? [pictureOf(opened)] : [document.querySelector('.effect__stage'), tileOf(to)]);
     });
     addEventListener('pagereveal', function (event) {
       opened = null;
-      name(null);
+      name([]);
       window.effectMoved = undefined;
       if (!event.viewTransition) return;
       var from = window.navigation && navigation.activation && navigation.activation.from;
-      var id = from && from.url && idOf(from.url);
-      name(document.querySelector('.effect__stage') || (id && pictureOf(document.querySelector('.effect-tile[data-effect="' + CSS.escape(id) + '"]'))));
-      var done = function () { name(null); };
+      name([document.querySelector('.effect__stage'), tileOf(from && from.url)]);
+      var done = function () { name([]); };
       // `initStage` starts the demo after it: starting blocks the page for some frames.
       window.effectMoved = event.viewTransition.finished.then(done, done);
     });

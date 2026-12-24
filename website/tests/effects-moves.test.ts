@@ -71,6 +71,17 @@ test('back on the wall the stage shrinks into its own tile, if that is in sight'
   }
 });
 
+test("the browser's own forward and back find the tile by its address", () => {
+  const wall = page({ tiles: { one: element(), some: element() } });
+  wall.fire('pageswap', { ...moves().event, activation: { entry: { url: 'https://nsh.dev/effects/some' } } });
+  expect(wall.named().length).toBe(1);
+  // Back where a tile below the stage was opened, with the stage scrolled away.
+  const [stage, tile] = [element(-900), element()];
+  const effect = page({ stage, tiles: { other: tile }, from: 'https://nsh.dev/effects/other' });
+  effect.fire('pagereveal', moves().event);
+  expect(effect.named()).toEqual([tile]);
+});
+
 test('a browser without the transition, and a reader with reduced motion, get no names', () => {
   const plain = page({ tiles: { one: element() } });
   plain.press('one');
