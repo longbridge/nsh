@@ -4,7 +4,7 @@
 
 use objc2::{ClassType, rc::Retained};
 use objc2_core_graphics::CGContext;
-use objc2_foundation::{NSObjectProtocol, NSString};
+use objc2_foundation::NSString;
 use objc2_quartz_core::{CALayer, CAShapeLayer, CATransaction};
 
 /// The `compositingFilter` names of the operators that clear what is
