@@ -58,6 +58,8 @@ export * from "nsh:types";
 export { Canvas, CanvasGradient, CanvasRenderingContext2D, Path2D } from "nsh:canvas";
 // Animated values, `Animated`, `Easing`, motions (`runtime/animated.ts`).
 export { Animated, AnimatedNode, AnimatedValue, createAnimatedValue, createMotion, Easing, LayoutAnimation, motions } from "nsh:animated";
+// The app's keyboard shortcuts (`runtime/keymap.ts`).
+export { keymap } from "nsh:keymap";
 
 export type Accessor<T> = () => T;
 
