@@ -1019,6 +1019,7 @@ event mask; unchanged frames are not sent. A frame of scrolling that reveals no 
 | `✓ Bundled App.tsx (3255 B in 14.3 ms)` | Bundling time and bundle size (development settings). |
 | `commit: 56 ops, 395µs (list js 6µs), 49 mount items, 21 nodes` | One commit: the operations JS queued, the time the core spent (rendering components, laying out, diffing), JS time spent binding list rows, the mount items produced, and the nodes alive. |
 | `turn: 2640µs (timers and tasks 1964µs)` | A turn that committed: its whole time, and what its JS timers and Rust component tasks took before the commit (a Rust component renders in the commit). |
+| `typeset more than once: 40 text layouts, 440 times; most view 8: 11 times` | Final text layouts that typeset their text more than once, as can happen with `adjustsFontSizeToFit`. The line gives the total preparations and up to three view IDs with the most preparations, in layout order for ties. Each final layout counts separately, so a view laid out in several rounds of one commit can appear more than once. Earlier measurement work goes in the `work` line. |
 | `first frame: eval 271µs, total 1235µs` | Time to evaluate the bundle, and from start to the first batch. |
 | `event Press on view 20` / `event js: 196µs` | An event dispatched, and the time its handler (and what it caused) took in JS. |
 

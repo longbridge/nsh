@@ -98,7 +98,7 @@ use self::{
 };
 pub use self::{
     measure::{ListScrollPosition, Measurement},
-    phases::CommitPhases,
+    phases::{CommitPhases, TextCost, TextCosts},
 };
 use crate::{
     animation::AnimationProp,
