@@ -1211,8 +1211,6 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress
-        // The caret stays where the focus before it put it.
-        | Command::SetSelectionAt(_)
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}

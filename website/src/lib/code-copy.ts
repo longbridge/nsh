@@ -1,4 +1,4 @@
-// The copy button in a code block's header row (`.doc-code-copy`).
+// The copy button on a code block (`.doc-code-copy`).
 import { playSound } from './sound';
 
 const copyIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>';
@@ -42,5 +42,6 @@ export function addCopyButton(pre: HTMLPreElement, text?: () => Promise<string>)
       show('failed', failedLabel, failedLabel);
     }
   });
-  pre.append(button);
+  // A demo's code fades at its edges, and that mask would hide a button in the bar above it.
+  (pre.closest('.demo--source-only') ?? pre).append(button);
 }

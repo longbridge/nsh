@@ -759,6 +759,14 @@ impl WebHost {
         self.handler.set_events(events);
     }
 
+    /// Pauses what the page plays; it still shows.
+    pub(crate) fn silence(&self) {
+        let Some(web) = &self.web else { return };
+        let done: Option<&block2::Block<dyn Fn()>> = None;
+        // SAFETY: WKWebView's documented API (iOS 15); the handler is nullable.
+        let _: () = unsafe { msg_send![web, pauseAllMediaPlaybackWithCompletionHandler: done] };
+    }
+
     /// Carries out a web view request the core asked this view for.
     pub(crate) fn web_request(&self, request: &WebViewRequest) {
         self.handler.web_request(request);

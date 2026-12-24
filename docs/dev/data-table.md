@@ -52,6 +52,8 @@ A press on a cell `renderCell` draws is passed on into it first (`Dt::press_with
 row and column (`CustomCells`), gets `ElementRef::press_at` with the press, and the core presses the innermost view of
 the app's there that hears presses, with the commit's layout (`Core::press_target`). Only when none takes it does the
 press select and report `onRowPress`. That view gets `onPress`, not press states: the pointer stays on the hit layer.
+An input there takes the focus and the caret instead (`Command::FocusInPlace`, then `Command::SetSelectionAt`): the
+platform puts the caret where a press on the uncovered input would (the GPUI backend leaves it where the focus put it).
 The pointer moving over the body is passed on the same way (`Dt::hover_at`): the cell under it gets
 `ElementRef::hover_at`, and the core hovers the app's views there with the last layout (`Core::pass_hovers`), so their
 `hover:` classes apply and they hear `onMouseEnter`, `onMouseMove` and `onMouseLeave`; the cell it left, or the hit

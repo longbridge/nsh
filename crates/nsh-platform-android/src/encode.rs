@@ -763,6 +763,12 @@ pub(crate) fn encode(
                         e.int(start as i32);
                         e.int(end as i32);
                     }
+                    // `InputBox.placeCaret`: the point in the input.
+                    Command::SetSelectionAt(at) => {
+                        e.int(76);
+                        e.float(at.x.0);
+                        e.float(at.y.0);
+                    }
                     Command::Announce(text) => {
                         e.int(17);
                         e.string(text);
@@ -917,8 +923,6 @@ pub(crate) fn encode(
                     Command::LayoutAnimation(_)
                     | Command::SetStatusBar(_)
                     | Command::CancelPress
-                    // The caret stays where the focus before it put it.
-                    | Command::SetSelectionAt(_)
                     | Command::ScrollToIndex { .. }
                     | Command::Reveal(_)
                     | Command::Measure { .. }
@@ -2743,6 +2747,31 @@ mod tests {
         };
         assert_eq!(ints(Command::Focus), vec![COMMAND, 3, 0]);
         assert_eq!(ints(Command::FocusInPlace), vec![COMMAND, 3, 72]);
+    }
+
+    #[test]
+    fn a_press_passed_on_to_an_input_carries_its_point() {
+        use nsh_core::geometry::{point, px};
+
+        // `Mounter.command`: op 76, the point in the input.
+        let batch = MountBatch {
+            items: vec![MountItem::Command {
+                id: 3,
+                command: Command::SetSelectionAt(point(px(20.5), px(5.0))),
+            }],
+        };
+        let bytes = encode(batch, 0, &mut Default::default()).bytes;
+        let words: Vec<_> = bytes.as_chunks::<4>().0.to_vec();
+        assert_eq!(
+            words,
+            [
+                COMMAND.to_le_bytes(),
+                3i32.to_le_bytes(),
+                76i32.to_le_bytes(),
+                20.5f32.to_le_bytes(),
+                5f32.to_le_bytes(),
+            ]
+        );
     }
 
     #[test]
