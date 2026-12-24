@@ -306,6 +306,23 @@ function App() {
     step("Takeover", () => `${taken.run(insertText("b"))} ${seen} ${taken.getText()}`);
     taken.dispatchTransaction = null;
 
+    // A plugin's transaction hooks read their editor: the state from before the transaction.
+    step("Hooks", () => {
+      const read: string[] = [];
+      let asked: RichEditorSession | undefined;
+      const reader = new RichEditorPlugin("reader")
+        .filterTransaction(() => {
+          if (asked) read.push(`filter:${asked.getText()}`);
+          return true;
+        })
+        .appendTransaction(() => {
+          if (asked) read.push(`append:${asked.getText()}`);
+          return null;
+        });
+      asked = createRichEditor({ content: "a", plugins: [reader] });
+      return `${asked.run(insertText("b"))} ${read.join(" ")} ${asked.getText()}`;
+    });
+
     step("Empty", () => `${createRichEditor().isEmpty}`);
     // Page geometry and handle drags need a mounted view: without one they answer nothing and do nothing.
     step("Page", () => {
