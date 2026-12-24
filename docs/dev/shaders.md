@@ -298,19 +298,28 @@ are `Restrict`, so out-of-range indices read in range as they do under wgpu. `ns
 encodes the layer for `nsh.js`'s `op_sh` as JSON: the program's key (its hash), both shaders, the block names, the
 words, the slots as `[word, kind]`, `animated`, `paused` and the optional `frameRate` of a fill.
 
-`nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on an `OffscreenCanvas` where there is
-one), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
+`nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on a `<canvas>` outside the
+document: Firefox copies an `OffscreenCanvas` through main memory), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
 corner of the shared canvas at its size times the device pixel ratio and zoom (at most 4096 a side), and the picture
 is copied on the GPU into the view's own `<canvas class="nsh-shader">` (`drawImage` of that corner), which is inserted
 first among the view's children and inherits its `border-radius`. The shared canvas fits the largest view that draws
 (`sharedCanvas`): setting a canvas's size reallocates its drawing buffer, and a canvas resized to each view in turn
 (a screen effect drawn among small shaders: twice a frame) costs more than the frames. It shrinks to the views that
-drew once they have needed less for a second (`fitSharedCanvas`). `shaderFrame` runs on `requestAnimationFrame` for
-views that are connected, in sight (an `IntersectionObserver`) and dirty or running, one callback at a time
-(`shaderFrameQueued`); animated values arrive as `op_a`'s `canvas:N` props and are written by `shaderSlot`.
+drew once they have needed less for a second (`fitSharedCanvas`). A picture a shader samples is painted into a canvas
+and uploaded to a texture; once it has not changed for a second only the texture stays (`dropStillPictures`). `shaderFrame` draws the
+views that are connected, in sight (an `IntersectionObserver`) and dirty or running, once per animation frame. It
+shares one `requestAnimationFrame` callback with the engine (`runFrame`): the player's own motions step first (an
+animated scroll, a zoom, a pull, a pan's momentum: `askStep`, never a callback of their own), then the engine's
+animations, then the shaders draw, so a shader and a view that move together show the same moment. A change that comes
+outside that frame waits for the next one. Animated values arrive as `op_a`'s `canvas:N` props and are written by
+`shaderSlot`.
 
 When only constant uniforms change, `encode::ShaderLayers` sends the changed word offsets and bits in one
 `sh` item. The DOM view updates its live buffer in place and keeps its clock, animated slots and pictures.
+
+A view's pictures are taken again after a mutation, a scroll or a load in what they show, and what is behind it also at
+the end of a CSS transition, as an image's fade in (`watchInputs`, `watchBackdrops`). A transition in progress is not
+followed frame by frame; an effect's own children are painted without theirs.
 
 ## Effects, transitions and pictures
 
@@ -336,8 +345,9 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
     window, which iOS renders whole for every backdrop.
   - Web (`shareBackdrops`, before the first view of `shaderFrame` paints): readers grouped the same way
     (`backdropSets`) are painted by one `paintTree` over their union with a map of stops: where painting would stop
-    at a reader, its picture is copied out of the union, and painting stops once the set is empty. A reader whose box meets another
-    shader's that draws this frame, such as one inside it, paints its own in its turn, so it has what that one drew.
+    at a reader, its picture is copied out of the union, and painting stops once the set is empty. Readers in one set
+    are in the same effects. A reader under a transform paints its own, and so does one whose box meets another
+    shader's that draws this frame, such as one inside it, in its turn, so it has what that one drew.
   - Windows reads backdrops back from the window's own target and Linux and Android picture them as their views draw:
     they share no picture.
 - **Built-ins.** `struct Nsh` is 32 bytes: `size`, `time`, `scale`, `progress`, `overflow`, which `@size(12)` pads
@@ -473,24 +483,30 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
 `ShaderInput` and `NavShader` are `["sht", id, ms]`, `["shi", id]` and `["shn", id, layer, ms]`.
 
 - **Pictures.** `paintTree` paints a view's children into a 2D canvas in points (backgrounds, rounded corners,
-  uniform borders, images fitted by `object-fit`, canvases, other shaders' pictures among them, text runs, clipping
-  and opacity; no rotations, gradients or shadows; cross-origin images without CORS are left out so the canvas stays
-  readable, and so are the app's canvases that drew one, which `draw` marks `_tainted` for good, as the browser never
-  clears its own flag). Pictures cover the box plus `overflow` on each side and are uploaded premultiplied
-  (`UNPACK_PREMULTIPLY_ALPHA_WEBGL`), linear and clamped, to the program's sampler uniforms; an input without a
-  picture reads a transparent texture. What each element paints with from its computed style is kept
+  uniform borders, images fitted by `object-fit`, canvases, other shaders' pictures among them, text runs, clipping,
+  opacity and the views' own transforms, perspective approximated; no gradients or shadows; cross-origin images
+  without CORS are left out so the canvas stays readable, and so are the app's canvases that drew one, which `draw`
+  marks `_tainted` for good, as the browser never clears its own flag). Pictures cover the box plus `overflow` on
+  each side and are uploaded premultiplied (`UNPACK_PREMULTIPLY_ALPHA_WEBGL`), linear and clamped, to the program's
+  sampler uniforms; an input without a picture reads a transparent texture. What each element paints with from its computed style is kept
   (`paintStyle`) until a change reaches it: one `MutationObserver` on the root (`watchPaint`) stamps each element a
   mutation changes (`_touched`), and a kept style is read again when it or an ancestor carries a newer stamp, or the
-  color scheme changed; the boxes come from `getBoundingClientRect`, after the one layout the first read makes
-  (painting writes nothing). A picture's canvas is resized only when its size changes (setting a canvas's size
-  reallocates it), else cleared and drawn again; the built-ins and the slots' float view are one buffer per view.
+  color scheme changed. A style that changes with no mutation is never kept: that of an element the browser animates,
+  of what inherits from it, or one an effect hides. The boxes come from `getBoundingClientRect`, after the one layout the first read makes
+  (painting writes nothing). A picture is in its view's own coordinates: under a rotated or scaled ancestor (by a CSS `zoom` too) the boxes
+  come from the layout and the transforms instead. A picture's canvas is resized only when its size changes (setting a
+  canvas's size reallocates it), else cleared and drawn again; the built-ins and the slots' float view are one buffer
+  per view.
 - **Effects.** The output canvas (`nsh-fx-out`) is appended over the children and grows by the overflow; the view
   has `nsh-fx`, which puts its children at opacity 0 (they keep their pointer events and hit testing under the
   canvas) and isolates its stacking. While `paintHost` paints them it lifts `nsh-fx` (`nsh-painting` turns CSS
   transitions off for that moment). A `MutationObserver` with capture `scroll` and `load` listeners marks the
   content stale, as `["shi"]` does; stale pictures are painted again in `shaderFrame`, at most once per animation
-  frame. `shownChange` ignores the shaders' own canvases and painting's class toggles.
-- **Backdrops.** `sample_backdrop` is the root painted up to the view (`paintTree` stops at it), watched by one
+  frame. Views draw in the order they paint (`shadersInOrder`): the shaders in an effect draw before it takes its
+  picture, and a fill, which is under what it holds, before the backdrops there. `shownChange` ignores the
+  shaders' own canvases and painting's class toggles.
+- **Backdrops.** `sample_backdrop` is the root painted up to the view (`paintTree` stops at it), the effects the view
+  is in lifted as their own pictures lift them, watched by one
   observer on the root for every backdrop shader; readers due in the same frame near each other share one painting
   (`shareBackdrops`, "Shared backdrops" above).
 - **Transitions.** `["sht"]` comes first in its batch: the children as they show (or, when one is running, what it

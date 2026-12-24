@@ -1067,6 +1067,117 @@ fn the_contexts_of_a_js_window_go_with_its_node() {
     look_again(&mut c, 2);
 }
 
+/// [`PlacesAgain`], but it provides nothing.
+#[component]
+fn PlacesAgainPlainly(props: AroundWindowProps) -> impl IntoElement {
+    let places = signal(0);
+    PLACES.set(Some(places));
+    let children = props.children;
+    view().child(crate::element::dynamic(move || {
+        places.get();
+        view().child(children)
+    }))
+}
+
+/// A component in a window JS opened goes on with its state when what the
+/// window is placed in, which provides nothing, places it again or is made
+/// again, whatever mounts in the window later; under one that provides
+/// something, it is made again and sees that.
+#[test]
+fn a_component_in_a_js_window_is_made_again_only_for_another_context() {
+    const AROUND: NodeId = 2;
+    const WINDOW: NodeId = 4;
+    HEARD.with(|h| h.borrow_mut().clear());
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    let mut registry = crate::element::Registry::new();
+    registry.register::<PlacesAgain>();
+    registry.register::<PlacesAgainPlainly>();
+    registry.register::<LooksAgain>();
+    c.set_components(registry);
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let host = |id, name: &str| {
+        [
+            Op::Create { id, tag: Tag::View },
+            Op::SetProp {
+                id,
+                prop: crate::Prop::Component(name.into()),
+            },
+        ]
+    };
+    let looks = |id| {
+        let mut ops = Vec::from(host(id, std::any::type_name::<LooksAgain>()));
+        ops.push(insert(WINDOW, id));
+        ops
+    };
+    let plainly = std::any::type_name::<PlacesAgainPlainly>();
+    let heard = || HEARD.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    let mut open = OpenWindow::default();
+    open.options.id = "inner".into();
+    let mut ops = Vec::from(host(AROUND, plainly));
+    ops.extend([
+        Op::Create {
+            id: WINDOW,
+            tag: Tag::Modal,
+        },
+        Op::Command {
+            id: WINDOW,
+            command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+        },
+        insert(AROUND, WINDOW),
+        insert(ROOT_ID, AROUND),
+    ]);
+    ops.extend(looks(6));
+    apply(&mut c, ops);
+    while c.commit().is_some() {}
+    let nothing = "0: None in inner";
+    assert_eq!(heard(), [nothing]);
+
+    // Placed again by the same one.
+    {
+        let _entered = c.components.runtime.enter();
+        PLACES.get().expect("made").set(1);
+    }
+    while c.commit().is_some() {}
+    apply(&mut c, looks(8));
+    while c.commit().is_some() {}
+    assert_eq!(heard(), [nothing], "only the new one mounts");
+
+    // In another.
+    let moved = |c: &mut Core<FakeEngine>, old, new, name: &str| {
+        let mut ops = Vec::from(host(new, name));
+        ops.extend([
+            insert(new, WINDOW),
+            insert(ROOT_ID, new),
+            Op::Remove {
+                parent: ROOT_ID,
+                child: old,
+            },
+            Op::Release { id: old },
+        ]);
+        apply(c, ops);
+        while c.commit().is_some() {}
+    };
+    moved(&mut c, AROUND, 20, plainly);
+    apply(&mut c, looks(10));
+    while c.commit().is_some() {}
+    assert_eq!(heard(), [nothing], "only the new one mounts");
+
+    // In one that provides something.
+    moved(&mut c, 20, 22, std::any::type_name::<PlacesAgain>());
+    let mut all = heard();
+    all.sort();
+    let provided = "0: Some(Placement(0)) in inner";
+    assert_eq!(all, [provided, provided, provided, "gone", "gone", "gone"]);
+}
+
 /// The root's desktop commands that are not about a window.
 fn app_commands(batch: &MountBatch) -> Vec<DesktopCommand> {
     batch
@@ -1484,6 +1595,96 @@ fn the_first_app_window_inherits_the_launch_defaults() {
     let aside = open("aside");
     assert_eq!(aside.default_size, Some(size(px(300.0), px(200.0))));
     assert_eq!(aside.attributes.title.as_deref(), Some("Aside"));
+}
+
+#[test]
+fn a_window_replacing_the_first_one_inherits_the_launch_defaults_again() {
+    use crate::desktop::{MainWindowOptions, WindowAttributes};
+    let open = |c: &mut Core<FakeEngine>, node: NodeId, window_id: &str| {
+        let mut open = OpenWindow::default();
+        open.options.id = window_id.into();
+        for op in [
+            Op::Create {
+                id: node,
+                tag: Tag::Modal,
+            },
+            Op::Insert {
+                parent: crate::ROOT_ID,
+                child: node,
+                before: None,
+            },
+            Op::Command {
+                id: node,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(open)))),
+            },
+        ] {
+            c.apply(op).unwrap();
+        }
+    };
+    let close = |c: &mut Core<FakeEngine>, node: NodeId| {
+        c.apply(Op::Remove {
+            parent: crate::ROOT_ID,
+            child: node,
+        })
+        .unwrap();
+        c.apply(Op::Release { id: node }).unwrap();
+    };
+    // The windows a commit opens, and whether each got the defaults.
+    let opened = |c: &mut Core<FakeEngine>| -> Vec<(String, bool)> {
+        window_commands(&c.commit().unwrap())
+            .into_iter()
+            .filter_map(|(_, command)| match command {
+                DesktopCommand::OpenWindow(open) => {
+                    let size = open.options.default_size == Some(size(px(900.0), px(600.0)));
+                    let title = open.options.attributes.title.as_deref() == Some("Mail");
+                    assert_eq!(size, title, "all of the defaults or none");
+                    Some((open.options.id.clone(), size))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        ..Default::default()
+    });
+    c.set_main_window(&MainWindowOptions {
+        default_size: Some(size(px(900.0), px(600.0))),
+        attributes: WindowAttributes {
+            title: Some("Mail".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    open(&mut c, 10, "main");
+    open(&mut c, 11, "aside");
+    assert_eq!(
+        opened(&mut c),
+        [("main".to_owned(), true), ("aside".to_owned(), false)]
+    );
+    // Replaced within a commit, whether the closing one goes before the new
+    // one opens or after; the other window has none to inherit.
+    close(&mut c, 10);
+    open(&mut c, 20, "main");
+    close(&mut c, 11);
+    open(&mut c, 21, "aside");
+    assert_eq!(
+        opened(&mut c),
+        [("main".to_owned(), true), ("aside".to_owned(), false)]
+    );
+    open(&mut c, 30, "main");
+    close(&mut c, 20);
+    assert_eq!(opened(&mut c), [("main".to_owned(), true)]);
+    // Closed for good: a window opened later under its id opens as it asks,
+    // and so does one replacing that, also under the first one's node id.
+    close(&mut c, 30);
+    assert_eq!(opened(&mut c), []);
+    open(&mut c, 30, "main");
+    assert_eq!(opened(&mut c), [("main".to_owned(), false)]);
+    close(&mut c, 30);
+    open(&mut c, 40, "main");
+    assert_eq!(opened(&mut c), [("main".to_owned(), false)]);
 }
 
 #[test]

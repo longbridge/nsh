@@ -9,9 +9,10 @@
 //! allocation only bounds picking.
 //!
 //! A view draws itself in `snapshot`: shadows and background
-//! ([`crate::decor`]), its content (text, image, canvas, shader), its children
-//! (clipped to the rounded bounds when `overflow: hidden`), then its
-//! border, as UIKit draws layer borders over the content. Views with text
+//! ([`crate::decor`]), its content (text, image, canvas, shader), its
+//! border, its children, then its outline. A view that clips its children
+//! (to the rounded bounds) or is filled by a GTK widget has the border over
+//! them instead ([`ViewState::border_over_children`]). Views with text
 //! widen their damage by the pixels glyphs paint outside their nodes
 //! ([`TEXT_OVERHANG`]).
 //!
@@ -285,14 +286,15 @@ impl ViewState {
         }
         // Any change of its bounds damages the old and the new ones.
         let m = TEXT_OVERHANG + if phase { 1.0 / 64.0 } else { 0.0 };
+        // Glyphs in a tight line and underlines reach past the frame.
+        let (above, below) = crate::text::vertical_overflow(self);
         snapshot.append_color(
             &gtk::gdk::RGBA::TRANSPARENT,
             &graphene::Rect::new(
                 -m,
-                -m,
+                -m - above,
                 self.frame.size.width.0 + 2.0 * m,
-                // Underlines below the line's descent reach under it.
-                self.frame.size.height.0 + 2.0 * m + crate::text::underline_overflow(self),
+                self.frame.size.height.0 + 2.0 * m + above + below,
             ),
         );
     }
@@ -307,6 +309,19 @@ impl ViewState {
                 ViewKind::Scroll | ViewKind::Image | ViewKind::Stack | ViewKind::Input
             )
             || self.live.as_ref().is_some_and(|l| l.clips_content())
+    }
+
+    /// True if its border is drawn over its children. A border is under them,
+    /// as in CSS: one placed over it (a label on an outlined field) covers
+    /// it. The clip of a view that clips is its border box, and the widget
+    /// that fills a web view, a video or a native component is as large, so
+    /// there the border goes on top to stay visible.
+    fn border_over_children(&self) -> bool {
+        self.clips()
+            || matches!(
+                self.kind,
+                ViewKind::WebView | ViewKind::Video | ViewKind::Native
+            )
     }
 
     /// While a shared element's move scales its children
@@ -369,10 +384,11 @@ impl ViewState {
         })
     }
 
-    /// Extra points this view's own outset shadows, outline or filters may
-    /// paint outside its frame.
+    /// Extra points this view's own text, outset shadows, outline or filters
+    /// may paint outside its frame.
     fn outer_paint_margin(&self) -> f32 {
-        let mut m = TEXT_OVERHANG;
+        let (above, below) = crate::text::vertical_overflow(self);
+        let mut m = TEXT_OVERHANG.max(above).max(below);
         if self.style.outline.is_visible() {
             m = m.max(
                 (self.style.outline.offset + self.style.outline.width)
@@ -867,13 +883,13 @@ mod imp {
             // drawing stays in its backing store: a cell the core has not
             // placed yet (no frame) draws nothing.
             if !clip {
-                // Underlines below the line's descent may reach under it.
-                let below = crate::text::underline_overflow(&state);
+                // Glyphs in a tight line and underlines may reach past it.
+                let (above, below) = crate::text::vertical_overflow(&state);
                 snapshot.push_clip(&graphene::Rect::new(
                     0.0,
-                    0.0,
+                    -above,
                     state.frame.size.width.0,
-                    state.frame.size.height.0 + below,
+                    state.frame.size.height.0 + above + below,
                 ));
             }
             crate::shader::draw(snapshot, &state);
@@ -888,6 +904,10 @@ mod imp {
             }
             if !clip {
                 snapshot.pop();
+            }
+            let border_over = state.border_over_children();
+            if !border_over {
+                crate::decor::draw_border(snapshot, &state);
             }
             let effect = crate::shader::effect(&state);
             let clip_guard = if !crate::shader::tracing()
@@ -961,7 +981,10 @@ mod imp {
             }
             let snapshot = outer;
             if !above {
-                crate::decor::draw_border(snapshot, &state);
+                if border_over {
+                    crate::decor::draw_border(snapshot, &state);
+                }
+                crate::decor::draw_outline(snapshot, &state);
             }
             for _ in 0..filters {
                 snapshot.pop();
@@ -1066,6 +1089,10 @@ mod imp {
                 if let Some(rect) = natives.iter().find(|n| n.widget == widget).map(|n| n.rect) {
                     let t = placement(rect.origin.x.0, rect.origin.y.0, 1.0, None, scale);
                     widget.measure(gtk::Orientation::Horizontal, -1);
+                    // `GtkText` centers its line by the ascent and descent of
+                    // its last vertical measure, and an input's was taken
+                    // before GTK applied its style sheet's font.
+                    widget.measure(gtk::Orientation::Vertical, -1);
                     widget.allocate(
                         rect.size.width.0.ceil().max(0.0) as i32,
                         rect.size.height.0.ceil().max(0.0) as i32,
@@ -2067,6 +2094,178 @@ mod tests {
             );
             assert_eq!(box_view.overflow(), gtk::Overflow::Visible);
         });
+    }
+
+    /// The parent's border is red, the child over it blue.
+    fn border_and_child(
+        kind: ViewKind,
+        style: impl Fn(&mut nsh_core::ViewStyle) + Send + 'static,
+        hosted: bool,
+        check: impl Fn(&dyn Fn(f32, f32) -> &'static str) + Send + 'static,
+    ) {
+        use nsh_core::{Color, EdgeInsets, MountItem, ROOT_ID, ViewStyle};
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(move || {
+            let surface = surface();
+            let mut parent = ViewStyle::default();
+            parent.borders.widths = EdgeInsets::all(px(10.0));
+            parent.borders.colors = [Color::rgba(255, 0, 0, 255); 4];
+            parent.background_color = Color::rgba(255, 255, 255, 255);
+            style(&mut parent);
+            let create = |id, kind, parent, at| {
+                [
+                    MountItem::Create { id, kind },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame { id, frame: at },
+                ]
+            };
+            apply(
+                &surface,
+                &create(2, kind, ROOT_ID, frame(20.0, 20.0, 100.0, 100.0)),
+            );
+            apply(
+                &surface,
+                &[MountItem::ViewStyle {
+                    id: 2,
+                    style: Box::new(parent),
+                }],
+            );
+            // Over the left border and 10 points past it.
+            let at = frame(-10.0, 30.0, 60.0, 40.0);
+            let child: gtk::Widget = if hosted {
+                let area = gtk::DrawingArea::new();
+                area.set_draw_func(|_, cx, _, _| {
+                    cx.set_source_rgb(0.0, 0.0, 1.0);
+                    let _ = cx.paint();
+                });
+                view(&surface, 2).set_native(&area, frame(0.0, 0.0, 100.0, 100.0));
+                area.upcast()
+            } else {
+                apply(&surface, &create(4, ViewKind::View, 2, at));
+                let blue = ViewStyle {
+                    background_color: Color::rgba(0, 0, 255, 255),
+                    ..Default::default()
+                };
+                apply(
+                    &surface,
+                    &[MountItem::ViewStyle {
+                        id: 4,
+                        style: Box::new(blue),
+                    }],
+                );
+                view(&surface, 4).upcast()
+            };
+            let window = show(&surface);
+            assert!(wait_until(|| child.width() > 0), "the views are laid out");
+            let snapshot = gtk::Snapshot::new();
+            surface.root.draw(&snapshot);
+            let area = gtk::graphene::Rect::new(0.0, 0.0, 200.0, 200.0);
+            let texture = window
+                .renderer()
+                .expect("a shown window has a renderer")
+                .render_texture(snapshot.to_node().expect("a drawing"), Some(&area));
+            let mut downloader = gtk::gdk::TextureDownloader::new(&texture);
+            downloader.set_format(gtk::gdk::MemoryFormat::R8g8b8a8Premultiplied);
+            let (bytes, stride) = downloader.download_bytes();
+            // The color at a point of the parent.
+            check(&|x, y| {
+                let i = (y + 20.0) as usize * stride + (x + 20.0) as usize * 4;
+                match bytes[i..i + 3] {
+                    [255, 0, 0] => "red",
+                    [0, 0, 255] => "blue",
+                    [0, 255, 0] => "green",
+                    _ => "other",
+                }
+            });
+            window.destroy();
+        });
+    }
+
+    /// Square, rounded and continuous corners.
+    const CORNERS: [(f32, bool); 3] = [(0.0, false), (20.0, false), (20.0, true)];
+
+    /// As in CSS, a child placed over its parent's border covers it, and the
+    /// parent's outline is over both.
+    #[test]
+    fn a_child_over_the_border_covers_it() {
+        for (radius, continuous) in CORNERS {
+            border_and_child(
+                ViewKind::View,
+                move |s| {
+                    s.border_radius = px(radius);
+                    s.continuous_corners = continuous;
+                    s.outline = nsh_core::Outline {
+                        width: px(4.0),
+                        color: nsh_core::Color::rgba(0, 255, 0, 255),
+                        style: nsh_core::BorderStyle::Solid,
+                        offset: px(0.0),
+                    };
+                },
+                false,
+                move |color| {
+                    let case = format!("radius {radius}, continuous {continuous}");
+                    assert_eq!(color(5.0, 50.0), "blue", "the border under it, {case}");
+                    assert_eq!(color(-7.0, 50.0), "blue", "past the border, {case}");
+                    assert_eq!(color(-2.0, 50.0), "green", "the outline, {case}");
+                    assert_eq!(color(5.0, 25.0), "red", "the border beside it, {case}");
+                },
+            );
+        }
+    }
+
+    /// A view that clips its children clips them to its border box: its
+    /// border stays over them.
+    #[test]
+    fn a_clipped_child_stays_under_the_border() {
+        for (radius, continuous) in CORNERS {
+            border_and_child(
+                ViewKind::View,
+                move |s| {
+                    s.overflow_hidden = true;
+                    s.border_radius = px(radius);
+                    s.continuous_corners = continuous;
+                },
+                false,
+                move |color| {
+                    let case = format!("radius {radius}, continuous {continuous}");
+                    assert_eq!(color(5.0, 50.0), "red", "the border, {case}");
+                    assert_eq!(color(15.0, 50.0), "blue", "the child inside, {case}");
+                    assert_ne!(color(-7.0, 50.0), "blue", "clipped, {case}");
+                },
+            );
+        }
+        border_and_child(
+            ViewKind::Scroll,
+            |_| {},
+            false,
+            |color| {
+                assert_eq!(color(5.0, 50.0), "red", "a scroll view's border");
+                assert_eq!(color(15.0, 50.0), "blue", "a scroll view's content");
+            },
+        );
+    }
+
+    /// The GTK widget of a video, a web view or a native component is as
+    /// large as its view: the border stays over it.
+    #[test]
+    fn a_widget_that_fills_its_view_stays_under_the_border() {
+        for kind in [ViewKind::Native, ViewKind::Video, ViewKind::WebView] {
+            border_and_child(
+                kind,
+                |_| {},
+                true,
+                move |color| {
+                    assert_eq!(color(5.0, 50.0), "red", "{kind:?}: the border");
+                    assert_eq!(color(50.0, 50.0), "blue", "{kind:?}: the widget");
+                },
+            );
+        }
     }
 
     #[test]

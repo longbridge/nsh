@@ -120,10 +120,10 @@ pub use self::tokens::{
 #[allow(deprecated)]
 pub(crate) use self::{
     ambient::act,
-    animated::LiveNode,
+    animated::{LiveNode, spring_carry},
     back::BackListener,
     builder::{ElKind, JsText, PlaceFn},
-    component::{AnyInstance, caught, panic_message},
+    component::{Above, AnyInstance, caught, panic_message},
     system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,

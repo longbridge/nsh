@@ -141,7 +141,7 @@ function StatusBarCard() {
 /** A tappable row with an icon tile, a title, a detail and a chevron. */
 function ActionRow(props: { first?: boolean; icon: IconName; tint: string; title: string; detail: string; onPress: () => void }) {
   return (
-    <Press onPress={props.onPress} scale={0.98} accessibilityLabel={props.title}>
+    <Press onPress={props.onPress} accessibilityLabel={props.title}>
       <Row first={props.first}>
         <IconTile name={props.icon} tint={props.tint} size={34} />
         <View style={{ flex: 1, gap: 1, paddingVertical: 8 }}>

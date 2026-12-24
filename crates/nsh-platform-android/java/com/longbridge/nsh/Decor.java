@@ -349,9 +349,14 @@ final class Decor extends Drawable {
         return false;
     }
 
+    /** True if a CSS outline strokes outside the box's border edge. */
+    boolean hasVisibleOutline() {
+        return outlineWidth > 0 && Color.alpha(outlineColor) > 0;
+    }
+
     /** Whether this decoration draws only inside its view's bounds: no outer box shadow, no outline. */
     boolean drawsInside() {
-        return !hasOuterShadows() && !(outlineWidth > 0 && Color.alpha(outlineColor) > 0);
+        return !hasOuterShadows() && !hasVisibleOutline();
     }
 
     /** Whether this decoration draws anything of its own. */
@@ -1416,6 +1421,10 @@ final class Decor extends Drawable {
             p.setStrokeCap(Paint.Cap.BUTT);
             return;
         }
+        if (borderStyle != 0) {
+            drawPatternBorders(canvas, b, p);
+            return;
+        }
         // Square solid sides of one color are bands along the edges: filled as
         // rectangles, which Skia draws as such. The ring below is a path it
         // triangulates again on every frame: a list's rows with a bottom
@@ -1471,7 +1480,7 @@ final class Decor extends Drawable {
             for (int j = i; j < 4; j++) {
                 if (borderWidths[j] <= 0 || borderColors[j] != borderColors[i]) continue;
                 done |= 1 << j;
-                if (clip != null) addPart(b, j, clip);
+                if (clip != null) addPart(b, j, borderWidths, clip);
             }
             p.setColor(borderColors[i]);
             if (clip != null) {
@@ -1487,6 +1496,75 @@ final class Decor extends Drawable {
             }
             if (clip != null) canvas.restore();
         }
+    }
+
+    /**
+     * Pattern widths for pattern side parts: a side without border gets the widest width so it keeps a part
+     * of its own and hides neighbours' dashes along its unbordered edge (`pattern_widths` in `border_parts.rs`).
+     */
+    private void patternWidths(float[] out) {
+        float widest = 0f;
+        for (float w : borderWidths) widest = Math.max(widest, w);
+        for (int i = 0; i < 4; i++) out[i] = borderWidths[i] > 0 ? borderWidths[i] : widest;
+    }
+
+    /**
+     * Dashed or dotted border whose sides differ (in width or color): stroke each side's line at its own width,
+     * as macOS's `set_ring`. A square box draws each side's own straight line: a single side needs no clip at
+     * all (list row separators draw straight with square ends), and multiple sides miter on `borderWidths`
+     * without cutting a side that has no border. A rounded box strokes the rounded outline at each side's inset
+     * and clips it to that side's `patternWidths` part so neighbours do not bleed onto unbordered arcs or overlap
+     * translucent colors. Dash lengths and caps match `uniformBorder`.
+     */
+    private void drawPatternBorders(Canvas canvas, Rect b, Paint p) {
+        boolean round = rounded();
+        int sides = 0;
+        for (int i = 0; i < 4; i++) if (borderWidths[i] > 0) sides++;
+        if (round) {
+            if (patternW == null) patternW = new float[4];
+            patternWidths(patternW);
+        }
+        p.setStyle(Paint.Style.STROKE);
+        for (int i = 0; i < 4; i++) {
+            float wi = borderWidths[i];
+            if (wi <= 0 || Color.alpha(borderColors[i]) == 0) continue;
+            Path sp = path();
+            if (round) {
+                shape(b, wi / 2, sp);
+            } else {
+                sp.reset();
+                float half = wi / 2;
+                switch (i) {
+                    case 0: sp.moveTo(b.left, b.top + half); sp.lineTo(b.right, b.top + half); break;
+                    case 1: sp.moveTo(b.right - half, b.top); sp.lineTo(b.right - half, b.bottom); break;
+                    case 2: sp.moveTo(b.right, b.bottom - half); sp.lineTo(b.left, b.bottom - half); break;
+                    default: sp.moveTo(b.left + half, b.bottom); sp.lineTo(b.left + half, b.top); break;
+                }
+            }
+            p.setStrokeWidth(wi);
+            p.setColor(borderColors[i]);
+            if (borderStyle == 1) {
+                p.setPathEffect(new DashPathEffect(new float[] {wi * 3, wi * 3}, 0));
+                p.setStrokeCap(Paint.Cap.BUTT);
+            } else {
+                p.setPathEffect(new DashPathEffect(new float[] {0, wi * 2}, 0));
+                p.setStrokeCap(Paint.Cap.ROUND);
+            }
+            if (!round && sides == 1) {
+                canvas.drawPath(sp, p);
+                continue;
+            }
+            Path clip = side();
+            clip.reset();
+            addPart(b, i, round ? patternW : borderWidths, clip);
+            canvas.save();
+            canvas.clipPath(clip);
+            canvas.drawPath(sp, p);
+            canvas.restore();
+        }
+        p.setPathEffect(null);
+        p.setStrokeCap(Paint.Cap.BUTT);
+        p.setStyle(Paint.Style.FILL);
     }
 
     /**
@@ -1508,6 +1586,7 @@ final class Decor extends Drawable {
 
     private float[] partIn;
     private float[] partOut;
+    private float[] patternW;
 
     /**
      * Adds side `i`'s part of box `b` to `out`: where the distance to that
@@ -1517,7 +1596,7 @@ final class Decor extends Drawable {
      * corner's ring lies whole in the two parts beside it however far its
      * arc bends inward. A side without width has no part.
      */
-    private void addPart(Rect b, int i, Path out) {
+    private void addPart(Rect b, int i, float[] widths, Path out) {
         if (partIn == null) {
             partIn = new float[16];
             partOut = new float[16];
@@ -1534,10 +1613,10 @@ final class Decor extends Drawable {
         p[6] = 0;
         p[7] = h;
         int n = 4;
-        float wi = borderWidths[i];
+        float wi = widths[i];
         for (int k = 0; k < 4 && n > 0; k++) {
             if (k == i) continue;
-            float wk = borderWidths[k];
+            float wk = widths[k];
             // Keeps distance(i) * wk <= distance(k) * wi (always true for a
             // side `k` without width).
             n = clipHalf(p, n, partOut, sideDx(i) * wk - sideDx(k) * wi, sideDy(i) * wk - sideDy(k) * wi,

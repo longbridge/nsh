@@ -4,6 +4,37 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Prepare a paragraph of many spans in linear time (`nsh-platform-linux` `text.rs`, 2026-12-24, Linux x86_64, this crate
+optimized, against `f8eb299a8`): `natural_line_heights` walked every span, placeholder and fallback run for each run and span,
+and inserted each line height into a `PangoAttrList` out of order, which walks the list from its start. The ranges are searched
+now, and from 256 line heights on the list is made anew in order. A paragraph with nothing to add is no longer laid out twice.
+
+`cargo test -p nsh-platform-linux --lib bench_prepare_many_spans -- --ignored --nocapture` (prepare and measure one paragraph,
+middle of three runs' medians of 15):
+
+| Spans | Latin with `lineHeight`, before | After | Chinese and Latin, before | After |
+|---:|---:|---:|---:|---:|
+| 1 | 3.6 µs | 3.5 µs | 9.5 µs | 9.7 µs |
+| 10 | 37.9 µs | 25.1 µs | 52.9 µs | 52.9 µs |
+| 100 | 0.33 ms | 0.21 ms | 0.49 ms | 0.48 ms |
+| 1,000 | 3.4 ms | 2.1 ms | 7.3 ms | 4.8 ms |
+| 2,000 | 7.2 ms | 4.3 ms | 22.1 ms | 10.8 ms |
+
+Prepare a paragraph with several fonts in linear time (`nsh-platform-linux` `text.rs`, 2026-12-23, Linux x86_64, this crate
+optimized, against `26ac11e21`): `natural_line_heights` asked Pango for the extents of the whole line once per font run, and
+Pango walks every run for them, so the time grew with the square of the length. It now takes the line's baseline from the
+layout iterator, which has it stored. The layouts are the same.
+
+`cargo test -p nsh-platform-linux --lib bench_prepare_mixed_paragraph -- --ignored --nocapture` (medians of 15, Chinese with
+Latin words in one paragraph; Latin alone does not change):
+
+| Characters | Before | After |
+|---:|---:|---:|
+| 500 | 2.4 ms | 0.25 ms |
+| 1,000 | 9.0 ms | 0.48 ms |
+| 2,000 | 34.6 ms | 0.94 ms |
+| 4,000 | 136.4 ms | 1.85 ms |
+
 Skip unchanged `<Input>` relayout on typing and IME composition (`nsh-core`
 `core/{input,nodes,text_measure,layout_tree,commit,mount,mod,config}.rs`, 2026-12-22, Apple M1 Max, release with
 `lto = "thin"`, against `cdffde3ad`):
@@ -2032,7 +2063,8 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   with the element's static parts, `core/views.rs`), and each prop a signal (`element/prop.rs`); the rest of the core's
   time (node creation, styles, Taffy) is the same in both. Updates cost what they change: an update of one title runs
   its text's and label's bindings, and a large view with one changing value costs what that value costs
-  (`bench_view_tick`, below). The components' JS face must stay one effect per instance reading the props directly:
+  (`bench_view_tick`, below). The components' JS face must stay one effect per instance reading the props directly
+  (one more only for a `tooltip`, where one is given):
   the first version (Solid's `splitProps` / `mergeProps` / `spread` in the former JS runtime) cost 4.0ms of JS for
   the same first frame, more than the TSX button.
 - Rust components run once (`cargo test --release -p nsh-core bench_view_tick -- --ignored --nocapture`, a view of

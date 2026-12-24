@@ -16,9 +16,11 @@
 // UIA's constants (`UIA_NamePropertyId`, ...) are matched as patterns.
 #![allow(non_upper_case_globals)]
 
-use std::{cell::RefCell, mem::ManuallyDrop, rc::Rc};
+use std::{cell::RefCell, mem::ManuallyDrop, ops::Range, rc::Rc};
 
-use nsh_core::{AccessibilityCurrent, Checked, Command, NodeId, Points, ROOT_ID, ViewKind};
+use nsh_core::{
+    AccessibilityCurrent, Checked, Command, EventKind, NodeId, Points, ROOT_ID, ViewKind,
+};
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
@@ -44,7 +46,11 @@ use windows::{
     },
 };
 
-use super::{Control, Exposed, Part, is_selected, part, table, toggled_as};
+use super::{
+    Control, Exposed, Part, is_selected, part, table,
+    text_spans::{SpanId, SpanPart},
+    toggled_as,
+};
 use crate::{
     geom::Mat4,
     surface::Surface,
@@ -211,6 +217,21 @@ struct Target {
 
 fn surface_of(key: u64) -> Result<Rc<Surface>> {
     Surface::by_key(key).ok_or_else(not_available)
+}
+
+impl Target {
+    /// Refuses what a client asks of a disabled element, or of one a modal
+    /// covers: a client may still hold such an element, though the tree no
+    /// longer has it.
+    fn accepts_actions(&self) -> Result<()> {
+        if self.view.state().props.accessibility.state.disabled {
+            return Err(not_enabled());
+        }
+        if is_behind_modal(&self.surface, &self.view) {
+            return Err(not_available());
+        }
+        Ok(())
+    }
 }
 
 fn target(key: u64, id: NodeId) -> Result<Target> {
@@ -428,7 +449,8 @@ fn behind_modal(surface: &Surface, tree: NodeId, view: &NshView) -> bool {
     crate::navigation::modal_of(surface, tree).is_some_and(|m| !is_within(&m, view))
 }
 
-fn is_within(ancestor: &NshView, view: &NshView) -> bool {
+/// Whether `view` is `ancestor` or inside it.
+pub(super) fn is_within(ancestor: &NshView, view: &NshView) -> bool {
     let mut at = Some(view.clone());
     while let Some(v) = at {
         if &v == ancestor {
@@ -814,6 +836,23 @@ pub(super) fn name_changed(surface: &Rc<Surface>, view: &NshView) {
     );
 }
 
+/// The spoken label of inline `span` inside `view` changed in place.
+pub(super) fn span_name_changed(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    span: SpanId,
+    old: &str,
+    new: &str,
+) {
+    let p: IRawElementProviderSimple = TextSpan {
+        key: surface.key(),
+        owner: view.id(),
+        span,
+    }
+    .into();
+    property_changed(&p, UIA_NamePropertyId, Var::str(old), Var::str(new));
+}
+
 /// Has `text` read (a live region's change, an announcement).
 pub(super) fn notify(surface: &Rc<Surface>, view: Option<&NshView>, text: &str, assertive: bool) {
     let p = simple(surface.key(), view);
@@ -864,6 +903,7 @@ pub(super) fn live_region_changed(surface: &Rc<Surface>, view: &NshView) {
 #[derive(Clone, Copy)]
 enum FocusTarget {
     Element(u64, NodeId),
+    TextSpan(u64, NodeId, SpanId),
     SystemDialog(u64, u64, Option<usize>),
 }
 
@@ -895,6 +935,11 @@ pub(super) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
     schedule_focus(FocusTarget::Element(surface.key(), view.id()));
 }
 
+/// The focus moved to inline `span` inside `view`.
+pub(super) fn span_focus_changed(surface: &Rc<Surface>, view: &NshView, span: SpanId) {
+    schedule_focus(FocusTarget::TextSpan(surface.key(), view.id(), span));
+}
+
 /// The focus moved into or within an active drawn dialog.
 pub(super) fn system_dialog_focus_changed(
     surface: &Rc<Surface>,
@@ -924,6 +969,12 @@ fn raise_focus_target(focus: FocusTarget) {
                 return;
             }
             Element { key, id: view.id() }.into()
+        }
+        FocusTarget::TextSpan(key, owner, span) => {
+            if resolve_span(key, owner, span).is_err() {
+                return;
+            }
+            TextSpan { key, owner, span }.into()
         }
         FocusTarget::SystemDialog(key, serial, button) => {
             let Ok(surface) = surface_of(key) else {
@@ -1129,7 +1180,24 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             .filter(|v| tree_of(&surface, v) == self.window)
             .filter(|v| !behind_modal(&surface, self.window, v));
         Ok(match found {
-            Some(v) => element(self.key, &v),
+            Some(v) => {
+                if super::text_spans::snapshot(&v).is_some()
+                    && let Some(p) = placement(&v)
+                    && let Some((lx, ly)) = p.to_root.unproject(px, py)
+                    && let Some(offset) =
+                        v.try_state().and_then(|s| crate::text::char_at(&s, lx, ly))
+                    && let Some(part) = super::text_spans::span_at(&v, offset)
+                {
+                    TextSpan {
+                        key: self.key,
+                        owner: v.id(),
+                        span: part.id,
+                    }
+                    .into()
+                } else {
+                    element(self.key, &v)
+                }
+            }
             None => self.this(),
         })
     }
@@ -1150,7 +1218,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
         // popup's views share their host window's.
         let keys =
             crate::popup::exposed(&surface, self.window).map_or(self.window, |p| p.host_root);
-        let focused = super::focused_in(&surface, keys);
+        let focused = super::focused_item_in(&surface, keys);
         // A popup (a menu) has no native focus of its own: the keys stay
         // with the window it opened over, whose focus is in the popup.
         let mine = |v: &NshView| {
@@ -1158,9 +1226,15 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             tree == self.window
                 || crate::popup::exposed(&surface, tree).is_some_and(|p| p.host_root == self.window)
         };
-        match focused.filter(mine) {
-            Some(v) => Ok(element(self.key, &v)),
-            None => none(),
+        match focused {
+            Some(super::FocusedItem::View(v)) if mine(&v) => Ok(element(self.key, &v)),
+            Some(super::FocusedItem::TextSpan(v, span)) if mine(&v) => Ok(TextSpan {
+                key: self.key,
+                owner: v.id(),
+                span,
+            }
+            .into()),
+            _ => none(),
         }
     }
 }
@@ -1194,13 +1268,11 @@ impl Element_Impl {
         target(self.key, self.id)
     }
 
-    /// The view and its control type, refusing changes to disabled
-    /// elements.
+    /// The view and its control type, refusing changes to disabled elements
+    /// and to those a modal covers.
     fn enabled(&self) -> Result<Target> {
         let t = self.target()?;
-        if t.view.state().props.accessibility.state.disabled {
-            return Err(not_enabled());
-        }
+        t.accepts_actions()?;
         Ok(t)
     }
 
@@ -1465,16 +1537,32 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
                     .into(),
                 });
             }
-            NavigateDirection_FirstChild => with_cached_siblings(
-                SiblingKey::Parent(view.ptr_id()),
-                || super::element_children(view, false),
-                CachedSiblings::first,
-            ),
-            NavigateDirection_LastChild => with_cached_siblings(
-                SiblingKey::Parent(view.ptr_id()),
-                || super::element_children(view, false),
-                CachedSiblings::last,
-            ),
+            NavigateDirection_FirstChild => {
+                if let Some(kids) = text_children(view) {
+                    return match kids.first() {
+                        Some(child) => Ok(text_child_fragment(self.key, view.id(), child)),
+                        None => none(),
+                    };
+                }
+                with_cached_siblings(
+                    SiblingKey::Parent(view.ptr_id()),
+                    || super::element_children(view, false),
+                    CachedSiblings::first,
+                )
+            }
+            NavigateDirection_LastChild => {
+                if let Some(kids) = text_children(view) {
+                    return match kids.last() {
+                        Some(child) => Ok(text_child_fragment(self.key, view.id(), child)),
+                        None => none(),
+                    };
+                }
+                with_cached_siblings(
+                    SiblingKey::Parent(view.ptr_id()),
+                    || super::element_children(view, false),
+                    CachedSiblings::last,
+                )
+            }
             NavigateDirection_NextSibling | NavigateDirection_PreviousSibling => {
                 let tree = tree_of(&t.surface, view);
                 let inner = |p: &NshView| {
@@ -1483,11 +1571,29 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
                 let parent = super::parent_element(view).filter(inner);
                 let next = direction == NavigateDirection_NextSibling;
                 let (is_last, sibling) = match parent {
-                    Some(p) => with_cached_siblings(
-                        SiblingKey::Parent(p.ptr_id()),
-                        || super::element_children(&p, false),
-                        |kids| (false, kids.step(view, next)),
-                    ),
+                    Some(p) => {
+                        if let Some(kids) = text_children(&p) {
+                            let pos = kids
+                                .iter()
+                                .position(|c| matches!(c, TextChild::View(v) if v == view));
+                            let found = pos.and_then(|i| {
+                                if next {
+                                    kids.get(i + 1)
+                                } else {
+                                    i.checked_sub(1).and_then(|j| kids.get(j))
+                                }
+                            });
+                            return match found {
+                                Some(child) => Ok(text_child_fragment(self.key, p.id(), child)),
+                                None => none(),
+                            };
+                        }
+                        with_cached_siblings(
+                            SiblingKey::Parent(p.ptr_id()),
+                            || super::element_children(&p, false),
+                            |kids| (false, kids.step(view, next)),
+                        )
+                    }
                     None => with_cached_siblings(
                         SiblingKey::Top(self.key, tree),
                         || top_elements(&t.surface, tree),
@@ -1537,25 +1643,10 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
         } else {
             t.view.clone()
         };
-        let Some(Placement {
-            bounds: (x, y, w, h),
-            ..
-        }) = placement(&framed)
-        else {
+        let Some(Placement { bounds, .. }) = placement(&framed) else {
             return Ok(UiaRect::default());
         };
-        let id = window_of(&t.surface, &t.view);
-        let Some((_, hwnd)) = window(&t.surface, id) else {
-            return Ok(UiaRect::default());
-        };
-        let scale = scale_in(&t.surface, id, hwnd) as f64;
-        let (ox, oy) = client_origin(hwnd);
-        Ok(UiaRect {
-            left: ox + x as f64 * scale,
-            top: oy + y as f64 * scale,
-            width: w as f64 * scale,
-            height: h as f64 * scale,
-        })
+        Ok(area_to_uia_rect(&t.surface, &t.view, bounds))
     }
 
     fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
@@ -1563,14 +1654,14 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
     }
 
     fn SetFocus(&self) -> Result<()> {
-        let t = self.target()?;
+        let t = self.enabled()?;
         if t.view.kind() == ViewKind::Input {
             crate::text_input::focus(&t.view);
             super::focus_changed(&t.surface, &t.view);
         } else if !crate::keyboard::focus_control(&t.surface, &t.view) {
             // A stop of the keyboard takes the focus as Tab gives it; the
             // others keep UI Automation's focus alone.
-            super::focus(&t.surface, &t.view);
+            super::focus(&t.surface, &t.view, super::FocusedBy::Client);
         }
         Ok(())
     }
@@ -1641,9 +1732,7 @@ impl IValueProvider_Impl for Element_Impl {
 impl IRangeValueProvider_Impl for Element_Impl {
     fn SetValue(&self, value: f64) -> Result<()> {
         let (t, (_, _, now)) = self.range()?;
-        if t.view.state().props.accessibility.state.disabled {
-            return Err(not_enabled());
-        }
+        t.accepts_actions()?;
         // Apps change their value in steps: one step toward the target.
         let name = if value > now {
             "increment"
@@ -1950,6 +2039,274 @@ fn view_size(viewport: f32, extent: f32) -> f64 {
         100.0
     } else {
         (viewport / extent * 100.0).min(100.0) as f64
+    }
+}
+
+/// Converts `bounds` (root points of `view`'s window) into screen pixels.
+fn area_to_uia_rect(surface: &Surface, view: &NshView, bounds: Area) -> UiaRect {
+    let id = window_of(surface, view);
+    let Some((_, hwnd)) = window(surface, id) else {
+        return UiaRect::default();
+    };
+    let scale = scale_in(surface, id, hwnd) as f64;
+    let (ox, oy) = client_origin(hwnd);
+    UiaRect {
+        left: ox + bounds.0 as f64 * scale,
+        top: oy + bounds.1 as f64 * scale,
+        width: bounds.2 as f64 * scale,
+        height: bounds.3 as f64 * scale,
+    }
+}
+
+// --- Inline text spans and links -------------------------------------------
+
+enum TextChild {
+    View(NshView),
+    Span(SpanId),
+}
+
+fn text_children(view: &NshView) -> Option<Vec<TextChild>> {
+    let snap = super::text_spans::snapshot(view)?;
+    let views = super::element_children(view, false);
+    if views.is_empty() {
+        return Some(snap.parts.iter().map(|p| TextChild::Span(p.id)).collect());
+    }
+    let parts = snap
+        .parts
+        .iter()
+        .map(|p| (p.range.start, TextChild::Span(p.id)))
+        .collect();
+    let inline = views
+        .into_iter()
+        .map(|v| {
+            (
+                super::text_spans::inline_offset(view, &v),
+                TextChild::View(v),
+            )
+        })
+        .collect();
+    Some(super::text_spans::reading_order(parts, inline))
+}
+
+fn text_child_fragment(key: u64, owner: NodeId, child: &TextChild) -> IRawElementProviderFragment {
+    match child {
+        TextChild::View(v) => element(key, v),
+        TextChild::Span(span) => TextSpan {
+            key,
+            owner,
+            span: *span,
+        }
+        .into(),
+    }
+}
+
+fn resolve_span(key: u64, owner: NodeId, span: SpanId) -> Result<(Target, SpanPart)> {
+    let t = target(key, owner)?;
+    let part = super::text_spans::resolve(&t.view, span).ok_or_else(not_available)?;
+    Ok((t, part))
+}
+
+fn span_placement(view: &NshView, range: Range<u32>) -> Option<(Area, bool)> {
+    let local = {
+        let s = view.try_state()?;
+        crate::text::range_bounds(&s, range.start, range.end)?
+    };
+    let p = placement(view)?;
+    let root_bounds = p.to_root.bounds(
+        local.origin.x.0,
+        local.origin.y.0,
+        local.size.width.0,
+        local.size.height.0,
+    )?;
+    let visible = p.visible.is_some_and(|clip| {
+        let shown = intersect(root_bounds, clip);
+        shown.2 > 0.0 && shown.3 > 0.0
+    });
+    Some((root_bounds, visible))
+}
+
+fn span_is_pressable(view: &NshView, node: NodeId) -> bool {
+    view.try_state().is_some_and(|s| {
+        s.text.as_ref().is_some_and(|t| {
+            t.text
+                .links
+                .iter()
+                .any(|link| link.node == node && link.events.contains(EventKind::Press))
+        })
+    })
+}
+
+/// An inline pressable link or plain text stretch inside a text view.
+#[implement(
+    IRawElementProviderSimple,
+    IRawElementProviderSimple2,
+    IRawElementProviderFragment,
+    IInvokeProvider
+)]
+struct TextSpan {
+    key: u64,
+    owner: NodeId,
+    span: SpanId,
+}
+
+impl TextSpan_Impl {
+    fn resolve(&self) -> Result<(Target, SpanPart)> {
+        resolve_span(self.key, self.owner, self.span)
+    }
+}
+
+impl IRawElementProviderSimple_Impl for TextSpan_Impl {
+    fn ProviderOptions(&self) -> Result<ProviderOptions> {
+        Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
+    }
+
+    fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
+        let _ = self.resolve()?;
+        if pattern == UIA_InvokePatternId && self.span.node.is_some() {
+            Ok(self.to_object().to_interface())
+        } else {
+            none()
+        }
+    }
+
+    fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> Result<VARIANT> {
+        let (t, part) = self.resolve()?;
+        let disabled = t.view.state().props.accessibility.state.disabled;
+        let var = match property {
+            UIA_ControlTypePropertyId => Var::i32(if self.span.node.is_some() {
+                UIA_HyperlinkControlTypeId.0
+            } else {
+                UIA_TextControlTypeId.0
+            }),
+            UIA_NamePropertyId => Var::str(&part.label),
+            UIA_IsEnabledPropertyId => {
+                let enabled = !disabled
+                    && self
+                        .span
+                        .node
+                        .is_none_or(|node| span_is_pressable(&t.view, node));
+                Var::bool(enabled)
+            }
+            UIA_IsKeyboardFocusablePropertyId | UIA_HasKeyboardFocusPropertyId => Var::bool(false),
+            UIA_IsOffscreenPropertyId => {
+                Var::bool(!span_placement(&t.view, part.range).is_some_and(|(_, visible)| visible))
+            }
+            UIA_LiveSettingPropertyId => match super::live_region(&t.view) {
+                nsh_core::LiveRegion::None => Var::empty(),
+                nsh_core::LiveRegion::Polite => Var::i32(Polite.0),
+                nsh_core::LiveRegion::Assertive => Var::i32(Assertive.0),
+            },
+            UIA_FrameworkIdPropertyId | UIA_ProviderDescriptionPropertyId => Var::str("nsh"),
+            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => Var::bool(true),
+            _ => Var::empty(),
+        };
+        Ok(var.into_raw())
+    }
+
+    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+        none()
+    }
+}
+
+impl IRawElementProviderSimple2_Impl for TextSpan_Impl {
+    fn ShowContextMenu(&self) -> Result<()> {
+        let (t, part) = self.resolve()?;
+        t.accepts_actions()?;
+        if !crate::input::show_context_menu_span(&t.surface, &t.view, self.span.node, part.range) {
+            return Err(not_supported());
+        }
+        Ok(())
+    }
+}
+
+impl IRawElementProviderFragment_Impl for TextSpan_Impl {
+    fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
+        let (t, _) = self.resolve()?;
+        match direction {
+            NavigateDirection_Parent => Ok(element(self.key, &t.view)),
+            NavigateDirection_NextSibling | NavigateDirection_PreviousSibling => {
+                let Some(kids) = text_children(&t.view) else {
+                    return none();
+                };
+                let pos = kids
+                    .iter()
+                    .position(|c| matches!(c, TextChild::Span(span) if *span == self.span));
+                let found = pos.and_then(|i| {
+                    if direction == NavigateDirection_NextSibling {
+                        kids.get(i + 1)
+                    } else {
+                        i.checked_sub(1).and_then(|j| kids.get(j))
+                    }
+                });
+                match found {
+                    Some(child) => Ok(text_child_fragment(self.key, self.owner, child)),
+                    None => none(),
+                }
+            }
+            _ => none(),
+        }
+    }
+
+    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+        let (kind, node) = match self.span.node {
+            Some(node) => (1, node as i32),
+            None => (0, 0),
+        };
+        // Six parts: disjoint from views (2), dev prompt (3), dialogs (4),
+        // and dialog parts (5).
+        make_runtime_id_array(&[
+            UiaAppendRuntimeId as i32,
+            -4,
+            self.owner as i32,
+            kind,
+            node,
+            self.span.ordinal as i32,
+        ])
+    }
+
+    fn BoundingRectangle(&self) -> Result<UiaRect> {
+        let (t, part) = self.resolve()?;
+        let Some((bounds, _)) = span_placement(&t.view, part.range) else {
+            return Ok(UiaRect::default());
+        };
+        Ok(area_to_uia_rect(&t.surface, &t.view, bounds))
+    }
+
+    fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
+        Ok(std::ptr::null_mut())
+    }
+
+    fn SetFocus(&self) -> Result<()> {
+        let (t, _) = self.resolve()?;
+        t.accepts_actions()?;
+        super::focus_span(&t.surface, &t.view, self.span);
+        Ok(())
+    }
+
+    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+        let (t, _) = self.resolve()?;
+        Ok(Root {
+            key: self.key,
+            window: tree_of(&t.surface, &t.view),
+        }
+        .into())
+    }
+}
+
+impl IInvokeProvider_Impl for TextSpan_Impl {
+    fn Invoke(&self) -> Result<()> {
+        let (t, _) = self.resolve()?;
+        let Some(node) = self.span.node else {
+            return Err(not_supported());
+        };
+        t.accepts_actions()?;
+        if !super::activate_span(&t.surface, &t.view, node) {
+            return Err(not_supported());
+        }
+        let p: IRawElementProviderSimple = self.to_object().to_interface();
+        // SAFETY: plain call.
+        let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_Invoke_InvokedEventId) };
+        Ok(())
     }
 }
 
@@ -3832,7 +4189,7 @@ mod tests {
         // then focus text input field7 in window 7. Window 7's focus change
         // must neither erase window 8's explicit accessibility focus nor
         // shadow it in root8.GetFocus().
-        crate::access::focus(surface, &heading8);
+        crate::access::focus(surface, &heading8, crate::access::FocusedBy::Client);
         crate::text_input::focus(&field7);
 
         let automation_id = |frag: IRawElementProviderFragment| -> String {
@@ -4690,7 +5047,7 @@ mod tests {
         let menu_item = surface.view(43).unwrap();
         menu_item.state_mut().frame = crate::geom::rect(0.0, 0.0, 120.0, 48.0);
         crate::popup::sync(&surface);
-        crate::access::focus(&surface, &menu_item);
+        crate::access::focus(&surface, &menu_item, crate::access::FocusedBy::App);
 
         let popup_root_frag: IRawElementProviderFragment = Root {
             key: surface.key(),
@@ -4738,6 +5095,743 @@ mod tests {
         }
         crate::popup::clear(&surface, app.hwnd());
         crate::access::clear_focus(&surface, ROOT_ID);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
+    fn inline_text_links_expose_uia_hyperlinks_order_geometry_hit_test_focus_and_actions() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AttributedText, Bounds, EventKind, EventMask,
+            EventPayload, MountItem, Point, ResolvedTextStyle, Size, TextEngine as _, TextLink,
+            ViewProps,
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        env.window = Size::new(Points(640.0), Points(480.0));
+        surface.environment.set(env);
+        surface.root.state_mut().frame = Bounds::new(
+            Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(640.0), Points(480.0)),
+        );
+
+        let engine = crate::text::DWriteTextEngine::default();
+        let style = ResolvedTextStyle {
+            font_size: Points(15.0),
+            ..Default::default()
+        };
+        let press_and_menu = |press: bool, menu: bool| {
+            let mut events = EventMask::default();
+            if press {
+                events.set(EventKind::PressDown, true);
+                events.set(EventKind::PressUp, true);
+                events.set(EventKind::Press, true);
+            }
+            if menu {
+                events.set(EventKind::ContextMenu, true);
+            }
+            events
+        };
+
+        // Create body text (id 2), inline badge (id 3), heading (id 4), labelled text (id 5).
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for (id, kind, parent) in [
+                (2, ViewKind::Text, ROOT_ID),
+                (3, ViewKind::View, 2),
+                (4, ViewKind::Text, ROOT_ID),
+                (5, ViewKind::Text, ROOT_ID),
+            ] {
+                m.apply(&surface, &MountItem::Create { id, kind });
+                m.apply(
+                    &surface,
+                    &MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                );
+            }
+            m.apply(
+                &surface,
+                &MountItem::ViewProps {
+                    id: 3,
+                    props: Box::new(ViewProps {
+                        accessibility: Accessibility {
+                            role: Role::Link,
+                            label: Some("Source 1".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                },
+            );
+            m.apply(
+                &surface,
+                &MountItem::ViewProps {
+                    id: 4,
+                    props: Box::new(ViewProps {
+                        accessibility: Accessibility {
+                            role: Role::Header,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                },
+            );
+            m.apply(
+                &surface,
+                &MountItem::ViewProps {
+                    id: 5,
+                    props: Box::new(ViewProps {
+                        accessibility: Accessibility {
+                            label: Some("Summary".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                },
+            );
+        }
+
+        // Body text interleaves plain text, inline badge, and two links on one line.
+        let mut body_attr = AttributedText::default();
+        body_attr.push("Read ", style);
+        let badge_at = body_attr.len_utf16();
+        body_attr.push_attachment(Size::new(Points(18.0), Points(18.0)), style);
+        body_attr.push(" the ", style);
+        let link1_start = body_attr.len_utf16();
+        body_attr.push("flight report", style);
+        let link1_end = body_attr.len_utf16();
+        body_attr.push(" or ", style);
+        let link2_start = body_attr.len_utf16();
+        body_attr.push("landing timeline", style);
+        let link2_end = body_attr.len_utf16();
+        body_attr.push(" now", style);
+        body_attr.links.push(TextLink {
+            start: link1_start,
+            end: link1_end,
+            node: 101,
+            events: press_and_menu(true, true),
+            focus_stop: true,
+        });
+        body_attr.links.push(TextLink {
+            start: link2_start,
+            end: link2_end,
+            node: 102,
+            events: press_and_menu(true, false),
+            focus_stop: true,
+        });
+        let body_prepared = engine.prepare(&body_attr);
+        let body_layout = engine.layout(&body_prepared, Size::new(Points(600.0), Points(120.0)));
+        let badge_pt = engine
+            .attachments(&body_layout)
+            .first()
+            .copied()
+            .flatten()
+            .expect("inline badge placement");
+        let body = surface.view(2).unwrap();
+        body.state_mut().frame = crate::geom::rect(10.0, 20.0, 600.0, 40.0);
+        crate::text::set(
+            &body,
+            &Arc::new(body_attr),
+            &body_layout,
+            crate::geom::rect(0.0, 0.0, 600.0, 40.0),
+        );
+        let badge = surface.view(3).unwrap();
+        badge.state_mut().frame = crate::geom::rect(badge_pt.x.0, badge_pt.y.0, 18.0, 18.0);
+        assert!(badge_at > 0);
+
+        // Heading with an inline link.
+        let mut head_attr = AttributedText::default();
+        head_attr.push("Heading ", style);
+        let head_link_start = head_attr.len_utf16();
+        head_attr.push("Guide", style);
+        let head_link_end = head_attr.len_utf16();
+        head_attr.links.push(TextLink {
+            start: head_link_start,
+            end: head_link_end,
+            node: 201,
+            events: press_and_menu(true, false),
+            focus_stop: true,
+        });
+        let head_prepared = engine.prepare(&head_attr);
+        let head_layout = engine.layout(&head_prepared, Size::new(Points(400.0), Points(60.0)));
+        let heading = surface.view(4).unwrap();
+        heading.state_mut().frame = crate::geom::rect(10.0, 80.0, 400.0, 30.0);
+        crate::text::set(
+            &heading,
+            &Arc::new(head_attr),
+            &head_layout,
+            crate::geom::rect(0.0, 0.0, 400.0, 30.0),
+        );
+
+        // App-labelled text with an inline link.
+        let mut label_attr = AttributedText::default();
+        label_attr.push("Shown ", style);
+        let label_link_start = label_attr.len_utf16();
+        label_attr.push("Docs", style);
+        let label_link_end = label_attr.len_utf16();
+        label_attr.links.push(TextLink {
+            start: label_link_start,
+            end: label_link_end,
+            node: 301,
+            events: press_and_menu(true, false),
+            focus_stop: true,
+        });
+        let label_prepared = engine.prepare(&label_attr);
+        let label_layout = engine.layout(&label_prepared, Size::new(Points(400.0), Points(60.0)));
+        let labelled = surface.view(5).unwrap();
+        labelled.state_mut().frame = crate::geom::rect(10.0, 120.0, 400.0, 30.0);
+        crate::text::set(
+            &labelled,
+            &Arc::new(label_attr),
+            &label_layout,
+            crate::geom::rect(0.0, 0.0, 400.0, 30.0),
+        );
+
+        let root_frag: IRawElementProviderFragment = Root {
+            key: surface.key(),
+            window: ROOT_ID,
+        }
+        .into();
+        let root: IRawElementProviderFragmentRoot = root_frag.cast().unwrap();
+        let body_frag = element(surface.key(), &body);
+        assert_eq!(
+            read_prop(&body_frag, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_GroupControlTypeId.0)
+        );
+        assert_eq!(read_prop(&body_frag, UIA_NamePropertyId), VarVal::Empty);
+
+        // Walk forward and backward: "Read ", badge, " the ", "flight report", " or ",
+        // "landing timeline", " now".
+        let kids = walk_children(&body_frag);
+        let got: Vec<(VarVal, VarVal)> = kids
+            .iter()
+            .map(|c| {
+                (
+                    read_prop(c, UIA_ControlTypePropertyId),
+                    read_prop(c, UIA_NamePropertyId),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    VarVal::I32(UIA_TextControlTypeId.0),
+                    VarVal::Str("Read ".to_owned())
+                ),
+                (
+                    VarVal::I32(UIA_HyperlinkControlTypeId.0),
+                    VarVal::Str("Source 1".to_owned())
+                ),
+                (
+                    VarVal::I32(UIA_TextControlTypeId.0),
+                    VarVal::Str(" the ".to_owned())
+                ),
+                (
+                    VarVal::I32(UIA_HyperlinkControlTypeId.0),
+                    VarVal::Str("flight report".to_owned())
+                ),
+                (
+                    VarVal::I32(UIA_TextControlTypeId.0),
+                    VarVal::Str(" or ".to_owned())
+                ),
+                (
+                    VarVal::I32(UIA_HyperlinkControlTypeId.0),
+                    VarVal::Str("landing timeline".to_owned())
+                ),
+                (
+                    VarVal::I32(UIA_TextControlTypeId.0),
+                    VarVal::Str(" now".to_owned())
+                ),
+            ]
+        );
+
+        let rids: Vec<Vec<i32>> = kids.iter().map(read_runtime_id).collect();
+        assert_eq!(rids[1].len(), 2, "inline badge keeps Element runtime id");
+        for i in [0, 2, 3, 4, 5, 6] {
+            assert_eq!(rids[i].len(), 6, "span {i} has 6-part runtime id");
+            assert_ne!(rids[i], rids[1]);
+        }
+
+        // Reverse navigation and Parent round-trip match forward order.
+        // SAFETY: COM calls on live test-thread providers.
+        unsafe {
+            let mut rev = Vec::new();
+            let mut cur = body_frag.Navigate(NavigateDirection_LastChild).ok();
+            while let Some(child) = cur {
+                let parent = child.Navigate(NavigateDirection_Parent).unwrap();
+                assert_eq!(read_runtime_id(&parent), read_runtime_id(&body_frag));
+                rev.push(read_runtime_id(&child));
+                cur = child.Navigate(NavigateDirection_PreviousSibling).ok();
+            }
+            rev.reverse();
+            assert_eq!(rev, rids);
+        }
+
+        // Plain stretch has no Invoke pattern; links do.
+        let plain_simple: IRawElementProviderSimple = kids[0].cast().unwrap();
+        let link1_simple: IRawElementProviderSimple = kids[3].cast().unwrap();
+        let link1_simple2: IRawElementProviderSimple2 = kids[3].cast().unwrap();
+        // SAFETY: pattern queries on live test-thread providers.
+        unsafe {
+            assert!(
+                plain_simple
+                    .GetPatternProvider(UIA_InvokePatternId)
+                    .is_err()
+            );
+            let invoke: IInvokeProvider = link1_simple
+                .GetPatternProvider(UIA_InvokePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+
+            surface.record_events();
+            invoke.Invoke().unwrap();
+            let events = surface.take_events();
+            let pressed: Vec<_> = events.iter().map(|(id, kind, _)| (*id, *kind)).collect();
+            assert_eq!(
+                pressed,
+                vec![
+                    (101, EventKind::PressDown),
+                    (101, EventKind::PressUp),
+                    (101, EventKind::Press),
+                ]
+            );
+
+            surface.record_events();
+            link1_simple2.ShowContextMenu().unwrap();
+            let menu_events = surface.take_events();
+            assert_eq!(menu_events.len(), 1);
+            assert_eq!(menu_events[0].0, 101);
+            assert_eq!(menu_events[0].1, EventKind::ContextMenu);
+            assert!(matches!(menu_events[0].2, EventPayload::ContextMenu(_)));
+        }
+
+        // Distinct non-overlapping screen bounding rects & ElementProviderFromPoint hit tests.
+        // SAFETY: COM geometry and hit-test calls on live providers.
+        unsafe {
+            let r1 = kids[3].BoundingRectangle().unwrap();
+            let r2 = kids[5].BoundingRectangle().unwrap();
+            let rb = kids[1].BoundingRectangle().unwrap();
+            assert!(r1.width > 0.0 && r1.height > 0.0);
+            assert!(r2.width > 0.0 && r2.height > 0.0);
+            assert!(
+                r1.left + r1.width <= r2.left + 1.0,
+                "links must not overlap: {r1:?} vs {r2:?}"
+            );
+
+            let hit1 = root
+                .ElementProviderFromPoint(r1.left + r1.width * 0.5, r1.top + r1.height * 0.5)
+                .unwrap();
+            assert_eq!(read_runtime_id(&hit1), rids[3]);
+
+            let hit_badge = root
+                .ElementProviderFromPoint(rb.left + rb.width * 0.5, rb.top + rb.height * 0.5)
+                .unwrap();
+            assert_eq!(read_runtime_id(&hit_badge), rids[1]);
+
+            // Heading keeps its name and exposes only the link child.
+            let head_frag = element(surface.key(), &heading);
+            assert_eq!(
+                read_prop(&head_frag, UIA_NamePropertyId),
+                VarVal::Str("Heading Guide".to_owned())
+            );
+            let head_kids = walk_children(&head_frag);
+            assert_eq!(head_kids.len(), 1);
+            assert_eq!(
+                read_prop(&head_kids[0], UIA_NamePropertyId),
+                VarVal::Str("Guide".to_owned())
+            );
+            let hr = head_frag.BoundingRectangle().unwrap();
+            let hlr = head_kids[0].BoundingRectangle().unwrap();
+            let hit_head_text = root
+                .ElementProviderFromPoint(hr.left + 6.0, hlr.top + hlr.height * 0.5)
+                .unwrap();
+            assert_eq!(read_runtime_id(&hit_head_text), read_runtime_id(&head_frag));
+            let hit_head_link = root
+                .ElementProviderFromPoint(hlr.left + hlr.width * 0.5, hlr.top + hlr.height * 0.5)
+                .unwrap();
+            assert_eq!(
+                read_runtime_id(&hit_head_link),
+                read_runtime_id(&head_kids[0])
+            );
+
+            // Labelled text keeps its label and exposes only the link child.
+            let label_frag = element(surface.key(), &labelled);
+            assert_eq!(
+                read_prop(&label_frag, UIA_NamePropertyId),
+                VarVal::Str("Summary".to_owned())
+            );
+            let label_kids = walk_children(&label_frag);
+            assert_eq!(label_kids.len(), 1);
+            assert_eq!(
+                read_prop(&label_kids[0], UIA_NamePropertyId),
+                VarVal::Str("Docs".to_owned())
+            );
+
+            // Focus round-trips through Root::GetFocus.
+            kids[3].SetFocus().unwrap();
+            let focused = root.GetFocus().expect("link focused");
+            assert_eq!(read_runtime_id(&focused), rids[3]);
+            // A focused link has no active descendant to report.
+            assert!(super::super::collect_active_descendant_focus_changes(&surface).is_empty());
+            let focused = root.GetFocus().expect("link still focused");
+            assert_eq!(read_runtime_id(&focused), rids[3]);
+
+            // Disabled text reports disabled and rejects Invoke.
+            body.state_mut().props.accessibility.state.disabled = true;
+            assert_eq!(
+                read_prop(&kids[3], UIA_IsEnabledPropertyId),
+                VarVal::Bool(false)
+            );
+            let invoke: IInvokeProvider = link1_simple
+                .GetPatternProvider(UIA_InvokePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(
+                invoke.Invoke().unwrap_err().code(),
+                HRESULT(UIA_E_ELEMENTNOTENABLED as i32)
+            );
+            body.state_mut().props.accessibility.state.disabled = false;
+
+            // Clipping the text view offscreen marks the span IsOffscreen.
+            body.state_mut().frame = crate::geom::rect(10.0, 900.0, 600.0, 40.0);
+            assert_eq!(
+                read_prop(&kids[3], UIA_IsOffscreenPropertyId),
+                VarVal::Bool(true)
+            );
+            body.state_mut().frame = crate::geom::rect(10.0, 20.0, 600.0, 40.0);
+
+            // An open drawn dialog makes the link provider unavailable and blocks Invoke.
+            let dialog = nsh_core::AlertDialogRequest {
+                id: 99,
+                title: Some("Modal".into()),
+                message: None,
+                buttons: vec![nsh_core::DialogButton {
+                    text: "OK".into(),
+                    style: nsh_core::DialogButtonStyle::Default,
+                }],
+                cancelable: false,
+                sheet: false,
+                input: None,
+            };
+            crate::system::show_dialog(&surface, ROOT_ID, &dialog);
+            let modal_prop = link1_simple
+                .GetPropertyValue(UIA_NamePropertyId)
+                .unwrap_err();
+            assert_eq!(modal_prop.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+            let modal_invoke = invoke.Invoke().unwrap_err();
+            assert_eq!(
+                modal_invoke.code(),
+                HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+            );
+            crate::system::clear(&surface);
+            assert_eq!(
+                read_prop(&kids[3], UIA_NamePropertyId),
+                VarVal::Str("flight report".to_owned())
+            );
+
+            // Removing the link invalidates the cached TextSpan provider.
+            let mut plain_attr = AttributedText::default();
+            plain_attr.push("Read now", style);
+            let plain_prepared = engine.prepare(&plain_attr);
+            let plain_layout =
+                engine.layout(&plain_prepared, Size::new(Points(600.0), Points(120.0)));
+            crate::text::set(
+                &body,
+                &Arc::new(plain_attr),
+                &plain_layout,
+                crate::geom::rect(0.0, 0.0, 600.0, 40.0),
+            );
+            let stale = link1_simple
+                .GetPropertyValue(UIA_NamePropertyId)
+                .unwrap_err();
+            assert_eq!(stale.code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+        }
+
+        crate::access::clear_focus(&surface, ROOT_ID);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    /// The accessibility focus is where it was put last: a client's
+    /// `SetFocus` on what the keyboard cannot reach wins over the control that
+    /// keeps the keyboard, until the keyboard focus moves or is asked for
+    /// again.
+    #[test]
+    fn set_focus_reports_what_the_keyboard_cannot_reach_and_refuses_disabled_or_covered() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            Accessibility, AccessibilityRole as Role, AttributedText, EventKind, EventMask,
+            ModalAnimation, ModalConfig, MountItem, ResolvedTextStyle, TextEngine as _, TextLink,
+            ViewProps,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_F9};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for (id, parent, kind, role, focusable) in [
+                (10, ROOT_ID, ViewKind::Input, Role::None, None),
+                (11, ROOT_ID, ViewKind::View, Role::Button, Some(true)),
+                (12, ROOT_ID, ViewKind::View, Role::Header, None),
+                (13, ROOT_ID, ViewKind::Text, Role::None, None),
+                (14, 11, ViewKind::View, Role::Button, None),
+            ] {
+                let props = ViewProps {
+                    focusable,
+                    accessibility: Accessibility {
+                        role,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                for item in [
+                    MountItem::Create { id, kind },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props),
+                    },
+                ] {
+                    m.apply(&surface, &item);
+                }
+            }
+        }
+        let [input, button, heading, text] = [10, 11, 12, 13].map(|id| surface.view(id).unwrap());
+        for (i, view) in [&input, &button, &heading, &text].into_iter().enumerate() {
+            view.state_mut().frame = crate::geom::rect(0.0, 40.0 * i as f32, 300.0, 32.0);
+        }
+        crate::text_input::create(&surface, &input);
+        crate::text_input::config(&surface, &input, &nsh_core::InputConfig::default());
+
+        let mut events = EventMask::default();
+        events.set(EventKind::Press, true);
+        let mut content = AttributedText::default();
+        content.push("See ", ResolvedTextStyle::default());
+        let start = content.len_utf16();
+        content.push("the guide", ResolvedTextStyle::default());
+        content.links.push(TextLink {
+            start,
+            end: content.len_utf16(),
+            node: 101,
+            events,
+            focus_stop: true,
+        });
+        let engine = crate::text::DWriteTextEngine::default();
+        let layout = engine.layout(
+            &engine.prepare(&content),
+            nsh_core::Size::new(nsh_core::Points(300.0), nsh_core::Points(32.0)),
+        );
+        crate::text::set(
+            &text,
+            &Arc::new(content),
+            &layout,
+            crate::geom::rect(0.0, 0.0, 300.0, 32.0),
+        );
+
+        let root: IRawElementProviderFragmentRoot = Root {
+            key: surface.key(),
+            window: ROOT_ID,
+        }
+        .into();
+        let link = walk_children(&element(surface.key(), &text))
+            .into_iter()
+            .find(|c| {
+                read_prop(c, UIA_ControlTypePropertyId) == VarVal::I32(UIA_HyperlinkControlTypeId.0)
+            })
+            .expect("the link");
+        let [input_at, button_at, heading_at] =
+            [&input, &button, &heading].map(|v| element(surface.key(), v));
+        // SAFETY: COM calls on live providers of this thread.
+        let focused = || unsafe { root.GetFocus() }.ok().map(|f| read_runtime_id(&f));
+        let is = |at: &IRawElementProviderFragment| Some(read_runtime_id(at));
+        // SAFETY: as above.
+        let set_focus = |at: &IRawElementProviderFragment| unsafe { at.SetFocus() };
+        let changes = || {
+            super::super::collect_active_descendant_focus_changes(&surface)
+                .iter()
+                .map(NshView::id)
+                .collect::<Vec<_>>()
+        };
+
+        let press = |vk: u16| {
+            crate::input::key(
+                &surface,
+                crate::input::KeyEvent {
+                    vk,
+                    down: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                    scan: 0,
+                    extended: false,
+                    sys: false,
+                    translated: false,
+                    time: None,
+                },
+            )
+        };
+
+        for (stop, stop_at) in [(&input, &input_at), (&button, &button_at)] {
+            for target in [&link, &heading_at] {
+                set_focus(stop_at).unwrap();
+                assert_eq!(focused(), is(stop_at));
+
+                // 1-3. The focus event and `GetFocus` name the same element,
+                // and the next commit keeps it. The keyboard stays put.
+                set_focus(target).unwrap();
+                assert_eq!(focused(), is(target));
+                assert_eq!(changes(), Vec::<NodeId>::new());
+                assert_eq!(focused(), is(target));
+                assert_eq!(
+                    super::super::keyboard_focus_owner_in(&surface, ROOT_ID).as_ref(),
+                    Some(stop)
+                );
+                assert_eq!(
+                    read_prop(stop_at, UIA_HasKeyboardFocusPropertyId),
+                    VarVal::Bool(true)
+                );
+
+                // A press or `focus()` on the control that has the keyboard
+                // brings the accessibility focus back to it.
+                if stop.kind() == ViewKind::Input {
+                    crate::text_input::focus(stop);
+                } else {
+                    assert!(crate::keyboard::focus_control(&surface, stop));
+                }
+                assert_eq!(focused(), is(stop_at));
+            }
+        }
+
+        // The keyboard focus moving, as Tab moves it, takes it too.
+        for (target, next, next_at) in [
+            (&link, &input, &input_at),
+            (&heading_at, &button, &button_at),
+        ] {
+            set_focus(target).unwrap();
+            assert_eq!(focused(), is(target));
+            if next.kind() == ViewKind::Input {
+                crate::text_input::focus(next);
+            } else {
+                assert!(crate::keyboard::focus_control(&surface, next));
+            }
+            assert_eq!(focused(), is(next_at));
+        }
+
+        // What the control names as active does not take a client's focus: a
+        // list names another node, or none, as it scrolls too.
+        crate::text_input::focus(&input);
+        // Without a client on the machine, a focus change is not on record yet.
+        let settle = || {
+            if !super::super::clients_listening() {
+                changes();
+            }
+        };
+        for (target, option) in [(&link, &heading), (&heading_at, &text), (&link, &heading)] {
+            set_focus(target).unwrap();
+            settle();
+            for named in [None, Some(option.id()), None, Some(option.id())] {
+                input.state_mut().props.accessibility.active_descendant = named;
+                assert_eq!(changes(), Vec::<NodeId>::new());
+                assert_eq!(focused(), is(target));
+            }
+
+            // A key the control gets does, whichever node is named by then;
+            // holding a modifier does not (it silences a screen reader).
+            press(VK_CONTROL.0);
+            assert_eq!(focused(), is(target));
+            press(VK_F9.0);
+            assert_eq!(focused(), is(&element(surface.key(), option)));
+            settle();
+            assert_eq!(changes(), Vec::<NodeId>::new());
+
+            // From then on clients hear of the option the arrow keys reach.
+            input.state_mut().props.accessibility.active_descendant = Some(button.id());
+            assert_eq!(changes(), vec![button.id()]);
+            assert_eq!(focused(), is(&button_at));
+        }
+        input.state_mut().props.accessibility.active_descendant = None;
+        assert!(crate::keyboard::focus_control(&surface, &button));
+
+        // The app's focus wins outside the control with the keyboard, until a
+        // key; a row it marks inside leaves the focus on the control.
+        use crate::access::{FocusedBy, focus};
+        let row = surface.view(14).unwrap();
+        focus(&surface, &heading, FocusedBy::App);
+        assert_eq!(focused(), is(&heading_at));
+        press(VK_F9.0);
+        assert_eq!(focused(), is(&button_at));
+        focus(&surface, &row, FocusedBy::App);
+        assert_eq!(focused(), is(&button_at));
+        press(VK_F9.0);
+        assert_eq!(focused(), is(&button_at));
+        for target in [&link, &heading_at, &element(surface.key(), &row)] {
+            set_focus(target).unwrap();
+            assert_eq!(focused(), is(target));
+            press(VK_F9.0);
+            assert_eq!(focused(), is(&button_at));
+        }
+
+        // 4. A disabled element refuses the focus.
+        for (view, at) in [(&text, &link), (&heading, &heading_at), (&input, &input_at)] {
+            view.state_mut().props.accessibility.state.disabled = true;
+            assert_eq!(
+                set_focus(at).unwrap_err().code(),
+                HRESULT(UIA_E_ELEMENTNOTENABLED as i32)
+            );
+            assert_eq!(focused(), is(&button_at));
+            view.state_mut().props.accessibility.state.disabled = false;
+        }
+
+        // 4. So does one a modal covers, and one that had the focus as the
+        // modal opened gives it up.
+        set_focus(&link).unwrap();
+        let modal = NshView::new(20, ViewKind::Modal);
+        modal.state_mut().frame = crate::geom::rect(0.0, 0.0, 300.0, 200.0);
+        crate::navigation::modal_config(
+            &surface,
+            &modal,
+            &ModalConfig {
+                animation: ModalAnimation::None,
+                ..Default::default()
+            },
+        );
+        crate::navigation::present(&surface, &modal);
+        assert_ne!(focused(), is(&link));
+        for at in [&link, &heading_at, &input_at, &button_at] {
+            assert_eq!(
+                set_focus(at).unwrap_err().code(),
+                HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+            );
+            assert_ne!(focused(), is(at));
+        }
+        let covered: IInvokeProvider = button_at.cast().unwrap();
+        // SAFETY: a COM call on a live provider of this thread.
+        assert_eq!(
+            unsafe { covered.Invoke() }.unwrap_err().code(),
+            HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+        );
+        crate::navigation::dismiss(&surface, &modal);
+        set_focus(&link).unwrap();
+        assert_eq!(focused(), is(&link));
+
+        crate::access::clear_focus(&surface, ROOT_ID);
+        crate::text_input::destroyed(&surface);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
@@ -5168,6 +6262,109 @@ mod tests {
 
         crate::access::clear_focus(surface, ROOT_ID);
         crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    /// A client hears of the row the app marks in the tree with the keyboard,
+    /// and of nothing after it: the end of that batch, or a later one, does not
+    /// announce the whole tree over the row.
+    #[test]
+    fn a_row_the_app_marks_is_the_last_focus_a_client_hears_of() {
+        use nsh_core::{Accessibility, AccessibilityRole as Role, MountItem, ViewProps};
+
+        use crate::access::{FocusedBy, focus};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for (id, parent, role, focusable) in [
+                (10, ROOT_ID, Role::Tree, Some(true)),
+                (11, 10, Role::TreeItem, Some(false)),
+                (12, 10, Role::TreeItem, Some(false)),
+                (13, ROOT_ID, Role::Header, None),
+            ] {
+                let props = ViewProps {
+                    focusable,
+                    accessibility: Accessibility {
+                        role,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                for item in [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props),
+                    },
+                ] {
+                    m.apply(&surface, &item);
+                }
+            }
+        }
+        let [tree, row, other, heading] = [10, 11, 12, 13].map(|id| surface.view(id).unwrap());
+        for (i, view) in [&tree, &row, &other, &heading].into_iter().enumerate() {
+            view.state_mut().frame = crate::geom::rect(0.0, 40.0 * i as f32, 300.0, 32.0);
+        }
+        // Ends a batch, then takes the focus event the message loop would raise.
+        let heard = || {
+            for view in super::super::collect_active_descendant_focus_changes(&surface) {
+                super::focus_changed(&surface, &view);
+            }
+            match FOCUS_EVENT.take() {
+                Some(FocusTarget::Element(_, id)) => Some(id),
+                _ => None,
+            }
+        };
+        let name = |id| tree.state_mut().props.accessibility.active_descendant = id;
+
+        super::super::LISTENING.set(true);
+        assert!(crate::keyboard::focus_control(&surface, &tree));
+        assert_eq!(heard(), Some(tree.id()));
+        for marked in [&row, &other, &row] {
+            focus(&surface, marked, FocusedBy::App);
+            assert_eq!(heard(), Some(marked.id()));
+            assert_eq!(heard(), None);
+        }
+
+        // The tree's active descendant is still followed, before and after a
+        // mark.
+        name(Some(other.id()));
+        assert_eq!(heard(), Some(other.id()));
+        focus(&surface, &row, FocusedBy::App);
+        assert_eq!(heard(), Some(row.id()));
+        assert_eq!(heard(), None);
+        name(Some(row.id()));
+        assert_eq!(heard(), Some(row.id()));
+        name(None);
+        assert_eq!(heard(), Some(tree.id()));
+
+        // An element outside the tree, and what a client focuses, are the focus
+        // themselves.
+        for (view, by) in [
+            (&heading, FocusedBy::App),
+            (&heading, FocusedBy::Client),
+            (&row, FocusedBy::Client),
+        ] {
+            focus(&surface, view, by);
+            assert_eq!(heard(), Some(view.id()));
+            assert_eq!(heard(), None);
+            assert!(crate::keyboard::focus_control(&surface, &tree));
+            assert_eq!(heard(), Some(tree.id()));
+        }
+
+        super::super::LISTENING.set(false);
+        crate::access::clear_focus(&surface, ROOT_ID);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }

@@ -10,7 +10,7 @@ import { LucideIcon, type LucideIconName } from "./RichEditorUi";
 // `ToggleGroup`s included; screen readers hear a toolbar, its groups by
 // name. What each control does and how it all looks are the gallery's:
 // the toggles' shared look (`toggleLook`: ghost tools that take the on fill
-// when pressed, a press that sinks), a thumb that springs to the tool
+// when pressed, a press that lightens), a thumb that springs to the tool
 // chosen; none of the motion with reduced motion.
 
 const pointer = platform.idiom === "desktop";
@@ -570,7 +570,7 @@ export function ToolbarDemo() {
               // The volume's fill (`sliderFill`, `finish.fill`), so the bar's play button, progress and volume are one green.
               style={{ width: terminal ? undefined : big, height: terminal ? undefined : big, borderRadius: big / 2, alignItems: "center", justifyContent: "center", backgroundColor: colors.light, ...(terminal ? {} : { backgroundImage: finish.fill.backgroundImage, borderWidth: 1, borderColor: finish.fill.borderColor }), ...transition() }}
               hoverStyle={{ opacity: 0.9 }}
-              activeStyle={{ transform: [{ scale: 0.9 }] }}
+              activeStyle={{ opacity: 0.7 }}
               focusVisibleStyle={focusRing(2)}
             >
               <View style={{ transform: [{ scale: pop }] }}>

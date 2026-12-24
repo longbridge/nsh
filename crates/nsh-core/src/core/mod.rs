@@ -1838,6 +1838,11 @@ enum LeafContext<P> {
 }
 
 impl<P> LeafContext<P> {
+    /// Whether it measures an image, or a drawing sized as one.
+    fn is_image(&self) -> bool {
+        matches!(self, LeafContext::Image(_))
+    }
+
     /// A context measuring as this one does, for a copy of its node
     /// ([`TextContext::copy_for_layout`]).
     fn copy_for_layout(&self) -> Self {
@@ -2258,7 +2263,8 @@ pub struct Core<M: TextEngine> {
     detached_shader_refusals: Vec<(NodeId, u64)>,
     /// Web views whose URL `webview.hosts` does not grant, set while the
     /// app may add an origin at run time (`webview.runtimeOrigin`): their
-    /// `allowOrigin` may come later in the same render, so they are
+    /// `allowOrigin` may come later in the same render, as may the
+    /// `url_scheme` that serves a URL of the app's own scheme, so they are
     /// checked when their props go out ([`Self::settle_web_urls`]).
     web_unchecked: rustc_hash::FxHashSet<(Key, NodeId)>,
     /// Shader transitions this commit starts ([`MountItem::ShaderTransition`]),
@@ -2613,6 +2619,9 @@ pub struct Core<M: TextEngine> {
     /// The launch defaults were given to the first window that opened this
     /// run: a later window after every window closed is not the first.
     launch_defaults_applied: bool,
+    /// The open window that has the launch defaults: one replacing it under
+    /// the same id within a commit gets them too. `None` once it closed.
+    launch_window: Option<NodeId>,
     /// Content size override for the first `WindowKind::Normal` app window
     /// opened this run ([`Core::__set_first_window_size`]): set by
     /// `nsh test --target` when `open(entry, { width, height })` gave both

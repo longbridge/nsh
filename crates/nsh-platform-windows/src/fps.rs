@@ -300,7 +300,7 @@ fn count(n: u64) -> String {
 }
 
 /// The text formats the panel draws with, made once per thread.
-struct Fonts {
+pub(crate) struct Fonts {
     rate: IDWriteTextFormat,
     unit: IDWriteTextFormat,
     label: IDWriteTextFormat,
@@ -328,20 +328,41 @@ fn format(family: &str, size: f32, weight: DWRITE_FONT_WEIGHT) -> Option<IDWrite
     }
 }
 
-fn fonts() -> Option<Rc<Fonts>> {
-    thread_local! {
-        static FONTS: Option<Rc<Fonts>> = (|| {
-            Some(Rc::new(Fonts {
-                rate: format("Segoe UI", 22.0, DWRITE_FONT_WEIGHT_BOLD)?,
-                unit: format("Segoe UI", 11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-                label: format("Segoe UI", 9.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-                value: format("Consolas", 9.5, DWRITE_FONT_WEIGHT_NORMAL)?,
-                pill: format("Segoe UI", 13.0, DWRITE_FONT_WEIGHT_BOLD)?,
-                pill_unit: format("Segoe UI", 9.0, DWRITE_FONT_WEIGHT_NORMAL)?,
-            }))
-        })();
+#[cfg(test)]
+impl Fonts {
+    pub(crate) fn label(&self) -> IDWriteTextFormat {
+        self.label.clone()
     }
-    FONTS.with(Clone::clone)
+}
+
+thread_local! {
+    /// [`fonts`], kept from their first use.
+    static FONTS: RefCell<Option<Option<Rc<Fonts>>>> = const { RefCell::new(None) };
+}
+
+/// Drops this UI thread's fonts of the overlay.
+pub(crate) fn clear_thread_cache() {
+    let _ = FONTS.try_with(|fonts| fonts.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn is_cached() -> bool {
+    FONTS.with_borrow(Option::is_some)
+}
+
+pub(crate) fn fonts() -> Option<Rc<Fonts>> {
+    FONTS.with_borrow_mut(|fonts| fonts.get_or_insert_with(make_fonts).clone())
+}
+
+fn make_fonts() -> Option<Rc<Fonts>> {
+    Some(Rc::new(Fonts {
+        rate: format("Segoe UI", 22.0, DWRITE_FONT_WEIGHT_BOLD)?,
+        unit: format("Segoe UI", 11.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+        label: format("Segoe UI", 9.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+        value: format("Consolas", 9.5, DWRITE_FONT_WEIGHT_NORMAL)?,
+        pill: format("Segoe UI", 13.0, DWRITE_FONT_WEIGHT_BOLD)?,
+        pill_unit: format("Segoe UI", 9.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+    }))
 }
 
 /// The advance and baseline (from the top) of `s` in `format`.

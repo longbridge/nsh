@@ -1453,6 +1453,59 @@ fn menu_area(view: &NshView) -> Option<NshView> {
     None
 }
 
+pub(crate) fn show_context_menu_span(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    node: Option<NodeId>,
+    range: std::ops::Range<u32>,
+) -> bool {
+    if let Some(link_node) = node {
+        let rtl = surface.mounter.try_borrow().is_ok_and(|m| m.rtl);
+        let anchor = {
+            let s = view.state();
+            let listens = s.text.as_ref().is_some_and(|t| {
+                t.text
+                    .links
+                    .iter()
+                    .any(|l| l.node == link_node && l.events.contains(EventKind::ContextMenu))
+            });
+            listens.then(|| {
+                crate::text::range_bounds(&s, range.start, range.end).map_or_else(
+                    || nsh_core::input::context_menu_anchor(s.frame.size, rtl),
+                    |b| {
+                        let x = if rtl {
+                            b.origin.x + b.size.width
+                        } else {
+                            b.origin.x
+                        };
+                        point(x, b.origin.y + b.size.height)
+                    },
+                )
+            })
+        };
+        if let Some(position) = anchor {
+            surface.chrome.context_area.replace(menu_area(view));
+            let (page_x, page_y) = view
+                .to_root()
+                .and_then(|m| m.map(position.x.0, position.y.0))
+                .unwrap_or((position.x.0, position.y.0));
+            let event = nsh_core::ContextMenuEvent::new(
+                position,
+                point(Points(page_x), Points(page_y)),
+                Default::default(),
+                None,
+            );
+            surface.event(
+                link_node,
+                EventKind::ContextMenu,
+                EventPayload::ContextMenu(event),
+            );
+            return true;
+        }
+    }
+    show_context_menu(surface, view)
+}
+
 /// A context menu asked for on `view` without a pointer (UI Automation's
 /// `ShowContextMenu`): the view, or the nearest around it that listens to
 /// `onContextMenu`, hears it with no pointer at its bottom-start corner
@@ -2103,6 +2156,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
         surface.chrome.context_area.take();
         // Only the `WM_CONTEXTMENU` of this key is NSH's to answer.
         input.context_key.set(false);
+        crate::access::key_pressed(surface);
     }
     // The window's shortcuts (full screen, the dev host's reload) work
     // wherever the focus is, except on a view that captures the key (a

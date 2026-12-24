@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use super::{
-    Accessible, AnyElement, Interactive, IntoReactive,
-    builder::{ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
+    Accessible, AnyElement, Interactive, IntoReactive, Reactive,
+    builder::{BoundAttrs, ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
     events::{
         self, CaretEvent, Composition, HintReason, NativeEvent, OverlayPosition, Selection,
         ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
@@ -760,8 +760,12 @@ pub fn native(name: &str) -> NativeView {
 impl Input {
     /// The text, when the component controls it (update it from
     /// [`Self::on_change`]).
-    pub fn value(self, text: impl IntoReactive<String>) -> Self {
-        self.bind_prop(text, |text: String| Prop::Value(text))
+    pub fn value(mut self, text: impl IntoReactive<String>) -> Self {
+        match text.into_reactive() {
+            Reactive::Static(text) => set_in(&mut self.0.attrs.props, Prop::Value(text)),
+            Reactive::Bound(text) => self.0.bound_attrs.push(BoundAttrs::Value(text)),
+        }
+        self
     }
 
     /// The first text, when the input keeps its own.
@@ -1904,7 +1908,9 @@ impl WebView {
     /// ([`WebResourceRequest::respond`](crate::web_resource::WebResourceRequest::respond)),
     /// now or later and from any thread, and the web engine loads them as
     /// it loads any subresource, with no `data:` URL or script in between
-    /// (iOS and macOS, Linux, Windows). The platform calls `handler` on its main
+    /// (iOS and macOS, Linux, Windows). A page of the scheme that the app
+    /// itself shows (`web_view("app-assets://app/")`, or as a base URL)
+    /// needs no `webview.hosts` entry. The platform calls `handler` on its main
     /// thread, so it returns at once and leaves slow work to a thread of
     /// its own. Several schemes are several calls; one called again
     /// replaces its handler. `scheme` is a letter followed by letters,

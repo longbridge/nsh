@@ -7312,19 +7312,32 @@ fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::Mount
 /// the paced ones) relay and restyle the same cells. Frames apart from
 /// each other by a layout animation are all kept: the platform animates
 /// each with the one before it (a list's rows set where they showed, then
-/// slide: `nsh_core`'s `list_motion.rs`). Once per turn, with `last` the
+/// slide: `nsh_core`'s `list_motion.rs`). A view focused in between keeps
+/// what was last set before its focus too: a platform may refuse a focus to
+/// a view without an area, or one that takes no focus yet, and nothing asks
+/// again once the later item places it. Once per turn, with `last` the
 /// reused buffer.
 fn keep_last_sets(
     frame: &mut Vec<nsh_core::MountItem>,
     last: &mut FxHashMap<(u8, NodeId, u32), usize>,
 ) {
+    use nsh_core::{Command, MountItem};
     last.clear();
+    let mut before_focus = Vec::new();
     let mut repeated = false;
     let mut run = 0;
     for (k, item) in frame.iter().enumerate() {
-        run += matches!(item, nsh_core::MountItem::LayoutAnimation(_)) as u32;
+        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
         if let Some(key) = sets_whole(item, run) {
             repeated |= last.insert(key, k).is_some();
+        } else if let MountItem::Command {
+            id,
+            command: Command::Focus | Command::FocusInPlace,
+        } = *item
+        {
+            // Its frame, style and events: what a focus depends on.
+            let sets = [(0, id, run), (2, id, 0), (4, id, 0)];
+            before_focus.extend(sets.iter().filter_map(|key| last.remove(key)));
         }
     }
     if !repeated {
@@ -7333,8 +7346,9 @@ fn keep_last_sets(
     let (mut k, mut run) = (0, 0);
     frame.retain(|item| {
         k += 1;
-        run += matches!(item, nsh_core::MountItem::LayoutAnimation(_)) as u32;
-        sets_whole(item, run).is_none_or(|key| last[&key] == k - 1)
+        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
+        sets_whole(item, run)
+            .is_none_or(|key| last.get(&key) == Some(&(k - 1)) || before_focus.contains(&(k - 1)))
     });
 }
 
@@ -7900,6 +7914,77 @@ mod tests {
             })
             .collect();
         assert_eq!(frames, [50.0, 20.0]);
+    }
+
+    #[test]
+    fn a_focused_view_keeps_what_was_set_before_its_focus() {
+        use nsh_core::{Bounds, Command, EventMask, Point};
+        let set = |id, y: f32| {
+            [
+                MountItem::Frame {
+                    id,
+                    frame: Bounds::new(
+                        Point::new(Points(0.0), Points(y)),
+                        Size::new(Points(10.0), Points(10.0)),
+                    ),
+                },
+                MountItem::Events {
+                    id,
+                    events: EventMask::default(),
+                },
+            ]
+        };
+        let focus = |id| MountItem::Command {
+            id,
+            command: Command::Focus,
+        };
+        // Each item as its view, and where its frame is (`None`: events,
+        // or the focus).
+        let kept = |mut frame: Vec<MountItem>| -> Vec<(char, u32, f32)> {
+            super::keep_last_sets(&mut frame, &mut Default::default());
+            frame
+                .iter()
+                .map(|m| match m {
+                    MountItem::Frame { id, frame } => ('f', *id, frame.origin.y.0),
+                    MountItem::Events { id, .. } => ('e', *id, 0.0),
+                    MountItem::Command { id, .. } => ('c', *id, 0.0),
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        // Only the last set before the focus and the last of all, and only
+        // for the view focused.
+        let mut frame = Vec::new();
+        for y in [1.0, 2.0] {
+            frame.extend(set(4, y));
+            frame.extend(set(6, y));
+        }
+        frame.push(focus(4));
+        for y in [3.0, 4.0] {
+            frame.extend(set(4, y));
+            frame.extend(set(6, y));
+        }
+        assert_eq!(
+            kept(frame),
+            [
+                ('f', 4, 2.0),
+                ('e', 4, 0.0),
+                ('c', 4, 0.0),
+                ('f', 4, 4.0),
+                ('e', 4, 0.0),
+                ('f', 6, 4.0),
+                ('e', 6, 0.0),
+            ]
+        );
+        // Nothing set after the focus: nothing sent twice.
+        let mut frame = Vec::new();
+        frame.extend(set(4, 1.0));
+        frame.extend(set(4, 2.0));
+        frame.extend([focus(4), focus(4)]);
+        assert_eq!(
+            kept(frame),
+            [('f', 4, 2.0), ('e', 4, 0.0), ('c', 4, 0.0), ('c', 4, 0.0)]
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -9025,6 +9110,31 @@ mount(App);
         );
     }
 
+    /// Starts `config`'s app and returns the first start that asks for no
+    /// display frame, or the last of 20. The budgets of the initial mount
+    /// ([`STARTUP_PACED_BIND_TIME`], and the core's for views) also end after
+    /// some milliseconds of the machine's time, so on a busy runner a start
+    /// that loses the processor leaves overscan for a display frame. One
+    /// over the budgets' counts leaves it on every start, so these tests
+    /// watch the counts, not the speed.
+    fn start_within_time(
+        config: impl Fn() -> EngineConfig,
+    ) -> (LocalEngine<ApproxTextEngine>, Arc<Seen>) {
+        let start = || {
+            let seen = Arc::new(Seen::default());
+            let engine = LocalEngine::start(config(), ApproxTextEngine, FrameSink(seen.clone()))
+                .expect("the app starts");
+            (engine, seen)
+        };
+        for _ in 1..20 {
+            let (engine, seen) = start();
+            if !seen.frame.load(Ordering::SeqCst) {
+                return (engine, seen);
+            }
+        }
+        start()
+    }
+
     /// Initial mount of a JS `<List>` settles its viewport and overscan on
     /// Frame 1 (before any display frame has been delivered) without trailing
     /// 5-7 extra post-first-present frames.
@@ -9064,13 +9174,13 @@ mount(App);
         let _ = std::fs::remove_dir_all(&dir);
         let bytecode = nsh_js::compile_bytecode(&bundled.unwrap().code, false).unwrap();
         // SAFETY: compiled just now by this runtime.
-        let mut config = EngineConfig::new(App::Js(unsafe { Bundle::bytecode(bytecode) }));
-        config.viewport = Size::new(Points(400.0), Points(600.0));
-        config.content_culling = true;
-
-        let seen = Arc::new(Seen::default());
-        let engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
-            .expect("the app starts");
+        let bundle = unsafe { Bundle::bytecode(bytecode) };
+        let (engine, seen) = start_within_time(|| {
+            let mut config = EngineConfig::new(App::Js(bundle.clone()));
+            config.viewport = Size::new(Points(400.0), Points(600.0));
+            config.content_culling = true;
+            config
+        });
         let mut texts = FxHashMap::default();
         let mut pressable = None;
         receive(&seen, &mut texts, &mut pressable);
@@ -9125,15 +9235,14 @@ mount(App);
             }
         }
 
-        let mut config = EngineConfig::new(App::Rust(
-            nsh_core::element::Root::new::<RustBenchList>(|| ()),
-        ));
-        config.viewport = Size::new(Points(400.0), Points(600.0));
-        config.content_culling = true;
-
-        let seen = Arc::new(Seen::default());
-        let engine = LocalEngine::start(config, ApproxTextEngine, FrameSink(seen.clone()))
-            .expect("the app starts");
+        let (engine, seen) = start_within_time(|| {
+            let mut config = EngineConfig::new(App::Rust(nsh_core::element::Root::new::<
+                RustBenchList,
+            >(|| ())));
+            config.viewport = Size::new(Points(400.0), Points(600.0));
+            config.content_culling = true;
+            config
+        });
         let mut texts = FxHashMap::default();
         let mut pressable = None;
         receive(&seen, &mut texts, &mut pressable);

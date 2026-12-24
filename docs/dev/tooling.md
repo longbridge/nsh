@@ -336,6 +336,9 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   makes the host reload. Verified on the iOS simulator, the Android emulator and Mac Catalyst.
 - Stacks are symbolicated with source maps: bundling produces a hidden source map (the TSX→JSX→JS maps are composed with
   `rolldown_sourcemap::collapse_sourcemaps`), sent along with the bundle; the engine rewrites `bundle.js:L:C` to `App.tsx:L:C` before reporting.
+  `nsh package` compiles with `nsh_js::Strip::Source`, as `publish` does, and writes the map to
+  `<out>/<Name>-<target>.map` (`source_map_path`) instead of into the app: the app logs `bundle.js:L:C` and
+  `nsh symbolicate` maps it.
 
 ## `nsh build --split`
 
@@ -511,8 +514,17 @@ views that report it:
 - `press_key` (`headless/keyboard.rs`, `app.keyboard.press`): the keystroke as `nsh`'s `keymap` parses it for the
   environment's OS; on every environment (a hardware keyboard: phones and tablets have one too) the root's keymap
   (`MountItem::Keymap`, `Screen::keymap`) finds the binding that fires where the focus is, among the focused
-  window's and those of no window (`Keymap::find_in`), and the root hears `KeyCommand`; then, on a desktop, the
-  application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`) chooses its item with that shortcut
+  window's and those of no window (`Keymap::find_in`), and the root hears `KeyCommand`; then, on every platform but in a
+  terminal, whose host delivers its own (`Headless::delivers_raw_input`), the focused view hears `KeyDown`, which the
+  core bubbles, and nothing below runs for a key a rule captures (`Headless::captures_key`). `KeyUp` comes last, after
+  what the key does below, to the view focused by then (`Headless::send_release`), and also for a keystroke the keymap
+  took. iOS and Android do this for a hardware keyboard's keys too, as UIKit and Android report them: iOS sends a held
+  key's `KeyDown` once, and no `KeyUp` of a keystroke the keymap took or of a captured Tab; on both a focused input
+  keeps every key, where the desktops and the web pass a function key and a single-line input's Tab on to the views
+  around it (`Headless::input_passes_key`). Text typed into a view with `onTextInput` sends no `KeyDown`, only `KeyUp`,
+  and on Android neither, and does nothing below; focused native content (a web view) hears neither, and on Linux keeps
+  every key. Any other key goes on: on a desktop, the application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`)
+  chooses its item with that shortcut
   (`MenuItem::find_shortcut`, keeping `MenuAction::fires_while_editing` while an input has the focus) and the root
   hears `Menu`, as the platforms' menus do after the keymap; else, on the desktops (macOS, Windows, Linux), the web and in a
   terminal, Tab / Shift+Tab move the keyboard focus between the stops
@@ -1233,8 +1245,10 @@ program that describes them, builds the hosts and runners with them, and does ev
   than a build failing later on two `nsh-core`s. They build in the app's own `target/`, as a Cargo project in the app's
   directory does (`nsh init` ignores it), or in `CARGO_TARGET_DIR` when it is set (one directory several checkouts or
   CI jobs share). When the app's own crates share one Cargo workspace and their dependencies are not retargeted,
-  NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. Cargo can reuse compatible
-  versions and resolve additional host dependencies. Later changes to the app lock do not replace the generated lock.
+  NSH tries to start a new generated workspace with a copy of the app's `Cargo.lock`. An app whose `"rust"` lists no
+  crate starts from the lock of the nshm it takes by path (`ext/`), on the same conditions; nshm from crates.io or Git
+  never give theirs. Cargo can reuse compatible versions and resolve additional host dependencies. Later changes to
+  the source lock do not replace the generated one. Reading an nshm's lock for this never writes one beside it.
   An app or nshm crate whose requirement accepts several NSH releases (`nsh-core = ">=0.7"`) takes the one of the
   running `nsh` in the generated lock (`nsh_lock.rs`), so the app links one `nsh-core`.
   Every crate those workspaces depend on

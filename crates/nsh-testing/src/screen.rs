@@ -898,13 +898,13 @@ impl Screen {
             MountItem::ScreenConfig { id, config } => {
                 self.nodes.entry(*id).or_default().prevent_back = config.prevent_back;
                 // The bar shows the `title` itself where no title item
-                // stands in for it (`headerTitle`).
+                // stands in for it (`headerTitle`), and none while hidden.
                 let system_title = self.system_title(
                     *id,
                     config
                         .title
                         .as_deref()
-                        .filter(|_| config.title_view.is_none()),
+                        .filter(|_| config.header_visible && config.title_view.is_none()),
                 );
                 self.headers.insert(
                     *id,
@@ -1153,9 +1153,9 @@ impl Screen {
 
     /// The text a system bar shows as screen `id`'s title: `title` under a
     /// system bar (iOS, Android), as a view of the model's own the bar
-    /// places ([`Screen::place_header`]); none without a bar or a title.
-    /// iOS's navigation bar marks its title a header; Android's toolbar
-    /// shows it as plain text.
+    /// places ([`Screen::place_header`]); none without a bar (or with it
+    /// hidden) or a title. iOS's navigation bar marks its title a header;
+    /// Android's toolbar shows it as plain text.
     fn system_title(&mut self, id: NodeId, title: Option<&str>) -> Option<NodeId> {
         let (Some(bar), Some(title)) = (self.system_bar, title) else {
             if let Some(old) = self.system_titles.remove(&id) {
@@ -2117,6 +2117,9 @@ impl Screen {
             return;
         };
         let width = view.frame.size.width.0;
+        // Android's toolbar has no row for a large title: the core gives
+        // the header none there.
+        let large_title = header.large_title && !bar.toolbar;
         // Not its stack's first screen: the bar leads with a back button.
         let back = header.back_visible
             && view
@@ -2181,7 +2184,7 @@ impl Screen {
                 let x = ((width - w) / 2.0).min(trailing - w).max(leading);
                 places.push((id, x, size));
             }
-            if header.large_title {
+            if large_title {
                 // A large title has the row under the bar's, inset at both
                 // ends.
                 (INSET, width - 2.0 * INSET)
@@ -2192,7 +2195,7 @@ impl Screen {
         // The bar's row: the top of the header, below the system UI (a
         // large title's row is under it). A hidden header has no height:
         // its row is above the screen.
-        let row = if header.large_title {
+        let row = if large_title {
             bar.heights.1
         } else {
             bar.heights.0
@@ -2208,7 +2211,7 @@ impl Screen {
             && let Some(item) = self.nodes.get_mut(&id)
         {
             let (x, w) = room;
-            let (y, h) = if header.large_title && !bar.toolbar {
+            let (y, h) = if large_title {
                 (top + bar.heights.0.0, bar.heights.1.0 - bar.heights.0.0)
             } else {
                 (top, bar.heights.0.0)
@@ -4255,13 +4258,33 @@ impl Screen {
     /// was unmounted, or is disabled, captures nothing.
     pub(crate) fn captures_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
         let window = self.window_of(id);
+        self.key_path_has(id, window, |id, view| {
+            !self.disabled_from(id, Some(window)) && view.key_capture.captures_key(Some(stroke))
+        })
+    }
+
+    /// Whether `id` or a view around it in its window listens to raw keys:
+    /// the platforms report none where nothing does.
+    pub(crate) fn hears_keys(&self, id: NodeId) -> bool {
+        self.key_path_has(id, self.window_of(id), |_, view| {
+            view.events.contains(EventKind::KeyDown) || view.events.contains(EventKind::KeyUp)
+        })
+    }
+
+    /// Whether `has` holds for `id` or a view around it by keyboard
+    /// ancestry, up to the root `window` of the window it is in.
+    fn key_path_has(
+        &self,
+        id: NodeId,
+        window: NodeId,
+        has: impl Fn(NodeId, &View) -> bool,
+    ) -> bool {
         let mut current = Some(id);
         while let Some(id) = current {
             let Some(view) = self.nodes.get(&id) else {
                 return false;
             };
-            if !self.disabled_from(id, Some(window)) && view.key_capture.captures_key(Some(stroke))
-            {
+            if has(id, view) {
                 return true;
             }
             if id == window {
