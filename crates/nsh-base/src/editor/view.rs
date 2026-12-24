@@ -36,6 +36,12 @@ use crate::{
     theme,
 };
 
+/// Native desktop takes the wheel so one touchpad event can move both
+/// nested scroll views. The browser already pans overflow on both axes.
+fn pans_wheel() -> bool {
+    is_desktop() && os() != nsh_core::platform::Os::Web
+}
+
 /// The width of a caret.
 pub(crate) const CARET_WIDTH: f32 = 2.0;
 /// The thickness of a diagnostic's underline, as GPUI Kit draws it.
@@ -279,7 +285,14 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
             ))
             .child(painted);
         part(
-            view().flex_none().pl(px(12.0)).pr(px(4.0)),
+            view()
+                .flex_none()
+                .pl(px(12.0))
+                .pr(px(4.0))
+                .when(pans_wheel(), |v| {
+                    let wheel = ed.clone();
+                    v.on_wheel(move |e: &WheelEvent| wheel.pan_by_wheel(e))
+                }),
             props,
             EditorPart::Gutter,
         )
@@ -818,7 +831,7 @@ fn text_area(ed: Ed) -> impl IntoElement {
             .element_ref(&ed.hscroll)
             .keyboard_taps(KeyboardTaps::Always)
             .scrollbar_inset(move || inset.get())
-            .on_scroll(move |e: &ScrollEvent| scroll_ed.scroll_x.set(e.offset.x))
+            .on_scroll(move |e: &ScrollEvent| scroll_ed.on_scroll_x(e.offset.x))
             .on_layout(move |bounds: &Bounds<Points>| {
                 left.set(bounds.origin.x);
                 layout_ed.text_width.set(bounds.size.width);
@@ -1001,8 +1014,12 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
             .child(super::touch::handles(ed.clone()));
         // The rows' box and the blocks over it, in a box of its size: where
         // it is in the scroll view's content is this box's place.
+        let wheel = ed.clone();
         return view()
             .relative()
+            .when(pans_wheel(), |v| {
+                v.on_wheel(move |e: &WheelEvent| wheel.pan_by_wheel(e))
+            })
             .on_layout(move |b: &Bounds<Points>| {
                 layout.rows_top.set(b.origin.y);
                 layout.rows_left.set(b.origin.x);

@@ -113,7 +113,9 @@ a line longer than 10 000 bytes wraps again only from two rows before it to the 
 ### Rendering and virtualization
 
 The view is a vertical `Scroll` of a row of the gutter and the text area (a horizontal `Scroll` without soft wrap).
-The scroll views take the wheel, the scroll bars, touches, presses and the pointer's cursor; the text and foreground
+On native desktop the rows and the gutter take the wheel and move both axes of one touchpad event (`Ed::pan_by_wheel`):
+nested one-axis scroll views otherwise keep only the larger delta, as `DataTable` found. The browser keeps its own
+overflow panning. The scroll views take the scroll bars, touches, presses and the pointer's cursor; the text and foreground
 decorations are drawn over what takes them, in the scroll views too, and take no input (only a folded row's text takes
 presses, for its placeholder), so a finger or a wheel on a row's glyphs scrolls as on blank space. Only the rows in view
 and a margin around them are made (`window.rs`'s `RowWindow`, which the `DiffView` shares); each row is an absolutely

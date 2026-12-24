@@ -143,6 +143,10 @@ pub(crate) struct Ed {
     pub(crate) scroll_y: Signal<Points>,
     /// The horizontal scroll view's offset.
     pub(crate) scroll_x: Signal<Points>,
+    /// Wheel targets not yet reported by the scroll views. Native reports
+    /// can arrive several events behind, so the next wheel adds to these.
+    pub(crate) wheel_x: Signal<Option<Points>>,
+    pub(crate) wheel_y: Signal<Option<Points>>,
     /// The vertical scroll view's size.
     pub(crate) viewport: Signal<Size<Points>>,
     /// The width the text area shows (wrapping and horizontal scrolling).
@@ -264,6 +268,8 @@ impl Ed {
             composing: signal(None),
             scroll_y: signal(px(0.0)),
             scroll_x: signal(px(0.0)),
+            wheel_x: signal(None),
+            wheel_y: signal(None),
             applied_value: Rc::default(),
             viewport: signal(Size::default()),
             text_width: signal(px(0.0)),
@@ -1921,6 +1927,7 @@ impl Ed {
         }));
         self.reveal_pending();
         if !self.props.soft_wrap.get_untracked() && self.scroll_x.get_untracked().0 != 0.0 {
+            self.wheel_x.set(None);
             self.scroll_x.set(px(0.0));
             self.hscroll.scroll_to(Point::new(px(0.0), px(0.0)), false);
         }
@@ -1955,6 +1962,7 @@ impl Ed {
             y: Some(target),
         }));
         if target != scrolled {
+            self.wheel_y.set(None);
             self.scroll_y.set(target);
             self.vscroll.scroll_to(Point::new(px(0.0), target), false);
             self.schedule_highlight();
@@ -1962,11 +1970,71 @@ impl Ed {
     }
 
     pub(crate) fn on_scroll(&self, y: Points) {
+        if self
+            .wheel_y
+            .get_untracked()
+            .is_some_and(|to| (to.0 - y.0).abs() < 0.5)
+        {
+            self.wheel_y.set(None);
+        }
         if matches!(self.owed.get(), Some(Owed::Top { y: Some(held), .. }) if (y.0 - held.0).abs() >= 0.5)
         {
             self.drop_owed();
         }
         self.scroll_y.set(y);
+    }
+
+    pub(crate) fn on_scroll_x(&self, x: Points) {
+        if self
+            .wheel_x
+            .get_untracked()
+            .is_some_and(|to| (to.0 - x.0).abs() < 0.5)
+        {
+            self.wheel_x.set(None);
+        }
+        self.scroll_x.set(x);
+    }
+
+    /// The two axes of one touchpad event move the text together. Nested
+    /// one-axis scroll views otherwise keep only the larger delta.
+    pub(crate) fn pan_by_wheel(&self, event: &nsh_core::WheelEvent) {
+        let lh = self.st.borrow().line_height();
+        let mut delta = event.delta.points(lh);
+        // Shift turns a mouse's vertical notches horizontal, as scroll
+        // views take them on Windows and Linux (AppKit already reports
+        // them horizontal).
+        if event.modifiers.shift && !event.delta.precise() && delta.x == px(0.0) {
+            delta = Point::new(delta.y, px(0.0));
+        }
+        if self.props.soft_wrap.get_untracked() {
+            delta.x = px(0.0);
+        }
+        let viewport = self.viewport.get_untracked();
+        if delta.x != px(0.0) {
+            let max = (self.text_content_width.get_untracked() - self.text_width.get_untracked())
+                .max(px(0.0));
+            let from = self
+                .wheel_x
+                .get_untracked()
+                .unwrap_or_else(|| self.scroll_x.get_untracked());
+            let to = (from + delta.x).clamp(px(0.0), max);
+            if to != from {
+                self.wheel_x.set(Some(to));
+                self.hscroll.scroll_to(Point::new(to, px(0.0)), false);
+            }
+        }
+        if delta.y != px(0.0) {
+            let max = (self.content_height.get_untracked() - viewport.height).max(px(0.0));
+            let from = self
+                .wheel_y
+                .get_untracked()
+                .unwrap_or_else(|| self.scroll_y.get_untracked());
+            let to = (from + delta.y).clamp(px(0.0), max);
+            if to != from {
+                self.wheel_y.set(Some(to));
+                self.vscroll.scroll_to(Point::new(px(0.0), to), false);
+            }
+        }
     }
 
     fn drop_top_line(&self) {
@@ -1995,6 +2063,7 @@ impl Ed {
         }
         let middle = self.rows_top.get_untracked() + point.y + lh / 2.0;
         let target = (middle - viewport.height / 2.0).max(px(0.0));
+        self.wheel_y.set(None);
         self.scroll_y.set(target);
         self.vscroll.scroll_to(Point::new(px(0.0), target), false);
     }
@@ -2024,6 +2093,7 @@ impl Ed {
         }
         .filter(|&target| target != y);
         if let Some(target) = target_y {
+            self.wheel_y.set(None);
             self.scroll_y.set(target);
             self.vscroll.scroll_to(Point::new(px(0.0), target), false);
             self.schedule_highlight();
@@ -2046,6 +2116,7 @@ impl Ed {
         }
         .filter(|&target| target != x);
         if let Some(target) = target_x {
+            self.wheel_x.set(None);
             self.scroll_x.set(target);
             self.hscroll.scroll_to(Point::new(target, px(0.0)), false);
         }
@@ -2284,6 +2355,7 @@ impl Ed {
             let from = self.scroll_y.get_untracked();
             let to = (from + speed.y).min(max).max(px(0.0));
             if to != from {
+                self.wheel_y.set(None);
                 self.scroll_y.set(to);
                 self.vscroll.scroll_to(Point::new(px(0.0), to), false);
                 moved = true;
@@ -2296,6 +2368,7 @@ impl Ed {
             let from = self.scroll_x.get_untracked();
             let to = (from + speed.x).min(max).max(px(0.0));
             if to != from {
+                self.wheel_x.set(None);
                 self.scroll_x.set(to);
                 self.hscroll.scroll_to(Point::new(to, px(0.0)), false);
                 moved = true;

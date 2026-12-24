@@ -1850,6 +1850,28 @@ fn the_editor_reports_where_its_text_is_scrolled() {
     assert_eq!(wrapped[4..], [600.0, 400.0], "{wrapped:?}");
 }
 
+/// One diagonal wheel event moves the text both ways: nested scroll views
+/// otherwise take only the larger axis, as `DataTable` did before it panned
+/// both.
+#[test]
+fn a_diagonal_wheel_moves_both_editor_axes() {
+    let lines: Vec<String> = (0..80)
+        .map(|i| format!("line {i} {}", "word ".repeat(40)))
+        .collect();
+    let mut app = start(props(&lines.join("\n")));
+    let first = wait_scrolled(&mut app, "the first layout", |r| {
+        r[0] == 0.0 && r[1] == 0.0 && r[2] > 640.0 && r[3] >= 1600.0
+    });
+    app.wheel("id:editor", point(px(400.0), px(240.0))).unwrap();
+    let moved = wait_scrolled(&mut app, "both axes after a diagonal wheel", |r| {
+        r[0] > 0.0 && r[1] > 0.0
+    });
+    assert!(
+        moved[0] > first[0] && moved[1] > first[1],
+        "diagonal wheel left an axis unmoved: {first:?} -> {moved:?}"
+    );
+}
+
 /// The top of the row reading `text`, as laid out.
 fn row_top(app: &Headless, text: &str) -> f32 {
     app.screen()

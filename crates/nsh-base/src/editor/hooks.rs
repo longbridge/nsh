@@ -379,7 +379,10 @@ impl Ed {
         effect(move || {
             ed.props.soft_wrap.get();
             if !first.replace(false) {
-                untracked(|| ed.scroll_x.set(px(0.0)));
+                untracked(|| {
+                    ed.wheel_x.set(None);
+                    ed.scroll_x.set(px(0.0));
+                });
             }
         });
         // The editor can move in its root view without a layout of its own
@@ -670,10 +673,12 @@ impl Ed {
         // The last scroll asked for wins over a reveal still waiting.
         self.drop_owed();
         let y = offset.y.max(px(0.0));
+        self.wheel_y.set(None);
         self.scroll_y.set(y);
         self.vscroll.scroll_to(Point::new(px(0.0), y), false);
         if !self.props.soft_wrap.get_untracked() {
             let x = offset.x.max(px(0.0));
+            self.wheel_x.set(None);
             self.scroll_x.set(x);
             self.hscroll.scroll_to(Point::new(x, px(0.0)), false);
         }
