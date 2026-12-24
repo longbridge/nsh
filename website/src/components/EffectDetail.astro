@@ -28,10 +28,10 @@ const framed = effect.stage === 'phone';
 const staged = framed ? player.replace('?', '?idiom=phone&') : player;
 // The demo's own opening, where the catalog has it, falls on what the demo then
 // draws; the tile's picture is shown whole.
-const { poster, stage: opening, tall } = effect.media;
+const { poster, stage: opening, tall, square } = effect.media;
 const still = opening ?? poster;
-// Lazy, for the browser then loads only the one of the two it shows.
-const stills = opening && tall && !framed ? [opening, tall] : [];
+// Lazy, for the browser then loads only the one it shows.
+const openings = opening && tall && !framed ? { wide: opening, tall, ...(square && { square }) } : null;
 const markdown = url(`effects/${effect.id}.md`);
 const code = await sourceParts(effectSource(effect.id) ?? '');
 const arrow = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
@@ -63,8 +63,8 @@ const external = arrow('M7 7h10v10M7 17 17 7');
       ? <div class="effect__device"><iframe src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
           {still && (
             <div class="effect__still">
-              {stills.length > 0
-                ? stills.map((src) => <img class="effect__opening" src={mediaHref(src)} alt="" loading="lazy" fetchpriority="high" draggable="false" />)
+              {openings
+                ? Object.entries(openings).map(([shape, src]) => <img data-opening={shape} src={mediaHref(src)} alt="" loading="lazy" fetchpriority="high" draggable="false" />)
                 : <img src={mediaHref(still)} alt="" fetchpriority="high" draggable="false" />}
             </div>
           )}
@@ -165,14 +165,25 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   /* Over the demo until it has drawn; without JavaScript it stays. */
   .effect__still { position: absolute; inset: 0; overflow: hidden; background: var(--background); pointer-events: none; }
   .effect__still img { display: block; width: 100%; height: 100%; object-fit: contain; }
-  /* Two openings, for a stage wider than high and for one higher than wide:
-     each fills the stage, so its scene has the size the demo gives it there. */
-  .effect__still:has(.effect__opening) { container-type: size; }
-  .effect__still .effect__opening { object-fit: cover; }
-  .effect__still .effect__opening:last-child { display: none; }
+  /* On a phone's own screen the app has the stage's width, not a phone's. */
+  [data-stage="phone"] .effect__still img { object-fit: cover; object-position: top; }
+  /* The openings, for a stage wider than high and for one higher than wide,
+     and some for one between: each fills the stage, so its scene has the size
+     the demo gives it there. */
+  .effect__still:has([data-opening]) { container-type: size; }
+  .effect__still [data-opening] { object-fit: cover; }
+  .effect__still :is([data-opening="tall"], [data-opening="square"]) { display: none; }
   @container (max-aspect-ratio: 1/1) {
-    .effect__still .effect__opening:first-child { display: none; }
-    .effect__still .effect__opening:last-child { display: block; }
+    .effect__still:not(:has([data-opening="square"])) [data-opening="wide"] { display: none; }
+    .effect__still:not(:has([data-opening="square"])) [data-opening="tall"] { display: block; }
+  }
+  @container (max-aspect-ratio: 6/5) {
+    .effect__still:has([data-opening="square"]) [data-opening="wide"] { display: none; }
+    .effect__still [data-opening="square"] { display: block; }
+  }
+  @container (max-aspect-ratio: 9/10) {
+    .effect__still [data-opening="square"] { display: none; }
+    .effect__still:has([data-opening="square"]) [data-opening="tall"] { display: block; }
   }
   .effect__still[data-drawn] { visibility: hidden; opacity: 0; }
   @media (prefers-reduced-motion: no-preference) {

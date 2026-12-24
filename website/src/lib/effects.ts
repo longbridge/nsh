@@ -62,7 +62,7 @@ export interface Effect {
   /** Shown across the whole row above the others, when it is the wall's first: a season's effect. */
   banner?: boolean;
   /** Its files the site serves (`mediaHref`); a tile without them shows the name alone. */
-  media: { poster?: string; loop?: string; stage?: string; tall?: string };
+  media: { poster?: string; loop?: string; stage?: string; tall?: string; square?: string };
   /** Whose photographs its source shows. */
   photos: Photo[];
   /** It draws with shaders, which the web player does with WebGL 2. */
@@ -115,7 +115,7 @@ export function loadEffects(root: string): Effect[] {
     const file = (name: string) => (existsSync(join(dir, name)) ? `effects/${id}/${name}` : undefined);
     try {
       const source = readFileSync(join(dir, 'App.tsx'), 'utf8');
-      const media = { poster: file('still.webp'), loop: file('loop.mp4'), stage: file('stage.webp'), tall: file('stage-tall.webp') };
+      const media = { poster: file('still.webp'), loop: file('loop.mp4'), stage: file('stage.webp'), tall: file('stage-tall.webp'), square: file('stage-square.webp') };
       const about = json(dir, 'effect.json');
       const wrong = Object.keys(NEEDED).filter((field) => !NEEDED[field](about[field]));
       if (wrong.length > 0) throw new Error(`effect.json has no valid ${wrong.join(', ')}`);

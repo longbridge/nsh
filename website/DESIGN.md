@@ -351,7 +351,8 @@ ground it was made on, inside its tile or its stage.
 
 - The wall opens with the inner pages' head, a title and one line, then a set
   mosaic, 24px apart: a large tile beside two small ones, the next row turned
-  round, then a pair, 7 to 5 (`src/lib/mosaic.ts`). Outer edges are flush and
+  round, then a pair, 7 to 5, or one
+  across the row at 8 to 3 (`src/lib/mosaic.ts`). Outer edges are flush and
   rows end together. Narrower screens show the same order, large tiles 4 to 3 and
   small ones in their own 15 to 8: in two columns a large one takes the row and
   the small ones go in pairs, on a phone all stand one below the other. There are few effects, chosen: no filter.
@@ -376,8 +377,8 @@ ground it was made on, inside its tile or its stage.
 - Until the demo has drawn its first frame, shaders included, a still covers
   it, sharp and whole, then fades out in 180ms (at once with reduced motion).
   In the phone frame it is the demo's own first screen; elsewhere the tile's
-  still, or, where the tile shows the demo at another size, one of its two
-  openings, for a wide stage and for a tall one: nothing changes its size or
+  still, or, where the tile shows the demo at another size, one of its own
+  openings, for a wide stage, a tall one and one between: nothing changes its size or
   place as the demo appears. Without JavaScript it stays.
 
 ## Motion

@@ -63,6 +63,7 @@ const places = mosaic(effects.length, effects[0]?.banner).map(({ column, row, ro
     .effects__wall > .effect-tile { grid-area: auto; grid-column: var(--column); grid-row: var(--row); }
     .effects__wall > .effect-tile:not([data-banner]) { --picture: 15 / 8; }
     .effects__wall > .effect-tile[data-fills] { --picture: auto; }
+    .effects__wall > .effect-tile[data-alone]:not([data-banner]) { --picture: 8 / 3; }
   }
 
   @media (max-width: 640px) {

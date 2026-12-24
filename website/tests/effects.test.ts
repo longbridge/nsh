@@ -27,7 +27,7 @@ beforeAll(() => {
   for (const file of ['still.webp', 'loop.mp4', 'stage.webp']) put(`effects/a/${file}`, '');
   put('effects/b/App.tsx', '');
   put('effects/b/effect.json', { ...about, since: '0.12.0' });
-  for (const file of ['stage.webp', 'stage-tall.webp']) put(`effects/b/${file}`, '');
+  for (const file of ['stage.webp', 'stage-tall.webp', 'stage-square.webp']) put(`effects/b/${file}`, '');
   put('effects/broken/App.tsx', '');
   put('effects/broken/effect.json', '{');
   put('effects/unsaid/App.tsx', '');
@@ -42,7 +42,7 @@ afterAll(() => rmSync(root, { recursive: true }));
 test('the catalog is read in its order, without an effect that cannot be read or lacks what its page needs', () => {
   const [b, a, ...more] = loadEffects(root);
   expect(more).toEqual([]);
-  expect(b).toMatchObject({ id: 'b', demo: 'fx-b', since: '0.12.0', photos: [], media: { stage: 'effects/b/stage.webp', tall: 'effects/b/stage-tall.webp' } });
+  expect(b).toMatchObject({ id: 'b', demo: 'fx-b', since: '0.12.0', photos: [], media: { stage: 'effects/b/stage.webp', tall: 'effects/b/stage-tall.webp', square: 'effects/b/stage-square.webp' } });
   expect(a.media).toEqual({ poster: 'effects/a/still.webp', loop: 'effects/a/loop.mp4', stage: 'effects/a/stage.webp' });
   expect(mediaHref(a.media.poster!)).toBe('/effects/a/still.webp');
 });
@@ -143,6 +143,11 @@ test('eight effects: a large one beside two, the same turned round, and a pair',
     [1, 6, 3, 1], [1, 6, 4, 1], [6, 13, 3, 2],
     [1, 8, 5, 1], [8, 13, 5, 1],
   ]);
+});
+
+test('seven effects are the first seven of eight, the last across the row', () => {
+  expect(mosaic(7).slice(0, 6)).toEqual(mosaic(8).slice(0, 6));
+  expect(mosaic(7)[6]).toMatchObject({ column: [1, COLUMNS + 1], row: 5, sets: true });
 });
 
 test('a banner stands above the mosaic, which is the same without it', () => {

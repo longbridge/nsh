@@ -23,6 +23,7 @@ export interface Place {
 /**
  * Places `count` tiles in order: one large beside two small, the next such row
  * turned round, and a pair of a wide and a small one where three do not go up.
+ * A last one alone has the row to itself: one more takes its place beside it.
  * With `banner` the first tile has a row of its own above them.
  */
 export function mosaic(count: number, banner = false): Place[] {
@@ -39,7 +40,7 @@ export function mosaic(count: number, banner = false): Place[] {
     const [start, end]: [number, number][] = [[1, split], [split, COLUMNS + 1]];
     if (left === 1) {
       places.push({ column: [1, COLUMNS + 1], row, rows: 1, sets: true });
-    } else if (left === 2 || left === 4) {
+    } else if (left === 2 || (left === 4 && !turned)) {
       places.push({ column: start, row, rows: 1, sets: turned }, { column: end, row, rows: 1, sets: !turned });
       row += 1;
     } else {
