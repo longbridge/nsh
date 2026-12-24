@@ -448,6 +448,8 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
             cx.lineWidth = 1;
             const at = pointed();
             const cross = at !== null && at < d.length ? Y(d[at].c) : null;
+            // The last price's tag steps aside for the crosshair's.
+            const tagY = cross !== null && Math.abs(ly - cross) < 20 ? cross + (ly >= cross ? 20 : -20) : ly;
             const unit = intraday() ? prevClose() / 100 : 1;
             const zero = intraday() ? prevClose() : 0;
             const gap = Math.max(stepOf((f.hi - f.lo) / unit, height > 260 ? 5 : 3), intraday() ? 0.01 : props.stock.tick);
@@ -460,7 +462,7 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
                 cx.lineTo(pad.left + plotW, y);
                 cx.stroke();
               }
-              if (Math.abs(y - ly) < 16 || (cross !== null && Math.abs(y - cross) < 16)) continue;
+              if (Math.abs(y - tagY) < 16 || (cross !== null && Math.abs(y - cross) < 16)) continue;
               cx.fillStyle = colors.faint;
               cx.textAlign = "right";
               cx.fillText(!intraday() ? p(k * gap) : k ? `${signed(k * gap, gap < 0.1 ? 2 : 1)}%` : "0%", width, y);
@@ -481,13 +483,13 @@ export function Chart(props: { stock: Stock; running: () => boolean; height?: nu
             if (!intraday()) dashed(cx, pad.left, pad.left + plotW, ly, alpha(tone, 0.7), [3, 3]);
             cx.fillStyle = tone;
             cx.beginPath();
-            cx.roundRect(pad.left + plotW + 2, ly - 9, pad.right - 2, 18, 5);
+            cx.roundRect(pad.left + plotW + 2, tagY - 9, pad.right - 2, 18, 5);
             cx.fill();
             cx.fillStyle = colors.surface;
             cx.textAlign = "center";
             cx.textBaseline = "middle";
             cx.font = "600 11px system-ui";
-            cx.fillText(p(last), pad.left + plotW + 2 + (pad.right - 2) / 2, ly);
+            cx.fillText(p(last), pad.left + plotW + 2 + (pad.right - 2) / 2, tagY);
 
             // The crosshair stays on its candle as the chart moves under it.
             if (at !== null && cross !== null) {

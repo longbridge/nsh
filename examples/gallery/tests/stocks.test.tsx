@@ -225,6 +225,9 @@ test("another period lets go of the candle under the pointer", async () => {
   await app.hover("label:KLPW 1m chart");
   await app.press("1D");
   await app.waitFor("label:KLPW 1D chart");
+  expect(app.texts().some((t) => /^O /.test(t))).toBe(false);
   await app.hover("label:KLPW 1D chart");
+  await app.wait(200);
+  expect(app.texts().some((t) => /^O /.test(t))).toBe(true);
   expect(app.texts().some((t) => t.includes("NaN"))).toBe(false);
 });
