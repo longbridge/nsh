@@ -21,7 +21,10 @@ use nsh_core::{
     geometry::{Points, Size},
     image::{CacheHeaders, DiskCache, Fetched, Lookup},
 };
-use nsh_platform_apple::image_source::{self, source_size};
+use nsh_platform_apple::{
+    image_source::{self, source_size},
+    notifications::{ICON_PIXELS, IconLoaded},
+};
 use objc2::{
     AnyThread, DefinedClass, Message, define_class, msg_send, rc::Retained, runtime::ProtocolObject,
 };
@@ -793,6 +796,64 @@ impl ImageLoader {
         }
         uri.starts_with('/').then(|| Source::File(uri.into()))
     }
+}
+
+/// The icons of the notifications waiting for them
+/// ([`nsh_core::notifications::Notification::icon`]): the root waits for
+/// them in the loader, as for an offscreen canvas's images.
+#[derive(Default)]
+pub(crate) struct NotificationIcons {
+    /// Each waits for the image of a cache key.
+    waiting: Vec<(String, IconLoaded)>,
+}
+
+impl NotificationIcons {
+    /// Loads `source` for a notification; `done` runs on the main thread,
+    /// before this returns when it is in memory.
+    pub(crate) fn load(
+        &mut self,
+        loader: &mut ImageLoader,
+        source: &ImageSource,
+        scale: f64,
+        done: IconLoaded,
+    ) {
+        let look = Look::default();
+        let request = loader.request(
+            nsh_core::ROOT_ID,
+            &source.uri,
+            source.data.as_ref(),
+            ICON_PIXELS,
+            None,
+            scale,
+            look,
+        );
+        match request {
+            Request::Ready(decoded) => done(first_frame(&decoded)),
+            Request::Pending => {
+                let key = ImageLoader::key(&source.uri, ICON_PIXELS, None, look);
+                self.waiting.push((key, done));
+            }
+        }
+    }
+
+    /// The image of cache key `key` finished loading, or failed.
+    pub(crate) fn image_loaded(&mut self, key: &str, result: &Result<DecodedImage, String>) {
+        for (_, done) in self.waiting.extract_if(.., |(waits, _)| waits == key) {
+            done(result.as_ref().map_err(Clone::clone).and_then(first_frame));
+        }
+    }
+}
+
+/// The bitmap of `decoded`; an animation's first frame.
+fn first_frame(decoded: &DecodedImage) -> Result<CFRetained<CGImage>, String> {
+    // SAFETY: plain getters of an immutable image.
+    let image = unsafe {
+        let first = decoded.image.images().and_then(|i| i.firstObject());
+        first.as_ref().unwrap_or(&decoded.image).CGImage()
+    };
+    image
+        .map(Into::into)
+        .ok_or_else(|| "the image has no bitmap".to_owned())
 }
 
 /// `data`'s bytes as an `NSData`, not copied: the `NSData` keeps `data`
