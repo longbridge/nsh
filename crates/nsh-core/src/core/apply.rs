@@ -267,6 +267,14 @@ impl<M: TextEngine> Core<M> {
             self.materialize_run(id)?;
         }
         match op {
+            Op::TakeHotUpdates => {
+                self.hot_updates = true;
+                Ok(())
+            }
+            Op::HotUpdate => {
+                self.note_hot_focus();
+                Ok(())
+            }
             Op::Evaluate {
                 id,
                 call,

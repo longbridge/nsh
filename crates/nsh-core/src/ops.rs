@@ -4970,6 +4970,13 @@ impl Template {
 /// A mutation produced by the JS renderer.
 #[derive(Debug)]
 pub enum Op {
+    /// The app is a development bundle that takes hot updates: sent before
+    /// its first views (`core/hot_focus.rs`).
+    #[doc(hidden)]
+    TakeHotUpdates,
+    /// A hot update runs: sent before the ops of the modules it runs again.
+    #[doc(hidden)]
+    HotUpdate,
     /// `ref.evaluate(script, { timeout })` of a web view, in order with
     /// the UI's ops: JS promise `call` settles with its result.
     Evaluate {

@@ -313,6 +313,7 @@ native! {
             h.entry = Some(entry.clone());
             h.natives = V::dup(cx, args.get(1));
         });
+        crate::dom::push_op(cx, nsh_core::Op::TakeHotUpdates).map_err(|_| js::Throw)?;
         load(cx, &entry)?;
         Ok(ready(cx, &entry).unwrap_or_else(V::undefined))
     }
@@ -340,6 +341,9 @@ native! {
         let Some(order) = with(cx, |h| affected(h, changed)) else {
             return Ok(V::bool(false));
         };
+        // The input being typed in keeps the focus (the core's
+        // `hot_focus.rs`).
+        crate::dom::push_op(cx, nsh_core::Op::HotUpdate).map_err(|_| js::Throw)?;
         // A module that awaits runs the rest later: what fails then is
         // reported (the update was applied).
         if let Some(rest) = rerun(cx, Rc::from(order), 0, Rc::new(defined))? {

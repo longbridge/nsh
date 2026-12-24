@@ -95,6 +95,10 @@ impl<M: TextEngine> Core<M> {
         if !self.outer_asked.is_empty() {
             self.send_outer_scrolls();
         }
+        // Once the rounds made the views of a hot update.
+        if self.hot_focus.is_some() && self.keep_hot_focus() {
+            self.commit_round(&mut commit_anchors);
+        }
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);
