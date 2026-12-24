@@ -1599,6 +1599,40 @@ fn a_long_text_makes_only_the_rows_in_view() {
     );
 }
 
+#[test]
+fn a_very_long_line_shows_its_start_and_stays_whole() {
+    // A minified file's one line (nsh#7749).
+    let line = "const value = compute(1, 2);".repeat(48_571);
+    for wrap in [false, true] {
+        let mut app = start(props(&line));
+        if wrap {
+            app.press("id:wrap").unwrap();
+        }
+        // The characters the rows hand the platform to lay out.
+        let drawn = |s: &Screen| s.texts().iter().map(|t| t.chars().count()).sum::<usize>();
+        app.wait_until("the rows' texts", Duration::from_secs(20), |s| {
+            drawn(s) > 1_000 && s.texts().iter().any(|t| t.contains('⋯')) != wrap
+        })
+        .unwrap();
+        let shown = drawn(app.screen());
+        assert!(shown < 12_000, "{shown} characters");
+        // Typing at the line's end adds to the whole text.
+        focus(&mut app);
+        keys(&mut app, &["ctrl+end"]);
+        app.type_text("id:editor", "!").unwrap();
+        let text = app
+            .screen()
+            .input_text("id:editor")
+            .unwrap()
+            .unwrap()
+            .to_owned();
+        assert_eq!(text.len(), line.len() + 1);
+        assert!(text.starts_with(&line) && text.ends_with('!'));
+        let shown = drawn(app.screen());
+        assert!(shown < 12_000, "{shown} characters");
+    }
+}
+
 /// What the editor reported last (`onScroll`): `[x, y, content width,
 /// content height, width, height]`, `None` before it reported.
 fn scrolled(screen: &Screen) -> Option<[f32; 6]> {

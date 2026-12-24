@@ -201,12 +201,13 @@ pub(crate) fn hit(st: &State, point: Point<Points>) -> Hit {
             over: false,
         };
     }
-    let row = st.display.row(st.display.row_at_y(point.y));
+    let row = st.display.row_at_y(point.y);
+    let row = st.display.drawn(&st.buffer, row);
     let x = st.caret_point(near).x;
     if x > point.x {
         // The nearest boundary is right of the point: the character before
         // it is under the point, unless the row starts there.
-        if near > row.range.start {
+        if near > row.start {
             return Hit {
                 offset: movement::prev_grapheme(&st.buffer, near),
                 over: true,
@@ -221,7 +222,7 @@ pub(crate) fn hit(st: &State, point: Point<Points>) -> Hit {
     // before its last character, a line's end after it.
     Hit {
         offset: near,
-        over: near < row.range.end,
+        over: near < row.end,
     }
 }
 
