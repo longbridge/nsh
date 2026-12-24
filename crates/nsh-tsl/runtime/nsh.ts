@@ -27,8 +27,19 @@ import {
 } from "native:nsh";
 import { reduceMotion as reduceMotionNow } from "native:nsh-animated";
 import { insetsKey } from "nsh:navigation";
+import { computedOrResource, linkedSignal as linkedSignalImpl, resource as resourceImpl } from "nsh:resource";
 // The declarations' types (the module imports this one's values back).
-import type { GpuViewProps, NativeComponentProps, NativeComponentSpec, PlatformInfo } from "nsh:decl.d.ts";
+import type {
+  GpuViewProps,
+  InitializedResource,
+  NativeComponentProps,
+  NativeComponentSpec,
+  PlatformInfo,
+  Resource,
+  ResourceInfo,
+  ResourceOptions,
+  ResourceSource,
+} from "nsh:decl.d.ts";
 import type {
   Edges,
   ImageProps,
@@ -87,9 +98,27 @@ export function signal<T>(value: T, options?: SignalOptions<T>): Signal<T> {
   return read;
 }
 
-export function computed<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T> {
-  return memo<T>(fn, equalsOf<T>(options), always<T>(options));
+// (One implementation: a resource when `fn` gives a promise, `nsh:resource`.)
+export function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options: ResourceOptions<T> & { initialValue: T }): InitializedResource<T>;
+export function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>;
+export function computed<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>;
+export function computed(fn: (arg: any) => any, options?: any): any {
+  return computedOrResource(fn, options, equalsOf<any>(options), always<any>(options));
 }
+
+export function resource<T>(fetcher: (info: ResourceInfo) => T | Promise<T>, options: ResourceOptions<T> & { initialValue: T }): InitializedResource<T>;
+export function resource<T>(fetcher: (info: ResourceInfo) => T | Promise<T>, options?: ResourceOptions<T>): Resource<T>;
+export function resource<S, T>(source: ResourceSource<S>, fetcher: (source: S, info: ResourceInfo) => T | Promise<T>, options: ResourceOptions<T> & { initialValue: T }): InitializedResource<T>;
+export function resource<S, T>(source: ResourceSource<S>, fetcher: (source: S, info: ResourceInfo) => T | Promise<T>, options?: ResourceOptions<T>): Resource<T>;
+export function resource(a: any, b?: any, c?: any): any {
+  return resourceImpl(a, b, c);
+}
+
+export function linkedSignal<T>(fn: () => T, options?: SignalOptions<T>): Signal<T> {
+  return linkedSignalImpl(fn, options);
+}
+
+export { Loading } from "nsh:resource";
 
 export function effect(fn: () => void | (() => void)): void {
   userEffect((): void => {

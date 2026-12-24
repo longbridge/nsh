@@ -34,6 +34,7 @@ pub use canvas::{LineExtentMeasurer, TextMeasurer};
 const REACTIVE: &str = include_str!("../runtime/reactive.ts");
 const RT: &str = include_str!("../runtime/rt.ts");
 const NSH: &str = include_str!("../runtime/nsh.ts");
+const RESOURCE: &str = include_str!("../runtime/resource.ts");
 const DESKTOP: &str = include_str!("../runtime/desktop.ts");
 const COMPONENTS: &str = include_str!("../runtime/components.ts");
 const NAVIGATION: &str = include_str!("../runtime/navigation.ts");
@@ -354,6 +355,7 @@ impl App {
             ("nsh:back", BACK),
             ("nsh:canvas", canvas::SOURCE),
             ("nsh:animated", ANIMATED),
+            ("nsh:resource", RESOURCE),
         ] {
             vm.register_ts_module(name, source)
                 .map_err(|e| Error(format!("{name}: {e}")))?;
