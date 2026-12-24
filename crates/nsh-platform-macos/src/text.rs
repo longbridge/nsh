@@ -4844,6 +4844,121 @@ mod tests {
 
     use super::CoreTextEngine;
 
+    /// What `adjustsFontSizeToFit` costs a text: 600 different ones a case,
+    /// as the figures of a list's rows, laid out in one commit.
+    #[test]
+    #[ignore = "micro-benchmark; run with --ignored --nocapture"]
+    fn bench_shrink_to_fit() {
+        use nsh_core::{Core, MountItem, Op, Prop, ROOT_ID, Style, StylePatch, StyleValue, Tag};
+        const TEXTS: u32 = 600;
+        let number = StyleValue::Number;
+        let paragraph = "Shares held in this account are valued at the last traded price";
+        for (name, words, style) in [
+            (
+                "one line, fits",
+                "",
+                vec![("width", number(200.0)), ("numberOfLines", number(1.0))],
+            ),
+            (
+                "one line, shrinks",
+                "",
+                vec![("width", number(70.0)), ("numberOfLines", number(1.0))],
+            ),
+            (
+                "one line, at the minimum",
+                "",
+                vec![("width", number(20.0)), ("numberOfLines", number(1.0))],
+            ),
+            (
+                "two lines, at the minimum",
+                paragraph,
+                vec![("width", number(160.0)), ("numberOfLines", number(2.0))],
+            ),
+            (
+                "two lines, shrinks",
+                paragraph,
+                vec![("width", number(260.0)), ("numberOfLines", number(2.0))],
+            ),
+            (
+                "box, shrinks",
+                paragraph,
+                vec![("width", number(160.0)), ("height", number(40.0))],
+            ),
+        ] {
+            let mut times = Vec::new();
+            let mut prepares = 0;
+            let mut sizes: Vec<f32> = Vec::new();
+            for _ in 0..9 {
+                let mut core = Core::new(
+                    CoreTextEngine::default(),
+                    Size::new(Points(400.0), Points(100_000.0)),
+                );
+                for i in 0..TEXTS {
+                    let (id, leaf) = (10 + i * 2, 11 + i * 2);
+                    let mut own = Box::<Style>::default();
+                    let mut patch = StylePatch::default();
+                    for (key, value) in style.iter().cloned().chain([("fontSize", number(17.0))]) {
+                        patch.set(&mut own, key, value).unwrap();
+                    }
+                    let figure =
+                        format!("{},{:03}.{:02} {words}", 100 + i, (i * 37) % 1000, i % 100);
+                    for op in [
+                        Op::Create { id, tag: Tag::Text },
+                        Op::SetStyle {
+                            id,
+                            style: own,
+                            patch,
+                        },
+                        Op::SetProp {
+                            id,
+                            prop: Prop::AdjustsFontSizeToFit(true),
+                        },
+                        Op::SetProp {
+                            id,
+                            prop: Prop::MinimumFontScale(0.5),
+                        },
+                        Op::CreateText {
+                            id: leaf,
+                            text: figure.trim_end().into(),
+                        },
+                        Op::Insert {
+                            parent: id,
+                            child: leaf,
+                            before: None,
+                        },
+                        Op::Insert {
+                            parent: ROOT_ID,
+                            child: id,
+                            before: None,
+                        },
+                    ] {
+                        core.apply(op).unwrap();
+                    }
+                }
+                let start = std::time::Instant::now();
+                let batch = core.commit().unwrap();
+                times.push(start.elapsed());
+                prepares = core.work_counts().text_prepares;
+                sizes = batch
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        MountItem::Text { text, .. } => Some(text.spans[0].style.font_size.0),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            times.sort_unstable();
+            println!(
+                "{name}: {:.1} us and {:.2} prepares a text; {} texts, font sizes sum {:.4}",
+                times[4].as_secs_f64() * 1e6 / f64::from(TEXTS),
+                prepares as f64 / f64::from(TEXTS),
+                sizes.len(),
+                sizes.iter().map(|&s| f64::from(s)).sum::<f64>(),
+            );
+        }
+    }
+
     #[test]
     fn a_translucent_selection_color_is_drawn_as_written() {
         use nsh_core::Color;

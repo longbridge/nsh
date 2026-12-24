@@ -4,6 +4,28 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Typeset a text shrunk to fit at fewer scales (`nsh-core` `core/text_measure.rs` `fitted`, 2026-12-24, Apple silicon,
+release, against `c5d18c50c`): `adjustsFontSizeToFit` found a scale by bisection, typesetting the text twice at each. It
+starts at the scale the text's size suggests now, on the same 128 steps, and the fonts drawn are the same. A new typesetting
+is only part of the cost: measuring a typeset text in another width takes CoreText over half as long.
+
+`cargo test --release -p nsh-platform-macos --lib bench_shrink_to_fit -- --ignored --nocapture` (600 different texts in one
+commit, a text's share of it, middle of three runs' medians of 9, before and after in turn):
+
+| Text | Before | After | Typeset before | After |
+|---|---:|---:|---:|---:|
+| One line, fits | 23.5 µs | 15.2 µs | 4 | 2 |
+| One line, shrinks | 167.0 µs | 65.1 µs | 20 | 6.6 |
+| One line, too long at the minimum | 68.8 µs | 53.6 µs | 6 | 4 |
+| Two lines, shrinks | 522.0 µs | 265.2 µs | 20 | 9.7 |
+| Two lines, most too long at the minimum | 196.7 µs | 258.1 µs | 7.1 | 8.6 |
+| A box of a fixed height, shrinks | 284.9 µs | 219.4 µs | 11 | 8 |
+
+A text that wraps and is too long even at its minimum takes longer: the bisection tried the minimum first.
+
+On an Android phone (Redmi, Android 16, release runtime) typesetting costs far more: a commit that changes 120 figures
+shrunk to one line spends 457 ms on text, 871 ms before (`nsh test --trace --target android`, middle of 30 commits).
+
 Prepare a paragraph of many spans in linear time (`nsh-platform-linux` `text.rs`, 2026-12-24, Linux x86_64, this crate
 optimized, against `f8eb299a8`): `natural_line_heights` walked every span, placeholder and fallback run for each run and span,
 and inserted each line height into a `PangoAttrList` out of order, which walks the list from its start. The ranges are searched
