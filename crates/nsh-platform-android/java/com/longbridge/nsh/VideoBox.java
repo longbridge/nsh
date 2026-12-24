@@ -141,6 +141,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             if (mp != player || silenced) return;
             prepared = true;
             if (pendingSeek >= 0) {
+                // Past its last frame a paused player draws nothing: stop just before the end, to show that frame.
+                if (paused) pendingSeek = Math.max(0, Math.min(pendingSeek, mp.getDuration() - 100));
                 mp.seekTo(pendingSeek, MediaPlayer.SEEK_CLOSEST);
                 pendingSeek = -1;
             } else if (paused) {
