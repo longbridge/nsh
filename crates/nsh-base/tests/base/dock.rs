@@ -1974,8 +1974,7 @@ fn frame_of(app: &Headless, id: &str) -> nsh_core::Bounds<Points> {
         .bounds
 }
 
-#[test]
-fn tabs_that_do_not_fit_scroll_in_their_bar_and_the_displayed_one_comes_into_view() {
+fn start_strip() -> Headless {
     let mut config = EngineConfig {
         viewport: Size::new(px(1000.0), px(900.0)),
         ..EngineConfig::new(nsh_testing::windowed_root::<Strip>())
@@ -1984,6 +1983,55 @@ fn tabs_that_do_not_fit_scroll_in_their_bar_and_the_displayed_one_comes_into_vie
     config.environment.idiom = Idiom::Desktop;
     let mut app = Headless::start(config).expect("the engine starts");
     app.wait_for("Tab a").unwrap();
+    app
+}
+
+fn wait_for_strip_tab(app: &mut Headless, id: &str, x: f32) {
+    app.wait_until(
+        &format!("{id} at {x}"),
+        std::time::Duration::from_secs(5),
+        |screen| {
+            screen
+                .layout_nodes()
+                .iter()
+                .any(|node| node.test_id.as_deref() == Some(id) && node.bounds.origin.x == px(x))
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn holding_a_tab_at_either_edge_scrolls_and_updates_the_drop_slot() {
+    let mut app = start_strip();
+    // From the center of a to x = 295 in the 300 point strip. Keep the
+    // pointer still while the remaining tabs scroll underneath it.
+    app.drag_and_hold(
+        "id:tab-a",
+        point(px(255.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    wait_for_strip_tab(&mut app, "tab-h", 220.0);
+    app.drop_held().unwrap();
+    wait_for_strip_tab(&mut app, "tab-a", 220.0);
+    assert_eq!(frame_of(&app, "tab-h").origin.x, px(140.0));
+
+    // Start from the scrolled position and put a back before b.
+    app.drag_and_hold(
+        "id:tab-a",
+        point(px(-255.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    wait_for_strip_tab(&mut app, "tab-b", 0.0);
+    app.drop_held().unwrap();
+    wait_for_strip_tab(&mut app, "tab-a", 0.0);
+    assert_eq!(frame_of(&app, "tab-b").origin.x, px(80.0));
+}
+
+#[test]
+fn tabs_that_do_not_fit_scroll_in_their_bar_and_the_displayed_one_comes_into_view() {
+    let mut app = start_strip();
 
     // A scroll view as wide as the bar holds the tabs, at their own width:
     // the last one is past the bar's end, in the scroll view.
@@ -2001,18 +2049,7 @@ fn tabs_that_do_not_fit_scroll_in_their_bar_and_the_displayed_one_comes_into_vie
     // The panel the ref displays: its tab comes into view, by as little as
     // shows it (its end at the bar's).
     app.press("id:show-h").unwrap();
-    app.wait_until(
-        "the displayed tab in view",
-        std::time::Duration::from_secs(5),
-        |screen| {
-            screen
-                .layout_nodes()
-                .iter()
-                .find(|node| node.test_id.as_deref() == Some("tab-h"))
-                .is_some_and(|tab| tab.bounds.origin.x == px(220.0))
-        },
-    )
-    .unwrap();
+    wait_for_strip_tab(&mut app, "tab-h", 220.0);
 }
 
 /// Twelve panels in one group, their tabs 112 wide, in a bar that keeps

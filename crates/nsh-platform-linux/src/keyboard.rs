@@ -124,6 +124,10 @@ fn place_ime_cursor(context: &gtk::IMContext, view: &NshView, window: &gtk::Wind
 /// Keeps the GTK input method context on the listening custom view focused
 /// in `window` (or none), cancelling a composition of a view that lost the
 /// focus or the listener.
+///
+/// The surface's windows share the one context, which is the active
+/// window's: one in the background only lets go of it, and takes it when it
+/// becomes active.
 pub(crate) fn sync_ime(surface: &Surface, window: &gtk::Window) {
     let focused = crate::key_focus::focused_stop_in(surface, window).filter(custom_ime_listening);
     {
@@ -134,6 +138,10 @@ pub(crate) fn sync_ime(surface: &Surface, window: &gtk::Window) {
             }
             return;
         }
+    }
+    if !window.is_active() {
+        cancel_ime_for_window(surface, window);
+        return;
     }
     cancel_ime(surface);
     if let Some(view) = focused {
@@ -321,6 +329,12 @@ fn ime_commit(surface: &Surface, text: &str) {
     if was_composing {
         send_composition(surface, &view, false, "");
     }
+}
+
+/// The listening view that holds `surface`'s input method context.
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn ime_view(surface: &Surface) -> Option<NshView> {
+    surface.keyboard.custom_ime.borrow().state.view().cloned()
 }
 
 /// Whether the focused listening view is composing: the menu's shortcuts

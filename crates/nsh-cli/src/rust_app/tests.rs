@@ -78,8 +78,29 @@ fn only_a_new_workspace_starts_from_the_app_lock() {
     let entry = app.join("App.tsx");
     fs::create_dir_all(&app).unwrap();
     fs::write(&entry, "").unwrap();
-    fs::write(app.join("nsh.json"), r#"{"rust":["../a","../b"]}"#).unwrap();
-    write_crate(&dir.join("a"), "a", "", "");
+    // The nshm taken by path has a lock of its own, which is not used while
+    // `"rust"` lists crates, even when those have none to share.
+    fs::write(
+        app.join("nsh.json"),
+        r#"{"rust":["../a","../b"],"dependencies":{"probe-native":{"path":"ext/probe-native"}}}"#,
+    )
+    .unwrap();
+    let nshm = app.join("ext/probe-native");
+    write_nshm(&nshm, "probe-native");
+    fs::write(nshm.join("Cargo.lock"), "version = 4\n").unwrap();
+    // From a checkout: with nsh from crates.io, making the workspace resolves
+    // its lock there ([`crate::nsh_lock::share_release`]).
+    write_crate(&dir.join("nsh/crates/nsh-core"), "nsh-core", "", "");
+    fs::write(
+        dir.join("nsh/Cargo.toml"),
+        format!(
+            "[workspace]\nmembers = [\"crates/nsh-core\"]\n\n[workspace.package]\nversion = \"{}\"\n",
+            super::VERSION
+        ),
+    )
+    .unwrap();
+    let nsh = "nsh-core = { path = \"../nsh/crates/nsh-core\" }\n";
+    write_crate(&dir.join("a"), "a", "", nsh);
     write_crate(&dir.join("b"), "b", "", "");
     let generate = || {
         super::of(&entry, false, None)
@@ -95,7 +116,7 @@ fn only_a_new_workspace_starts_from_the_app_lock() {
     assert!(!generate().exists());
     fs::write(
         dir.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"3\"\n",
+        "[workspace]\nmembers = [\"a\", \"b\"]\nexclude = [\"app\"]\nresolver = \"3\"\n",
     )
     .unwrap();
     let generated = generate();
@@ -107,9 +128,105 @@ fn only_a_new_workspace_starts_from_the_app_lock() {
     let runner = "version = 4\n\n[[package]]\nname = \"runner\"\nversion = \"0.1.0\"\n";
     fs::write(&generated, runner).unwrap();
     assert_eq!(fs::read(&source).unwrap(), initial);
-    write_crate(&dir.join("a"), "a", "", "b = { path = \"../b\" }\n");
+    let deps = format!("{nsh}b = {{ path = \"../b\" }}\n");
+    write_crate(&dir.join("a"), "a", "", &deps);
     assert_eq!(fs::read_to_string(generate()).unwrap(), runner);
     assert_ne!(fs::read(&source).unwrap(), initial);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The crate of an nshm `package`, written to `dir`.
+fn write_nshm(dir: &Path, package: &str) -> AppCrate {
+    let lib = format!("#[native_module(\"{package}\")]\npub fn register() {{}}\n");
+    write_crate(dir, package, &lib, "");
+    AppCrate::new(package.into(), dir.to_owned())
+}
+
+#[test]
+fn a_new_workspace_starts_from_the_lock_of_a_path_nshm() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("nsh-path-nshm-lock-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let nshm = dir.join("ext/probe-native");
+    write_nshm(&nshm, "probe-native");
+    let entry = dir.join("App.tsx");
+    fs::write(&entry, "").unwrap();
+    fs::write(
+        dir.join("nsh.json"),
+        r#"{"dependencies":{"probe-native":{"path":"ext/probe-native"}}}"#,
+    )
+    .unwrap();
+    // With this nsh's `nsh-core` locked, making the workspace runs no Cargo
+    // that would complete the lock from crates.io
+    // ([`crate::nsh_lock::share_release`]).
+    let locked = format!(
+        "version = 4\n\n[[package]]\nname = \"nsh-core\"\nversion = \"{}\"\n\
+         source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n\
+         [[package]]\nname = \"probe-native\"\nversion = \"0.1.0\"\n",
+        super::VERSION
+    );
+    fs::write(nshm.join("Cargo.lock"), &locked).unwrap();
+    let generate = || {
+        let app = super::of(&entry, false, None).unwrap().unwrap();
+        fs::read_to_string(app.workspace.join("Cargo.lock")).unwrap()
+    };
+    assert_eq!(generate(), locked);
+
+    // A later change of the nshm's leaves the runner's own resolution.
+    let changed = locked.replace("0.1.0", "0.2.0");
+    fs::write(nshm.join("Cargo.lock"), &changed).unwrap();
+    assert_eq!(generate(), locked);
+    assert_eq!(
+        fs::read_to_string(nshm.join("Cargo.lock")).unwrap(),
+        changed
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn path_nshm_share_a_lock_only_from_one_workspace() {
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("nsh-path-nshm-root-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // As Cargo names it: macOS' temporary directory is a link.
+    let dir = dunce::canonicalize(&dir).unwrap();
+    let installed = dir.join("nshms");
+    let a = write_nshm(&dir.join("ext/a"), "a");
+    let b = write_nshm(&dir.join("ext/b"), "b");
+    let fetched = write_nshm(&installed.join("fetched/1.0.0"), "fetched");
+    let root = |crates: &[&AppCrate]| {
+        let crates: Vec<AppCrate> = crates.iter().map(|c| AppCrate::clone(c)).collect();
+        super::path_nshm_root(&crates, Some(&installed))
+    };
+    let lock = |of: &AppCrate, text: &str| fs::write(of.dir.join("Cargo.lock"), text).unwrap();
+
+    // Without a lock there is nothing to start from, and none is written.
+    assert_eq!(root(&[&a]).unwrap(), None);
+    assert!(!a.dir.join("Cargo.lock").exists());
+
+    // One nshm by path, whatever is installed beside it.
+    for krate in [&a, &b, &fetched] {
+        lock(krate, "version = 4\n");
+    }
+    assert_eq!(root(&[&fetched]).unwrap(), None);
+    assert_eq!(root(&[&fetched, &a]).unwrap().as_ref(), Some(&a.dir));
+    // Two with a lock each.
+    assert_eq!(root(&[&a, &b]).unwrap(), None);
+    // A lock Cargo cannot read is not copied.
+    lock(&a, "<<<<<<< HEAD\nversion = 4\n");
+    assert!(root(&[&a]).is_err());
+
+    // Two in one Cargo workspace.
+    fs::write(
+        dir.join("ext/Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"3\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("ext/Cargo.lock"), "version = 4\n").unwrap();
+    assert_eq!(root(&[&a, &b]).unwrap(), Some(dir.join("ext")));
     fs::remove_dir_all(dir).unwrap();
 }
 

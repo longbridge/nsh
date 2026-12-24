@@ -2134,9 +2134,10 @@ pub fn on_key_with_handle(
     let owner = Owner::current();
     let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
     // It belongs to the window whose tree binds it (`current_window`); with
-    // no window around it in Rust (a component JS placed in a `Window`),
-    // the core finds the window its owner's component shows in. An app-wide
-    // binding (`KeyScope::App`) belongs to every window.
+    // no `window()` around it in Rust (a component JS placed in a `Window`,
+    // and may move out of it), the core finds the window its owner's
+    // component shows in. An app-wide binding (`KeyScope::App`) belongs to
+    // every window.
     let (window, app) = match options.scope {
         KeyScope::App => (None, true),
         KeyScope::Window => (

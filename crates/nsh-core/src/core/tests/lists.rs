@@ -722,17 +722,18 @@ fn spare_list_cells_are_hidden_until_placed_again() {
             "cell {cell} keeps its row"
         );
     }
-    for (row, &cell) in cells.iter().enumerate().skip(3) {
+    for &cell in &cells[3..] {
         assert_eq!(
             hidden_in(&batch, cell),
             (Some(true), Some(true)),
             "spare cell {cell}"
         );
-        // Those in the render window (to 800 pt) move out of sight too.
-        let moved = (row < 16).then_some(-1.0e6);
+        // Those out of the render window (from 800 pt) move out of sight
+        // too: past the last row, they would keep a browser scrolling to
+        // them.
         assert_eq!(
             frame_of(&batch, cell).map(|f| f.origin.y.0),
-            moved,
+            Some(-1.0e6),
             "spare cell {cell}"
         );
     }
@@ -1629,6 +1630,81 @@ impl ClampingScroll {
                 .clamp(0.0, (self.content - self.viewport).max(0.0));
         }
     }
+}
+
+/// A phone turned with the keyboard up: the keyboard goes away first and
+/// the viewport grows, then the rows wrap at the landscape width and the
+/// keyboard comes back. The platform clamps the offset in the first step,
+/// at once or as the frame's animation runs, and what it reports by the
+/// second commit is behind: the core must not scroll on from there.
+#[test]
+fn follow_end_survives_a_viewport_growth_reported_late() {
+    // The viewport and the last row's height after the turn: the content
+    // shorter, as long, and longer than before.
+    let turns = [(200.0, 10.0), (200.0, 50.0), (200.0, 90.0), (650.0, 10.0)];
+    // The offset reported before the second commit, if any, and where the
+    // platform is by then.
+    let reports = [
+        (None, 4300.0),
+        (Some(4500.0), 4400.0),
+        (Some(4300.0), 4300.0),
+    ];
+    for (viewport, last_row) in turns {
+        for (reported, at) in reports {
+            let (mut c, last) = list_following_its_end(false);
+            let mut platform = ClampingScroll {
+                viewport: 400.0,
+                content: 5000.0,
+                offset: 4600.0,
+            };
+            apply(
+                &mut c,
+                vec![style_op(2, &[("height", StyleValue::Number(700.0))])],
+            );
+            platform.apply(&c.commit().expect("the viewport grew"));
+            assert_eq!(platform.offset, 4300.0);
+            platform.offset = at;
+            if let Some(y) = reported {
+                c.set_scroll_offset(2, point(px(0.0), px(y)), u32::MAX);
+            }
+
+            apply(
+                &mut c,
+                vec![
+                    style_op(2, &[("height", StyleValue::Number(viewport))]),
+                    style_op(last, &[("height", StyleValue::Number(last_row))]),
+                ],
+            );
+            platform.apply(&c.commit().expect("the viewport shrank"));
+            assert_eq!(
+                platform.offset,
+                4950.0 + last_row - viewport,
+                "viewport {viewport}, last row {last_row}, reported {reported:?}"
+            );
+        }
+    }
+}
+
+/// A list at its end folded to no height while a row above its viewport
+/// grows: the scroll that kept its rows in place counts once.
+#[test]
+fn a_list_folded_at_its_end_opens_there_without_scrolling_again() {
+    let (mut c, _) = list_following_its_end(false);
+    let above = cell_showing(&c, 2, 90);
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("height", StyleValue::Number(0.0))]),
+            style_op(above, &[("height", StyleValue::Number(90.0))]),
+        ],
+    );
+    let folded = scrolled(&c.commit().expect("the list folded"), 4600.0);
+    apply(
+        &mut c,
+        vec![style_op(2, &[("height", StyleValue::Number(400.0))])],
+    );
+    let opened = scrolled(&c.commit().expect("the list opened"), folded);
+    assert_eq!((folded, opened), (4640.0, 4640.0));
 }
 
 /// An inverted list at its end whose viewport and header grow by as much
@@ -4626,5 +4702,127 @@ fn a_row_around_a_text_stops_at_the_text_max_width() {
         let (row, text) = row_around_max_width_text(&style, class);
         assert_eq!(text.size.width.0, 120.0, "{style:?}");
         assert_eq!(row.size.width.0, 144.0, "{style:?}");
+    }
+}
+
+/// The cells of a list with borders lie inside them, as a browser places
+/// them, and it scrolls until the end of its content meets the inside of
+/// the border there: the platforms scroll it in its whole frame. Its
+/// sticky rows stop at the inside of the border before them.
+#[test]
+fn a_list_keeps_its_cells_inside_its_borders() {
+    // (horizontal, right to left, border before and after the rows, across)
+    for (horizontal, rtl, before, after, across) in [
+        (false, false, 2.0, 10.0, 4.0),
+        (true, false, 4.0, 12.0, 2.0),
+        (true, true, 12.0, 4.0, 2.0),
+    ] {
+        let mut c = core();
+        let (main, cross) = if horizontal {
+            ("width", "height")
+        } else {
+            ("height", "width")
+        };
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::List,
+                },
+                style_op(
+                    2,
+                    &[
+                        (main, StyleValue::Number(200.0)),
+                        (cross, StyleValue::Number(100.0)),
+                        (
+                            "direction",
+                            StyleValue::Str(if rtl { "rtl" } else { "ltr" }),
+                        ),
+                        ("borderTopWidth", StyleValue::Number(2.0)),
+                        ("borderRightWidth", StyleValue::Number(12.0)),
+                        ("borderBottomWidth", StyleValue::Number(10.0)),
+                        ("borderLeftWidth", StyleValue::Number(4.0)),
+                    ],
+                ),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Horizontal(horizontal),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::EstimatedItemSize(px(50.0)),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Count(10),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::StickyIndices(vec![1]),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        let (mut next_id, mut cells) = (100, Vec::new());
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        if horizontal {
+            let wide = [("width", StyleValue::Number(50.0))];
+            apply(
+                &mut c,
+                cells.iter().map(|&id| style_op(id, &wide)).collect(),
+            );
+        }
+        c.apply(Op::Command {
+            id: 2,
+            command: Command::ScrollToEnd { animated: false },
+        })
+        .unwrap();
+        let batch = c.commit().unwrap();
+
+        let frame = |id| c.nodes[c.key(id).unwrap() as usize].frame;
+        let (first, second) = (frame(cells[0]), frame(cells[1]));
+        let along = |b: Bounds<Points>| {
+            if horizontal {
+                b.origin.x.0
+            } else {
+                b.origin.y.0
+            }
+        };
+        assert_eq!((along(first), along(second)), (before, before + 50.0));
+        let (at, size) = if horizontal {
+            (first.origin.y.0, first.size.height.0)
+        } else {
+            (first.origin.x.0, first.size.width.0)
+        };
+        let borders = if horizontal { 12.0 } else { 16.0 };
+        assert_eq!((at, size), (across, 100.0 - borders));
+
+        let length = before + 500.0 + after;
+        let content = if horizontal {
+            size_pt(length, 100.0)
+        } else {
+            size_pt(100.0, length)
+        };
+        let scroll = c.nodes[c.key(2).unwrap() as usize].scroll.as_ref();
+        assert_eq!(scroll.unwrap().content, Some(content));
+        let to = batch.items.iter().find_map(|i| match i {
+            MountItem::Command {
+                id: 2,
+                command: Command::ScrollTo { x, y, .. },
+            } => Some(x.0 + y.0),
+            _ => None,
+        });
+        assert_eq!(to, Some(length - 200.0));
+
+        // Row 1 lies `before` further down its frame than the offset it
+        // sticks from.
+        let list = c.nodes[c.key(2).unwrap() as usize].list.as_ref().unwrap();
+        assert_eq!(list.sticky_range(1, cells[1], 50.0).start, 50.0);
     }
 }

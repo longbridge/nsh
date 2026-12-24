@@ -201,7 +201,7 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
                 // that region runs again it goes, and the instance with it
                 // once the core releases its host. A write doing both may
                 // still reach this effect first; there is nothing to follow.
-                super::reactive::render_effect(move || {
+                super::reactive::copy_effect(node, move || {
                     if binding.node.is_live() {
                         node.set::<T>(binding.get());
                     }
@@ -224,6 +224,8 @@ impl<T: Clone + PartialEq + 'static> Prop<T> {
                 let changed = self.with_untracked(|old| *old != v);
                 if changed {
                     self.node.set::<T>(v);
+                } else {
+                    self.node.set_equal();
                 }
                 changed
             }

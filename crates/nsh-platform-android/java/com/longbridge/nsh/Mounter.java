@@ -654,7 +654,10 @@ final class Mounter {
                     float y = b.getFloat();
                     int pixelFlags = b.getInt();
                     boolean pixelated = b.getInt() != 0;
-                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (pixelFlags & 1) != 0, (pixelFlags & 2) != 0);
+                    float srcDeclW = b.getFloat(), srcDeclH = b.getFloat(), srcDensity = b.getFloat();
+                    float phDeclW = b.getFloat(), phDeclH = b.getFloat(), phDensity = b.getFloat();
+                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (pixelFlags & 1) != 0, (pixelFlags & 2) != 0,
+                            srcDeclW, srcDeclH, srcDensity, phDeclW, phDeclH, phDensity);
                     View iv = views.get(id);
                     if (iv instanceof ImageBox) {
                         ImageBox image = (ImageBox) iv;
@@ -1429,7 +1432,7 @@ final class Mounter {
         if (view instanceof ImageBox) {
             ImageBox image = (ImageBox) view;
             cancelImage(image);
-            image.setImage(null, 0);
+            image.setImage(null, 0, false);
         } else if (view instanceof CanvasBox) {
             ((CanvasBox) view).releaseImages();
         } else if (view instanceof VideoBox) {
@@ -2516,17 +2519,20 @@ final class Mounter {
         boolean continuesText = b.getInt() != 0;
         int selectionDocument = b.getInt();
         int documentLine = b.getInt();
-        // `selectionMenu` (`encode.rs` `selection_menu`): the count, then per
-        // item its id (-1 a separator), whether it is enabled, its label and its
-        // icon's URI (-1: none).
+        // `contextMenu` (`encode.rs` `context_menu`): -1 unset (the system's
+        // menu), else the count, then per item its id (-1 a separator),
+        // whether it is enabled, its label and its icon's URI (-1: none).
         int menuCount = b.getInt();
-        SelectableView.MenuEntry[] selectionMenu = new SelectableView.MenuEntry[menuCount];
-        for (int i = 0; i < menuCount; i++) {
-            int itemId = b.getInt();
-            boolean enabled = b.getInt() != 0;
-            String label = string(objects, b.getInt());
-            String icon = string(objects, b.getInt());
-            selectionMenu[i] = new SelectableView.MenuEntry(itemId, enabled, label, icon);
+        SelectableView.MenuEntry[] contextMenu = null;
+        if (menuCount >= 0) {
+            contextMenu = new SelectableView.MenuEntry[menuCount];
+            for (int i = 0; i < menuCount; i++) {
+                int itemId = b.getInt();
+                boolean enabled = b.getInt() != 0;
+                String label = string(objects, b.getInt());
+                String icon = string(objects, b.getInt());
+                contextMenu[i] = new SelectableView.MenuEntry(itemId, enabled, label, icon);
+            }
         }
         // `captureKeys` (`encode.rs` `key_capture`): mode, then for keys
         // the count and each canonical key id and modifiers.
@@ -2567,7 +2573,7 @@ final class Mounter {
         }
         area = selectableViews.get(id);
         if (area != null) {
-            area.menu = selectionMenu;
+            area.setContextMenu(contextMenu);
             area.setDocument(selectionDocument);
         }
         Feedback f = feedback.get(id);
@@ -3414,7 +3420,8 @@ final class Mounter {
 
     // --- Images ------------------------------------------------------------
 
-    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs, boolean pixelSource, boolean pixelPlaceholder) {
+    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs, boolean pixelSource, boolean pixelPlaceholder,
+            float srcDeclW, float srcDeclH, float srcDensity, float phDeclW, float phDeclH, float phDensity) {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
@@ -3429,7 +3436,9 @@ final class Mounter {
                 && (placeholder == null ? image.placeholderUri == null : placeholder.equals(image.placeholderUri))
                 && blurPx == image.blurPx
                 && pixelSource == image.pixelSource
-                && pixelPlaceholder == image.pixelPlaceholder;
+                && pixelPlaceholder == image.pixelPlaceholder
+                && srcDeclW == image.srcDeclW && srcDeclH == image.srcDeclH && srcDensity == image.srcDensity
+                && phDeclW == image.phDeclW && phDeclH == image.phDeclH && phDensity == image.phDensity;
         if (same) {
             image.invalidate();
             return;
@@ -3440,7 +3449,7 @@ final class Mounter {
         boolean nextFrame = uri != null && pixelSource && image.pixelSource && image.imageShown;
         cancelImage(image);
         if (!nextFrame) {
-            image.setImage(null, 0);
+            image.setImage(null, 0, false);
             image.imageShown = false;
         }
         image.imageSettled = false;
@@ -3450,6 +3459,12 @@ final class Mounter {
         image.blurPx = blurPx;
         image.pixelSource = pixelSource;
         image.pixelPlaceholder = pixelPlaceholder;
+        image.srcDeclW = srcDeclW;
+        image.srcDeclH = srcDeclH;
+        image.srcDensity = srcDensity;
+        image.phDeclW = phDeclW;
+        image.phDeclH = phDeclH;
+        image.phDensity = phDensity;
         loadImage(image);
     }
 
@@ -3509,7 +3524,7 @@ final class Mounter {
                     image.uri, maxPx, coverWidth, coverHeight, image.blurPx, image.pixelSource, image.callback);
             if (cached != null) {
                 image.requestedPx = 0;
-                image.setImage(cached, 0);
+                image.setImage(cached, 0, false);
                 image.imageShown = true;
                 image.imageSettled = true;
                 image.placeholderSettled = true;
@@ -3530,7 +3545,7 @@ final class Mounter {
                     image.pixelPlaceholder, image.placeholderCallback);
             if (cached != null) {
                 image.placeholderPx = 0;
-                image.setImage(cached, 0);
+                image.setImage(cached, 0, true);
                 image.placeholderSettled = true;
             }
         }
@@ -3582,7 +3597,7 @@ final class Mounter {
      * SVG): it is not asked for again, and the very one shown is left alone, with its fade.
      */
     private static void sharpened(ImageBox image, Images.Image result) {
-        if (result != image.shown()) image.setImage(result, 0);
+        if (result != image.shown()) image.setImage(result, 0, false);
         if (result.coarserThan(image.sharpenedSide)) image.sharpenedSide = Integer.MAX_VALUE;
     }
 
@@ -3647,7 +3662,7 @@ final class Mounter {
             // React Native fades in images on Android (300 ms by default); the next frame of a pixel buffer stream,
             // which keeps the one shown until it arrives (`image`), replaces it without one.
             int fadeMs = image.imageShown ? 0 : image.fadeMs < 0 ? 300 : image.fadeMs;
-            image.setImage(result, fadeMs);
+            image.setImage(result, fadeMs, false);
             image.imageShown = true;
             image.placeholderSettled = true;
             loaded(image, result);
@@ -3664,7 +3679,7 @@ final class Mounter {
         image.placeholderPx = 0;
         image.placeholderSettled = true;
         if (views.get(image.id) != image || image.imageShown || result == null) return;
-        image.setImage(result, 0);
+        image.setImage(result, 0, true);
     }
 
     /** `onLoad` reports the source's size in pixels (an SVG's: in points), as on iOS. */
@@ -4441,10 +4456,9 @@ final class Mounter {
     /** The last drag that took the keyboard along ({@code keyboardDismissMode} "interactive"). */
     KeyboardDrag keyboardDrag;
 
-    /** How far the keyboard reaches up the window of {@code in}, for the layout, by {@code insets} (Android 11+). */
-    @android.annotation.TargetApi(30)
+    /** How far the keyboard reaches up the window of {@code in}, for the layout, by {@code insets}. */
     int keyboardHeight(View in, android.view.WindowInsets insets) {
-        int reported = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
+        int reported = SafeInsets.keyboard(in, insets);
         return keyboardDrag == null ? reported : keyboardDrag.layoutHeight(in, reported);
     }
 
@@ -4537,7 +4551,7 @@ final class Mounter {
     }
 
     /** The height of {@code v} once its layout animation ends: the one the layout gave it. */
-    private static int laidOutHeight(View v) {
+    static int laidOutHeight(View v) {
         ViewGroup.LayoutParams lp = v.getLayoutParams();
         if (lp instanceof Box.Frame && ((Box.Frame) lp).mover != null) {
             Box.Frame f = (Box.Frame) lp;

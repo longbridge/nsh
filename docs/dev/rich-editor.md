@@ -120,7 +120,7 @@ created. Its hooks:
 - Events: `handle_key_down`, `handle_text_input`, `handle_paste` are asked in plugin order and the first that returns
   `true` consumes the event; the view's default handling runs only when none does. Keymaps and input rules are plugins
   of this kind, so their order in the plugin list is their priority.
-- `decorations`: inline, widget and node decorations the view draws without changing the document.
+- `decorations`: inline, view and node decorations the view draws without changing the document.
 - `view_created` / `view_updated` / `view_destroyed`: the plugin's part of a view's life.
 
 Asynchronous work (a link preview, a spell check, a server's answer) never edits a stored state: when the result comes
@@ -155,6 +155,14 @@ its value stays equal and no JS runs. `getPos` reads a position a Rust effect ke
 `updateAttributes` and `deleteNode` dispatch transactions. Inline views report their widths for the geometry; an
 edit before them moves them all, and `layout_rev` goes up once for all of them, in a task.
 
+A view decoration (`Decoration::view(pos, side, render)`, ProseMirror's `Decoration.widget`) draws the app's view in a
+line without a node: one unit of the drawn text, none of the document. `spec.key` is its identity, as in ProseMirror:
+decorations with the same key and side are equal and draw as one, so the row keeps its element whatever function comes with the
+next set, wherever in its block it is then (`SpanKeys::sync`); without a key the function itself (`Arc::ptr_eq`) and the `class` are compared, so a mapped or cloned set
+keeps it and one made anew does not. `DecorationViewCx::pos` reads the row's offset when asked. In JS the
+component goes through the same table and `Renderer` as a node view's function, with props that never change
+(`RichDecorationViewProps`).
+
 ## The native view (`rich_editor/view/`)
 
 `RichEditor` (`nsh/base`) is a Rust component over an `EditorSession` (`view/session.rs`): the one live editor the
@@ -175,8 +183,9 @@ placeholder and the caret. The scroll view is `flex: 1 1 auto` in the root, so t
 auto`: without a height it is the content's height (the core lays the blocks' texts out in the same commit as the
 edit), a `max-height` shrinks the scroll view, which scrolls from then on, and a set height or flex size is filled
 as before. A block is a view keyed by id whose classes and styles are its node's
-part (`classes.nodes` / `styles.nodes` by type name, then `type[attr=value]`), node decorations' `class` and the
-`selectedNode` part. Containers hold their children's views; the children of a node whose spec's `extra.listMarker`
+part (`classes.nodes` / `styles.nodes` by type name, then `type[attr=value]`), node decorations' `class` and `style` (CSS,
+`parts::css_style`) and the `selectedNode` part; a decoration's `style`, as every declared style, wins over
+classes, the `selectedNode` part's included. Containers hold their children's views; the children of a node whose spec's `extra.listMarker`
 is `"bullet"` or `"ordered"` (the starter's lists) carry a marker the view draws in the `bulletMarker` or `orderedMarker` part, absolutely
 placed in the indent before the item (`•`, `◦`, `▪` by bulleted depth, or the number from the list's
 `extra.listMarkerStart` attribute, `order` by default), as TextView places its markers; it is not in the document and
@@ -185,8 +194,8 @@ box, whose indicator holds a `✓` in the `taskCheckmark` part while `checked` a
 style (without it nothing is drawn, as before the part existed), and its content; a textblock is one text whose spans are its texts with
 their marks' parts (`classes.marks`), split at inline decorations (their `class`); inline leaves are their one-unit
 `leafText` (a line break), attachments (their node view), their `renderText` as a span of their part (a mention's
-`@name`, still one position: a press inside it lands on its nearer side), else a box of their part; widget decorations are
-attachments with their spec's `class`. A node view (`node_view.rs`: `NodeView`, registered in `NodeViews` or a
+`@name`, still one position: a press inside it lands on its nearer side), else a box of their part; view decorations are
+attachments: a box with their spec's `class` around what their function renders. A node view (`node_view.rs`: `NodeView`, registered in `NodeViews` or a
 plugin's `node_views` as an `Arc<dyn NodeView>`) renders a node type's blocks: `create` makes the element, which
 follows `cx.node()` while `update` returns true; `editable_content_slot` puts the editor's rendering of the content
 (`cx.take_content()`) inside it, measured in the block's box (a block moved by an edit before it carries it along)
@@ -228,6 +237,9 @@ and `scroll_to_position` queues a document position. Both use the same post-layo
 `scroll_to_position` uses the line or node's bounds. Outside the render window it starts with the top-level block's
 estimated bounds and corrects the alignment after layout. The internal estimate uses the virtual spacers' pitches
 and the document wrapper's inset. At a shared block boundary, a position jump targets the next block's start.
+A mounted block far from the viewport can have no layout either: the core renders and lays out what a scroll view holds
+as it comes near (`unlaid_rect`). Both requests then go to an estimate first, a few times at most, and to the exact
+place once the text is laid out; after a second without a layout the request is dropped, so it cannot move the view later.
 Selection reveal uses the preceding block's end, where a node selection's head can fall.
 
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
@@ -291,7 +303,8 @@ next key or a caret the editor follows (`follow_sink_caret`), so an edit whose t
 move there from being followed.
 While an input method composes, its text shows in the line at the caret with the block's
 typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
-text, while the sink (where the candidates open) stays at its start. The commit is one transaction tagged with the composition's id (`composition`
+text (on its line, also where the text after it wraps to the next), while the sink (where the candidates open) stays
+at its start. The commit is one transaction tagged with the composition's id (`composition`
 meta, which the history groups). `RichEditorEvent::CompositionChange(bool)` (Rust
 `.on_composition_change`, JS `onCompositionChange({ composing })`) reports each view's start/end transitions,
 including cancellation, after its session flag, held input and composition signal are updated. Updates within an
@@ -368,6 +381,8 @@ does, the sink belongs to that destination as any input does, and the document a
 `clipboard_text_serializer`, else `slice_to_text`; the HTML by the schema's `DomSerializer` and
 `serialize_for_clipboard`, which records the slice's open depths and context in `data-pm-slice` as ProseMirror does,
 so ProseMirror and Tiptap editors read it back too.
+A press while an input method composes first ends the composition where it was typed (`Rv::after_composition`), as in a native
+text field, and is made once the text is laid out with the commit.
 
 Touch screens (`view/touch.rs`, after the code `Editor`'s `touch.rs`): a tap places the caret as a press does, a
 double tap (two taps within 300 ms and 24 points, or the platform's click count) selects a word and a triple tap the
@@ -378,7 +393,9 @@ The range a gesture made is the touch selection; while it is the selection and t
 (a 32-point wide hit area holding the `selectionHandle` knob, above the start's line and below the end's, and, but on
 Android, a 2-point stem of the knob's color along the line) stands at
 each end and moves that end as a finger drags it, scrolling the end into view. Anything else that changes the
-selection drops it (`Rv::touch_follow`, from `take_state`). The system's edit menu opens on the sink
+selection drops it (`Rv::touch_follow`, from `take_state`). On Android a tap also shows the insertion handle under the
+caret (`caret_handle`), whose hit area covers the caret's line: a double tap's taps that land on
+it are handed to the text (`Rv::end_caret_drag`) and select the word on that line. The system's edit menu opens on the sink
 (`ElementRef::open_edit_menu`, `Command::OpenEditMenu`: `UIEditMenuInteraction` on iOS, a floating `ActionMode`
 on Android) over the selection when the long press's finger lifts, after a sweep, a double tap, a handle let go and
 a tap on the selection, and at the caret after a long press on blank space or a tap on the caret. As gpui-kit's
@@ -501,8 +518,10 @@ editor.dispatchTransaction = (tr) => editor.applyTransaction(tr);
   bare inline content and Tiptap's string input is HTML. `pasteHTML` / `pasteText` remain the paste algorithms.
 - `RichEditorPlugin` (`#[class]`) is a plugin whose behavior is the app's. Its callbacks live in a thread-local table
   of the engine thread (`HookRef`), since the kernel's plugins and the session are `Send + Sync`. Captured keys are a
-  native keymap consumed while `capturing` is set, reported to JS with `post`; decorations are data a transaction
-  carries under the plugin's key and the plugin maps natively; `filterTransaction` / `appendTransaction` are called
+  native keymap consumed while `capturing` is set, reported to JS with `post`; decorations travel
+  under the plugin's key in a transaction, as Rust values (`set_meta_any`: a component is no JSON, and
+  `dispatchTransaction` may commit the transaction later) beside the JSON the hooks see, and the plugin maps them
+  natively; `filterTransaction` / `appendTransaction` are called
   with `Callback::call` only inside the app's own synchronous calls (`CallGuard`), so the platform's input never
   waits for JS. `dispatchTransaction` is called in the app's calls and posted for input; the Rust transaction waits
   under its `id` until `applyTransaction` takes it, keeping its Rust metadata (history).
@@ -542,7 +561,7 @@ JS describes.
 - **The built-in extensions** (`extensions/kit.rs`): `document` (`doc`), `paragraph`, `text`, `heading` (`levels`),
   `blockquote`, `bullet_list`, `ordered_list`, `list_item`, `task_list`, `task_item` (`nested`), `code_block`
   (Tiptap's code block options), `code_block_highlight` (`defaultLanguage`; `code_block_highlight_with` adds the
-  Rust-only `detect_language` guess for blocks naming no language, the view's only), `hard_break` (`keepMarks`), `horizontal_rule`, `image`, the marks `bold`, `italic`,
+  Rust-only `detect_language` guess for blocks naming no language, the view's only), `hard_break` (`keepMarks`), `horizontal_rule`, `image` (a block; `inline`, false, puts it in the text. Documents saved with images in a paragraph are split at them as they are read: `formats/block_image.rs` for JSON and Markdown, `trim_textblock` for HTML), the marks `bold`, `italic`,
   `strike`, `code`, `underline`, `link`, `highlight`, `subscript`, `superscript`, `text_style`, and `text_align`
   (`types`, `alignments`, `defaultAlignment`: a global attribute), `history` (`depth`, `newGroupDelay`),
   `trailing_node` (`node`, `notAfter`), `typography` (each replacement `false` or a string), `list_keymap`; each with
@@ -630,7 +649,8 @@ commands of the built-in registry (`register_commands` of each module): `setLink
 - **CharacterCount** (`character_count(options) -> Plugin`, key `characterCount`): its state holds the current
   limit (the `characterCount` meta of `setCharacterLimit` changes it) and the options, which `characters(state,
   mode)` / `words(state)` / `character_limit(state)` read. `filter_transaction` refuses a change that grows the
-  count past the limit (a document over it already may shrink). The kernel's filters see a transaction and do not
+  count past the limit (a document over it already may shrink), and `EditorSession::run` then answers that the
+  command did not apply. The kernel's filters see a transaction and do not
   change it, so the paste trimming Tiptap does in its filter happens in `transform_pasted`: the longest start of
   the pasted slice whose result fits (a binary search over the slice's positions, each candidate applied with
   `Node::replace` and counted). The first transaction trims a first document over the limit (`auto_trim`).

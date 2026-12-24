@@ -48,9 +48,19 @@
 #[cfg(feature = "media")]
 mod video;
 
+/// Drops what native components keep on this UI thread between uses, once
+/// its last surface closes ([`crate::gfx::release_thread_resources`]).
 pub(crate) fn clear_thread_cache() {
     #[cfg(feature = "media")]
     video::clear_thread_cache();
+    #[cfg(feature = "webview")]
+    web::clear_thread_cache();
+    let _ = PLACEHOLDER_FORMAT.try_with(|format| format.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn is_cached() -> bool {
+    PLACEHOLDER_FORMAT.with_borrow(Option::is_some)
 }
 #[cfg(feature = "webview")]
 mod web;
@@ -2146,13 +2156,19 @@ fn error(message: String) -> EventPayload {
     EventPayload::Map(vec![("message", PayloadValue::Str(message))])
 }
 
+thread_local! {
+    /// [`placeholder_format`], kept from its first use.
+    static PLACEHOLDER_FORMAT: RefCell<Option<Option<IDWriteTextFormat>>> =
+        const { RefCell::new(None) };
+}
+
 /// The placeholder's text format, made once per thread.
-fn placeholder_format() -> Option<IDWriteTextFormat> {
-    thread_local! {
-        static FORMAT: Option<IDWriteTextFormat> = {
+pub(crate) fn placeholder_format() -> Option<IDWriteTextFormat> {
+    PLACEHOLDER_FORMAT.with_borrow_mut(|format| {
+        format
             // SAFETY: plain DirectWrite calls with valid strings.
-            unsafe {
-                gfx::dwrite()
+            .get_or_insert_with(|| unsafe {
+                let format = gfx::dwrite()
                     .CreateTextFormat(
                         &HSTRING::from("Segoe UI"),
                         None,
@@ -2160,18 +2176,16 @@ fn placeholder_format() -> Option<IDWriteTextFormat> {
                         DWRITE_FONT_STYLE_NORMAL,
                         DWRITE_FONT_STRETCH_NORMAL,
                         14.0,
-                        &HSTRING::from(""),
+                        &HSTRING::new(),
                     )
-                    .ok()
-                    .inspect(|f| {
-                        let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                    })
-            }
-        };
-    }
-    FORMAT.with(Clone::clone)
+                    .ok()?;
+                let _ = format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                Some(format)
+            })
+            .clone()
+    })
 }
 
 /// Draws a centered neutral gray placeholder message inside `size`.

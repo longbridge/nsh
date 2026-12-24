@@ -135,7 +135,104 @@ The values below are the dark theme's.
   seven glass arches, rendered with NSH's own `<Shader>` on a soft grey-green
   wash, with the name, slogan and platforms in Figtree.
 
+## The mark
+
+The mark, where the design language starts. The files to use are in
+`public/brand/`, shown on the brand page. Their source is in `design/`, which
+the build does not publish: open `design/index.html` in a browser to see the
+marks drawn by `design/mark.js`.
+
+- **Shape.** The logo's own silhouette, unchanged: one unbroken glass arch
+  over a bead. In the logo the arch is never cut, coloured in parts or
+  filled with objects.
+- **Light comes from the upper left**, everywhere. The left shoulder is the
+  brightest place, and the colour deepens downward, alike in both legs: neither
+  side may look heavier. Highlights sit only at the upper left, are gradients rather than flat white, and stop short of the
+  outline, which stays clean and closed.
+- **On light** (`design/nsh-mark-light.png`): the arch is solid, in a deep, rich
+  green that stays clear on white, with a black glass bead. Pale green light falls through the arch onto the ground,
+  short and close, so the mark stays centred; the bead's own shadow is a
+  neutral grey. No dark or grey shadow around the arch.
+- **On dark** (`design/nsh-mark-dark.png`): the arch is the same green,
+  with no cast light; the bead is white glass that lets a
+  little of the ground through.
+- **The bead contrasts with the arch**, in the logo, in lightness, never in another hue and
+  never in the arch's green. What it reflects is the arch, seen from the
+  light's side and blurred, fading out to the right. Two things it must not
+  become: an eye (a closed ring around a dark core) or a dent (a dark middle
+  in the white bead, which should look raised).
+- **Small sizes and one colour.** Below about 24px glass turns to noise, so
+  `nsh-logo-on-light.svg` and `-on-dark.svg` draw the same glass in a few
+  plain layers. `nsh-logo-solid-black.svg` and `-white.svg` are the shape in
+  one flat ink.
+
+Two glass materials (`design/glass-materials.png`), for surfaces and
+illustrations, not for the logo. They are glass first: even all the way
+through and in their own colour, without green in the arch or the bead.
+
+- **Clear**: the body is transparent and shows only the ground behind it; a
+  neutral wall and its lines of light carry the shape.
+- **White**: white throughout, with a faint cool wall. Its bead is white too
+  and mirrors a white arch.
+
+Variants (`design/mark-variants.png`) say something the logo does not, with
+the same glass, light and proportions. They never stand in for the logo:
+
+- **Progress**: the brand's green light inside a stretch of clear glass. It is
+  light, not paint: the glass keeps its wall, lines and highlights unbroken,
+  and the light is strongest in the middle of the tube and thins out slowly
+  toward the wall and along the arch.
+- **Not an alert.** A stretch of red light in clear glass looks like blood in
+  a tube. Alerts use the status colours in their own components.
+- **Colours** (`design/mark-colours.png`): red, yellow, blue, sky and violet,
+  beside the brand's green. The whole arch is one colour, clear and bright,
+  never dark or muddy. The values are `COLOURS` in `design/mark.js`.
+- **Rainbow**: for many-coloured moments. The colours follow the rainbow's
+  order along the arch and blend into each other; there are no blocks, seams
+  or dividers.
+- In the colours and the rainbow the bead is plain white glass, on light and
+  dark alike, with no colour reflected in it: the arch has colour enough.
+- **Mascot**: the bead becomes two eyes, large black glass pupils with a
+  bright highlight and a small second one. Enough white shows, as a crescent
+  on one side, to read as eyes, and no more, or they stare. Both look the
+  same way.
+
+## The crystal tube
+
+Where the mark's design comes from, and the source for new illustrations,
+progress and decoration. The arch is a crystal tube. The glass arc that closes
+the home page is the same tube as a spirit level, and the green is the liquid
+inside it. Open `design/crystal-tube.html` in a browser to see the liquids
+move; it is a study of the direction, not finished artwork.
+
+- **What moves is liquid; what is at rest is glass.** New ideas start from how
+  a liquid flows, settles, fills or finds its level. A change of shape is
+  glass hardening: the colour calms down until one smooth, clear piece is
+  left, never cut facets or a pattern.
+- **One tube, many liquids.** Colour carries a character, not decoration:
+
+  | Liquid | Behaves like | Suits |
+  |---|---|---|
+  | Green | a spirit level, coming back to balance | the brand, stability, alignment |
+  | Honey | thick and slow, filling up | loading, downloads, what builds up |
+  | Red | a thermometer, rising and falling | load, limits, reminders |
+  | Blue | a laboratory line, running through the tube | transfer, sync, messages |
+  | Several, in segments | parts of one arc, as in the memory arcs | shares, make-up, comparison |
+
+- Liquids are clear and bright, lit from the upper left like the mark. Red is
+  a fresh, light red in a narrow bore, never deep or spreading.
+- One idea to a picture. The tube stays simple and round, without lines,
+  scales or marks drawn across it. No vessels that look like laboratory ware,
+  no animals, and no extra light cast under the logo.
+- It is for the brand and for key moments. Everyday controls stay flat (see
+  [Controls](#controls)), and alerts keep the status colours.
+
 ## Controls
+
+Controls are simple. Buttons have one edge and one light; switches, checkboxes,
+radios and toggles are flat; a selected row or a toggle that is on is plain
+grey. Fields keep their border on hover, and pressing never shrinks a control.
+Layered glass is for the large calls to action only.
 
 Every control is a component of `src/components/ui/`, after shadcn/ui:
 `Button` (variants `default` — the citrus primary —, `secondary` — raised —,
@@ -248,9 +345,14 @@ in the room `--arch-room` keeps.
 
 ## Motion
 
-Entrances only: `rise` 620ms `cubic-bezier(.16, 1, .3, 1)`, staggered 70ms,
+Entrances: `rise` 620ms `cubic-bezier(.16, 1, .3, 1)`, staggered 70ms,
 inside `prefers-reduced-motion: no-preference`. The live dot pulses slowly
 (2.4s). Nothing conveys meaning through motion alone.
+
+Changing the theme with the switch crosses the whole page over in one 200ms
+fade (`src/lib/theme-change.ts`, a view transition); the controls' own
+transitions rest meanwhile. With reduced motion, and when the system's own
+theme changes, the theme just changes.
 
 ## Content
 

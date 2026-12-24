@@ -462,11 +462,15 @@ pub(crate) struct Prepared {
     /// The text, when it has more than one paragraph and is ellipsized
     /// after a number of lines.
     paragraphs: Option<Box<str>>,
-    /// The layout's text is cut after the last line that shows (see
-    /// [`PangoTextEngine::configure`]).
-    joined: Cell<bool>,
+    /// The attributes of the whole text, while the layout's text is cut
+    /// after the last line that shows (see [`PangoTextEngine::configure`]).
+    joined: RefCell<Option<pango::AttrList>>,
     /// Font size of the spans, by the byte offset each ends at.
     sizes: Vec<(u32, f32)>,
+    /// How far each span's baseline is above its line's (points,
+    /// `ResolvedTextStyle::baseline_shift`), by the byte offset it ends at;
+    /// empty when none is shifted.
+    shifts: Vec<(u32, f32)>,
     /// Extra width lines may take when breaking (Pango units): letter
     /// spacing ends a line measured without a width, but counts when a
     /// width is set.
@@ -541,6 +545,8 @@ struct ReflowRun {
     /// line height, as Pango boxes each run of a line.
     above: i32,
     below: i32,
+    /// How far its baseline is above the line's (points).
+    shift: f32,
 }
 
 /// A line broken from a [`Reflow`].
@@ -653,6 +659,31 @@ type LayoutPool = RefCell<Vec<pango::Layout>>;
 /// At most this many spare layouts per direction.
 const LAYOUT_POOL_SIZE: usize = 256;
 
+impl Prepared {
+    /// How far the baseline of the text at the byte offset `byte` is above
+    /// its line's (points).
+    fn shift_at(&self, byte: i32) -> f32 {
+        self.shifts
+            .get(self.shifts.partition_point(|&(end, _)| end as i32 <= byte))
+            .or(self.shifts.last())
+            .map_or(0.0, |&(_, shift)| shift)
+    }
+}
+
+/// What the line of a run whose baseline is shifted by `shift` holds for it
+/// above and below its baseline (Pango units). In lines as tall as their
+/// fonts, the run's line box moved with it; with a fixed `lineHeight`
+/// (`strut`: the paragraph's box), that line height, grown only where the
+/// run's font reaches past it, as for an attachment.
+fn shifted_box(metrics: FontMetrics, shift: i32, fixed: bool, strut: (i32, i32)) -> (i32, i32) {
+    let (up, down) = if fixed {
+        (metrics.ascent, metrics.descent)
+    } else {
+        metrics.line_box()
+    };
+    ((up + shift).max(strut.0), (down - shift).max(strut.1))
+}
+
 /// What [`natural_line_heights`] measures the line heights from: the
 /// attributes without them, and its inputs.
 struct NaturalHeights {
@@ -662,6 +693,7 @@ struct NaturalHeights {
     root_height: i32,
     fixed: Vec<(u32, u32)>,
     strut_box: Option<(i32, i32)>,
+    shifted: bool,
 }
 
 /// A font's vertical metrics (Pango units).
@@ -703,8 +735,9 @@ pub(crate) struct PangoTextEngine {
 }
 
 /// The spans on the root's line height (byte ranges) and the strut's box
-/// (above and below the baseline, Pango units).
-type StrutRuns<'a> = (&'a [(u32, u32)], Option<(i32, i32)>);
+/// (above and below the baseline, Pango units), and whether some span's
+/// baseline is shifted.
+type StrutRuns<'a> = (&'a [(u32, u32)], Option<(i32, i32)>, bool);
 
 /// Sets the line height of spans without one to their font's natural
 /// height (`natural`: byte range and [`FontMetrics::line_box`] of the spans'
@@ -719,6 +752,11 @@ type StrutRuns<'a> = (&'a [(u32, u32)], Option<(i32, i32)>);
 /// onto its ascent and descent; glyphs are drawn on the line's baseline,
 /// so the rise moves only the box. Finding them takes a layout pass,
 /// skipped for ASCII text (no fallback).
+///
+/// Spans with a baseline shift are in `natural` with the box their line has
+/// to hold for them ([`shifted_box`]) and have their shift as a rise, which
+/// keeps their runs apart from the text around them; the rise their box
+/// needs takes its place.
 fn natural_line_heights(
     layout: &pango::Layout,
     attrs: &pango::AttrList,
@@ -726,7 +764,7 @@ fn natural_line_heights(
     natural: &[(u32, u32, i32, i32)],
     placeholders: &[(u32, u32)],
     root_height: i32,
-    (fixed, strut_box): StrutRuns,
+    (fixed, strut_box, shifted): StrutRuns,
 ) {
     if natural.is_empty() && (fixed.is_empty() || strut_box.is_none()) {
         return;
@@ -735,7 +773,7 @@ fn natural_line_heights(
     // primary font's.
     let mut fallbacks: Vec<(u32, u32, i32, i32)> = Vec::new();
     // Spans in more than one font may sit off the strut even in ASCII.
-    if !s.is_ascii() || (strut_box.is_some() && fixed.len() > 1) {
+    if !s.is_ascii() || shifted || (strut_box.is_some() && fixed.len() > 1) {
         let mut iter = layout.iter();
         loop {
             if let Some(run) = iter.run_readonly() {
@@ -756,9 +794,7 @@ fn natural_line_heights(
                     .filter(|_| fixed.iter().any(|&(a, b)| start >= a && end <= b));
                 if let Some((up, down)) = strut_run {
                     let (_, logical) = iter.run_extents();
-                    let (_, line) = iter.line_extents();
-                    let own_y = iter.line_readonly().map_or(0, |l| l.extents().1.y());
-                    let baseline = line.y() - own_y;
+                    let baseline = iter.baseline();
                     let above = baseline - logical.y();
                     let below = logical.y() + logical.height() - baseline;
                     // Pango spreads the leading evenly around the run's
@@ -772,17 +808,7 @@ fn natural_line_heights(
                     // moved by the baseline Pango aligns the line's runs
                     // to), around the line's baseline.
                     let (_, logical) = iter.run_extents();
-                    let (_, line) = iter.line_extents();
-                    let (_, own) = iter.line_readonly().map_or_else(
-                        || {
-                            (
-                                pango::Rectangle::new(0, 0, 0, 0),
-                                pango::Rectangle::new(0, 0, 0, 0),
-                            )
-                        },
-                        |l| l.extents(),
-                    );
-                    let baseline = line.y() - own.y();
+                    let baseline = iter.baseline();
                     let above = baseline - logical.y();
                     let below = logical.y() + logical.height() - baseline;
                     // Pango moves the box up by half the leading; the rise
@@ -793,7 +819,15 @@ fn natural_line_heights(
                     let target = ascent + (height - ascent - descent) / 2;
                     let rise = target - above - (height - above - below) / 2;
                     if rise != 0 {
-                        fallbacks.push((start, end, ascent + descent, rise));
+                        // On top of the baseline shift it was placed with.
+                        let shift = item
+                            .analysis()
+                            .extra_attrs()
+                            .iter()
+                            .filter(|a| a.type_() == pango::AttrType::Rise)
+                            .find_map(|a| Some(a.downcast_ref::<pango::AttrInt>()?.value()))
+                            .unwrap_or(0);
+                        fallbacks.push((start, end, ascent + descent, rise + shift));
                     }
                 }
             }
@@ -835,7 +869,7 @@ fn natural_line_heights(
         if height > 0 {
             insert(start, end, height);
         }
-        if rise != 0 {
+        if rise != 0 || shifted {
             let mut attr = pango::AttrInt::new_rise(rise);
             attr.set_start_index(start);
             attr.set_end_index(end);
@@ -1174,7 +1208,7 @@ impl PangoTextEngine {
             &n.natural,
             &n.placeholders,
             n.root_height,
-            (&n.fixed, n.strut_box),
+            (&n.fixed, n.strut_box, n.shifted),
         );
     }
 
@@ -1423,6 +1457,7 @@ impl PangoTextEngine {
                 end: glyphs.len() as u32,
                 above: -y,
                 below: y + height,
+                shift: p.shift_at(offset),
             });
             if !iter.next_run() {
                 break;
@@ -1519,10 +1554,9 @@ impl PangoTextEngine {
             layout.set_height(if p.no_wrap { -1 } else { -(p.max_lines as i32) });
             Self::refresh_natural(p);
         } else {
-            if p.joined.replace(false)
-                && let Some(text) = &p.paragraphs
-            {
+            if let (Some(attrs), Some(text)) = (p.joined.take(), &p.paragraphs) {
                 layout.set_text(text);
+                layout.set_attributes(Some(&attrs));
             }
             layout.set_ellipsize(pango::EllipsizeMode::None);
             layout.set_height(-1);
@@ -1548,7 +1582,16 @@ impl PangoTextEngine {
                         cut.push_str(&text[..end]);
                         cut.push('\u{2026}');
                         layout.set_text(&cut);
-                        p.joined.set(true);
+                        // The ellipsis stands where the break did, and is
+                        // three bytes long: an attribute that ended or began
+                        // after a break of one would split it, and its pieces
+                        // draw as missing glyphs.
+                        let attrs = layout.attributes().unwrap_or_default();
+                        if let Some(cut) = attrs.copy() {
+                            cut.update(end as i32 + 1, 0, 2);
+                            layout.set_attributes(Some(&cut));
+                        }
+                        p.joined.replace(Some(attrs));
                     }
                 }
                 layout.set_ellipsize(p.ellipsize);
@@ -1666,6 +1709,21 @@ impl TextEngine for PangoTextEngine {
         } else {
             None
         };
+        if s.is_empty() {
+            // No span sets the height of its one line. Pango reads the
+            // attributes at a line's start, past the text's end here.
+            let height = if root_height > 0 {
+                root_height
+            } else {
+                let desc = font_description(&root_strut, &self.ui_family);
+                let (up, down) = self.natural_metrics(context, &desc).line_box();
+                up + down
+            };
+            let mut attr = pango::AttrInt::new_line_height_absolute(height);
+            attr.set_start_index(0);
+            attr.set_end_index(u32::MAX);
+            attrs.insert(attr);
+        }
         // The attachments' placeholders (byte ranges): they make their
         // line as tall as they are.
         let mut placeholders = Vec::with_capacity(text.attachments.len());
@@ -1682,12 +1740,20 @@ impl TextEngine for PangoTextEngine {
         let mut natural = Vec::new();
         // Spans on the root's line height (byte ranges).
         let mut fixed = Vec::new();
+        let shifted = text
+            .spans
+            .iter()
+            .any(|s| s.start < s.end && s.style.baseline_shift != Points::ZERO);
+        let mut shifts = Vec::new();
         let mut at = (0usize, 0u32);
         for span in &text.spans {
             let start = utf16_to_byte(s, at, span.start);
             let end = utf16_to_byte(s, (start, span.start), span.end);
             at = (end, span.end);
             sizes.push((end as u32, span.style.font_size.0));
+            if shifted {
+                shifts.push((end as u32, span.style.baseline_shift.0));
+            }
             if start >= end {
                 continue;
             }
@@ -1713,7 +1779,17 @@ impl TextEngine for PangoTextEngine {
             // ([`natural_line_heights`]): a fallback font (CJK, emoji) must
             // not grow them, or an input grows when the user types Chinese
             // (UIKit keeps the font's line height too).
-            if style.line_height.0 > 0.0 {
+            if style.baseline_shift != Points::ZERO {
+                let shift = to_pango(style.baseline_shift.0);
+                insert(pango::AttrInt::new_rise(shift).into());
+                let (up, down) = shifted_box(
+                    self.natural_metrics(context, &desc),
+                    shift,
+                    style.line_height.0 > 0.0,
+                    strut_box.unwrap_or_default(),
+                );
+                natural.push((start, end, up, down));
+            } else if style.line_height.0 > 0.0 {
                 // Not on the attachments' placeholders: Pango gives every
                 // run under it exactly that height, so an attachment
                 // taller than the line would not grow it. Their shapes
@@ -1732,7 +1808,9 @@ impl TextEngine for PangoTextEngine {
                     if a > from {
                         let mut attr = pango::AttrInt::new_line_height_absolute(height);
                         attr.set_start_index(from);
-                        attr.set_end_index(a);
+                        // On past the text's end, for the empty line after
+                        // a final break: it starts there.
+                        attr.set_end_index(if a as usize == s.len() { u32::MAX } else { a });
                         attrs.insert(attr);
                     }
                     from = from.max(b);
@@ -1830,7 +1908,7 @@ impl TextEngine for PangoTextEngine {
             &natural,
             &placeholders,
             root_height,
-            (&fixed, strut_box),
+            (&fixed, strut_box, shifted),
         );
         let natural = base.map(|attrs| NaturalHeights {
             attrs,
@@ -1839,6 +1917,7 @@ impl TextEngine for PangoTextEngine {
             root_height,
             fixed,
             strut_box,
+            shifted,
         });
         let natural_for = Cell::new((layout.width(), layout.text().len() as i32));
         let flush = match alignment {
@@ -1869,8 +1948,9 @@ impl TextEngine for PangoTextEngine {
                 && text.ellipsize != EllipsizeMode::Clip
                 && s.contains(['\n', '\r', '\u{2029}']))
             .then(|| s.into()),
-            joined: Cell::new(false),
+            joined: RefCell::new(None),
             sizes,
+            shifts,
             slack: text
                 .spans
                 .iter()
@@ -1996,6 +2076,7 @@ impl TextEngine for PangoTextEngine {
                         last.id = GLYPH_EMPTY;
                     }
                     let start = x;
+                    let baseline = baseline - run.shift;
                     x += glyphs.iter().map(|g| g.width).sum::<i32>();
                     let font = &run.font;
                     if font.size > em {
@@ -2004,7 +2085,9 @@ impl TextEngine for PangoTextEngine {
                     }
                     match out.runs[first..].last_mut() {
                         // Pango's runs, merged where the font goes on.
-                        Some(last) if Arc::ptr_eq(&last.font, font) => {
+                        Some(last)
+                            if Arc::ptr_eq(&last.font, font) && last.baseline == baseline =>
+                        {
                             last.glyphs.extend(glyphs);
                             last.end = from_pango(x);
                         }
@@ -2086,6 +2169,7 @@ impl TextEngine for PangoTextEngine {
                     .or(prepared.sizes.last())
                     .map_or(base_size, |&(_, size)| size);
                 let font = self.font_info(&item.analysis().font(), size);
+                let baseline = baseline - prepared.shift_at(offset);
                 let rtl = item.analysis().level() % 2 == 1;
                 let ellipsis = item.analysis().flags() & ANALYSIS_FLAG_IS_ELLIPSIS != 0;
                 if font.size > em {
@@ -2709,43 +2793,72 @@ pub(crate) fn selectable(state: &ViewState) -> bool {
     state.text.as_ref().is_some_and(|t| t.text.is_selectable())
 }
 
-/// Draws a text view's text.
-/// How far below the bottom of its frame a text's underlines may reach
-/// (points; 0 without underlines), at most: a font's underline, an
-/// `underlineOffset` or a thick `decorationThickness` can pass the line's
-/// descent, and its view widens the clip and damage of its content by
-/// this much, as a browser draws decorations outside the box
-/// (`overflow: hidden` still cuts them). Counted from the baseline, more
-/// than it can pass the frame by.
-pub(crate) fn underline_overflow(state: &ViewState) -> f32 {
-    let Some(drawn) = &state.text else { return 0.0 };
-    let underlined = || {
-        drawn
-            .text
-            .spans
-            .iter()
-            .filter(|s| s.style.decoration.underline)
+/// How far above and below its frame a text's glyphs and underlines may
+/// reach (points): glyphs under a `lineHeight` shorter than their font, in a
+/// taller fallback font, or in a frame that rounding made a pixel shorter
+/// than the text. Its view widens the clip and damage of its content by
+/// this much, as a browser draws text outside the box (`overflow: hidden`
+/// still cuts it).
+pub(crate) fn vertical_overflow(state: &ViewState) -> (f32, f32) {
+    let Some(drawn) = &state.text else {
+        return (0.0, 0.0);
     };
-    if underlined().next().is_none() {
-        return 0.0;
-    }
     let Some(layout) = drawn.layout.downcast::<LinuxLayout>() else {
-        return 0.0;
+        return (0.0, 0.0);
     };
-    // The font's line: its bottom below the baseline, a point more for the
-    // thickness rounded to pixels (more than it can pass the frame by).
-    let font = layout
-        .runs
-        .iter()
-        .map(|run| run.font.underline.1 - run.font.underline.0 + 1.0)
-        .fold(0.0, f32::max);
-    // An explicit `underlineOffset` or `decorationThickness` may reach
-    // further.
-    underlined().fold(font, |most, s| {
-        let thickness = s.style.decoration_thickness.map_or(font, |t| t.0 + 1.0);
-        let offset = s.style.underline_offset.map_or(font, |o| o.0);
-        most.max(offset.max(0.0) + thickness)
-    })
+    layout_vertical_overflow(
+        &drawn.text,
+        layout,
+        drawn.content.origin.y.0,
+        state.frame.size.height.0,
+    )
+}
+
+/// [`vertical_overflow`] of `layout`, `top` below the top of a frame
+/// `height` tall.
+fn layout_vertical_overflow(
+    text: &AttributedText,
+    layout: &LinuxLayout,
+    top: f32,
+    height: f32,
+) -> (f32, f32) {
+    let (mut above, mut below) = (0.0f32, 0.0f32);
+    for line in &layout.lines {
+        // Only of lines whose box or baseline is in the frame: a box too
+        // short for its text still cuts the lines past it. The box counts too
+        // because a `lineHeight` well under the font's puts the baseline at
+        // its bottom, which rounding to pixels leaves outside the frame: up
+        // to a point, so a box may pass the frame by as much.
+        let (y, baseline) = (top + line.info.y.0, top + line.baseline);
+        let boxed = y >= -1.0 && y + line.info.height.0 <= height + 1.0;
+        if !boxed && !(0.0..=height).contains(&baseline) {
+            continue;
+        }
+        for run in &layout.runs[line.runs.clone()] {
+            above = above.max(run.font.extents.0 - baseline);
+            below = below.max(baseline + run.font.extents.1 - height);
+        }
+    }
+    let underlined = || text.spans.iter().filter(|s| s.style.decoration.underline);
+    if underlined().next().is_some() {
+        // The font's line: its bottom below the baseline, a point more for
+        // the thickness rounded to pixels. Counted from the baseline, more
+        // than it can pass the frame by.
+        let font = layout
+            .runs
+            .iter()
+            .map(|run| run.font.underline.1 - run.font.underline.0 + 1.0)
+            .fold(0.0, f32::max);
+        // An explicit `underlineOffset` or `decorationThickness` may reach
+        // further.
+        let underline = underlined().fold(font, |most, s| {
+            let thickness = s.style.decoration_thickness.map_or(font, |t| t.0 + 1.0);
+            let offset = s.style.underline_offset.map_or(font, |o| o.0);
+            most.max(offset.max(0.0) + thickness)
+        });
+        below = below.max(underline);
+    }
+    (above.ceil(), below.ceil())
 }
 
 /// Paints the view's background (`paint`) inside its text's glyphs only,
@@ -2919,8 +3032,11 @@ fn build(
                 i = j;
                 continue;
             }
+            // GSK drops empty glyphs (tabs), their advance too: it goes to the
+            // glyph before them.
+            let drawn = glyphs.iter().filter(|g| g.id != GLYPH_EMPTY).count();
             let mut string = pango::GlyphString::new();
-            string.set_size(glyphs.len() as i32);
+            string.set_size(drawn as i32);
             let mut width = 0;
             // Glyphs start on whole device pixels (rounding the pen, so the
             // run keeps its laid out width): GSK rasterizes a glyph once
@@ -2928,28 +3044,44 @@ fn build(
             // the first frame's glyph work several times what it needs.
             let origin = (x / px).round() * px;
             let mut pen = x - origin;
-            let mut snapped = 0.0f32;
-            for (info, g) in string.glyph_info_mut().iter_mut().zip(glyphs) {
+            // Where the glyph being placed starts, and the first one drawn.
+            let (mut start, mut first) = (0.0f32, 0.0f32);
+            let mut infos = string.glyph_info_mut().iter_mut();
+            let mut glyphs_left = glyphs.iter().peekable();
+            while let Some(g) = glyphs_left.next() {
+                width += g.width;
+                pen += from_pango(g.width);
+                if g.id == GLYPH_EMPTY {
+                    // Before the first glyph: that one starts after it.
+                    start = (pen / px).round() * px;
+                    first = start;
+                    continue;
+                }
+                while let Some(empty) = glyphs_left.next_if(|g| g.id == GLYPH_EMPTY) {
+                    width += empty.width;
+                    pen += from_pango(empty.width);
+                }
+                let Some(info) = infos.next() else { break };
                 info.set_glyph(g.id);
                 let geometry = info.geometry_mut();
-                pen += from_pango(g.width);
                 let next = (pen / px).round() * px;
-                geometry.set_width(pango::units_from_double(f64::from(next - snapped)));
-                snapped = next;
+                geometry.set_width(pango::units_from_double(f64::from(next - start)));
+                start = next;
                 geometry.set_x_offset(g.x_offset);
                 geometry.set_y_offset(g.y_offset);
                 // SAFETY: `as_ptr` points at the `PangoGlyphInfo` this
                 // exclusively borrowed `GlyphInfo` wraps.
                 unsafe { (*info.as_ptr()).attr.is_cluster_start = g.attr };
-                width += g.width;
             }
             let width = from_pango(width);
-            if let Some(node) = gsk::TextNode::new(
-                &font,
-                &string,
-                &crate::decor::rgba(style.color),
-                &graphene::Point::new(origin, baseline),
-            ) {
+            if drawn > 0
+                && let Some(node) = gsk::TextNode::new(
+                    &font,
+                    &string,
+                    &crate::decor::rgba(style.color),
+                    &graphene::Point::new(origin + first, baseline),
+                )
+            {
                 snapshot.append_node(node);
             }
             if !style.decoration.is_none() {
@@ -3331,11 +3463,11 @@ pub(crate) struct Selection {
     dragging: Cell<bool>,
     /// The press began over a press target (links, `onPress`).
     over_press: Cell<bool>,
-    /// The view's controllers (click, drag, keys, focus).
-    controllers: [gtk::EventController; 4],
-    /// While there is a selection: the window's controller that clears it
-    /// on presses elsewhere.
-    outside: RefCell<Option<(gtk::Widget, gtk::EventController)>>,
+    /// The view's controllers (click, drag, keys).
+    controllers: [gtk::EventController; 3],
+    /// While there is a selection: the window, with its controller and
+    /// handler that clear it on presses and on the focus going elsewhere.
+    outside: RefCell<Option<(gtk::Window, gtk::EventController, glib::SignalHandlerId)>>,
 }
 
 impl Selection {
@@ -3346,7 +3478,6 @@ impl Selection {
         let drag = gtk::GestureDrag::new();
         drag.set_button(gtk::gdk::BUTTON_PRIMARY);
         let keys = gtk::EventControllerKey::new();
-        let focus = gtk::EventControllerFocus::new();
         let selection = Rc::new(Selection {
             range: Cell::new(None),
             anchor: Cell::new((0, 0)),
@@ -3357,7 +3488,6 @@ impl Selection {
                 click.clone().upcast(),
                 drag.clone().upcast(),
                 keys.clone().upcast(),
-                focus.clone().upcast(),
             ],
             outside: RefCell::new(None),
         });
@@ -3414,21 +3544,6 @@ impl Selection {
             }
             glib::Propagation::Stop
         });
-        let weak = view.downgrade();
-        focus.connect_leave(move |_| {
-            // The window going to the background keeps its focus widget,
-            // and so the selection.
-            if let Some(view) = weak.upgrade()
-                && !view
-                    .root()
-                    .and_then(|r| r.focus())
-                    .is_none_or(|f| &f == view.upcast_ref::<gtk::Widget>() || f.is_ancestor(&view))
-            {
-                // Its edit menu (a popover, which leaves the window with no
-                // focus widget) keeps it too.
-                select(&view, None);
-            }
-        });
         for c in &selection.controllers {
             view.add_controller(c.clone());
         }
@@ -3463,6 +3578,17 @@ impl Selection {
         self.release(view);
     }
 
+    /// The mouse, still down, selects no more: moving on would select
+    /// again, and take the focus with it.
+    fn stop_drag(&self) {
+        // Not dragging first: the reset's `drag-end` must not copy the
+        // partial selection to the primary selection.
+        self.dragging.set(false);
+        if let Some(drag) = self.controllers[1].downcast_ref::<gtk::Gesture>() {
+            drag.reset();
+        }
+    }
+
     /// Gives up what a selection took of the keyboard: GTK leaves the
     /// focus on a widget that stops being focusable, and a focused view
     /// still takes Ctrl+A, Ctrl+C and Ctrl+Insert for a selection that is
@@ -3472,15 +3598,17 @@ impl Selection {
         crate::key_focus::blur(view);
     }
 
-    /// Starts or stops clearing the selection on presses outside `view`.
+    /// Starts or stops clearing the selection as a press or the keyboard
+    /// focus goes outside `view`.
     fn watch_outside(&self, view: &NshView, on: bool) {
-        if let Some((root, controller)) = self.outside.take() {
-            root.remove_controller(&controller);
+        if let Some((window, controller, handler)) = self.outside.take() {
+            window.remove_controller(&controller);
+            window.disconnect(handler);
         }
         if !on {
             return;
         }
-        let Some(root) = view.root().map(|r| r.upcast::<gtk::Widget>()) else {
+        let Some(window) = view.root().and_downcast::<gtk::Window>() else {
             return;
         };
         let legacy = gtk::EventControllerLegacy::new();
@@ -3521,8 +3649,17 @@ impl Selection {
             }
             glib::Propagation::Proceed
         });
-        root.add_controller(legacy.clone());
-        self.outside.replace(Some((root, legacy.upcast())));
+        window.add_controller(legacy.clone());
+        let weak = view.downgrade();
+        let handler = window.connect_focus_widget_notify(move |window| {
+            if let Some(view) = weak.upgrade()
+                && crate::key_focus::settled_outside(window, &view)
+            {
+                clear_selection(&view);
+            }
+        });
+        self.outside
+            .replace(Some((window, legacy.upcast(), handler)));
     }
 }
 
@@ -3533,12 +3670,7 @@ pub(crate) fn responder_granted(responder: &NshView) {
     let mut current = Some(responder.clone());
     while let Some(view) = current {
         if let Some(s) = view_selection(&view) {
-            // Not dragging first: the reset's `drag-end` must not copy the
-            // partial selection to the primary selection.
-            s.dragging.set(false);
-            if let Some(drag) = s.controllers[1].downcast_ref::<gtk::Gesture>() {
-                drag.reset();
-            }
+            s.stop_drag();
             if s.range.get().is_some() {
                 select(&view, None);
             }
@@ -3588,8 +3720,12 @@ fn select(view: &NshView, range: Option<(u32, u32)>) {
     }
 }
 
-/// Clears the selection of `view`'s own text, and its focus with it.
+/// Clears the selection of `view`'s own text, its focus and the drag
+/// selecting it.
 pub(crate) fn clear_selection(view: &NshView) {
+    if let Some(s) = view_selection(view) {
+        s.stop_drag();
+    }
     select(view, None);
 }
 
@@ -3953,14 +4089,18 @@ impl LinuxLayout {
     ) {
         for line in &self.lines {
             let runs = &self.runs[line.runs.clone()];
-            let Some(baseline) = runs.first().map(|r| r.baseline) else {
+            if runs.is_empty() {
                 continue;
-            };
+            }
+            let baseline = line.baseline;
             let mut pieces: Vec<_> = runs
                 .iter()
                 .flat_map(|run| {
                     let mut gx = run.x;
+                    // A shifted run's box goes with its glyphs.
+                    let shift = baseline - run.baseline;
                     let (ascent, descent) = run.font.extents;
+                    let (ascent, descent) = (ascent + shift, descent - shift);
                     run.glyphs.iter().map(move |g| {
                         let x = gx;
                         let width = from_pango(g.width);
@@ -4923,6 +5063,13 @@ mod tests {
             assert_eq!(selected(&view), (Some((0, 4)), true, true, true));
             select(&view, None);
             assert_eq!(selected(&view), (None, false, false, false));
+            // One ended while the mouse drags it (its pane hid) ends the
+            // drag, which would select again as the mouse moves on.
+            view_selection(&view).unwrap().dragging.set(true);
+            select(&view, Some((0, 4)));
+            clear_selection(&view);
+            assert_eq!(selected(&view), (None, false, false, false));
+            assert!(!view_selection(&view).unwrap().dragging.get());
             window.destroy();
         });
     }
@@ -5106,6 +5253,43 @@ mod tests {
             let p = engine.prepare(&t);
             engine.measure(&p, None).height
         });
+    }
+
+    /// Text cut at a line break ends with one ellipsis glyph and nothing
+    /// after it, whatever ends or begins at the break: a run in a fallback
+    /// font, or a span.
+    #[test]
+    fn an_ellipsis_at_a_line_break_is_not_split() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle::default();
+        let small = ResolvedTextStyle {
+            font_size: Points(9.0),
+            ..style
+        };
+        let shape = |parts: &[(&str, ResolvedTextStyle)]| {
+            let mut t = text(parts);
+            t.max_lines = 1;
+            t.ellipsize = EllipsizeMode::Tail;
+            let prepared = engine.prepare(&t);
+            // Cut, whole and cut again: the whole text's attributes are back
+            // in between.
+            let narrow = engine.measure(&prepared, Some(Points(300.0)));
+            let _ = engine.layout(&prepared, narrow);
+            assert_eq!(engine.measure(&prepared, Some(Points(300.0))), narrow);
+            (narrow.width, prepared.layout.unknown_glyphs_count())
+        };
+        for (cut, whole) in [
+            ("第一行\n第二行", "第一行…"),
+            ("第一行\n\n第二行", "第一行…"),
+            ("第一行\r\n第二行", "第一行…"),
+            ("First\n第二行", "First…"),
+            ("Hi 👋\nThere", "Hi 👋…"),
+        ] {
+            assert_eq!(shape(&[(cut, style)]), shape(&[(whole, style)]), "{cut:?}");
+        }
+        let whole = shape(&[("Title…", style)]);
+        assert_eq!(shape(&[("Title\n", style), ("Body", small)]), whole);
+        assert_eq!(shape(&[("Title\n", style), ("正文", small)]), whole);
     }
 
     /// An end ellipsis follows no whitespace (#4681): Pango ends a cut line
@@ -5384,6 +5568,39 @@ mod tests {
         MAIN_FONTS.with_borrow_mut(|fonts| *fonts = None);
     }
 
+    /// Preparing a paragraph takes time by its length, also with several
+    /// fonts in it.
+    #[test]
+    #[ignore = "micro-benchmark; run with --ignored --nocapture"]
+    fn bench_prepare_mixed_paragraph() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle {
+            font_size: Points(14.0),
+            ..Default::default()
+        };
+        for (name, piece) in [
+            (
+                "Chinese and Latin",
+                "\u{65b0}\u{7248} NSH \u{652f}\u{6301} Linux \u{548c} Windows\u{ff0c}",
+            ),
+            ("Latin", "The new version starts faster. "),
+        ] {
+            for chars in [500, 1000, 2000, 4000] {
+                let s: String = piece.chars().cycle().take(chars).collect();
+                let whole = text(&[(&s, style)]);
+                let mut times: Vec<_> = (0..15)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        std::hint::black_box(engine.prepare(&whole));
+                        start.elapsed()
+                    })
+                    .collect();
+                times.sort_unstable();
+                println!("{name}, {chars} characters: {:?}", times[7]);
+            }
+        }
+    }
+
     #[test]
     #[ignore = "micro-benchmark; run with --ignored --nocapture"]
     fn bench_main_font_lookup() {
@@ -5617,6 +5834,99 @@ mod tests {
         assert!(rects[1].1 > rects[0].1);
     }
 
+    /// The text after a tab is drawn at the tab's stop, every 8 spaces, on
+    /// each line and whichever way the text is aligned.
+    #[test]
+    fn text_is_drawn_at_its_tab_stops() {
+        /// Where the glyphs of the text nodes under `node` start.
+        fn starts(node: &gsk::RenderNode, out: &mut Vec<f32>) {
+            if let Some(c) = node.downcast_ref::<gsk::ContainerNode>() {
+                (0..c.n_children()).for_each(|i| starts(&c.child(i), out));
+            } else if let Some(t) = node.downcast_ref::<gsk::TextNode>() {
+                let mut x = t.offset().x();
+                for g in t.glyphs() {
+                    out.push(x);
+                    x += from_pango(g.geometry().width());
+                }
+            }
+        }
+        crate::gtk_test::run(|| {
+            let engine = PangoTextEngine::new("sans-serif".into());
+            let style = ResolvedTextStyle::default();
+            let draw = |source: &str, align: TextAlign, width: f32| {
+                let mut t = text(&[(source, style)]);
+                t.align = align;
+                let prepared = engine.prepare(&t);
+                engine.measure(&prepared, Some(Points(width)));
+                let size = Size::new(Points(width), Points(100.0));
+                let layout = engine.layout(&prepared, size);
+                let l = layout.downcast::<LinuxLayout>().unwrap();
+                let content =
+                    Bounds::new(nsh_core::geometry::point(Points(0.0), Points(0.0)), size);
+                let mut drawn = Vec::new();
+                starts(&build(&t, l, content).unwrap(), &mut drawn);
+                // Where the caret stands before each letter: the glyphs are
+                // drawn there.
+                let mut laid_out = Vec::new();
+                for run in &l.runs {
+                    let mut x = run.x;
+                    for g in &run.glyphs {
+                        if g.id != GLYPH_EMPTY {
+                            laid_out.push(x);
+                        }
+                        x += from_pango(g.width);
+                    }
+                }
+                assert_eq!(drawn.len(), laid_out.len(), "{source:?}");
+                for (a, b) in drawn.iter().zip(&laid_out) {
+                    assert!(
+                        (a - b).abs() <= 0.51,
+                        "{source:?} {align:?}: drawn at {drawn:?}, laid out at {laid_out:?}"
+                    );
+                }
+                // The caret, a click and the highlight of each tab agree.
+                let mut clusters = Vec::new();
+                for line in &l.lines {
+                    l.line_clusters(line, &mut clusters);
+                    LinuxLayout::set_ends(line, &mut clusters);
+                    let tab = u16::from(b'\t');
+                    let units: Vec<u16> = source.encode_utf16().collect();
+                    // (One a line breaks after has no width, as a space.)
+                    for c in clusters
+                        .iter()
+                        .filter(|c| units[c.start as usize] == tab && c.end < line.info.end)
+                    {
+                        assert!(c.x1 > c.x0, "{source:?}: a tab without a width");
+                        let y = line.info.y.0 + 2.0;
+                        let near_left = l.hit_test(c.x0 + (c.x1 - c.x0) * 0.2, y);
+                        assert_eq!(near_left.offset, c.left_offset(), "{source:?}");
+                        let mut rects = Vec::new();
+                        l.range_rects(c.start..c.end, &mut rects);
+                        assert_eq!(rects.len(), 1, "{source:?}");
+                        let (x, w) = (rects[0].origin.x.0, rects[0].size.width.0);
+                        assert!((x - c.x0).abs() < 0.01 && (x + w - c.x1).abs() < 0.01);
+                    }
+                }
+                drawn
+            };
+            // Over many spaces: a measured width is a whole number of pixels.
+            let wide = format!("a{}a", " ".repeat(80));
+            let width = |source| engine.measure(&engine.prepare(&text(&[(source, style)])), None);
+            let space = (width(&wide).width - width("aa").width) / 80.0;
+            let xs = draw("a\tb\tcc\td", TextAlign::Left, 400.0);
+            for (n, x) in [xs[1], xs[2], xs[4]].into_iter().enumerate() {
+                let stop = (n + 1) as f32 * 8.0 * space.0;
+                assert!((x - stop).abs() < 8.0, "{x} is not at {stop}");
+            }
+            draw("\ta\t\tb", TextAlign::Left, 400.0);
+            draw("aa\tbb cc\tdd ee\tff", TextAlign::Left, 70.0);
+            draw("א\tב\tגג", TextAlign::Auto, 200.0);
+            for align in [TextAlign::Center, TextAlign::Right] {
+                draw("a\tb\tcc\td", align, 200.0);
+            }
+        });
+    }
+
     #[test]
     fn carets_and_highlights() {
         let engine = PangoTextEngine::new("sans-serif".into());
@@ -5664,6 +5974,131 @@ mod tests {
         // Right to left: the right edge is the start.
         assert_eq!(l.hit_test(size.width.0 + 5.0, 2.0).offset, 0);
         assert_eq!(l.hit_test(-5.0, 2.0).offset, 9);
+    }
+
+    /// `verticalAlign` on a span (`baseline_shift`): its glyphs, background
+    /// and decorations are that far up, and its line grows where it
+    /// reaches past the line's other text (with a fixed `lineHeight`, past
+    /// that), as on the other platforms.
+    #[test]
+    fn a_shifted_run_moves_and_its_line_holds_it() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let background = nsh_core::TextBackground {
+            color: nsh_core::Color(0xeeee_eeff),
+            radius: Points(0.0),
+            node: 4,
+            top: Default::default(),
+            bottom: Default::default(),
+        };
+        let shifted = |sup: &str, shift: f32, line_height: f32| {
+            let base = ResolvedTextStyle {
+                font_size: Points(14.0),
+                line_height: Points(line_height),
+                ..Default::default()
+            };
+            let small = ResolvedTextStyle {
+                font_size: Points(10.0),
+                baseline_shift: Points(shift),
+                background: Some(background),
+                ..base
+            };
+            text(&[("x", base), (sup, small), ("y", base)])
+        };
+        // The line's height and baseline, how far above it each run is, and
+        // the background's top and bottom below the shifted baseline.
+        let laid_out = |t: &AttributedText, width: Option<f32>| {
+            let prepared = engine.prepare(t);
+            // At another width first: lines broken from kept glyphs agree.
+            for width in [Some(300.0), Some(200.0), width] {
+                engine.measure(&prepared, width.map(Points));
+            }
+            let size = engine.measure(&prepared, width.map(Points));
+            let layout = engine.layout(&prepared, size);
+            let l = layout.downcast::<LinuxLayout>().unwrap();
+            let last = l.lines.last().unwrap();
+            let bottom = (last.info.y + last.info.height).0;
+            assert!((bottom - size.height.0).abs() < 0.01, "{bottom} {size:?}");
+            let line = &l.lines[0];
+            let runs = &l.runs[line.runs.clone()];
+            let ups: Vec<f32> = runs.iter().map(|r| line.baseline - r.baseline).collect();
+            let mut rects = Vec::new();
+            l.background_rects(t, |_, y, _, h, _, _| rects.push((y, h)));
+            let extents = runs[1].font.extents;
+            assert!(
+                (rects[0].0 - (runs[1].baseline - extents.0)).abs() < 0.01
+                    && (rects[0].1 - extents.0 - extents.1).abs() < 0.01,
+                "{rects:?}"
+            );
+            (line.info.height.0, line.baseline, ups)
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+        let at = |shift, line_height| laid_out(&shifted("2", shift, line_height), None);
+
+        let (flat, flat_base, ups) = at(0.0, 0.0);
+        assert_eq!(ups, [0.0, 0.0, 0.0]);
+        // A small shift stays within the 14 pt text's line.
+        let (height, base, ups) = at(2.0, 0.0);
+        assert!(
+            near(height, flat) && near(base, flat_base),
+            "{height} {flat}"
+        );
+        assert!(
+            near(ups[0], 0.0) && near(ups[1], 2.0) && near(ups[2], 0.0),
+            "{ups:?}"
+        );
+        // Past it, the line grows above or below by as much as it reaches.
+        let (height, base, ups) = at(12.0, 0.0);
+        assert!(near(height - flat, base - flat_base), "{height} {base}");
+        assert!(
+            base > flat_base + 7.0 && near(ups[1], 12.0),
+            "{base} {ups:?}"
+        );
+        let (taller, ..) = at(17.0, 0.0);
+        assert!(near(taller, height + 5.0), "{taller} {height}");
+        let (height, base, ups) = at(-9.0, 0.0);
+        assert!(
+            height > flat + 5.0 && near(base, flat_base),
+            "{height} {base}"
+        );
+        assert!(near(ups[1], -9.0), "{ups:?}");
+
+        // A fixed line height holds what fits, and grows for what does not.
+        let (_, fixed_base, _) = at(0.0, 24.0);
+        for shift in [4.0, -3.0] {
+            let (height, base, ups) = at(shift, 24.0);
+            assert!(
+                near(height, 24.0) && near(base, fixed_base),
+                "{height} {base}"
+            );
+            assert!(near(ups[1], shift), "{ups:?}");
+        }
+        assert!(at(20.0, 24.0).0 > 28.0 && at(-12.0, 24.0).0 > 28.0);
+
+        // A fallback font takes the same box, a wrapped line without the
+        // span is as tall as ever, and a line of shifted text alone keeps
+        // the fixed line height.
+        let latin = laid_out(&shifted("2", 12.0, 0.0), None);
+        let cjk = laid_out(&shifted("中", 12.0, 0.0), None);
+        assert!(
+            near(latin.0, cjk.0) && near(latin.1, cjk.1),
+            "{latin:?} {cjk:?}"
+        );
+        let mut t = shifted("2", 12.0, 0.0);
+        t.push(" and more words", t.spans[0].style);
+        let prepared = engine.prepare(&t);
+        for width in [300.0, 60.0] {
+            let size = engine.measure(&prepared, Some(Points(width)));
+            let lines = engine.lines(&engine.layout(&prepared, size));
+            assert!(near(lines[0].height.0, latin.0), "{lines:?}");
+            assert_eq!(lines.len() > 1, width < 100.0);
+            for line in &lines[1..] {
+                assert!(near(line.height.0, flat), "{lines:?}");
+            }
+        }
+        let mut alone = AttributedText::default();
+        alone.push("2", shifted("2", 4.0, 24.0).spans[1].style);
+        let height = engine.measure(&engine.prepare(&alone), None).height;
+        assert!(near(height.0, 24.0), "{height:?}");
     }
 
     #[test]
@@ -5729,6 +6164,52 @@ mod fallback_tests {
             },
         );
         t
+    }
+
+    /// Glyphs taller than their line, or than a frame rounded down, are not
+    /// cut at the frame; lines past a short frame are.
+    #[test]
+    fn glyphs_past_their_frame_widen_the_clip() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let overflow = |s: &str, line_height: f32, frame: Option<f32>| {
+            let mut t = one(s);
+            t.spans[0].style.line_height = Points(line_height);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let layout = layout.downcast::<LinuxLayout>().unwrap();
+            layout_vertical_overflow(&t, layout, 0.0, frame.unwrap_or(size.height.0))
+        };
+        let (above, below) = overflow("ÅÉ gjpqy", 10.0, None);
+        assert!(above > 0.0 && below > 0.0, "tight: {above} {below}");
+        assert_eq!(overflow("ÅÉ gjpqy", 40.0, None), (0.0, 0.0), "loose");
+        let natural = {
+            let t = one("gjpqy");
+            engine.measure(&engine.prepare(&t), None).height.0
+        };
+        let rounded = overflow("gjpqy", 0.0, Some(natural - 0.5));
+        assert_eq!(rounded, (0.0, 1.0), "a frame rounded down");
+        // A line height so tight that the baseline is at the box's bottom, in
+        // the frame it measures and in one rounded down.
+        for (font_size, line_height) in [(24.0, 16.0), (28.0, 20.0), (36.0, 24.0), (48.0, 32.0)] {
+            let mut t = one("gjpqy");
+            t.spans[0].style.font_size = Points(font_size);
+            t.spans[0].style.line_height = Points(line_height);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let l = layout.downcast::<LinuxLayout>().unwrap();
+            let bottom = l.lines[0].baseline + l.runs[0].font.extents.1;
+            for frame in [size.height.0, size.height.0.floor(), size.height.0 - 0.9] {
+                let (_, below) = layout_vertical_overflow(&t, l, 0.0, frame);
+                assert!(
+                    frame + below >= bottom,
+                    "{font_size}/{line_height} in {frame}: {below} below, glyphs to {bottom}"
+                );
+            }
+        }
+        let cut = overflow("one\ntwo\nthree", 40.0, Some(40.0));
+        assert_eq!(cut, (0.0, 0.0), "lines past the frame");
     }
 
     #[test]
@@ -5799,6 +6280,53 @@ mod fallback_tests {
         let layout = engine.layout(&prepared, engine.measure(&prepared, None));
         let baseline = layout.downcast::<LinuxLayout>().unwrap().lines[0].baseline;
         assert!((baseline - from_pango(m.ascent + m.gap / 2)).abs() < 0.01);
+    }
+
+    /// Lines without characters (an empty text's, the one after a final
+    /// break) are as tall as ones with some, with a `lineHeight` or without,
+    /// around the same baseline.
+    #[test]
+    fn lines_without_text_keep_the_line_height() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        // Each line's top, height and baseline, and the caret at its start.
+        let lines = |s: &str, line_height: f32| {
+            let style = ResolvedTextStyle {
+                font_size: Points(14.0),
+                line_height: Points(line_height),
+                ..Default::default()
+            };
+            let mut t = AttributedText {
+                paragraph_strut: Some(style),
+                ..Default::default()
+            };
+            t.push(s, style);
+            let prepared = engine.prepare(&t);
+            let size = engine.measure(&prepared, Some(Points(200.0)));
+            let layout = engine.layout(&prepared, size);
+            let layout = layout.downcast::<LinuxLayout>().unwrap();
+            let lines: Vec<_> = layout
+                .lines
+                .iter()
+                .map(|l| {
+                    let caret =
+                        layout.caret_rect(TextPosition::new(l.info.start, Default::default()));
+                    (l.info.y, l.info.height, l.baseline, caret)
+                })
+                .collect();
+            (size.height, lines)
+        };
+        for line_height in [0.0, 20.0, 40.0] {
+            for (without, with) in [("", "x"), ("a\n", "a\nx"), ("\n", "x\nx")] {
+                let got = lines(without, line_height);
+                assert_eq!(got, lines(with, line_height), "{without:?} {line_height}");
+                if line_height > 0.0 {
+                    let count = got.1.len() as f32;
+                    assert!((got.0.0 - line_height * count).abs() < 0.01, "{got:?}");
+                }
+            }
+        }
+        // Shorter than the font too.
+        assert_eq!(lines("", 8.0).0, Points(8.0));
     }
 
     /// Pango aligns a line's runs to the baseline of the run that starts

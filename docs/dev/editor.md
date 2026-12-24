@@ -180,6 +180,8 @@ typed text. The row keeps its tokens and decorations, and the composed span take
 Marks drawn over the row after the caret (selections, matches, brackets, whitespace, diagnostics, links) move aside by
 the composed text's width in that font, and the
 placeholder hides while a composition shows in an empty editor. The sink is emptied when the caret moves (unless a composition is under way) and once it holds 256 bytes.
+A press while an input method composes first ends the composition where it was typed, as in a native text field, and is
+made once the commit is in the text (`Ed::after_composition`).
 A paste reaches the sink as a paste event (`PasteBehavior::Report`). When the editor is not read-only, `Ed::paste_event`
 forwards the `PasteEvent` to `onPaste` through `Input::__on_paste_forward` (granting exact-path `fs/promises` read
 access for `uris` only on delivery to a listening JS handler), and then inserts `p.text` through `Editing::paste` when

@@ -675,7 +675,9 @@ fn bezier(e: [f32; 4]) -> String {
 
 /// The CSS of a view's visual style, and of its border overlay (drawn
 /// over the children, as UIKit draws layer borders; also keeps borders
-/// out of the content box, which layout already placed).
+/// out of the content box, which layout already placed). The overlay's has
+/// the inset shadows too, which `nsh.js` draws under the children
+/// (`placeInset`).
 pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     let mut css = String::new();
     if !s.background_color.is_transparent() {
@@ -706,9 +708,17 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     if s.overflow_hidden {
         css.push_str("overflow:clip;");
     }
-    let mut shadows = Vec::new();
+    let bordered = s.borders.widths.any(|&w| w > Points::ZERO);
+    // Inset shadows of a view with a border go with it: CSS draws them
+    // inside the border, and the view's own element has none.
+    let (mut shadows, mut inner_shadows) = (Vec::new(), Vec::new());
     if let Some(effects) = &s.effects {
         for b in &effects.box_shadows {
+            let shadows = if b.inset && bordered {
+                &mut inner_shadows
+            } else {
+                &mut shadows
+            };
             shadows.push(format!(
                 "{}{}px {}px {}px {}px {}",
                 if b.inset { "inset " } else { "" },
@@ -826,6 +836,9 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         if p.has(TransitionProps::SHAPE) {
             border.extend(["border-width", "border-radius"]);
         }
+        if p.has(TransitionProps::SHADOW) {
+            border.push("box-shadow");
+        }
         if !border.is_empty() {
             border_transition = format!("transition-property:{};{timing}", border.join(","));
         }
@@ -851,7 +864,7 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         );
     }
     let b = &s.borders;
-    let border = if b.widths.any(|&w| w > Points::ZERO) {
+    let border = if bordered {
         let style = border_style(b.style);
         let sides = ["top", "right", "bottom", "left"];
         let mut out = String::new();
@@ -864,6 +877,9 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
             );
         }
         out.push_str(&radius);
+        if !inner_shadows.is_empty() {
+            let _ = write!(out, "box-shadow:{};", inner_shadows.join(","));
+        }
         out.push_str(&border_transition);
         Some(out)
     } else {
@@ -1644,14 +1660,19 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 }
                 // An odd resolved level shapes the whole run right to left,
                 // including strong LTR characters under an override.
-                if run.rtl {
+                let spread = run.word_spacing > 0.0;
+                if run.rtl || spread {
                     if run.after.is_empty() && run.line_height.is_none() {
                         out.s.push_str(",null");
                     }
                     if run.line_height.is_none() {
                         out.s.push_str(",null");
                     }
-                    out.s.push_str(",true");
+                    let _ = write!(out.s, ",{}", run.rtl);
+                }
+                // What a justified line adds to each of its spaces.
+                if spread {
+                    let _ = write!(out.s, ",{}", run.word_spacing);
                 }
                 out.s.push(']');
             }
@@ -1874,7 +1895,8 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         MountItem::Gestures { id, values } => {
             out.item("g")
                 .num(*id)
-                .bool(values.pan_x.is_some() || values.pan_y.is_some())
+                // The axes with a value (1: x, 2: y): the browser scrolls along the other.
+                .num(u32::from(values.pan_x.is_some()) | (u32::from(values.pan_y.is_some()) << 1))
                 .bool(values.pinch.is_some())
                 .bool(values.rotation.is_some())
                 .end();
@@ -2553,6 +2575,32 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn gestures_name_the_axes_with_a_value() {
+        use nsh_core::GestureValues;
+
+        for (pan_x, pan_y, axes) in [
+            (None, None, 0),
+            (Some(7), None, 1),
+            (None, Some(8), 2),
+            (Some(7), Some(8), 3),
+        ] {
+            let mut out = Out::new();
+            encode(
+                &mut out,
+                &MountItem::Gestures {
+                    id: 5,
+                    values: GestureValues {
+                        pan_x,
+                        pan_y,
+                        ..GestureValues::default()
+                    },
+                },
+            );
+            assert_eq!(out.finish(), format!("[[\"g\",5,{axes},false,false]]"));
+        }
+    }
+
     #[cfg(feature = "shader")]
     #[test]
     fn shader_uniform_updates_send_one_patch_until_the_layer_changes() {
@@ -2745,6 +2793,42 @@ mod tests {
         assert_eq!(
             text_css(&nsh_core::ResolvedTextStyle::default(), None, false),
             css(None),
+        );
+    }
+
+    #[test]
+    fn inset_shadows_go_with_the_border_that_goes_around_them() {
+        let mut style = nsh_core::Style::default();
+        let shadow = "inset 0 0 0 4px #ff0000, 1px 2px 3px #0000ff";
+        style
+            .set("boxShadow", nsh_core::StyleValue::Str(shadow))
+            .unwrap();
+        style
+            .set(
+                "transitionProperty",
+                nsh_core::StyleValue::Str("box-shadow"),
+            )
+            .unwrap();
+        // No border: the view's element draws both.
+        let (css, border) = view_css(&style.view);
+        assert!(css.contains("box-shadow:inset 0px 0px 0px 4px "), "{css}");
+        assert_eq!(css.matches("px 3px 0px ").count(), 1, "{css}");
+        assert_eq!(border, None);
+        style
+            .set("borderWidth", nsh_core::StyleValue::Number(5.0))
+            .unwrap();
+        let (css, border) = view_css(&style.view);
+        let border = border.expect("a border");
+        assert!(css.contains("box-shadow:1px 2px 3px 0px "), "{css}");
+        assert!(!css.contains("inset"), "{css}");
+        assert!(
+            border.contains("box-shadow:inset 0px 0px 0px 4px "),
+            "{border}"
+        );
+        assert_eq!(border.matches("inset").count(), 1, "{border}");
+        assert!(
+            border.contains("transition-property:box-shadow;"),
+            "{border}"
         );
     }
 

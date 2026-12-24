@@ -1,0 +1,90 @@
+---
+// What NSH gives an app, each beside a piece of an app that shows it: behavior that is the system's, a design of
+// the app's own on every system or tuned for one, the components, shaders, embedding and interfaces from a model.
+// Everything pictured is documented: `glassEffect` in docs/styling.md, `ios:` classes in docs/tailwind.md, WGSL in
+// elements/shader.md, the system's behavior in docs/index.md "What native means".
+import '../styles/features.css';
+import { icon } from '../home/icons';
+import HomeAsk from './HomeAsk.astro';
+import HomeMaker from './HomeMaker.astro';
+import HomeParts from './HomeParts.astro';
+import HomeTrade from './HomeTrade.astro';
+import { paint } from '../home/paint';
+import { stocks, type homeCopy } from '../lib/home';
+
+interface Props {
+  copy: ReturnType<typeof homeCopy>;
+  link: (path: string) => string;
+}
+const { copy, link } = Astro.props;
+const { native, cards, show } = copy.features;
+const natives = ['type', 'select', 'scroll', 'menu', 'back', 'read'].map((id, i) => ({ id, ...native.items[i] }));
+const rest = [
+  { id: 'same', href: 'docs/tailwind' },
+  { id: 'parts', href: 'elements' },
+  { id: 'shader', href: 'elements/shader' },
+  { id: 'embed', href: 'docs/embedding' },
+  { id: 'model', href: 'docs/sandbox-and-capabilities' },
+].map((c, i) => ({ ...cards[i], ...c }));
+// The definition beside the two layouts it gives.
+const styles = paint(`<View class="flex-1 md:flex-row">
+  <Chats class="hidden w-40 p-2
+    bg-zinc-50 md:flex" />
+  <View class="flex-1 gap-2.5 p-4">
+    <Title class="font-semibold" />
+    <Text class="self-end rounded-full
+      bg-lime-200 px-3 py-1.5">
+      {question}
+    </Text>
+    <Answer points={points} />
+    <Composer class="mt-auto h-10
+      rounded-full bg-zinc-100" />
+  </View>
+</View>`);
+// "letters: candidates" for each key pressed in the typing sample
+const typing = show.type.steps.split(' / ').map((step) => step.split(': ')).map(([letters, picks]) => [letters, picks.split(' ')] as [string, string[]]);
+---
+
+<section class="h-band" id="features">
+  <div class="in f-all">
+    <article class="f-native">
+      <div class="f-head"><h2>{native.title}</h2><p>{native.lead} <a class="h-link" href={link('docs/goals')}>{native.cta}</a></p></div>
+      <div class="f-six">
+        {natives.map((n) => (
+          <div>
+            <div class={`f-tile f-t-${n.id}`} aria-hidden="true">
+              {n.id === 'type' && <div class="f-chat" data-steps={JSON.stringify(typing)}><p class="mine"><var style="width:112px" /></p><div class="f-field"><span>{show.type.typed}<u>{typing.at(-1)![0]}</u><i></i></span><b set:html={icon('up', 14)} /></div><div class="f-keys"><ol>{typing.at(-1)![1].map((w, i) => <li class:list={[{ on: i === 0 }]}>{w}</li>)}</ol>{['qwertyuiop', 'asdfghjkl', 'zxcvbnm'].map((row, i) => <p>{i === 2 && <kbd class="wide" set:html={icon('shift', 15)} />}{[...row].map((key) => <kbd data-key={key}>{key}</kbd>)}{i === 2 && <kbd class="wide" set:html={icon('erase', 16)} />}</p>)}</div></div>}
+              {n.id === 'select' && <div class="f-note" data-pick={show.select.pick}><h4><var style="width:92px" /></h4><p><var style="width:204px" /></p><p>{show.select.line}</p><p><var style="width:148px" /></p><div class="f-mark"></div><div class="f-loupe f-glass"><p></p><i></i></div><div class="f-edit f-glass" data-lens="10,12,3">{show.select.menu.map((m) => <span>{m}</span>)}</div></div>}
+              {n.id === 'scroll' && <div class="f-phone"><div class="f-roll">{stocks.map(([ticker, name, price, change]) => <p><b>{ticker}</b><b>{price}</b><small>{name}</small><small class={change[0] === '+' ? 'up' : 'down'}>{change}</small></p>)}</div><s></s></div>}
+              {n.id === 'menu' && <div class="f-mail"><p><var style="width:84px" /><var style="width:188px" /></p><div class="f-menu">{show.menu.map((m, i) => <p class:list={[{ on: i === 0 }]}><Fragment set:html={icon((['reply', 'forward', 'mail', 'trash'] as const)[i], 16)} /><span>{m}</span><kbd>{['⌘R', '⇧⌘F', '⇧⌘U', '⌫'][i]}</kbd></p>)}</div></div>}
+              {n.id === 'back' && <div class="f-phone f-music"><div class="f-under"><h4>{show.back.list}</h4>{show.back.albums.map(([name, by], i) => <p><i class={`f-cover f-cover-${i}`} /><span>{name}<small>{by}</small></span></p>)}</div><div class="f-page"><b set:html={icon('back', 18)} /><header><i class="f-cover f-cover-0" /><span><strong>{show.back.albums[0][0]}</strong><small>{show.back.albums[0][1]}</small><em><svg width="12" height="12" viewBox="0 0 12 12"><path d="M3 1.600v8.800L10.200 6z" fill="currentColor" /></svg>{show.back.play}</em></span></header>{show.back.songs.map(([song, time], i) => <p class:list={[{ on: i === 0 }]}><u>{i === 0 ? <><i /><i /><i /></> : i + 1}</u>{song}<small>{time}</small></p>)}</div></div>}
+              {n.id === 'read' && <div class="f-set"><h4><var style="width:76px" /></h4><div><p class="on"><span>{show.read.row}<small><var style="width:118px" /></small></span><i></i></p><p><span><var style="width:84px" /><small><var style="width:132px" /></small></span><i></i></p></div><q>{show.read.spoken}</q></div>}
+            </div>
+            <h3>{n.title}</h3>
+            <p>{n.body}</p>
+          </div>
+        ))}
+      </div>
+    </article>
+
+    <div class="f-two">
+      {rest.map((c) => (
+        <article>
+          <div class={`f-show f-s-${c.id}`} aria-hidden={c.id === 'model' ? undefined : 'true'}>
+            {c.id === 'same' && <><pre set:html={styles} /><HomeAsk /><HomeAsk wide /></>}
+            {c.id === 'parts' && <HomeParts parts={show.parts} />}
+            {c.id === 'shader' && <canvas data-word={show.shader}></canvas>}
+            {c.id === 'embed' && <HomeTrade trade={show.embed} stock={stocks[1]} />}
+            {c.id === 'model' && <HomeMaker make={show.ask} />}
+          </div>
+          <h3>{c.title}</h3>
+          <p>{c.body} <a class="h-link" href={link(c.href)}>{c.cta}</a></p>
+        </article>
+      ))}
+    </div>
+  </div>
+</section>
+
+<script>
+  import '../home/features.js';
+</script>

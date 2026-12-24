@@ -435,6 +435,9 @@ pub(crate) struct InputState {
     caret_queued: Cell<bool>,
     /// A selection set while the field was not edited, applied when it is.
     pending_selection: Cell<Option<(u32, u32)>>,
+    /// A field's selection when its editing last ended: its editor, which
+    /// held it, is gone while it is not edited ([`insert_text`]).
+    left_selection: Cell<Option<(u32, u32)>>,
     /// A pointer press (`mouseDown:`) is tracking on this input.
     pressing: Cell<bool>,
     /// A left mouse down gave this input the focus, and its `mouseDown:`
@@ -859,6 +862,21 @@ impl Ctx {
         let mut pending = None;
         if focused {
             let editor = input.style_editor();
+            let secure = matches!(&*input.editor.borrow(), Editor::Line { secure: true, .. });
+            if secure
+                && crate::view::left_pressing(view.ns().mtm())
+                && let Some(editor) = &editor
+                && editor.string().length() > 0
+                && editor.window().is_some_and(|w| w.isVisible())
+            {
+                // `NSSecureTextView` keeps plaintext glyphs until `drawRect:`
+                // enables bullet substitution and invalidates glyphs. Running
+                // that draw before `mouseDown:` aligns the click's down and up
+                // hit-tests on bullets; `setWantsLayer(true)` ensures the
+                // window's initial secure focus enters `drawRect:`.
+                editor.setWantsLayer(true);
+                editor.display();
+            }
             pending = input.pending_selection.take();
             if let Some((start, end)) = pending {
                 input.editor.borrow().select(start, end);
@@ -1742,6 +1760,18 @@ macro_rules! define_field {
 
                 #[unsafe(method(textDidEndEditing:))]
                 fn text_did_end_editing(&self, notification: &NSNotification) {
+                    // Its field editor drops the selection as it goes.
+                    if let Some(input) = self.ivars().get().and_then(|cx| cx.input.upgrade())
+                        && let Some(range) = notification
+                            .object()
+                            .and_then(|editor| editor.downcast::<NSTextView>().ok())
+                            .map(|editor| editor.selectedRange())
+                    {
+                        let end = range.location + range.length;
+                        input
+                            .left_selection
+                            .set(Some((range.location as u32, end as u32)));
+                    }
                     // SAFETY: NSTextField's own handling of its field
                     // editor's end (it implements NSTextDelegate).
                     let _: () = unsafe { msg_send![super(self), textDidEndEditing: notification] };
@@ -2225,6 +2255,7 @@ define_text_view!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            focus_pressed(self);
             let input = self.ivars().get().and_then(|cx| cx.input.upgrade());
             if let Some(input) = &input {
                 input.track_press(event, || {
@@ -3575,6 +3606,22 @@ define_class!(
     }
 );
 
+/// Gives a pressed text view the keyboard focus before it handles the press.
+/// `NSWindow` does so only for a press with a click count of 1: when the focus
+/// moved elsewhere within the double-click interval, the next press at the
+/// same place counts 2 and reaches the text view without the focus.
+fn focus_pressed(text: &NSTextView) {
+    let Some(window) = text.window() else {
+        return;
+    };
+    let focused = crate::popup::focus_window(&window)
+        .firstResponder()
+        .is_some_and(|r| r.downcast_ref::<NSTextView>() == Some(text));
+    if !focused && text.acceptsFirstResponder() {
+        crate::popup::make_first_responder(&window, Some(text));
+    }
+}
+
 fn secure_editor(view: &NSView) -> bool {
     view.downcast_ref::<NSTextView>()
         .and_then(|text| text.delegate())
@@ -4017,14 +4064,26 @@ impl InputState {
         drop(config);
         let color = self.text_color();
         editor.apply_spacing(spacing, &color, locale);
-        if let Some(caret) = caret {
-            let len = utf16_len(text) as u32;
-            let caret = if caret >= old_len {
+        let len = utf16_len(text) as u32;
+        let moved = |caret: u32| {
+            if caret >= old_len {
                 len
             } else {
                 caret.min(len)
-            };
-            editor.select(caret, caret);
+            }
+        };
+        if let Some(caret) = caret {
+            editor.select(moved(caret), moved(caret));
+        } else {
+            // The selections kept for a field that is not edited. The one it
+            // had becomes a caret, as above: its range is another text now.
+            // The app's own stays, except a caret at the end.
+            if let Some((_, end)) = self.left_selection.get() {
+                self.left_selection.set(Some((moved(end), moved(end))));
+            }
+            if self.pending_selection.get() == Some((old_len, old_len)) {
+                self.pending_selection.set(Some((len, len)));
+            }
         }
         self.applying.set(false);
         self.flush_pending_placeholder_if_empty();
@@ -4130,6 +4189,20 @@ impl InputState {
         let storage = unsafe { view.textStorage() };
         apply_kern(&view, storage.as_deref(), input_kern(&config.style));
         apply_text_locale(&view, storage.as_deref(), config.locale);
+        // Restyling the storage drops its layout. Without laying it out here,
+        // the focusing click on a centered or right-aligned line lands at its
+        // start and selects from there on release. A multiline input's
+        // TextKit 2 view must not be asked for its `layoutManager`.
+        if let Editor::Line { .. } = &*self.editor.borrow() {
+            // SAFETY: the field editor's layout objects, on the main thread.
+            unsafe {
+                if let (Some(layout), Some(container)) =
+                    (view.layoutManager(), view.textContainer())
+                {
+                    layout.ensureLayoutForTextContainer(&container);
+                }
+            }
+        }
         Some(view)
     }
 
@@ -4233,6 +4306,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             caret: Cell::new(Bounds::default()),
             caret_queued: Cell::new(false),
             pending_selection: Cell::new(None),
+            left_selection: Cell::new(None),
             pressing: Cell::new(false),
             focus_click: Cell::new(false),
             known: RefCell::new(String::new()),
@@ -6462,17 +6536,80 @@ fn fitting_text<'a>(
     clip_chars(text, (max as usize).saturating_sub(kept))
 }
 
+/// The range `start..end` of `string` without cutting a character it starts or
+/// ends in (an emoji is two UTF-16 units or more): a range takes the whole
+/// character, a caret goes before it.
+fn whole_characters(string: &NSString, start: usize, end: usize) -> (usize, usize) {
+    let around = |at: usize| {
+        if at < string.length() {
+            string.rangeOfComposedCharacterSequenceAtIndex(at)
+        } else {
+            NSRange::new(at, 0)
+        }
+    };
+    let first = around(start).location;
+    if start == end {
+        return (first, first);
+    }
+    let last = around(end);
+    let end = if last.location < end { last.end() } else { end };
+    (first, end)
+}
+
+/// Inserts text into a field that is not edited, which has neither an editor
+/// nor an undo history: over the selection the app set since, else the one it
+/// had when its editing ended, else at the end. The caret goes after the text,
+/// for the next insertion and the next focus.
+fn insert_unedited(input: &InputState, field: &NSTextField, text: &str) {
+    let (editable, max) = {
+        let config = input.config.borrow();
+        (config.editable, config.max_length)
+    };
+    if !editable {
+        return;
+    }
+    let string = field.stringValue();
+    let len = string.length();
+    let (start, end) = input
+        .pending_selection
+        .get()
+        .or(input.left_selection.get())
+        .map_or((len, len), |(start, end)| {
+            let start = (start as usize).min(len);
+            whole_characters(&string, start, (end as usize).clamp(start, len))
+        });
+    let text = nsh_core::text_edit::pasted(text, false);
+    let before = input_text(&string, NSRange::new(0, start));
+    let after = input_text(&string, NSRange::new(end, len - end));
+    let text = match max {
+        Some(max) => {
+            let kept = char_len(&before) + char_len(&after);
+            clip_chars(&text, (max as usize).saturating_sub(kept))
+        }
+        None => &text,
+    };
+    if text.is_empty() && start == end {
+        return;
+    }
+    let caret = (start + utf16_len(text)) as u32;
+    input.replace_text(&format!("{before}{text}{after}"));
+    input.pending_selection.set(Some((caret, caret)));
+    input.cx.changed();
+}
+
 /// Inserts the paste an app allowed into the field editor or text area as one undoable edit.
 pub(crate) fn insert_text(view: &NshView, text: &str) {
     let Some(input) = view.state().input.clone() else {
         return;
     };
-    let Some(editor) = input
-        .editor
-        .borrow()
-        .editing()
-        .and_then(|e| e.downcast::<NSTextView>().ok())
-    else {
+    let native = input.editor.borrow().clone();
+    let Some(editor) = native.editing() else {
+        if let Editor::Line { field, .. } = &native {
+            insert_unedited(&input, field, text);
+        }
+        return;
+    };
+    let Ok(editor) = editor.downcast::<NSTextView>() else {
         return;
     };
     if !editor.isEditable() || editor.hasMarkedText() {

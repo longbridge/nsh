@@ -1662,10 +1662,12 @@ define_class!(
             let surface = self.keyboard_surface();
             // A focused view that listens with `onTextInput` gets its
             // composing and typing keys interpreted by the input method, as
-            // a text view does; other keys report as usual.
+            // a text view does; other keys report as usual. A key that
+            // bubbled here from a focused view inside is not this view's
+            // text.
             if let Some(surface) = &surface {
                 let view = NshView(self.retain());
-                if crate::text_input::custom_listening(&view) {
+                if self.is_first_responder() && crate::text_input::custom_listening(&view) {
                     let composing = crate::text_input::custom_composing(surface, &view);
                     let typing = crate::keyboard::types_text_input(event);
                     if composing || typing {
@@ -2369,6 +2371,7 @@ define_class!(
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn view_did_change_effective_appearance(&self) {
+            crate::decor::apply_drop_shadow(&NshView(self.retain()));
             if let Some(surface) = self.surface() {
                 crate::system::appearance_changed(&surface);
             }
@@ -2376,10 +2379,16 @@ define_class!(
 
         #[unsafe(method(viewDidChangeBackingProperties))]
         fn view_did_change_backing_properties(&self) {
-            NshView(self.retain()).rescale();
-            NshView(self.retain()).rescale_children();
+            let view = NshView(self.retain());
+            view.rescale();
+            view.rescale_children();
+            // Decoded for the density of the screen it was on.
+            crate::image::resume(&view);
             if let Some(surface) = self.surface() {
                 crate::system::window_changed(&surface);
+            } else if let Some(surface) = self.ivars().upgrade_window() {
+                // The app's primary window may be this one.
+                surface.window_environment();
             }
         }
     }
@@ -2409,6 +2418,14 @@ impl ViewObj {
                 .downcast_ref::<NSAttributedString>()
                 .map(|attributed| attributed.string().to_string())
         }
+    }
+
+    /// Whether this view is its window's first responder, and not only an
+    /// ancestor a key bubbles to.
+    fn is_first_responder(&self) -> bool {
+        self.window()
+            .and_then(|window| window.firstResponder())
+            .is_some_and(|responder| std::ptr::addr_eq(&*responder, self))
     }
 
     /// Hands `event` to the input method, which calls this responder's
@@ -5656,11 +5673,11 @@ impl NshView {
             && s.opacity() >= 1.0
     }
 
-    /// A text with no listener, props, tracked states, hosted views or
-    /// children: nothing needs it to be an `NSView` in the hierarchy, so
-    /// only its layer is (#2066). Its own view still answers for it:
-    /// picking, accessibility and selection reach it through its parent's
-    /// leaves.
+    /// A text with no listener (but [`leaf_events`]), props, tracked states,
+    /// hosted views or children: nothing needs it to be an `NSView` in the
+    /// hierarchy, so only its layer is (#2066). Its own view still answers
+    /// for it: picking, accessibility and selection reach it through its
+    /// parent's leaves.
     fn leaf_eligible(&self) -> bool {
         if self.kind() == ViewKind::View {
             return self.cell_leaf_eligible();
@@ -5675,7 +5692,7 @@ impl NshView {
         let s = self.state();
         // Shown by its content layer alone, it has no layer to decorate.
         crate::decor::bare(&s)
-            && s.events == Default::default()
+            && leaf_events(s.events)
             && (s.props.is_none() || *s.props() == *ViewState::default_props())
             && s.tracked == 0
             && s.natives().is_empty()
@@ -6491,6 +6508,16 @@ fn history_role(action: Sel) -> Option<MenuRole> {
     } else {
         None
     }
+}
+
+/// Whether a text listening to `events` can be a leaf: to none, or to the
+/// mouse coming and going alone, as every text that can be cut does
+/// (`nsh-core`'s `cut_text.rs`). The root hears the mouse, and its picking
+/// reaches leaves.
+pub(crate) fn leaf_events(mut events: nsh_core::EventMask) -> bool {
+    events.set(nsh_core::EventKind::MouseEnter, false);
+    events.set(nsh_core::EventKind::MouseLeave, false);
+    events.is_empty()
 }
 
 #[cfg(test)]

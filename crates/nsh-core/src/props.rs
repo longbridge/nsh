@@ -579,12 +579,15 @@ pub struct ViewProps {
     /// selection, from text to text ([`crate::selection`]); an area inside
     /// another is part of the outer one. Texts outside areas select alone.
     pub selectable_view: bool,
-    /// The app's items of a selectable view's selection menu, after the
-    /// system's (`selectionMenu`): plain items and separators, each
-    /// action's `id` reported as the root's `Menu` event when chosen. The
-    /// selection's menu takes the items of the outermost selectable view
-    /// around it ([`crate::desktop::MenuItem::selection_menu`]).
-    pub selection_menu: Arc<[crate::desktop::MenuItem]>,
+    /// The app's menu of a selectable view's selection menu (`contextMenu`):
+    /// plain items and separators, plus Copy / Select All roles with the
+    /// system's labels and actions on the selection. Each app action's `id`
+    /// is reported as the root's `Menu` event when chosen. `None` keeps the
+    /// platform's own menu; `Some`
+    /// replaces it entirely (an empty list shows no menu). The selection's
+    /// menu takes the value of the outermost selectable view around it
+    /// ([`crate::desktop::MenuItem::context_menu`]).
+    pub context_menu: Option<Arc<[crate::desktop::MenuItem]>>,
     /// The text continues the text before it in document order, as a long
     /// line's next wrapped part (`Element::continues_text`): in a
     /// selectable view a copy joins the two with nothing between them,
@@ -945,8 +948,9 @@ pub enum LayoutCurve {
     /// A spring's physics ([`LayoutTransition::spring`]): it times itself,
     /// lasting until it settles ([`Spring::settle_ms`]), and moves the same
     /// on every platform. The transition's `duration_ms` is not used. Its
-    /// `velocity` and `frame_rate` are not either: a layout moves from rest
-    /// at the screen's rate. JS names it with a `type: "spring"` phase's
+    /// `velocity` and `frame_rate` are not either: a layout moves from rest,
+    /// or on the desktops at the speed of a spring it interrupts, at the
+    /// screen's rate. JS names it with a `type: "spring"` phase's
     /// `stiffness`, `damping` or `mass`.
     ///
     /// [`Spring::settle_ms`]: crate::element::Spring::settle_ms

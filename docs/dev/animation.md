@@ -89,8 +89,9 @@
   the timing's, CSS `ease` by default: `Easing::EASE`), a `Delay` for a last offset below 1. A delay is a leading
   zero-duration jump to the first keyframe (when it sits at offset 0) and a `Delay`: CSS `animation-fill-mode:
   backwards`, so a delayed entrance (a staggered row) shows its first frame, not the view at rest. Backward iterations mirror
-  the offsets and play each curve `Easing::reversed()`; iterations and `alternate` are `Loop`s of one or two passes. A zero-duration `Timing` ends on the frame it starts (`driver.rs`: only a positive
-  duration waits for its first tick), so a keyframe's jump and the next segment start together. `Easing::Steps(count,
+  the offsets and play each curve `Easing::reversed()`; iterations and `alternate` are `Loop`s of one or two passes. A zero-duration `Timing` ends on the frame it starts (`driver.rs`: once any delay has
+  elapsed, `t_ms >= duration_ms` finishes immediately while positive durations evaluate
+  `ease(easing, 0.0)` on their first active frame), so a keyframe's jump and the next segment start together. `Easing::Steps(count,
   StepPosition)` is CSS `steps()` (Easing Functions Level 2, without the before flag). `stagger_delay(index, count,
   StaggerFrom)` counts each item's intervals from the first, the last, the center (both middles of an even count at
   once) or an index; `Animated.stagger`'s `{ from }` and `Animation::stagger_from` use it. A `MotionSpec` is several
@@ -165,7 +166,8 @@
   and after), the way it draws an animated `color`, so no frame typesets the text again; `nsh_core::animation::Animator` holds the graph with its bindings to views, gestures and scroll views
   and hands each bound view its `AnimValues`.
 - **Style transitions on a spring** (`Transition::spring`: `transitionTimingFunction: "spring(k, c, m)"`, the class
-  `ease-spring-[k,c,m]`, `Styled::ease_spring`): the same `Spring` a layout spring takes, released at rest, lasting
+  `ease-spring-[k,c,m]`, `Styled::ease_spring`): the same `Spring` a layout spring takes, released at rest (but see
+  the next item), lasting
   `Spring::settle_ms` (`Transition::run_ms`, which `transition::restyle` / `recolor`, the exit's
   `ElementRef::transition_time` and the platforms time by; `transitionDuration` is not used). The desktops step
   `Spring::progress` (`Curve::Physical`); iOS gives the physics to a `CASpringAnimation` per layer property (sublayer
@@ -173,6 +175,12 @@
   overshoot); Android interpolates the closed form in `Effects.transitionInterpolator` over the settle time it is
   sent; the web a CSS `linear()` of its samples. Keyframes take no spring. A `cubic-bezier()` whose `y` leaves 0..1
   overshoots everywhere (nothing clamps `y`; colors and opacity clamp their values, as CSS does).
+- **A spring that interrupts a spring** keeps the speed on the desktops: `Timing::take_over` in `transition.rs`, for
+  layout animations, style transitions, a text's color and a view removed while it appears. Each number goes on from
+  the last frame at the speed it had there (`Mix` interpolates the numbers of a change in a fixed order, and notes
+  their speeds when it is replaced), so a target set again changes nothing and one set back turns smoothly. A curve,
+  or a spring with a delay, starts from rest. The other platforms' springs start from rest each time (iOS's style
+  transitions but for a text's color, Android, the web). `transition/motion_tests.rs` films such motions and checks them frame by frame.
 - **Mobile backends**: style transitions are the platform's (Core Animation on iOS, `ValueAnimator`s in
   `Mounter.java` on Android), and a view's first style does not transition (the desktops' `transition::restyle` skips it,
   iOS waits for a view it has styled before, Android for one with a style to transition from). A text's color follows the same rules as on the desktops and is drawn the same way,

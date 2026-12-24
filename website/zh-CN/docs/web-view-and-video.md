@@ -27,8 +27,8 @@ Web 视图和视频播放器把平台自己的网页引擎和媒体播放器作�
 GStreamer 插件；不支持 `rate`（始终以 1× 播放），`onEnd` 只对不循环的视频触发。
 
 在 [Windows](./windows.md) 上，Web 视图是位于子窗口中的 WebView2 控件，跟随它的视图移动：它会被父视图和圆角裁剪，但绘制在它上方的
-NSH 内容（对话框、sheet）会被它遮住。它需要 WebView2 Runtime（Windows 11 自带，Windows 10 上随 Edge 安装），否则显示占位视图；
-不支持 HTML 的 `baseUrl`、`scrollable` 和 `allowsBackForwardNavigationGestures`。视频是普通内容（像其他视图一样被裁剪、
+NSH 内容（对话框、sheet）会被它遮住。它需要 WebView2 Runtime（Windows 11 自带，Windows 10 上随 Edge 安装），否则显示占位视图。
+视频是普通内容（像其他视图一样被裁剪、
 变换和遮挡），能播放哪些格式取决于已安装的 Media Foundation 解码器；`rate` 可用，开启 `controls` 时控制栏始终显示。
 
 ## WebView
@@ -69,6 +69,8 @@ pub fn App() -> impl IntoElement {
 
 在 Rust 中，`web_view(url)` 显示网页，`web_view_html(html, base_url)` 显示 HTML（`base_url` 是 `Option<&str>`）；URL 和 HTML 都可以是 signal 或闭包，它读取的值变化时页面会重新加载。改变 `src` 或 `html` 会加载新的页面。
 
+新的 `html` 无论改动多小都是一个新页面：它从顶部开始显示，脚本重新运行，图片可能会重新请求。要在原页面上更新内容（例如实时预览用户正在写的内容），保持 `html` 不变，在 `onLoad` 报告页面加载完成后，用 ref 的 [`postMessage`](#页面与应用之间的消息) 把新内容发给页面，由页面里的脚本显示。
+
 ### 属性
 
 在 Rust 中，每个属性是一个蛇形命名的构建方法（`injected_java_script`、`java_script_enabled`、`scrollable`、`user_agent`、`incognito`；`injectedJavaScriptBeforeContentLoaded` 对应 `injected_java_script_before_content`，iOS 的 `allowsBackForwardNavigationGestures` 对应 `back_forward_gestures`），每个事件是一个 `on_…` 方法（`on_navigation_state_change`），其监听函数收到 `WebNavigation`（`url`、`title`、`loading`、`can_go_back`、`can_go_forward`），`on_error` 和 `on_message` 收到 `&str`。Rust 还可以用 `url_scheme` 向页面提供应用自己的资源（[见下文](#应用提供的资源)）。
@@ -77,7 +79,7 @@ pub fn App() -> impl IntoElement {
 |---|---|---|---|
 | `src` | `string` | | 要显示的页面的 URL。 |
 | `html` | `string` | | 内联 HTML，代替 `src` 显示。 |
-| `baseUrl` | `string` | | `html` 中相对 URL 的解析基准。它需要与该地址的页面相同的授权（`webview.hosts`）；未授权时 HTML 不带基准 URL 加载，`onError` 报告 `ERR_ACCESS_DENIED`。 |
+| `baseUrl` | `string` | | `html` 中相对 URL 的解析基准。它需要与该地址的页面相同的授权（`webview.hosts`，或网页视图[提供的 scheme](#应用自带的页面)）；未授权时 HTML 不带基准 URL 加载，`onError` 报告 `ERR_ACCESS_DENIED`。 |
 | `allowOrigin` | `string` | | 除 `webview.hosts` 之外，这个网页视图还可以显示和导航到的一个源，用于应用运行时才知道的源（例如用户填写的服务器）：`scheme://host[:port]`，`http` 或 `https`，精确匹配（相同的 scheme、主机和端口，不包括子域名）。需要在 [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview) 中声明 `"runtimeOrigin": true`；其他值会被拒绝并给出提示。与 `src` 在同一次渲染中设置时，对这个 `src` 生效；之后再改，从下一次导航开始生效。其他网页视图和页面打开的窗口都没有它。 |
 | `allowNavigation` | `string[]` | | 收窄这个网页视图可以显示和导航到的主机，写法与 `webview.hosts` 相同（`*`、`*.example.com` 或主机名）。不在其中的页面在发出请求前就被拒绝，并通过 `onError` 报告，`code` 为 `ERR_ACCESS_DENIED`，带上 `url`。它不会放宽应用的授权；空列表拒绝所有网页；无法解析的模式会被拒绝并给出提示。其他 scheme（`about:blank`、应用自己的文件和 URL scheme）仍按应用自己的规则。 |
 | `injectedJavaScript` | `string` | | 每个页面加载完成后运行。 |
@@ -349,6 +351,43 @@ URL 请写成 `scheme://host/path` 的形式（`app-image://img/42`）：所有�
 读取它，因为 WebView2 不放行来自该页面不透明来源、带 `Origin` 头的请求；页面的脚本需要读取 scheme 时，请给页面
 一个 base URL。
 
+### 应用自带的页面
+
+同一个 scheme 也能提供整个页面，因此打包在应用里的网页不需要启动本地服务器。让网页视图指向它，并像应答脚本和样式
+一样应答页面本身：
+
+```rust
+fn serve(request: WebResourceRequest) {
+    let path = request.url().trim_start_matches("app-assets://app/");
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let (mime, bytes): (_, &[u8]) = match path {
+        "main.js" => ("text/javascript", include_bytes!("../web/main.js")),
+        "style.css" => ("text/css", include_bytes!("../web/style.css")),
+        // 页面本身，无论处于哪个路由。
+        _ => ("text/html", include_bytes!("../web/index.html")),
+    };
+    request.respond(WebResource::new(mime, bytes));
+}
+
+web_view("app-assets://app/").url_scheme("app-assets", serve).flex_1()
+```
+
+页面从根路径引用自己的文件（`<script type="module" src="/main.js">`），这样处于任何路由都能加载。
+页面有自己的源 `app-assets://app`，每次运行都相同。它是安全上下文，`localStorage`、`history.pushState`、ES 模块、
+相对 URL 和页面之间的链接都像在 `https` 网站上一样工作。访问其他源的请求和普通网站一样是跨源请求，需要对方服务器
+通过 CORS 允许。
+
+不需要在 `webview.hosts` 中列出它；`nsh.json` 声明了 `"capabilities"` 时只需要有 `webview`
+（`"webview": { "hosts": [] }` 就够）。应用显示了该 scheme 的页面后，这个 scheme 才开放：通过 `src`、以它为 base URL 的内联
+HTML，或 ref 的 `load`。此后这个页面以及由它跳转到的页面都可以在该 scheme 内导航，直到应用显示别的内容。如果网页视图只用
+某个 scheme 提供资源，其中的远程页面永远不能导航到它。
+
+如果页面链接到 `webview.hosts` 中的网站，那个网站可以带着任意的查询参数和片段跳回该 scheme，所以请把两者都当作不可信的
+输入。来自应用之外的文件（例如邮件的附件）请用另一个 scheme 提供，不要与页面共用，这样它们就不会在页面的源中运行。
+
+在 Windows 上，请像上文那样把 scheme 交给应用最先显示的网页视图：之后才出现的 scheme 不会被注册，它的页面会被拒绝。Android 和 Web
+不提供 `url_scheme`，会拒绝这样的页面并报告 `ERR_ACCESS_DENIED`。
+
 ### 已登录的页面：请求头
 
 要显示应用已登录的某个服务的页面，把凭据放在页面请求的请求头里，而不是 URL 里：URL 会留在历史记录、日志和 `Referer` 中。ref 的 `load` 加载一个页面，并只给这一个请求带上请求头：
@@ -463,7 +502,7 @@ web_view("https://example.com/preview").incognito(true).flex_1()
 }
 ```
 
-检查覆盖网页视图的 `src` 以及页面发起的每一次顶层导航（链接、重定向、修改 `location`）；它在平台询问能否继续导航时由原生决定。页面自己的子资源（脚本、图片、iframe）属于网页内容自身的事情，不做检查。`*.example.com` 只匹配子域名；要包括裸域名，还需列出 `example.com`。没有 `"capabilities"` 键的应用可以显示任何页面。见[沙箱与能力声明](./sandbox-and-capabilities.md)。
+检查覆盖网页视图的 `src` 以及页面发起的每一次顶层导航（链接、重定向、修改 `location`）；它在平台询问能否继续导航时由原生决定。页面自己的子资源（脚本、图片、iframe）属于网页内容自身的事情，不做检查。`*.example.com` 只匹配子域名；要包括裸域名，还需列出 `example.com`。没有 `"capabilities"` 键的应用可以显示任何页面。[应用提供的 scheme](#应用自带的页面) 的页面不需要列出主机。见[沙箱与能力声明](./sandbox-and-capabilities.md)。
 
 ### 没有网页引擎时
 
