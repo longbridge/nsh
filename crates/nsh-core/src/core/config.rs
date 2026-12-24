@@ -168,6 +168,8 @@ impl<M: TextEngine> Core<M> {
             commands: Vec::new(),
             focus_back: None,
             focus_origins: Vec::new(),
+            hot_updates: false,
+            hot_focus: None,
             pointer_focus_back: None,
             layout_animation: None,
             scoped_layout: Vec::new(),
@@ -236,6 +238,8 @@ impl<M: TextEngine> Core<M> {
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
             drag: drag::DragState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            videos: Default::default(),
         }
     }
 

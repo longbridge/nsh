@@ -192,6 +192,9 @@ input::zoom_factor(notches)                                      # a count of wh
 js::host::Clamped::clamped(max)                                  # a generic number (a JS value, a recorded slot)
 js::host::Clamped::clamped(min)                                  # a generic number (a JS value, a recorded slot)
 js::host::HostInput::as_number ->                                # a generic number (a JS value, a recorded slot)
+mount::FrameCarry.rates                                          # ratios of two lengths
+mount::FrameCarry::carry ->                                      # lengths, or lengths per ms
+mount::FrameCarry::carry(by)                                     # lengths, or lengths per ms
 mount::ImageOptions.fade_ms                                      # time
 mount::ScrollBehavior.deceleration                               # a rate or a physical constant of an animation
 mount::ScrollBehavior.max_zoom                                   # a zoom scale factor
