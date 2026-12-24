@@ -830,6 +830,12 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     }
 }
 
+/// Index of the top-level block containing `pos`.
+pub(super) fn block_index(rv: &Rv, pos: usize, affinity: Affinity) -> Option<usize> {
+    let tree = rv.tree.borrow();
+    block_index_at(&tree, tree.children.get(&DOC)?, pos, affinity)
+}
+
 /// Index of the top-level block containing `pos` when it is outside the window.
 /// Cached frames of such blocks can supply heights but their origins are stale.
 pub(super) fn unmounted_block_index(rv: &Rv, pos: usize, affinity: Affinity) -> Option<usize> {
@@ -1165,7 +1171,7 @@ fn dom_tag(node: &Node) -> Option<&str> {
 /// How the view renders a node without a node view: its spec's
 /// `extra.render` (`"image"`: an `Image` of its `src`; `"task"`: a task
 /// item with a checkbox of its `checked`).
-fn render_kind(node: &Node) -> Option<&str> {
+pub(super) fn render_kind(node: &Node) -> Option<&str> {
     node.ty().spec().extra.get("render")?.as_str()
 }
 
