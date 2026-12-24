@@ -39,7 +39,8 @@ impl PartialEq for DecorationView {
 /// What a [`Decoration`] draws.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecorationKind {
-    /// Attributes (classes, styles) on the inline content of the range.
+    /// Attributes (`class`, and `style` as CSS declarations) on the inline
+    /// content of the range.
     Inline {
         /// The attributes.
         attrs: BTreeMap<String, Value>,

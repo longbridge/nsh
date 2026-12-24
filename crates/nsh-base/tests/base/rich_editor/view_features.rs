@@ -1837,3 +1837,96 @@ fn replacement_decorations_conceal_and_substitute_rendered_text() {
     app.type_text("id:editor", "!").unwrap();
     assert_eq!(doc_text(session.state().doc()), "- **hi**!");
 }
+
+/// A decoration's `style` applies as its `class` does, on inline content and
+/// on a node, and over the class where both set a property. A style that
+/// changes is drawn again.
+#[test]
+fn a_decorations_style_applies_over_its_class() {
+    use nsh_base::rich_editor::state::{Decoration, DecorationSet, EditorState, PluginSpec};
+    use nsh_core::Color;
+
+    struct Look;
+
+    impl PluginSpec for Look {
+        fn decorations(&self, state: &EditorState) -> Option<DecorationSet> {
+            let attrs = |list: &[(&str, &str)]| {
+                list.iter()
+                    .map(|(name, value)| ((*name).to_owned(), json!(value)))
+                    .collect::<std::collections::BTreeMap<String, Value>>()
+            };
+            // The size of the styled word says how long the last block is.
+            let last = state.doc().child(3).content().size();
+            let styled = format!("color: #ff0000; font-size: {}px", 20 + last);
+            Some(DecorationSet::create(
+                state.doc(),
+                vec![
+                    Decoration::inline(1, 7, attrs(&[("style", &styled)])),
+                    Decoration::inline(
+                        7,
+                        11,
+                        attrs(&[
+                            ("class", "text-[length:30px] text-[#0000ff]"),
+                            ("style", "COLOR: #ff0000 !important; nope: 1; opacity"),
+                        ]),
+                    ),
+                    Decoration::inline(11, 15, attrs(&[("style", "font-weight: 700")])),
+                    Decoration::node(16, 22, attrs(&[("class", "text-[length:30px]")])),
+                    Decoration::node(
+                        22,
+                        28,
+                        attrs(&[
+                            ("class", "text-[length:20px]"),
+                            ("style", "font-size: 30px"),
+                        ]),
+                    ),
+                ],
+            ))
+        }
+    }
+
+    let schema = starter::schema();
+    let paragraph =
+        |t: &str| json!({"type": "paragraph", "content": [{"type": "text", "text": t}]});
+    let doc = schema
+        .node_from_json(&json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "styledboth"},
+                {"type": "text", "text": "bold", "marks": [{"type": "italic"}]},
+            ]},
+            paragraph("one1"),
+            paragraph("two2"),
+            paragraph("end4"),
+        ]}))
+        .unwrap();
+    let state = EditorState::create(
+        EditorStateConfig::new(schema)
+            .doc(doc)
+            .plugins(vec![Arc::new(Look)]),
+    )
+    .unwrap();
+    let session = EditorSession::new(state, NodeViews::new());
+    let held = session.clone();
+    let mut app = start_session(move || held.clone(), Os::Linux, false, Idiom::Desktop);
+    app.wait_for("text:styledbothbold").unwrap();
+    let span = |app: &Headless, t: &str| {
+        let selector = format!("id:editor >> text:{t}");
+        app.screen().span_style(&selector).unwrap()
+    };
+    let red = Color::parse("#ff0000").unwrap();
+
+    let styled = span(&app, "styled");
+    assert_eq!((styled.color, styled.font_size), (red, px(24.0)));
+    let both = span(&app, "both");
+    assert_eq!((both.color, both.font_size), (red, px(30.0)));
+    // Text with a mark, too.
+    assert_eq!(span(&app, "bold").font_weight, 700);
+    assert_eq!(span(&app, "one1").font_size, px(30.0));
+    assert_eq!(span(&app, "two2").font_size, px(30.0));
+
+    let mut tr = session.state().tr();
+    tr.insert_text("!", Some(session.state().doc().content().size() - 1), None);
+    session.dispatch(tr).unwrap();
+    app.wait_for("text:end4!").unwrap();
+    assert_eq!(span(&app, "styled").font_size, px(25.0));
+}
