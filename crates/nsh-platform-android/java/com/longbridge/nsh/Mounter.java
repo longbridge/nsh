@@ -1435,6 +1435,11 @@ final class Mounter {
 
     /** {@code v} is deleted and only its removal animation still shows it: nothing reaches it any more. */
     private static void retire(View v) {
+        // A touch in it ends, as when a view leaves the window.
+        long now = android.os.SystemClock.uptimeMillis();
+        android.view.MotionEvent cancel = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_CANCEL, 0, 0, 0);
+        v.dispatchTouchEvent(cancel);
+        cancel.recycle();
         if (v instanceof Box) ((Box) v).pointerEvents = 1;
         else if (v instanceof TextBox) ((TextBox) v).pointerEvents = 1;
         else if (v instanceof ImageBox) ((ImageBox) v).pointerEvents = 1;

@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public final class ExitFadeRegression extends Instrumentation {
     private static final int CREATE = 0, INSERT = 1, REMOVE = 2, DELETE = 3, LAYOUT_ANIMATION = 20;
-    private static final int ROOT = 1, UNDER = 10, CARD = 11, LABEL = 12, INPUT = 13, STACK = 14, PAGE = 15;
+    private static final int ROOT = 1, UNDER = 10, CARD = 11, LABEL = 12, INPUT = 13, STACK = 14, PAGE = 15, SCROLL = 16;
     private static final int FADE = 400;
     private HostActivity host;
 
@@ -46,10 +46,11 @@ public final class ExitFadeRegression extends Instrumentation {
             holdsItsPage(new int[] {CARD, LABEL, STACK, PAGE});
             holdsItsPage(new int[] {PAGE, STACK, LABEL, CARD});
             leavesAlone();
+            touchedAsItGoes();
             turnsBackFromAppearing();
             backBeforeItsEnd();
             stops();
-            result.putString("stream", "ExitFadeRegression: PASS (fades out whichever is deleted first, keeps a stack's page, takes no touch or focus, removed while it appears, back before its end, app stopped)\n");
+            result.putString("stream", "ExitFadeRegression: PASS (fades out whichever is deleted first, keeps a stack's page, takes no touch or focus, touched as it goes, removed while it appears, back before its end, app stopped)\n");
         } catch (Throwable error) {
             result.putString("stream", "ExitFadeRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -123,6 +124,30 @@ public final class ExitFadeRegression extends Instrumentation {
                     "a screen reader passes over it");
         });
         awaitGone(card);
+        clear();
+    }
+
+    /** Deleted under a finger, its touch is cancelled, as when a view leaves the window. */
+    private void touchedAsItGoes() throws Exception {
+        Mounter m = host.owner.mounter();
+        onMain(() -> {
+            m.apply(words(CREATE, SCROLL, 3, INSERT, ROOT, SCROLL, -1), new Object[0], 0);
+            HostActivity.place(m.views.get(SCROLL), 0, 0, 300, 300);
+            m.root.requestLayout();
+        });
+        waitForIdleSync();
+        ScrollBox scroll = (ScrollBox) m.views.get(SCROLL);
+        onMain(() -> {
+            long now = android.os.SystemClock.uptimeMillis();
+            android.view.MotionEvent down = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_DOWN, 50, 50, 0);
+            scroll.dispatchTouchEvent(down);
+            down.recycle();
+            require(scroll.touching, "the finger is on it");
+            m.apply(words(animation(false, FADE), REMOVE, SCROLL, DELETE, SCROLL), new Object[0], 0);
+            require(scroll.getParent() != null, "it fades");
+            require(!scroll.touching, "its touch ended");
+        });
+        awaitGone(scroll);
         clear();
     }
 
