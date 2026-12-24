@@ -904,12 +904,14 @@ public class NshView extends FrameLayout {
     /**
      * Hands the app the URL {@code intent} carries, if it is an {@code ACTION_VIEW} intent with one ({@link #openUrl}).
      * The activity showing this view calls it from {@code onCreate} (with the launch intent, when it is not being
-     * recreated) and {@code onNewIntent}.
+     * recreated) and {@code onNewIntent}. Does nothing for a launch from the recent apps list, which repeats the
+     * intent the task started with.
      *
      * @param intent the activity's intent
      */
     public void handleUrlSchemeIntent(android.content.Intent intent) {
         if (intent == null || !android.content.Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        if ((intent.getFlags() & android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         android.net.Uri data = intent.getData();
         if (data != null) openUrl(data.toString());
     }

@@ -2592,6 +2592,8 @@ An app that embeds NSH owns its schemes and hands a URL to its view: `AppView.op
 (Swift), `NshView.openUrl` or `NshView.handleUrlSchemeIntent` (Android). A Universal Link reaches the embedding app's
 `scene(_:continue:)` as an activity: hand its `webpageURL` to `NshAppView.openURL` too, which checks it against the
 links the app claims.
+On Android, the activity hands over its intent in `onNewIntent`, and in `onCreate` only when `savedInstanceState` is
+`null`: an activity made again has the intent of a link opened before.
 
 ### UrlScheme.url
 

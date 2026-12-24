@@ -2455,6 +2455,7 @@ Rust 应用生成的代码把这些链接交给它的根组件（`Root::links`�
 嵌入 NSH 的应用自己拥有 scheme，把 URL 交给视图：`AppView.open_url`（Linux、iOS）、`NshAppView.openURL`（Swift）、
 `NshView.openUrl` 或 `NshView.handleUrlSchemeIntent`（Android）。Universal Link 以 activity 的形式到达嵌入应用的
 `scene(_:continue:)`：把它的 `webpageURL` 也交给 `NshAppView.openURL`，它会按应用声明的链接检查。
+Android 上，Activity 在 `onNewIntent` 里交出 Intent，在 `onCreate` 里只在 `savedInstanceState` 为 `null` 时交：重建的 Activity 带着之前打开过的链接的 Intent。
 
 ### UrlScheme.url
 
