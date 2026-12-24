@@ -4,8 +4,7 @@
 import Button from './ui/Button.astro';
 import EffectMoves from './EffectMoves.astro';
 import EffectTile from './EffectTile.astro';
-import { hasPlayer } from '../lib/demo.js';
-import { RUNTIME, type Effect } from '../lib/effects';
+import { hasEffectsPlayer, RUNTIME, type Effect } from '../lib/effects';
 import { mosaic } from '../lib/mosaic';
 import { EFFECTS_URL, type Lang } from '../lib/site';
 
@@ -20,7 +19,7 @@ const tiles = mosaic(effects.length);
 ---
 
 <EffectMoves />
-<div class="effects" lang="en" data-runtime={hasPlayer() ? JSON.stringify(RUNTIME) : undefined}>
+<div class="effects" lang="en" data-runtime={hasEffectsPlayer() ? JSON.stringify(RUNTIME) : undefined}>
   <div class="effects__head page-head">
     <h1>Effects</h1>
     <p class="page-head__lead" lang={lang}>{lang === 'zh-CN' ? '卡片、玻璃与文字的动效，点开即可试用并查看源代码。' : 'Cards, glass and type in motion. Open one to try it and read its source.'}</p>

@@ -36,7 +36,8 @@ const saveData = () => (navigator as { connection?: { saveData?: boolean } }).co
 const asked = new Set<string>();
 
 /** Loads `address` into the browser's cache, once, for the page that will ask for it. */
-async function early(address: string) {
+async function early(file: string) {
+  const address = await inBuild(file);
   if (asked.has(address)) return;
   asked.add(address);
   try {
@@ -45,6 +46,27 @@ async function early(address: string) {
     await answer.body?.pipeTo(new WritableStream());
   } catch {
     asked.delete(address);
+  }
+}
+
+let build: Promise<string> | undefined;
+
+/**
+ * A file of the Effects' player (`PLAYER`) in the build the site has now. The
+ * name of that build is asked for past every cache: a page the browser kept
+ * from before a deployment then still finds a whole player, and never files of
+ * two. Any other address is as it was, and so is this one when nobody answers:
+ * the player's page there asks again.
+ */
+export async function inBuild(address: string): Promise<string> {
+  const [, folder, file] = /^(.*\/effects\/play\/)(.*)$/.exec(address) ?? [];
+  if (!folder) return address;
+  build ??= fetch(`${folder}build.txt`, { cache: 'no-store' }).then((answer) => (answer.ok ? answer.text() : Promise.reject(new Error(`${answer.status}`))));
+  try {
+    return `${folder}${(await build).trim()}/${file}`;
+  } catch {
+    build = undefined;
+    return address;
   }
 }
 
@@ -208,10 +230,11 @@ export function initStage(stage: HTMLElement) {
     return;
   }
   still.dataset.loading = '';
+  const address = inBuild(frame.dataset.src!);
   // After the tile has grown into the stage (`EffectMoves.astro`), which names it as the page is first shown.
   requestAnimationFrame(async () => {
     await (globalThis as { effectMoved?: Promise<void> }).effectMoved;
-    frame.src = frame.dataset.src!;
+    frame.src = await address;
   });
   let since = 0;
   let loading = 0;

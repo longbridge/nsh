@@ -163,3 +163,24 @@ test('without WebGL 2 the still stays, with a line that says why', () => {
     globalThis.document = asked;
   }
 });
+
+test("the player's files are asked for in the build the site has now, past every cache", async () => {
+  const before = globalThis.fetch;
+  const asked: unknown[][] = [];
+  let answer = () => new Response('', { status: 404 });
+  globalThis.fetch = (async (...args: unknown[]) => (asked.push(args), answer())) as never;
+  try {
+    // The site's other player, as the dev server has it, has no builds.
+    expect(await client.inBuild('/play/index.html#fx-some')).toBe('/play/index.html#fx-some');
+    expect(asked).toEqual([]);
+    // Nobody answers: the lasting address asks again.
+    expect(await client.inBuild('/effects/play/index.html#fx-some')).toBe('/effects/play/index.html#fx-some');
+    answer = () => new Response('0a1b2c3d4e5f\n');
+    expect(await client.inBuild('/effects/play/index.html?theme=dark#fx-some')).toBe('/effects/play/0a1b2c3d4e5f/index.html?theme=dark#fx-some');
+    expect(await client.inBuild('/effects/play/nsh.wasm')).toBe('/effects/play/0a1b2c3d4e5f/nsh.wasm');
+    // Once for a page: all it loads is of one build.
+    expect(asked).toEqual([0, 1].map(() => ['/effects/play/build.txt', { cache: 'no-store' }]));
+  } finally {
+    globalThis.fetch = before;
+  }
+});

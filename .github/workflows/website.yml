@@ -361,7 +361,7 @@ jobs:
           NSH_REQUIRE_RELEASES: "1"
           EFFECTS_DIR: ${{ github.workspace }}/.effects
           GITHUB_TOKEN: ${{ github.token }}
-        run: bun scripts/versions.js
+        run: bun scripts/versions.js && bun test tests/effects-player.test.ts
 
       # Also after a failed build: the releases built so far are not built
       # again by the next run.

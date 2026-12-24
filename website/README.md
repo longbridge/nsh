@@ -261,10 +261,14 @@ EFFECTS_DIR=/path/to/nsh-effects bun run play           # the player and every e
 python3 /path/to/nsh-effects/scripts/record.py <id> --play public/play
 ```
 
-The pages are the latest release's and main's; other versions link to the latest's. The
-latest's effects are built by that release's own command line (`takeEffects` in
-`scripts/versions.js`), and an effect whose `since` is newer than the release is main's
-alone. The site's root serves the files for both, from its own build
+The pages are the latest release's and main's; other versions link to the latest's. Both
+run on main's player with the effects built for it, also in the Playground: an effect may
+need what no release has yet. The site has that player once (`scripts/effects.js`), in
+`/effects/play/<build>/`, a folder named after what is in it, so that a browser never puts
+files of two deployments together. Pages and links name `/effects/play/` alone; the build
+is asked for past every cache when a page is open (`inBuild`), and by the page at that
+address, so a page kept from before a deployment still finds a whole player. The dev server
+runs the effects on `/play/`. The site's root also serves the files for both, from its own build
 (`src/pages/effects/[id]/[file].ts`): `/effects/<id>/still.webp`, `loop.mp4`,
 `stage.webp` and `stage-<shape>.webp` for a tall, square, short or flat stage, and the photographs at `/effects/photos/<name>.webp`. The effects' sources
 hold those addresses in full: a shader cannot read a picture from another origin. An
@@ -277,7 +281,7 @@ running effect with its still until that has drawn and the pictures in sight hav
 seconds at the most (`initStage`; pictures drawn inside a `Canvas` are not waited for); in a browser without
 WebGL 2 the still stays, with a line that says so. On touch, the wall's loops load once the
 page has, for the tile in view, and not when the visitor saves data. The Playground's list
-leaves the effects out; `#demo=fx-<id>` opens one, from `/effects/<id>/source.txt`.
+leaves the effects out; `#demo=fx-<id>` opens one, from `/effects/<id>/source.txt`, on the effects' player.
 `src/lib/mosaic.ts` places the tiles when the page is built.
 
 ## Playground

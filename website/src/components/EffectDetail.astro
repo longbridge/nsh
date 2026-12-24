@@ -9,9 +9,8 @@ import EffectMoves from './EffectMoves.astro';
 import EffectTile from './EffectTile.astro';
 import Badge from './ui/Badge.astro';
 import Button from './ui/Button.astro';
-import { hasPlayer } from '../lib/demo.js';
 import { sourceParts } from '../lib/effect-source';
-import { CREDITED, effectSource, openings, opensWith, photographers, pictureSets, RUNTIME, stagedPlayer, moreEffects, sourcesOf, type Effect } from '../lib/effects';
+import { CREDITED, effectSource, hasEffectsPlayer, openings, opensWith, photographers, pictureSets, PLAYER, RUNTIME, stagedPlayer, moreEffects, sourcesOf, type Effect } from '../lib/effects';
 import { BASE, url } from '../lib/site';
 
 export interface Props {
@@ -24,10 +23,10 @@ const { effect, effects } = Astro.props;
 const at = effects.findIndex((other) => other.id === effect.id);
 const around = (step: number) => effects[(at + step + effects.length) % effects.length];
 const more = moreEffects(effect, effects);
-const player = `${BASE}play/index.html?theme=dark#${effect.demo}`;
+const player = `${PLAYER}index.html?theme=dark#${effect.demo}`;
 const framed = effect.stage === 'phone';
 const staged = stagedPlayer(effect);
-const opens = (other: Effect) => (hasPlayer() ? JSON.stringify(opensWith(other)) : undefined);
+const opens = (other: Effect) => (hasEffectsPlayer() ? JSON.stringify(opensWith(other)) : undefined);
 // The demo's own opening, where the catalog has it, falls on what the demo then
 // draws; the tile's picture is shown whole.
 const stills = Object.entries(openings(effect));
@@ -40,7 +39,7 @@ const external = arrow('M7 7h10v10M7 17 17 7');
 ---
 
 <EffectMoves />
-<div class="effect" lang="en" data-runtime={hasPlayer() ? JSON.stringify(RUNTIME) : undefined}>
+<div class="effect" lang="en" data-runtime={hasEffectsPlayer() ? JSON.stringify(RUNTIME) : undefined}>
   <div class="effect__bar">
     <Button variant="ghost" size="sm" href={url('effects')}>
       <Fragment set:html={arrow('m12 19-7-7 7-7M19 12H5')} />
@@ -65,7 +64,7 @@ const external = arrow('M7 7h10v10M7 17 17 7');
     .effect__still [data-opening="square"] { display: block !important; }
   }`} />}
   <div class="effect__stage" data-stage={effect.stage}>
-    {hasPlayer()
+    {hasEffectsPlayer()
       ? <div class="effect__device"><iframe data-src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
           {stills.length > 0 && (
             <div class="effect__still">
@@ -77,7 +76,7 @@ const external = arrow('M7 7h10v10M7 17 17 7');
           )}
         </div>
       : <p>Run it on a simulator or device: <code>nsh run effects/{effect.id}/App.tsx</code></p>}
-    {hasPlayer() && effect.shaders && <p class="effect__needs" role="status" data-text="This effect needs WebGL 2 to run." hidden></p>}
+    {hasEffectsPlayer() && effect.shaders && <p class="effect__needs" role="status" data-text="This effect needs WebGL 2 to run." hidden></p>}
   </div>
 
   <header class="effect__about">
@@ -89,7 +88,7 @@ const external = arrow('M7 7h10v10M7 17 17 7');
     </div>
     <div class="effect__actions">
       <Button href={url(`playground#demo=${effect.demo}`)}>Playground</Button>
-      {hasPlayer() && (
+      {hasEffectsPlayer() && (
         <Button variant="secondary" size="icon" href={player} target="_blank" rel="noopener" aria-label="Open in new tab" title="Open in new tab">
           <Fragment set:html={external} />
         </Button>

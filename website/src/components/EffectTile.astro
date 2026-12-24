@@ -4,8 +4,7 @@
 // middle of the screen (`lib/effects-client.ts`), and below the picture the
 // effect's name and how it is made.
 import type { HTMLAttributes } from 'astro/types';
-import { mediaHref, opensWith, type Effect } from '../lib/effects';
-import { hasPlayer } from '../lib/demo.js';
+import { hasEffectsPlayer, mediaHref, opensWith, type Effect } from '../lib/effects';
 import { url } from '../lib/site';
 
 export interface Props extends HTMLAttributes<'a'> {
@@ -18,7 +17,7 @@ const { effect, eager = false, ...rest } = Astro.props;
 const { poster, loop } = effect.media;
 ---
 
-<a class="effect-tile" href={url(`effects/${effect.id}`)} data-effect={effect.id} data-opens={hasPlayer() ? JSON.stringify(opensWith(effect)) : undefined} {...rest}>
+<a class="effect-tile" href={url(`effects/${effect.id}`)} data-effect={effect.id} data-opens={hasEffectsPlayer() ? JSON.stringify(opensWith(effect)) : undefined} {...rest}>
   <span class="effect-tile__picture">
     {poster && <img src={mediaHref(poster)} alt="" loading={eager ? 'eager' : 'lazy'} decoding="async" draggable="false" />}
     {loop && <video data-src={mediaHref(loop)} muted loop playsinline preload="none" disablepictureinpicture tabindex="-1" aria-hidden="true"></video>}

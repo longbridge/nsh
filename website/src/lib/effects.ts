@@ -145,15 +145,6 @@ export function loadEffects(root: string): Effect[] {
   });
 }
 
-/** Whether a site's `version` (`main`, `v0.11.0`) has what came with release `since`. */
-export function hasSince(version: string, since?: string): boolean {
-  if (version === 'main' || !since) return true;
-  const parts = (text: string) => text.replace(/^v/, '').split('.').map(Number);
-  const [has, needs] = [parts(version), parts(since)];
-  const at = needs.findIndex((part, i) => part !== has[i]);
-  return at < 0 || has[at] > needs[at];
-}
-
 const read = () => {
   const root = effectsRoot();
   if (existsSync(join(root, 'order.json'))) return loadEffects(root);
@@ -167,12 +158,16 @@ let catalog: Effect[] | undefined;
  */
 export const allEffects = (): Effect[] => (import.meta.env?.DEV ? read() : (catalog ??= read()));
 
-/** The effects of this version that its player has: one that did not build is not there. */
-export function builtEffects(play = join(process.cwd(), 'public/play'), all = allEffects()): Effect[] {
+/** The folder the player of the Effects pages is taken from: main's, whichever version the pages are of (`scripts/versions.js`). */
+const playerDir = () => process.env.EFFECTS_PLAYER_DIR ?? join(process.cwd(), 'public/play');
+export const hasEffectsPlayer = () => existsSync(join(playerDir(), 'index.html'));
+
+/** The effects their player has: one that did not build is not there. */
+export function builtEffects(play = playerDir(), all = allEffects()): Effect[] {
   if (currentVersion !== 'main' && !isLatestVersion) return [];
   // `astro dev` builds a demo when it is asked for.
   const player = !import.meta.env?.DEV && existsSync(join(play, 'index.html'));
-  return all.filter(({ demo, since }) => hasSince(currentVersion, since) && (!player || existsSync(join(play, 'demos', `${demo}.js`))));
+  return all.filter(({ demo }) => !player || existsSync(join(play, 'demos', `${demo}.js`)));
 }
 
 /** An effect's source; null for one the catalog does not have. */
@@ -197,8 +192,15 @@ export function mediaFiles(): { id: string; file: string; path: string }[] {
 /** A media file's address. The site holds the files once, at its root, whatever the version's base. */
 export const mediaHref = (path: string) => `/${path}`;
 
+/**
+ * Where the player of the Effects pages is: its lasting address, not the build's
+ * (`scripts/effects.js`), which the page asks for when it is open (`inBuild`).
+ * The site has it once, at its root when that has the pages.
+ */
+export const PLAYER = import.meta.env?.DEV ? `${BASE}play/` : `${import.meta.env?.PUBLIC_SITE_ROOT_EFFECTS ? '/' : BASE}effects/play/`;
+
 /** The address of the player with the demo of `effect` as its page shows it, dark as the effects are. */
-export const stagedPlayer = (effect: Effect) => `${BASE}play/index.html?${effect.stage === 'phone' ? 'idiom=phone&' : ''}theme=dark#${effect.demo}`;
+export const stagedPlayer = (effect: Effect) => `${PLAYER}index.html?${effect.stage === 'phone' ? 'idiom=phone&' : ''}theme=dark#${effect.demo}`;
 
 /** The stills that cover the demo of `effect`, by the shape of the stage: its own openings, or the tile's picture for all. */
 export function openings({ stage, media }: Effect): Partial<Record<Shape, string>> {
@@ -211,14 +213,14 @@ export function openings({ stage, media }: Effect): Partial<Record<Shape, string
 /** What the page of `effect` loads first, for `initTiles` to load as the reader reaches for its tile. */
 export const opensWith = (effect: Effect): Opens => {
   return {
-    files: [url(`effects/${effect.id}`), stagedPlayer(effect).split('#')[0], `${BASE}play/demos/${effect.demo}.js`],
+    files: [url(`effects/${effect.id}`), stagedPlayer(effect).split('#')[0], `${PLAYER}demos/${effect.demo}.js`],
     stills: openings(effect),
     squareTo: effect.squareTo,
   };
 };
 
 /** The player's runtime, the same for every effect. */
-export const RUNTIME = [`${BASE}play/nsh.js`, `${BASE}play/nsh.wasm`];
+export const RUNTIME = [`${PLAYER}nsh.js`, `${PLAYER}nsh.wasm`];
 
 /** The published sets some of the pictures are from, each once. */
 export const pictureSets = (photos: Photo[]) =>

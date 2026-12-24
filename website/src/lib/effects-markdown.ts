@@ -1,6 +1,6 @@
 // The Effects pages as Markdown: `/effects.md`, `/effects/<id>.md` and their
 // place in `llms.txt` and `llms-full.txt`.
-import { CREDITED, effectSource, photographers, pictureSets, sourcesOf, type Effect } from './effects';
+import { CREDITED, effectSource, photographers, pictureSets, PLAYER, sourcesOf, type Effect } from './effects';
 import { SITE_URL, url } from './site';
 
 const href = (path: string) => `${SITE_URL}${url(path)}`;
@@ -21,7 +21,7 @@ export function effectMarkdown(effect: Effect): string {
   const front = [
     `url: ${href(`effects/${effect.id}`)}`,
     `description: ${JSON.stringify(effect.description)}`,
-    `demo: ${href('play/index.html')}#${effect.demo}`,
+    `demo: ${SITE_URL}${PLAYER}index.html#${effect.demo}`,
   ];
   const sources = sourcesOf(effect.credit).map((source) => `[${source.title}](${source.url}) by ${source.creator}`);
   const credit = [CREDITED[effect.credit.kind], sources.join(' and ')].join(' ').trim();

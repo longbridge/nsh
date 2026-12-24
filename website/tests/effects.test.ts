@@ -10,7 +10,7 @@ const play = join(website, 'public/play');
 
 // `site.ts` reads the base once as it is loaded: it is set first.
 (import.meta as unknown as { env: Record<string, string | undefined> }).env.BASE_URL ??= '/';
-const { builtEffects, effectSource, hasSince, loadEffects, mediaFiles, mediaHref, moreEffects, openings, photographers, pictureSets } = await import('../src/lib/effects');
+const { builtEffects, effectSource, loadEffects, mediaFiles, mediaHref, moreEffects, openings, photographers, pictureSets } = await import('../src/lib/effects');
 const { lineHtml, sourceParts } = await import('../src/lib/effect-source');
 
 let root: string;
@@ -125,12 +125,6 @@ test('an effect credits each photograph it shows once, by photographer', () => {
     { name: 'Someone', pages: ['https://example.com/1', 'https://example.com/3'] },
     { name: 'Other', pages: ['https://example.com/2'] },
   ]);
-});
-
-test('a version has the effects of its own release and earlier ones, main all', () => {
-  for (const [version, since, has] of [['main', '9.0.0', true], ['v0.11.0', undefined, true], ['v0.11.0', '0.11.0', true], ['v0.11.0', '0.11.1', false], ['v0.11.0', '0.12.0', false], ['v0.12.1', '0.12.0', true], ['v1.0.0', '0.12.0', true]] as const) {
-    expect([version, since, hasSince(version, since)]).toEqual([version, since, has]);
-  }
 });
 
 test('an effect the player has no bundle of is left out', () => {
