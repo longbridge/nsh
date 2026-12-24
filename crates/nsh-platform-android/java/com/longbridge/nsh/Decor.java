@@ -388,7 +388,7 @@ final class Decor extends Drawable {
 
     /** One circular radius: the outline is a plain round rect. */
     boolean uniformRadius() {
-        return !continuous && radii[0] == radii[1] && radii[1] == radii[2] && radii[2] == radii[3];
+        return !continuous && equalRadii();
     }
 
     boolean rounded() {
@@ -397,6 +397,10 @@ final class Decor extends Drawable {
 
     /** The rounded outline of `bounds`, inset by `inset`. */
     Path shape(Rect bounds, float inset, Path out) {
+        return shape(bounds, inset, out, continuous);
+    }
+
+    private Path shape(Rect bounds, float inset, Path out, boolean continuous) {
         RectF r = rect();
         r.set(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset);
         float[] c = corners();
@@ -1747,6 +1751,26 @@ final class Decor extends Drawable {
 
     /** Whether {@link #clip} clips its view. */
     private boolean clips;
+    /** A transition is moving the corners now ({@link #cornersChanged}). */
+    private boolean cornersMove;
+
+    /**
+     * Whether what clips to the shape follows its continuous corners. While they move it takes plain round ones, which
+     * the GPU clips to without a mask or a layer: those would be made again for every frame (12 such boxes took 15 ms a
+     * frame on a Pixel 10 Pro). The two are at most 1.3 % of the radius apart, half a pixel at 18 dp.
+     */
+    boolean clipsContinuous() {
+        return continuous && !cornersMove;
+    }
+
+    private boolean equalRadii() {
+        return radii[0] == radii[1] && radii[1] == radii[2] && radii[2] == radii[3];
+    }
+
+    /** {@link #shape} as content is clipped to it ({@link #clipsContinuous}). */
+    Path contentShape(Rect bounds, float inset, Path out) {
+        return shape(bounds, inset, out, clipsContinuous());
+    }
 
     /**
      * Clips `view` to the rounded shape (outline clipping where possible).
@@ -1761,11 +1785,11 @@ final class Decor extends Drawable {
             @Override
             public void getOutline(View v, Outline outline) {
                 Rect r = new Rect(0, 0, v.getWidth(), v.getHeight());
-                if (uniformRadius()) {
+                if (!clipsContinuous() && equalRadii()) {
                     outline.setRoundRect(r, rounded() ? fit(r)[0] : 0);
                 } else if (Build.VERSION.SDK_INT >= 30) {
-                    outline.setPath(shape(r, 0, outlineProviderPath()));
-                } else if (continuous) {
+                    outline.setPath(contentShape(r, 0, outlineProviderPath()));
+                } else if (clipsContinuous()) {
                     // Smoothed corners are not always convex, and Android 8 and 9
                     // takes only convex outlines. Clipping is by path here
                     // (`needsPathClip`), so the outline only casts the shadow:
@@ -1775,20 +1799,28 @@ final class Decor extends Drawable {
                     outline.setRoundRect(r, smallest);
                 } else {
                     // Rounded rectangles are convex.
-                    outline.setConvexPath(shape(r, 0, outlineProviderPath()));
+                    outline.setConvexPath(contentShape(r, 0, outlineProviderPath()));
                 }
             }
         });
-        cornersChanged(view);
+        cornersChanged(view, cornersMove);
+    }
+
+    /** Whether a transition moves the corners now. */
+    boolean cornersMove() {
+        return cornersMove;
     }
 
     /**
      * The corners are others than when `view`, which it decorates, last built its outline: what clips to
      * it and the Material shadow follow. The system asks for the outline again only when the size changes.
+     * {@code moving}: a transition is on its way to others still ({@link #clipsContinuous}).
      */
-    void cornersChanged(View view) {
-        boolean byLayer = continuous && view instanceof Box;
-        view.setClipToOutline(clips && !byLayer && (uniformRadius() || Build.VERSION.SDK_INT >= 33));
+    void cornersChanged(View view, boolean moving) {
+        cornersMove = moving;
+        boolean byLayer = clipsContinuous() && view instanceof Box;
+        boolean plain = !clipsContinuous() && equalRadii();
+        view.setClipToOutline(clips && !byLayer && (plain || Build.VERSION.SDK_INT >= 33));
         view.invalidateOutline();
     }
 
@@ -1797,7 +1829,7 @@ final class Decor extends Drawable {
      * continuous ones do not ({@link #clip}): it clips in dispatchDraw.
      */
     boolean needsPathClip(boolean clip) {
-        return clip && (continuous || (!uniformRadius() && Build.VERSION.SDK_INT < 33));
+        return clip && (clipsContinuous() || (!equalRadii() && Build.VERSION.SDK_INT < 33));
     }
 
     @Override
