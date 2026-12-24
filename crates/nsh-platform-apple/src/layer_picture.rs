@@ -30,6 +30,9 @@ const CLEARS_AROUND: [&str; 6] = [
 /// any system view, and a picture draws none of the glass around it
 /// anyway. They are hidden only while it draws.
 pub fn render(layer: &CALayer, context: &CGContext) {
+    // `renderInContext:` lays the tree out as it draws, and glass adds its
+    // layers then: laid out first, so that they are found.
+    layer.layoutIfNeeded();
     let mut left_out = Vec::new();
     clearing(layer, &mut left_out);
     if left_out.is_empty() {
@@ -75,6 +78,7 @@ fn clears_around(layer: &CALayer) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use objc2::{ClassType, define_class, msg_send};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextGetData, CGColor, CGColorSpace, CGImageAlphaInfo,
@@ -85,6 +89,32 @@ mod tests {
 
     const RED: [u8; 4] = [255, 0, 0, 255];
 
+    define_class!(
+        /// Adds a layer that clears around it as it lays out, as glass does.
+        // SAFETY: CALayer can be subclassed; there are no ivars or `Drop`.
+        #[unsafe(super(CALayer))]
+        #[name = "NshTestLateCutLayer"]
+        struct LateCut;
+
+        impl LateCut {
+            #[unsafe(method(layoutSublayers))]
+            fn layout_sublayers(&self) {
+                // SAFETY: a getter.
+                if unsafe { self.sublayers() }.is_none_or(|l| l.is_empty()) {
+                    self.addSublayer(&cut("destIn"));
+                }
+            }
+        }
+    );
+
+    /// A layer of 4 × 4 composited by `filter`, which draws nothing.
+    fn cut(filter: &str) -> Retained<CALayer> {
+        let cut = layer(0.0, 4.0, false);
+        // SAFETY: Core Animation takes filter names (strings) here.
+        unsafe { cut.setCompositingFilter(Some(NSString::from_str(filter).as_ref())) };
+        cut
+    }
+
     fn layer(x: f64, side: f64, red: bool) -> Retained<CALayer> {
         let layer = CALayer::new();
         layer.setFrame(CGRect::new(CGPoint::new(x, 0.0), CGSize::new(side, side)));
@@ -94,16 +124,9 @@ mod tests {
         layer
     }
 
-    /// A red page of 8 × 8 with a group holding a layer composited by
-    /// `filter`, which draws nothing.
+    /// A red page of 8 × 8 with a group holding a [`cut`] of `filter`.
     fn page(filter: &str) -> (Retained<CALayer>, Retained<CALayer>) {
-        let (root, group, cut) = (
-            layer(0.0, 8.0, true),
-            layer(4.0, 4.0, false),
-            layer(0.0, 4.0, false),
-        );
-        // SAFETY: Core Animation takes filter names (strings) here.
-        unsafe { cut.setCompositingFilter(Some(NSString::from_str(filter).as_ref())) };
+        let (root, group, cut) = (layer(0.0, 8.0, true), layer(4.0, 4.0, false), cut(filter));
         group.addSublayer(&cut);
         root.addSublayer(&group);
         (root, cut)
@@ -142,6 +165,19 @@ mod tests {
             assert!(picture.iter().all(|&p| p == RED), "{filter}");
             assert!(!cut.isHidden(), "{filter}: shown again");
         }
+    }
+
+    #[test]
+    fn a_layer_that_layout_adds_is_left_out_too() {
+        let root = layer(0.0, 8.0, true);
+        // SAFETY: CALayer's plain initializer.
+        let glass: Retained<LateCut> = unsafe { msg_send![LateCut::class(), new] };
+        root.addSublayer(&glass);
+        glass.setNeedsLayout();
+        let picture = pixels(|cx| render(&root, cx));
+        // SAFETY: a getter.
+        assert!(unsafe { glass.sublayers() }.is_some_and(|l| l.len() == 1));
+        assert!(picture.iter().all(|&p| p == RED));
     }
 
     #[test]
