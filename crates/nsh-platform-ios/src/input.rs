@@ -3070,6 +3070,11 @@ impl Input {
         }
     }
 
+    /// Whether the input is another view's sink ([`is_sink`]).
+    pub(crate) fn is_sink(&self) -> bool {
+        self.config.as_ref().is_some_and(is_sink)
+    }
+
     /// What return does (`submitBehavior`, resolved by the core).
     pub(crate) fn submit(&self) -> SubmitBehavior {
         self.config

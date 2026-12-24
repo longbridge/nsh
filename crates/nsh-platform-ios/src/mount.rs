@@ -3257,11 +3257,38 @@ impl Mounter {
         Some(nsh_core::ROOT_ID)
     }
 
+    /// The view that clips input `id` when the input is an editor's sink:
+    /// the viewport the editor scrolls its caret in. Nothing of the editor
+    /// shows below it, while the sink, held at the viewport's last point
+    /// once its caret is scrolled out, reaches past it.
+    fn sink_viewport(&self, id: NodeId) -> Option<&UIView> {
+        let Native::Input(input) = &self.slot(id)?.native else {
+            return None;
+        };
+        if !input.is_sink() {
+            return None;
+        }
+        let mut view = input.view().superview();
+        while let Some(v) = view {
+            // A decorated parent holds its children in a view of its own.
+            if let Some(slot) = self.slot(v.tag() as NodeId)
+                && std::ptr::eq::<UIView>(slot.native.view(), &*v)
+            {
+                return slot.style.overflow_hidden.then(|| slot.native.view());
+            }
+            view = v.superview();
+        }
+        None
+    }
+
     /// Keeps the focused input clear of the keyboard when no scroll view
     /// holds it: moves the content of its screen (or modal, or the
     /// surface) up by what the keyboard still covers of it after the app
     /// laid out, with a margin, along `motion`; moves it back when the
     /// keyboard hides, the input loses focus, or the app made room itself.
+    /// An editor's sink moves it no further than its viewport's end
+    /// ([`Self::sink_viewport`]): an editor above the keyboard stays where
+    /// it is, wherever its caret is scrolled to.
     fn pan_for_keyboard(&mut self, motion: KeyboardMotion) {
         let target = self.focused.filter(|_| self.keyboard > 0.0).and_then(|id| {
             let Some(Slot {
@@ -3277,11 +3304,15 @@ impl Mounter {
             let container = self.pan_container(id)?;
             let view = self.slot(container)?.native.view();
             let rect = laid_out_in_window(input.editor_view());
-            // Where it would be unmoved.
-            let bottom = rect.origin.y + rect.size.height + view.bounds().origin.y;
             let margin = 12.0;
-            let covered =
-                (bottom + margin - self.keyboard_top()?).clamp(0.0, self.keyboard as CGFloat);
+            let mut bottom = rect.origin.y + rect.size.height + margin;
+            if let Some(viewport) = self.sink_viewport(id) {
+                let rect = laid_out_in_window(viewport);
+                bottom = bottom.min(rect.origin.y + rect.size.height);
+            }
+            // Where it would be unmoved.
+            let bottom = bottom + view.bounds().origin.y;
+            let covered = (bottom - self.keyboard_top()?).clamp(0.0, self.keyboard as CGFloat);
             Some((container, covered))
         });
         if let Some((previous, _)) = self.panned
@@ -9067,6 +9098,157 @@ mod tests {
             ],
         });
         assert_editor_a11y(&mounter, false, None);
+
+        drop(mounter);
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+    }
+
+    /// The keyboard moves the page for an editor's sink only as far as the
+    /// editor's viewport is under it: an editor the app keeps above the
+    /// keyboard stays where it is when its caret is scrolled out, though the
+    /// sink then reaches past the viewport. An input the app draws keeps its
+    /// margin above the keyboard.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_sink_moves_the_page_no_further_than_its_viewport() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{
+            InputConfig, MountBatch,
+            geometry::{Bounds, point, px, size},
+            prelude::*,
+        };
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: as in the tests above, all on this thread, no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        // In the window's place: the root is measured in it.
+        let host = UIView::new(mtm);
+        let root = UIView::new(mtm);
+        let whole = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(300.0, 400.0));
+        host.setFrame(whole);
+        root.setFrame(whole);
+        host.addSubview(&root);
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            root.clone(),
+            &engine,
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+
+        let (viewport, input) = (10, 11);
+        let frame = |id, y: f32, height: f32| MountItem::Frame {
+            id,
+            frame: Bounds::new(point(px(0.0), px(y)), size(px(300.0), px(height))),
+        };
+        let config = |sink: bool| {
+            let mut config = InputConfig::default();
+            config.multiline = true;
+            if sink {
+                config.caret_hidden = true;
+                config.style.color = nsh_core::Color::TRANSPARENT;
+            }
+            MountItem::Input {
+                id: input,
+                config: Box::new(config),
+            }
+        };
+        let mut clips = ViewStyle::default();
+        clips.overflow_hidden = true;
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: viewport,
+                    kind: ViewKind::View,
+                },
+                MountItem::Create {
+                    id: input,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: viewport,
+                    before: None,
+                },
+                MountItem::Insert {
+                    parent: viewport,
+                    child: input,
+                    before: None,
+                },
+                MountItem::ViewStyle {
+                    id: viewport,
+                    style: Box::new(clips),
+                },
+                config(true),
+                MountItem::InputContent {
+                    id: input,
+                    content: Bounds::new(point(px(0.0), px(0.0)), size(px(300.0), px(16.0))),
+                },
+                frame(viewport, 0.0, 300.0),
+                frame(input, 100.0, 16.0),
+            ],
+        });
+        // The keyboard's top is at 300, the viewport's end.
+        mounter.focused = Some(input);
+        // How far the keyboard moves the page from where it lies: with no
+        // window the keyboard's top is not measured in a page moved before.
+        let mut panned = |items: Vec<MountItem>| {
+            mounter.keyboard = 0.0;
+            mounter.pan_for_keyboard(KeyboardMotion::now(0.0));
+            mounter.apply(MountBatch { items });
+            mounter.keyboard = 100.0;
+            mounter.pan_for_keyboard(KeyboardMotion::now(0.0));
+            root.bounds().origin.y
+        };
+        assert_eq!(panned(vec![]), 0.0, "the caret is in sight");
+        assert_eq!(
+            panned(vec![frame(input, 299.0, 16.0)]),
+            0.0,
+            "scrolled out below: the sink is held at the viewport's end"
+        );
+
+        // An editor the app leaves under the keyboard shows its caret.
+        assert_eq!(
+            panned(vec![frame(viewport, 0.0, 400.0), frame(input, 340.0, 16.0)]),
+            68.0,
+            "with a margin while the viewport has it"
+        );
+        assert_eq!(
+            panned(vec![frame(input, 399.0, 16.0)]),
+            100.0,
+            "no further than the viewport's end"
+        );
+        assert_eq!(
+            panned(vec![frame(viewport, 0.0, 300.0)]),
+            0.0,
+            "back once the app makes room"
+        );
+
+        // A field that shows its text keeps its margin.
+        assert_eq!(panned(vec![config(false), frame(input, 284.0, 16.0)]), 12.0);
 
         drop(mounter);
         drop(engine);
