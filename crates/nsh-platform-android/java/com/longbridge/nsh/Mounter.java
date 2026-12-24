@@ -1916,7 +1916,7 @@ final class Mounter {
         a.setStartDelay((long) fx.transitionDelay);
         a.setInterpolator(tween);
         Dynamic now = new Dynamic();
-        a.addUpdateListener(animation -> {
+        Runnable show = () -> {
             if (decor != null) {
                 if (colors) {
                     decor.fill = tween.color(0);
@@ -1960,7 +1960,8 @@ final class Mounter {
             if (decor != null) System.arraycopy(decor.borderColors, 0, now.borderColors, 0, 4);
             applyDynamic(v, now);
             Decor.owner(v).invalidate();
-        });
+        };
+        a.addUpdateListener(animation -> show.run());
         a.addListener(new AnimatorListenerAdapter() {
             @Override
             public void onAnimationEnd(Animator animation) {
@@ -1968,13 +1969,8 @@ final class Mounter {
             }
         });
         transitions.put(id, a);
-        // Start from the old look in this frame.
-        if (decor != null && colors) {
-            decor.fill = from.colors[0];
-            System.arraycopy(from.colors, 1, decor.borderColors, 0, 4);
-            filled(v);
-        }
-        if (clip) decor.clipPath = clipNow;
+        // The old look shows until the delay is over; without one, `start` shows it.
+        if (a.getStartDelay() > 0) show.run();
         a.start();
     }
 
