@@ -28,6 +28,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fetchAllReleases, releasesDigest } from '../src/lib/releases.js';
+import { buildEffects } from './effects.js';
 import { builtFiles, pagesOf, supersededBy, writeRedirects } from './superseded.js';
 
 const website = fileURLToPath(new URL('..', import.meta.url));
@@ -273,12 +274,9 @@ function takeEffects(copy, tag) {
     console.warn(`[versions] ${tag} is built without the effects: no command line of it`);
     return false;
   }
-  const out = join(work, 'effect');
-  for (const id of readdirSync(dir)) {
-    if (!existsSync(join(dir, id, 'App.tsx'))) continue;
-    const built = spawnSync(nsh, ['build', '--release', '-o', out, join(dir, id, 'App.tsx')], { encoding: 'utf8' });
-    if (built.status === 0) cpSync(join(out, 'bundle.js'), join(copy, 'public', 'play', 'demos', `fx-${id}.js`));
-    else console.warn(`[versions] left out the effect ${id}, which ${tag} does not build:\n${built.stderr || built.stdout || built.error}`);
+  const demos = join(copy, 'public', 'play', 'demos');
+  for (const { id, why } of buildEffects(nsh, dir, demos, mkdtempSync(join(work, 'effects-')))) {
+    console.warn(`[versions] left out the effect ${id}, which ${tag} does not build:\n${why}`);
   }
   return true;
 }

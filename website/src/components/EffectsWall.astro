@@ -13,24 +13,20 @@ export interface Props {
 
 const { effects } = Astro.props;
 const submitUrl = `${EFFECTS_URL}/blob/main/CONTRIBUTING.md#adding-one`;
-const places = mosaic(effects.length).map(({ tile, column, row, rows, across }) => ({
-  style: `--column:${column.join('/')};--row:${row}/span ${rows}`,
-  'data-tile': tile,
-  'data-across': across ? '' : undefined,
-}));
+const tiles = mosaic(effects.length);
 ---
 
 <div class="effects" lang="en">
   <div class="effects__head page-head">
     <h1>Effects</h1>
-    <p class="page-head__lead">Glass, liquid and light, made with Native Shell. Open one to try it and read its source.</p>
+    <p class="page-head__lead">Cards, glass and type in motion. Open one to try it and read its source.</p>
     <div class="effects__actions">
       <Button href={submitUrl} size="sm" target="_blank" rel="noopener noreferrer">Submit an effect</Button>
     </div>
   </div>
   <div class="effects__columns">
     <div class="effects__wall">
-      {effects.map((effect, i) => <EffectTile effect={effect} eager={i < 3} {...places[i]} />)}
+      {effects.map((effect, i) => <EffectTile effect={effect} eager={i < 2} data-tile={tiles[i]} />)}
     </div>
   </div>
 </div>
@@ -48,21 +44,15 @@ const places = mosaic(effects.length).map(({ tile, column, row, rows, across }) 
   .effects__columns { container-type: inline-size; }
   .effects__wall { display: grid; gap: 1.25rem; }
   /* Every tile in the shape its picture has. */
-  .effects__wall > .effect-tile { --picture: 15 / 8; }
-  .effects__wall > [data-tile="big"] { --picture: 847 / 494; }
+  .effects__wall > .effect-tile { --picture: 847 / 494; }
   .effects__wall > [data-tile="tall"] { --picture: 413 / 494; }
-  /* Two columns: the big ones across, and the tall one beside the next two small ones. */
-  @container (min-width: 568px) and (max-width: 975.98px) {
-    .effects__wall { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: dense; }
-    .effects__wall > [data-across] { grid-column: 1 / -1; }
-    .effects__wall > [data-tile="tall"]:not([data-across]) { --picture: auto; grid-row: span 2; }
-  }
-  /* The small tiles give the rows their height; the big and tall ones fill it,
-     so pictures and names end on the same lines. */
-  @container (min-width: 976px) {
-    .effects__wall { grid-template-columns: repeat(12, minmax(0, 1fr)); }
-    .effects__wall > .effect-tile { grid-column: var(--column); grid-row: var(--row); }
-    .effects__wall > [data-tile="full"] { --picture: 1280 / 494; }
+  /* The big tile gives the row its height and the tall one fills it, so
+     pictures and names end on the same lines. */
+  @container (min-width: 568px) {
+    .effects__wall { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .effects__wall > [data-tile="big"] { grid-column: span 2; }
+    .effects__wall > [data-tile="tall"] { --picture: auto; }
+    .effects__wall > [data-tile="full"] { --picture: 1280 / 494; grid-column: 1 / -1; }
   }
 
   @media (max-width: 640px) {
