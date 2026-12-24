@@ -327,11 +327,32 @@ fn android_existing(dir: PathBuf, dev: bool) -> anyhow::Result<PathBuf> {
     if dir.join("classes.dex").exists() {
         return Ok(dir);
     }
+    let build = format!("cargo xtask android{}", if dev { " --dev" } else { "" });
     bail!(
-        "the Android runtime is not at {}\nin a nsh checkout, build it with: cargo xtask android{}",
+        "the Android runtime is not at {}{}",
         dir.display(),
-        if dev { " --dev" } else { "" }
+        get_runtime(Some(&build))
     )
+}
+
+/// How to get a runtime that is missing, a line of its own: `build` makes
+/// it in a checkout. The CLI `cargo install nsh-cli` puts in Cargo's `bin`
+/// has no runtime beside it at all, as a release does (nsh#7757).
+fn get_runtime(build: Option<&str>) -> String {
+    let alone = env::var_os("NSH_RUNTIME").is_none()
+        && cli_build().is_none()
+        && cli_exe().is_ok_and(|exe| {
+            exe.parent()
+                .is_some_and(|bin| !cargo_profile_dir(bin) && !bin.join("../runtime").is_dir())
+        });
+    if alone {
+        return "\nthis nsh has no runtimes beside it, as after `cargo install nsh-cli`; \
+                install a release, which has them: https://nsh.dev/docs/installation"
+            .to_owned();
+    }
+    build.map_or_else(String::new, |build| {
+        format!("\nin a nsh checkout, build it with: {build}")
+    })
 }
 
 /// The web runtime: the engine (`nsh.wasm`) and the DOM runtime that
@@ -529,8 +550,9 @@ pub(crate) fn web(kind: WebKind, build: bool) -> anyhow::Result<Option<WebRuntim
     let Some(CheckoutBuild { root, bin }) = cli_build() else {
         if build {
             bail!(
-                "the web runtime is not at {}",
-                bin.join("../runtime/web").display()
+                "the web runtime is not at {}{}",
+                bin.join("../runtime/web").display(),
+                get_runtime(None)
             );
         }
         return Ok(None);
@@ -1152,9 +1174,10 @@ fn existing(
         .map(|triple| format!(" --target {triple}"))
         .unwrap_or_default();
     bail!(
-        "{name} for {} not found at {}\nin a nsh checkout, build it with: cargo build -p {name}{target}",
+        "{name} for {} not found at {}{}",
         platform.dir(),
         path.display(),
+        get_runtime(Some(&format!("cargo build -p {name}{target}"))),
     )
 }
 
