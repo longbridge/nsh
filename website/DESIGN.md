@@ -103,7 +103,9 @@ The values below are the dark theme's.
 - **Code blocks** are one smooth ground (`--code-surface`, radius of a card), without an edge, a header or a
   rule. The copy button lies over the corner in the block's own colour. Tabs lie on that ground, their
   words in line with the code, and the shared thumb slides to the chosen one. A demo's bar is the same.
-  Inline code is a soft chip without an edge.
+  What stands in a corner of the block (the thumb, the copy button) shares the corner's center: the block's
+  radius less the gap. Code that goes on past an edge fades out there, and the edge is clear at the end of
+  the way. Inline code is a soft chip without an edge.
 - **Tables lie on the page**, without a box or a filled head: quiet 13px labels over a hairline, hairlines
   between rows, the first column in line with the text. A reference table (four columns or more) keeps its
   first column in place while the others scroll.
@@ -111,6 +113,8 @@ The values below are the dark theme's.
 - **The columns beside an article** have no rules. In the sidebar the names stand on the nav's left edge and the
   current page's plain grey fill hangs out past it; group titles are quiet. "On this page" marks the section
   being read with the same fill, which slides along as the page scrolls.
+- **An article ends** with the previous and the next page on plain ground, then the links to its source as
+  quiet text, without a rule or icons.
 - **A touch of liquid glass**, on floating and layered surfaces only: the nav
   bar, the copy buttons and badges get a
   translucent fill (`--glass-fill`), a lit rim (`--glass-edge`: top light,
@@ -118,12 +122,15 @@ The values below are the dark theme's.
   opaque fallback. Cards and reading surfaces stay calm.
 - **The nav bar is flat.** At the top of a page it has no ground; once scrolled
   it is frosted, with one hairline under it. Its pills are glass: a
-  thin line, light along the rim and a little shade inside. Neither the bar
-  nor a pill casts a shadow.
+  thin line, light along the rim and a little shade inside, the same recipe on
+  light and dark. Neither the bar nor a pill casts a shadow.
 - **The home page's pictures of apps** (`features.css`) are each an app of its own, with its own colours, type
   and controls, since an interface made with NSH looks the way its maker wants. They share proportions and
   finish, not a look, and hold the app's real content. No illustrated scenes: the chat's answer has a flat chart of
   the sunrise. Most of what floats is solid (`.f-raised`); glass is on the chat, the album's buttons and the market's tab bar.
+  Green marks one or two things in a picture, not all of it. The components switch between three looks, to show
+  that the look is the app's. The chart embedded in another app lies on that app's own plane, with a dashed
+  line round it and no shadow. The menu is a phone's: it rises from the bottom, with a line between groups only.
 - Diagrams are never upscaled (at most their 880px viewBox width, centred);
   in docs they scroll inside `.diagram-scroll` rather than shrink below
   640px.

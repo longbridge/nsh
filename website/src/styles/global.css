@@ -208,11 +208,11 @@ html.light {
 
   --nav-glass: rgb(255 255 255 / 70%);
   --nav-edge: inset 0 -1px 0 rgb(14 24 20 / 7%);
-  --liquid: rgb(255 255 255 / 72%);
-  --liquid-hover: rgb(255 255 255 / 96%);
+  --liquid: rgb(14 40 26 / 5%);
+  --liquid-hover: rgb(14 40 26 / 8%);
   --liquid-track: rgb(14 40 26 / 5%);
-  --liquid-line: rgb(14 40 26 / 13%);
-  --liquid-edge: inset 0 0 0 1px #fff, inset 0 7px 6px -5px rgb(14 40 26 / 7%), inset 0 -7px 6px -5px rgb(14 40 26 / 10%);
+  --liquid-line: rgb(14 40 26 / 9%);
+  --liquid-edge: inset 0 1px 0 #fff, inset 0 -1px 0 rgb(255 255 255 / 90%), inset 0 7px 6px -6px rgb(255 255 255 / 90%), inset 0 -7px 6px -6px rgb(255 255 255 / 80%);
   --highlight: #ffffff;
   --band-tinted: #f4f6f5;
   /* The logo's green as text and lines: the same hue, deepened and a little
@@ -526,8 +526,8 @@ html.light .on-dark, html:not(.light) .on-light { display: none; }
   cursor: pointer;
   transition: border-color 140ms ease, color 140ms ease;
 }
-/* What sits in the bar is glass: one even clear tint in a thin line, light along the rim and a breath of shade
-   inside it. All of it lies within the shape; nothing casts a shadow.
+/* What sits in the bar is glass, by one recipe in both themes: an even tint a little off the ground, light along
+   the top and the bottom, and a faint glow in from both. All of it lies within the shape; nothing casts a shadow.
    A row of choices lies in a flat well, and only the chosen one is glass. */
 .site-nav :is(.site-nav__search-btn, .site-nav__actions > a, .site-nav__versions summary, .theme-switch [aria-checked="true"]) {
   border-color: var(--liquid-line);
@@ -871,6 +871,23 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
    Article
    ==================================================================== */
 
+/* What scrolls inside a page fades out where more of it lies beyond an edge; at the end of the way the edge is
+   clear again. It follows the scroll itself, so what does not overflow has no fade. */
+@property --fade-start { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --fade-end { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@keyframes fade-start { from { --fade-start: 0px; } to { --fade-start: 2rem; } }
+@keyframes fade-end { from { --fade-end: 2rem; } to { --fade-end: 0px; } }
+@supports (animation-timeline: scroll()) {
+  :is(.demo__code, .doc-content pre code, .code-tabs__head) {
+    --fade-to: right;
+    mask-image: linear-gradient(to var(--fade-to), transparent, #000 var(--fade-start), #000 calc(100% - var(--fade-end)), transparent);
+    animation: fade-start linear both, fade-end linear both;
+    animation-timeline: scroll(self inline);
+    animation-range: 0 3rem, calc(100% - 3rem) 100%;
+  }
+  .demo .demo__code { --fade-to: bottom; animation-timeline: scroll(self block); }
+}
+
 @keyframes table-edge {
   from { box-shadow: none; }
   1%, to { box-shadow: 1px 0 var(--border); }
@@ -998,7 +1015,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
     place-items: center;
     width: 2rem;
     height: 2rem;
-    border-radius: 9px;
+    border-radius: calc(var(--radius-card) - var(--code-gap));
     background: var(--code-surface);
     color: var(--muted-foreground);
     cursor: pointer;
@@ -1021,7 +1038,8 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
     display: flex;
     align-items: center;
     margin-inline-end: 3rem;
-    padding: 0.5rem 0 0 0.5rem;
+    /* Room under the thumb for its shadow, which the scrolling row would cut. */
+    padding: var(--code-gap) 0 0.5rem var(--code-gap);
     overflow-x: auto;
     scrollbar-width: none;
   }
@@ -1030,7 +1048,9 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
   /* Named tabs (`tab="…"`) differ in length: each takes its label's width
      instead of an equal share, which would clip the longer ones. */
   .code-tabs__tab[data-tab^="tab:"] { flex: none; }
-  .code-tabs__panel:focus-visible { outline-offset: -2px; }
+  /* The code has the keyboard, to scroll: a faint line round the whole block, along its corners. */
+  .code-tabs__panel:focus-visible { outline: none; }
+  .code-tabs:has(> .code-tabs__panel:focus-visible)::after { content: ""; position: absolute; inset: 0; pointer-events: none; border: 1px solid color-mix(in srgb, var(--foreground) 32%, transparent); border-radius: inherit; }
   .code-tabs__panel[hidden] { display: none; }
   .code-tabs pre {
     position: static;
@@ -1039,8 +1059,8 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
     border-radius: 0;
     background: transparent !important;
   }
-  .code-tabs pre code { padding-top: 0.75rem; }
-  .code-tabs .doc-code-copy { top: 0.375rem; right: 0.5rem; }
+  .code-tabs pre code { padding-top: 0.25rem; }
+  .code-tabs .doc-code-copy { top: var(--code-gap); right: var(--code-gap); width: 1.75rem; height: 1.75rem; }
 
   /* Tables lie on the page: quiet labels over a hairline, hairlines between rows, no box. */
   table {
@@ -1199,40 +1219,35 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
   .callout--caution { --callout: var(--destructive); --callout-icon: url('data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"%3E%3Cpath d="M7.9 2h8.2L22 7.9v8.2L16.1 22H7.9L2 16.1V7.9Z"/%3E%3Cpath d="M12 8v4M12 16h.01"/%3E%3C/svg%3E'); }
 }
 
-.doc-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem 1.5rem;
-  margin-top: 3.5rem;
-  padding-top: 1.25rem;
-  border-top: 1px solid var(--line);
-  font-size: 0.8125rem;
-}
-.doc-meta a { display: inline-flex; align-items: center; gap: 0.4rem; color: var(--muted-foreground); text-decoration: none; }
-.doc-meta a:hover { color: var(--foreground); }
-
+/* The end of a page: where to go next, then two quiet links to its source. */
 .doc-pager {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1rem;
-  margin-top: 1.5rem;
+  gap: 0.75rem;
+  margin-top: 4rem;
 }
 .doc-pager__link {
   display: flex;
   flex-direction: column;
-  gap: 0.3rem;
-  padding: 0.9rem 1.1rem;
-  border: 1px solid var(--border);
+  gap: 0.2rem;
+  padding: 0.85rem 1.15rem 0.9rem;
   border-radius: var(--radius-card);
-  background: var(--finish-card-bg);
+  background: var(--code-surface);
   color: var(--foreground);
   text-decoration: none;
-  transition: border-color 150ms ease;
+  transition: background-color 150ms ease;
 }
-.doc-pager__link:hover { border-color: var(--border-hover); }
+.doc-pager__link:hover { background: color-mix(in srgb, var(--foreground) 4%, var(--code-surface)); }
 .doc-pager__link--next { grid-column: 2; text-align: end; }
-.doc-pager__label { color: var(--faint); font-size: 0.75rem; }
-.doc-pager__title { font-size: 0.925rem; font-weight: 600; }
+.doc-pager__label { color: var(--muted-foreground); font-size: 0.8125rem; }
+.doc-pager__title { font-size: 0.9375rem; font-weight: 500; }
+.doc-pager__arrow { display: inline-block; transition: translate 200ms cubic-bezier(0.3, 0.7, 0.2, 1); }
+.doc-pager__link:hover .doc-pager__arrow { translate: -3px 0; }
+.doc-pager__link--next:hover .doc-pager__arrow { translate: 3px 0; }
+
+.doc-meta { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem 1.5rem; margin-top: 1.25rem; padding-inline: 1.15rem; font-size: 0.8125rem; }
+.doc-meta a { color: var(--muted-foreground); text-decoration: none; transition: color 140ms ease; }
+.doc-meta a:hover { color: var(--foreground); }
 
 @media (max-width: 640px) {
   .doc-pager { grid-template-columns: minmax(0, 1fr); }
@@ -1356,7 +1371,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
   display: flex;
   align-items: center;
   gap: 0.75rem;
-  padding: 0.5rem;
+  padding: var(--code-gap);
   background: transparent;
   font-size: 0.8rem;
 }
@@ -1403,11 +1418,15 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
 .demo__body > [role="tabpanel"]:not([data-active]) { display: none; }
 .demo .demo__code pre { margin: 0; border: 0; border-radius: 0; box-shadow: none; }
 .demo--source-only .demo__code { max-height: 32rem; }
-.demo--source-only .demo__bar { padding: 0.9rem 1.15rem 0; }
+.demo--source-only .demo__bar { min-height: calc(2rem + 2 * var(--code-gap)); padding: 0 1.15rem; }
 /* The tabs of a code block and a demo: the block's ground is their well, and the shared thumb (ui.css) slides on it.
    Their words stand in line with the code. */
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) { padding: 0; background: none; }
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { padding-inline: 0.65rem; font-size: 0.8125rem; }
+:root { --code-gap: 5px; }
+/* What stands in the corner of a block shares the center of its corner: the block's radius less the gap. */
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) { padding: 0; border-radius: 0; background: none; }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):is(*, #_)::before,
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { border-radius: calc(var(--radius-card) - var(--code-gap)); }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { padding-inline: calc(1.15rem - var(--code-gap) - 1px); font-size: 0.8125rem; }
 /* The keyboard's place shows on the thumb's own edge, without a second frame. */
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :focus-visible { box-shadow: none; }
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):has(> :focus-visible)::before { border-color: color-mix(in srgb, var(--foreground) 40%, transparent); }
@@ -1415,7 +1434,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
 /* A demo that only shows its source keeps the copy button in its bar, in place while the code scrolls. */
 .demo { position: relative; }
 .demo--source-only .demo__code pre { position: static; }
-.doc-content .demo--source-only .doc-code-copy { top: 0.4rem; right: 0.6rem; }
+.doc-content .demo--source-only .doc-code-copy { top: var(--code-gap); right: var(--code-gap); }
 
 .demo--missing { padding: 1rem; color: var(--destructive); font-size: 0.875rem; }
 
@@ -1458,8 +1477,9 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0ms !important; animation-duration: 0ms !important; }
-  /* Driven by the scroll, not by time: a table's edge line. */
+  /* Driven by the scroll, not by time: a table's edge line, the fading edges of code. */
   .doc-content :is(th, td):first-child { animation-duration: auto !important; }
+  :is(.demo__code, .doc-content pre code, .code-tabs__head) { animation-duration: auto !important; }
 }
 
 .doc-machine-notice {
