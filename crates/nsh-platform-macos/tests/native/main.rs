@@ -222,6 +222,8 @@ mod tray_menu_update;
 mod tray_owner;
 #[cfg(target_os = "macos")]
 mod unbound_animation;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod user_presses;
 #[cfg(target_os = "macos")]
 mod web_background;
 #[cfg(target_os = "macos")]
@@ -308,6 +310,14 @@ fn main() {
                 screenshot_images::run();
                 #[cfg(not(feature = "dev"))]
                 panic!("screenshot_images needs --features dev");
+            } else if std::env::var_os("NSH_USER_PRESSES_CASE").is_some() {
+                #[cfg(feature = "dev")]
+                user_presses::run_case();
+            } else if std::env::var_os("NSH_USER_PRESSES_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                user_presses::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("user_presses needs --features dev");
             } else if std::env::var_os("NSH_TITLE_BAR_CHECK_ONLY").is_some() {
                 title_bar::run();
             } else if std::env::var_os("NSH_BACKDROP_TEXT_CHECK_ONLY").is_some() {
@@ -575,6 +585,8 @@ fn main() {
                 reload_prompt::run();
                 #[cfg(feature = "dev")]
                 screenshot_images::run();
+                #[cfg(feature = "dev")]
+                user_presses::run();
                 window_dialog::run();
                 modal_fade::run();
                 modal_focus::run();

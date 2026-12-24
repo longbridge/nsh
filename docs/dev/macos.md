@@ -48,6 +48,8 @@ NSH_TOOLTIP_HOVER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native --
 NSH_CUT_TEXT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Tooltips along a toolbar show in one panel; prints how long each takes (tests/native/tooltip_panel_reuse.rs):
 NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# The user's own presses close no overlay of an app a test drives (tests/native/user_presses.rs, needs dev):
+NSH_USER_PRESSES_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # An overlay opening leaves the keyboard focus where it is (tests/native/overlay_open_focus.rs):
 NSH_OVERLAY_OPEN_FOCUS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Settled LayoutAnimation, transform transition and AnimatedValue hover repick checks:
@@ -832,7 +834,8 @@ the press targets. Over an overlay, the point belongs to the panel, so a web vie
 the press. The agent's mouse is the test window's only one: the
 root takes no pointer events but the agent's (`synth::from_agent`, by type and timestamp, which survive the copy
 AppKit makes of a posted event), so the user's mouse, and the enters and exits AppKit derives from where it really
-is, never change what a test hovers, locked or not, and the user may go on using it while tests run. Lock the screen with `pmset displaysleepnow` (with a
+is, never change what a test hovers, locked or not, and the user may go on using it while tests run. Nor do the
+user's presses, in another app or elsewhere in this one, close a test's overlays (`popup.rs`). Lock the screen with `pmset displaysleepnow` (with a
 password required right after sleep) to run tests that way.
 
 ## Not implemented, or different
