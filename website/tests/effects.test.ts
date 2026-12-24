@@ -10,7 +10,7 @@ const play = join(website, 'public/play');
 
 // `site.ts` reads the base once as it is loaded: it is set first.
 (import.meta as unknown as { env: Record<string, string | undefined> }).env.BASE_URL ??= '/';
-const { builtEffects, effectSource, hasSince, loadEffects, mediaFiles, mediaHref, moreEffects, photographers } = await import('../src/lib/effects');
+const { builtEffects, effectSource, hasSince, loadEffects, mediaFiles, mediaHref, moreEffects, openings, photographers, pictureSets } = await import('../src/lib/effects');
 const { lineHtml, sourceParts } = await import('../src/lib/effect-source');
 
 let root: string;
@@ -37,7 +37,7 @@ beforeAll(() => {
   put('effects/unsaid/App.tsx', '');
   put('effects/unsaid/effect.json', { ...about, techniques: undefined });
   put('effects/undated/App.tsx', '');
-  put('effects/undated/effect.json', { ...about, since: 12, scene: 'large' });
+  put('effects/undated/effect.json', { ...about, since: 12 });
   put('effects/uncredited/App.tsx', '');
   put('effects/uncredited/effect.json', { ...about, credit: { kind: 'inspired', title: 'Work' } });
 });
@@ -49,6 +49,23 @@ test('the catalog is read in its order, without an effect that cannot be read or
   expect(b).toMatchObject({ id: 'b', demo: 'fx-b', since: '0.12.0', photos: [], media: { stage: 'effects/b/stage.webp', tall: 'effects/b/stage-tall.webp', square: 'effects/b/stage-square.webp' } });
   expect(a.media).toEqual({ poster: 'effects/a/still.webp', loop: 'effects/a/loop.mp4', stage: 'effects/a/stage.webp' });
   expect(mediaHref(a.media.poster!)).toBe('/effects/a/still.webp');
+});
+
+test('a page opens on the pictures its catalog has for the shapes of a stage', () => {
+  const [b, a] = loadEffects(root);
+  const own = { wide: '/effects/b/stage.webp', tall: '/effects/b/stage-tall.webp', square: '/effects/b/stage-square.webp' };
+  expect(openings(b)).toEqual(own);
+  expect(openings({ ...b, media: { ...b.media, short: 'effects/b/stage-short.webp', flat: 'effects/b/stage-flat.webp' } })).toEqual({ ...own, short: '/effects/b/stage-short.webp', flat: '/effects/b/stage-flat.webp' });
+  // A phone's screen has one shape, and without a tall picture the wide one is for all.
+  expect(openings(a)).toEqual({ wide: '/effects/a/stage.webp' });
+  expect(openings({ ...b, media: { poster: 'effects/b/still.webp' } })).toEqual({ wide: '/effects/b/still.webp' });
+});
+
+test('pictures of a published set are named once, as the set, and not as photographs', () => {
+  const set = { name: 'Things', page: 'https://example.com/things' };
+  const photos = [by('Maker', 'https://example.com/a'), by('Maker', 'https://example.com/b')].map((photo) => ({ ...photo, set }));
+  expect(pictureSets([...photos, by('Someone', 'https://example.com/1')])).toEqual([{ ...set, by: 'Maker', licence: 'A licence' }]);
+  expect(photographers([...photos, by('Someone', 'https://example.com/1')])).toEqual([{ name: 'Someone', pages: ['https://example.com/1'] }]);
 });
 
 test('a catalog whose order or photographs cannot be read has no effects, and the log says so', () => {

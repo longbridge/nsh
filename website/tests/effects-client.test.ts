@@ -137,7 +137,11 @@ test('the demo starts after the tile has grown into the stage, and the page says
 
 test('the still that is loaded ahead has the shape of the stage it will open on', () => {
   const windows = [[360, 640], [390, 664], [430, 932], [744, 1133], [820, 1180], [844, 390], [1024, 768], [1440, 780], [1440, 900], [1920, 1080]];
-  expect(windows.map(([width, height]) => client.shapeIn(width, height))).toEqual(['tall', 'tall', 'tall', 'square', 'square', 'wide', 'wide', 'wide', 'wide', 'wide']);
+  const shapes = (...names: string[]) => windows.map(([width, height]) => client.shapeIn(width, height, Object.fromEntries(names.map((name) => [name, `/${name}.webp`]))));
+  expect(shapes('wide')).toEqual(windows.map(() => 'wide'));
+  expect(shapes('wide', 'tall')).toEqual(['tall', 'tall', 'tall', 'wide', 'wide', 'wide', 'wide', 'wide', 'wide', 'wide']);
+  expect(shapes('wide', 'tall', 'square')).toEqual(['tall', 'tall', 'tall', 'square', 'square', 'wide', 'wide', 'wide', 'wide', 'wide']);
+  expect(shapes('wide', 'tall', 'short', 'flat')).toEqual(['short', 'short', 'tall', 'wide', 'wide', 'flat', 'wide', 'wide', 'wide', 'wide']);
 });
 
 test('without WebGL 2 the still stays, with a line that says why', () => {

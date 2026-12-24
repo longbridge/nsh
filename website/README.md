@@ -266,7 +266,7 @@ latest's effects are built by that release's own command line (`takeEffects` in
 `scripts/versions.js`), and an effect whose `since` is newer than the release is main's
 alone. The site's root serves the files for both, from its own build
 (`src/pages/effects/[id]/[file].ts`): `/effects/<id>/still.webp`, `loop.mp4`,
-`stage.webp`, `stage-tall.webp` and `stage-square.webp`, and the photographs at `/effects/photos/<name>.webp`. The effects' sources
+`stage.webp` and `stage-<shape>.webp` for a tall, square, short or flat stage, and the photographs at `/effects/photos/<name>.webp`. The effects' sources
 hold those addresses in full: a shader cannot read a picture from another origin. An
 effect's page names the photographers it finds by them.
 

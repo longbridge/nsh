@@ -1,7 +1,7 @@
 // The Effects pages in the browser: which tile plays, and the
 // still that covers a detail page's demo while it loads.
 
-import type { Opens } from './effects';
+import type { Opens, Shape } from './effects';
 
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const touch = matchMedia('(hover: none)');
@@ -48,12 +48,16 @@ async function early(address: string) {
   }
 }
 
-/** Which of its stills an effect's page shows in a window of this size: the shape of its stage (`EffectDetail.astro`), nearly. */
-export function shapeIn(width: number, height: number): 'wide' | 'tall' | 'square' {
-  if (width <= 640) return 'tall';
-  const seen = Math.max(256, height - 128);
-  const ratio = Math.min(width - 48, 1280) / Math.min(Math.max(height - 232, 608), 768, seen, width <= 800 ? width - 36 : Infinity);
-  return ratio <= 0.9 ? 'tall' : ratio <= 1.2 ? 'square' : 'wide';
+/** Which of its `stills` an effect's page shows in a window of this size: the stage and the choice of `EffectDetail.astro`. */
+export function shapeIn(width: number, height: number, stills: Opens['stills']): Shape {
+  const wide = Math.min(width - (width <= 800 ? 32 : 48), 1280) - 2;
+  const most = width <= 640 ? Infinity : width <= 800 ? width - 36 : width < 900 ? Infinity : (width - 48) * 0.597;
+  const high = Math.min(Math.max(height - 236, 608), 768, Math.max(256, height - 128), most) - 2;
+  const ratio = wide / high;
+  if (stills.flat && ratio >= 2.1 && high <= 480) return 'flat';
+  if (stills.short && ratio >= 8 / 15 && ratio <= 1) return 'short';
+  if (stills.square && ratio > 0.9 && ratio <= 1.2) return 'square';
+  return stills.tall && ratio <= 1 ? 'tall' : 'wide';
 }
 
 /** Loads what a link's page opens with as the reader reaches for it (`opensWith`). */
@@ -61,7 +65,7 @@ function openEarly(link: HTMLElement) {
   if (saveData() || !link.dataset.opens) return;
   const { files, stills } = JSON.parse(link.dataset.opens) as Opens;
   files.forEach(early);
-  const still = stills[shapeIn(innerWidth, innerHeight)] ?? stills.wide;
+  const still = stills[shapeIn(innerWidth, innerHeight, stills)];
   if (still) new Image().src = still;
 }
 

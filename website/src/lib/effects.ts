@@ -36,14 +36,19 @@ export interface Photo {
   /** Where the photographer published it. */
   page: string;
   licence: string;
+  /** The published set it is one of, which is then named in its place. */
+  set?: { name: string; page: string };
 }
 
 export type Platform = 'iOS' | 'Android' | 'macOS' | 'Windows' | 'Linux' | 'Web';
 
+/** The shapes of a stage an effect can have a picture of its opening for. */
+export type Shape = 'wide' | 'tall' | 'square' | 'short' | 'flat';
+
 /** The addresses `opensWith` gives, and the stills by the stage's shape. */
 export interface Opens {
   files: string[];
-  stills: { wide?: string; tall?: string; square?: string };
+  stills: Partial<Record<Shape, string>>;
 }
 
 export interface Effect {
@@ -54,8 +59,6 @@ export interface Effect {
   demo: string;
   /** `phone` for an effect in the style of a phone app, `wide` for one of a website or desktop app. */
   stage: StageKind;
-  /** A scene that has one size on every stage from a tablet's up. Without it the scene follows the stage. */
-  scene?: 'fixed';
   /** What it does, in one line. */
   description: string;
   /** Where it is useful, in one line. */
@@ -69,7 +72,7 @@ export interface Effect {
   /** The first version it runs on, when it needs a newer one than its neighbors. */
   since?: string;
   /** Its files the site serves (`mediaHref`); a tile without them shows the name alone. */
-  media: { poster?: string; loop?: string; stage?: string; tall?: string; square?: string };
+  media: { poster?: string; loop?: string; stage?: string } & Partial<Record<Exclude<Shape, 'wide'>, string>>;
   /** Whose photographs its source shows. */
   photos: Photo[];
   /** It draws with shaders, which the web player does with WebGL 2. */
@@ -97,7 +100,6 @@ const NEEDED: Record<string, (value: any) => boolean> = {
   techniques: texts,
   platforms: texts,
   stage: (value) => value === 'wide' || value === 'phone',
-  scene: (value) => value === undefined || value === 'fixed',
   since: (value) => value === undefined || (typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value)),
   credit: (value) => value?.kind === 'own' || (value?.kind === 'inspired' && [value, ...(value.also ?? [])].every((source) => text(source?.title) && text(source.creator) && link(source.url))),
 };
@@ -125,12 +127,12 @@ export function loadEffects(root: string): Effect[] {
     const file = (name: string) => (existsSync(join(dir, name)) ? `effects/${id}/${name}` : undefined);
     try {
       const source = readFileSync(join(dir, 'App.tsx'), 'utf8');
-      const media = { poster: file('still.webp'), loop: file('loop.mp4'), stage: file('stage.webp'), tall: file('stage-tall.webp'), square: file('stage-square.webp') };
+      const media = { poster: file('still.webp'), loop: file('loop.mp4'), stage: file('stage.webp'), tall: file('stage-tall.webp'), square: file('stage-square.webp'), short: file('stage-short.webp'), flat: file('stage-flat.webp') };
       const about = json(dir, 'effect.json');
       const wrong = Object.keys(NEEDED).filter((field) => !NEEDED[field](about[field]));
       if (wrong.length > 0) throw new Error(`effect.json has no valid ${wrong.join(', ')}`);
       const shown = photosIn(source, photos);
-      if (!shown.every((photo) => link(photo?.page))) throw new Error('photos.json has no valid page for one of its photographs');
+      if (!shown.every((photo) => link(photo?.page) && (photo.set === undefined || (text(photo.set?.name) && link(photo.set.page))))) throw new Error('photos.json has no valid page for one of its photographs');
       return [{ ...about, id, demo: `fx-${id}`, media, photos: shown, shaders: /\bShader/.test(source) }];
     } catch (error) {
       console.warn(`[effects] left out ${id}: ${(error as Error).message}`);
@@ -194,23 +196,33 @@ export const mediaHref = (path: string) => `/${path}`;
 /** The address of the player with the demo of `effect` as its page shows it, dark as the effects are. */
 export const stagedPlayer = (effect: Effect) => `${BASE}play/index.html?${effect.stage === 'phone' ? 'idiom=phone&' : ''}theme=dark#${effect.demo}`;
 
+/** The stills that cover the demo of `effect`, by the shape of the stage: its own openings, or the tile's picture for all. */
+export function openings({ stage, media }: Effect): Partial<Record<Shape, string>> {
+  const { poster, tall, square, short, flat } = media;
+  const wide = media.stage ?? poster;
+  const all = media.stage && tall && stage !== 'phone' ? { wide, tall, square, short, flat } : { wide };
+  return Object.fromEntries(Object.entries(all).flatMap(([shape, path]) => (path ? [[shape, mediaHref(path)]] : [])));
+}
+
 /** What the page of `effect` loads first, for `initTiles` to load as the reader reaches for its tile. */
 export const opensWith = (effect: Effect): Opens => {
-  const { stage, tall, square, poster } = effect.media;
-  const href = (path?: string) => path && mediaHref(path);
   return {
     files: [url(`effects/${effect.id}`), stagedPlayer(effect).split('#')[0], `${BASE}play/demos/${effect.demo}.js`],
-    stills: { wide: href(stage ?? poster), tall: href(effect.stage === 'phone' ? undefined : tall), square: href(effect.stage === 'phone' ? undefined : square) },
+    stills: openings(effect),
   };
 };
 
 /** The player's runtime, the same for every effect. */
 export const RUNTIME = [`${BASE}play/nsh.js`, `${BASE}play/nsh.wasm`];
 
-/** Photographs by who took them. */
+/** The published sets some of the pictures are from, each once. */
+export const pictureSets = (photos: Photo[]) =>
+  [...new Map(photos.flatMap(({ set, photographer, licence }) => (set ? [[set.page, { ...set, by: photographer, licence }] as const] : []))).values()];
+
+/** Photographs by who took them, without the pictures of a set. */
 export function photographers(photos: Photo[]): { name: string; pages: string[] }[] {
   const by = new Map<string, string[]>();
-  for (const { photographer, page } of photos) by.set(photographer, [...(by.get(photographer) ?? []), page]);
+  for (const { photographer, page, set } of photos) if (!set) by.set(photographer, [...(by.get(photographer) ?? []), page]);
   return [...by].map(([name, pages]) => ({ name, pages }));
 }
 

@@ -75,16 +75,18 @@
     overflow: clip;
     border-radius: var(--radius-card);
     animation-duration: 320ms;
-    animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
+    animation-timing-function: cubic-bezier(0.6, 0, 0.2, 1);
   }
-  /* Both pictures fill the shape between, so neither is stretched. */
+  /* Both pictures fill the shape between, so neither is stretched. The words of the two are never seen side by side:
+     one has gone into the other before the shape has grown by a fifth. */
   ::view-transition-old(effect-stage), ::view-transition-new(effect-stage) {
     width: 100%;
     height: 100%;
     object-fit: cover;
-    animation-duration: 320ms;
-    animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
+    animation: effect-goes 100ms linear both;
   }
+  ::view-transition-new(effect-stage) { animation-direction: reverse; }
+  @keyframes effect-goes { to { opacity: 0; } }
   @media (prefers-reduced-motion: reduce) {
     ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 120ms; }
   }

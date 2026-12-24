@@ -1,6 +1,6 @@
 // The Effects pages as Markdown: `/effects.md`, `/effects/<id>.md` and their
 // place in `llms.txt` and `llms-full.txt`.
-import { CREDITED, effectSource, photographers, sourcesOf, type Effect } from './effects';
+import { CREDITED, effectSource, photographers, pictureSets, sourcesOf, type Effect } from './effects';
 import { SITE_URL, url } from './site';
 
 const href = (path: string) => `${SITE_URL}${url(path)}`;
@@ -31,5 +31,6 @@ export function effectMarkdown(effect: Effect): string {
   ];
   const photos = photographers(effect.photos).flatMap(({ name, pages }) => pages.map((page) => `[${name}](${page})`));
   if (photos.length > 0) facts.push(`- Photographs: ${photos.join(', ')}`);
+  for (const { name, page, by, licence } of pictureSets(effect.photos)) facts.push(`- Things: [${name}](${page}) by ${by}, ${licence}`);
   return `---\n${front.join('\n')}\n---\n\n# ${effect.name}\n\n${credit}\n\n${effect.description} ${effect.goodFor}\n\n${facts.join('\n')}\n\n## Source\n\n\`\`\`tsx\n${effectSource(effect.id) ?? ''}\n\`\`\`\n`;
 }

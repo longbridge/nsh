@@ -11,7 +11,7 @@ import Badge from './ui/Badge.astro';
 import Button from './ui/Button.astro';
 import { hasPlayer } from '../lib/demo.js';
 import { sourceParts } from '../lib/effect-source';
-import { CREDITED, effectSource, mediaHref, opensWith, photographers, RUNTIME, stagedPlayer, moreEffects, sourcesOf, type Effect } from '../lib/effects';
+import { CREDITED, effectSource, openings, opensWith, photographers, pictureSets, RUNTIME, stagedPlayer, moreEffects, sourcesOf, type Effect } from '../lib/effects';
 import { BASE, url } from '../lib/site';
 
 export interface Props {
@@ -30,10 +30,9 @@ const staged = stagedPlayer(effect);
 const opens = (other: Effect) => (hasPlayer() ? JSON.stringify(opensWith(other)) : undefined);
 // The demo's own opening, where the catalog has it, falls on what the demo then
 // draws; the tile's picture is shown whole.
-const { poster, stage: opening, tall, square } = effect.media;
-const still = opening ?? poster;
-// Lazy, for the browser then loads only the one it shows.
-const openings = opening && tall && !framed ? { wide: opening, tall, ...(square && { square }) } : null;
+const stills = Object.entries(openings(effect));
+const photographs = photographers(effect.photos);
+const sets = pictureSets(effect.photos);
 const markdown = url(`effects/${effect.id}.md`);
 const code = await sourceParts(effectSource(effect.id) ?? '');
 const arrow = (d: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${d}"/></svg>`;
@@ -64,11 +63,12 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   <div class="effect__stage" data-stage={effect.stage}>
     {hasPlayer()
       ? <div class="effect__device"><iframe data-src={staged} title={`${effect.name}, running`} allow="clipboard-write"></iframe>
-          {still && (
-            <div class="effect__still" data-scene={effect.scene}>
-              {openings
-                ? Object.entries(openings).map(([shape, src]) => <img data-opening={shape} src={mediaHref(src)} alt="" loading="lazy" decoding="sync" fetchpriority="high" draggable="false" />)
-                : <img src={mediaHref(still)} alt="" decoding="sync" fetchpriority="high" draggable="false" />}
+          {stills.length > 0 && (
+            <div class="effect__still">
+              {/* Lazy, for the browser then loads only the one it shows. */}
+              {stills.length > 1
+                ? stills.map(([shape, src]) => <img data-opening={shape} src={src} alt="" loading="lazy" decoding="sync" fetchpriority="high" draggable="false" />)
+                : <img src={stills[0][1]} alt="" decoding="sync" fetchpriority="high" draggable="false" />}
             </div>
           )}
         </div>
@@ -113,17 +113,23 @@ const external = arrow('M7 7h10v10M7 17 17 7');
         <dt>Platforms</dt>
         <dd>{effect.platforms.join(', ')}</dd>
       </div>
-      {effect.photos.length > 0 && (
+      {photographs.length > 0 && (
         <div>
           <dt>Photographs</dt>
           <dd>
             <ul class="effect__photos">
-              {photographers(effect.photos).map(({ name, pages }) => pages.length === 1
+              {photographs.map(({ name, pages }) => pages.length === 1
                 ? <li><a href={pages[0]} target="_blank" rel="noopener noreferrer">{name}</a></li>
                 : <li>{name}: {pages.map((page, i) => <Fragment>{i > 0 && ', '}<a href={page} target="_blank" rel="noopener noreferrer" aria-label={`Photograph ${i + 1} by ${name}`}>{i + 1}</a></Fragment>)}</li>)}
             </ul>
-            {[...new Set(effect.photos.map((photo) => photo.licence))].join(', ')}
+            {[...new Set(effect.photos.filter((photo) => !photo.set).map((photo) => photo.licence))].join(', ')}
           </dd>
+        </div>
+      )}
+      {sets.length > 0 && (
+        <div>
+          <dt>Things</dt>
+          {sets.map(({ name, page, by, licence }) => <dd class="effect__set"><a href={page} target="_blank" rel="noopener noreferrer">{name}</a> by {by}, {licence}</dd>)}
         </div>
       )}
     </dl>
@@ -174,31 +180,35 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   }
   /* Nor higher for its width than the wide pictures are, on one held across. */
   @media (min-width: 900px) {
-    .effect__stage:not([data-stage="phone"], :has([data-scene="fixed"])) { max-height: min((100vw - 3rem) * 0.597, var(--seen)); }
+    .effect__stage:not([data-stage="phone"]) { max-height: min((100vw - 3rem) * 0.597, var(--seen)); }
   }
   .effect__device { position: relative; height: 100%; }
   /* Over the demo until it has drawn; without JavaScript it stays. */
   .effect__still { position: absolute; inset: 0; overflow: hidden; background: var(--background); pointer-events: none; }
   .effect__still img { display: block; width: 100%; height: 100%; object-fit: contain; }
   /* The openings, for a stage wider than high and for one higher than wide,
-     and some for one between: each fills the stage, so its scene has the size
-     the demo gives it there. */
+     and some for others: each fills the stage, so its scene has the size
+     the demo gives it there. `shapeIn` chooses as these do. */
   .effect__still:has([data-opening]) { container-type: size; }
   .effect__still [data-opening] { object-fit: cover; }
-  .effect__still :is([data-opening="tall"], [data-opening="square"]) { display: none; }
-  /* A scene that keeps its size beyond a phone's width: its picture keeps its own too, 1280 by 768 points. */
-  [data-scene="fixed"] [data-opening="wide"] { position: absolute; top: calc(50% - 384px); left: calc(50% - 640px); width: 1280px; max-width: none; height: 768px; }
+  .effect__still [data-opening]:not([data-opening="wide"]) { display: none; }
   @container (max-aspect-ratio: 1/1) {
-    .effect__still:not(:has([data-opening="square"])) [data-opening="wide"] { display: none; }
-    .effect__still:not(:has([data-opening="square"])) [data-opening="tall"] { display: block; }
+    .effect__still:has([data-opening="tall"]) [data-opening="wide"] { display: none; }
+    .effect__still:has([data-opening="tall"]) [data-opening="tall"] { display: block; }
   }
-  @container (max-aspect-ratio: 6/5) {
-    .effect__still:has([data-opening="square"]) [data-opening="wide"] { display: none; }
-    .effect__still [data-opening="square"] { display: block; }
+  @container (min-aspect-ratio: 9/10) and (max-aspect-ratio: 6/5) {
+    .effect__still:has([data-opening="square"]) :is([data-opening="wide"], [data-opening="tall"]) { display: none; }
+    .effect__still:has([data-opening="square"]) [data-opening="square"] { display: block; }
   }
-  @container (max-aspect-ratio: 9/10) {
-    .effect__still [data-opening="square"] { display: none; }
-    .effect__still:has([data-opening="square"]) [data-opening="tall"] { display: block; }
+  /* A phone lower than most, whose scene follows the height from here on (731 for a width of 390). */
+  @container (min-aspect-ratio: 8/15) and (max-aspect-ratio: 1/1) {
+    .effect__still:has([data-opening="short"]) [data-opening="tall"] { display: none; }
+    .effect__still:has([data-opening="short"]) [data-opening="short"] { display: block; }
+  }
+  /* One that lies on its side. */
+  @container (min-aspect-ratio: 21/10) and (max-height: 480px) {
+    .effect__still:has([data-opening="flat"]) [data-opening="wide"] { display: none; }
+    .effect__still:has([data-opening="flat"]) [data-opening="flat"] { display: block; }
   }
   .effect__still[data-drawn] { visibility: hidden; opacity: 0; }
   /* While the demo loads the pointer says so, and so does a thin line, when it takes longer than a moment. */
@@ -276,8 +286,8 @@ const external = arrow('M7 7h10v10M7 17 17 7');
   .effect__about .effect__good { margin-top: 0.15rem; color: var(--muted-foreground); }
   .effect__about .effect__credit { margin-top: 0.25rem; color: var(--muted-foreground); font-size: 0.9rem; }
   /* As a link in the docs' prose. */
-  .effect :is(.effect__credit, .effect__photos) a { color: var(--doc-link); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-decoration-thickness: 1px; text-underline-offset: 0.18em; }
-  .effect :is(.effect__credit, .effect__photos) a:hover { text-decoration-color: currentColor; }
+  .effect :is(.effect__credit, .effect__photos, .effect__set) a { color: var(--doc-link); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); text-decoration-thickness: 1px; text-underline-offset: 0.18em; }
+  .effect :is(.effect__credit, .effect__photos, .effect__set) a:hover { text-decoration-color: currentColor; }
   .effect__actions { display: flex; flex-shrink: 0; gap: 0.5rem; padding-top: 0.25rem; }
 
   .effect__body { display: grid; grid-template-columns: minmax(0, 1fr) 17rem; gap: 2.5rem 3rem; align-items: start; }
