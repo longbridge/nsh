@@ -823,7 +823,8 @@ page's animations holds too; `updateAsleep`, `sleepAfterFade`). The class clips 
 `content-visibility: auto`, so Chromium skips its content's style, layout and paint. Firefox and WebKit do not count
 the clip and draw as before. `auto`, not `hidden`: nothing inside `hidden` can take or keep the focus. Only the view
 has it, as Chromium checks each such element against the viewport every frame, and a scroll view does not sleep, as
-Chromium would report its offset as 0. The browser takes in styles
+Chromium would report its offset as 0. Scroll views in it lose their `reading-flow` until it wakes (`nsh-reading`):
+Chrome crashes on one in content it skips (`pitfalls.md`, "Web, browsers"). The browser takes in styles
 changed meanwhile only as the view wakes, so `endOldTransitions` ends the transitions they start, except those of
 the batch that wakes it. A second hash of each text in Rust tells two texts with the same name
 apart: the later one then gets a view's own rule.
