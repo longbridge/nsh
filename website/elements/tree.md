@@ -193,7 +193,7 @@ so does a screen reader's activation of the row:
   onSelectedChange={({ selected }) => openCategory(selected)}
   renderItem={(entry) => (
     <View class="flex-row items-center">
-      <View onPress={() => toggle(entry.id)} class="size-6">
+      <View onPress={entry.folder ? () => toggle(entry.id) : undefined} class="size-6">
         {entry.folder ? <Chevron /> : null}
       </View>
       <Text>{entry.label}</Text>
