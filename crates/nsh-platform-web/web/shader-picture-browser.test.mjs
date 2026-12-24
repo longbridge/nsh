@@ -598,6 +598,26 @@ test("a picture is taken again when a transition in it or behind it ends", { ski
   assert.deepEqual(got, ['255,0,0,255', '0,0,255,255']);
 });
 
+test("a transition of what an effect holds takes no pictures at rest", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    runtimeSheet('hidden', '.nsh-fx > :not(canvas) { opacity: 0 !important; } .nsh-painting, .nsh-painting * { transition: none !important; }');
+    const child = '<div style="left:0;top:0;width:40px;height:40px;background:rgb(0,0,255);transition:opacity 50ms linear"></div>';
+    // An effect, one with a glass in it, and a glass elsewhere.
+    mount(add(root, [0, 0, 40, 40], '', child), 1, 0);
+    const outer = add(root, [100, 0, 40, 40], '', child);
+    mount(add(outer.firstChild, [0, 0, 20, 20]), 0, 1);
+    mount(outer, 1, 0);
+    mount(add(root, [200, 0, 40, 40]), 0, 1);
+    await wait(500);
+    let taken = 0;
+    const paint = player.paintHost;
+    player.paintHost = function (...a) { taken++; return paint.apply(this, a); };
+    await wait(700);
+    return [taken, root.querySelectorAll('.nsh-fx').length];
+  `);
+  assert.deepEqual(got, [0, 2]);
+});
+
 test("a picture draws an image where its position puts it", { skip: !chromium }, async () => {
   const got = await inPage(`
     // Red, green, blue thirds; covering the box, a third of it shows.

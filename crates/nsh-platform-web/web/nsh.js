@@ -6349,7 +6349,6 @@ class Player {
     if (el._contentMark) {
       host.removeEventListener("scroll", el._contentMark, true);
       host.removeEventListener("load", el._contentMark, true);
-      host.removeEventListener("transitionend", el._contentMark, true);
       el._contentMark = null;
     }
     this.freeTextures(s);
@@ -6763,12 +6762,7 @@ class Player {
     return { canvas: c, cx };
   }
 
-  /**
-   * Watches what a view's shader pictures: its children (or the surface for a
-   * screen's) and what is behind it. The end of a CSS transition (an image's
-   * fade in) changes no attribute, so it marks them itself: they would keep
-   * the first moment of it.
-   */
+  /** Watches what a view's shader pictures: its children (or the surface for a screen's) and what is behind it. */
   watchInputs(el) {
     const s = el._shader;
     const role = s.layer.role;
@@ -6787,7 +6781,6 @@ class Player {
       el._contentMark = () => mark();
       host.addEventListener("scroll", el._contentMark, true);
       host.addEventListener("load", el._contentMark, true);
-      host.addEventListener("transitionend", el._contentMark, true);
     }
     this.backdrops ??= new Set();
     if (backdrop) this.backdrops.add(el);
@@ -6822,13 +6815,21 @@ class Player {
       this._backdropMark = () => mark();
       this.root.addEventListener("scroll", this._backdropMark, true);
       this.root.addEventListener("load", this._backdropMark, true);
-      this.root.addEventListener("transitionend", this._backdropMark, true);
+      // A CSS transition (an image's fade in) changes no attribute as it ends:
+      // what is behind would keep its first moment. An effect's children are
+      // painted without theirs (`paintHost`), and one of their opacity also
+      // runs each time a picture hides them again: marking for it would
+      // take pictures without end.
+      this._backdropEnd = (e) => {
+        if (e.propertyName !== "opacity" || !e.target.parentElement?.classList.contains("nsh-fx")) mark();
+      };
+      this.root.addEventListener("transitionend", this._backdropEnd, true);
     } else if (!wanted && this._backdropObserver) {
       this._backdropObserver.disconnect();
       this.root.removeEventListener("scroll", this._backdropMark, true);
       this.root.removeEventListener("load", this._backdropMark, true);
-      this.root.removeEventListener("transitionend", this._backdropMark, true);
-      this._backdropObserver = this._backdropMark = null;
+      this.root.removeEventListener("transitionend", this._backdropEnd, true);
+      this._backdropObserver = this._backdropMark = this._backdropEnd = null;
     }
   }
 
@@ -7178,8 +7179,9 @@ class Player {
 
   /** An image in its box, fitted and placed as its `object-fit` and `object-position` say. */
   paintImage(cx, img, cs, x, y, w, h, radii) {
-    // In points, as `imageClass` shows it.
-    const density = img._density ?? 1;
+    // In points, as `imageClass` shows it: where it zooms the image out, the
+    // box and the position's lengths are in the file's pixels already.
+    const density = (cs.zoom ?? 1) === 1 ? img._density ?? 1 : 1;
     const iw = img.naturalWidth / density, ih = img.naturalHeight / density;
     let dw = w, dh = h;
     const fit = cs.objectFit;
@@ -7195,13 +7197,11 @@ class Player {
     cx.beginPath();
     cx.roundRect(x, y, w, h, radii);
     cx.clip();
-    // `imageClass` writes the position's lengths in pixels where it zooms the image out.
-    const zoom = ZOOMS && (fit === "none" || fit === "scale-down") ? density : 1;
     const [px, py] = objectPosition(cs.objectPosition);
     cx.drawImage(
       img,
-      x + (w - dw) * px.share + px.length / zoom,
-      y + (h - dh) * py.share + py.length / zoom,
+      x + (w - dw) * px.share + px.length,
+      y + (h - dh) * py.share + py.length,
       dw, dh,
     );
     cx.restore();
