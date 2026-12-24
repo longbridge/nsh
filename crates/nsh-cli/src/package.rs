@@ -3317,13 +3317,6 @@ fn package_linux(
     Ok(())
 }
 
-/// `<out>/<stem>/` ([`output_stem`]), a terminal app: the terminal host
-/// as the app's executable (lower case, as commands are typed) and the
-/// bundle and assets in `nsh/` beside it, where the host looks;
-/// `nsh/app.json` gives it the app's id, `"dataDir"` and `nsh.json`
-/// `tui.pointsPerCell`. The same as `<out>/<stem>.tar.gz`. An app with
-/// Rust crates gets its own host, built optimized with them (as `nsh run
-/// --target tui` builds it); a TSX app gets the prebuilt one.
 /// Copies the executable `from` to `to`, where it starts without the versions
 /// of its libraries it can do without
 /// ([`crate::elf::weaken_optional_versions`]); one that is not Linux's as it
@@ -3345,6 +3338,13 @@ fn copy_linux_program(from: &Path, to: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `<out>/<stem>/` ([`output_stem`]), a terminal app: the terminal host
+/// as the app's executable (lower case, as commands are typed) and the
+/// bundle and assets in `nsh/` beside it, where the host looks;
+/// `nsh/app.json` gives it the app's id, `"dataDir"` and `nsh.json`
+/// `tui.pointsPerCell`. The same as `<out>/<stem>.tar.gz`. An app with
+/// Rust crates gets its own host, built optimized with them (as `nsh run
+/// --target tui` builds it); a TSX app gets the prebuilt one.
 fn package_tui(
     options: &PackageOptions<'_>,
     config: &AppConfig,

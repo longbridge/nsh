@@ -29,13 +29,16 @@ const GTK: (&str, &str) = ("libgtk-4-1", "gtk4");
 const GTK_VERSION: &str = "4.14";
 /// The C library, by Debian and by Fedora package name.
 const GLIBC: (&str, &str) = ("libc6", "glibc");
-/// What the Linux runner opens for its first web view, by Debian and by
-/// Fedora package name: only an app that may make one depends on it.
-const WEBKIT: (&str, &str) = ("libwebkitgtk-6.0-4", "webkitgtk6.0");
+/// What the Linux runner opens for its first web view, by Debian package name
+/// and by the library as RPM names it, since Fedora (`webkitgtk6.0`) and
+/// openSUSE (`libwebkitgtk-6_0-4`) have no package name in common: only an app
+/// that may make one depends on it.
+const WEBKIT: (&str, &str) = ("libwebkitgtk-6.0-4", "libwebkitgtk-6.0.so.4()(64bit)");
 
 /// A package an app depends on.
 struct Dependency {
     deb: &'static str,
+    /// A package, or a library one provides.
     rpm: &'static str,
     /// The oldest version that does.
     since: Option<String>,
@@ -771,7 +774,7 @@ mod tests {
             let rpm = rpm_bytes(&meta, "x86_64", "com.example.notes", &files()).unwrap();
             let requires = |name: &[u8]| rpm.windows(name.len()).any(|w| w == name);
             assert!(requires(b"\0gtk4\0"));
-            assert_eq!(requires(b"\0webkitgtk6.0\0"), web_view);
+            assert_eq!(requires(b"\0libwebkitgtk-6.0.so.4()(64bit)\0"), web_view);
             assert_eq!(
                 depends,
                 if web_view {

@@ -752,7 +752,8 @@ nsh package --target linux --format rpm
 （Fedora、openSUSE），不需要安装其他工具。`<name>` 是小写的应用名；预发布版本（`1.2.0-beta.1`）写成 `1.2.0~beta.1`，两种包管理器都把它排在
 `1.2.0` 之前。包把应用装到 `/usr/lib/<id>`，从 `/usr/bin` 链接可执行文件，并把桌面条目、256×256 图标和 AppStream metainfo 装到
 `/usr/share` 下。包依赖 GTK 4.14 或更高版本（`libgtk-4-1`；`gtk4`）和运行器所需的 glibc（`libc6`；`glibc`）；应用可能创建 Web 视图，或它的 `nsh.json` 授予了
-[`webview`](./sandbox-and-capabilities.md#webview) 时，还依赖 WebKitGTK 6.0（`libwebkitgtk-6.0-4`；`webkitgtk6.0`）。包管理器会一并安装它们。
+[`webview`](./sandbox-and-capabilities.md#webview) 时，还依赖 WebKitGTK 6.0：`.deb` 依赖 `libwebkitgtk-6.0-4`，
+`.rpm` 依赖库文件 `libwebkitgtk-6.0.so.4`，因为它的包在 Fedora 和 openSUSE 上名称不同。包管理器会一并安装它们。
 如果 TSX 应用没有声明 capabilities，而第一个 Web 视图可能随 [OTA 更新](./ota-updates.md)到来，请在
 [`nsh.json` 的 `features`](./project-structure.md#nshjson) 中写上 `"webview"`：
 
@@ -807,6 +808,7 @@ nsh package --target linux
 |---|---|
 | Debian、Ubuntu | `sudo apt install libgtk-4-1 libwebkitgtk-6.0-4` |
 | Fedora | `sudo dnf install gtk4 webkitgtk6.0` |
+| openSUSE | `sudo zypper install gtk4 libwebkitgtk-6_0-4` |
 | Arch | `sudo pacman -S gtk4 webkitgtk-6.0` |
 
 为单个用户安装分四步，可以由安装脚本完成：把目录解压到一个固定的位置，把可执行文件链接到 `PATH` 上，再把桌面条目和图标复制到桌面环境查找它们的位置。
