@@ -2707,3 +2707,20 @@ fn lazy_web_globals_survive_overridden_promise_and_array_values() {
         );
     }
 }
+
+/// A long string put together with `+` or a template (a rope to the engine)
+/// is read digit by digit, as any other decimal string.
+#[test]
+fn number_format_reads_a_long_string_put_together() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const plain = new Intl.NumberFormat("en-US", { useGrouping: false });
+        const zeros = "0".repeat(600);
+        const flat = ["1", zeros].join("");
+        globalThis.out = [`1${zeros}`, "1" + zeros, flat].map((s) => plain.format(s) === flat);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true]");
+}
