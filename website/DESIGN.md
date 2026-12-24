@@ -101,16 +101,16 @@ The values below are the dark theme's.
 - Diagrams in `public/diagrams` come as a light and a dark file, each with
   `:root` tokens in its theme's palette; the page shows the one of its theme.
 - **Code blocks** are one smooth ground (`--code-surface`, radius of a card), without an edge, a header or a
-  rule. The copy button lies over the corner in the block's own colour. Tabs are plain words on that ground,
-  in line with the code; a thin line slides under the chosen one. A demo's bar is the same.
+  rule. The copy button lies over the corner in the block's own colour. Tabs lie on that ground, their
+  words in line with the code, and the shared thumb slides to the chosen one. A demo's bar is the same.
   Inline code is a soft chip without an edge.
 - **Tables lie on the page**, without a box or a filled head: quiet 13px labels over a hairline, hairlines
   between rows, the first column in line with the text. A reference table (four columns or more) keeps its
   first column in place while the others scroll.
 - **Callouts** are a soft tint without an edge.
 - **The columns beside an article** have no rules. In the sidebar the names stand on the nav's left edge and the
-  current page's plain grey fill hangs out past it; group titles are quiet. In "On this page" the section
-  being read turns to ink with a small bead before it.
+  current page's plain grey fill hangs out past it; group titles are quiet. "On this page" marks the section
+  being read with the same fill, which slides along as the page scrolls.
 - **A touch of liquid glass**, on floating and layered surfaces only: the nav
   bar, the copy buttons and badges get a
   translucent fill (`--glass-fill`), a lit rim (`--glass-edge`: top light,

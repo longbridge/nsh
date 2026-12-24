@@ -776,33 +776,35 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
   scrollbar-width: none;
 }
 .toc::-webkit-scrollbar { display: none; }
-.toc__label { margin: 0 0 0.6rem; color: var(--faint); font-weight: 500; line-height: 1.2; }
-.toc ul { margin: 0; padding: 0; list-style: none; }
+.toc__label { margin: 0 0 0.5rem; color: var(--faint); font-weight: 500; line-height: 1.2; }
+.toc ul { position: relative; isolation: isolate; display: grid; gap: 1px; margin: 0 0 0 -0.7rem; padding: 0; list-style: none; }
 .toc__item a {
-  position: relative;
   display: block;
-  padding-block: 0.28rem;
+  padding: 0.26rem 0.7rem;
+  border-radius: 8px;
   color: var(--muted-foreground);
-  line-height: 1.4;
+  line-height: 1.45;
   text-decoration: none;
-  transition: color 140ms ease;
+  transition: color 200ms ease;
 }
-/* The section being read: ink, and the logo's bead before it. */
-.toc__item a::before {
-  content: "";
-  position: absolute;
-  inset-inline-start: -0.8rem;
-  top: calc(0.28rem + 0.7em - 2.5px);
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--foreground);
-  scale: 0;
-  transition: scale 200ms cubic-bezier(0.3, 1.4, 0.5, 1);
-}
+.toc__item--sub a { padding-inline-start: 1.5rem; font-size: 0.78rem; }
 .toc__item a:is(:hover, .is-current) { color: var(--foreground); }
-.toc__item a.is-current::before { scale: 1; }
-.toc__item--sub a { padding-inline-start: 0.85rem; }
+/* The section being read: the sidebar's quiet fill, one for the list, which slides along as the page scrolls. */
+.toc__item a.is-current { background: var(--nav-active); }
+@supports (anchor-scope: --toc) {
+  .toc ul { anchor-scope: --toc; }
+  .toc__item a.is-current { anchor-name: --toc; background: none; }
+  .toc ul:has(.is-current)::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    position-anchor: --toc;
+    inset: anchor(top) 0 anchor(bottom);
+    border-radius: 8px;
+    background: var(--nav-active);
+    transition: top 260ms cubic-bezier(0.3, 0.7, 0.2, 1), bottom 260ms cubic-bezier(0.3, 0.7, 0.2, 1);
+  }
+}
 
 @media (max-width: 1180px) {
   .toc { display: none; }
@@ -1019,7 +1021,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
     display: flex;
     align-items: center;
     margin-inline-end: 3rem;
-    padding: 0.6rem 0 0 1.15rem;
+    padding: 0.5rem 0 0 0.5rem;
     overflow-x: auto;
     scrollbar-width: none;
   }
@@ -1038,7 +1040,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
     background: transparent !important;
   }
   .code-tabs pre code { padding-top: 0.75rem; }
-  .code-tabs .doc-code-copy { top: 0.475rem; right: 0.6rem; }
+  .code-tabs .doc-code-copy { top: 0.375rem; right: 0.5rem; }
 
   /* Tables lie on the page: quiet labels over a hairline, hairlines between rows, no box. */
   table {
@@ -1354,7 +1356,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
   display: flex;
   align-items: center;
   gap: 0.75rem;
-  padding: 0.6rem 0.6rem 0.6rem 1.15rem;
+  padding: 0.5rem;
   background: transparent;
   font-size: 0.8rem;
 }
@@ -1402,16 +1404,14 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
 .demo .demo__code pre { margin: 0; border: 0; border-radius: 0; box-shadow: none; }
 .demo--source-only .demo__code { max-height: 32rem; }
 .demo--source-only .demo__bar { padding: 0.9rem 1.15rem 0; }
-/* The tabs of a code block and a demo are plain words on its ground. The shared thumb (ui.css) is a thin line here,
-   which slides under the chosen one. */
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) { gap: 1.1rem; padding: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { min-width: 0; padding: 0; border: 0; border-radius: 3px; background: none; box-shadow: none; font-size: 0.8125rem; }
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"])::before { top: auto !important; height: 1.5px; border: 0 !important; border-radius: 1px !important; background: var(--foreground) !important; box-shadow: none !important; }
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :focus-visible { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 45%, transparent); }
-/* Without anchor positioning the chosen word draws its own line. */
-@supports not (anchor-scope: --thumb) {
-  :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]):is([aria-selected="true"], [aria-checked="true"]) { box-shadow: inset 0 -1.5px 0 var(--foreground) !important; }
-}
+/* The tabs of a code block and a demo: the block's ground is their well, and the shared thumb (ui.css) slides on it.
+   Their words stand in line with the code. */
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) { padding: 0; background: none; }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { padding-inline: 0.65rem; font-size: 0.8125rem; }
+/* The keyboard's place shows on the thumb's own edge, without a second frame. */
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :focus-visible { box-shadow: none; }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):has(> :focus-visible)::before { border-color: color-mix(in srgb, var(--foreground) 40%, transparent); }
+
 /* A demo that only shows its source keeps the copy button in its bar, in place while the code scrolls. */
 .demo { position: relative; }
 .demo--source-only .demo__code pre { position: static; }
