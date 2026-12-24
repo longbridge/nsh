@@ -8,7 +8,7 @@ mod extension;
 mod formula;
 pub(crate) mod highlight;
 mod html;
-mod markdown;
+pub(crate) mod markdown;
 #[cfg(feature = "math")]
 mod math;
 mod parts;
