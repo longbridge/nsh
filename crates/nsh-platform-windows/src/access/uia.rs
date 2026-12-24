@@ -5713,6 +5713,21 @@ mod tests {
             assert_eq!(focused(), is(next_at));
         }
 
+        // So does an arrow key that moves the control's active descendant,
+        // which clients hear about; other commits leave a client's focus.
+        crate::text_input::focus(&input);
+        for (target, option) in [(&link, &heading), (&heading_at, &text), (&link, &heading)] {
+            set_focus(target).unwrap();
+            assert_eq!(changes(), Vec::<NodeId>::new());
+            assert_eq!(focused(), is(target));
+            input.state_mut().props.accessibility.active_descendant = Some(option.id());
+            assert_eq!(changes(), vec![option.id()]);
+            assert_eq!(focused(), is(&element(surface.key(), option)));
+            assert_eq!(changes(), Vec::<NodeId>::new());
+        }
+        input.state_mut().props.accessibility.active_descendant = None;
+        assert!(crate::keyboard::focus_control(&surface, &button));
+
         // 4. A disabled element refuses the focus.
         for (view, at) in [(&text, &link), (&heading, &heading_at), (&input, &input_at)] {
             view.state_mut().props.accessibility.state.disabled = true;
