@@ -47,6 +47,9 @@ pub(crate) struct Shared {
     /// Where in `ops` each run of one component's props begins and ends:
     /// the ops one element update wrote together, as only the writer knows.
     pub(crate) prop_runs: RefCell<nsh_core::PropRuns>,
+    /// Whether the app may answer an input's edit by writing the text the
+    /// input had, which queues no op ([`Host::take_ops`] looks for it).
+    pub(crate) watches_texts: Cell<bool>,
     /// Native nodes collected since the last [`Host::take_ops`] (their
     /// finalizers queue here: the op queue may be borrowed meanwhile).
     pub(crate) releases: RefCell<Vec<NodeId>>,
@@ -808,6 +811,11 @@ impl Host {
                     return;
                 }
                 let raw = cx.as_raw().as_ptr();
+                // Before its handler, whose writes answer this edit, and
+                // without one: any write after the edit counts.
+                if event == EventKind::ChangeText {
+                    crate::dom::edited(raw, id);
+                }
                 // Nodes hold their handlers natively: check before allocating
                 // JS payload objects for unhandled events.
                 let handler = crate::dom::handler(raw, id, event);
@@ -977,10 +985,41 @@ impl Host {
     /// Takes the ops committed by JS since the last call, with the runs of
     /// props that one element update wrote.
     pub fn take_ops(&self) -> nsh_core::TakenOps {
+        if self.shared.watches_texts.get() {
+            self.rewrite_texts();
+        }
         let mut taken = nsh_core::TakenOps::default();
         self.shared.prop_runs.borrow_mut().take(0, &mut taken.runs);
         self.move_ops(&mut taken.ops);
         taken
+    }
+
+    /// Queues the texts that inputs the user typed into go back to
+    /// ([`crate::dom::rewrite_texts`]). Here, once for all the app wrote
+    /// since the edit: a later edit, or a write that changes the text,
+    /// leaves nothing to queue.
+    #[cold]
+    fn rewrite_texts(&self) {
+        if !self.cx.is_live() {
+            return;
+        }
+        self.cx.with(|cx| {
+            let watching = crate::dom::rewrite_texts(cx.as_raw().as_ptr()).unwrap_or_else(|_| {
+                self.report::<()>(&cx, Err(rquickjs::Error::Exception));
+                true
+            });
+            self.shared.watches_texts.set(watching);
+        });
+    }
+
+    /// Whether [`Self::rewrite_texts`] has something to queue.
+    fn has_rewritten_texts(&self) -> bool {
+        self.shared.watches_texts.get()
+            && self.cx.is_live()
+            && self.cx.with(|cx| {
+                // SAFETY: a short borrow of the live context's graph.
+                unsafe { crate::reactive::graph(cx.as_raw().as_ptr()) }.has_rewritten()
+            })
     }
 
     fn move_ops(&self, out: &mut Vec<Op>) {
@@ -1350,6 +1389,7 @@ impl Host {
         !self.shared.ops.borrow().is_empty()
             || !self.shared.releases.borrow().is_empty()
             || !self.shared.animation_releases.borrow().is_empty()
+            || self.has_rewritten_texts()
     }
 
     /// Whether calls Rust queued wait for [`Host::run_posted`].
@@ -4967,6 +5007,75 @@ const report = (v) => text(String(v));
             .filter(|op| matches!(op, Op::Create { .. }))
             .count();
         assert_eq!(created, 1);
+        assert!(host.fatal().is_none());
+    }
+
+    /// An interrupt is no failure of the app's: under an `ErrorBoundary` it
+    /// is reported as without one, and the children stay.
+    #[test]
+    fn an_error_boundary_does_not_catch_an_interrupt() {
+        let mut host = sandboxed(Limits {
+            call_budget: Duration::from_millis(50),
+            ..Limits::default()
+        });
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let seen = errors.clone();
+        host.set_error_handler(Box::new(move |e| seen.borrow_mut().push(e.message.clone())));
+        host.eval_source(
+            r#"import { mount, signal, ErrorBoundary } from "nsh";
+            import { component, element, insert, prop, text } from "nsh:rt";
+            const n = signal(0);
+            const Child = () => {
+                const button = (press) => {
+                    const v = element("view");
+                    prop(v, "onPress", press);
+                    return v;
+                };
+                const all = element("view");
+                insert(all, button(() => { for (;;) {} }));
+                insert(all, button(() => n.set(1)));
+                insert(all, button(() => n.set(2)));
+                insert(all, () => {
+                    if (n() === 1) for (;;) {}
+                    return "n" + n();
+                });
+                return all;
+            };
+            mount(() => component(ErrorBoundary, {
+                fallback: (e) => text("caught " + e.message),
+                get children() { return component(Child, {}); },
+            }));"#,
+        )
+        .unwrap();
+        let listening: Vec<_> = ops(&host)
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::Listen { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        let [in_listener, in_binding, goes_on] = listening[..] else {
+            panic!("three listeners: {listening:?}");
+        };
+        let texts = |host: &Host| -> Vec<String> {
+            ops(host)
+                .into_iter()
+                .filter_map(|op| match op {
+                    Op::CreateText { text, .. } | Op::SetText { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (nth, id) in [in_listener, in_binding].into_iter().enumerate() {
+            host.dispatch_event(id, EventKind::Press, &EventPayload::None);
+            assert_eq!(texts(&host), Vec::<String>::new(), "no fallback");
+            let errors = errors.borrow();
+            assert_eq!(errors.len(), nth + 1, "{errors:?}");
+            assert!(errors[nth].contains("budget of 50 ms"), "{}", errors[nth]);
+        }
+        // The children are still there and follow the next change.
+        host.dispatch_event(goes_on, EventKind::Press, &EventPayload::None);
+        assert_eq!(texts(&host), ["n2"]);
         assert!(host.fatal().is_none());
     }
 

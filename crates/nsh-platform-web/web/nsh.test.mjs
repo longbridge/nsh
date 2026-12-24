@@ -2472,6 +2472,140 @@ test("Tab stops are the pressables and the focusable views, pressable or not", (
   delete globalThis.document;
 });
 
+test("native links with focusable=false or hidden=true stay out of Tab order until re-enabled", () => {
+  const savedDocument = globalThis.document;
+  const createElement = (tag) => {
+    const el = fakeElement(tag);
+    if (tag !== "a") return el;
+    return Object.create(el, {
+      isConnected: { value: true },
+      closest: { value: () => null },
+      focus: { value() { document.activeElement = this; } },
+      blur: { value() { this.blurred = true; if (document.activeElement === this) document.activeElement = null; } },
+      matches: {
+        value: (selector) => selector === ":focus-visible" || (selector.includes("a[href]") && el.hasAttribute("href")),
+      },
+    });
+  };
+  globalThis.document = { activeElement: null, createElement };
+  try {
+    const { player } = fakePlayer();
+    const classes = () => ({ toggle() {}, remove() {} });
+    const stop = (el) => (el.hasAttribute("tabindex") ? el.tabIndex : null);
+    player.updateAria = () => {};
+    player.updateTouchAction = () => {};
+    player.placeFrame = () => {};
+    player.readingChanged = () => {};
+    player.caretMoved = () => {};
+    Object.assign(player, { views: new Map(), mouseTracked: new Set(), wheelTracked: new Set() });
+
+    const parent = Object.assign(focusView(false, {}), { _id: 1, _props: {}, parentElement: null });
+    player.root = parent;
+    const panel = Object.assign(focusView(false, {}), { _id: 2, _props: {}, parentElement: parent });
+
+    const link = Object.assign(focusView(true, {}), {
+      _id: 3,
+      _kind: "view",
+      _frame: [0, 0, 120, 32],
+      parentElement: panel,
+      tagName: "A",
+      classList: classes(),
+      matches: (selector) => selector.includes("a[href]"),
+      focus() { this.focused = true; },
+    });
+    player.views.set(3, link);
+
+    player.updateFocusable(link);
+    assert.equal(stop(link), 0, "enabled link");
+
+    // Disabling focus while focused blurs it and sets tabindex=-1 instead of removing it.
+    document.activeElement = link;
+    link._props = { focusable: false };
+    player.updateFocusable(link);
+    assert.equal(stop(link), -1, "focusable=false link");
+    assert.equal(link.blurred, true, "focused link blurs when focusable becomes false");
+    document.activeElement = null;
+
+    // focusPressable skips a link with tabindex=-1.
+    link.focused = false;
+    player.focusPressable(link);
+    assert.equal(link.focused, false, "focusPressable skips focusable=false link");
+
+    // Remains tabindex=-1 across hiding/showing by frame size and disabled/enabled ancestor toggles.
+    panel.querySelectorAll = () => [link, nativeButton];
+    player.op_f([0, 3, 0, 0, 0, 0]);
+    assert.equal(stop(link), -1, "zero-size focusable=false link");
+    player.op_f([0, 3, 0, 0, 120, 32]);
+    assert.equal(stop(link), -1, "restored-size focusable=false link");
+
+    const nativeButton = Object.assign(focusView(false, {}), {
+      _id: 4,
+      _props: {},
+      _frame: [0, 40, 100, 32],
+      parentElement: panel,
+      tagName: "BUTTON",
+      matches: (selector) => selector.includes("button"),
+    });
+    player.updateFocusable(nativeButton);
+    assert.equal(stop(nativeButton), null, "native button keeps no tabindex by default");
+
+    panel._props = { disabled: true };
+    player.keysOffChanged(panel);
+    assert.equal(stop(link), -1, "focusable=false link under disabled panel");
+    assert.equal(stop(nativeButton), -1, "native button under disabled panel");
+
+    panel._props = {};
+    player.keysOffChanged(panel);
+    assert.equal(stop(link), -1, "focusable=false link stays -1 after panel re-enabled");
+    assert.equal(stop(nativeButton), null, "native button removes tabindex after panel re-enabled");
+
+    // hidden=true also sets tabindex=-1.
+    link._props = { hidden: true };
+    player.updateFocusable(link);
+    assert.equal(stop(link), -1, "hidden link");
+
+    // Re-enabling restores tabindex=0.
+    link._props = {};
+    player.updateFocusable(link);
+    assert.equal(stop(link), 0, "re-enabled link");
+    link._props = { focusable: false };
+    player.updateFocusable(link);
+    assert.equal(stop(link), -1);
+    link._props = { focusable: true };
+    player.updateFocusable(link);
+    assert.equal(stop(link), 0, "explicitly focusable link");
+
+    // op_e + op_vp + retag flow for a Link with href.
+    const rawLink = fakeElement("div", { class: "nsh-v" });
+    Object.assign(rawLink, { _id: 6, _kind: "view", _events: new Set(), _frame: [0, 0, 120, 32] });
+    player.views.set(6, rawLink);
+    player.op_e([, 6, ["onPress"]]);
+    player.op_vp([, 6, { role: "link", href: "/docs", focusable: false }]);
+    const retagged = player.view(6);
+    assert.equal(retagged.localName, "a");
+    assert.equal(stop(retagged), -1, "retagged link with focusable=false");
+    player.op_vp([, 6, { role: "link", href: "/docs" }]);
+    assert.equal(stop(retagged), 0, "retagged link re-enabled");
+    player.op_vp([, 6, { role: "link", href: "/docs", hidden: true }]);
+    assert.equal(stop(retagged), -1, "retagged link hidden");
+
+    // Screen-reader focus (a11yFocus) stays on a focusable=false link across prop updates.
+    player.op_vp([, 6, { role: "link", href: "/docs", focusable: false }]);
+    assert.equal(stop(retagged), -1);
+    document.activeElement = null;
+    player.op_cmd([0, 6, "a11yFocus"]);
+    assert.equal(document.activeElement, retagged, "a11yFocus focuses focusable=false link");
+    assert.equal(stop(retagged), -1, "a11yFocus keeps tabindex=-1");
+    retagged.blurred = false;
+    player.op_vp([, 6, { role: "link", href: "/docs", focusable: false, label: "Docs updated" }]);
+    assert.equal(document.activeElement, retagged, "a11yFocus survives prop update with new label");
+    assert.equal(retagged.blurred, false, "a11yFocus link is not blurred on prop update");
+    assert.equal(stop(retagged), -1, "updated focusable=false link stays out of Tab order");
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
 test("only a view that takes presses is a Tab stop; one that hears its press going down is none", () => {
   const savedDocument = globalThis.document;
   globalThis.document = { createElement: (tag) => fakeElement(tag), activeElement: null };

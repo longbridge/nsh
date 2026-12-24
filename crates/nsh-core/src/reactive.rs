@@ -203,6 +203,10 @@ struct Node<H: Host> {
     /// once the owner is freed its slot may name another node, which the
     /// root must not take for its owner in `runTop` ([`Graph::owner_of`]).
     owner_generation: u32,
+    /// For a signal, the effect that keeps writing it what the effect reads
+    /// ([`Graph::set_copied_by`]), or [`NONE`]. Made under the signal's own
+    /// owner, so it names no other node while the signal lives.
+    copied_by: u32,
     owned: Vec<SlotRef>,
     cleanups: Vec<H::Cleanup>,
     context: Option<Rc<Frame<H>>>,
@@ -221,6 +225,8 @@ struct Node<H: Host> {
     /// meaningful only for a dirty node; it is cleared when the node runs or
     /// is queued again.
     orphaned: bool,
+    /// Some of what it reads is read for other props too ([`shared_reads`]).
+    shares_reads: bool,
 }
 
 impl<H: Host> Node<H> {
@@ -238,6 +244,7 @@ impl<H: Host> Node<H> {
             observers: Vec::new(),
             owner: NONE,
             owner_generation: 0,
+            copied_by: NONE,
             owned: Vec::new(),
             cleanups: Vec::new(),
             context: None,
@@ -246,6 +253,7 @@ impl<H: Host> Node<H> {
             failed: false,
             last_run: 0,
             orphaned: false,
+            shares_reads: false,
         }
     }
 
@@ -320,6 +328,31 @@ impl<H: Host> Held<H> {
     }
 }
 
+/// A computation that gives an input its text, for [`Graph::edited`].
+#[derive(Clone, Copy, Debug)]
+pub struct TextBinding {
+    /// The computation.
+    pub id: u32,
+    /// Its generation.
+    pub generation: u32,
+}
+
+impl TextBinding {
+    #[inline]
+    fn slot(&self) -> SlotRef {
+        SlotRef::new(self.id, self.generation)
+    }
+}
+
+/// A binding whose text the user typed over ([`Graph::edited`]).
+struct Edit {
+    /// The input, by the host's name.
+    input: u32,
+    binding: TextBinding,
+    /// What it reads was written since the edit.
+    written: bool,
+}
+
 /// The owner or listener that was current before a run
 /// ([`Graph::enter_owner`]), with its generation and run token.
 #[derive(Clone, Copy, Debug)]
@@ -360,6 +393,12 @@ pub struct Graph<H: Host> {
     /// Roots disposed with an owner other than the one they were made
     /// under, by that owner, each with its generation ([`dispose_with`]).
     companions: rustc_hash::FxHashMap<u32, Vec<SlotRef>>,
+    /// The bindings of inputs that show what the user typed rather than what
+    /// the binding gave ([`Graph::edited`]). An edit the app accepts leaves
+    /// it, so it is nearly always empty, and holds a few at most: a write
+    /// that changes nothing and a computation's run look at it only when it
+    /// is not.
+    edits: Vec<Edit>,
     /// Debug builds: the owners of the component bodies running (innermost
     /// last), for [`warn_write`].
     #[cfg(debug_assertions)]
@@ -408,6 +447,7 @@ impl<H: Host> Graph<H> {
             run_seq: 0,
             floor: 1,
             companions: rustc_hash::FxHashMap::default(),
+            edits: Vec::new(),
             data,
         }
     }
@@ -1124,6 +1164,7 @@ impl<H: Host> Graph<H> {
             n.orphaned = false;
         }
         self.companions.clear();
+        self.edits.clear();
     }
 
     /// Makes live root `root` go with live owner `owner` ([`dispose_with`]).
@@ -1143,6 +1184,153 @@ impl<H: Host> Graph<H> {
             });
         }
         list.push(entry);
+    }
+
+    /// The user typed into `input`, over the text its `bindings` give. A
+    /// write that leaves a value as it was runs nothing again, so the graph
+    /// alone would never tell the input to go back to that text. From now on
+    /// it does ([`Self::take_rewritten`]) once something a binding reads is
+    /// written, whatever is written, or the binding runs again and gives the
+    /// same text. A run that gives another one ends the watch: that text
+    /// goes to the input as any change does.
+    ///
+    /// An input nothing is written for keeps what the user typed: the app may
+    /// take the edit later, or never.
+    pub fn edited(&mut self, input: u32, bindings: &[TextBinding]) {
+        // What was written before this edit was written without it: the
+        // watch of the edit before starts over. Those of bindings that went
+        // go too.
+        let mut edits = std::mem::take(&mut self.edits);
+        edits.retain(|e| e.input != input && self.is_live_slot(e.binding.slot()));
+        let answered = bindings.iter().filter(|b| self.is_answered(b));
+        edits.extend(answered.map(|&binding| Edit {
+            input,
+            binding,
+            written: false,
+        }));
+        self.edits = edits;
+    }
+
+    /// Whether a write can be told to be for the text of `binding`: not when
+    /// it reads nothing, nor when it reads for other props too
+    /// ([`shared_reads`]). What the user typed is then left as it is.
+    fn is_answered(&self, binding: &TextBinding) -> bool {
+        self.is_live_slot(binding.slot())
+            && self
+                .slot(binding.id)
+                .is_some_and(|n| !n.sources.is_empty() && !n.shares_reads)
+    }
+
+    /// `binding` gives `input` its text in place of one that went, as a
+    /// spread makes the binding again on each of its runs. An edit over the
+    /// old one's text is over the new one's when that is the `same`; another
+    /// text has replaced what the user typed.
+    pub fn rebound(&mut self, input: u32, binding: TextBinding, same: bool) {
+        if self.edits.is_empty() {
+            return;
+        }
+        let answered = self.is_answered(&binding);
+        let mut edits = std::mem::take(&mut self.edits);
+        edits.retain_mut(|e| {
+            if e.input != input || self.is_live_slot(e.binding.slot()) {
+                return true;
+            }
+            e.binding = binding;
+            same && (e.written || answered)
+        });
+        self.edits = edits;
+    }
+
+    /// Whether `binding` still gives a text.
+    pub fn is_bound(&self, binding: TextBinding) -> bool {
+        self.is_live_slot(binding.slot())
+    }
+
+    /// Computation `slot`, which was to run again, goes before it did (the
+    /// spread that owns it runs again first): what it reads was written all
+    /// the same.
+    #[cold]
+    fn gone_unrun(&mut self, slot: SlotRef) {
+        let Some(i) = self.edits.iter().position(|e| e.binding.slot() == slot) else {
+            return;
+        };
+        if self.reads(slot.id, |_, n| n.state == DirtyState::Stale) {
+            self.edits[i].written = true;
+        }
+    }
+
+    /// Whether some input is watched ([`Self::edited`]).
+    pub fn has_edits(&self) -> bool {
+        !self.edits.is_empty()
+    }
+
+    /// Whether [`Self::take_rewritten`] has inputs to give.
+    pub fn has_rewritten(&self) -> bool {
+        self.edits.iter().any(|e| e.written)
+    }
+
+    /// The inputs that go back from what the user typed to what their
+    /// bindings give ([`Self::edited`]), each with its binding. Each is given
+    /// once.
+    pub fn take_rewritten(&mut self) -> Vec<(u32, TextBinding)> {
+        if !self.has_rewritten() {
+            return Vec::new();
+        }
+        let (written, waiting): (Vec<_>, _) = std::mem::take(&mut self.edits)
+            .into_iter()
+            .partition(|e| e.written);
+        self.edits = waiting;
+        written
+            .into_iter()
+            .filter(|e| self.is_live_slot(e.binding.slot()))
+            .map(|e| (e.input, e.binding))
+            .collect()
+    }
+
+    /// Effect `effect` writes signal `id` what it reads, whenever that
+    /// changes: a component's own signal of a prop its parent bound. What
+    /// reads the signal reads, through it, what the effect reads.
+    pub(crate) fn set_copied_by(&mut self, id: u32, effect: u32) {
+        if let Some(n) = self.slot_mut(id)
+            && !n.is_free()
+        {
+            n.copied_by = effect;
+        }
+    }
+
+    /// Whether `is` holds for computation `from` or for a node it reads,
+    /// directly or through what it reads. A computation that reads for other
+    /// props too ([`shared_reads`]) is not looked at, nor what it reads.
+    fn reads(&self, from: u32, is: impl Fn(u32, &Node<H>) -> bool) -> bool {
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut stack = vec![from];
+        while let Some(at) = stack.pop() {
+            let Some(n) = self.slot(at) else {
+                continue;
+            };
+            if n.shares_reads {
+                continue;
+            }
+            if is(at, n) {
+                return true;
+            }
+            for &(source, _) in &n.sources {
+                let Some(s) = self.slot(source) else {
+                    continue;
+                };
+                let through = if s.is_computation() {
+                    source
+                } else if is(source, s) {
+                    return true;
+                } else {
+                    s.copied_by
+                };
+                if is_node(through) && seen.insert(through) {
+                    stack.push(through);
+                }
+            }
+        }
+        false
     }
 }
 
@@ -1477,17 +1665,82 @@ fn run_computation<H: Host>(h: H, id: u32, time: u64) {
         return;
     }
     if n.updated_at.is_none_or(|t| t <= time) {
-        let notify = n.updated_at.is_some() && n.kind == Kind::Memo;
+        let first = n.updated_at.is_none();
+        let notify = !first && n.kind == Kind::Memo;
         n.failed = false;
         n.updated_at = Some(time);
         if notify {
+            if !graph.edits.is_empty() {
+                note_run(h, id, &next);
+            }
             write(h, id, next);
-        } else {
+        } else if first || graph.edits.is_empty() {
+            // Every effect's run ends here: the node in hand is not looked
+            // up again (`bench_reactive_updates`).
             let old = std::mem::replace(&mut n.value, next);
+            h.free(old);
+        } else {
+            note_run(h, id, &next);
+            let old = std::mem::replace(&mut g(h).nodes[id as usize].value, next);
             h.free(old);
         }
     } else {
         h.free(next);
+    }
+}
+
+/// Computation `id` ran and gives `next`. When it is the binding of an input
+/// the user typed into ([`Graph::edited`]): the same text again puts the
+/// input back to it, another one has replaced what was typed.
+#[cold]
+#[inline(never)]
+fn note_run<H: Host>(h: H, id: u32, next: &H::Value) {
+    let at = |graph: &Graph<H>| {
+        graph
+            .edits
+            .iter()
+            .position(|e| e.binding.id == id && graph.is_live_slot(e.binding.slot()))
+    };
+    if at(g(h)).is_none() {
+        return;
+    }
+    let same = !changed(h, id, next);
+    // Looked up again: the comparison is the host's.
+    let graph = g(h);
+    let Some(i) = at(graph) else {
+        return;
+    };
+    if same {
+        graph.edits[i].written = true;
+    } else {
+        graph.edits.remove(i);
+    }
+}
+
+/// Node `id` was written what it held already, which runs nothing again.
+#[inline]
+pub(crate) fn equal_write<H: Host>(h: H, id: u32) {
+    if !g(h).edits.is_empty() {
+        note_equal_write(h, id);
+    }
+}
+
+/// [`equal_write`] while the user has typed over some binding's text: the
+/// inputs whose bindings follow node `id` go back to it.
+#[cold]
+#[inline(never)]
+fn note_equal_write<H: Host>(h: H, id: u32) {
+    let graph = g(h);
+    for i in 0..graph.edits.len() {
+        let Edit {
+            binding, written, ..
+        } = graph.edits[i];
+        if !written
+            && graph.is_live_slot(binding.slot())
+            && graph.reads(binding.id, |at, _| at == id)
+        {
+            graph.edits[i].written = true;
+        }
     }
 }
 
@@ -1520,6 +1773,7 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
     warn_write(h, id, None);
     if !changed(h, id, &next) {
         h.free(next);
+        equal_write(h, id);
         return;
     }
     let (old, observed) = {
@@ -1767,7 +2021,11 @@ pub fn dispose<H: Host>(h: H, id: u32) {
     // it again nor disposes it again. Each would leave links to its slot
     // once the slot is freed, or free the slot twice.
     let slot = SlotRef::new(id, n.generation);
+    let to_run = n.state != DirtyState::Clean;
     n.lifecycle = Lifecycle::Disposing;
+    if to_run && !graph.edits.is_empty() {
+        graph.gone_unrun(slot);
+    }
     // Code running under it goes on under no owner it could reuse the slot
     // of: what it makes from now on goes at once (its cleanups' too).
     if graph.owner == id {
@@ -1868,6 +2126,27 @@ pub(crate) fn effect_at<H: Host>(
         update_computation(h, id);
     }
     id
+}
+
+/// Runs `f`, a function that gives several props, for one of them (props
+/// merged from such a function call it for each one that is read). What `f`
+/// itself reads, not the getters of the props it gives, it reads for all of
+/// them: a write of it cannot be told to be for the one ([`Graph::edited`]).
+pub fn shared_reads<H: Host, R>(h: H, f: impl FnOnce() -> R) -> R {
+    let graph = g(h);
+    let reader = graph.slot(graph.listener).map(|n| {
+        let slot = SlotRef::new(graph.listener, n.generation);
+        (slot, n.sources.len())
+    });
+    let r = f();
+    if let Some((slot, before)) = reader {
+        let graph = g(h);
+        if graph.has_slot(slot) {
+            let n = &mut graph.nodes[slot.id as usize];
+            n.shares_reads |= n.sources.len() > before;
+        }
+    }
+    r
 }
 
 /// Runs `f` with no listener (untracked).

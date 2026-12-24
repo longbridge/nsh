@@ -29,7 +29,7 @@ use std::{
     rc::Rc,
 };
 
-use nsh_core::{EventKind, NodeId, Op, Tag, decl, platform::Os};
+use nsh_core::{EventKind, NodeId, Op, Tag, decl, platform::Os, reactive::TextBinding};
 use rquickjs::{Ctx, Value, qjs};
 use rustc_hash::FxHashMap;
 
@@ -105,6 +105,9 @@ pub(crate) struct Dom {
     /// `<Each>` leaves new rows past its first as placeholders, which the
     /// core asks it to render as they come near (`Host::set_lazy_rows`).
     pub(crate) lazy_rows: Cell<bool>,
+    /// The effects that give inputs their `value`, by input, in the order
+    /// they were made: what an edit watches ([`edited`]).
+    texts: RefCell<FxHashMap<NodeId, Vec<TextBinding>>>,
     /// The placeholders of rows not rendered yet and the each objects
     /// whose they are (not owned: a row taken out of its `each`, or the
     /// object's finalizer, takes its entry out).
@@ -447,6 +450,7 @@ impl Dom {
             dialogs: Cell::new(0),
             page_animations: RefCell::new(BTreeMap::new()),
             lazy_rows: Cell::new(false),
+            texts: RefCell::new(FxHashMap::default()),
             pending_rows: RefCell::new(FxHashMap::default()),
             declared_windows: Cell::new(0),
             template_nodes: Cell::new(Vec::new()),
@@ -1451,6 +1455,9 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
         }
         if data.tag == Some(Tag::Modal) {
             d.dialogs.set(d.dialogs.get().saturating_sub(1));
+        }
+        if data.tag == Some(Tag::Input) {
+            d.texts.borrow_mut().remove(&data.id);
         }
     }
     for v in data
@@ -3040,9 +3047,96 @@ unsafe extern "C" fn bind_prop(
     // SAFETY: the function keeps dups of `data`.
     let func =
         unsafe { qjs::JS_NewCFunctionData(cx, Some(bind_prop_run), 1, 0, 3, data.as_mut_ptr()) };
-    let r = reactive::render_effect(cx, func);
-    unsafe { qjs::JS_FreeValue(cx, r) };
+    let effect = reactive::render_effect_node(cx, func);
+    if let Some(input) = input_id(cx, data[0])
+        && with_str(cx, data[1], |name| name == "value") == Some(true)
+    {
+        keep_text(cx, input, text_binding(cx, effect), false);
+    }
     reactive::finish_value(cx, UNDEFINED)
+}
+
+/// The id of `node` (borrowed) when it is an `<Input>`.
+#[inline]
+fn input_id(cx: *mut JsContext, node: JsValue) -> Option<NodeId> {
+    let p = node_ptr(cx, node);
+    // SAFETY: a live node's data, read briefly.
+    (!p.is_null() && unsafe { (*p).tag } == Some(Tag::Input)).then(|| unsafe { (*p).id })
+}
+
+/// Effect `effect` as what gives a text: its runs return the text.
+pub(crate) fn text_binding(cx: *mut JsContext, effect: u32) -> TextBinding {
+    // SAFETY: a short borrow of the graph.
+    let generation = unsafe { reactive::graph(cx) }.generation(effect);
+    TextBinding {
+        id: effect,
+        generation,
+    }
+}
+
+/// `binding` gives input `input` its `value`, in place of the one that went
+/// with a run of a spread, if any ([`spread_text`]); `same` when it gave the
+/// text that one gave.
+fn keep_text(cx: *mut JsContext, input: NodeId, binding: TextBinding, same: bool) {
+    // SAFETY: a short borrow of the graph.
+    let graph = unsafe { reactive::graph(cx) };
+    let mut texts = dom(cx).texts.borrow_mut();
+    let bindings = texts.entry(input).or_default();
+    bindings.retain(|binding| graph.is_bound(*binding));
+    bindings.push(binding);
+    graph.rebound(input, binding, same);
+}
+
+/// The user typed into input `id`: from here on, its own handler first, a
+/// write of what its `value` reads, if it is bound, puts it back to that
+/// `value`, one that changes nothing too.
+pub(crate) fn edited(cx: *mut JsContext, id: NodeId) {
+    if let Some(bindings) = dom(cx).texts.borrow().get(&id) {
+        watch_texts(cx, id, bindings);
+    }
+}
+
+/// From here on, a write of what one of `bindings` reads gives node `id` its
+/// text again ([`rewrite_texts`]), whether it changes the text or not
+/// ([`nsh_core::reactive::Graph::edited`]).
+pub(crate) fn watch_texts(cx: *mut JsContext, id: NodeId, bindings: &[TextBinding]) {
+    // SAFETY: a short borrow of the graph.
+    unsafe { reactive::graph(cx) }.edited(id, bindings);
+    dom(cx).shared.watches_texts.set(true);
+}
+
+/// Sends the texts [`watch_texts`] watches again, where what they read was
+/// written since and left them as they were: their effects had nothing to
+/// send. The core compares an input's with what was typed. Whether some are
+/// still watched.
+pub(crate) fn rewrite_texts(cx: *mut JsContext) -> Result<bool, JsValue> {
+    // SAFETY: a short borrow of the graph.
+    let rewritten = unsafe { reactive::graph(cx) }.take_rewritten();
+    let mut result = Ok(());
+    for (id, binding) in rewritten {
+        let p = dom(cx).by_id(id);
+        if p.is_null() {
+            continue;
+        }
+        // SAFETY: a live node's object and the value its live effect holds,
+        // each kept by a dup for the call; what is made is freed.
+        let set = unsafe {
+            let node = qjs::JS_DupValue(cx, (*p).object);
+            let value = qjs::JS_DupValue(cx, *reactive::graph(cx).value(binding.id));
+            let set = if (*p).tag != Some(Tag::Input) {
+                // The host of a Rust component, which has it as a prop.
+                crate::components::rewrite_prop(cx, id, node, binding.id, value)
+            } else {
+                set_prop(cx, node, "value", value, UNDEFINED)
+            };
+            qjs::JS_FreeValue(cx, value);
+            qjs::JS_FreeValue(cx, node);
+            set
+        };
+        result = result.and(set);
+    }
+    // SAFETY: as above.
+    result.map(|()| unsafe { reactive::graph(cx) }.has_edits())
 }
 
 /// A run of a bound prop: `prev` in, the new value out (kept by the graph).
@@ -3199,6 +3293,7 @@ unsafe fn spread_props(
         // would build it once more on every run, and make this effect track
         // it).
         let children = qjs::JS_NewAtom(cx, c"children".as_ptr());
+        let input = input_id(cx, node).map(|id| (id, qjs::JS_NewAtom(cx, c"value".as_ptr())));
         let elements = dom(cx).element_atoms;
         // The element props first left to a binding in this run. Bound at its
         // end, once nothing can fail any more (a failed run's values are
@@ -3217,6 +3312,15 @@ unsafe fn spread_props(
             if let Some(skip) = skip
                 && qjs::JS_GetOwnProperty(cx, ptr::null_mut(), skip, atom) > 0
             {
+                continue;
+            }
+            if let Some((input, value)) = input
+                && atom == value
+            {
+                if let Err(e) = spread_text(cx, node, input, props, prev, next) {
+                    failed = Some(e);
+                    break;
+                }
                 continue;
             }
             // An element is left to a binding of its own. Not one a function
@@ -3291,6 +3395,9 @@ unsafe fn spread_props(
             }
         }
         qjs::JS_FreeAtom(cx, children);
+        if let Some((_, value)) = input {
+            qjs::JS_FreeAtom(cx, value);
+        }
         qjs::JS_FreePropertyEnum(cx, tab, len);
         // What a function or a Proxy gives can lose keys between runs (an
         // object's keys stay): those it no longer has are unset.
@@ -3316,6 +3423,93 @@ unsafe fn spread_props(
                 e
             }
             None => next,
+        }
+    }
+}
+
+/// The `value` of `props` (borrowed), the text of input `input` (`node`), for
+/// a run of a spread that had `prev`'s values (an object of ours, or nothing)
+/// and gives `next`'s (ours). An effect of its own follows it, as it follows
+/// one written as an attribute: what the other props read has no part in the
+/// text, which goes over what the user types when what it reads is written
+/// ([`edited`]). The effect goes with the run, so the text it gave last is
+/// kept in `next`, for the next run to compare.
+///
+/// # Safety
+///
+/// Live values.
+unsafe fn spread_text(
+    cx: *mut JsContext,
+    node: JsValue,
+    input: NodeId,
+    props: JsValue,
+    prev: JsValue,
+    next: JsValue,
+) -> Result<(), JsValue> {
+    // SAFETY: per the contract; `prev` and `next` hold plain values, so
+    // reading them cannot throw; what is read is freed or taken, and the
+    // function keeps dups of `data`.
+    unsafe {
+        let last = if qjs::JS_IsObject(prev) {
+            qjs::JS_GetPropertyStr(cx, prev, c"value".as_ptr())
+        } else {
+            UNDEFINED
+        };
+        if qjs::JS_SetPropertyStr(cx, next, c"value".as_ptr(), qjs::JS_DupValue(cx, last)) < 0 {
+            qjs::JS_FreeValue(cx, last);
+            return Err(qjs::JS_EXCEPTION);
+        }
+        let mut data = [node, props, next];
+        let func = qjs::JS_NewCFunctionData(cx, Some(spread_text_run), 1, 0, 3, data.as_mut_ptr());
+        let effect = reactive::render_effect_node(cx, func);
+        let text = qjs::JS_GetPropertyStr(cx, next, c"value".as_ptr());
+        let same = qjs::JS_IsStrictEqual(cx, last, text);
+        qjs::JS_FreeValue(cx, text);
+        qjs::JS_FreeValue(cx, last);
+        keep_text(cx, input, text_binding(cx, effect), same);
+        Ok(())
+    }
+}
+
+/// A run of [`spread_text`]'s effect: the text out (kept by the graph).
+unsafe extern "C" fn spread_text_run(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: three data values (`spread_text`); every value got is freed or
+    // taken.
+    unsafe {
+        let (node, props, next) = (*data, *data.add(1), *data.add(2));
+        let text = qjs::JS_GetPropertyStr(cx, props, c"value".as_ptr());
+        if qjs::JS_IsException(text) {
+            return text;
+        }
+        let last = qjs::JS_GetPropertyStr(cx, next, c"value".as_ptr());
+        let set = if qjs::JS_IsStrictEqual(cx, last, text) {
+            Ok(())
+        } else {
+            set_prop(cx, node, "value", text, last)
+        };
+        qjs::JS_FreeValue(cx, last);
+        let kept = set.and_then(|()| {
+            let kept =
+                qjs::JS_SetPropertyStr(cx, next, c"value".as_ptr(), qjs::JS_DupValue(cx, text));
+            if kept < 0 {
+                Err(qjs::JS_EXCEPTION)
+            } else {
+                Ok(())
+            }
+        });
+        match kept {
+            Ok(()) => text,
+            Err(e) => {
+                qjs::JS_FreeValue(cx, text);
+                e
+            }
         }
     }
 }
@@ -3865,34 +4059,70 @@ fn memoize_run(cx: *mut JsContext, value: JsValue) -> Option<JsValue> {
     memoize_items(cx, value, 2)
 }
 
-/// [`memoize_run`] of an array of at least `min` items.
+/// [`memoize_run`] of an array of at least `min` items. The functions of
+/// the arrays in it (a component that returns a fragment gives one) get
+/// memos too: one effect shows them all, so a function left as it is there
+/// would run again, and make its nodes again, when any other one changes.
 fn memoize_items(cx: *mut JsContext, value: JsValue, min: usize) -> Option<JsValue> {
-    // SAFETY: reads of a live value.
+    match memoize_within(cx, value, min, 0, &mut { MAX_ARRAY_ITEMS }) {
+        Ok(memos) => memos,
+        Err(()) => {
+            // Left as it is, and rendering it reports the error.
+            // SAFETY: frees the pending exception, if any.
+            unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+            None
+        }
+    }
+}
+
+/// [`memoize_items`] with `budget` array items left to read; `Err` when the
+/// arrays are too long or too deep to render.
+fn memoize_within(
+    cx: *mut JsContext,
+    value: JsValue,
+    min: usize,
+    depth: u32,
+    budget: &mut u32,
+) -> Result<Option<JsValue>, ()> {
+    // SAFETY: a type check of a live value.
     if unsafe { !qjs::JS_IsArray(value) } {
-        return None;
+        return Ok(None);
     }
-    let Some(items) = array_items(cx, value) else {
-        // Too long: left as it is, and rendering it reports the error.
-        // SAFETY: frees the pending exception.
-        unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
-        return None;
-    };
-    let functions = items.iter().filter(|&&v| needs_item_memo(cx, v)).count();
-    if items.len() < min || functions == 0 {
-        free_values(cx, items);
-        return None;
+    if depth > MAX_DEPTH {
+        return Err(());
     }
-    let items = items
-        .into_iter()
-        .map(|v| {
-            if needs_item_memo(cx, v) {
-                item_memo(cx, v)
-            } else {
-                v
+    let mut items = array_items_within(cx, value, budget).ok_or(())?;
+    // Beside another item, a function in an array has a sibling even when it
+    // is alone there.
+    let min = if items.len() > 1 { 1 } else { min };
+    let mut changed = false;
+    for i in 0..items.len() {
+        let v = items[i];
+        // SAFETY: a type check of a live value.
+        if unsafe { qjs::JS_IsArray(v) } {
+            match memoize_within(cx, v, min, depth + 1, budget) {
+                Ok(Some(memos)) => {
+                    items[i] = memos;
+                    // SAFETY: the copy holds what it needs of `v`.
+                    unsafe { qjs::JS_FreeValue(cx, v) };
+                    changed = true;
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    free_values(cx, items);
+                    return Err(());
+                }
             }
-        })
-        .collect();
-    Some(new_array(cx, items))
+        } else if items.len() >= min && needs_item_memo(cx, v) {
+            items[i] = item_memo(cx, v);
+            changed = true;
+        }
+    }
+    if !changed {
+        free_values(cx, items);
+        return Ok(None);
+    }
+    Ok(Some(new_array(cx, items)))
 }
 
 /// A memo of `func` (owned), one function of an array of children, made
@@ -3935,11 +4165,12 @@ unsafe extern "C" fn item_run(
     // branch of its own, `{cond ? a : b}{props.children}`): each gets a memo
     // too, as `insert_run` gives them, or the array's effect would call
     // them all, and make their nodes again, when any one of them changes.
+    // Even a lone one: this memo's own siblings are shown by that effect.
     // Not the outputs of an `<Each>`'s rows: the rows own memos of the
     // functions they render (`own_row_output`), which the effect reads.
     if unsafe { qjs::JS_IsArray(r) }
         && each_handle(cx, unsafe { *data }).is_null()
-        && let Some(memos) = memoize_run(cx, r)
+        && let Some(memos) = memoize_items(cx, r, 1)
     {
         // SAFETY: the copy holds what it needs of `r`.
         unsafe { qjs::JS_FreeValue(cx, r) };
@@ -3967,12 +4198,21 @@ unsafe extern "C" fn insert(
 /// `None` (an exception pending) when its length throws or is longer than
 /// [`MAX_ARRAY_ITEMS`].
 fn array_items(cx: *mut JsContext, array: JsValue) -> Option<Vec<JsValue>> {
+    array_items_within(cx, array, &mut { MAX_ARRAY_ITEMS })
+}
+
+/// [`array_items`] with `budget` array items left to read.
+fn array_items_within(
+    cx: *mut JsContext,
+    array: JsValue,
+    budget: &mut u32,
+) -> Option<Vec<JsValue>> {
     // SAFETY: a type check of a live value.
     if unsafe { !qjs::JS_IsArray(array) } {
         return Some(Vec::new());
     }
     // The length is read once: a proxy's could change between reads.
-    let len = take_len(cx, array, &mut { MAX_ARRAY_ITEMS })?;
+    let len = take_len(cx, array, budget)?;
     // SAFETY: reads of a live array.
     Some(
         (0..len)
@@ -4533,9 +4773,9 @@ fn merge_live(cx: *mut JsContext, argc: c_int, argv: *mut JsValue) -> JsValue {
     let make = match state.merge_live.get() {
         Some(made) => made,
         None => {
-            const SOURCE: &str = "(...sources) => {\n\
+            const SOURCE: &str = "(call) => (...sources) => {\n\
                 const own = Object.prototype.propertyIsEnumerable;\n\
-                const read = (source) => { const value = typeof source === \"function\" ? source() : source; return value !== null && typeof value === \"object\" ? value : undefined; };\n\
+                const read = (source) => { const value = typeof source === \"function\" ? call(source) : source; return value !== null && typeof value === \"object\" ? value : undefined; };\n\
                 const find = (key) => { for (let i = sources.length - 1; i >= 0; i--) { const value = read(sources[i]); if (value !== undefined && own.call(value, key)) return value; } };\n\
                 const get = (key) => { const value = find(key); return value === undefined ? undefined : value[key]; };\n\
                 return new Proxy(Object.create(null), {\n\
@@ -4559,6 +4799,18 @@ fn merge_live(cx: *mut JsContext, argc: c_int, argv: *mut JsValue) -> JsValue {
             if unsafe { qjs::JS_IsException(f) } {
                 return f;
             }
+            let mut call = [reactive::new_function(cx, c"", call_source, 1)];
+            // SAFETY: a borrowed argument; both functions are ours.
+            let f = unsafe {
+                let make = qjs::JS_Call(cx, f, UNDEFINED, 1, call.as_mut_ptr());
+                qjs::JS_FreeValue(cx, call[0]);
+                qjs::JS_FreeValue(cx, f);
+                make
+            };
+            // SAFETY: an inline tag check.
+            if unsafe { qjs::JS_IsException(f) } {
+                return f;
+            }
             state.merge_live.set(Some(f));
             f
         }
@@ -4566,6 +4818,21 @@ fn merge_live(cx: *mut JsContext, argc: c_int, argv: *mut JsValue) -> JsValue {
     // SAFETY: borrowed arguments, passed on as they are; the result is
     // owned.
     unsafe { qjs::JS_Call(cx, make, UNDEFINED, argc, argv) }
+}
+
+/// `source()`, the object of props a source of [`merge_live`]'s gives, for
+/// the one that is read.
+unsafe extern "C" fn call_source(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let source = arg(argc, argv, 0);
+    // SAFETY: a borrowed function, called with nothing.
+    reactive::shared_reads_with(cx, || unsafe {
+        qjs::JS_Call(cx, source, UNDEFINED, 0, ptr::null_mut())
+    })
 }
 
 /// The flags of an accessor's descriptor. A Proxy's (its
@@ -8364,6 +8631,91 @@ mod tests {
         assert_eq!(reported(&host), ["1"]);
     }
 
+    /// So do dynamic children in nested arrays (components beside each other
+    /// that return fragments): a change in one fragment makes nothing of
+    /// another again, whether the fragments are among the children as they
+    /// are, given by a function there, or in a fragment of their own.
+    #[test]
+    fn dynamic_children_of_sibling_fragments_run_alone() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ cleanup, mount, signal }} from "nsh";
+            import {{ component, cond, element, insert }} from "nsh:rt";
+            const shown = signal(false);
+            const open = signal(true);
+            const log = [];
+            globalThis.toggle = () => shown.update((v) => !v);
+            globalThis.close = () => open.set(false);
+            globalThis.check = () => report(log.splice(0));
+            const Card = () => [() => cond(() => shown(), () => text("card"))];
+            const Field = (props) => {{
+                log.push(`make ${{props.name}}`);
+                cleanup(() => log.push(`drop ${{props.name}}`));
+                return text(props.name);
+            }};
+            const Ticket = (props) => [
+                () => cond(() => open(), () => component(Field, {{ name: props.name }})),
+            ];
+            const card = () => component(Card, {{}});
+            const ticket = (name) => component(Ticket, {{ name }});
+            mount(() => {{
+                const root = element("view");
+                for (const children of [
+                    [card(), ticket("plain")],
+                    [card(), () => ticket("given")],
+                    [[card(), [ticket("nested")]]],
+                ]) {{
+                    const v = element("view");
+                    insert(v, children);
+                    insert(root, v);
+                }}
+                return root;
+            }});
+            check();
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["make plain","make given","make nested"]"#)
+        );
+        host.eval_script("toggle.js", "toggle(); toggle(); toggle(); check()")
+            .unwrap();
+        assert_eq!(reported(&host).last().map(String::as_str), Some("[]"));
+        // Each still follows what it reads itself.
+        host.eval_script("close.js", "close(); check()").unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["drop plain","drop given","drop nested"]"#)
+        );
+    }
+
+    /// Children too deep or too many to read are an error, not a hang, with
+    /// a function among them as without: an array holding itself twice
+    /// doubles at each level.
+    #[test]
+    fn dynamic_children_in_an_array_holding_itself_are_an_error() {
+        let host = Host::new().unwrap();
+        let error = host
+            .eval_source(
+                r#"
+                import { mount } from "nsh";
+                import { element, insert } from "nsh:rt";
+                mount(() => {
+                    const v = element("view");
+                    const children = [() => null];
+                    children.push(children, children);
+                    insert(v, children);
+                    return v;
+                });
+                "#,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nested too deeply"), "{error}");
+    }
+
     /// `contentStyle` moves a scroll view's children into a view
     /// it styles, whatever order props and children come in.
     #[test]
@@ -9366,6 +9718,277 @@ mod tests {
             _ => None,
         });
         assert_eq!(last, Some(Some("own b".into())));
+    }
+
+    /// The user makes the text of input 2 `text`, its edit `count`.
+    fn edit(host: &Host, text: &str, count: u32) {
+        let text = text.into();
+        host.dispatch_event(
+            2,
+            EventKind::ChangeText,
+            &EventPayload::Text { text, count },
+        );
+    }
+
+    /// The `value`s input 2 was given since the last call.
+    fn values(host: &Host) -> Vec<String> {
+        let mut ops = Vec::new();
+        ops.extend(host.take_ops().ops);
+        ops.into_iter()
+            .filter_map(|op| match op {
+                Op::SetProp {
+                    id: 2,
+                    prop: nsh_core::Prop::Value(text),
+                } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A write that leaves a signal as it was runs no effect, so none sends
+    /// the `value` it gives; the input the user typed into is given it all
+    /// the same, once, for a write after the edit.
+    #[test]
+    fn an_edited_input_is_given_its_value_for_a_write_that_changes_nothing() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { signal } from "nsh";
+            import { bindProp, element, prop } from "nsh:rt";
+            globalThis.code = signal("12");
+            const input = element("input");
+            bindProp(input, "value", () => code());
+            prop(input, "onChange", ({ value }) => { if (value !== "later") code.set("12"); });
+            "#,
+        )
+        .unwrap();
+        assert_eq!(values(&host), ["12"]);
+        let write = || host.eval_script("write.js", "code.set('12')").unwrap();
+        write();
+        assert!(!host.has_pending_ops(), "no one typed");
+        edit(&host, "12a", 1);
+        assert!(host.has_pending_ops());
+        assert_eq!(values(&host), ["12"]);
+        assert!(!host.has_pending_ops());
+        write();
+        assert!(values(&host).is_empty(), "it shows the value already");
+        // Its handler leaves this edit for later: a write then answers it.
+        edit(&host, "later", 2);
+        assert!(!host.has_pending_ops());
+        write();
+        assert_eq!(values(&host), ["12"]);
+        // The write for an edit does not answer the one after it.
+        edit(&host, "12b", 3);
+        edit(&host, "later", 4);
+        assert!(values(&host).is_empty());
+        write();
+        assert_eq!(values(&host), ["12"]);
+    }
+
+    /// An input (node 2) that `props`, an expression, are spread on, which
+    /// read the signals `code` ("12") and `hint`.
+    fn spread_input(props: &str) -> Host {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"
+            import {{ batch, signal, split }} from "nsh";
+            import {{ element, merge, spread }} from "nsh:rt";
+            globalThis.batch = batch;
+            globalThis.code = signal("12");
+            globalThis.hint = signal("Code");
+            const getters = () => ({{
+                get value() {{ return code(); }},
+                get placeholder() {{ return hint(); }},
+            }});
+            const read = () => ({{ value: code(), placeholder: hint() }});
+            spread(element("input"), {props});
+            "#
+        ))
+        .unwrap();
+        assert_eq!(values(&host), ["12"], "{props}");
+        host
+    }
+
+    /// However an input's `value` comes among other props (an object's
+    /// getter, one a function gives, a `merge` or a `split` that reads
+    /// through either), a write of what it reads gives it to the input the
+    /// user typed into again, and a write of what another prop reads does
+    /// not.
+    #[test]
+    fn an_edited_input_is_given_the_value_of_its_spread() {
+        for props in [
+            "getters()",
+            "getters",
+            "merge(getters, { maxLength: 9 })",
+            "split(merge(getters, { maxLength: 9 }), ['maxLength'])[1]",
+            "merge(() => ({ get value() { return code(); } }), { get placeholder() { return hint(); } })",
+        ] {
+            let host = spread_input(props);
+            for (count, (script, given)) in [
+                ("hint.set('a')", None),
+                ("hint.set('a')", None),
+                ("code.set('12')", Some("12")),
+                ("hint.set('b'); code.set('12')", Some("12")),
+                (
+                    "batch(() => { hint.set('c'); code.set('12'); })",
+                    Some("12"),
+                ),
+                (
+                    "batch(() => { code.set('12'); hint.set('d'); })",
+                    Some("12"),
+                ),
+                // Another text goes to it by itself, once.
+                (
+                    "batch(() => { code.set('34'); hint.set('e'); })",
+                    Some("34"),
+                ),
+                ("code.set('12')", Some("12")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                edit(&host, "12a", count as u32);
+                assert!(values(&host).is_empty(), "nothing was written");
+                host.eval_script("write.js", script).unwrap();
+                assert_eq!(values(&host), Vec::from_iter(given), "{props}, {script}");
+                assert!(!host.has_pending_ops(), "{props}, {script}");
+            }
+            // A spread that runs again leaves nothing of the runs before.
+            host.with_raw(|cx| {
+                assert_eq!(super::dom(cx).texts.borrow()[&2].len(), 1, "{props}");
+            });
+        }
+    }
+
+    /// A function that reads all the props it gives when it is called: which
+    /// of them a write is for cannot be told, and what the user typed stays
+    /// until the text is another one.
+    #[test]
+    fn a_function_that_reads_its_props_at_once_does_not_give_an_input_its_value_back() {
+        for props in [
+            "read",
+            "merge(read, { maxLength: 9 })",
+            "split(merge(read, { maxLength: 9 }), ['maxLength'])[1]",
+        ] {
+            let host = spread_input(props);
+            for (count, (script, given)) in [
+                ("hint.set('a')", None),
+                ("hint.set('a')", None),
+                ("code.set('12')", None),
+                ("batch(() => { code.set('12'); hint.set('b'); })", None),
+                ("code.set('34')", Some("34")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                edit(&host, "12a", count as u32);
+                host.eval_script("write.js", script).unwrap();
+                assert_eq!(values(&host), Vec::from_iter(given), "{props}, {script}");
+            }
+        }
+    }
+
+    /// A text field written in Rust.
+    #[derive(Default)]
+    struct Field;
+
+    #[derive(Clone, PartialEq, nsh_core::prelude::Props)]
+    struct FieldProps {
+        #[prop(default)]
+        value: nsh_core::element::Prop<String>,
+        #[prop(default)]
+        length: nsh_core::element::Prop<u32>,
+        #[prop(default)]
+        locked: nsh_core::element::Prop<bool>,
+    }
+
+    #[derive(nsh_core::prelude::Event)]
+    enum FieldEvent {
+        Change,
+    }
+
+    impl nsh_core::prelude::Component for Field {
+        type Props = FieldProps;
+        type Event = FieldEvent;
+
+        fn view(
+            props: FieldProps,
+            cx: nsh_core::prelude::Scope<FieldEvent>,
+        ) -> impl nsh_core::prelude::IntoElement {
+            nsh_core::element::input()
+                .value(props.value)
+                .on_change(move |_: &str| cx.emit(FieldEvent::Change))
+        }
+    }
+
+    /// The user typed into an input in a component: a text or a number the
+    /// app gives the component is given again for a write of what it reads,
+    /// that one alone, though it stayed as it was.
+    #[test]
+    fn a_component_typed_into_is_given_a_text_again_for_a_write_that_changes_nothing() {
+        let mut registry = nsh_core::element::Registry::ui_set("test/field");
+        registry.register::<Field>();
+        let host = Host::with_options(crate::HostOptions {
+            ui_sets: vec![registry],
+            ..crate::HostOptions::default()
+        })
+        .unwrap();
+        host.eval_source(
+            r#"
+            import { mount, signal } from "nsh";
+            import { Field } from "test/field";
+            globalThis.code = signal("12");
+            globalThis.length = signal(4);
+            globalThis.locked = signal(false);
+            mount(() => Field({
+                get value() { return code(); },
+                get length() { return length(); },
+                get locked() { return locked(); },
+                onChange() {},
+            }));
+            "#,
+        )
+        .unwrap();
+        let given = || -> Vec<(NodeId, &'static str)> {
+            let mut ops = Vec::new();
+            ops.extend(host.take_ops().ops);
+            ops.into_iter()
+                .filter_map(|op| match op {
+                    Op::SetProp {
+                        id,
+                        prop: nsh_core::Prop::RustProp(name, _),
+                    } => Some((id, name)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let write = |script| host.eval_script("write.js", script).unwrap();
+        let first = given();
+        let field = first[0].0;
+        let named = |names: &[&'static str]| names.iter().map(|n| (field, *n)).collect::<Vec<_>>();
+        assert_eq!(first, named(&["value", "length", "locked"]));
+        write("code.set('12')");
+        assert!(given().is_empty(), "no one typed");
+
+        let typed = || host.deliver(nsh_core::element::JsEvent::Typed { host: field });
+        typed();
+        assert!(given().is_empty(), "nothing was written since");
+        write("code.set('12')");
+        assert!(host.has_pending_ops());
+        assert_eq!(given(), named(&["value"]));
+        write("code.set('12')");
+        assert!(given().is_empty(), "it was given again already");
+
+        typed();
+        write("locked.set(false)");
+        assert!(given().is_empty(), "no input shows a boolean");
+        write("length.set(4)");
+        assert_eq!(given(), named(&["length"]));
+        // A write that changes it gives it once, as before anyone typed.
+        write("code.set('3')");
+        assert_eq!(given(), named(&["value"]));
+        write("code.set('3')");
+        assert!(given().is_empty());
     }
 
     /// A bound prop reads its name once in a run that sets the value (an

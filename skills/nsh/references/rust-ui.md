@@ -146,7 +146,8 @@ fn shortcuts(find: Signal<bool>) {
 }
 ```
 
-- Controlled input: `.value` and `.on_change` together. Without `.on_change` writing the signal, typing is thrown back.
+- Controlled input: `.value` and `.on_change` together. A write to the signal puts the input back to it, even one that
+  leaves the signal as it was (a rejected letter goes); until something writes it, the input keeps what was typed.
   For a value the app never reads while typing, `.default_value` is simpler and avoids a round trip per key.
 - Do not transform text on a CJK composition. While `on_composition_change` reports composing, do not search or rewrite
   `value`: it breaks pinyin. See `website/docs/forms-and-keyboard.md`, "Controlled and uncontrolled inputs".
