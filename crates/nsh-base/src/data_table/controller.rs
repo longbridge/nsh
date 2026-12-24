@@ -2452,31 +2452,37 @@ impl Dt {
 
     /// The text of the selection, with tabs between columns and line breaks between rows.
     pub(crate) fn selection_text(&self) -> Option<String> {
-        let sel = self.st.borrow().selection;
-        let mut text = String::new();
-        match sel {
+        let st = self.st.borrow();
+        let (rows, columns) = match &st.selection {
             Selection::None => return None,
-            Selection::Cell(row, def) => self.write_cell(row, def, &mut text),
-            Selection::Range(range) => return self.range_text(range),
-            Selection::Row(row) => {
-                let order = self.st.borrow().columns.order().to_vec();
-                for (i, &def) in order.iter().enumerate() {
-                    if i > 0 {
+            Selection::Range(range) => return self.range_text(*range),
+            Selection::Cell(row, def) => (*row..*row + 1, std::slice::from_ref(def)),
+            Selection::Row(row) => (*row..*row + 1, st.columns.order()),
+            Selection::Column(def) => (
+                0..self.row_count().min(COPY_ROWS),
+                std::slice::from_ref(def),
+            ),
+        };
+        let start = self.props.data_start.get_untracked() as usize;
+        let mut text = String::new();
+        self.props.data.with_untracked(|data| {
+            for (i, row) in rows.enumerate() {
+                if i > 0 {
+                    text.push('\n');
+                }
+                let at = row.checked_sub(start).filter(|&at| at < data.len());
+                for (j, &def) in columns.iter().enumerate() {
+                    if j > 0 {
                         text.push('\t');
                     }
-                    self.write_cell(row, def, &mut text);
-                }
-            }
-            Selection::Column(def) => {
-                let rows = self.row_count().min(COPY_ROWS);
-                for row in 0..rows {
-                    if row > 0 {
-                        text.push('\n');
+                    if let Some(at) = at
+                        && let Some(column) = st.defs.get(def)
+                    {
+                        data.cell(at, &column.key, def).write_to(&mut text);
                     }
-                    self.write_cell(row, def, &mut text);
                 }
             }
-        }
+        });
         Some(text)
     }
 
@@ -2589,9 +2595,6 @@ fn settle(
     let to = Points(anchor.scroll as f32);
     (to != scroll).then_some(to)
 }
-
-#[cfg(test)]
-mod copy_bench;
 
 #[cfg(test)]
 mod tests {
