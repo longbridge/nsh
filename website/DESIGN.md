@@ -102,8 +102,8 @@ The values below are the dark theme's.
   `:root` tokens in its theme's palette; the page shows the one of its theme.
 - **Code blocks** are one smooth ground (`--code-surface`, radius of a card), without an edge, a header or a
   rule. The copy button lies over the corner in the block's own colour. Tabs lie on that ground, their
-  words in line with the code, and the shared thumb slides to the chosen one. A demo's bar is the same.
-  What stands in a corner of the block (the thumb, the copy button) shares the corner's center: the block's
+  words in line with the code, and a flat grey fill, as in the sidebar, slides to the chosen one. A demo's bar is the same.
+  What stands in a corner of the block (the fill, the copy button) shares the corner's center: the block's
   radius less the gap. Code that goes on past an edge fades out in its last 3px, and the edge is clear at the end of
   the way. Inline code is a soft chip without an edge.
 - **Tables lie on the page**, without a box or a filled head: quiet 13px labels over a hairline, hairlines

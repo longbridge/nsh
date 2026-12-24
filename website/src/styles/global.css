@@ -1000,7 +1000,7 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
     overflow: hidden;
     border-radius: var(--radius-card);
     background: var(--code-surface) !important;
-    font-size: 0.875rem;
+    font-size: 0.8125rem;
   }
   pre code { display: block; padding: 1rem 1.15rem; overflow-x: auto; background: none; font-size: 1em; line-height: 1.7; tab-size: 2; }
 
@@ -1009,8 +1009,8 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
   .doc-code-copy {
     position: absolute;
     /* In the middle of a block of one line. */
-    top: 0.74rem;
-    right: 0.74rem;
+    top: 0.69rem;
+    right: 0.69rem;
     display: grid;
     place-items: center;
     width: 2rem;
@@ -1038,7 +1038,6 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
     display: flex;
     align-items: center;
     margin-inline-end: 3rem;
-    /* Room under the thumb for its shadow, which the scrolling row would cut. */
     padding: var(--code-gap) 0 0.5rem var(--code-gap);
     overflow-x: auto;
     scrollbar-width: none;
@@ -1421,15 +1420,20 @@ html.light #search-modal::backdrop { background: rgb(20 28 24 / 22%); }
 .demo--source-only .demo__bar { min-height: calc(2rem + 2 * var(--code-gap)); padding: 0 1.15rem; }
 /* The tabs of a code block and a demo: the block's ground is their well, and the shared thumb (ui.css) slides on it.
    Their words stand in line with the code. */
-:root { --code-gap: 5px; }
+:root { --code-gap: 6px; }
 /* What stands in the corner of a block shares the center of its corner: the block's radius less the gap. */
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) { padding: 0; border-radius: 0; background: none; }
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):is(*, #_)::before,
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { border-radius: calc(var(--radius-card) - var(--code-gap)); }
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]) { padding-inline: calc(1.15rem - var(--code-gap) - 1px); font-size: 0.8125rem; }
+/* The chosen one is a flat grey fill, as in the sidebar: nothing is raised off the code's ground. */
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):is(*, #_)::before { border-color: transparent; background: color-mix(in srgb, var(--foreground) 6.5%, transparent); box-shadow: none; }
+@supports not (anchor-scope: --thumb) {
+  :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :is([data-slot="tabs-trigger"], [data-slot="toggle-group-item"]):is([aria-selected="true"], [aria-checked="true"], [aria-pressed="true"]) { border-color: transparent; background: color-mix(in srgb, var(--foreground) 6.5%, transparent); box-shadow: none; }
+}
 /* The keyboard's place shows on the thumb's own edge, without a second frame. */
 :is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]) > :focus-visible { box-shadow: none; }
-:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):has(> :focus-visible)::before { border-color: color-mix(in srgb, var(--foreground) 40%, transparent); }
+:is(.demo__bar, .code-tabs__head) :is([data-slot="tabs-list"], [data-slot="toggle-group"]):is(*, #_):has(> :focus-visible)::before { border-color: color-mix(in srgb, var(--foreground) 40%, transparent); }
 
 /* A demo that only shows its source keeps the copy button in its bar, in place while the code scrolls. */
 .demo { position: relative; }
