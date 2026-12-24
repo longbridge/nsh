@@ -2117,8 +2117,10 @@ impl Surface {
         }
         *self.composition.borrow_mut() = Default::default();
         *self.base.borrow_mut() = next.clone();
+        // Pinned against release only when no hosted item needs it
+        // right now: restored for one, it releases with that item.
         self.composition_restored
-            .set(restore_composition && next.is_some());
+            .set(restore_composition && next.is_some() && !crate::native::has_composed_hosts(self));
         if restore_composition && let Some(next) = &next {
             *self.composition.borrow_mut() = Rc::downgrade(next);
         }

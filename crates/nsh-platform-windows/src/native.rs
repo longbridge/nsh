@@ -4677,6 +4677,23 @@ mod tests {
             "the web portal is arranged in the nested tree"
         );
 
+        // Closing the web view releases the composition on the
+        // remounted panel: it was restored for the web view, not pinned.
+        child_surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 70 }],
+        });
+        for _ in 0..5 {
+            child_surface.paint();
+            if child_surface.composition().is_none() {
+                break;
+            }
+            pump_messages();
+        }
+        assert!(
+            child_surface.composition().is_none(),
+            "released with the web view"
+        );
+
         host_surface.apply(&MountBatch {
             items: vec![MountItem::Delete { id: 61 }],
         });
