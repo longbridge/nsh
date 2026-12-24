@@ -415,6 +415,7 @@ impl Mounter {
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
+        crate::view::begin_bare_leaves();
         self.selection_dirty.set(
             items
                 .iter()
@@ -538,6 +539,7 @@ impl Mounter {
         let rasters = std::mem::take(&mut self.rasters);
         self.show_moved(rasters);
         self.draw_shown();
+        crate::view::dress_shown_leaves();
         crate::view::compact_gone_leaves();
         self.layout_animation = None;
         self.frame_content = None;
