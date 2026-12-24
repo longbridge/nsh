@@ -175,7 +175,7 @@ html.light {
 }
 
 /* Chinese glyphs sit high in a line of the page's font: a little room above puts them in the middle. */
-:lang(zh) [data-slot="button"]:not([data-size^="icon"]) { padding-top: 0.13em; }
+[data-slot="button"]:lang(zh):not([data-size^="icon"]) { padding-top: 0.13em; }
 
 [data-slot="button"][data-variant="default"] {
   @apply finish-primary;

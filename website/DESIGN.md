@@ -118,8 +118,8 @@ The values below are the dark theme's.
   Neither the bar nor a pill casts a shadow.
 - **The home page's pictures of apps** (`features.css`) are each an app of its own, with its own colours, type
   and controls, since an interface made with NSH looks the way its maker wants. They share proportions and
-  finish, not a look, and hold the app's real content; only the chat's answer has a picture, drawn as SVG. Most of what floats
-  is solid (`.f-raised`); glass is on the chat, the album's buttons and the market's tab bar.
+  finish, not a look, and hold the app's real content. No illustrated scenes: the chat's answer has a flat chart of
+  the sunrise. Most of what floats is solid (`.f-raised`); glass is on the chat, the album's buttons and the market's tab bar.
 - Diagrams are never upscaled (at most their 880px viewBox width, centred);
   in docs they scroll inside `.diagram-scroll` rather than shrink below
   640px.
