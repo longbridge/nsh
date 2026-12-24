@@ -844,7 +844,9 @@ fn next_id() -> u64 {
 /// returned runs it there from any thread (posted, also from that thread),
 /// unless it was forgotten ([`Load`]'s drop). Call it on the UI thread
 /// that owns `f`, never from a worker.
-fn on_main<T: Send + 'static>(f: impl FnOnce(T) + 'static) -> (u64, impl FnOnce(T) + Send) {
+pub(crate) fn on_main<T: Send + 'static>(
+    f: impl FnOnce(T) + 'static,
+) -> (u64, impl FnOnce(T) + Send) {
     let id = next_id();
     let ui = UiThread::current();
     let f: Box<dyn FnOnce(T)> = Box::new(f);
@@ -870,7 +872,7 @@ pub(crate) struct Load {
 
 impl Load {
     /// Lets it run to its end, callback included.
-    fn detach(mut self) {
+    pub(crate) fn detach(mut self) {
         if let Some(ticket) = self.ticket.take() {
             ticket.detach();
         }
