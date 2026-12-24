@@ -1588,8 +1588,7 @@ fn context_menu(surface: &Surface, x: f32, y: f32, flags: NSEventModifierFlags) 
             true
         }
         Some(ContextMenuTarget::EditMenu(i)) => {
-            let area = crate::selectable_view::area_of(&views[i]);
-            crate::text::context_menu(surface, area.as_ref());
+            crate::text::context_menu(surface, &views[i]);
             true
         }
         Some(ContextMenuTarget::Dismiss(i)) => {
