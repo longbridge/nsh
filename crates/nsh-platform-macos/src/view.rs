@@ -5402,7 +5402,7 @@ impl NshView {
 
     /// Whether this view (or its nearest non-leaf ancestor) is attached to a
     /// window.
-    fn in_window(&self) -> bool {
+    pub(crate) fn in_window(&self) -> bool {
         let mut at = self.clone();
         while at.is_leaf_layer() {
             let Some(parent) = at.parent_view() else {
