@@ -560,7 +560,7 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `toolbar` are semantic-group containers named by their label (never one element hiding their content), no level; Android a toggle
   is a checkable `ToggleButton`, `current` and mixed go in the state description, `invalid` there too and in
   `setContentInvalid`, roles without a widget class in the
-  role description, no level; Windows a toggle has the Toggle pattern (and "toggle button"), landmarks
+  role description, no level, an input's on its `EditText` with its name in the hint text; Windows a toggle has the Toggle pattern (and "toggle button"), landmarks
   (`UIA_LandmarkTypePropertyId`), `Tree` / `TreeItem` control types, a heading's `HeadingLevel1`…`9`, a tree item's
   `UIA_LevelPropertyId`, `current` and `invalid` in `AriaProperties`, `invalid` also as `IsDataValidForForm` false;
   Linux GTK's roles, `Pressed` on buttons, `Level`, `Invalid` (AT-SPI's invalid entry); GPUI AccessKit's roles,
