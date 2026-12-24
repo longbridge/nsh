@@ -527,8 +527,9 @@ pub(crate) struct Surface {
     /// The window was made composition-shown (`base` at creation, a
     /// transparent top-level window or an NSH host's child): leaving an
     /// embedding puts its own composition back as `base` (installed as
-    /// `composition()` only per [`Surface::had_composition`]). A plain
-    /// Win32 parent's child has none and keeps its HWND swap chain.
+    /// `composition()` only when it had one at embed time or hosted
+    /// items need one now). A plain Win32 parent's child has none and
+    /// keeps its HWND swap chain.
     pub(crate) own_composition: Cell<bool>,
     /// The surface had a composition (`composition()` was `Some`) when
     /// it was embedded: leaving restores one only then (or when hosted
@@ -536,7 +537,7 @@ pub(crate) struct Surface {
     /// embedding draws them again after.
     had_composition: Cell<bool>,
     /// Host surfaces waiting for this surface to let go (see
-    /// `note_host_waiting`): woken by the next transplant away.
+    /// `note_host_waiting`): woken by the next transplant of it.
     waiting_hosts: RefCell<Vec<Weak<Surface>>>,
     /// `composition` was installed by a transplant restore (the surface
     /// had one before embedding, or hosted items need one at leave)
@@ -2090,13 +2091,13 @@ impl Surface {
         embedded: Option<(Weak<Surface>, NodeId)>,
         restore_composition: bool,
     ) -> bool {
-        if self.painting.get() || self.swap.try_borrow_mut().is_err() {
-            return false;
-        }
         debug_assert!(
             !restore_composition || next.is_some(),
             "a restored composition needs the base it installs"
         );
+        if self.painting.get() || self.swap.try_borrow_mut().is_err() {
+            return false;
+        }
         self.release_surface();
         if let Some(old) = self.base.borrow_mut().take() {
             old.detach();

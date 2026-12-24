@@ -690,7 +690,10 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         _ => Host::Component(ComponentItem::new(surface, id, view)),
     };
     fill(view, &host.item());
-    surface.native.hosts.borrow_mut().insert(id, host);
+    // Dropped outside the borrow: the replaced host's close reaches the
+    // hosts map (`note_host_closed`).
+    let replaced = surface.native.hosts.borrow_mut().insert(id, host);
+    drop(replaced);
 }
 
 /// A view was deleted: its control stops (a removal animation may keep
@@ -1379,11 +1382,11 @@ impl ComponentItem {
             // plain window placement for this owner.
             if self.embed_retries.get() < EMBED_RETRIES {
                 self.embed_retries.set(self.embed_retries.get() + 1);
-                view.changed();
-            } else {
                 if !self.closed.get() {
-                    self.mark_fallback_owner(owner);
+                    view.changed();
                 }
+            } else if !self.closed.get() {
+                self.mark_fallback_owner(owner);
                 view.changed();
             }
             return false;
@@ -1575,7 +1578,9 @@ impl Hosted for ComponentItem {
     }
 
     fn composed_in(&self, owner: HWND) -> bool {
-        self.composes.get() && (owner.is_invalid() || !self.is_fallback(owner))
+        self.composes.get()
+            && !self.closed.get()
+            && (owner.is_invalid() || !self.is_fallback(owner))
     }
 
     fn visual(&self) -> Option<IDCompositionVisual2> {
@@ -4142,7 +4147,8 @@ mod tests {
 
     /// A second host's view of the same child waits while the first holds
     /// it; when the first lets go, the letting-go transplant wakes the
-    /// waiting host and its next frame nests the child there.
+    /// waiting host (damage posted) and its bind then nests the child
+    /// there.
     #[test]
     fn a_waiting_view_nests_when_the_holder_lets_go() {
         use nsh_core::{MountBatch, MountItem, ViewKind};
@@ -4224,8 +4230,9 @@ mod tests {
             surface_b.has_damage(),
             "the letting-go transplant woke the waiting host"
         );
-        // The woken frame binds it here (driven at the seam, as in the
-        // move test: a hidden test window's frame may be retrying).
+        // Its bind nests it (driven at the seam, as in the move test:
+        // after the failed bind created and dropped a composition, the
+        // hidden window's frame target can sit in retry).
         let at = crate::compose::Placement {
             matrix: windows_numerics::Matrix3x2::translation(20.0, 20.0),
             size: (120, 80),
@@ -4262,6 +4269,68 @@ mod tests {
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_b);
             let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host_a.hwnd());
         }
+    }
+
+    /// Same batch, create-first: a new view takes the same child in the
+    /// batch that deletes the old view. The old view's detach lets the
+    /// child go, and the new view's next frame nests it (not stranded as
+    /// a plain child window until remounted).
+    #[test]
+    fn a_same_batch_takeover_nests_the_new_view() {
+        use nsh_core::{MountBatch, MountItem, ViewKind};
+
+        let Some((host, child_surface, _item, _hwnd)) = embedded_setup("test/embedded-same-batch")
+        else {
+            return;
+        };
+        let host_surface = host.surface();
+        host_surface.paint();
+        assert!(child_surface.is_embedded(), "nested under view 60");
+
+        host_surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 61,
+                    kind: ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: 61,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 61,
+                    frame: crate::geom::rect(20.0, 20.0, 120.0, 80.0),
+                },
+                MountItem::Component {
+                    id: 61,
+                    name: "test/embedded-same-batch".into(),
+                },
+                MountItem::Delete { id: 60 },
+            ],
+        });
+        assert!(!child_surface.is_embedded(), "the old view let go");
+        let item_b = component_item(host_surface, 61).unwrap();
+        for _ in 0..5 {
+            host_surface.paint();
+            if item_b.portal.borrow().is_some() {
+                break;
+            }
+        }
+        assert!(item_b.portal.borrow().is_some(), "the new view bound");
+        assert!(
+            child_surface.embedded_in().is_some_and(
+                |(h, id)| id == 61 && h.upgrade().is_some_and(|s| Rc::ptr_eq(&s, host_surface))
+            ),
+            "nested under the new view"
+        );
+
+        host_surface.apply(&MountBatch {
+            items: vec![MountItem::Delete { id: 61 }],
+        });
+        host.stop();
+        // SAFETY: destroying this test's own host window also destroys its child.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(host.hwnd()) };
     }
 
     /// A plain Win32 parent's child is not composition-shown at creation:

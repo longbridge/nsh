@@ -1168,6 +1168,7 @@ mod tests {
         assert!(nested.nested());
         assert!(!c.nested());
         nested.detach();
+        app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
@@ -1202,6 +1203,7 @@ mod tests {
             assert!(layers[0].target.is_some());
             assert!(layers[0].swap.is_some());
         }
+        app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
