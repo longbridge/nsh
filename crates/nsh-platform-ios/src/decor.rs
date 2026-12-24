@@ -25,9 +25,9 @@ use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGImage, CGMutablePath};
 use objc2_foundation::{NSArray, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAShapeLayer, CATransaction,
-    CATransform3D, kCACornerCurveCircular, kCACornerCurveContinuous, kCAFillRuleEvenOdd,
-    kCAFilterLinear, kCAFilterNearest, kCAGravityResize, kCALineCapRound,
+    CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation,
+    CATransaction, CATransform3D, kCACornerCurveCircular, kCACornerCurveContinuous,
+    kCAFillRuleEvenOdd, kCAFilterLinear, kCAFilterNearest, kCAGravityResize, kCALineCapRound,
 };
 use objc2_ui_kit::{UIBezierPath, UIColor, UIImage, UIView, UIViewAutoresizing};
 
@@ -532,6 +532,17 @@ impl Decor {
             // UIKit's frame animations add an offset to the model value;
             // these run from one value to the other.
             a.setAdditive(false);
+            // The view keeps its speed as UIKit's spring interrupts another,
+            // which still adds to it; these replace theirs, so they take the
+            // speed over. Not one with a begin time: they stood still through
+            // its delay, or it joins the keyboard's motion under way
+            // (`KeyboardMotion::aligned`), where a speed would count from
+            // back when that began.
+            if let Some(spring) = a.downcast_ref::<CASpringAnimation>()
+                && spring.beginTime() == 0.0
+            {
+                spring.setInitialVelocity(crate::spring::carried(&l, key, &from, &to));
+            }
             a.setRemovedOnCompletion(true);
             l.addAnimation_forKey(&a, Some(key));
         }
@@ -1506,7 +1517,7 @@ mod tests {
     use nsh_core::{BoxShadow, Effects, Style, StyleValue};
     use nsh_platform_apple::canvas_image::bitmap_context;
     use objc2_core_graphics::{CGBitmapContextGetData, CGPath};
-    use objc2_quartz_core::CASpringAnimation;
+    use objc2_quartz_core::CACurrentMediaTime;
 
     use super::*;
 
@@ -1875,6 +1886,38 @@ mod tests {
             };
             assert_eq!(size_of(&from, key), old, "{key} starts at the old size");
             assert_eq!(size_of(&to, key), new, "{key} ends at the new size");
+            assert_eq!(a.initialVelocity(), 0.0, "{key} starts from rest");
+            // As if it had been under way for a while, on a spring so soft
+            // that a busy machine still finds it moving.
+            // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
+            let a: Retained<CASpringAnimation> = unsafe { msg_send![&*a, copy] };
+            a.setStiffness(5.0);
+            a.setDamping(4.4);
+            a.setDuration(5.0);
+            a.setBeginTime(CACurrentMediaTime() - 0.4);
+            layer.addAnimation_forKey(&a, Some(key));
+        }
+
+        // Sent back midway, the view goes on at its speed (UIKit's springs
+        // add up), and what is drawn at its size with it.
+        view.setBounds(CGRect::new(CGPoint::ZERO, old));
+        view.layer()
+            .addAnimation_forKey(&spring, Some(ns_string!("bounds.size-2")));
+        decor.apply_along(&view, Kind::View, &style, Color::TRANSPARENT, mtm);
+        for (layer, key) in [
+            (&*shadow, ns_string!("shadowPath")),
+            (&*shadow, ns_string!("bounds")),
+            (&*mask, ns_string!("path")),
+        ] {
+            // SAFETY: a plain getter.
+            let a = unsafe { layer.animationForKey(key) }
+                .and_then(|a| a.downcast::<CASpringAnimation>().ok())
+                .unwrap_or_else(|| panic!("{key} moves back on the view's spring"));
+            let v = a.initialVelocity();
+            assert!(
+                (-10.0..-0.05).contains(&v),
+                "{key} goes on where it went: {v}"
+            );
         }
     }
 

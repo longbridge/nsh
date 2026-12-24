@@ -179,8 +179,11 @@
   layout animations, style transitions, a text's color and a view removed while it appears. Each number goes on from
   the last frame at the speed it had there (`Mix` interpolates the numbers of a change in a fixed order, and notes
   their speeds when it is replaced), so a target set again changes nothing and one set back turns smoothly. A curve,
-  or a spring with a delay, starts from rest. The other platforms' springs start from rest each time (iOS's style
-  transitions but for a text's color, Android, the web). `transition/motion_tests.rs` films such motions and checks them frame by frame.
+  or a spring with a delay, starts from rest. On iOS, UIKit's layout springs add up, so an interrupted one keeps its
+  speed by itself; the springs NSH gives a layer (style transitions, and what is drawn at a view's size in
+  `Decor::apply_along`) replace each other, and take the speed over in `spring.rs` as `initialVelocity`. That is one
+  number per property: one sent off in another direction keeps the part of its speed that points there. Android's
+  and the web's springs start from rest each time. `transition/motion_tests.rs` films such motions and checks them frame by frame.
 - **Mobile backends**: style transitions are the platform's (Core Animation on iOS, `ValueAnimator`s in
   `Mounter.java` on Android), and a view's first style does not transition (the desktops' `transition::restyle` skips it,
   iOS waits for a view it has styled before, Android for one with a style to transition from). A text's color follows the same rules as on the desktops and is drawn the same way,
