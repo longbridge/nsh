@@ -837,6 +837,10 @@ Things that were found the hard way. Read the section of the area you change bef
   transform would never move back) and sets the latest values once it is, on the next animation tick or before
   the next frame draws (a scroll, a pop). The graph still steps, so ends and promises keep their time; the same
   screen draws no frame.
+- **Android, a disabled view and the focus**: an `EditText` knows nothing of NSH's `disabled`, and a view that is made
+  not focusable lets go only of its own focus. A field disabled while the user typed in it, or inside a view that was,
+  kept the focus and the text went on (#7828). `Mounter.releaseDisabledFocus` takes the focus from what a batch
+  disabled, as the batch ends: a field the batch focuses instead has it by then, and the keyboard stays up for it.
 - **Android, focusing a view that is not shown**: `requestFocus` fails on a view that is not shown, and a page's
   `focus()` (from a timer of the render, say) can arrive in the batch that pushes it, the engine merging a wake-up's
   commits into one batch, whose commands run before `finishNavigation` places the page (a transition shader also
