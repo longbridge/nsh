@@ -772,6 +772,24 @@ pub(crate) fn style_changed(surface: &Surface, view: &NshView) {
     let _ = (surface, view);
 }
 
+/// Whether any hosted item of `surface` needs its composition (a web
+/// view or a composed component): leaving an embedding restores a
+/// composition only then, or when the surface had one before.
+pub(crate) fn has_composed_hosts(surface: &Surface) -> bool {
+    surface.native.hosts.borrow().values().any(|host| {
+        if !host.item().composed() {
+            return false;
+        }
+        let view = match host {
+            #[cfg(feature = "webview")]
+            Host::Web(w) => w.view(surface),
+            Host::Component(c) => c.view.upgrade().or_else(|| surface.view(c.id)),
+            _ => None,
+        };
+        view.is_some_and(|view| crate::app_window::window_of(surface, &view) == nsh_core::ROOT_ID)
+    })
+}
+
 /// `surface`'s composition became `composition` (its tree was nested
 /// under a host window's portal, or put back on its own window,
 /// [`Surface::embed_under`](crate::Surface::embed_under)): its web
@@ -811,7 +829,7 @@ pub(crate) fn composition_rebound(surface: &Rc<Surface>, composition: &Rc<Compos
         let bound_here = match item.composed.borrow().as_ref() {
             Some((owner, _, _)) => *owner == surface.hwnd(),
             None => {
-                item.fallback_owners.borrow().contains(&surface.hwnd())
+                item.is_fallback(surface.hwnd())
                     || item
                         .view
                         .upgrade()
@@ -942,9 +960,15 @@ pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) 
                 .is_some_and(|e| Rc::ptr_eq(e, &child));
             if tracked {
                 // Same window brought again: its binding stands.
-            } else if child.is_embedded() {
-                log::warn!("native: an embedded AppView's window is already shown in another view");
             } else {
+                if child.is_embedded() {
+                    // Shown under another view right now: tracked here
+                    // so nesting takes over when that view lets go
+                    // (bind retries, then falls back for this owner).
+                    log::warn!(
+                        "native: an embedded AppView's window is already shown in another view"
+                    );
+                }
                 *item.embedded.borrow_mut() = Some(child);
             }
         }
@@ -1310,21 +1334,27 @@ impl ComponentItem {
             }
         };
         let embedded_child = self.embedded.borrow().clone();
-        let visual = if let Some(child) = &embedded_child {
-            Some(
-                self.bind_embedded(child, surface, &composition)
-                    .map(|portal| {
-                        let visual = portal.visual().clone();
-                        *self.portal.borrow_mut() = Some(portal);
-                        visual
-                    }),
-            )
+        let visual: Option<IDCompositionVisual2> = if let Some(child) = &embedded_child {
+            match self.bind_embedded(child, surface, &composition) {
+                Ok(portal) => {
+                    let visual = portal.visual().clone();
+                    *self.portal.borrow_mut() = Some(portal);
+                    Some(visual)
+                }
+                // Another view holds the child: not this owner's failure
+                // to retry boundedly or fall back from — it nests here
+                // whenever that view lets go, staying hidden until then.
+                Err(err) if err.code() == windows::Win32::Foundation::E_INVALIDARG => {
+                    return false;
+                }
+                Err(_) => None,
+            }
         } else {
-            self.with_component(|component| component.visual(composition.device()))
-        };
-        let Some(visual) = visual else {
-            // Component not made yet: the next frame binds again.
-            return false;
+            match self.with_component(|component| component.visual(composition.device())) {
+                Some(visual) => visual,
+                // Component not made yet: the next frame binds again.
+                None => return false,
+            }
         };
         if embedded_child.is_some() && visual.is_none() {
             // Nesting failed transiently (logged in `bind_embedded`):
@@ -1380,27 +1410,29 @@ impl ComponentItem {
     }
 
     /// Nests `child`'s tree under a new portal on `composition`
-    /// ([`Surface::embed_under`](crate::Surface::embed_under)). `None`:
-    /// logged, and the caller retries at the next frame with the child's
-    /// tree untouched.
+    /// ([`Surface::embed_under`](crate::Surface::embed_under)). The
+    /// child's tree is untouched on failure.
     fn bind_embedded(
         &self,
         child: &Rc<Surface>,
         surface: &Rc<Surface>,
         composition: &Rc<Composition>,
-    ) -> Option<Rc<crate::compose::Portal>> {
-        let portal = match crate::compose::Portal::new(composition.clone()) {
-            Ok(portal) => Rc::new(portal),
-            Err(err) => {
+    ) -> Result<Rc<crate::compose::Portal>, windows::core::Error> {
+        let portal = Rc::new(
+            crate::compose::Portal::new(composition.clone()).map_err(|err| {
                 log::warn!("native: no portal for an embedded AppView: {err}");
-                return None;
-            }
-        };
-        if let Err(err) = child.embed_under(surface, self.id, composition, &portal) {
-            log::warn!("native: an embedded AppView cannot nest in this window: {err}");
-            return None;
-        }
-        Some(portal)
+                err
+            })?,
+        );
+        child
+            .embed_under(surface, self.id, composition, &portal)
+            .map_err(|err| {
+                if err.code() != windows::Win32::Foundation::E_INVALIDARG {
+                    log::warn!("native: an embedded AppView cannot nest in this window: {err}");
+                }
+                err
+            })?;
+        Ok(portal)
     }
 
     fn notify_placement(&self) {
@@ -1411,6 +1443,11 @@ impl ComponentItem {
         if self.placement.last.take().is_some() {
             self.notify_placement();
         }
+    }
+
+    /// Whether composition fell back to drawing for `owner`.
+    fn is_fallback(&self, owner: HWND) -> bool {
+        self.fallback_owners.borrow().contains(&owner)
     }
 
     fn mark_fallback_owner(&self, owner: HWND) {
@@ -1516,8 +1553,7 @@ impl Hosted for ComponentItem {
     }
 
     fn composed_in(&self, owner: HWND) -> bool {
-        self.composes.get()
-            && (owner.is_invalid() || !self.fallback_owners.borrow().contains(&owner))
+        self.composes.get() && (owner.is_invalid() || !self.is_fallback(owner))
     }
 
     fn visual(&self) -> Option<IDCompositionVisual2> {
@@ -1564,7 +1600,7 @@ impl Hosted for ComponentItem {
             if let Some(child) = child {
                 let pixels = (at.size.0.max(1) as u32, at.size.1.max(1) as u32);
                 if child.pixel_size() != pixels {
-                    child.resized(pixels, child.scale());
+                    child.resized(pixels, surface.scale());
                 }
             }
         }
@@ -1637,12 +1673,13 @@ impl Hosted for ComponentItem {
         // on its own window here: its picture comes through the portal
         // once bound, and a frame of its own target would cover the
         // host until then. Checked before adopting, so a window nested
-        // under another view is never stolen by this placement.
-        let pending_embed = self
-            .embedded
-            .borrow()
-            .as_ref()
-            .is_some_and(|child| !self.nested_here(child, &surface));
+        // under another view is never stolen by this placement. An
+        // owner that fell back after bounded retries instead places the
+        // window plainly (its child is nested nowhere then).
+        let pending_embed =
+            self.embedded.borrow().as_ref().is_some_and(|child| {
+                !self.nested_here(child, &surface) && !self.is_fallback(owner)
+            });
         if pending_embed {
             if self.placement.apply(&surface, owner, None, hwnd, None) {
                 self.notify_placement();
@@ -3931,8 +3968,12 @@ mod tests {
         // The child window passes the pointer to the host where the
         // sibling covers the panel, and keeps it where the panel alone is.
         host_surface.paint();
+        let scale = host_surface.scale();
         let hit_test = |x: i32, y: i32| {
-            let mut at = POINT { x, y };
+            let mut at = POINT {
+                x: (x as f32 * scale).round() as i32,
+                y: (y as f32 * scale).round() as i32,
+            };
             // SAFETY: plain call on this test's own host window.
             unsafe {
                 let _ = ClientToScreen(host.hwnd(), &mut at);
@@ -3960,6 +4001,10 @@ mod tests {
                 .borrow()
                 .as_ref()
                 .is_none_or(|c| !c.nested())
+        );
+        assert!(
+            child_surface.composition().is_none(),
+            "no composition is restored after leaving (none was had)"
         );
         host.stop();
         // SAFETY: destroying this test's own host window also destroys its child.
@@ -4086,7 +4131,7 @@ mod tests {
         .unwrap();
         assert!(child.surface().base.borrow().is_none());
         assert!(!child.surface().own_composition.get());
-        assert!(crate::window::embedded_surface(child.hwnd()).is_some());
+        assert!(crate::window::embedded_surface(child.hwnd()).is_none());
         child.surface().paint();
         assert!(
             child

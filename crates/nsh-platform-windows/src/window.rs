@@ -1327,13 +1327,17 @@ fn data(hwnd: HWND) -> Option<Rc<WindowData>> {
 }
 
 /// The surface of an embedded `AppView` behind `hwnd`: a child window
-/// of this thread's own class, showing no window of the app's own.
-/// `None` for any other window (a top-level one, a window of the app's
-/// own, another app's) and off the window's creating UI thread, where
-/// [`data`] cannot answer.
+/// of this thread's own class, showing no window of the app's own, and
+/// made composition-shown ([`Surface::own_composition`]) — a plain
+/// Win32 parent's `AppView` keeps its HWND swap chain and stays a plain
+/// child window. `None` for any other window (a top-level one, a window
+/// of the app's own, another app's) and off the window's creating UI
+/// thread, where [`data`] cannot answer.
 pub(crate) fn embedded_surface(hwnd: HWND) -> Option<Rc<Surface>> {
     let data = data(hwnd)?;
-    (!data.top_level && data.window.is_none()).then(|| data.surface.upgrade())?
+    (!data.top_level && data.window.is_none())
+        .then(|| data.surface.upgrade())?
+        .filter(|surface| surface.own_composition.get())
 }
 
 fn lo(l: isize) -> i32 {

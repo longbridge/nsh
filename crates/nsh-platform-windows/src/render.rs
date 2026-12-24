@@ -466,7 +466,7 @@ impl<'a> DrawCx<'a> {
         size: (f32, f32),
         radii: CornerRadii,
     ) -> bool {
-        let Some(at) = self.placement(m, size, radii) else {
+        let Some(at) = self.placement(m, size, radii, item.keeps_child_window()) else {
             return false;
         };
         let clips = if item.wants_clips() {
@@ -487,9 +487,29 @@ impl<'a> DrawCx<'a> {
 
     /// Where something of `size` points with `radii`, at `m`, goes in the
     /// window (pixels), or `None` when it is empty or clipped away.
-    fn placement(&self, m: Mat4, size: (f32, f32), radii: CornerRadii) -> Option<Placement> {
+    /// `keeps_child_window`: the item's surface lays out at the scaled
+    /// size, so its visual only translates (below).
+    fn placement(
+        &self,
+        m: Mat4,
+        size: (f32, f32),
+        radii: CornerRadii,
+        keeps_child_window: bool,
+    ) -> Option<Placement> {
         let s = self.scale;
         let t = m.to_3x2();
+        // An embedded surface lays out at the scaled size, so the
+        // transform's scale is in its texture, not in the visual: only
+        // the translation remains. Positive axis-aligned affine only —
+        // flips and 3D diagonals take the generic path below, where the
+        // matrix carries them as it does a web view's page.
+        let scaled = keeps_child_window
+            && m.is_affine()
+            && t.M12 == 0.0
+            && t.M21 == 0.0
+            && t.M11 > 0.0
+            && t.M22 > 0.0;
+        let (fx, fy) = if scaled { (t.M11, t.M22) } else { (1.0, 1.0) };
         // The page's pixels are the view's points times the scale: the
         // linear part stays, the translation is in pixels.
         let mut matrix = Matrix3x2 {
@@ -497,10 +517,15 @@ impl<'a> DrawCx<'a> {
             M32: t.M32 * s,
             ..t
         };
-        if t.M11 == 1.0 && t.M22 == 1.0 && t.M12 == 0.0 && t.M21 == 0.0 {
-            // Only moved: on whole pixels, so that the page stays sharp.
+        if scaled || (t.M11 == 1.0 && t.M22 == 1.0 && t.M12 == 0.0 && t.M21 == 0.0) {
+            // Only moved (or scaled into the layout): on whole pixels,
+            // so that the page stays sharp.
             matrix.M31 = matrix.M31.round();
             matrix.M32 = matrix.M32.round();
+        }
+        if scaled {
+            matrix.M11 = 1.0;
+            matrix.M22 = 1.0;
         }
         let c = self.clip_bounds();
         let clip = D2D_RECT_F {
@@ -509,7 +534,12 @@ impl<'a> DrawCx<'a> {
             right: (c.right * s).min(1.0e7),
             bottom: (c.bottom * s).min(1.0e7),
         };
-        let size_px = ((size.0 * s).round() as i32, (size.1 * s).round() as i32);
+        let size_px = (
+            (size.0 * fx * s).round() as i32,
+            (size.1 * fy * s).round() as i32,
+        );
+        // Radii scale with x (a portal's corners are circular).
+        let radii_px = radii.to_array().map(|r| r.0 * fx * s);
         let bounds = crate::compose::map_bounds(
             &matrix,
             &rect_f(0.0, 0.0, size_px.0 as f32, size_px.1 as f32),
@@ -524,7 +554,7 @@ impl<'a> DrawCx<'a> {
             matrix,
             size: size_px,
             clip,
-            radii: radii.to_array().map(|r| r.0 * s),
+            radii: radii_px,
             continuous: radii.continuous,
             alpha: self.alpha,
         })
@@ -1853,20 +1883,18 @@ pub(crate) fn draw_content(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, pai
     draw_content_inner(cx, view, world, paint_own, false);
 }
 
-/// The window rectangle of a composed item that keeps a child window
-/// (`m` its world transform, `size` its size in points, `scale` pixels
-/// per point): at the transform's origin, the item's own pixel size. The
-/// child's surface lays out at this size and the placement matrix then
-/// transforms its picture like a web view's page, so a scaled or rotated
-/// view transform is applied once, by the matrix alone.
-fn windowed_rect(m: Mat4, size: (f32, f32), scale: f32) -> RECT {
-    let left = (m.m[3][0] * scale).round() as i32;
-    let top = (m.m[3][1] * scale).round() as i32;
+/// The window rectangle of a composed item that keeps a child window:
+/// its placement's translation and pixel size. The child's surface lays
+/// out at this size; for an axis-aligned transform its visual only
+/// translates, so the transform is applied once, by the layout.
+fn windowed_rect(at: &Placement) -> RECT {
+    let left = at.matrix.M31.round() as i32;
+    let top = at.matrix.M32.round() as i32;
     RECT {
         left,
         top,
-        right: left + (size.0 * scale).round() as i32,
-        bottom: top + (size.1 * scale).round() as i32,
+        right: left + at.size.0,
+        bottom: top + at.size.1,
     }
 }
 
@@ -1889,7 +1917,7 @@ pub(super) fn draw_content_inner(
     if paint_own {
         if state.style.windows_backdrop.is_some() && cx.backdrops.is_some() {
             let size = (state.frame.size.width.0, state.frame.size.height.0);
-            if let Some(at) = cx.placement(world, size, state.radii())
+            if let Some(at) = cx.placement(world, size, state.radii(), false)
                 && let Some(backdrops) = &mut cx.backdrops
             {
                 backdrops.push(at);
@@ -1976,7 +2004,8 @@ pub(super) fn draw_content_inner(
             // (an embedded `AppView`, [`crate::native`]) still follows
             // its view with that window, as a windowed item does below.
             if recorded && native.item.keeps_child_window() {
-                let rect = windowed_rect(m, size, cx.scale);
+                let at = cx.composed.last().expect("compose recorded").at;
+                let rect = windowed_rect(&at);
                 cx.drawn.push((native.item.clone(), rect));
             }
             continue;
@@ -9125,5 +9154,67 @@ mod tests {
         );
         assert_eq!(clip.radii, [12.0; 4]);
         assert_eq!(at.radii, [0.0; 4]);
+    }
+
+    /// An embedded item under a scaled ancestor lays out at the scaled
+    /// size: its placement only translates, and its child window rect
+    /// is that scaled size at that translation.
+    #[test]
+    fn an_embedded_item_is_scaled_by_its_layout_not_its_visual() {
+        struct Item;
+        impl Hosted for Item {
+            fn draw(&self, _cx: &mut DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn keeps_child_window(&self) -> bool {
+                true
+            }
+        }
+
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        surface.resized((400, 400), 1.0);
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        let container = view(
+            Some(&surface.root),
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 200.0, 200.0),
+        );
+        {
+            let mut transform = nsh_core::Transform::IDENTITY;
+            transform.push(nsh_core::TransformKind::Scale, 2.0);
+            container.state_mut().style.transform = transform;
+        }
+        let host = view(
+            Some(&container),
+            3,
+            ViewKind::Native,
+            rect(20.0, 20.0, 100.0, 60.0),
+        );
+        let item: Rc<dyn Hosted> = Rc::new(Item);
+        host.state_mut().natives.push(crate::view::Native {
+            item,
+            rect: rect(0.0, 0.0, 100.0, 60.0),
+        });
+
+        let back = target(&gfx, (400, 400));
+        let drawn = draw_into(&surface, &gfx, &back, 1.0, false, None, None, None).unwrap();
+        assert_eq!(drawn.composed.len(), 1);
+        let at = &drawn.composed[0].at;
+        assert_eq!(
+            (at.matrix.M11, at.matrix.M12, at.matrix.M21, at.matrix.M22),
+            (1.0, 0.0, 0.0, 1.0)
+        );
+        assert_eq!(at.size, (200, 120));
+        assert_eq!(drawn.items.len(), 1);
+        let rect = drawn.items[0].1;
+        assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (200, 120));
+        // Scaled 2x about the container's centre (100, 100): the host's
+        // (20, 20) corner lands at 100 + (20 - 100) * 2 = -60.
+        assert_eq!((rect.left, rect.top), (-60, -60));
     }
 }

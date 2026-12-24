@@ -526,6 +526,11 @@ pub(crate) struct Surface {
     /// embedding restores its own composition. A plain Win32 parent's
     /// child has none and goes back to its HWND swap chain.
     pub(crate) own_composition: Cell<bool>,
+    /// The surface had a composition (`composition()` was `Some`) when
+    /// it was embedded: leaving restores one only then (or when hosted
+    /// items need one), so a surface that drew partial frames before
+    /// embedding draws them again after.
+    had_composition: Cell<bool>,
     /// Surfaces nested in this surface's composition
     /// ([`Surface::embed_under`]), kept by `transplant` as they nest
     /// and leave.
@@ -656,6 +661,7 @@ impl Surface {
             base: RefCell::default(),
             embedded_in: RefCell::default(),
             own_composition: Cell::new(false),
+            had_composition: Cell::new(false),
             nested: RefCell::default(),
             composed: RefCell::default(),
             on_resized: RefCell::default(),
@@ -1860,7 +1866,8 @@ impl Surface {
     /// Whether `screen` (screen coordinates) is covered for this
     /// surface's view in its host surface: the host draws something
     /// else there, so this surface's window lets the pointer pass
-    /// (`WM_NCHITTEST`'s `HTTRANSPARENT`).
+    /// (`WM_NCHITTEST`'s `HTTRANSPARENT`). `false` also when the host
+    /// or its view cannot be found: the pointer then stays here.
     pub(crate) fn embedded_covered(&self, screen: POINT) -> bool {
         let Some((host, id)) = self
             .embedded_in()
@@ -1939,13 +1946,16 @@ impl Surface {
             return Err(busy_error());
         }
         let nested = crate::compose::Composition::new_nested(host, portal.target())?;
+        let had = self.composition().is_some();
         if !self.transplant(
             Some(nested.clone()),
             Some((Rc::downgrade(host_surface), view)),
+            had.then(|| nested.clone()),
         ) {
             nested.detach();
             return Err(busy_error());
         }
+        self.had_composition.set(had);
         crate::native::composition_rebound(self, &nested);
         self.paint();
         Ok(())
@@ -1961,6 +1971,7 @@ impl Surface {
     pub(crate) fn leave_embedded(self: &Rc<Self>) -> bool {
         if !self.is_embedded() {
             *self.embedded_in.borrow_mut() = None;
+            self.had_composition.set(false);
             return true;
         }
         // Made composition-shown: its own composition becomes the base
@@ -1974,14 +1985,18 @@ impl Surface {
                 return false;
             }
         };
+        // Only a surface that had a composition before embedding (or
+        // has root-window hosted items needing one now) gets one back:
+        // setting it unconditionally would force whole frames on a
+        // surface that drew partial ones.
+        let install = self.had_composition.get() || crate::native::has_composed_hosts(self);
         let next = self.own_composition.get().then(|| own.clone());
-        if !self.transplant(next.clone(), None) {
+        let weak_install = install.then(|| own.clone());
+        if !self.transplant(next, None, weak_install) {
             log::warn!("surface: cannot leave the host composition while painting");
             return false;
         }
-        if next.is_none() {
-            *self.composition.borrow_mut() = Rc::downgrade(&own);
-        }
+        self.had_composition.set(false);
         crate::native::composition_rebound(self, &own);
         self.paint();
         true
@@ -1998,16 +2013,23 @@ impl Surface {
     pub(crate) fn detach_embedded(self: &Rc<Self>) {
         if !self.is_embedded() {
             *self.embedded_in.borrow_mut() = None;
+            self.had_composition.set(false);
             return;
         }
-        if !self.transplant(None, None) {
+        if !self.transplant(None, None, None) {
             log::warn!("surface: cannot detach from the host composition while painting");
+        } else {
+            self.had_composition.set(false);
         }
     }
 
     /// Swaps the composition this surface's tree hangs on (`next` is the
-    /// nested composition while embedded, this window's own otherwise),
-    /// releasing its swap chains and detaching the old tree first.
+    /// base: the nested composition while embedded, this window's own
+    /// or `None` otherwise), releasing its swap chains and detaching
+    /// the old tree first. `weak` is installed as the surface's
+    /// composition (`composition()`), which every frame with one draws
+    /// whole: callers pass it only when the surface had a composition
+    /// before embedding or has hosted items needing one now.
     /// `false` while a frame owns the surface or its swap chain is
     /// borrowed: nothing is detached or released, and the caller keeps
     /// the current tree (logged there).
@@ -2015,6 +2037,7 @@ impl Surface {
         self: &Rc<Self>,
         next: Option<Rc<crate::compose::Composition>>,
         embedded: Option<(Weak<Surface>, NodeId)>,
+        weak: Option<Rc<crate::compose::Composition>>,
     ) -> bool {
         if self.painting.get() || self.swap.try_borrow_mut().is_err() {
             return false;
@@ -2024,9 +2047,9 @@ impl Surface {
             old.detach();
         }
         *self.composition.borrow_mut() = Default::default();
-        *self.base.borrow_mut() = next.clone();
-        if let Some(next) = &next {
-            *self.composition.borrow_mut() = Rc::downgrade(next);
+        *self.base.borrow_mut() = next;
+        if let Some(weak) = &weak {
+            *self.composition.borrow_mut() = Rc::downgrade(weak);
         }
         let previous = self.embedded_in.borrow_mut().take();
         *self.embedded_in.borrow_mut() = embedded.clone();
