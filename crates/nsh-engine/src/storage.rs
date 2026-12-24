@@ -14,12 +14,14 @@ use std::{
     collections::BTreeMap,
     io::{Error, Seek, Write},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{Arc, Mutex, OnceLock, Weak},
     thread::JoinHandle,
 };
 
 use crossbeam_channel::{Receiver, Sender};
 use nsh_core::storage::{StorageBackend, StorageChange};
+use tokio::sync::oneshot;
 
 /// An app's storage kept in `storage.json` of a directory: the app's data
 /// directory ([`crate::EngineConfig::data_dir`]), or one the embedding app
@@ -39,7 +41,7 @@ enum Message {
     Change(StorageChange),
     /// To be told once the changes before it are on disk
     /// ([`StorageBackend::flush`]).
-    Flush(Box<dyn FnOnce(std::io::Result<()>) + Send>),
+    Flush(oneshot::Sender<std::io::Result<()>>),
 }
 
 /// The storages open in this process, by path ([`FileStorage::open`]),
@@ -493,8 +495,8 @@ fn run_writer(mut journal: Journal, messages: Receiver<Message>) {
             .chain(messages.try_iter())
             .filter_map(|message| match message {
                 Message::Change(change) => Some(change),
-                Message::Flush(done) => {
-                    flushes.push(done);
+                Message::Flush(answer) => {
+                    flushes.push(answer);
                     None
                 }
             });
@@ -502,8 +504,9 @@ fn run_writer(mut journal: Journal, messages: Receiver<Message>) {
         if let Err(e) = &kept {
             failed(e, &journal.path);
         }
-        for done in flushes {
-            done(kept.as_ref().map(|_| ()).map_err(again));
+        for answer in flushes {
+            // Nobody may wait for it any more: its app was closed.
+            let _ = answer.send(kept.as_ref().map(|_| ()).map_err(again));
         }
     }
     if (journal.log_len > 0 || journal.behind)
@@ -579,20 +582,23 @@ impl StorageBackend for FileStorage {
 
     /// Asks the writer thread, after the changes sent so far. What failed
     /// before is written again first, so an error is about the disk now.
-    fn flush(&self, done: Box<dyn FnOnce(std::io::Result<()>) + Send>) {
+    fn flush(&self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> {
         if let Some(why) = self.in_memory.get() {
-            return done(Err(again(why)));
+            return Box::pin(std::future::ready(Err(again(why))));
         }
         let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        match &*writer {
-            // The writer only stops when this is dropped.
-            Some((messages, _)) => drop(messages.send(Message::Flush(done))),
+        let Some((messages, _)) = &*writer else {
             // Nothing was changed yet.
-            None => {
-                drop(writer);
-                done(Ok(()));
-            }
-        }
+            return Box::pin(std::future::ready(Ok(())));
+        };
+        let (answer, kept) = oneshot::channel();
+        // Sent now, not when first polled. Were the writer gone, `kept`
+        // would fail: it only stops when this is dropped, or on a panic.
+        let _ = messages.send(Message::Flush(answer));
+        Box::pin(async move {
+            kept.await
+                .unwrap_or_else(|_| Err(Error::other("the storage's writer stopped")))
+        })
     }
 }
 
@@ -1130,9 +1136,14 @@ mod tests {
 
     /// What [`StorageBackend::flush`] tells.
     fn flushed(storage: &FileStorage) -> std::io::Result<()> {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        storage.flush(Box::new(move |kept| tx.send(kept).unwrap()));
-        rx.recv_timeout(std::time::Duration::from_secs(30))
+        let kept = storage.flush();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(30), kept).await
+            })
             .expect("answered")
     }
 

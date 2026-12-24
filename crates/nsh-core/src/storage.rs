@@ -26,6 +26,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    pin::Pin,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
@@ -59,13 +60,13 @@ pub trait StorageBackend: Send + Sync {
     /// the entries stay as they were); a removal stays done in memory
     /// (logged), as the app asked.
     fn write(&self, change: StorageChange) -> Result<(), String>;
-    /// Calls `done`, on any thread, once every change written so far is on
-    /// the device, or with the error that keeps one of them off it. TS
-    /// changes wait for this, so `done` must be called. The default is for
-    /// a backend whose [`write`](Self::write) returns once the change is
-    /// kept: there is nothing to wait for.
-    fn flush(&self, done: Box<dyn FnOnce(std::io::Result<()>) + Send>) {
-        done(Ok(()));
+    /// Waits until every change written before the call is on the device,
+    /// or fails with the error that keeps one of them off it. TS changes
+    /// wait for this. Start the work in the call, not at the first poll.
+    /// The default is for a backend whose [`write`](Self::write) returns
+    /// once the change is kept: there is nothing to wait for.
+    fn flush(&self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>> {
+        Box::pin(std::future::ready(Ok(())))
     }
 }
 
@@ -206,47 +207,45 @@ pub(crate) struct Store {
     view: u64,
 }
 
-/// What one core's task waits for and has not taken yet (the changes made
-/// elsewhere, a flush's outcome): filled from any thread, taken on its
-/// core's engine thread.
-struct Inbox<T> {
-    state: Mutex<InboxState<T>>,
+/// The changes made elsewhere one watch has not taken yet: filled under
+/// the entries' lock from any thread, taken on its core's engine thread.
+#[derive(Default)]
+struct Inbox {
+    state: Mutex<InboxState>,
 }
 
-struct InboxState<T> {
-    items: VecDeque<T>,
+#[derive(Default)]
+struct InboxState {
+    changes: VecDeque<StorageChange>,
     waker: Option<Waker>,
 }
 
-impl<T> Default for Inbox<T> {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(InboxState {
-                items: VecDeque::new(),
-                waker: None,
-            }),
-        }
-    }
-}
-
-impl<T> Inbox<T> {
-    fn push(&self, item: T) {
+impl Inbox {
+    fn push(&self, change: StorageChange) {
         let waker = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.items.push_back(item);
+            state.changes.push_back(change);
             state.waker.take()
         };
         if let Some(waker) = waker {
             waker.wake();
         }
     }
+}
 
-    /// The next item, in order.
-    async fn next(&self) -> T {
+/// A watch of the changes made to the entries elsewhere ([`Store::watch`]),
+/// until dropped.
+pub(crate) struct Watch {
+    inbox: Arc<Inbox>,
+}
+
+impl Watch {
+    /// The next change made elsewhere, in order.
+    pub(crate) async fn next(&self) -> StorageChange {
         std::future::poll_fn(|cx| {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            match state.items.pop_front() {
-                Some(item) => Poll::Ready(item),
+            let mut state = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.changes.pop_front() {
+                Some(change) => Poll::Ready(change),
                 None => {
                     state.waker = Some(cx.waker().clone());
                     Poll::Pending
@@ -255,25 +254,12 @@ impl<T> Inbox<T> {
         })
         .await
     }
-}
-
-/// A watch of the changes made to the entries elsewhere ([`Store::watch`]),
-/// until dropped.
-pub(crate) struct Watch {
-    inbox: Arc<Inbox<StorageChange>>,
-}
-
-impl Watch {
-    /// The next change made elsewhere, in order.
-    pub(crate) async fn next(&self) -> StorageChange {
-        self.inbox.next().await
-    }
 
     /// The next change made elsewhere, if one came.
     #[cfg(test)]
     fn try_next(&self) -> Option<StorageChange> {
         let mut state = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.items.pop_front()
+        state.changes.pop_front()
     }
 }
 
@@ -281,7 +267,7 @@ impl Watch {
 struct Watcher {
     /// The [`Store::view`] it watches from: its changes are its own.
     view: u64,
-    inbox: Weak<Inbox<StorageChange>>,
+    inbox: Weak<Inbox>,
 }
 
 /// The next [`Store::view`].
@@ -380,16 +366,15 @@ impl Store {
     /// Waits until every change made so far is on the device
     /// ([`StorageBackend::flush`]), asked now: the future only waits.
     pub(crate) fn flush(&self) -> impl Future<Output = std::io::Result<()>> + use<> {
-        let outcome = Arc::new(Inbox::default());
+        // Asked without the entries' lock, which other cores wait for.
         let backend = self.entries().backend.clone();
-        match backend {
-            Some(backend) => {
-                let outcome = outcome.clone();
-                backend.flush(Box::new(move |kept| outcome.push(kept)));
+        let kept = backend.map(|backend| backend.flush());
+        async move {
+            match kept {
+                Some(kept) => kept.await,
+                None => Ok(()),
             }
-            None => outcome.push(Ok(())),
         }
-        async move { outcome.next().await }
     }
 
     /// Watches the changes made to the entries elsewhere: by other cores,
