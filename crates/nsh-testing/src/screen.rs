@@ -4258,13 +4258,33 @@ impl Screen {
     /// was unmounted, or is disabled, captures nothing.
     pub(crate) fn captures_key(&self, id: NodeId, stroke: &Keystroke) -> bool {
         let window = self.window_of(id);
+        self.key_path_has(id, window, |id, view| {
+            !self.disabled_from(id, Some(window)) && view.key_capture.captures_key(Some(stroke))
+        })
+    }
+
+    /// Whether `id` or a view around it in its window listens to raw keys:
+    /// the platforms report none where nothing does.
+    pub(crate) fn hears_keys(&self, id: NodeId) -> bool {
+        self.key_path_has(id, self.window_of(id), |_, view| {
+            view.events.contains(EventKind::KeyDown) || view.events.contains(EventKind::KeyUp)
+        })
+    }
+
+    /// Whether `has` holds for `id` or a view around it by keyboard
+    /// ancestry, up to the root `window` of the window it is in.
+    fn key_path_has(
+        &self,
+        id: NodeId,
+        window: NodeId,
+        has: impl Fn(NodeId, &View) -> bool,
+    ) -> bool {
         let mut current = Some(id);
         while let Some(id) = current {
             let Some(view) = self.nodes.get(&id) else {
                 return false;
             };
-            if !self.disabled_from(id, Some(window)) && view.key_capture.captures_key(Some(stroke))
-            {
+            if has(id, view) {
                 return true;
             }
             if id == window {

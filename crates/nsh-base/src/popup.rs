@@ -173,8 +173,11 @@ impl OpenState {
 ///
 /// All there is rendered: `open` waits for the commit after the one that
 /// made the content, whose refs then name its views, so the app's
-/// `focus()` in `onOpen` reaches them. A popup gone before then neither
-/// opens nor closes.
+/// `focus()` in `onOpen` reaches them. Only a wait begun once the content
+/// is made ([`nsh_core::element::after_render`]) is one for that commit:
+/// more input in the turn that opened the popup (the release of the key
+/// that pressed its trigger) hands the events over before it. A popup gone
+/// before then neither opens nor closes.
 pub(crate) fn lifecycle(
     shown: impl Fn() -> bool + 'static,
     open: impl Fn() + 'static,
@@ -189,12 +192,16 @@ pub(crate) fn lifecycle(
         move || {
             let current = generation.get().wrapping_add(1);
             generation.replace(current);
-            let open = open.clone();
-            after_answer(move || {
-                if generation.get() == current {
-                    opened.replace(true);
-                    untracked(|| open());
-                }
+            let (open, owner) = (open.clone(), Owner::current());
+            nsh_core::element::after_render(move || {
+                owner.run(|| {
+                    after_answer(move || {
+                        if generation.get() == current {
+                            opened.replace(true);
+                            untracked(|| open());
+                        }
+                    });
+                });
             });
         },
         move || {

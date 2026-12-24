@@ -60,7 +60,7 @@ pub(crate) fn starter(
     // Tests of many apps share the host: it takes their crates' Java
     // libraries, not one app's `nsh.json` ones: their placeholders are left
     // empty, with a warning.
-    let route = DevRoute::for_test(&device.serial);
+    let route = DevRoute::for_test(&sdk, &device.serial)?;
     crate::run::install_android_host(
         &sdk,
         &device.serial,

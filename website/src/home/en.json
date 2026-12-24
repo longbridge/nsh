@@ -79,7 +79,7 @@
       },
       {
         "title": "Motion and shaders",
-        "body": "Springs, gestures that follow the finger and GPU shaders are ready to use. Move the pointer across the word.",
+        "body": "Springs, gestures that follow the finger and GPU shaders are ready to use.",
         "cta": "Shader"
       },
       {
@@ -94,11 +94,31 @@
       }
     ],
     "show": {
+      "talk": {
+        "title": "Sunrise hike",
+        "question": "Best spot for the sunrise?",
+        "answer": [
+          "Take the ridge trail by the river.",
+          "It is an easy 40-minute walk.",
+          "Start at 5:50 to be in time."
+        ],
+        "more": "Ask anything",
+        "new": "New chat",
+        "recent": "Recent",
+        "chats": [
+          "Sunrise hike",
+          "Packing list",
+          "Train to the lake",
+          "Trail snacks"
+        ]
+      },
       "type": {
+        "asked": "How fast is it?",
         "typed": "NSH is ",
         "steps": "f: for from first / fa: fast far fact / fas: fast faster fashion / fast: fast faster fastest"
       },
       "select": {
+        "title": "A frame, step by step",
         "line": "The Rust core draws it all.",
         "pick": "Rust core",
         "menu": [
@@ -108,6 +128,12 @@
           "Share"
         ]
       },
+      "mail": [
+        "Mia Chen",
+        "Oscar Lind",
+        "Priya Rao",
+        "Tom Hale"
+      ],
       "menu": [
         "Reply",
         "Forward",
@@ -119,7 +145,7 @@
         "play": "Play",
         "albums": [
           [
-            "Coastline",
+            "First Light",
             "The Palms"
           ],
           [
@@ -127,17 +153,17 @@
             "Nora Vale"
           ],
           [
-            "Take It Slow",
+            "Above the Clouds",
             "Daydream"
           ]
         ],
         "songs": [
           [
-            "High Tide",
+            "Afterglow",
             "3:42"
           ],
           [
-            "Lighthouse",
+            "Slow Current",
             "4:05"
           ]
         ]
@@ -150,18 +176,35 @@
       "embed": {
         "spans": [
           "1D",
-          "Day",
-          "Week"
+          "2H",
+          "1H"
         ],
-        "note": "NSH view"
+        "looks": [
+          "Line",
+          "Candles"
+        ],
+        "note": "Built with NSH"
       },
       "ask": {
         "chat": [
           "Make a to-do list I can check off and add to",
-          "Done. Click a task to finish it, or add one at the bottom.",
-          "Group it by today and this week",
-          "Grouped, with the times on the right."
+          "Done. Click a task to finish it, or add one at the bottom."
         ],
+        "requests": [
+          [
+            "Group by day",
+            "Grouped, today first."
+          ],
+          [
+            "Finished ones last",
+            "Done. A finished task moves down."
+          ],
+          [
+            "Add a progress bar",
+            "Added. It follows what you check off."
+          ]
+        ],
+        "again": "Start over",
         "more": "Ask for a change",
         "title": "To-do",
         "left": "{n} left",
@@ -202,13 +245,18 @@
       "parts": {
         "button": "Continue",
         "input": "Search",
-        "select": "Auto",
+        "select": [
+          "Auto",
+          "Light",
+          "Dark"
+        ],
         "tabs": [
           "D",
           "W",
           "M"
         ],
         "tooltip": "Copy link",
+        "copied": "Copied",
         "toast": "Saved"
       }
     }

@@ -138,8 +138,9 @@
   (a mass of 1, as Material 3 Expressive gives its springs), shaped by `.damping_ratio(ζ)`. It is the same `Spring`
   the animation graph's spring driver takes (stiffness, a damping coefficient, mass); the constructors give the
   coefficient from a ratio. `Spring::progress` is the closed form (underdamped, critically damped, overdamped) from
-  rest to the target, and `settle_ms` the time it stays within a thousandth of the target after: the curve times
-  itself, so `LayoutTransition::run_ms` (what the platforms time the animation by) is `settle_ms` for it and the
+  rest to the target, and `settle_ms` the time it stays within a thousandth of the target after (two for one that
+  overshoots visibly; the default 170 / 26 / 1 settles in 701 ms): the curve times itself, so
+  `LayoutTransition::run_ms` (what the platforms time the animation by) is `settle_ms` for it and the
   transition's `duration_ms` otherwise. The core's `transition.rs` (the desktops) and the web (a `linear()` easing of
   its samples) follow `progress`; Android runs its closed form (`Spring.java`, curve 6 of `Mounter.Transition`); iOS
   gives the physics to `UISpringTimingParameters` in a `UIViewPropertyAnimator`, which settles by its own threshold,

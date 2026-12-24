@@ -22,7 +22,7 @@ use nsh_platform_apple::{
         TruncationGrowthCache, background_key, clamped_last_line, cuts_before_paragraph,
         decoration_key, ellipsis_key, ellipsis_reaching_past, ellipsis_token, ends_paragraph,
         fixed_line_tops, flush_factor, is_near_natural_line_height, line_ends_paragraph,
-        line_underlines, measure_last_line_deficit, placed_line_ascent, reaches_past,
+        line_metrics, line_underlines, measure_last_line_deficit, placed_line_ascent, reaches_past,
         run_visual_span, segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key,
         stroke_decoration, stroke_underline, styled_face, trimmed_line_width,
         truncated_line_growth, underline_key,
@@ -1971,16 +1971,26 @@ impl TextEngine for CoreTextEngine {
 
 /// Writes font data to `<temp>/nsh-fonts/<hash>.font` (once).
 fn font_file(data: &[u8]) -> std::io::Result<std::path::PathBuf> {
-    use std::hash::{Hash, Hasher};
+    use std::{
+        hash::{Hash, Hasher},
+        sync::atomic::{AtomicU64, Ordering},
+    };
     let mut hasher = std::hash::DefaultHasher::new();
     data.hash(&mut hasher);
     let dir = std::env::temp_dir().join("nsh-fonts");
     let path = dir.join(format!("{:016x}.font", hasher.finish()));
     if !path.exists() {
+        static WRITES: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(&dir)?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(&tmp, &path)?;
+        // A file of this write's own: another process may store the same font
+        // at this moment, and would move away a name both write.
+        let n = WRITES.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+        std::fs::write(&tmp, data)
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
     }
     Ok(path)
 }
@@ -2138,6 +2148,9 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
     if prepared.max_lines > 0 {
         lines.truncate(prepared.max_lines as usize);
     }
+    // The metrics CoreText placed the last line by, and how far its ellipsis
+    // moved it down: the cut line that takes its place has its fonts' own.
+    let mut placed_by = None;
     // Text left over (cut by `numberOfLines` or the box): ellipsize the
     // last line.
     if let Some(last) = lines.last_mut() {
@@ -2161,6 +2174,7 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
             };
             let start = paragraph_start_x(&truncated, paragraph, rtl);
             last.origin.x = cut_line_x(flushed, line_width, start, width, rtl);
+            let mut moved = 0.0;
             // As `measure` grew the box for it: below the line above.
             if prepared.ellipsize != EllipsizeMode::Clip {
                 let cache = prepared.uniform_style.then_some(&mut typesetting.growth);
@@ -2175,7 +2189,9 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
                     )
                 };
                 last.origin.y -= up;
+                moved = up;
             }
+            placed_by = Some((line_metrics(&last.line), moved));
             last.line = truncated;
             last.hit_end = prepared.length;
             last.break_len = 0;
@@ -2186,55 +2202,57 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
     // move such a line down to the strut's baseline; a taller span or
     // attachment already reaches at least that far and is left as laid out.
     if let Some(strut_up) = prepared.strut_up {
-        let align_line = |line: &mut LaidLine, (ascent, descent, leading), line_top| {
+        let count = lines.len();
+        // Line `i`'s metrics as CoreText placed it, its move since, and
+        // the metrics it has now.
+        let placed = |i: usize, line: &LaidLine| {
+            let now = line_metrics(&line.line);
+            match placed_by {
+                Some((by, moved)) if i + 1 == count => (by, moved, now),
+                _ => (now, 0.0, now),
+            }
+        };
+        let align_line = |line: &mut LaidLine, (metrics, moved, now), line_top| {
+            let (ascent, descent, leading) = now;
             let unexpanded = ascent + descent + leading < prepared.line_height - 0.01;
-            let placed_ascent = placed_line_ascent(
-                ascent,
-                descent,
-                leading,
-                line_top,
-                line.origin.y,
-                prepared.line_height,
-            );
-            let truncated = line.hit_end > line.range.location + line.range.length;
-            if placed_ascent < strut_up
-                && !truncated
-                && !reaches_past_strut(&line.line, prepared.strut_size)
-            {
+            let (ascent, descent, leading) = metrics;
+            let placed_ascent = moved
+                + placed_line_ascent(
+                    ascent,
+                    descent,
+                    leading,
+                    line_top,
+                    line.origin.y + moved,
+                    prepared.line_height,
+                );
+            if placed_ascent < strut_up && !reaches_past_strut(&line.line, prepared.strut_size) {
                 line.origin.y -= strut_up - placed_ascent;
                 line.strut_ascent = Some(strut_up);
             } else if unexpanded {
                 // CoreText took its natural-line-height fast path and left
-                // `typographic_bounds` unexpanded; record the placed ascent so
-                // `lines()` and `LineBox::of()` still report a full-height box.
+                // `typographic_bounds` unexpanded (as a cut line's are);
+                // record the placed ascent so that the boxes of `lines()`
+                // still have the full height.
                 line.strut_ascent = Some(placed_ascent);
             }
         };
         if prepared.max_line_height <= prepared.line_height + 1e-4 {
             for (i, line) in lines.iter_mut().enumerate() {
-                let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
-                // SAFETY: a valid line and out pointers.
-                unsafe {
-                    line.line
-                        .typographic_bounds(&mut ascent, &mut descent, &mut leading)
-                };
                 let line_top = height - i as CGFloat * prepared.line_height;
-                align_line(line, (ascent, descent, leading), line_top);
+                align_line(line, placed(i, line), line_top);
             }
         } else {
-            let origins_y: Vec<CGFloat> = lines.iter().map(|l| l.origin.y).collect();
-            let bounds: Vec<(CGFloat, CGFloat, CGFloat)> = lines
+            let placed: Vec<_> = lines
                 .iter()
-                .map(|l| {
-                    let (mut ascent, mut descent, mut leading) = (0.0, 0.0, 0.0);
-                    // SAFETY: a valid line and out pointers.
-                    unsafe {
-                        l.line
-                            .typographic_bounds(&mut ascent, &mut descent, &mut leading)
-                    };
-                    (ascent, descent, leading)
-                })
+                .enumerate()
+                .map(|(i, l)| placed(i, l))
                 .collect();
+            let origins_y: Vec<CGFloat> = lines
+                .iter()
+                .zip(&placed)
+                .map(|(l, (_, moved, _))| l.origin.y + moved)
+                .collect();
+            let bounds: Vec<_> = placed.iter().map(|&(metrics, ..)| metrics).collect();
             let line_tops = fixed_line_tops(
                 height,
                 prepared.line_height,
@@ -2242,8 +2260,8 @@ fn lay_out(prepared: &Prepared, size: Size<Points>) -> LaidLines {
                 &origins_y,
                 &bounds,
             );
-            for ((line, &b), line_top) in lines.iter_mut().zip(&bounds).zip(line_tops) {
-                align_line(line, b, line_top);
+            for ((line, &by), line_top) in lines.iter_mut().zip(&placed).zip(line_tops) {
+                align_line(line, by, line_top);
             }
         }
     }
@@ -4012,18 +4030,34 @@ pub(crate) fn register_services(app: &objc2_app_kit::NSApplication) {
 /// selection (`validRequestorForSendType:returnType:`), and the app menu
 /// holds the Services menu ([`crate::chrome`]), so AppKit can add the
 /// selection's services (Search With Google, the Services submenu) as it
-/// shows the menu. When `area` sets `contextMenu`, the app's items replace
-/// that menu entirely (none for an empty list); otherwise the system menu
-/// is shown alone. Translate is not offered: `NSTextView`'s comes from a
-/// private framework, and the public translation UI is SwiftUI's only
+/// shows the menu. When the selectable view sets `contextMenu`, the app's
+/// items replace that menu entirely (none for an empty list); otherwise the
+/// system menu is shown alone.
+///
+/// The menu is about `clicked` only: a selection made elsewhere stays, and
+/// is not what Copy, Look Up, Share…, Speech and the services take; Select
+/// All selects all of `clicked`; and no key binding of the focused view
+/// answers for them, as one does for the Edit menu.
+///
+/// Translate is not offered: `NSTextView`'s comes from a private framework,
+/// and the public translation UI is SwiftUI's only
 /// (`translationPresentation`). Returns once the menu closed.
-pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crate::view::NshView>) {
+pub(crate) fn context_menu(surface: &crate::surface::Surface, clicked: &crate::view::NshView) {
     use nsh_core::desktop::MenuRole;
     use objc2::{MainThreadMarker, MainThreadOnly, sel};
     use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
     use objc2_foundation::NSString;
 
-    let context = area.and_then(|area| area.state().props().context_menu.clone());
+    use crate::selection_menu::SelectionMenuTarget;
+
+    // The selectable view, or a text outside one: what the menu acts on,
+    // which outlives a text of the view an update replaces meanwhile.
+    let area = crate::selectable_view::area_of(clicked);
+    let context = area
+        .as_ref()
+        .and_then(|area| area.state().props().context_menu.clone());
+    let clicked = area.as_ref().unwrap_or(clicked);
+    let selected = can_copy(surface) && selected_in(surface, clicked);
     if let Some(items) = context {
         if items.is_empty() {
             return;
@@ -4040,16 +4074,19 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
         let (menu, target) = crate::chrome::popup_menu(surface, "", &items, &mut loads);
         // Role items have no target and would go to the first responder (a
         // focused field), not the selection.
+        let roles = SelectionMenuTarget::new(mtm, selected);
         for item in menu.itemArray().iter() {
             let action = item.action();
             if action == Some(sel!(copy:)) || action == Some(sel!(selectAll:)) {
-                // SAFETY: the root view answers both actions and outlives the menu.
-                unsafe { item.setTarget(Some(root.ns())) };
+                // SAFETY: the target answers both actions and outlives the menu.
+                unsafe { item.setTarget(Some(&roles)) };
             }
         }
+        menu.setAllowsContextMenuPlugIns(selected);
         NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
         drop(loads);
         crate::chrome::dispatch_popup_choice(surface, &target);
+        run_selection_role(surface, clicked, roles.chosen());
         return;
     }
     let Some(mtm) = MainThreadMarker::new() else {
@@ -4065,8 +4102,10 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     let root = crate::input::event_root(surface);
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
+    menu.setAllowsContextMenuPlugIns(selected);
+    let roles = SelectionMenuTarget::new(mtm, selected);
     let add = |menu: &NSMenu, title: &str, action: objc2::runtime::Sel, enabled: bool| {
-        // SAFETY: a new item with a selector the root view implements.
+        // SAFETY: a new item with a selector its target implements.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -4075,12 +4114,20 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
                 &NSString::new(),
             )
         };
-        // SAFETY: the root view answers the action and outlives the menu.
-        unsafe { item.setTarget(Some(root.ns())) };
+        if action == sel!(copy:) || action == sel!(selectAll:) {
+            // SAFETY: the target answers both actions and outlives the menu.
+            unsafe { item.setTarget(Some(&roles)) };
+        } else {
+            // SAFETY: the root view answers the action and outlives the menu.
+            unsafe { item.setTarget(Some(root.ns())) };
+        }
         item.setEnabled(enabled);
         menu.addItem(&item);
     };
-    let text = selection_text(surface).filter(|t| !t.trim().is_empty());
+    let text = selected
+        .then(|| selection_text(surface))
+        .flatten()
+        .filter(|t| !t.trim().is_empty());
     // Look Up (dictionary, Wikipedia, Siri Knowledge), the same panel as
     // Force Click / Ctrl+Cmd+D.
     if let Some(text) = &text {
@@ -4094,7 +4141,7 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     }
     for (role, action, enabled) in [
         (MenuRole::Cut, sel!(cut:), false),
-        (MenuRole::Copy, sel!(copy:), can_copy(surface)),
+        (MenuRole::Copy, sel!(copy:), selected),
         (MenuRole::Paste, sel!(paste:), false),
         (MenuRole::SelectAll, sel!(selectAll:), true),
     ] {
@@ -4138,6 +4185,47 @@ pub(crate) fn context_menu(surface: &crate::surface::Surface, area: Option<&crat
     menu.addItem(&holder);
     // Returns once the menu closed.
     NSMenu::popUpContextMenu_withEvent_forView(&menu, &event, root.ns());
+    run_selection_role(surface, clicked, roles.chosen());
+}
+
+/// Does what was chosen in the menu of a secondary click on `target`, a
+/// selectable view or a text outside one, unless it went while the menu was
+/// open.
+fn run_selection_role(
+    surface: &crate::surface::Surface,
+    target: &crate::view::NshView,
+    role: Option<nsh_core::desktop::MenuRole>,
+) {
+    use nsh_core::desktop::MenuRole;
+    if target.try_state().is_none() || !target.in_window() {
+        return;
+    }
+    match role {
+        Some(MenuRole::Copy) if selected_in(surface, target) => {
+            copy(surface);
+        }
+        Some(MenuRole::SelectAll) if crate::selectable_view::is_area(target) => {
+            surface.selection.area.select_in(surface, target);
+        }
+        Some(MenuRole::SelectAll) => {
+            if surface.selection.get().as_ref() != Some(target) {
+                clear(surface);
+                surface.selection.set(Some(target));
+            }
+            select_all(surface);
+        }
+        _ => {}
+    }
+}
+
+/// Whether the surface's selection is that of `target`, a selectable view
+/// or a text outside one.
+fn selected_in(surface: &crate::surface::Surface, target: &crate::view::NshView) -> bool {
+    if crate::selectable_view::is_area(target) {
+        surface.selection.area.is(target)
+    } else {
+        surface.selection.get().as_ref() == Some(target)
+    }
 }
 
 /// The titles of the selection menu's items `MenuCommands` lacks, in the
@@ -4769,6 +4857,32 @@ mod tests {
         // An opaque color is a tint, at about 30%.
         assert_eq!(tint(Some(Color(0x2563_ebff))), Color(0x2563_eb4d));
         assert_eq!(tint(None), Color(0x007a_ff4d));
+    }
+
+    #[test]
+    fn a_font_stored_by_several_at_once_is_stored_for_each() {
+        for round in 0..20u32 {
+            let mut data = vec![7u8; 200_000];
+            data.extend(std::process::id().to_le_bytes());
+            data.extend(round.to_le_bytes());
+            let start = std::sync::Barrier::new(8);
+            let paths: Vec<_> = std::thread::scope(|scope| {
+                let stores: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            super::font_file(&data)
+                        })
+                    })
+                    .collect();
+                stores.into_iter().map(|s| s.join().unwrap()).collect()
+            });
+            for path in &paths {
+                let path = path.as_ref().expect("the font is stored");
+                assert!(std::fs::read(path).unwrap() == data, "a font cut short");
+            }
+            let _ = std::fs::remove_file(paths[0].as_ref().unwrap());
+        }
     }
 
     #[test]
@@ -7024,6 +7138,48 @@ mod first_baseline {
         );
         let (large, _) = baseline(24.0);
         assert!(large > small * 1.5, "{small} {large}");
+    }
+
+    /// A line cut with an ellipsis sits on the baseline of one that fits:
+    /// texts of one style side by side stay level when one is cut.
+    #[test]
+    fn a_cut_line_keeps_the_baseline_of_one_that_fits() {
+        let engine = CoreTextEngine::default();
+        let mut moved = Vec::new();
+        for size in 10..=20 {
+            for extra in [2.0, 3.0, 4.0, 5.5, 6.0, 8.0, 10.0] {
+                for (fits, long) in [
+                    ("Hxg", "Hxg the subject contains an invoice number"),
+                    ("H中文", "H主题包含发票并且发件人在合作伙伴名单里面"),
+                ] {
+                    let baseline = |content: &str| {
+                        let style = ResolvedTextStyle {
+                            font_size: Points(size as f32),
+                            line_height: Points(size as f32 + extra),
+                            ..Default::default()
+                        };
+                        let mut text = AttributedText {
+                            paragraph_strut: Some(style),
+                            max_lines: 1,
+                            ellipsize: nsh_core::EllipsizeMode::Tail,
+                            ..Default::default()
+                        };
+                        text.push(content, style);
+                        let prepared = engine.prepare(&text);
+                        let measured = engine.measure(&prepared, Some(Points(120.0)));
+                        let layout = engine.layout(&prepared, measured);
+                        let core = layout.downcast::<CoreTextLayout>().expect("layout");
+                        assert_eq!(core.lines.len(), 1);
+                        core.height - core.lines[0].origin.y
+                    };
+                    let (fits_at, cut_at) = (baseline(fits), baseline(long));
+                    if (fits_at - cut_at).abs() > 0.01 {
+                        moved.push(format!("{size}/+{extra} {fits}: {fits_at} -> {cut_at}"));
+                    }
+                }
+            }
+        }
+        assert!(moved.is_empty(), "{moved:#?}");
     }
 
     /// The paragraph's fixed line height is the root strut's, not whatever
