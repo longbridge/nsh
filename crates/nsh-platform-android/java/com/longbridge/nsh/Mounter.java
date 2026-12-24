@@ -2097,6 +2097,7 @@ final class Mounter {
             @Override
             public void onAnimationEnd(Animator animation) {
                 if (transitions.get(id) == animation) transitions.remove(id);
+                if (v instanceof Box) ((Box) v).cornersSettled();
             }
         });
         transitions.put(id, a);

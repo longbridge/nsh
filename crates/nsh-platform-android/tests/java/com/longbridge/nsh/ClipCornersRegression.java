@@ -35,8 +35,10 @@ public final class ClipCornersRegression extends Instrumentation {
     private static final int SIDE = 100, GAP = 10, RADIUS = 50;
     /** What tells the views apart; each is filled by a red child. */
     private static final String[] VIEWS = {"a box", "a box with a shadow", "continuous corners", "uneven corners", "a scroll view",
-            "continuous corners with a shadow"};
-    private static final int SHADOW = 1, CONTINUOUS = 2, UNEVEN = 3, SCROLL = 4, CONTINUOUS_SHADOW = 5;
+            "continuous corners with a shadow", "continuous corners over many draws"};
+    private static final int SHADOW = 1, CONTINUOUS = 2, UNEVEN = 3, SCROLL = 4, CONTINUOUS_SHADOW = 5, CONTINUOUS_MANY = 6;
+    /** The children of {@link #CONTINUOUS_MANY}: more than {@code Box} clips by path while the corners move. */
+    private static final int MANY = 20;
     /** Px the clip on screen may be off along the corner's diagonal: a frame or two of the move, and its soft edge. */
     private static final int OFF = 3;
     private HostActivity host;
@@ -154,7 +156,7 @@ public final class ClipCornersRegression extends Instrumentation {
         ByteBuffer b = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN);
         b.putInt(VIEW_STYLE).putInt(k + 1).putInt(0xffffffff);
         for (int i = 0; i < 4; i++) b.putFloat(k == UNEVEN && i % 2 == 1 ? 0 : radius);
-        b.putInt(k == CONTINUOUS || k == CONTINUOUS_SHADOW ? 1 : 0);
+        b.putInt(k == CONTINUOUS || k == CONTINUOUS_SHADOW || k == CONTINUOUS_MANY ? 1 : 0);
         for (int i = 0; i < 8; i++) b.putInt(0); // border widths and colors
         b.putInt(0).putFloat(1).putInt(1); // border style, opacity, overflow: hidden
         b.putFloat(0).putFloat(0).putFloat(1).putFloat(1);
@@ -202,14 +204,16 @@ public final class ClipCornersRegression extends Instrumentation {
             for (int k = 0; k < VIEWS.length; k++) {
                 int id = k + 1;
                 View v = k == SCROLL ? new ScrollBox(this, m, id) : new Box(this, m, id);
-                place(v, GAP, GAP + k * (SIDE + GAP), m.density);
+                place(v, GAP + k / 6 * (SIDE + GAP), GAP + k % 6 * (SIDE + GAP), m.density);
                 m.root.addView(v);
                 m.views.put(id, v);
                 views[k] = v;
-                Box red = new Box(this, m, 100 + id);
-                place(red, 0, 0, m.density);
-                red.decor.fill = 0xffff0000;
-                ((ViewGroup) (k == SCROLL ? ((ScrollBox) v).content : v)).addView(red);
+                for (int i = 0; i < (k == CONTINUOUS_MANY ? MANY : 1); i++) {
+                    Box red = new Box(this, m, 100 * (i + 1) + id);
+                    place(red, 0, 0, m.density);
+                    red.decor.fill = 0xffff0000;
+                    ((ViewGroup) (k == SCROLL ? ((ScrollBox) v).content : v)).addView(red);
+                }
             }
         }
 

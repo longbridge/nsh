@@ -728,6 +728,8 @@ Things that were found the hard way. Read the section of the area you change bef
   So does a box with a child drawn through a layer of its own (a `filter`, a blend mode: `Effects.layered`): hwui
   filters a layer again for every clip it is drawn under, and the seven pieces made the gallery's Aurora card (four
   blurred, drifting gradients) blur 28 times a frame, 75–85 % janky frames on a Pixel 10 Pro; 13–20 % in one layer.
+  While a transition moves the corners, the paths are new on every frame and nothing is kept: a box over a few draws
+  (`Box.MOVING_DRAWS`) clips by path until it ends.
 - **Android, damage of a small animation**: hwui redraws only what changed (the damage of each frame,
   `CanvasContext::computeDirtyRect`), but two things made it the whole scroll view or window on every frame of one
   sweeping progress bar. A node that does not clip to its bounds damages everything up to the nearest one that does

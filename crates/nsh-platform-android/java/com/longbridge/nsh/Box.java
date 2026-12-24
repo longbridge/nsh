@@ -1301,14 +1301,27 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         invalidate();
     }
 
+    /** A transition moves the corners: they are others on each frame, until {@link #cornersSettled}. */
+    private boolean cornersMoving;
+
     /** A transition moved the corners of its decoration: what clips its children follows. */
     void cornersChanged() {
         decor.cornersChanged(this);
+        cornersMoving = true;
         if (content == null) return;
         System.arraycopy(decor.radii, 0, content.decor.radii, 0, 4);
         content.decor.cornersChanged(content);
+        content.cornersMoving = true;
         // Where it clips by path, that is in what it recorded.
         content.invalidate();
+    }
+
+    /** The transition ended: the children are drawn for corners that stay ({@link #drawInCorners}). */
+    void cornersSettled() {
+        if (content != null) content.cornersSettled();
+        if (!cornersMoving) return;
+        cornersMoving = false;
+        invalidate();
     }
 
     /**
@@ -1363,7 +1376,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             // draws it that way (SIGTRAP in `WebViewFunctor::drawVk`, WebView 157 on Android
             // 17). A box holding one clips to the path instead, which draws its children once.
             // Nor while a shared element's move scales the children: the pieces take their unscaled bounds.
-            if (decor.continuous && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
+            // Nor while the corners move over a few draws: every frame has other paths, so the pieces have no
+            // coverage to use again, and a mask for each draw costs less than their layers.
+            boolean byPath = cornersMoving && drawsLeft(this, MOVING_DRAWS) >= 0;
+            if (decor.continuous && !byPath && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
                     && outside(shape, inset)) {
                 drawInCorners(canvas);
                 return;
@@ -1377,6 +1393,30 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             culledCorners = false;
             super.dispatchDraw(canvas);
         }
+    }
+
+    /** The draws up to which children are clipped by path while the corners move. */
+    private static final int MOVING_DRAWS = 16;
+
+    /**
+     * What is left of {@code left} draws after those of the views in {@code group}: one for each box and image and
+     * each line of text. Negative: more, or a view that may draw any number of times (a canvas, a scroll view).
+     */
+    private static int drawsLeft(ViewGroup group, int left) {
+        for (int i = 0; i < group.getChildCount() && left >= 0; i++) {
+            View child = group.getChildAt(i);
+            if (child.getVisibility() != View.VISIBLE) continue;
+            if (child instanceof TextBox) {
+                android.text.Layout layout = ((TextBox) child).layout();
+                left -= layout != null ? layout.getLineCount() : 0;
+            } else if (child.getClass() == Box.class || child instanceof ImageBox) {
+                left--;
+            } else {
+                return -1;
+            }
+            if (child instanceof ViewGroup) left = drawsLeft((ViewGroup) child, left);
+        }
+        return left;
     }
 
     /**
