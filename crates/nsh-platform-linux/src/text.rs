@@ -462,9 +462,9 @@ pub(crate) struct Prepared {
     /// The text, when it has more than one paragraph and is ellipsized
     /// after a number of lines.
     paragraphs: Option<Box<str>>,
-    /// The layout's text is cut after the last line that shows (see
-    /// [`PangoTextEngine::configure`]).
-    joined: Cell<bool>,
+    /// The attributes of the whole text, while the layout's text is cut
+    /// after the last line that shows (see [`PangoTextEngine::configure`]).
+    joined: RefCell<Option<pango::AttrList>>,
     /// Font size of the spans, by the byte offset each ends at.
     sizes: Vec<(u32, f32)>,
     /// How far each span's baseline is above its line's (points,
@@ -1554,10 +1554,9 @@ impl PangoTextEngine {
             layout.set_height(if p.no_wrap { -1 } else { -(p.max_lines as i32) });
             Self::refresh_natural(p);
         } else {
-            if p.joined.replace(false)
-                && let Some(text) = &p.paragraphs
-            {
+            if let (Some(attrs), Some(text)) = (p.joined.take(), &p.paragraphs) {
                 layout.set_text(text);
+                layout.set_attributes(Some(&attrs));
             }
             layout.set_ellipsize(pango::EllipsizeMode::None);
             layout.set_height(-1);
@@ -1583,7 +1582,16 @@ impl PangoTextEngine {
                         cut.push_str(&text[..end]);
                         cut.push('\u{2026}');
                         layout.set_text(&cut);
-                        p.joined.set(true);
+                        // The ellipsis stands where the break did, and is
+                        // three bytes long: an attribute that ended or began
+                        // after a break of one would split it, and its pieces
+                        // draw as missing glyphs.
+                        let attrs = layout.attributes().unwrap_or_default();
+                        if let Some(cut) = attrs.copy() {
+                            cut.update(end as i32 + 1, 0, 2);
+                            layout.set_attributes(Some(&cut));
+                        }
+                        p.joined.replace(Some(attrs));
                     }
                 }
                 layout.set_ellipsize(p.ellipsize);
@@ -1940,7 +1948,7 @@ impl TextEngine for PangoTextEngine {
                 && text.ellipsize != EllipsizeMode::Clip
                 && s.contains(['\n', '\r', '\u{2029}']))
             .then(|| s.into()),
-            joined: Cell::new(false),
+            joined: RefCell::new(None),
             sizes,
             shifts,
             slack: text
@@ -5234,6 +5242,43 @@ mod tests {
             let p = engine.prepare(&t);
             engine.measure(&p, None).height
         });
+    }
+
+    /// Text cut at a line break ends with one ellipsis glyph and nothing
+    /// after it, whatever ends or begins at the break: a run in a fallback
+    /// font, or a span.
+    #[test]
+    fn an_ellipsis_at_a_line_break_is_not_split() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle::default();
+        let small = ResolvedTextStyle {
+            font_size: Points(9.0),
+            ..style
+        };
+        let shape = |parts: &[(&str, ResolvedTextStyle)]| {
+            let mut t = text(parts);
+            t.max_lines = 1;
+            t.ellipsize = EllipsizeMode::Tail;
+            let prepared = engine.prepare(&t);
+            // Cut, whole and cut again: the whole text's attributes are back
+            // in between.
+            let narrow = engine.measure(&prepared, Some(Points(300.0)));
+            let _ = engine.layout(&prepared, narrow);
+            assert_eq!(engine.measure(&prepared, Some(Points(300.0))), narrow);
+            (narrow.width, prepared.layout.unknown_glyphs_count())
+        };
+        for (cut, whole) in [
+            ("第一行\n第二行", "第一行…"),
+            ("第一行\n\n第二行", "第一行…"),
+            ("第一行\r\n第二行", "第一行…"),
+            ("First\n第二行", "First…"),
+            ("Hi 👋\nThere", "Hi 👋…"),
+        ] {
+            assert_eq!(shape(&[(cut, style)]), shape(&[(whole, style)]), "{cut:?}");
+        }
+        let whole = shape(&[("Title…", style)]);
+        assert_eq!(shape(&[("Title\n", style), ("Body", small)]), whole);
+        assert_eq!(shape(&[("Title\n", style), ("正文", small)]), whole);
     }
 
     /// An end ellipsis follows no whitespace (#4681): Pango ends a cut line
