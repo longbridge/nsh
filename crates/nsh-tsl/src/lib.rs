@@ -90,6 +90,16 @@ struct Shared {
     /// (`fpsEnabled()`), and what it measured last (`perfStats()`, JSON).
     perf_monitor: bool,
     perf_stats: Option<String>,
+    /// The design tokens `token()` reads: the app's theme's, then the
+    /// core's (the embedding app's over them).
+    tokens: Option<Arc<nsh_core::element::Tokens>>,
+    /// The appearance the app set (`setColorScheme`, Rust's
+    /// `set_color_scheme`): `colorScheme()` resolves the system's by it.
+    appearance: nsh_core::platform::Appearance,
+    /// What the user last gave the surface input with (`inputModality()`).
+    input_modality: Option<&'static str>,
+    /// What `appInfo()` reports (JSON).
+    app_info: String,
     /// `nsh/desktop`'s part.
     desktop: desktop::Desktop,
     /// The embedding app's channel (`host`), when it has one.
@@ -400,7 +410,29 @@ impl App {
         let generated = ui_sets::modules(ui_sets, &known);
         let nsh_impl = with_rust_modules(NSH, "nsh:rust", &generated);
         let desktop_impl = with_rust_modules(DESKTOP, "nsh/desktop:rust", &generated);
-        let public = public_modules(&tokens::app_tokens(path), &nsh_impl, &desktop_impl);
+        let app_tokens = tokens::app_tokens(path);
+        let public = public_modules(&app_tokens, &nsh_impl, &desktop_impl);
+        // The app's theme: `token()` reads it at once, the core (classes,
+        // Rust components) once this op reaches it.
+        {
+            let mut s = shared.borrow_mut();
+            s.tokens = Some(Arc::new(app_tokens));
+            s.app_info = tokens::app_info_json(path);
+            s.appearance = tokens::app_appearance(path);
+            if s.appearance != nsh_core::platform::Appearance::System {
+                let appearance = s.appearance;
+                s.ops.push(Op::SetProp {
+                    id: nsh_core::ROOT_ID,
+                    prop: Prop::Appearance(appearance),
+                });
+            }
+            if let Some(theme) = tokens::app_theme(path) {
+                s.ops.push(Op::SetProp {
+                    id: nsh_core::ROOT_ID,
+                    prop: nsh_core::Prop::UiTheme(theme.into()),
+                });
+            }
+        }
         let runtime = [
             ("nsh:impl".to_owned(), nsh_impl.clone()),
             ("nsh/desktop:impl".to_owned(), desktop_impl.clone()),
@@ -495,6 +527,42 @@ impl App {
         });
         let changed =
             std::mem::replace(&mut self.shared.borrow_mut().perf_stats, json.clone()) != json;
+        if changed {
+            self.environment_changed();
+        }
+    }
+
+    /// The design tokens the core has (the app's theme's, the embedding
+    /// app's over them): `token()` reads them.
+    pub fn set_tokens(&mut self, tokens: Arc<nsh_core::element::Tokens>) {
+        let changed = {
+            let mut s = self.shared.borrow_mut();
+            let changed = s.tokens.as_deref() != Some(&*tokens);
+            s.tokens = Some(tokens);
+            changed
+        };
+        if changed {
+            self.environment_changed();
+        }
+    }
+
+    /// The appearance set on the core (Rust's `set_color_scheme`):
+    /// `colorScheme()` follows it.
+    pub fn set_appearance(&mut self, appearance: nsh_core::platform::Appearance) {
+        let changed =
+            std::mem::replace(&mut self.shared.borrow_mut().appearance, appearance) != appearance;
+        if changed {
+            self.environment_changed();
+        }
+    }
+
+    /// What the user last gave the surface input with (`inputModality()`).
+    pub fn set_input_modality(&mut self, modality: nsh_core::platform::InputModality) {
+        let name = match modality {
+            nsh_core::platform::InputModality::Keyboard => "keyboard",
+            nsh_core::platform::InputModality::Pointer => "pointer",
+        };
+        let changed = self.shared.borrow_mut().input_modality.replace(name) != Some(name);
         if changed {
             self.environment_changed();
         }
@@ -850,11 +918,53 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let module = module.func("environmentJson", move || environment_json(&s.borrow().env));
     let s = shared.clone();
     let module = module.func("colorScheme", move || {
-        match s.borrow().env.color_scheme {
+        let s = s.borrow();
+        match s.appearance.resolve(s.env.color_scheme) {
             ColorScheme::Light => "light",
             ColorScheme::Dark => "dark",
         }
         .to_owned()
+    });
+    // The design token `name` in the appearance `dark` or not, as JSON
+    // (`null`: none).
+    let s = shared.clone();
+    let module = module.func("tokenJson", move |name: String, dark: bool| {
+        use nsh_core::element::Token;
+        let value = s.borrow().tokens.as_ref().and_then(|t| t.get(&name));
+        match value {
+            Some(Token::Color(c)) => {
+                let c = nsh_core::Color::from(if dark { c.dark } else { c.light });
+                serde_json::Value::from(format!("#{:08x}", c.0)).to_string()
+            }
+            Some(Token::Number(n)) => serde_json::Value::from(n).to_string(),
+            Some(Token::Font(f)) => serde_json::Value::from(&*f).to_string(),
+            _ => "null".to_owned(),
+        }
+    });
+    // `setColorScheme`: the root's `appearance` (the core, the platform's
+    // controls), and `colorScheme()` at once.
+    let s = shared.clone();
+    let module = module.func("setAppearance", move |name: String| -> bool {
+        use nsh_core::platform::Appearance;
+        let appearance = match name.as_str() {
+            "system" => Appearance::System,
+            "light" => Appearance::Light,
+            "dark" => Appearance::Dark,
+            _ => return false,
+        };
+        let mut s = s.borrow_mut();
+        s.appearance = appearance;
+        s.ops.push(Op::SetProp {
+            id: nsh_core::ROOT_ID,
+            prop: Prop::Appearance(appearance),
+        });
+        true
+    });
+    let s = shared.clone();
+    let module = module.func("appInfoJson", move || s.borrow().app_info.clone());
+    let s = shared.clone();
+    let module = module.func("inputModality", move || {
+        s.borrow().input_modality.unwrap_or("").to_owned()
     });
     let s = shared.clone();
     let module = module.func("perfMonitor", move || s.borrow().perf_monitor);
@@ -1123,6 +1233,10 @@ fn environment_json(env: &Environment) -> String {
         "fontScale": env.font_scale,
         "pixelRatio": env.pixel_ratio,
         "locale": env.locale.to_string(),
+        "horizontalSizeClass": env.horizontal_size_class().name(),
+        "verticalSizeClass": env.vertical_size_class().name(),
+        "screenReader": env.screen_reader,
+        "lifecycle": env.lifecycle.name(),
     })
     .to_string()
 }

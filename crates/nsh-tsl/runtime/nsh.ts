@@ -15,9 +15,11 @@ import {
 } from "nsh-reactive";
 import { bindProp, element, insert, prop, rootNode, spread } from "nsh:rt";
 import {
+  appInfoJson,
   colorScheme as colorSchemeName,
   environmentJson,
   hostAvailable,
+  inputModality as inputModalityName,
   hostCall,
   hostParams,
   hostPost,
@@ -27,7 +29,9 @@ import {
   setEnvironmentListener,
   setHostListener,
   setPerfMonitor,
+  setAppearance,
   setPerfMonitorMode,
+  tokenJson,
 } from "native:nsh";
 import { reduceMotion as reduceMotionNow } from "native:nsh-animated";
 import { insetsKey } from "nsh:navigation";
@@ -35,7 +39,10 @@ import { computedOrResource, linkedSignal as linkedSignalImpl, resource as resou
 import { Image as imageModule, WebView as webViewModule } from "nsh:rust:impl";
 // The declarations' types (the module imports this one's values back).
 import type {
+  AppInfo,
   FpsMode,
+  PanResponderCallbacks,
+  PanResponderInstance,
   GpuViewProps,
   ImageModule,
   InitializedResource,
@@ -47,6 +54,8 @@ import type {
   ResourceInfo,
   ResourceOptions,
   ResourceSource,
+  SizeClass,
+  Tokens,
   VideoProps,
   WebViewModule,
   WebViewProps,
@@ -59,9 +68,15 @@ import type {
   OS,
   OverlayProps,
   PixelSize,
+  ScreenEffectProps,
+  ScreenTransitionProps,
   ScrollProps,
+  ShaderEffectProps,
+  ShaderProps,
+  ShaderTransitionProps,
   Size,
   TextProps,
+  TouchProps,
   ViewProps,
 } from "nsh:types";
 
@@ -219,6 +234,30 @@ export function Overlay(props: OverlayProps): JSX.Element {
 export function List(props: any): any {
   return undefined;
 }
+export function Shader(props: ShaderProps): JSX.Element {
+  return undefined;
+}
+export function ShaderEffect(props: ShaderEffectProps): JSX.Element {
+  return undefined;
+}
+export function ShaderTransition(props: ShaderTransitionProps): JSX.Element {
+  return undefined;
+}
+export function ScreenEffect(props: ScreenEffectProps): JSX.Element {
+  return undefined;
+}
+export function ScreenTransition(props: ScreenTransitionProps): JSX.Element {
+  return undefined;
+}
+
+/** `PanResponder`: the responder events are not delivered on ts-lite yet
+ * (docs/nsh-integration.md), so its handlers are none. */
+export const PanResponder: { create(config: PanResponderCallbacks): PanResponderInstance } = {
+  create(config: PanResponderCallbacks): PanResponderInstance {
+    const handlers: TouchProps = {};
+    return { panHandlers: handlers };
+  },
+};
 
 // ----- the platform -----
 
@@ -277,6 +316,10 @@ interface EnvironmentFacts {
   fontScale: number;
   pixelRatio: number;
   locale: string;
+  horizontalSizeClass: SizeClass;
+  verticalSizeClass: SizeClass;
+  screenReader: boolean;
+  lifecycle: "active" | "inactive" | "background";
 }
 
 /** The environment now, read again when the platform reports a change. */
@@ -298,6 +341,58 @@ export function safeAreaInsets(): Accessor<Edges> {
 export const fontScale: Accessor<number> = (): number => facts$().fontScale;
 export const pixelRatio: Accessor<number> = (): number => facts$().pixelRatio;
 export const locale: Accessor<string> = (): string => facts$().locale;
+export const horizontalSizeClass: Accessor<SizeClass> = (): SizeClass => facts$().horizontalSizeClass;
+export const verticalSizeClass: Accessor<SizeClass> = (): SizeClass => facts$().verticalSizeClass;
+export const screenReaderEnabled: Accessor<boolean> = (): boolean => facts$().screenReader;
+export const lifecycle: Accessor<"active" | "inactive" | "background"> = (): "active" | "inactive" | "background" =>
+  facts$().lifecycle;
+/** What the user last gave the surface input with (reactive), `null`
+ * until the first input. */
+export const inputModality: Accessor<"keyboard" | "pointer" | null> = (): "keyboard" | "pointer" | null => {
+  environment();
+  const name = inputModalityName();
+  return name === "keyboard" ? "keyboard" : name === "pointer" ? "pointer" : null;
+};
+
+/** Shows the app in `scheme`'s appearance (`"system"`: the system's). */
+export function setColorScheme(scheme: "light" | "dark" | "system"): void {
+  if (!setAppearance(scheme)) throw new TypeError('setColorScheme: expected "light", "dark" or "system"');
+  environment.update((n: number): number => n + 1);
+}
+
+/** The app as it was built: `nsh.json`'s `"id"`, `"name"`, `"version"`
+ * and `"build"` (a development build). */
+export function appInfo(): AppInfo {
+  return JSON.parse<AppInfo>(appInfoJson());
+}
+
+/** `props` split in two: the properties `keys` names, and the others.
+ * Reads stay live (each property of either part reads `props`'s). */
+export function split<T extends object, K extends readonly (keyof T)[]>(
+  props: T,
+  keys: K,
+): [Pick<T, K[number]>, Omit<T, K[number]>] {
+  const source: any = props;
+  const picked: any = {};
+  const rest: any = {};
+  const names: string[] = [];
+  for (const k of keys) names.push(String(k));
+  for (const name of Object.keys(source)) {
+    const target: any = names.includes(name) ? picked : rest;
+    Object.defineProperty(target, name, { get: (): any => source[name], enumerable: true });
+  }
+  return [picked as Pick<T, K[number]>, rest as Omit<T, K[number]>];
+}
+
+// ----- design tokens -----
+
+/** The design token `name` of the app's theme in the appearance shown
+ * (reactive): a color as `#rrggbbaa`, a number, a font family. */
+export function token<K extends keyof Tokens>(name: K): Tokens[K] {
+  environment();
+  const value: any = JSON.parse<any>(tokenJson(name, colorSchemeName() === "dark"));
+  return value as Tokens[K];
+}
 
 // ----- the performance monitor -----
 

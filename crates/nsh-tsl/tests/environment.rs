@@ -1,0 +1,83 @@
+//! The environment's accessors on ts-lite (`horizontalSizeClass`,
+//! `screenReaderEnabled`, `lifecycle`, `inputModality`, `colorScheme`
+//! with `setColorScheme`), `appInfo()` and `split`.
+
+use nsh_core::{
+    EventKind, EventPayload, Op, Prop,
+    platform::{Appearance, InputModality},
+};
+
+fn take(app: &mut nsh_tsl::App) -> Vec<Op> {
+    let mut ops = Vec::new();
+    app.take_ops(&mut ops);
+    ops
+}
+
+fn text(ops: &[Op]) -> Vec<String> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::CreateText { text, .. } | Op::SetText { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn environment_accessors() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/environment.tsx"
+    )
+    .replace('\\', "/");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let mut app = match nsh_tsl::App::start(&path, &source) {
+        Ok(app) => app,
+        Err(e) => panic!("{e}"),
+    };
+    let ops = take(&mut app);
+    let lines = text(&ops);
+    assert_eq!(lines[1], "reader false active null", "{lines:?}");
+    assert_eq!(lines[2], "scheme light");
+    assert_eq!(lines[3], "app null true");
+    assert_eq!(lines[4], "split 1 true x a,c b");
+    assert_eq!(lines[5], "bad TypeError");
+    assert!(lines[0].starts_with("size "), "{lines:?}");
+
+    app.set_input_modality(InputModality::Keyboard);
+    assert_eq!(text(&take(&mut app))[1], "reader false active keyboard");
+
+    let mut env = nsh_core::platform::Environment::default();
+    env.screen_reader = true;
+    app.set_environment(&env);
+    assert!(text(&take(&mut app))[1].starts_with("reader true"));
+
+    let press = ops
+        .iter()
+        .find_map(|op| match op {
+            Op::Listen {
+                id,
+                event: EventKind::Press,
+                enabled: true,
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("a pressable");
+    app.dispatch_event(press, EventKind::Press, &EventPayload::None);
+    let ops = take(&mut app);
+    assert!(
+        ops.iter().any(|op| matches!(
+            op,
+            Op::SetProp {
+                prop: Prop::Appearance(Appearance::Dark),
+                ..
+            }
+        )),
+        "{ops:?}"
+    );
+    assert_eq!(text(&ops)[2], "scheme dark");
+}

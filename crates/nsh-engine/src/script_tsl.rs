@@ -164,11 +164,17 @@ impl Script {
         self.app.borrow_mut().set_perf_stats(stats);
     }
 
-    pub(crate) fn set_input_modality(&self, _: nsh_core::platform::InputModality) {}
+    pub(crate) fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
+        self.app.borrow_mut().set_input_modality(modality);
+    }
 
-    pub(crate) fn set_appearance(&self, _: nsh_core::platform::Appearance) {}
+    pub(crate) fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
+        self.app.borrow_mut().set_appearance(appearance);
+    }
 
-    pub(crate) fn set_tokens(&self, _: Arc<nsh_core::element::Tokens>) {}
+    pub(crate) fn set_tokens(&self, tokens: Arc<nsh_core::element::Tokens>) {
+        self.app.borrow_mut().set_tokens(tokens);
+    }
 
     pub(crate) fn set_theme_tokens(&self, _: nsh_core::element::ThemeTokens) {}
 
