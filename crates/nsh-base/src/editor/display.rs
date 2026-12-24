@@ -711,7 +711,9 @@ impl DisplayMap {
     /// of the line's `rows`), and how far the text after them moved. The rows
     /// before keep their breaks, as those depend on nothing past them, and so
     /// do the rows from the first one after the edit that starts where a row
-    /// did. `None` where the whole line has to be wrapped: lines `old` are
+    /// did (a sum of widths rounds by where it starts, so a word that exactly
+    /// fills a row can break otherwise than when the line is wrapped whole).
+    /// `None` where the whole line has to be wrapped: lines `old` are
     /// more than one, or are not one line up to `new_end`, the line is short,
     /// or something else than its text decides its breaks (labels, fonts, its
     /// indentation, whether it is ASCII).
@@ -1747,35 +1749,42 @@ fn drawn_range(fonts: &Fonts, rope: &Rope, range: &Range<usize>) -> Range<usize>
     range.start..cut_of(fonts, rope, range)
 }
 
-/// Where a row of more than [`DRAWN_CHARS`] bytes is cut, or its end: between
-/// graphemes and not inside a replaced range, whose label is one unit.
+/// Where a row of more than [`DRAWN_CHARS`] bytes is cut, or its end: after
+/// that many characters as shown, between graphemes. A replaced range is one
+/// of them, its label, however long its text is.
 #[cold]
 fn cut_of(fonts: &Fonts, rope: &Rope, range: &Range<usize>) -> usize {
     /// How far a grapheme's start is looked for.
     const REACH: usize = 64;
     let end = range.end.min(rope.len_bytes());
-    let first = rope.byte_to_char(range.start.min(end));
-    let (at, last) = (first + DRAWN_CHARS, rope.byte_to_char(end));
+    let labels = &fonts.replaced;
+    let labels = &labels[labels.partition_point(|m| m.range.start < range.start)..];
+    // The text after the labels passed, and how much of it is drawn.
+    let mut from = rope.byte_to_char(range.start.min(end));
+    let mut left = DRAWN_CHARS;
+    for label in labels.iter().take_while(|m| m.range.end <= end) {
+        let before = rope.byte_to_char(label.range.start) - from;
+        if before >= left {
+            break;
+        }
+        left -= before + 1;
+        from = rope.byte_to_char(label.range.end);
+    }
+    let last = rope.byte_to_char(end);
+    let at = from + left;
     if at >= last {
         return range.end;
     }
     let cut = rope.char_to_byte(at);
-    let near = rope.char_to_byte(at - REACH);
+    let near = rope.char_to_byte(at.saturating_sub(REACH).max(from));
     let around = slice_text(rope, near..rope.char_to_byte((at + REACH).min(last)));
-    let cut = around
+    around
         .grapheme_indices(true)
         .map(|(offset, _)| near + offset)
         .take_while(|&offset| offset <= cut)
         .last()
         .filter(|&offset| offset > near)
-        .unwrap_or(cut);
-    let labels = &fonts.replaced;
-    let before = labels.partition_point(|m| m.range.start < cut);
-    match before.checked_sub(1).map(|i| &labels[i].range) {
-        Some(label) if label.end > cut && label.start > range.start => label.start,
-        Some(label) if label.end > cut => label.end.min(range.end),
-        _ => cut,
-    }
+        .unwrap_or(cut)
 }
 
 /// What `changes` replaced, as a range of the text after them; `None` for no
@@ -4325,17 +4334,27 @@ mod tests {
     }
 
     #[test]
-    fn a_label_at_the_cut_is_not_split() {
-        let text = "a".repeat(DRAWN_CHARS * 2);
+    fn a_label_counts_as_one_character_drawn() {
+        let text = "a".repeat(DRAWN_CHARS * 3);
         let buffer = Buffer::new(&text);
         let mut map = map(&buffer, None, vec![]);
+        // Over the cut: the label shows, and what is left after it.
         let label = DRAWN_CHARS - 5..DRAWN_CHARS + 5;
-        map.set_replaced(&buffer, vec![labeled(label.clone(), 30.0)]);
-        assert_eq!(map.drawn(&buffer, 0), 0..label.start);
-        // One over all that would be drawn shows.
-        map.set_replaced(&buffer, vec![labeled(0..DRAWN_CHARS + 5, 30.0)]);
+        map.set_replaced(&buffer, vec![labeled(label, 30.0)]);
+        assert_eq!(map.drawn(&buffer, 0), 0..DRAWN_CHARS + 9);
+        // One that is the last character drawn, and one just past them.
+        map.set_replaced(
+            &buffer,
+            vec![labeled(DRAWN_CHARS - 1..DRAWN_CHARS + 5, 30.0)],
+        );
         assert_eq!(map.drawn(&buffer, 0), 0..DRAWN_CHARS + 5);
-        assert_eq!(map.x_of(&buffer, text.len()), px(30.0));
+        map.set_replaced(&buffer, vec![labeled(DRAWN_CHARS..DRAWN_CHARS + 5, 30.0)]);
+        assert_eq!(map.drawn(&buffer, 0), 0..DRAWN_CHARS);
+        // A long text shown as a short label leaves the row whole.
+        map.set_replaced(&buffer, vec![labeled(5..text.len() - 5, 30.0)]);
+        assert_eq!(map.drawn(&buffer, 0), 0..text.len());
+        assert_eq!(map.row_text(&buffer, 0).text, "a".repeat(10));
+        assert_eq!(map.x_of(&buffer, text.len()), px(130.0));
     }
 
     #[test]

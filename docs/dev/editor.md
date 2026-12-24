@@ -103,10 +103,11 @@ by the line height. New decorations lay out again only the lines whose fonts cha
 
 A row draws at most 10 000 characters (`DRAWN_CHARS`, Monaco's `stopRenderingLineAfter`), as text engines lay a
 paragraph out whole: `DisplayMap::drawn` is the part of a row that is drawn, cut between graphemes and never inside a
-label, and a muted `⋯` follows it. Everything else keeps the whole row: the buffer, selections, copying, search and
-edits. What is placed past the cut (a caret, the end of a selection, a match revealed) is placed at it, and a press
-right of it puts the caret there. With `softWrap` an edit of a line longer than 10 000 bytes wraps again only from two
-rows before it to the first row that starts where one did (`DisplayMap::rewrap`).
+label (which counts as one character, however long its text), and a muted `⋯` follows it. Everything else keeps the
+whole row: the buffer, selections, copying, search and edits. What is placed past the cut (a caret, the end of a
+selection, a match revealed) is placed at it, and a press right of it puts the caret there. With `softWrap` an edit of
+a line longer than 10 000 bytes wraps again only from two rows before it to the first row that starts where one did
+(`DisplayMap::rewrap`).
 
 ### Rendering and virtualization
 
