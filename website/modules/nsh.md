@@ -2888,7 +2888,7 @@ function Key(props: { label: string }) {
 
 ### AudioPlayer
 
-A player takes an asset, a `file:` URL, a `data:` URI, a `blob:` URL (revoking it once the player is made is fine) or an
+A player takes an asset, a `file:` URL, a `data:` URI, a `blob:` URL (it can be revoked from `load` on) or an
 `http(s)` URL `network` grants. It loads nothing until `play()` or `preload()`. Its `state` and `currentTime` follow the platform's reports:
 `load` comes once it knows its duration (`Infinity` for a live stream), `progress` about four times a second while it
 plays and after a seek, `buffer` when it waits for data, `end` when it played to its end (a player that loops starts

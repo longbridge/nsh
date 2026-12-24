@@ -2705,7 +2705,7 @@ function Key(props: { label: string }) {
 
 ### AudioPlayer
 
-播放器接受打包资源、`file:` URL、`data:` URI、`blob:` URL（创建播放器之后即可撤销）以及 `network` 授权的 `http(s)` URL。它在 `play()` 或 `preload()` 之前什么都不加载。它的 `state` 和 `currentTime` 跟随平台的报告：知道时长后来一次 `load`（直播流为 `Infinity`），播放期间以及跳转之后约每秒四次 `progress`，等待数据时 `buffer`，播到结尾时 `end`（循环的播放器则从头再播）。`play()` 在开始播放后 resolve，出错时按 `error` 报告的原因 reject。播放器在 `dispose()` 时停止，或在创建它的一方离开时停止：播放期间请一直持有它。
+播放器接受打包资源、`file:` URL、`data:` URI、`blob:` URL（从 `load` 起即可撤销）以及 `network` 授权的 `http(s)` URL。它在 `play()` 或 `preload()` 之前什么都不加载。它的 `state` 和 `currentTime` 跟随平台的报告：知道时长后来一次 `load`（直播流为 `Infinity`），播放期间以及跳转之后约每秒四次 `progress`，等待数据时 `buffer`，播到结尾时 `end`（循环的播放器则从头再播）。`play()` 在开始播放后 resolve，出错时按 `error` 报告的原因 reject。播放器在 `dispose()` 时停止，或在创建它的一方离开时停止：播放期间请一直持有它。
 
 ```tsx
 import { AudioPlayer, signal } from "nsh";
