@@ -69,6 +69,9 @@ enum Rec {
     Num(f64),
     Str(Rc<str>),
     List(Rc<Vec<Rec>>),
+    /// An animated value (`{ "__av": id }`): read by the canvas while it
+    /// draws.
+    Node(nsh_core::animation::NodeId),
 }
 
 impl Rec {
@@ -86,6 +89,9 @@ impl Rec {
                 Rec::List(Rc::new(items.into_iter().map(Rec::from_json).collect()))
             }
             Value::Object(o) if o.contains_key("nan") => Rec::Num(f64::NAN),
+            Value::Object(o) if o.contains_key("__av") => {
+                Rec::Node(o["__av"].as_f64().unwrap_or(0.0) as nsh_core::animation::NodeId)
+            }
             Value::Object(_) => Rec::Null,
         }
     }
@@ -171,7 +177,14 @@ impl HostInput for Rec {
             Rec::Bool(b) => *b,
             Rec::Num(n) => *n != 0.0 && !n.is_nan(),
             Rec::Str(s) => !s.is_empty(),
-            Rec::List(_) => true,
+            Rec::List(_) | Rec::Node(_) => true,
+        }
+    }
+
+    fn animated_node(&self) -> Option<nsh_core::animation::NodeId> {
+        match self {
+            Rec::Node(node) => Some(*node),
+            _ => None,
         }
     }
 }
@@ -211,7 +224,7 @@ fn hit(recorded: &str, path: &str, x: f64, y: f64, evenodd: bool, stroke: bool) 
     let Ok(drawing) = decode(&RecList(recorded), 0, len) else {
         return false;
     };
-    // Animated values are not recorded on ts-lite yet: none to read.
+    // As nsh-js's hit tests: animated values count as 0.
     let slot = |_| 0.0;
     let point = nsh_core::geometry::point(Points(x as f32), Points(y as f32));
     let rule = if evenodd {

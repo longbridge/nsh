@@ -1,0 +1,576 @@
+//! `nsh`'s animations on ts-lite: the host side of `runtime/animated.ts`
+//! (`AnimatedNode`, `AnimatedValue`, `Animated`, `Easing`, `createMotion`,
+//! `motions`, `LayoutAnimation`). As on nsh-js, everything runs in the
+//! core's animation graph: TypeScript only describes it. Its operations
+//! cross as JSON arrays (`[ANIMATION_*, node, ...]`, the codes nsh-js's
+//! `nsh/animated` encodes with) and are decoded here into
+//! [`AnimationOp`]s, the easings, keyframes, motions and layout animations
+//! with the core's decoders (`nsh_core::js::animation`). The core reports
+//! an animation's end (or a value read) to [`App::animations_finished`],
+//! which settles its promise in TypeScript.
+//!
+//! Temporary (docs/nsh-integration.md): ts-lite has no finalizers, so
+//! nodes and composites are never released; derived nodes made by the
+//! same operation are one node (as nsh-js's while both live), which keeps
+//! a binding that derives again on each run from growing the graph.
+
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+use nsh_core::{
+    Color, Command, LayoutAnimation, Op,
+    animation::{
+        AnimationOp, Composite, Driver, Easing, Extrapolate, MathOp, MotionChannel, NodeId,
+        Operand, Output,
+    },
+    js::{
+        animation as decode,
+        host::{HostCx, HostValue},
+        protocol::*,
+    },
+};
+use serde_json::{Value, json};
+use ts_lite::{HostError, HostModule, Root, TsFunc};
+
+use crate::{App, Json, Shared, style::animated_value};
+
+/// The function the runtime gives the ends of animations and value reads
+/// to: `[[id, finished, value], ...]` as JSON.
+type FinishedListener = TsFunc<(String,), ()>;
+
+/// The animations' part of [`Shared`].
+#[derive(Default)]
+pub(crate) struct Animations {
+    /// Live derived nodes by their operation (made with node 0).
+    derived: HashMap<String, NodeId>,
+    listener: Option<Root<FinishedListener>>,
+}
+
+impl App {
+    /// The core's native animations (or value reads) ended: their promises
+    /// settle (and `start` callbacks run).
+    pub fn animations_finished(&mut self, finished: &[nsh_core::animation::Finished]) {
+        if finished.is_empty() {
+            return;
+        }
+        let Some(listener) = self.shared.borrow_mut().animations.listener.take() else {
+            return;
+        };
+        let list: Vec<Value> = finished
+            .iter()
+            .map(|f| json!([f.animation, f.finished, f.value]))
+            .collect();
+        let result = listener.call(&mut self.vm, (Value::Array(list).to_string(),));
+        self.shared.borrow_mut().animations.listener = Some(listener);
+        if let Err(e) = result {
+            log::error!(target: "js", "uncaught: {e}");
+        }
+        if let Err(e) = self.vm.run_microtasks() {
+            log::error!(target: "js", "uncaught: {e}");
+        }
+    }
+}
+
+fn error(message: impl std::fmt::Display) -> HostError {
+    HostError::type_error(format!("nsh/animated: {message}"))
+}
+
+fn parse(json: &str) -> Result<Value, HostError> {
+    serde_json::from_str(json).map_err(error)
+}
+
+/// The values of an encoded operation, read in order.
+struct Reader<'a> {
+    items: &'a [Value],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn value(&mut self) -> &'a Value {
+        let v = self.items.get(self.pos).unwrap_or(&Value::Null);
+        self.pos += 1;
+        v
+    }
+
+    fn number(&mut self) -> Result<f32, HostError> {
+        self.value()
+            .as_f64()
+            .map(|n| n as f32)
+            .ok_or_else(|| error("expected a number"))
+    }
+
+    fn id(&mut self) -> Result<u32, HostError> {
+        Ok(self.number()? as u32)
+    }
+
+    fn string(&mut self) -> &'a str {
+        self.value().as_str().unwrap_or_default()
+    }
+
+    /// A node (`{ __av }`) or a number.
+    fn operand(&mut self) -> Result<Operand, HostError> {
+        let v = self.value();
+        match animated_value(v) {
+            Some(node) => Ok(Operand::Node(node)),
+            None => v
+                .as_f64()
+                .map(|n| Operand::Const(n as f32))
+                .ok_or_else(|| error("expected an animated node or a number")),
+        }
+    }
+}
+
+/// Decodes encoded operation `json` (`[ANIMATION_*, node, ...]`).
+fn decode_op(json: &str) -> Result<AnimationOp, HostError> {
+    let value = parse(json)?;
+    let items = value
+        .as_array()
+        .ok_or_else(|| error("expected an operation"))?;
+    let mut r = Reader { items, pos: 0 };
+    let code = r.number()? as i32;
+    let node = r.id()?;
+    Ok(match code {
+        ANIMATION_VALUE => AnimationOp::CreateValue {
+            node,
+            value: r.number()?,
+        },
+        ANIMATION_INTERPOLATE => {
+            let input = r.id()?;
+            let input_range = r
+                .value()
+                .as_array()
+                .ok_or_else(|| error("interpolate: inputRange must be an array"))?
+                .iter()
+                .map(|v| v.as_f64().unwrap_or(0.0) as f32)
+                .collect();
+            let output = output(r.value())?;
+            let extrapolate = |name: &str| match name {
+                "extend" => Extrapolate::Extend,
+                "identity" => Extrapolate::Identity,
+                _ => Extrapolate::Clamp,
+            };
+            let extrapolate_left = extrapolate(r.string());
+            let extrapolate_right = extrapolate(r.string());
+            AnimationOp::CreateInterpolate {
+                node,
+                input,
+                input_range,
+                output,
+                extrapolate_left,
+                extrapolate_right,
+                easing: decode::easing(&Json(r.value().clone())).unwrap_or(Easing::Linear),
+            }
+        }
+        ANIMATION_MATH => {
+            let op = match r.string() {
+                "add" => MathOp::Add,
+                "sub" => MathOp::Sub,
+                "mul" => MathOp::Mul,
+                "mod" => MathOp::Mod,
+                _ => MathOp::Div,
+            };
+            AnimationOp::CreateMath {
+                node,
+                op,
+                a: r.operand()?,
+                b: r.operand()?,
+            }
+        }
+        ANIMATION_DIFF_CLAMP => AnimationOp::CreateDiffClamp {
+            node,
+            input: r.id()?,
+            min: r.operand()?,
+            max: r.operand()?,
+            snap: r.value().as_bool().unwrap_or(false),
+        },
+        ANIMATION_SET => AnimationOp::Set {
+            node,
+            value: r.number()?,
+        },
+        ANIMATION_START => AnimationOp::Start {
+            node,
+            animation: r.id()?,
+            driver: driver(r.value())?,
+        },
+        ANIMATION_STOP => AnimationOp::Stop { node },
+        // `node` carries the animation id here.
+        ANIMATION_START_COMPOSITE => AnimationOp::StartComposite {
+            animation: node,
+            key: r.id()?,
+            spec: composite(r.value(), 0)?,
+        },
+        ANIMATION_STOP_ANIMATION => AnimationOp::StopAnimation { animation: node },
+        ANIMATION_RESET_COMPOSITE => AnimationOp::ResetComposite { key: node },
+        ANIMATION_SET_OFFSET => AnimationOp::SetOffset {
+            node,
+            offset: r.number()?,
+        },
+        ANIMATION_FLATTEN_OFFSET => AnimationOp::FlattenOffset { node },
+        ANIMATION_EXTRACT_OFFSET => AnimationOp::ExtractOffset { node },
+        ANIMATION_READ => AnimationOp::Read {
+            node,
+            request: r.id()?,
+        },
+        other => return Err(error(format!("unknown operation {other}"))),
+    })
+}
+
+/// An interpolation's `outputRange`: numbers, angles (`"45deg"`, `"1rad"`,
+/// in degrees) or colors.
+fn output(outputs: &Value) -> Result<Output, HostError> {
+    let items = outputs
+        .as_array()
+        .ok_or_else(|| error("interpolate: outputRange must be an array"))?;
+    let Some(first) = items.first().and_then(Value::as_str) else {
+        return Ok(Output::Numbers(
+            items
+                .iter()
+                .map(|v| v.as_f64().unwrap_or(0.0) as f32)
+                .collect(),
+        ));
+    };
+    if first.ends_with("deg") || first.ends_with("rad") {
+        let mut degrees = Vec::with_capacity(items.len());
+        for item in items {
+            let item = item.as_str().unwrap_or_default();
+            let value = match (item.strip_suffix("deg"), item.strip_suffix("rad")) {
+                (Some(d), _) => d.trim().parse::<f32>().ok(),
+                (_, Some(r)) => r.trim().parse::<f32>().ok().map(f32::to_degrees),
+                _ => None,
+            };
+            degrees
+                .push(value.ok_or_else(|| error(format!("interpolate: invalid angle {item:?}")))?);
+        }
+        return Ok(Output::Numbers(degrees));
+    }
+    let mut colors = Vec::with_capacity(items.len());
+    for item in items {
+        let color = item
+            .as_str()
+            .and_then(Color::parse)
+            .ok_or_else(|| error("interpolate: invalid color in outputRange"))?;
+        colors.push(color.0);
+    }
+    Ok(Output::Colors(colors))
+}
+
+/// A driver: `{ kind, to, config }` (`to` read from `config.toValue` when
+/// absent), the config's fields as `Animated`'s and a value's methods
+/// take them.
+fn driver(spec: &Value) -> Result<Driver, HostError> {
+    let config = spec.get("config").unwrap_or(&Value::Null);
+    let num = |key: &str| config.get(key).and_then(Value::as_f64).map(|v| v as f32);
+    let to = spec
+        .get("to")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .or_else(|| num("toValue"))
+        .unwrap_or(0.0);
+    Ok(
+        match spec.get("kind").and_then(Value::as_str).unwrap_or_default() {
+            "timing" => Driver::Timing {
+                to,
+                duration_ms: num("duration").unwrap_or(300.0),
+                easing: config
+                    .get("easing")
+                    .and_then(|e| decode::easing(&Json(e.clone())))
+                    .unwrap_or(Easing::EaseInOut),
+                delay_ms: num("delay").unwrap_or(0.0),
+                frame_rate: num("frameRate"),
+            },
+            "spring" => Driver::Spring {
+                to,
+                stiffness: num("stiffness").unwrap_or(170.0),
+                damping: num("damping").unwrap_or(26.0),
+                mass: num("mass").unwrap_or(1.0),
+                velocity: num("velocity"),
+                frame_rate: num("frameRate"),
+            },
+            "decay" => Driver::Decay {
+                velocity: num("velocity"),
+                deceleration: num("deceleration").unwrap_or(0.998),
+                clamp: match config.get("clamp") {
+                    Some(Value::Array(bounds)) if bounds.len() == 2 => Some((
+                        bounds[0].as_f64().unwrap_or(0.0) as f32,
+                        bounds[1].as_f64().unwrap_or(0.0) as f32,
+                    )),
+                    None | Some(Value::Null) => None,
+                    Some(_) => return Err(error("decay: `clamp` must be [min, max]")),
+                },
+                bounce: num("bounce").unwrap_or(0.0),
+                frame_rate: num("frameRate"),
+            },
+            other => return Err(error(format!("unknown animation type `{other}`"))),
+        },
+    )
+}
+
+/// Motion `motion` (a preset's name or a spec) with `options` (its timing,
+/// ...) over it: a preset named with options is the preset's data
+/// (`motions`) with them, as nsh-js's `motion_with`.
+fn motion_with(motion: &Value, options: &Value) -> Value {
+    let Some(options) = options.as_object() else {
+        return motion.clone();
+    };
+    let base = match motion {
+        Value::String(name) => match tables()["motions"].get(name) {
+            Some(preset) => preset.clone(),
+            None => return motion.clone(),
+        },
+        other => other.clone(),
+    };
+    let mut merged = match base {
+        Value::Object(o) => o,
+        _ => return motion.clone(),
+    };
+    for (k, v) in options {
+        merged.insert(k.clone(), v.clone());
+    }
+    Value::Object(merged)
+}
+
+/// A composite: `{ type, ... }` as `runtime/animated.ts` describes it.
+fn composite(spec: &Value, depth: u32) -> Result<Composite, HostError> {
+    if depth > 64 || !spec.is_object() {
+        return Err(error("invalid composite"));
+    }
+    let children = |key: &str| -> Result<Vec<Composite>, HostError> {
+        spec.get(key)
+            .and_then(Value::as_array)
+            .map(|list| list.iter().map(|c| composite(c, depth + 1)).collect())
+            .unwrap_or(Ok(Vec::new()))
+    };
+    let node = || spec.get("node").and_then(Value::as_f64).unwrap_or(0.0) as NodeId;
+    Ok(
+        match spec.get("type").and_then(Value::as_str).unwrap_or_default() {
+            "run" => Composite::Run {
+                node: node(),
+                driver: driver(spec.get("driver").unwrap_or(&Value::Null))?,
+            },
+            "sequence" => Composite::Sequence(children("children")?),
+            "parallel" => Composite::Parallel {
+                children: children("children")?,
+                stop_together: spec
+                    .get("stopTogether")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            },
+            "delay" => {
+                Composite::Delay(spec.get("ms").and_then(Value::as_f64).unwrap_or(0.0) as f32)
+            }
+            "loop" => Composite::Loop {
+                child: Box::new(composite(
+                    spec.get("child").unwrap_or(&Value::Null),
+                    depth + 1,
+                )?),
+                iterations: spec
+                    .get("iterations")
+                    .and_then(Value::as_f64)
+                    .filter(|n| *n >= 0.0)
+                    .map(|n| n as u32),
+                reset: spec.get("reset").and_then(Value::as_bool).unwrap_or(true),
+            },
+            // `Animated.keyframes` / `value.keyframes`: the tree is made
+            // natively from the config (with `keyframes` given apart).
+            "keyframes" => {
+                let mut config = match spec.get("config") {
+                    Some(Value::Object(o)) => o.clone(),
+                    _ => serde_json::Map::new(),
+                };
+                if let Some(frames) = spec.get("keyframes") {
+                    config.insert("keyframes".into(), frames.clone());
+                }
+                decode::keyframes_composite(&Json(Value::Object(config)), node())
+            }
+            // A motion's `play`: its channels' nodes (by
+            // `MotionChannel::ALL`), the motion and its options; `reduced`
+            // lands it at its end without moving.
+            "motion" => {
+                let nodes = spec.get("nodes").and_then(Value::as_array);
+                let nodes: [NodeId; 9] = std::array::from_fn(|i| {
+                    nodes
+                        .and_then(|n| n.get(i))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0) as NodeId
+                });
+                let motion = motion_with(
+                    spec.get("motion").unwrap_or(&Value::Null),
+                    spec.get("options").unwrap_or(&Value::Null),
+                );
+                let motion = decode::motion_spec(&Json(motion))
+                    .ok_or_else(|| error("motion: unknown motion"))?;
+                motion.composite(
+                    &nodes,
+                    spec.get("reduced")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                )
+            }
+            other => return Err(error(format!("unknown composite `{other}`"))),
+        },
+    )
+}
+
+/// The core's tables (`nsh_core::js::animation::tables`), made once.
+fn tables() -> &'static Value {
+    static TABLES: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    TABLES.get_or_init(decode::tables)
+}
+
+/// [`tables`] as the runtime takes them: `types` and `properties` as
+/// objects naming each name as itself (`LayoutAnimation.Types`).
+fn runtime_tables() -> String {
+    let mut t = tables().clone();
+    for key in ["types", "properties"] {
+        let names: serde_json::Map<String, Value> = t[key]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|n| n.as_str())
+                    .map(|n| (n.to_owned(), Value::from(n)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        t[key] = Value::Object(names);
+    }
+    // A motion's channels in `MotionChannel::ALL`'s order (the order of a
+    // motion composite's `nodes`), each with its value at rest.
+    t["channels"] = MotionChannel::ALL
+        .iter()
+        .map(|c| json!([c.name(), c.identity()]))
+        .collect();
+    t.to_string()
+}
+
+fn numbers(values: &[f32]) -> String {
+    Value::Array(values.iter().map(|&v| json!(v)).collect()).to_string()
+}
+
+/// `native:nsh-animated`: what `runtime/animated.ts` asks the host.
+pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
+    let module = HostModule::new("native:nsh-animated");
+    // A value's, a composite's or a read's operation.
+    let s = shared.clone();
+    let module = module.func("send", move |json: String| -> Result<(), HostError> {
+        let op = decode_op(&json)?;
+        s.borrow_mut().ops.push(Op::Animation(op));
+        Ok(())
+    });
+    // A derived node's operation, made with candidate node `node`: the id
+    // of the node it makes (an earlier node made by the same operation).
+    let s = shared.clone();
+    let module = module.func("derive", move |json: String| -> Result<f64, HostError> {
+        let mut op = decode_op(&json)?;
+        let (AnimationOp::CreateInterpolate { node, .. }
+        | AnimationOp::CreateDiffClamp { node, .. }
+        | AnimationOp::CreateMath { node, .. }) = &mut op
+        else {
+            return Err(error("expected a derived node"));
+        };
+        let id = std::mem::replace(node, 0);
+        let key = format!("{op:?}");
+        let mut s = s.borrow_mut();
+        if let Some(&existing) = s.animations.derived.get(&key) {
+            return Ok(f64::from(existing));
+        }
+        s.animations.derived.insert(key, id);
+        let (AnimationOp::CreateInterpolate { node, .. }
+        | AnimationOp::CreateDiffClamp { node, .. }
+        | AnimationOp::CreateMath { node, .. }) = &mut op
+        else {
+            unreachable!()
+        };
+        *node = id;
+        s.ops.push(Op::Animation(op));
+        Ok(f64::from(id))
+    });
+    let module = module.func("tables", runtime_tables);
+    // The values driver `json` (`{ kind, config }`) moves through from
+    // `from`, one per frame at `fps`.
+    let module = module.func(
+        "sampleDriver",
+        |json: String, from: f64, fps: f64| -> Result<String, HostError> {
+            let driver = driver(&parse(&json)?)?;
+            let step = 1.0 / fps.clamp(1.0, 1000.0);
+            Ok(numbers(&nsh_core::animation::sample_driver(
+                driver,
+                from as f32,
+                step,
+                nsh_core::animation::MAX_SAMPLES,
+            )))
+        },
+    );
+    let module = module.func(
+        "sampleEasing",
+        |json: String, count: f64| -> Result<String, HostError> {
+            let easing = decode::easing(&Json(parse(&json)?)).unwrap_or(Easing::Linear);
+            let count = if count.is_finite() {
+                (count.max(0.0) as usize).min(nsh_core::animation::MAX_SAMPLES)
+            } else {
+                0
+            };
+            Ok(numbers(&nsh_core::animation::sample_easing(easing, count)))
+        },
+    );
+    // Where the channels of motion `json` start (`null` for those it does
+    // not move), by `MotionChannel::ALL`.
+    let module = module.func("motionStart", |json: String| -> Result<String, HostError> {
+        let mut starts = [None; 9];
+        if let Some(spec) = decode::motion_spec(&Json(parse(&json)?)) {
+            for (channel, start) in spec.start_values() {
+                starts[channel.index()] = Some(start);
+            }
+        }
+        Ok(json!(starts).to_string())
+    });
+    // How many steps item `index` of `count` waits in a stagger counted
+    // from `from` (JSON; empty: the first).
+    let module = module.func(
+        "staggerDelay",
+        |from: String, index: f64, count: f64| -> f64 {
+            let from = serde_json::from_str(&from).unwrap_or(Value::Null);
+            f64::from(nsh_core::animation::stagger_delay(
+                index.max(0.0) as usize,
+                count.max(0.0) as usize,
+                decode::stagger_from(&Json(from)),
+            ))
+        },
+    );
+    // `LayoutAnimation.configureNext(config)`: the next commit's changes
+    // animate. Returns how long until its last phase ends, in ms (native
+    // hosts report no layout completion; nsh-js times it the same way).
+    let s = shared.clone();
+    let module = module.func(
+        "configureLayout",
+        move |json: String| -> Result<f64, HostError> {
+            let config = parse(&json)?;
+            let layout = <LayoutAnimation as HostValue>::decode(
+                &Json(config.clone()),
+                &mut HostCx::default(),
+            )
+            .unwrap_or_default();
+            let ms = [layout.create, layout.update, layout.delete]
+                .into_iter()
+                .flatten()
+                .map(|phase| phase.delay_ms + phase.run_ms().max(0.0))
+                .filter(|ms| ms.is_finite())
+                .reduce(f32::max)
+                .map(f64::from)
+                .or_else(|| config.get("duration").and_then(Value::as_f64))
+                .unwrap_or(0.0);
+            s.borrow_mut().ops.push(Op::Command {
+                id: nsh_core::ROOT_ID,
+                command: Command::LayoutAnimation(layout),
+            });
+            Ok(ms.ceil())
+        },
+    );
+    let s = shared.clone();
+    let module = module.func("reduceMotion", move || s.borrow().env.reduce_motion);
+    let s = shared.clone();
+    module.func(
+        "setFinishedListener",
+        move |cx: &mut ts_lite::HostCx, f: FinishedListener| {
+            s.borrow_mut().animations.listener = Some(Root::new(cx, &f));
+        },
+    )
+}

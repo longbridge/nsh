@@ -113,7 +113,9 @@ impl Script {
         self.app.borrow_mut().host_reply(id, result);
     }
 
-    pub(crate) fn animations_finished(&self, _: &[nsh_core::animation::Finished]) {}
+    pub(crate) fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
+        self.app.borrow_mut().animations_finished(finished);
+    }
 
     pub(crate) fn take_ops(&self, out: &mut Vec<Op>, _: &mut Vec<std::ops::Range<usize>>) {
         self.app.borrow_mut().take_ops(out);
