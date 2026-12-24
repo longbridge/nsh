@@ -119,6 +119,25 @@ interface __NshWebHost {
   randomUUID(): string;
   /** Throws a `TypeError` for an invalid URL. */
   parseUrl(url: string, base: string | undefined): __NshWhatwgUrl;
+  /** Opens a WebSocket to `url` (the `websocket` module's connection),
+   * telling `sink` what happens. */
+  webSocket(url: string, sink: __NshSocketSink): __NshSocketLink;
+}
+
+/** What a `WebSocket` hears of its connection. */
+interface __NshSocketSink {
+  opened(): void;
+  text(data: string): void;
+  binary(bytes: Uint8Array): void;
+  /** The connection failed (an `error` event, then `closed`). */
+  failed(): void;
+  closed(code: number, reason: string, clean: boolean): void;
+}
+
+/** A `WebSocket`'s connection. */
+interface __NshSocketLink {
+  send(data: string | Uint8Array): void;
+  close(code: number | undefined, reason: string | undefined): void;
 }
 
 /** Installs the host (`nsh:web`, at the runtime's start). */
@@ -1509,5 +1528,169 @@ namespace crypto {
   /** A random version 4 UUID, from the system's secure source. */
   export function randomUUID(): string {
     return __nshHost().randomUUID();
+  }
+}
+
+// ----- WebSocket -----
+
+interface MessageEventInit<T = any> extends EventInit {
+  data?: T;
+  origin?: string;
+  lastEventId?: string;
+}
+
+class MessageEvent<T = any> extends Event {
+  readonly data: T;
+  readonly origin: string;
+  readonly lastEventId: string;
+  constructor(type: string, init?: MessageEventInit<T>) {
+    super(type, init);
+    this.data = init?.data as T;
+    this.origin = init?.origin ?? "";
+    this.lastEventId = init?.lastEventId ?? "";
+  }
+}
+
+interface CloseEventInit extends EventInit {
+  code?: number;
+  reason?: string;
+  wasClean?: boolean;
+}
+
+class CloseEvent extends Event {
+  readonly code: number;
+  readonly reason: string;
+  readonly wasClean: boolean;
+  constructor(type: string, init?: CloseEventInit) {
+    super(type, init);
+    this.code = init?.code ?? 0;
+    this.reason = init?.reason ?? "";
+    this.wasClean = init?.wasClean ?? false;
+  }
+}
+
+type BinaryType = "blob" | "arraybuffer";
+
+/** The WHATWG `WebSocket`, over the `websocket` module's connection (the
+ * host's transport and its capability checks). Subprotocols and
+ * extensions are not negotiated: `protocol` and `extensions` stay `""`. */
+class WebSocket extends EventTarget {
+  static readonly CONNECTING: 0 = 0;
+  static readonly OPEN: 1 = 1;
+  static readonly CLOSING: 2 = 2;
+  static readonly CLOSED: 3 = 3;
+  readonly CONNECTING: 0 = 0;
+  readonly OPEN: 1 = 1;
+  readonly CLOSING: 2 = 2;
+  readonly CLOSED: 3 = 3;
+  readonly url: string;
+  readonly protocol: string = "";
+  readonly extensions: string = "";
+  readonly bufferedAmount: number = 0;
+  binaryType: BinaryType = "blob";
+  onopen: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+  __state = 0;
+  __link: __NshSocketLink;
+
+  constructor(url: string | URL, protocols?: string | string[]) {
+    super();
+    const href = typeof url === "string" ? url : url.href;
+    const parsed = new URL(href);
+    if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+      throw new DOMException(`The URL's scheme must be "ws" or "wss": ${href}`, "SyntaxError");
+    }
+    if (parsed.hash !== "") {
+      throw new DOMException("The URL contains a fragment identifier", "SyntaxError");
+    }
+    this.url = parsed.href;
+    const socket = this;
+    this.__link = __nshHost().webSocket(this.url, {
+      opened: (): void => {
+        if (socket.__state !== 0) return;
+        socket.__state = 1;
+        socket.__fire(new Event("open"), socket.onopen);
+      },
+      text: (data: string): void => {
+        if (socket.__state !== 1) return;
+        socket.__message(new MessageEvent<any>("message", { data: data, origin: socket.__origin() }));
+      },
+      binary: (bytes: Uint8Array): void => {
+        if (socket.__state !== 1) return;
+        const data: any = socket.binaryType === "arraybuffer" ? bytes.slice().buffer : new Blob([bytes]);
+        socket.__message(new MessageEvent<any>("message", { data: data, origin: socket.__origin() }));
+      },
+      failed: (): void => {
+        if (socket.__state === 3) return;
+        socket.__fire(new Event("error"), socket.onerror);
+      },
+      closed: (code: number, reason: string, clean: boolean): void => {
+        if (socket.__state === 3) return;
+        socket.__state = 3;
+        const event = new CloseEvent("close", { code: code, reason: reason, wasClean: clean });
+        const handler = socket.onclose;
+        if (handler !== null) {
+          try {
+            handler(event);
+          } catch (e) {
+            console.error(e);
+          }
+        }
+        socket.dispatchEvent(event);
+      },
+    });
+  }
+
+  get readyState(): number {
+    return this.__state;
+  }
+
+  send(data: string | ArrayBuffer | ArrayBufferView | Blob): void {
+    if (this.__state === 0) throw new DOMException("Still in CONNECTING state", "InvalidStateError");
+    if (this.__state !== 1) return;
+    if (typeof data === "string") this.__link.send(data);
+    else if (data instanceof Blob) this.__link.send(new Uint8Array(data.__all()));
+    else this.__link.send(new Uint8Array(__nshBufferBytes(data)));
+  }
+
+  close(code?: number, reason?: string): void {
+    if (code !== undefined && code !== 1000 && (code < 3000 || code > 4999)) {
+      throw new DOMException(`The code must be 1000 or in 3000-4999: ${code}`, "InvalidAccessError");
+    }
+    if (reason !== undefined && __nshHost().encodeUtf8(reason).length > 123) {
+      throw new DOMException("The reason must be at most 123 bytes", "SyntaxError");
+    }
+    if (this.__state === 2 || this.__state === 3) return;
+    this.__state = 2;
+    this.__link.close(code, reason);
+  }
+
+  __origin(): string {
+    return new URL(this.url).origin;
+  }
+
+  __message(event: MessageEvent): void {
+    const handler = this.onmessage;
+    if (handler !== null) {
+      try {
+        handler(event);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+    this.dispatchEvent(event);
+  }
+
+  __fire(event: Event, handler: ((event: Event) => void) | null): void {
+    if (handler !== null) {
+      try {
+        handler(event);
+      } catch (e) {
+        console.error(e);
+      }
+    }
+    this.dispatchEvent(event);
   }
 }

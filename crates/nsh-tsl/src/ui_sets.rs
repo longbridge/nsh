@@ -543,13 +543,15 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
             class_ts(&mut body, &c, c.name, true);
         }
     }
-    // A runtime module's default object (`import fs from "fs/promises"`).
-    // Temporary: untyped (its declared type's overloads do not take the
-    // overloaded functions' values on ts-lite).
-    if dts.contains("declare const defaultExport: ") {
+    // A runtime module's default object (`import fs from "fs/promises"`),
+    // of its declared type (overloaded members as their overloads).
+    if let Some((_, rest)) = dts.split_once("declare const defaultExport: ") {
+        let ty = rest
+            .split_once("\nexport default defaultExport;")
+            .map_or("any", |(t, _)| t.trim_end().trim_end_matches(';'));
         let _ = writeln!(
             body,
-            "const defaultExport = {{\n{default_members}}};\nexport default defaultExport;"
+            "const defaultExport: {ty} = {{\n{default_members}}};\nexport default defaultExport;"
         );
     }
     let core_types: Vec<_> = core_types.into_iter().collect();
@@ -646,12 +648,11 @@ fn overload_lines(
     promises: bool,
 ) {
     for (params, returns) in overloads {
-        // Temporary: a promise of `any` (ts-lite cannot retype the
-        // implementation's `Promise<any>` as each overload's promise).
+        let value = returns.clone().unwrap_or_else(|| "void".to_owned());
         let returns = if promises {
-            "Promise<any>".to_owned()
+            format!("Promise<{value}>")
         } else {
-            returns.clone().unwrap_or_else(|| "void".to_owned())
+            value
         };
         let _ = writeln!(out, "{prefix}({}): {returns};", parameters(params));
     }

@@ -153,3 +153,34 @@ fn fetch_reaches_the_core_and_settles() {
     let lines = log(&mut app);
     assert!(!lines.iter().any(|l| l.contains("resolved")), "{lines:#?}");
 }
+
+#[test]
+fn websocket_states_and_events() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let path =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/websocket.tsx").replace('\\', "/");
+    let source = std::fs::read_to_string(&path).unwrap();
+    let mut app = match nsh_tsl::App::start(&path, &source) {
+        Ok(app) => app,
+        Err(e) => panic!("{e}"),
+    };
+    assert_eq!(
+        log(&mut app),
+        [
+            "scheme SyntaxError",
+            "connect ws://example.com/chat",
+            "state 0 ws://example.com/chat",
+            "early InvalidStateError",
+            "open 1",
+            "send hi",
+            "send 1,2",
+            "message echo ws://example.com",
+            "listener",
+            "message 3,4 ws://example.com",
+            "listener",
+            "close 1000 done",
+            "closing 2",
+            "closed 1000 done true 3",
+        ]
+    );
+}
