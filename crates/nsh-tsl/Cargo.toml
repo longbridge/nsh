@@ -26,6 +26,11 @@ imagesize.workspace = true
 # (docs/nsh-integration.md in the ts-lite repository).
 ts-lite = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/ts-lite" }
 nsh-jsx = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/nsh-jsx" }
+# ts-lite's standard modules nsh's runtime does not serve itself (`path`,
+# `crypto`, `zlib`; nsh-js's llrt modules).
+tsl-std-path = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/tsl-std-path" }
+tsl-std-crypto = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/tsl-std-crypto" }
+tsl-std-zlib = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/tsl-std-zlib" }
 
 [dev-dependencies]
 # With the components the engine has (its features).

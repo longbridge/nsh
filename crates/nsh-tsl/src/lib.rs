@@ -321,6 +321,14 @@ impl App {
             ..Shared::default()
         }));
         let mut vm = Vm::new();
+        // ts-lite's `path`, `crypto` and `zlib` (nsh's `fs/promises`, `os`,
+        // `process` come from its registries below).
+        vm.register_extension(tsl_std_path::entry)
+            .map_err(|e| Error(e.to_string()))?;
+        vm.register_extension(tsl_std_crypto::entry)
+            .map_err(|e| Error(e.to_string()))?;
+        vm.register_extension(tsl_std_zlib::entry)
+            .map_err(|e| Error(e.to_string()))?;
         // Asset imports, from the entry's directory (the app's root).
         let root = std::path::Path::new(path)
             .parent()

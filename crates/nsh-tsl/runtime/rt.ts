@@ -26,7 +26,7 @@ import {
   write,
   Owner,
 } from "nsh-reactive";
-import type { Bounds, InputRef, JSX, ListRef, NativeComponentRef, Point, RevealOptions, ScrollRef } from "nsh:types";
+import type { Bounds, InputRef, JSX, ListRef, NativeComponentRef, Point, RevealOptions, ScrollRef, VideoRef, WebViewRef } from "nsh:types";
 import { installWeb } from "nsh:web";
 // The declarations' types (that module imports `nsh:impl`, which imports this
 // one: types only).
@@ -43,7 +43,7 @@ function notYet(name: string): void {
 /** A host element (or text) the core knows by its id: what `ref` gets
  * (`ViewRef` and the refs of the elements; their methods are not
  * implemented yet). */
-export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRef {
+export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRef, WebViewRef, VideoRef {
   id: number;
   tag: string;
   constructor(id: number, tag: string) {
@@ -107,6 +107,46 @@ export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRe
   measureScrollPosition(): Promise<{ index: number; offset: number } | null> {
     notYet("measureScrollPosition()");
     return Promise.resolve(null);
+  }
+  // `WebViewRef` and `VideoRef` (stubs, as the other refs' methods).
+  reload(): void {
+    notYet("reload()");
+  }
+  goBack(): void {
+    notYet("goBack()");
+  }
+  goForward(): void {
+    notYet("goForward()");
+  }
+  stopLoading(): void {
+    notYet("stopLoading()");
+  }
+  injectJavaScript(script: string): void {
+    notYet("injectJavaScript()");
+  }
+  evaluate(
+    script: string,
+    options?: { timeout?: number },
+  ): Promise<{ value: null | boolean | number | string | unknown[] | { [key: string]: unknown } }> {
+    notYet("evaluate()");
+    return Promise.reject(new Error("evaluate() is not supported on ts-lite yet"));
+  }
+  postMessage(data: string): void {
+    notYet("postMessage()");
+  }
+  sendInput(
+    input:
+      | { type: "click"; x: number; y: number }
+      | { type: "text"; text: string }
+      | { type: "key"; key: "Enter" | "Tab" | "Escape" | "Backspace" },
+  ): void {
+    notYet("sendInput()");
+  }
+  load(options: { src: string; headers?: Record<string, string> }): void {
+    notYet("load()");
+  }
+  seek(seconds: number): void {
+    notYet("seek()");
   }
 }
 

@@ -28,9 +28,11 @@ import {
 import { reduceMotion as reduceMotionNow } from "native:nsh-animated";
 import { insetsKey } from "nsh:navigation";
 import { computedOrResource, linkedSignal as linkedSignalImpl, resource as resourceImpl } from "nsh:resource";
+import { Image as imageModule, WebView as webViewModule } from "nsh:rust:impl";
 // The declarations' types (the module imports this one's values back).
 import type {
   GpuViewProps,
+  ImageModule,
   InitializedResource,
   NativeComponentProps,
   NativeComponentSpec,
@@ -39,13 +41,18 @@ import type {
   ResourceInfo,
   ResourceOptions,
   ResourceSource,
+  VideoProps,
+  WebViewModule,
+  WebViewProps,
 } from "nsh:decl.d.ts";
 import type {
   Edges,
+  ImageAsset,
   ImageProps,
   JSX,
   OS,
   OverlayProps,
+  PixelSize,
   ScrollProps,
   Size,
   TextProps,
@@ -180,7 +187,24 @@ export function Text(props: TextProps): JSX.Element {
 export function Scroll(props: ScrollProps): JSX.Element {
   return undefined;
 }
-export function Image(props: ImageProps): JSX.Element {
+/** `Image`, with `Image.getSize` / `Image.prefetch` (nsh's Rust module). */
+function imageComponent(): ((props: ImageProps) => JSX.Element) & ImageModule {
+  const component = (props: ImageProps): JSX.Element => undefined;
+  component.getSize = (src: string | ImageAsset): Promise<PixelSize> => imageModule.getSize(src);
+  component.prefetch = (src: string | ImageAsset): Promise<void> => imageModule.prefetch(src);
+  return component;
+}
+export const Image: ((props: ImageProps) => JSX.Element) & ImageModule = imageComponent();
+/** `WebView`, with `WebView.available()` and the rest of nsh's Rust module. */
+function webViewComponent(): ((props: WebViewProps) => JSX.Element) & WebViewModule {
+  const component = (props: WebViewProps): JSX.Element => undefined;
+  component.inputAvailable = (): Promise<boolean> => webViewModule.inputAvailable();
+  component.evaluateAvailable = (): Promise<boolean> => webViewModule.evaluateAvailable();
+  component.available = (): Promise<boolean> => webViewModule.available();
+  return component;
+}
+export const WebView: ((props: WebViewProps) => JSX.Element) & WebViewModule = webViewComponent();
+export function Video(props: VideoProps): JSX.Element {
   return undefined;
 }
 export function Overlay(props: OverlayProps): JSX.Element {
