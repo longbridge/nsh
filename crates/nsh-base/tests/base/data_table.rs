@@ -2453,6 +2453,126 @@ fn a_diagonal_wheel_moves_both_data_table_axes() {
     app.wait_for("First visible 8:1").unwrap();
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct WideInPageProps {
+    rows: u32,
+    loading: bool,
+}
+
+/// A table of wide columns in a page that scrolls, below a first line. The
+/// text over the page says how far the page is, and the table's first row
+/// and column in view.
+#[component]
+fn WideInPage(props: WideInPageProps) -> impl IntoElement {
+    let (row, col, page) = (signal(0), signal(0), signal(0.0));
+    let named = props.rows.min(80);
+    let names = (0..named).map(|row| row.to_string());
+    let table = wide(props.rows)
+        .data(DataTableRows::new(named as usize).texts("a", names))
+        .empty(text("No rows"))
+        .loading(props.loading)
+        .loading_view(view().h(px(100.0)).child(text("Loading")))
+        .on_visible_rows_change(move |range: &nsh_base::DataTableRange| row.set(range.start))
+        .on_visible_columns_change(move |range: &nsh_base::DataTableRange| col.set(range.start));
+    view()
+        .h(px(300.0))
+        .child(text(move || {
+            format!("Page {} at {}:{}", page.get(), row.get(), col.get())
+        }))
+        .child(
+            scroll()
+                .flex_1()
+                .on_scroll(move |e: &ScrollEvent| page.set(e.offset.y.0))
+                .child(view().test_id("table").child(table))
+                .child(view().test_id("below").h(px(900.0))),
+        )
+}
+
+fn start_in_page(rows: u32, loading: bool, os: Os) -> Headless {
+    let viewport = Size::new(px(600.0), px(300.0));
+    let mut app = Headless::start(EngineConfig {
+        viewport,
+        environment: Environment {
+            os,
+            idiom: Idiom::Desktop,
+            window: viewport,
+            ..Default::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<WideInPage>(move || {
+            WideInPageProps { rows, loading }
+        }))
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.wait_for("Page 0 at 0:0").unwrap();
+    app
+}
+
+/// Where the table cannot move, a wheel over it scrolls the page around it.
+#[test]
+fn a_wheel_the_table_cannot_take_scrolls_the_page() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux] {
+        // Two rows in a table with room for more, the empty state of one
+        // without any, and the loading view of one still empty.
+        for (rows, loading, over) in [
+            (2, false, "id:table"),
+            (0, false, "text:No rows"),
+            (0, true, "text:Loading"),
+        ] {
+            let mut app = start_in_page(rows, loading, os);
+            // Along the columns, which scroll, the table moves.
+            app.wheel(over, point(px(400.0), px(0.0))).unwrap();
+            app.wait_for("Page 0 at 0:1")
+                .unwrap_or_else(|e| panic!("{over} on {os:?}: {e}"));
+            app.wheel(over, point(px(0.0), px(40.0))).unwrap();
+            app.wait_for("Page 40 at 0:1")
+                .unwrap_or_else(|e| panic!("{over} on {os:?}: {e}"));
+        }
+        // At its last row (80 of 30 points, 170 in view), then back.
+        let mut app = start_in_page(80, false, os);
+        app.wheel("id:table", point(px(0.0), px(2400.0))).unwrap();
+        app.wait_for("Page 0 at 74:0").unwrap();
+        app.wheel("id:table", point(px(0.0), px(40.0))).unwrap();
+        app.wait_for("Page 40 at 74:0").unwrap();
+        app.wheel("id:table", point(px(0.0), px(-60.0))).unwrap();
+        app.wait_for("Page 40 at 72:0").unwrap();
+    }
+}
+
+/// A diagonal scroll moves the rows and the columns; at the last row, the
+/// page and the columns. One that only drifts sideways leaves the columns.
+#[test]
+fn a_diagonal_wheel_is_shared_by_the_table_and_the_page() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux] {
+        let mut app = start_in_page(80, false, os);
+        app.wheel("id:table", point(px(100.0), px(300.0))).unwrap();
+        app.wait_for("Page 0 at 10:0").unwrap();
+        app.wheel("id:table", point(px(320.0), px(300.0))).unwrap();
+        app.wait_for("Page 0 at 20:1").unwrap();
+        app.wheel("id:table", point(px(0.0), px(2400.0))).unwrap();
+        app.wait_for("Page 0 at 74:1").unwrap();
+        app.wheel("id:table", point(px(-320.0), px(-0.0))).unwrap();
+        app.wait_for("Page 0 at 74:0").unwrap();
+        app.wheel("id:table", point(px(320.0), px(40.0))).unwrap();
+        app.wait_for("Page 0 at 74:1").unwrap();
+        app.wheel("id:table", point(px(30.0), px(40.0))).unwrap();
+        app.wait_for("Page 40 at 74:1").unwrap();
+    }
+}
+
+/// A huge table's rows move as far as the wheel, not by the share of its
+/// scaled extent.
+#[test]
+fn a_huge_tables_rows_move_as_far_as_the_wheel() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux] {
+        let mut app = start_in_page(2_000_000, false, os);
+        for row in [3, 6, 9] {
+            app.wheel("id:table", point(px(0.0), px(90.0))).unwrap();
+            app.wait_for(&format!("Page 0 at {row}:0")).unwrap();
+        }
+    }
+}
+
 /// Wide columns between one fixed at each side.
 #[component]
 fn WideFixed() -> impl IntoElement {
