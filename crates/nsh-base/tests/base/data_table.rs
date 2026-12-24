@@ -985,6 +985,60 @@ fn copying_a_range_over_the_row_limit_keeps_every_selected_column() {
     assert_eq!(text.matches('\n').count(), 100_000);
 }
 
+#[component]
+fn CopyWindow() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    for (key, row, column) in [
+        ("f5", Some(1), None),
+        ("f6", Some(2), None),
+        ("f7", Some(4), None),
+        ("f8", None, Some(2)),
+    ] {
+        on_key(key, move |_| {
+            let api = table.api::<DataTableApi>().unwrap();
+            let mut selection = DataTableSelection::default();
+            selection.row = row;
+            selection.column = column;
+            api.select(Some(selection));
+            api.copy();
+        });
+    }
+    let mut last = column("last");
+    last.fixed = nsh_base::data_table::ColumnFixed::Right;
+    let mut hidden = column("hidden");
+    hidden.hidden = true;
+    data_table()
+        .component_ref(&table)
+        .h(px(120.0))
+        .row_selectable(true)
+        .column_selectable(true)
+        .columns(vec![last, hidden, column("first")])
+        .row_count(100_001u32)
+        .data_start(2)
+        .data(
+            DataTableRows::new(2)
+                .texts("first", ["a\t\"b\"\r\nc", "d"])
+                .texts("hidden", ["skip", "skip"])
+                .numbers("last", [1.0, 2.0]),
+        )
+}
+
+#[test]
+fn copying_rows_and_columns_keeps_raw_fields_and_gaps_outside_the_window() {
+    let mut app = start::<CopyWindow>();
+    for (key, expected) in [("f5", "\t"), ("f6", "a\t\"b\"\r\nc\t1"), ("f7", "\t")] {
+        app.set_clipboard(None);
+        app.press_key(key).unwrap();
+        assert_eq!(app.screen().clipboard(), Some(expected));
+    }
+    app.press_key("f8").unwrap();
+    let screen = app.screen();
+    let copied = screen.clipboard().unwrap();
+    let tail = copied.strip_prefix("\n\na\t\"b\"\r\nc\nd").unwrap();
+    assert_eq!(tail.len(), 100_000 - 4);
+    assert!(tail.bytes().all(|b| b == b'\n'));
+}
+
 /// Cells and ranges select; column `a` is fixed to the right, so the
 /// columns show as `b`, `c`, `a`. The selection is written under the table.
 #[component]
