@@ -648,10 +648,6 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         match result {
             Ok((value, natural, cost)) => {
                 let decoded = Decoded { value, natural };
-                // A file replaced mid-decode keeps its own key for waiters
-                // while retiring immediately once those leases end. Re-claim
-                // the stamp if L3 eviction cleared `files` during the decode.
-                let transient = transient || !self.loader.claim_current_file_source(&key.source);
                 // Register before inserting: insertion can evict another bucket
                 // of this source (or replace this key). Its callback releases
                 // only that entry's hold, including concurrent replacements.
@@ -661,6 +657,11 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
                     entry.0 = natural;
                     entry.1 += 1;
                 }
+                // A file replaced mid-decode keeps its own key for waiters
+                // while retiring immediately once those leases end. Re-claim
+                // the stamp if L3 eviction cleared `files` during the decode:
+                // once registered above, or an eviction now clears it again.
+                let transient = transient || !self.loader.claim_current_file_source(&key.source);
                 let lease = if transient {
                     self.memory
                         .insert_transient(key.clone(), decoded.clone(), cost)
