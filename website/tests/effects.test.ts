@@ -120,6 +120,26 @@ test('an effect whose links are not addresses on the web is left out, and the lo
   }
 });
 
+test('an effect is left out where the site keeps the player or the photographs', () => {
+  const warn = spyOn(console, 'warn').mockImplementation(() => {});
+  const other = mkdtempSync(join(tmpdir(), 'nsh-ids-'));
+  try {
+    for (const id of ['play', 'photos', 'player']) {
+      mkdirSync(join(other, 'effects', id), { recursive: true });
+      writeFileSync(join(other, 'effects', id, 'App.tsx'), '');
+      writeFileSync(join(other, 'effects', id, 'effect.json'), JSON.stringify(about));
+    }
+    mkdirSync(join(other, 'photos'));
+    writeFileSync(join(other, 'photos/photos.json'), '{}');
+    writeFileSync(join(other, 'order.json'), '["play","photos","player"]');
+    expect(loadEffects(other).map(({ id }) => id)).toEqual(['player']);
+    expect(warn.mock.calls.flat().join()).toContain('left out play: ');
+  } finally {
+    warn.mockRestore();
+    rmSync(other, { recursive: true });
+  }
+});
+
 test('an effect credits each photograph it shows once, by photographer', () => {
   expect(photographers(loadEffects(root)[1].photos)).toEqual([
     { name: 'Someone', pages: ['https://example.com/1', 'https://example.com/3'] },

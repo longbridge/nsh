@@ -6,6 +6,10 @@ import type { Opens, Shape } from './effects';
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const touch = matchMedia('(hover: none)');
 
+/** What loops wait for: `rehearse` in `effects-pages.ts`, which would make one that is seen stand still. */
+let ready: Promise<unknown> = Promise.resolve();
+export const loopsAfter = (step: Promise<unknown>) => void (ready = step);
+
 /** Shows a tile's loop over its still. The file loads the first time it plays. */
 function play(tile: HTMLElement) {
   const video = tile.querySelector('video');
@@ -16,14 +20,15 @@ function play(tile: HTMLElement) {
     video.src = video.dataset.src!;
     // Shown from its first frame on, which is the still: nothing jumps.
     video.addEventListener('playing', () => {
-      if (tile.dataset.active !== undefined) video.dataset.playing = '';
+      if (tile.dataset.active !== undefined && !video.paused) video.dataset.playing = '';
     });
   }
   // Refused in a power-saving mode, or stopped before it started: the still stays.
-  video.play().catch(() => {});
+  void ready.then(() => tile.dataset.active !== undefined && video.play().catch(() => {}));
 }
 
-function stop(tile: HTMLElement) {
+/** Puts a tile's still back over its loop. */
+export function stop(tile: HTMLElement) {
   const video = tile.querySelector('video');
   if (!video || tile.dataset.active === undefined) return;
   delete tile.dataset.active;
@@ -42,7 +47,7 @@ async function early(file: string) {
   asked.add(address);
   try {
     const answer = await fetch(address, { priority: 'low' } as RequestInit);
-    // Read to its end, or the cache does not keep it; kept nowhere, as the runtime is large.
+    // Read to its end, or the cache does not keep it.
     await answer.body?.pipeTo(new WritableStream());
   } catch {
     asked.delete(address);
@@ -128,9 +133,10 @@ export function initTiles(root: ParentNode) {
   addEventListener('load', schedule);
 }
 
-const shownTiles = () => [...document.querySelectorAll<HTMLElement>('.effect-tile')];
+const shownTiles = () => [...document.querySelectorAll<HTMLElement>('.effect-tile:not([inert] *)')];
 let frame = 0;
-const schedule = () => (frame ||= requestAnimationFrame(nearest));
+/** Has the tile nearest the middle play, on touch. */
+export const schedule = () => (frame ||= requestAnimationFrame(nearest));
 function nearest() {
   frame = 0;
   if (!touch.matches || document.readyState !== 'complete') return;
@@ -149,22 +155,70 @@ function nearest() {
   if (best) play(best);
 }
 
+/** The runtime's files, as the wall names them. */
+let player: string[] = [];
+let arrived = false;
+/** Whether an effect that is opened now starts at once: its runtime is in the browser's cache. */
+export const runtimeHere = () => arrived;
+
+/** Reads each file to its end, or the cache does not keep it, and says whether all came. */
+const LOADER = `onmessage = async ({ data: { files, priority } }) => {
+  const read = async (file) => {
+    const answer = await fetch(file, { priority });
+    const reader = answer.body.getReader();
+    while (!(await reader.read()).done);
+    return answer.ok;
+  };
+  const all = await Promise.all(files.map(read)).catch(() => [false]);
+  postMessage(all.every(Boolean));
+}`;
+
+/**
+ * Loads the runtime into the browser's cache, once. In a worker: on the page's
+ * own thread the end of a file of 20 MB is in the way of a scroll.
+ */
+export async function loadPlayer(priority: 'low' | 'auto' = 'auto') {
+  const files = await Promise.all(player.map(inBuild));
+  const key = files.join();
+  if (files.length === 0 || asked.has(key)) return;
+  asked.add(key);
+  const code = URL.createObjectURL(new Blob([LOADER], { type: 'text/javascript' }));
+  const worker = new Worker(code);
+  const over = (all: boolean) => {
+    arrived = all;
+    if (!all) asked.delete(key);
+    worker.terminate();
+    URL.revokeObjectURL(code);
+  };
+  worker.onmessage = ({ data }) => over(data as boolean);
+  worker.onerror = () => over(false);
+  worker.postMessage({ files: files.map((file) => new URL(file, location.href).href), priority });
+}
+
+/** From the first touch on the wall to the runtime: a scroll has begun by then. */
+const AFTER_TOUCH = 300;
+
 /**
  * Loads what an effect's page waits for: once the wall is there and the browser
- * idle, the picture each stage opens with, and the runtime, the most of it; on
- * an effect's own page the runtime at once.
+ * idle, the picture each stage opens with, and with a mouse the runtime, the
+ * most of it; on an effect's own page the runtime at once. By touch it waits
+ * for the first one, a scroll too: who looks at the first screen of the wall
+ * alone does not pay for it.
  */
 export function loadRuntime(root: HTMLElement) {
   const { runtime } = root.dataset;
-  if (!runtime || saveData()) return;
+  if (!runtime) return;
+  player = JSON.parse(runtime) as string[];
+  if (saveData()) return;
+  if (root.matches('.effect')) return void loadPlayer('low');
   const load = () => {
-    if (!root.matches('.effect')) for (const link of root.querySelectorAll<HTMLElement>('[data-opens]')) loadStill(JSON.parse(link.dataset.opens!) as Opens);
-    (JSON.parse(runtime) as string[]).forEach(early);
+    for (const link of root.querySelectorAll<HTMLElement>('[data-opens]')) loadStill(JSON.parse(link.dataset.opens!) as Opens);
+    if (!touch.matches) void loadPlayer('low');
   };
   const ahead = () => (globalThis.requestIdleCallback ?? setTimeout)(load);
-  if (root.matches('.effect')) load();
-  else if (document.readyState === 'complete') ahead();
+  if (document.readyState === 'complete') ahead();
   else addEventListener('load', ahead);
+  root.addEventListener('touchstart', () => void setTimeout(() => loadPlayer(), AFTER_TOUCH), { once: true, passive: true });
 }
 
 /**
@@ -209,8 +263,21 @@ export function initSource(root: HTMLElement): () => Promise<string> {
 /** A shader that does not draw, or a picture that does not come, holds the still no longer than this after the app's first views. */
 const LONGEST_WAIT = 5000;
 const SETTLE_FRAMES = 10;
-/** A player that still says "Loading…" this long after its page came is shown saying so. */
-const LONGEST_LOAD = 30_000;
+/** A player that still says "Loading…" this long after its page came is shown saying so: half a minute is not much on a slow line. */
+const LONGEST_LOAD = 180_000;
+/** The line that a demo loads comes this long after its picture stands, a good second after the press: one that is ready by then shows none. */
+const SIGN_AFTER = 950;
+
+/** Says that a stage waits, seen and spoken, if it still does in a moment. */
+export function waits(stage: HTMLElement) {
+  const still = stage.querySelector<HTMLElement>('.effect__still');
+  const sign = stage.querySelector<HTMLElement>('.effect__loading');
+  if (!still || still.dataset.loading !== undefined) return;
+  still.dataset.loading = '';
+  setTimeout(() => {
+    if (sign && still.dataset.loading !== undefined) sign.textContent = 'Loading the effect…';
+  }, SIGN_AFTER);
+}
 
 /**
  * What draws some time after the app's views: shaders, once they are compiled.
@@ -227,8 +294,15 @@ const drawn = (canvas: HTMLCanvasElement) => canvas.hasAttribute('width');
 /** A phone shows no scrollbar at rest, as a browser with a mouse does. */
 const NO_SCROLLBARS = '.nsh-scroll { scrollbar-width: none !important; } .nsh-scroll::-webkit-scrollbar { display: none; }';
 
-/** Uncovers the demo once it has drawn its first frame, its shaders included, or has an error to show. */
-export function initStage(stage: HTMLElement) {
+/** It is there, or the reader leaves it. */
+export function waitsNoMore(stage: HTMLElement) {
+  delete stage.querySelector<HTMLElement>('.effect__still')?.dataset.loading;
+  const sign = stage.querySelector('.effect__loading');
+  if (sign) sign.textContent = '';
+}
+
+/** Uncovers the demo once it has drawn its first frame, its shaders included, or has an error to show; `shown` is told then. */
+export function initStage(stage: HTMLElement, shown = () => {}) {
   const frame = stage.querySelector('iframe');
   const still = stage.querySelector<HTMLElement>('.effect__still');
   if (!frame || !still) return;
@@ -238,9 +312,10 @@ export function initStage(stage: HTMLElement) {
     needs.hidden = false;
     needs.textContent = needs.dataset.text!;
     frame.remove();
+    shown();
     return;
   }
-  still.dataset.loading = '';
+  waits(stage);
   const address = inBuild(frame.dataset.src!);
   // Starting it blocks the page for some frames, so nothing may be moving: `effects-pages.ts` calls this once the tile has grown.
   address.then((src) => (frame.src = src));
@@ -294,7 +369,8 @@ export function initStage(stage: HTMLElement) {
     if (frames > 0 || ready(now)) frames++;
     if (frames > SETTLE_FRAMES) {
       still.dataset.drawn = '';
-      delete still.dataset.loading;
+      waitsNoMore(stage);
+      shown();
     } else requestAnimationFrame(look);
   };
   requestAnimationFrame(look);

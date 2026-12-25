@@ -32,48 +32,50 @@ test('the picture is off at once and comes to rest without a stop', () => {
   }
 });
 
-/** What `translate(…) scale(…)` makes of a point. */
-const move = (transform: string, x: number, y: number) => {
-  const [tx, ty, sx, sy] = transform.match(/-?[\d.]+(?:e-?\d+)?/g)!.map(Number);
-  return [tx + sx * x, ty + sy * y];
-};
-
-test('the stage goes from the box of the tile to its own, and nothing in it is stretched or leaves a gap', () => {
+test('the stage goes from the box of the tile to its own, evenly scaled, filled and cut to it', () => {
   const rest = { x: 80, y: 112, width: 1280, height: 664 };
+  type Way = { x: number; y: number; scale: number };
+  const read = (transform: string): Way => {
+    const [x, y, scale = 1] = transform.match(/-?[\d.]+(?:e-?\d+)?/g)!.map(Number);
+    return { x, y, scale };
+  };
+  /** `inner`, laid out at `left` and `top` of what `outer` moves, on the screen. */
+  const within = (outer: Way, inner: Way, left = 0, top = left): Way => ({ x: outer.x + outer.scale * (left + inner.x), y: outer.y + outer.scale * (top + inner.y), scale: outer.scale * inner.scale });
   for (const tile of [{ x: 80, y: 410, width: 413, height: 494 }, { x: 513, y: -120, width: 847, height: 494 }, { x: 16, y: 700, width: 358, height: 210 }]) {
-    // The stage's own picture, and the tile's.
-    const parts = [{ child: { x: 1, y: 1 }, whole: rest }, { child: { x: 1, y: 1 }, whole: tile }];
-    const { outer, inners } = pages.flight(rest, tile, rest, parts);
-    const box = (i: number) => {
-      const [left, top] = move(outer[i], 0, 0);
-      const [right, bottom] = move(outer[i], rest.width, rest.height);
-      return [rest.x + left, rest.y + top, right - left, bottom - top].map((v) => +v.toFixed(3));
-    };
-    expect(box(0)).toEqual([tile.x, tile.y, tile.width, tile.height]);
-    expect(box(outer.length - 1)).toEqual([rest.x, rest.y, rest.width, rest.height]);
-    // At rest nothing is left of the way: the same pixels as without it.
-    const own = move(inners[0].at(-1)!, 0, 0).concat(move(inners[0].at(-1)!, 1, 1)).map((v) => +v.toFixed(6));
-    expect(own.map(Math.abs)).toEqual([0, 0, 1, 1]);
-    parts.forEach(({ child, whole }, n) => {
-      inners[n].forEach((inner, i) => {
-        // On the screen: through the child's own transform, then the stage's.
-        const at = (x: number, y: number) => {
-          const [a, b] = move(inner, x, y);
-          return move(outer[i], a + child.x, b + child.y);
-        };
-        const [[x0, y0], [x1, y1]] = [at(0, 0), at(100, 100)];
-        expect(Math.abs(x1 - x0 - (y1 - y0))).toBeLessThan(1e-6);
-        const scale = (x1 - x0) / 100;
-        const [left, top] = move(outer[i], 0, 0);
-        const [right, bottom] = move(outer[i], rest.width, rest.height);
-        const [a, b] = [x0 - scale * child.x, y0 - scale * child.y];
-        expect(a).toBeLessThan(left + 1e-6);
-        expect(b).toBeLessThan(top + 1e-6);
-        expect(a + scale * whole.width).toBeGreaterThan(right - 1e-6);
-        expect(b + scale * whole.height).toBeGreaterThan(bottom - 1e-6);
-      });
+    const frames = pages.flight(rest, tile, rest, tile);
+    frames.stage.forEach((_, i) => {
+      const k = pages.ease(i / (frames.stage.length - 1));
+      const want = [tile.x + (rest.x - tile.x) * k, tile.y + (rest.y - tile.y) * k, tile.width + (rest.width - tile.width) * k, tile.height + (rest.height - tile.height) * k];
+      const stage = read(frames.stage[i]);
+      // More than its own size and the browser draws the demo anew.
+      expect(stage.scale).toBeLessThan(1 + 1e-9);
+      expect(frames.clip[i] + frames.inner[i]).not.toContain('scale');
+      // The clip lies within the stage's border.
+      const clip = within(stage, read(frames.clip[i]), 1);
+      const [w, h] = [rest.width * stage.scale, rest.height * stage.scale];
+      const edge = stage.scale;
+      const [left, top] = [Math.max(stage.x, clip.x - edge), Math.max(stage.y, clip.y - edge)];
+      const seen = [rest.x + left, rest.y + top, Math.min(stage.x, clip.x - edge) + w - left, Math.min(stage.y, clip.y - edge) + h - top];
+      seen.forEach((value, n) => expect(Math.abs(value - want[n])).toBeLessThan(1e-6));
+      const covers = (part: Way, size: { width: number; height: number }) => {
+        expect(rest.x + part.x).toBeLessThan(want[0] + 1e-6);
+        expect(rest.y + part.y).toBeLessThan(want[1] + 1e-6);
+        expect(rest.x + part.x + part.scale * size.width).toBeGreaterThan(want[0] + want[2] - 1e-6);
+        expect(rest.y + part.y + part.scale * size.height).toBeGreaterThan(want[1] + want[3] - 1e-6);
+      };
+      covers(within(clip, read(frames.inner[i]), -1), rest);
+      covers(within(clip, read(frames.over[i])), tile);
     });
+    // At rest nothing is left of the way: the same pixels as without it.
+    for (const part of [frames.stage, frames.clip, frames.inner]) expect(Object.values(read(part.at(-1)!)).map((v) => Math.abs(+v.toFixed(6)))).toEqual([0, 0, 1]);
   }
+});
+
+test('a loop plays on in a stage of about its shape', () => {
+  const [tall, wide] = [{ width: 358, height: 427 }, { width: 358, height: 210 }];
+  const stages = { phone: { width: 358, height: 716 }, tablet: { width: 788, height: 784 }, desktop: { width: 1280, height: 664 } };
+  const plays = (tile: typeof tall) => Object.entries(stages).filter(([, stage]) => pages.suits(tile, stage)).map(([name]) => name);
+  expect([plays(tall), plays(wide)]).toEqual([['phone', 'tablet'], ['desktop']]);
 });
 
 // The page that is open shows the others with its own scripts and styles.

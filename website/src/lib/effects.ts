@@ -109,6 +109,9 @@ const NEEDED: Record<string, (value: any) => boolean> = {
   credit: (value) => value?.kind === 'own' || (value?.kind === 'inspired' && [value, ...(value.also ?? [])].every((source) => text(source?.title) && text(source.creator) && link(source.url))),
 };
 
+/** Folders under `/effects/` that are no effect's: the player and the photographs. */
+const TAKEN = ['play', 'photos'];
+
 /**
  * Reads the catalog at `root` in its order. An effect that cannot be read, or whose `effect.json` lacks what its page
  * needs, is named in the log and left out; without a readable order or list of photographs there are none. The catalog
@@ -128,6 +131,10 @@ export function loadEffects(root: string): Effect[] {
     return [];
   }
   return order.flatMap((id) => {
+    if (TAKEN.includes(id)) {
+      console.warn(`[effects] left out ${id}: the site keeps other files at that address`);
+      return [];
+    }
     const dir = join(root, 'effects', id);
     const file = (name: string) => (existsSync(join(dir, name)) ? `effects/${id}/${name}` : undefined);
     try {

@@ -10,6 +10,7 @@ bun run dev        # http://localhost:4321, live reload (search needs a build)
 bun run build      # dist/: astro build, then the Pagefind index
 bun run preview    # serve dist/
 bun run test       # content rules + a link check of dist/ (build first)
+python3 tests/effects-browser.py   # the ways between the Effects pages of dist/, in a browser (needs Playwright)
 ```
 
 `dev` first kills a dev server of this checkout that is still running (it
@@ -280,6 +281,11 @@ to an effect, between effects and back is a change within the document
 (`src/lib/effects-pages.ts`): at the press a stage is laid out from what the tile's
 `data-opens` says and the picture moves into it, while the page is fetched; its parts are
 then put round the stage and the demo starts. The wall stays in memory as it was left.
+What a browser draws for the first time it compiles first, on the thread that draws
+everything. So the wall goes the way to an effect and back once unseen while the reader does
+nothing (`rehearse`), then a page fades as with Previous and Next, all with stand-ins for the
+demo and for a loop and without the player; the loops start after it. And the stage moves
+by one even scale (`flight`), which draws nothing in the demo anew.
 Each address is a page of its own when it is loaded, in a new tab or without JavaScript,
 and all of them have the same scripts and styles (`EffectsPages.astro`). A page that does
 not come, or that is of a newer deployment, is loaded as any other. A page holds the first lines of its
@@ -287,7 +293,9 @@ source and takes the rest (`source.json`) when the reader comes to it. It covers
 running effect with its still until that has drawn and the pictures in sight have come, five
 seconds at the most (`initStage`; pictures drawn inside a `Canvas` are not waited for); in a browser without
 WebGL 2 the still stays, with a line that says so. On touch, the wall's loops load once the
-page has, for the tile in view, and not when the visitor saves data. The Playground's list
+page has, for the tile in view, and not when the visitor saves data; the player loads after
+the first touch on the wall there, a scroll too, and with a mouse as soon as the wall is idle; in a
+worker (`loadPlayer`), so that it is never in the way of a scroll. The Playground's list
 leaves the effects out; `#demo=fx-<id>` opens one, from `/effects/<id>/source.txt`, on the effects' player.
 `src/lib/mosaic.ts` places the tiles when the page is built.
 

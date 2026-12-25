@@ -26,6 +26,8 @@
 @media (min-width: 900px) {
   .effect__stage:not([data-stage="phone"]) { max-height: min((100vw - 3rem) * 0.597, var(--seen)); }
 }
+/* Its own box while the stage moves (`flight` in `lib/effects-pages.ts`). */
+.effect__clip { position: relative; height: 100%; }
 .effect__device { position: relative; height: 100%; }
 /* Over the demo until it has drawn; without JavaScript it stays. */
 .effect__still { position: absolute; inset: 0; overflow: hidden; background: var(--background); pointer-events: none; }
@@ -55,30 +57,12 @@
   .effect__still:has([data-opening="flat"]) [data-opening="flat"] { display: block; }
 }
 .effect__still[data-drawn] { visibility: hidden; opacity: 0; }
-/* While the demo loads the pointer says so, and so does a thin line, when it takes longer than a moment. */
+/* While the demo loads the pointer says so, and after a moment a line (`waits` in `lib/effects-client.ts`). */
 .effect__still[data-loading] { pointer-events: auto; cursor: progress; }
-.effect__still[data-loading]::after {
-  content: "";
-  position: absolute;
-  inset: auto auto 0 0;
-  width: 30%;
-  height: 2px;
-  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 75%), transparent);
-  opacity: 0;
-  animation: effect-loading 1.6s ease-in-out 600ms infinite;
-}
-@keyframes effect-loading {
-  from { opacity: 1; transform: translateX(-100%); }
-  to { opacity: 1; transform: translateX(334%); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .effect__still[data-loading]::after { width: 100%; background: rgb(255 255 255 / 45%); animation: effect-waits 1ms 600ms forwards; }
-  @keyframes effect-waits { to { opacity: 1; } }
-}
 @media (prefers-reduced-motion: no-preference) {
   .effect__still { transition: opacity 200ms ease, visibility 200ms; }
 }
-.effect__stage .effect__needs:not([hidden]) {
+.effect__stage :is(.effect__needs:not([hidden]), .effect__loading) {
   position: absolute;
   inset: auto 0 1rem;
   display: block;
@@ -92,6 +76,21 @@
   background: var(--background);
   color: var(--foreground);
 }
+.effect__stage p.effect__loading[role] {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  pointer-events: none;
+}
+.effect__loading::before { content: ""; width: 0.375rem; height: 0.375rem; border-radius: 50%; background: currentColor; }
+/* Empty it is still there to a screen reader, which then speaks what comes into it. */
+.effect__stage .effect__loading:empty { opacity: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .effect__loading:not(:empty) { animation: effect-loading 200ms ease-out; }
+  .effect__loading::before { animation: effect-waits 2.4s ease-in-out infinite; }
+  @keyframes effect-loading { from { opacity: 0; } }
+  @keyframes effect-waits { 50% { opacity: 0.3; } }
+}
 .effect__stage iframe { display: block; width: 100%; height: 100%; border: 0; color-scheme: dark; }
 .effect__stage p { display: grid; place-content: center; gap: 0.5rem; height: 100%; margin: 0; padding: 1rem; color: var(--muted-foreground); font-size: 0.875rem; text-align: center; }
 .effect__stage code { color: var(--foreground); font: 0.8125rem/1.5 var(--font-mono); overflow-wrap: anywhere; }
@@ -100,7 +99,8 @@
    the app keeps its layout. `tan(atan2(a, b))` is a / b without its unit. */
 .effect__stage[data-stage="phone"] { height: clamp(38rem, 100svh - var(--nav-height) - 11rem, 57rem); }
 @media (min-width: 641px) {
-  .effect__stage[data-stage="phone"] { display: grid; place-items: center; container-type: size; background: var(--muted); }
+  .effect__stage[data-stage="phone"] { container-type: size; background: var(--muted); }
+  [data-stage="phone"] .effect__clip { display: grid; place-items: center; }
   [data-stage="phone"] .effect__device {
     --scale: min(1, tan(atan2(100cqh - 2.5rem, 864px)));
     box-sizing: content-box;
@@ -183,3 +183,6 @@
   .effect__about { flex-direction: column; }
   .effect__more > div { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* `rehearse` in `lib/effects-pages.ts`: drawn, one part after another, but fainter than a screen can show. */
+.effects-rehearsal { position: fixed; inset: 0; overflow: hidden; visibility: hidden; opacity: 0.002; pointer-events: none; }
