@@ -1619,6 +1619,14 @@ function viewWords(el) {
   return [...el.children].filter((child) => child._id !== undefined).map(viewWords).filter(Boolean).join(" ");
 }
 
+/** The line break (`lineBreaks`) after `run`: right after it, or after the
+ * inline views that end its line. */
+function breakAfter(run) {
+  let node = run.nextSibling;
+  while (node && node._id !== undefined) node = node.nextSibling;
+  return node?.nodeType === 3 ? node : null;
+}
+
 /** The outermost text with inline views around `el` (or `el`) in `scope`, or
  * null: the runs in it are together in the DOM, but copied in an order of
  * their own (`copyOrder`). */
@@ -1662,6 +1670,47 @@ function copyOrder(reached, range) {
   const ended = (end?.nodeType === 1 ? end : end?.parentElement)?.closest(".nsh-run")?.parentNode;
   if (!ended?._inline) return out;
   return out.filter(([run]) => run.parentNode === ended || !ended.contains(run) || run.contains(range.startContainer));
+}
+
+/**
+ * Holds selection `sel` while the children of texts with inline views are put
+ * in another order (`placeInline`): what it returns selects the same again.
+ * An end in a run's characters goes on at them. One in a text itself is
+ * between two of its children, whose numbers change: it goes by the runs and
+ * views the selection covers, which it covers wherever they are then.
+ */
+function holdSelection(sel) {
+  const range = sel.getRangeAt(0);
+  const { startContainer, startOffset, endContainer, endOffset } = range;
+  const backward = sel.anchorNode !== startContainer || sel.anchorOffset !== startOffset;
+  const hold = (node, offset, end) => {
+    const covered = node._inline ? [...node.childNodes].filter((child) => range.intersectsNode(child)) : [];
+    if (!covered.length) return () => [node, Math.min(offset, (node.data ?? node.childNodes).length)];
+    // Line breaks (`lineBreaks`) are made anew: one goes with the run before it.
+    const broken = covered.at(-1).nodeType === 3;
+    const nodes = new Set(covered);
+    return () => {
+      const children = [...node.childNodes];
+      const first = children.findIndex((child) => nodes.has(child));
+      if (first < 0) return [node, Math.min(offset, children.length)];
+      if (!end) return [node, first];
+      const last = children.findLastIndex((child) => nodes.has(child)) + 1;
+      return [node, broken && children[last]?.nodeType === 3 ? last + 1 : last];
+    };
+  };
+  const start = hold(startContainer, startOffset, false);
+  const end = hold(endContainer, endOffset, true);
+  return () => {
+    if (!startContainer.isConnected || !endContainer.isConnected) return;
+    const [from, to] = [start(), end()];
+    const [anchor, focus] = backward ? [to, from] : [from, to];
+    // WebKit moves its selection and its range apart as nodes move: both count.
+    const now = sel.rangeCount ? sel.getRangeAt(0) : null;
+    const same = (node, offset, [wantNode, wantOffset]) => node === wantNode && offset === wantOffset;
+    if (now && same(now.startContainer, now.startOffset, from) && same(now.endContainer, now.endOffset, to)
+      && same(sel.anchorNode, sel.anchorOffset, anchor) && same(sel.focusNode, sel.focusOffset, focus)) return;
+    sel.setBaseAndExtent(...anchor, ...focus);
+  };
 }
 
 /** The offset in a run of a boundary (`container`, `offset`) inside it. */
@@ -4209,7 +4258,7 @@ class Player {
     this.inlining.clear();
     const sel = getSelection();
     const held = sel?.rangeCount && texts.some((el) => el.contains(sel.anchorNode) || el.contains(sel.focusNode))
-      ? [sel.anchorNode, sel.anchorOffset, sel.focusNode, sel.focusOffset] : null;
+      ? holdSelection(sel) : null;
     for (const el of texts) {
       const { places } = el._inline;
       this.lineBreaks(el);
@@ -4236,7 +4285,7 @@ class Player {
       for (const run of el.querySelectorAll(":scope > .nsh-run")) {
         const [after, before, below] = beside.get(run._run) ?? [];
         // The line's break (`lineBreaks`) ends its line, views and all.
-        const end = run.nextSibling?.nodeType === 3 ? run.nextSibling : null;
+        const end = breakAfter(run);
         add(before);
         order.add(run);
         add(after);
@@ -4260,9 +4309,7 @@ class Player {
         next = node;
       }
     }
-    // A selection in a run that moved goes on in it.
-    if (held && (sel.anchorNode !== held[0] || sel.anchorOffset !== held[1] || sel.focusNode !== held[2] || sel.focusOffset !== held[3])
-        && held[0].isConnected && held[2].isConnected) sel.setBaseAndExtent(...held);
+    held?.();
     // Named once all are placed: a view may hold another such text.
     for (const el of texts) this.nameText(el);
   }
@@ -5187,14 +5234,15 @@ class Player {
   lineBreaks(el) {
     // A break already in its place stays: a text that changes often (an
     // answer streamed in) moves no nodes for the lines it did not change.
-    for (const node of [...el.childNodes]) {
-      if (node.nodeType !== 3) continue;
-      const span = node.previousSibling;
-      if (!span?.classList?.contains("nsh-run") || span._after !== node.data) node.remove();
+    const spans = [...el.querySelectorAll(":scope > .nsh-run")];
+    const kept = new Map();
+    for (const span of spans) {
+      const node = breakAfter(span);
+      if (node && node.data === span._after) kept.set(span, node);
     }
-    for (const span of el.querySelectorAll(":scope > .nsh-run")) {
-      if (span._after && span.nextSibling?.nodeType !== 3) span.after(span._after);
-    }
+    const nodes = new Set(kept.values());
+    for (const node of [...el.childNodes]) if (node.nodeType === 3 && !nodes.has(node)) node.remove();
+    for (const span of spans) if (span._after && !kept.has(span)) span.after(span._after);
   }
 
   /** The runs of a text made again: its spans and their backgrounds. */

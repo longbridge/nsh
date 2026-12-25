@@ -805,6 +805,34 @@ test('a selection in rows of cells starts where it is in the copy of the view', 
         view.player.apply([['t', 11, 0, 0, 0, 0, [[0, 0, 'one', 0, 0], [40, 0, 'two', 0, 3], [120, 0, 'three', 0, 7]], [],
           null, null, null, [], [], [], ['onetwo', 'three'], [[90, 0, 1, 0]]], ['f', 20, 90, 0, 30, 20]]);
         same(getSelection().toString().replace(/\\s/g, ''), 'netw', 'the selection past a view that moved');
+
+        // So does one that ends in the text itself, between its runs and views:
+        // the third run ends a line, and the view goes to and from its end.
+        view = show([[11, 0, 0, 300, [[0, 'one', 0], [60, 'two', 4], [120, 'three', 7]], [[20, 30, 0, [[21, 0, 0, 30, [[0, 'red', 0]]]]]]]]);
+        const put = (run) => view.player.apply([['t', 11, 0, 0, 0, 0, [[0, 0, 'one', 0, 0], [40, 0, 'two', 0, 3], [120, 0, 'three', 0, 7, null, '\\n']], [],
+          null, null, null, [], [], [], [['one', 'twothree'], ['onetwo', 'three'], ['onetwothree', '']][run], [[90, 0, run, 0]]], ['f', 20, 90, 0, 30, 20]]);
+        const line = view.player.views.get(11);
+        const covers = () => {
+          const range = getSelection().getRangeAt(0);
+          return [...line.children].filter((child) => range.intersectsNode(child)).map((child) => child.textContent).join(' ');
+        };
+        for (const [what, from, to, before, after] of [
+          ['all of the text', () => [line, 0], () => [line, line.childNodes.length], 'one red two three', 'one two three red'],
+          ['the text from its second run', () => [view.chars(11, 1), 0], () => [line, line.childNodes.length], 'two three', 'two three red'],
+          ['the text to its view', () => [line, 0], () => [line, 2], 'one red', 'one two three red'],
+          ['two runs', () => [line, 2], () => [line, 4], 'two three', 'two three'],
+        ]) for (const backward of [false, true]) {
+          put(0);
+          getSelection().setBaseAndExtent(...(backward ? [...to(), ...from()] : [...from(), ...to()]));
+          same(covers(), before, what);
+          put(2);
+          same(covers(), after, what + ', the view last');
+          same(line.getAttribute('aria-label'), 'onetwothreered', 'the name with the view last');
+          put(1);
+          same(line.getAttribute('aria-label'), 'onetworedthree', 'the name with the view in it');
+          const { anchorNode, anchorOffset } = getSelection(), { startContainer, startOffset } = getSelection().getRangeAt(0);
+          same(anchorNode === startContainer && anchorOffset === startOffset, !backward, 'whether ' + what + ' is selected forwards');
+        }
         document.body.dataset.result = failed.length ? 'failed: ' + failed.join('; ') : 'passed';
       } catch (e) { document.body.dataset.result = 'failed: ' + e.stack; }
     </script>`);
