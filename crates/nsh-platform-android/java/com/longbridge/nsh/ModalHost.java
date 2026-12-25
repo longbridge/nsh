@@ -392,10 +392,11 @@ final class ModalHost {
         statusBar(style, hidden, night);
     }
 
-    /** The dialog's bar icons as the activity's. */
+    /** The dialog's bar icons as the activity's, and its navigation bar hidden where the app's window hides it. */
     private void matchSystemBars(Window window) {
         android.app.Activity activity = SystemUi.activity(mounter.context);
         if (window == null || activity == null) return;
+        SystemUi.matchNavigationBar(mounter.host, window);
         if (Build.VERSION.SDK_INT >= 30) {
             android.view.WindowInsetsController from = activity.getWindow().getInsetsController();
             android.view.WindowInsetsController to = window.getInsetsController();

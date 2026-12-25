@@ -628,6 +628,8 @@ config of the app may override it). The release `nsh.aar` does not.
   `NshView` follows the new size, color scheme, font scale, display density and layout direction itself; the app keeps
   its state. Scroll positions are restored in logical coordinates within the new content bounds. Sticky views and
   open modal windows follow the new density too.
+- **Hidden system bars.** The status and navigation bars the host hid stay hidden while a dialog or an alert of the
+  app's is open. An app that sets [`statusBar`](../modules/nsh-base.md#status-bar) decides on the status bar itself.
 - **Lifecycle.** Call `destroy()` when the hosting activity or fragment goes away.
 
 ## See also
