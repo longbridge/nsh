@@ -3373,7 +3373,10 @@ pub(crate) fn read_all_bytes(cx: Ctx, s: Raw) -> R<V> {
 
 fn read_all_step(cx: Ctx, reader: &V, close: &V, reject: &V, state: &Rc<ReadAll>) -> R<()> {
     let acc = state.clone();
-    let limit = crate::standard::bounds::ceiling(cx);
+    let limit = match crate::dom::shared(cx).limits.memory_bytes {
+        0 => usize::MAX,
+        heap => heap,
+    };
     let chunk = js::closure(
         cx,
         vec![reader.clone_ref(), close.clone_ref(), reject.clone_ref()],

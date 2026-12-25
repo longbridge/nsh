@@ -10,7 +10,6 @@ use rquickjs::{
     Class, Ctx, Exception, Function, JsLifetime, Object, Result, Value,
     class::{ClassKind, JsCell, JsClass, Readable, Trace, Tracer},
     function::{Constructor, Params},
-    qjs,
 };
 #[cfg(feature = "crypto")]
 use rquickjs::{
@@ -22,8 +21,8 @@ use rquickjs::{
 const MAX_ALLOCATION: usize = 1 << 30;
 
 /// The VM's largest allocation: its heap limit, or [`MAX_ALLOCATION`].
-pub(crate) fn ceiling(cx: *mut qjs::JSContext) -> usize {
-    match crate::dom::shared(cx).limits.memory_bytes {
+fn ceiling(cx: &Ctx<'_>) -> usize {
+    match crate::dom::shared(cx.as_raw().as_ptr()).limits.memory_bytes {
         0 => MAX_ALLOCATION,
         heap => heap.min(MAX_ALLOCATION),
     }
@@ -64,7 +63,7 @@ impl<'js> JsClass<'js> for Guarded<'js> {
         let size = params
             .arg(0)
             .unwrap_or_else(|| Value::new_undefined(cx.clone()));
-        let limit = ceiling(cx.as_raw().as_ptr());
+        let limit = ceiling(&cx);
         // Other values are LLRT's to refuse.
         if let Some(n) = size.as_number()
             && n > limit as f64
