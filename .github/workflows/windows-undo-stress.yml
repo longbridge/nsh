@@ -35,11 +35,8 @@ jobs:
           cargo test -p nsh-platform-windows --lib --no-run --message-format=json > build.json
           exe=$(jq -r 'select(.executable != null and .target.name == "nsh_platform_windows") | .executable' build.json | tail -1)
           cp "$(cygpath -u "$exe")" stress.exe
-      - name: Probe
+      - name: Minimize
         shell: bash
-        run: |
-          for o in none none,slow none,wait none,lateeditor zero zero,wait zero,slow comp backspace char emptyundo undo \
-                   none,nofocus none,nospell zero,nospell none,nomax zero,nomax none,samevalue none,selmsg none,stopgroup \
-                   none,wmchar,stopgroup none,inserttext zero,inserttext none,inserttext,slow none,cjktype none,cjktype,stopgroup,slow; do
-            for n in 1 2; do UNDO_PROBE=$o ./stress.exe --exact text_input::tests::undo_probe --nocapture 2>&1 | grep -E 'PROBE|panicked' || echo "no output: $o"; done
-          done
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python .github/undo_min.py

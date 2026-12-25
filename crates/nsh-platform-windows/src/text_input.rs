@@ -11482,82 +11482,69 @@ mod tests {
         }
     }
 
-    /// Temporary probe: when does RichEdit stop recording an insert?
+    /// Temporary probe: runs the steps in `UNDO_STEPS`, then inserts and undoes.
     #[test]
     fn undo_probe() {
-        let Ok(opts) = std::env::var("UNDO_PROBE") else { return };
-        let opt = |name: &str| opts.split(',').any(|o| o == name);
-        let sleep = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        let Ok(steps) = std::env::var("UNDO_STEPS") else { return };
+        let multiline = std::env::var_os("UNDO_MULTILINE").is_some();
         let key_event = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
             vk, down: true, repeat: false, modifiers, scan: 0, extended: false,
             sys: false, time: None, translated: false,
         };
         let ctrl = Modifiers { ctrl: true, ..Default::default() };
-        if opt("lateeditor") { sleep(400); }
-        for editor in 0..2 {
-            let surface = Surface::new(Default::default());
-            surface.record_events();
-            let view = NshView::new(14, nsh_core::ViewKind::Input);
-            create(&surface, &view);
-            view.insert_before(&surface.root, None);
-            let input = input_of(&view).expect("input");
-            let insert = |text: &str| {
-                let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-                input.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
-            };
-            config(&surface, &view, &InputConfig {
-                max_length: (!opt("nomax")).then_some(3),
-                auto_correct: !opt("nospell"),
-                ..Default::default()
-            });
-            if !opt("nofocus") { set_focus(&surface, Some(&view)); }
-            value(&view, "abc", 0);
-            input.with_editor(Editor::take_notes);
-            if opt("wait") { sleep(400); }
-            if opt("backspace") || opt("zero") {
-                input.send(EM_SETSEL, 3, 3);
-                key(&surface, &key_event(VK_BACK.0, Modifiers::default()));
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(14, nsh_core::ViewKind::Input);
+        create(&surface, &view);
+        view.insert_before(&surface.root, None);
+        let input = input_of(&view).expect("input");
+        let insert = |text: &str| {
+            let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            input.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+        };
+        config(&surface, &view, &InputConfig { max_length: Some(3), multiline, ..Default::default() });
+        set_focus(&surface, Some(&view));
+        value(&view, "abc", 0);
+        input.with_editor(Editor::take_notes);
+        let last = |n: usize| {
+            let len = input.units().len();
+            input.send(EM_SETSEL, len.saturating_sub(n), len as isize);
+        };
+        let mut typed = String::new();
+        for step in steps.chars() {
+            typed = input.text();
+            match step {
+                'V' => { value(&view, "abc", input.count.get()); input.with_editor(Editor::take_notes); }
+                'A' => { key(&surface, &key_event(0x41, ctrl)); }
+                'x' => char_input(&surface, "x"),
+                'z' => char_input(&surface, "z"),
+                'w' => char_input(&surface, "xyz"),
+                'P' => std::thread::sleep(std::time::Duration::from_millis(40)),
+                'Q' => std::thread::sleep(std::time::Duration::from_millis(1000)),
+                'I' => insert("你好世界"),
+                'C' => insert("世界"),
+                'i' => insert("y"),
+                'j' => insert_text(&view, "y"),
+                'p' => { process(&surface, &view, &input); }
+                'N' => { input.with_editor(Editor::start_composition); }
+                'T' => for unit in "nihao".encode_utf16() { input.send(WM_CHAR, unit as usize, 1); },
+                's' => last(5),
+                'l' => last(1),
+                'e' => last(0),
+                'E' => { input.with_editor(Editor::end_composition); }
+                'B' => { key(&surface, &key_event(VK_BACK.0, Modifiers::default())); }
+                'Z' => { key(&surface, &key_event(0x5A, ctrl)); }
+                'Y' => { key(&surface, &key_event(0x59, ctrl)); }
+                'R' => { input.send(EM_REDO, 0, 0); }
+                'O' => { input.send(0x00CD, 0, 0); }
+                _ => panic!("unknown step {step}"),
             }
-            if opt("char") || opt("zero") { char_input(&surface, "z"); }
-            if opt("comp") || opt("zero") {
-                input.with_editor(Editor::start_composition);
-                for unit in "nihao".encode_utf16() { input.send(WM_CHAR, unit as usize, 1); }
-                process(&surface, &view, &input);
-                let n = input.units().len();
-                input.send(EM_SETSEL, n - 5, n as isize);
-                insert("世界");
-                input.with_editor(Editor::end_composition);
-                process(&surface, &view, &input);
-            }
-            if opt("emptyundo") { input.send(0x00CD, 0, 0); }
-            if opt("undo") {
-                key(&surface, &key_event(0x41, ctrl));
-                char_input(&surface, "q");
-                key(&surface, &key_event(0x5A, ctrl));
-            }
-            let start = std::time::Instant::now();
-            let mut line = String::new();
-            let mut first = None;
-            for i in 0..60 {
-                if !opt("samevalue") || i == 0 {
-                    value(&view, "abc", input.count.get());
-                    input.with_editor(Editor::take_notes);
-                }
-                if opt("selmsg") { input.send(EM_SETSEL, 0, -1); } else { key(&surface, &key_event(0x41, ctrl)); }
-                if opt("cjktype") { char_input(&surface, "字"); } else { char_input(&surface, "x"); }
-                if opt("stopgroup") { input.send(EM_STOPGROUPTYPING, 0, 0); }
-                let typed = input.text();
-                if opt("wmchar") { char_input(&surface, "y"); } else if opt("inserttext") { insert_text(&view, "y"); } else { insert("y"); }
-                input.send(EM_UNDO, 0, 0);
-                let undone = input.text();
-                let ok = undone == typed;
-                if !ok && first.is_none() { first = Some((i, start.elapsed().as_millis(), undone)); }
-                line.push(if ok { '.' } else { 'D' });
-                process(&surface, &view, &input);
-                sleep(if opt("slow") { 40 } else { 5 });
-            }
-            println!("PROBE {opts} editor{editor}: {line} first drop {first:?}");
-            destroyed(&surface);
+            println!("STEP {step} {:?} canundo={} canredo={} undoname={}", input.text(),
+                input.send(EM_CANUNDO, 0, 0).0.0, input.send(0x0455, 0, 0).0.0, input.send(0x0456, 0, 0).0.0);
         }
+        input.send(EM_UNDO, 0, 0);
+        let undone = input.text();
+        println!("RESULT {} typed={typed:?} undone={undone:?}", if undone == typed { "kept" } else { "DROPPED" });
+        destroyed(&surface);
     }
 }
