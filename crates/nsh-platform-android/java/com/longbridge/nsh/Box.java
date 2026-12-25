@@ -230,7 +230,33 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      */
     @Override
     public ViewParent getParentForAccessibility() {
-        return mounter.animating == this ? null : super.getParentForAccessibility();
+        if (mounter.animating == this) return null;
+        ScrollBox scroll = rowsScroll();
+        return scroll != null ? scroll.scroller() : super.getParentForAccessibility();
+    }
+
+    /**
+     * It draws a table's rows and takes no pointer: a scroll view over it takes the presses and scrolls them
+     * ({@code DataTable}'s body). For services the rows are in that scroll view ({@link #rowsScroll}): TalkBack scrolls
+     * a scroll view to its end before it goes on to what is beside it, so it reached none but the last rows.
+     */
+    boolean rowsLayer;
+
+    /** The scroll view beside this box that scrolls its rows, or null. */
+    private ScrollBox rowsScroll() {
+        if (!rowsLayer || !(getParent() instanceof ViewGroup)) return null;
+        ViewGroup parent = (ViewGroup) getParent();
+        for (int i = parent.indexOfChild(this) + 1; i < parent.getChildCount(); i++) {
+            View v = parent.getChildAt(i);
+            if (v instanceof ScrollBox && !((ScrollBox) v).horizontal()) return (ScrollBox) v;
+        }
+        return null;
+    }
+
+    /** Whether hover {@code e} is a finger's: a screen reader's touch exploration, no mouse or pen. */
+    static boolean explores(MotionEvent e) {
+        return e.isFromSource(android.view.InputDevice.SOURCE_TOUCHSCREEN)
+                && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
     }
 
     boolean clip;
@@ -384,7 +410,13 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 }
             }
         }
+        int first = out.size();
         super.addChildrenForAccessibility(out);
+        // Read in the scroll view that scrolls them, not beside it.
+        for (int i = out.size() - 1; i >= first; i--) {
+            View v = out.get(i);
+            if (v instanceof Box && v.getParent() == container() && ((Box) v).rowsScroll() != null) out.remove(i);
+        }
     }
 
     /** Frame of a child, in px, relative to its parent. Margin layout params,
@@ -1750,6 +1782,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * only pointerEvents changes: a box that turns inert while hovered stays
      * its parent's hover target, with no exit until the pointer leaves its
      * area (a full-screen overlay's never), so it sends itself the exit.
+     *
+     * A table's rows are read where a finger explores them, though they
+     * take no pointer: the scroll view over them lets that hover through
+     * (ScrollBox.dispatchHoverEvent), and rowsLayer passes it to them.
      */
 
     /** The last hover this box passed on, to its children or itself, was not an exit. */
@@ -1864,7 +1900,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     private boolean dispatchHoverRouted(MotionEvent e) {
         boolean exit = e.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT;
-        if (pointerEvents == 1) {
+        if (pointerEvents == 1 && !(rowsLayer && explores(e))) {
             if (!hoverPassed) return false;
             hoverPassed = false;
             if (exit) return super.dispatchHoverEvent(e);

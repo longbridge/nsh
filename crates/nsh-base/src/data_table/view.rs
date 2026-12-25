@@ -29,7 +29,8 @@ use std::{
 
 use nsh_core::{
     TouchEvent, TouchPhase,
-    element::{EventKind, EventPayload, Style},
+    element::{EventKind, EventPayload, Style, os},
+    platform::Os,
     prelude::*,
 };
 
@@ -523,6 +524,7 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                 .min_h(relative(1.0))
                                 .h(move || Length::from(px(strip_dt.geo().y.extent() as f32)))
                                 .element_ref(&hit_view)
+                                .when(rows_read_in_scroll(), |v| v.accessible(false))
                                 // A custom cell's own cursor (#4971).
                                 .cursor({
                                     let cursor = dt.cell_cursor;
@@ -927,6 +929,16 @@ fn region_width<E: Element>(el: E, dt: Dt, which: Region) -> E {
     }
 }
 
+/// Android's screen readers scroll a scroll view to its end before they go
+/// on to what lies beside it: beside the hit layer, only the table's last
+/// rows would be read. The host reads a row group that takes no pointer as
+/// the content of the scroll view over it, and lets touch exploration
+/// through to its rows; the hit layer's box is then no element, a button
+/// without a name over all of them.
+fn rows_read_in_scroll() -> bool {
+    os() == Os::Android
+}
+
 fn body(dt: Dt, custom: bool) -> impl IntoElement {
     let props = dt.props;
     let w = windows(&dt);
@@ -944,6 +956,9 @@ fn body(dt: Dt, custom: bool) -> impl IntoElement {
         .top(move || Length::from(px(top_dt.geo().header)))
         .overflow_hidden()
         .pointer_events(PointerEvents::None)
+        .when(rows_read_in_scroll(), |v| {
+            v.role(AccessibilityRole::RowGroup)
+        })
         .child(region(scroll_dt, Region::Scroll, w, custom))
         .child(edge(dt.clone(), props, Region::Fixed, false))
         .child(edge(dt.clone(), props, Region::End, false))
