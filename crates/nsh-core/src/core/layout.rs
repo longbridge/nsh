@@ -878,8 +878,19 @@ impl<M: TextEngine> Core<M> {
             let resized = list_state.cells_cross != cross;
             list_state.resized |= resized;
             list_state.cells_cross = cross;
+            // The changed ones out of sight come last, or wait (`held.rs`).
+            let may_wait = if resized {
+                Vec::new()
+            } else {
+                self.cells_to_hold(key)
+            };
+            let mut held = Vec::new();
             let cells = std::mem::take(&mut self.nodes[key as usize].children);
-            for &cell in &cells {
+            let now = (cells.iter())
+                .filter(|cell| !may_wait.iter().any(|(c, _)| c == *cell))
+                .map(|&cell| (cell, None));
+            let later = may_wait.iter().map(|&(cell, waited)| (cell, Some(waited)));
+            for (cell, waited) in now.chain(later) {
                 let node = &self.nodes[cell as usize];
                 // Its built-in bar: laid out by `layout_scrollbars`.
                 let (Some(cell_layout), false) = (node.layout, node.decoration) else {
@@ -890,6 +901,12 @@ impl<M: TextEngine> Core<M> {
                     Some(_) => extra_cross,
                 };
                 self.layout.set_host(cell_layout, list_layout);
+                if let Some(waited) = waited
+                    && !(waited && self.held.take())
+                {
+                    held.push(cell);
+                    continue;
+                }
                 if resized || self.layout.dirty(cell_layout) {
                     self.layout_root(cell_layout, available(c));
                     self.nodes[cell as usize].relaid = true;
@@ -902,6 +919,7 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             self.nodes[key as usize].children = cells;
+            self.set_held(key, &held);
         }
     }
 
@@ -1141,11 +1159,18 @@ impl<M: TextEngine> Core<M> {
         let mut pending = std::mem::take(&mut self.pending_text);
         // Attachment views to place: (block, its final layout, content box).
         let mut placements: Vec<(Key, TextLayout, Bounds<Points>)> = Vec::new();
+        let mut held = Vec::new();
         for &key in &pending {
             let Some(node) = self.nodes.get_mut(key as usize) else {
                 continue;
             };
             node.text_queued = false;
+            if self.in_held_cell(key) {
+                // Laid out with its cell, in a later frame.
+                held.push(key);
+                continue;
+            }
+            let node = &self.nodes[key as usize];
             let align_vertical = node.text_style.align_vertical.unwrap_or_default();
             let report_lines = node.events.contains(EventKind::TextLayout);
             // Shrinking stops at a tenth: smaller is unreadable anyway.
@@ -1462,6 +1487,9 @@ impl<M: TextEngine> Core<M> {
         pending.clear();
         pending.append(&mut self.pending_text);
         self.pending_text = pending;
+        for key in held {
+            self.queue_text(key);
+        }
         // Also release `prepared` for any text or input node that was measured
         // during this commit without entering `pending_text` (e.g. inputs,
         // uncreated nodes, or text whose frame stayed unchanged).

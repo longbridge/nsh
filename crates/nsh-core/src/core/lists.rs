@@ -703,6 +703,10 @@ impl<M: TextEngine> Core<M> {
         if list.paced && list.has_paced() && !self.paced_lists.contains(&id) {
             self.paced_lists.push(id);
         }
+        if list.held_shows() {
+            self.held.shown = true;
+            self.needs_layout = true;
+        }
         if events.contains(EventKind::ViewableItemsChange) {
             let viewable = list.viewable_items();
             if viewable != list.viewable {

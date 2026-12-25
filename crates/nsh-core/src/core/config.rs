@@ -144,6 +144,7 @@ impl<M: TextEngine> Core<M> {
             selection_kept: Vec::new(),
             kept_scratch: Vec::new(),
             paced_lists: Vec::new(),
+            held: Default::default(),
             paced_scratch: Vec::new(),
             events: Vec::new(),
             list_content_changed: Vec::new(),

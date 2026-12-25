@@ -844,6 +844,7 @@ fn thousand_rows(c: &mut Core<FakeEngine>) {
     );
 }
 
+mod held_cells;
 mod reclaimed_cells;
 
 /// A list of 100 rows estimated at 50 pt in a 400 pt viewport.

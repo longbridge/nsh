@@ -67,7 +67,7 @@ pub(super) const PACE_TIME: Duration = Duration::from_millis(4);
 /// after fewer views than a fast machine, and a test counting the views a
 /// commit makes sees the rest a commit later. Tests pace by the view
 /// count alone.
-const UNTIMED: bool = cfg!(test);
+pub(super) const UNTIMED: bool = cfg!(test);
 
 /// Off-screen view budget for the initial mount before the platform starts
 /// sending display frames ([`Core::begin_startup_mount_turn`]): large enough
@@ -161,11 +161,17 @@ impl<M: TextEngine> Core<M> {
         if self.pace.made >= PACE_AFTER {
             self.pace.paced = self.pace.limit_views;
         }
+        self.held.wait();
     }
 
-    /// Whether views wait to be made in a later turn: ask the platform for
+    /// Whether views wait to be made, or list cells to be laid out
+    /// (`held.rs`), in a later turn: ask the platform for
     /// a display frame, and commit in it.
     pub fn has_paced_mounts(&self) -> bool {
+        self.has_paced_views() || self.has_held_layouts()
+    }
+
+    fn has_paced_views(&self) -> bool {
         !self.pace.waiting.is_empty() || self.pace.culled_waiting
     }
 
@@ -180,7 +186,8 @@ impl<M: TextEngine> Core<M> {
     fn reset_pace(&mut self) {
         // Views waiting from an earlier turn: this one has their budget
         // only, nothing more made first.
-        self.pace.made = if self.has_paced_mounts() {
+        self.reset_held();
+        self.pace.made = if self.has_paced_views() {
             PACE_AFTER
         } else {
             0

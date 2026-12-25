@@ -13,6 +13,7 @@ mod focus_ring;
 mod follow;
 mod fonts;
 mod frames;
+mod held;
 mod helpers;
 mod input;
 mod layout;
@@ -2312,6 +2313,8 @@ pub struct Core<M: TextEngine> {
     /// The runtime's lists with overscan cells waiting to bind
     /// ([`Core::take_paced_list_binds`]), in the order they asked.
     paced_lists: Vec<NodeId>,
+    /// The list cells whose layout waits for a later frame.
+    held: held::Held,
     /// [`Core::take_paced_list_binds`]'s buffer, reused.
     paced_scratch: Vec<(u32, u32)>,
     /// The events for JS, in order (the platform's and the core's events,

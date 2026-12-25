@@ -70,6 +70,7 @@ impl<M: TextEngine> Core<M> {
             // set its theme) is made in this batch too.
             settled = !self.bind_virtual_lists()
                 && !std::mem::take(&mut self.extent_changed)
+                && !std::mem::take(&mut self.held.shown)
                 && !watched
                 && !std::mem::take(&mut self.cull_made)
                 && !std::mem::take(&mut self.placeholders_resized)
@@ -295,6 +296,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.flush_dirty();
         self.lap(Phase::Flush);
+        self.release_held();
         let relayout = self.needs_layout;
         if relayout {
             self.needs_layout = false;

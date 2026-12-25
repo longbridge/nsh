@@ -69,7 +69,7 @@ mod surface;
 #[cfg(feature = "dev")]
 mod synth;
 mod system;
-mod text;
+pub mod text;
 mod text_input;
 mod transition;
 mod tray;

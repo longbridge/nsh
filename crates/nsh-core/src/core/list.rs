@@ -492,6 +492,13 @@ pub(super) struct Slot {
     /// Native views in its cell when it was last laid out (0 before):
     /// what its row costs ([`ListState::update_cost`]).
     pub(super) views: u32,
+    /// The cell showed another item (or none) when it was last laid out:
+    /// its bind was paced already, so its layout does not wait again.
+    pub(super) fresh: bool,
+    /// Its content changed out of sight and its layout waits for a later
+    /// frame (`Core::layout_cells`): until then it is hidden, as a cell
+    /// that does not show its item yet.
+    pub(super) held: bool,
 }
 
 impl Slot {
@@ -499,9 +506,19 @@ impl Slot {
     /// position belong to that item.
     pub(super) fn ready(&self) -> Option<u32> {
         match (self.index, self.rendered) {
-            (Some(i), Some(r)) if i == r && self.cell != u32::MAX => Some(i),
+            (Some(i), Some(r)) if i == r && self.cell != u32::MAX && !self.held => Some(i),
             _ => None,
         }
+    }
+
+    /// Its layout is all it waits for to show its item.
+    pub(super) fn waits_for_layout(&self) -> bool {
+        self.held && self.index.is_some() && self.index == self.shows()
+    }
+
+    /// The item its content shows, the cell bound to it or free.
+    fn shows(&self) -> Option<u32> {
+        self.rendered.filter(|_| self.requested == self.rendered)
     }
 }
 
@@ -2477,6 +2494,10 @@ impl ListState {
     /// Measure it before anchoring, leaving newly adopted rows to
     /// [`Self::measured_unknown`].
     pub(super) fn item_to_measure(&self, slot: &Slot) -> Option<u32> {
+        if slot.held {
+            // Its layout is the one from before its content changed.
+            return None;
+        }
         slot.ready().or_else(|| {
             let i = slot.rendered?;
             (slot.requested == Some(i) && self.sizes.items.contains_key(&i)).then_some(i)
@@ -2789,6 +2810,8 @@ impl ListState {
                     placed: None,
                     stale: false,
                     views: 0,
+                    fresh: true,
+                    held: false,
                 },
             );
         }
@@ -2840,6 +2863,7 @@ impl ListState {
 
     pub(super) fn rendered(&mut self, cell: u32, index: u32) {
         if let Some(slot) = self.slots.iter_mut().find(|s| s.cell == cell) {
+            slot.fresh |= slot.rendered != Some(index);
             slot.rendered = Some(index);
             self.dirty = true;
         }
@@ -2881,6 +2905,8 @@ impl ListState {
     pub(super) fn cell_laid_out(&mut self, slot: u32, views: u32) {
         if let Some(s) = self.slots.get_mut(slot as usize) {
             s.views = views;
+            s.fresh = false;
+            s.held = false;
             self.cost_stale = true;
         }
     }
@@ -3134,6 +3160,8 @@ impl ListState {
                             placed: None,
                             stale: false,
                             views: 0,
+                            fresh: true,
+                            held: false,
                         });
                         this.slots.len() as u32 - 1
                     }
@@ -3237,6 +3265,64 @@ impl ListState {
     fn item_overlaps(&self, i: u32, start: f32, end: f32) -> bool {
         let top = self.item_at(i);
         top < end && top + self.row_size(self.row_of(i)) > start
+    }
+
+    /// Whether the layout of item `i`'s cell may not wait: it shows, or
+    /// the next frames of a scroll show it ([`Self::urgent_span`]), or it
+    /// stays rendered wherever it is (a sticky row, a focused one).
+    fn shows_soon(&self, i: u32, at: f32, sticky: Option<u32>) -> bool {
+        let (start, end) = self.urgent_span(at);
+        self.item_overlaps(i, start, end)
+            || self.kept.contains(&i)
+            || sticky.is_some_and(|s| {
+                let before = self.sticky[..self.sticky.partition_point(|&p| p < s)].last();
+                s == i || before == Some(&i)
+            })
+    }
+
+    /// The slots of the cells out of sight that show their item, nearest
+    /// the viewport first: those whose layout may wait when their content
+    /// changes. None in a list that does not pace.
+    pub(super) fn out_of_sight(&self) -> Vec<u32> {
+        if !self.paced || self.count == 0 || self.viewport <= 0.0 {
+            return Vec::new();
+        }
+        let at = self.natural_offset();
+        let sticky = self.active_sticky();
+        let mut found: Vec<(f32, u32)> = Vec::new();
+        for (slot, s) in self.slots.iter().enumerate() {
+            if let Some(i) = s.shows()
+                && i < self.count
+                && !s.fresh
+                && !self.shows_soon(i, at, sticky)
+            {
+                let start = self.item_at(i);
+                let end = start + self.row_size(self.row_of(i));
+                let distance = (start - at - self.viewport).max(at - end).max(0.0);
+                found.push((distance, slot as u32));
+            }
+        }
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found.into_iter().map(|(_, slot)| slot).collect()
+    }
+
+    /// Whether a cell whose layout waits came into sight: it is laid out
+    /// in this commit, not in a later frame.
+    pub(super) fn held_shows(&self) -> bool {
+        if !self.has_held() {
+            return false;
+        }
+        let at = self.natural_offset();
+        let sticky = self.active_sticky();
+        (self.slots.iter()).any(|s| {
+            s.waits_for_layout() && s.index.is_some_and(|i| self.shows_soon(i, at, sticky))
+        })
+    }
+
+    /// Whether cells wait for their layout to show their item. A free one
+    /// waits until an item takes it.
+    pub(super) fn has_held(&self) -> bool {
+        self.slots.iter().any(|s| s.waits_for_layout())
     }
 
     /// Whether cells wait for [`Self::take_paced`].
