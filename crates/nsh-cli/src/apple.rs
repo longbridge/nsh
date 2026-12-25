@@ -122,6 +122,12 @@ pub(crate) struct AppleConfig {
     /// What iOS shows from the tap on the app's icon until the app's first
     /// frame: the system's background without it.
     pub(crate) launch_screen: Option<LaunchScreen>,
+    /// Icons the app may show in place of its own (`icon`), by the name
+    /// `UIApplication.setAlternateIconName` takes: each a PNG, SVG or Apple
+    /// `.icon`, relative to `nsh.json`. Packages compile them into the
+    /// app's asset catalog.
+    #[serde(default)]
+    pub(crate) alternate_icons: BTreeMap<String, PathBuf>,
     /// App extensions the app builds itself, which iOS packages carry in
     /// `PlugIns/` ([`crate::app_extensions`]).
     #[serde(default)]
@@ -530,6 +536,35 @@ impl AppleConfig {
         }
         Ok(())
     }
+}
+
+/// Keeps the `ios.alternateIcons` whose names an asset catalog takes, on file
+/// systems that may not tell upper case from lower; each other one is
+/// reported in `ignored` and left out, as any `nsh.json` value an `nsh`
+/// cannot read is.
+pub(crate) fn keep_alternate_icons(
+    icons: &mut BTreeMap<String, PathBuf>,
+    ignored: &mut Vec<String>,
+) {
+    let mut kept: Vec<String> = Vec::new();
+    icons.retain(|name, _| {
+        let problem = if !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            "a name starts with an ASCII letter or digit and has only those, `-` and `_`".to_owned()
+        } else if name.eq_ignore_ascii_case("AppIcon") {
+            "this is the name of the app's own icon (`icon`)".to_owned()
+        } else if let Some(other) = kept.iter().find(|other| other.eq_ignore_ascii_case(name)) {
+            format!("differs from `{other}` only in case")
+        } else {
+            kept.push(name.clone());
+            return true;
+        };
+        ignored.push(format!("ios.alternateIcons.{name}: {problem}"));
+        false
+    });
 }
 
 impl MacosConfig {
@@ -1612,6 +1647,34 @@ mod tests {
         config(serde_json::json!({ "infoPlist": { "UILaunchScreen": {} } }))
             .check(ApplePlatform::Ios)
             .unwrap();
+    }
+
+    /// The names go to file names and to `actool`'s arguments.
+    #[test]
+    fn alternate_icons_with_other_names_are_left_out() {
+        let mut icons = config(serde_json::json!({ "alternateIcons": {
+            "Sunset": "a.png", "paper-dark": "b.svg", "2x_": "c.icon",
+            "../up": "a.png", "-x": "a.png", "": "a.png", "appicon": "a.png",
+            "Berry": "a.png", "berry": "b.png",
+        } }))
+        .alternate_icons;
+        let mut ignored = Vec::new();
+        keep_alternate_icons(&mut icons, &mut ignored);
+        let kept: Vec<&str> = icons.keys().map(String::as_str).collect();
+        assert_eq!(kept, ["2x_", "Berry", "Sunset", "paper-dark"]);
+        for problem in [
+            "ios.alternateIcons.../up: a name starts",
+            "ios.alternateIcons.-x: a name starts",
+            "ios.alternateIcons.: a name starts",
+            "ios.alternateIcons.appicon: this is the name of the app's own icon",
+            "ios.alternateIcons.berry: differs from `Berry` only in case",
+        ] {
+            assert!(
+                ignored.iter().any(|i| i.starts_with(problem)),
+                "{ignored:?}"
+            );
+        }
+        assert_eq!(ignored.len(), 5, "{ignored:?}");
     }
 
     #[test]

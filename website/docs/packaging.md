@@ -1306,7 +1306,7 @@ says what to set instead:
 | `CFBundleShortVersionString`, `CFBundleVersion` | `version`, `build` |
 | `CFBundleURLTypes` | `schemes` |
 | `CFBundleDocumentTypes` | `fileTypes` ([Opening files](../modules/nsh-desktop.md#opening-files)) |
-| iOS: `CFBundleIcons`, `CFBundleIcons~ipad`, `CFBundleIconName`; macOS: `CFBundleIconFile` | `icon` |
+| iOS: `CFBundleIcons`, `CFBundleIcons~ipad`, `CFBundleIconName`; macOS: `CFBundleIconFile` | `icon`; on iOS also `ios.alternateIcons` ([Icons](#icons)) |
 | iOS: `UIUserInterfaceStyle` | `appearance` |
 | iOS: `UIStatusBarStyle`, `UIStatusBarHidden` | `statusBar` |
 | iOS: `UILaunchScreen`, when `ios.launchScreen` is set | `ios.launchScreen` ([Launch screen](#launch-screen)) |
@@ -1481,6 +1481,19 @@ suite. If compilation fails, the CLI warns and the host keeps its default icon.
 ```json
 { "icon": { "ios": "Notes.icon", "macos": "Notes.icon", "android": "icon.png" } }
 ```
+
+An app that lets the user pick its icon lists the others in `ios.alternateIcons`, by name:
+
+```json
+{
+  "icon": "icon.png",
+  "ios": { "alternateIcons": { "Sunset": "icons/sunset.png", "Berry": "icons/berry.png" } }
+}
+```
+
+Each is a PNG, SVG or `.icon`, as `icon` is, and a name has ASCII letters, digits, `-` and `_`. Packages and the iOS
+development host compile them into `Assets.car` beside the app's own icon. Rust code ([an nshm](./nshm.md) or the
+app's own) then changes the icon with `UIApplication`'s `setAlternateIconName`, and `nil` gives the app's own back.
 
 `icon.android` also takes an adaptive icon, whose layers the launcher masks to its own shape (circle, squircle, ...).
 Each layer is 108×108dp; the inner 72×72dp appears within the mask, and the outer 18dp on each side is left for the

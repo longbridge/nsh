@@ -6,8 +6,8 @@
   `ios` / `macos` `infoPlist` keys and `entitlements` (`crates/nsh-cli/src/apple.rs`: JSON as property list values,
   the keys NSH sets refused with what to set instead; `MinimumOSVersion` / `LSMinimumSystemVersion` are the runtime's
   minimum, `IOS_MINIMUM` / `MACOS_MINIMUM`, which an app may raise but not lower (checked when `nsh.json` is read;
-  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons and the
-  `ios.launchScreen` color and image named in `UILaunchScreen` for the version
+  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons, the
+  `ios.alternateIcons` (`--alternate-app-icon`) and the `ios.launchScreen` color and image named in `UILaunchScreen` for the version
   declared, and the app's Rust builds for iOS and macOS compile for it unless the environment sets the deployment
   target); device builds check entitlements against the profile,
   which keeps the app's values in place of its own). iOS: `.app`, `.ipa` with `--sign <identity>
