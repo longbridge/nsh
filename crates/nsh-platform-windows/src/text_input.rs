@@ -10,7 +10,7 @@
 //! drags that scroll), multilevel undo, the clipboard, the IME in place
 //! with its candidate window at the caret, Text Services Framework input
 //! (dictation, the emoji panel, the touch keyboard, reconversion), spell
-//! checking (`autoCorrect`), password masking and scrolling. The text
+//! checking (`spellCheck`), password masking and scrolling. The text
 //! keeps one character and paragraph format, RichEdit's defaults, which the
 //! field makes from the config's font, color, alignment and line height.
 //!
@@ -86,6 +86,7 @@ use nsh_core::{
     Bounds, Color, EventKind, EventPayload, InputConfig, NodeId, PayloadValue, Points,
     SubmitBehavior, TextAlign,
     geometry::{Point, Size},
+    platform::Os,
     tailwind::state,
     text_edit::{clip_chars, key_of, pasted},
 };
@@ -119,19 +120,20 @@ use windows::{
         },
         UI::{
             Controls::RichEdit::{
-                CFE_ITALIC, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID, CFM_SIZE,
-                CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS,
-                EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE, EM_SETEDITSTYLEEX,
-                EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS, EM_SETTEXTMODE,
-                EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
-                ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_DUALFONT, IMF_IMEALWAYSSENDNOTIFY,
-                IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
-                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT,
-                SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
-                TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE,
-                TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
-                TXTBIT_HIDESELECTION, TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY,
-                TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
+                AutoCorrectProc, CFE_ITALIC, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC,
+                CFM_LCID, CFM_SIZE, CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL,
+                EM_GETLANGOPTIONS, EM_GETSCROLLPOS, EM_REDO, EM_SETAUTOCORRECTPROC,
+                EM_SETCHARFORMAT, EM_SETEDITSTYLE, EM_SETEDITSTYLEEX, EM_SETEVENTMASK,
+                EM_SETLANGOPTIONS, EM_SETSCROLLPOS, EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS,
+                EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION, ENM_SELCHANGE,
+                ENM_STARTCOMPOSITION, IMF_DUALFONT, IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING,
+                IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT,
+                PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SES_EX_NOACETATESELECTION,
+                SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT,
+                TO_ADVANCEDTYPOGRAPHY, TXTBIT_CHARFORMATCHANGE, TXTBIT_CLIENTRECTCHANGE,
+                TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE, TXTBIT_HIDESELECTION,
+                TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT,
+                TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
             },
             Input::{
                 Ime::{
@@ -366,6 +368,9 @@ pub(crate) struct InputState {
     /// The `LCID` last published to the current RichEdit editor (`None` when
     /// none was set or the editor was just created/recreated).
     applied_lcid: Cell<Option<u32>>,
+    /// Whether RichEdit's automatic corrections are vetoed on the current
+    /// editor (`None` before a newly created editor is configured).
+    applied_autocorrect: Cell<Option<bool>>,
     /// Committed UTF-16 range waiting for `set_range_lcid` until no IME
     /// composition is active (e.g. a commit coalesced with the next composition).
     pending_inserted: Cell<Option<(u32, u32)>>,
@@ -510,6 +515,7 @@ impl InputState {
                 native_line: Cell::new(NativeLine::Stale(None)),
                 font_generation: Cell::new(crate::text::font_generation()),
                 applied_lcid: Cell::new(None),
+                applied_autocorrect: Cell::new(None),
                 pending_inserted: Cell::new(None),
                 fallback_faces: RefCell::new(Vec::new()),
                 fallback_len: Cell::new(0),
@@ -1185,6 +1191,7 @@ impl InputState {
         self.use_gdi.set(use_gdi);
         self.pending_gdi.set(None);
         self.applied_lcid.set(None);
+        self.applied_autocorrect.set(None);
         self.pending_inserted.set(None);
         self.clear_fallback_faces();
         self.composing.set(None);
@@ -1420,7 +1427,8 @@ impl InputState {
             },
             SES_EX_NOACETATESELECTION as isize,
         );
-        let spell = checks_spelling(&config);
+        let spell = config.checks_spelling(Os::Windows);
+        let suppress_autocorrect = spell && !config.auto_correct;
         drop(config);
         if !composing && self.applied_lcid.get() != target_lcid {
             apply_lcid_to(e, target_lcid.unwrap_or(0));
@@ -1436,6 +1444,10 @@ impl InputState {
         };
         if want != options.0 as u32 {
             e.send(EM_SETLANGOPTIONS, 0, want as isize);
+        }
+        if self.applied_autocorrect.get() != Some(suppress_autocorrect) {
+            set_autocorrect_proc(e, suppress_autocorrect);
+            self.applied_autocorrect.set(Some(suppress_autocorrect));
         }
         self.update_client_on(e);
         // The default format may have reset every run's face.
@@ -1985,11 +1997,37 @@ fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
     m
 }
 
-/// Whether RichEdit checks the spelling of a field (and the touch keyboard
-/// suggests words): where the app wants corrections, never in a password,
-/// shown or not.
-fn checks_spelling(config: &InputConfig) -> bool {
-    config.auto_correct && !config.secure && !config.visible_password() && config.editable
+#[cfg(test)]
+thread_local! {
+    /// Automatic-correction candidates RichEdit asked [`keep_typed_word`] to
+    /// veto.
+    static AUTOCORRECT_CANDIDATES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Answers RichEdit's automatic-correction candidates with `ATP_NOCHANGE`:
+/// its one spell-checking flag then still underlines misspelled words, without
+/// replacing them.
+unsafe extern "system" fn keep_typed_word(
+    _langid: u16,
+    _before: windows::core::PCWSTR,
+    _after: windows::core::PCWSTR,
+    _after_len: i32,
+    _replaced: *mut i32,
+) -> i32 {
+    #[cfg(test)]
+    AUTOCORRECT_CANDIDATES.with(|calls| calls.set(calls.get() + 1));
+    0
+}
+
+/// The veto callback is installed only while spelling is on and `autoCorrect`
+/// is off.
+fn set_autocorrect_proc(e: &Editor, suppressed: bool) {
+    let proc: AutoCorrectProc = if suppressed {
+        Some(keep_typed_word)
+    } else {
+        None
+    };
+    e.send(EM_SETAUTOCORRECTPROC, proc.map_or(0, |f| f as usize), 0);
 }
 
 /// Applies `CFM_LCID` to both RichEdit's default format and existing runs
@@ -5060,7 +5098,9 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         // a key down: with the characters alone (`char_input`) it leaves
         // them as typed, without an underline. The key itself edits nothing
         // there, and stays unhandled here, so that its character still comes.
-        _ if types_character(surface, event) && checks_spelling(&input.config.borrow()) => {
+        _ if types_character(surface, event)
+            && input.config.borrow().checks_spelling(Os::Windows) =>
+        {
             let lparam = 1
                 | (isize::from(event.scan as u8) << 16)
                 | (isize::from(event.extended) << 24)
@@ -6902,6 +6942,161 @@ mod tests {
         cfg.auto_correct = false;
         config(surface, &view, &cfg);
         assert_eq!(press(none, false, true), [], "autoCorrect off");
+        cfg.spell_check = Some(true);
+        config(surface, &view, &cfg);
+        assert_eq!(
+            press(none, false, true),
+            [(0x57, 0x0011_0001)],
+            "spellCheck on with autoCorrect off still checks spelling"
+        );
+        cfg.spell_check = Some(false);
+        config(surface, &view, &cfg);
+        assert_eq!(press(none, false, true), [], "spellCheck off");
+    }
+
+    /// `spellCheck` and `autoCorrect` are separate: the core resolution
+    /// turns `IMF_SPELLCHECKING` on for spelling, and with `autoCorrect` off
+    /// a callback vetoes RichEdit's automatic corrections so words stay as
+    /// typed and underlined.
+    #[test]
+    fn spell_check_and_auto_correct_use_the_core_resolution() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            EM_GETAUTOCORRECTPROC, EM_GETLANGOPTIONS, IMF_SPELLCHECKING,
+        };
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let (view, input, mut cfg) = make_input_with_family(surface, 507, "Segoe UI", "");
+        let spell_on = || {
+            input
+                .with_editor(|e| e.send(EM_GETLANGOPTIONS, 0, 0))
+                .expect("RichEdit")
+                .0
+                .0 as u32
+                & IMF_SPELLCHECKING
+                != 0
+        };
+        let autocorrect_proc = || {
+            input
+                .with_editor(|e| e.send(EM_GETAUTOCORRECTPROC, 0, 0))
+                .expect("RichEdit")
+                .0
+                .0 as usize
+        };
+        let keep_typed: AutoCorrectProc = Some(keep_typed_word);
+        let keep_typed = keep_typed.map_or(0, |f| f as usize);
+
+        config(surface, &view, &cfg);
+        assert!(spell_on());
+        assert_eq!(
+            autocorrect_proc(),
+            0,
+            "autoCorrect on leaves RichEdit's own"
+        );
+
+        cfg.auto_correct = false;
+        cfg.spell_check = Some(true);
+        config(surface, &view, &cfg);
+        assert!(
+            spell_on(),
+            "spellCheck on with autoCorrect off still checks"
+        );
+        assert_eq!(autocorrect_proc(), keep_typed);
+
+        cfg.auto_correct = true;
+        config(surface, &view, &cfg);
+        assert!(spell_on());
+        assert_eq!(autocorrect_proc(), 0, "autoCorrect on clears the veto");
+
+        cfg.spell_check = Some(false);
+        config(surface, &view, &cfg);
+        assert!(!spell_on(), "spellCheck off disables spelling");
+        assert_eq!(autocorrect_proc(), 0);
+
+        cfg.spell_check = Some(true);
+        cfg.secure = true;
+        config(surface, &view, &cfg);
+        assert!(!spell_on(), "a masked password never checks");
+        cfg.secure = false;
+        cfg.auto_fill = nsh_core::AutoFill::Password;
+        config(surface, &view, &cfg);
+        assert!(!spell_on(), "a visible password never checks");
+        cfg.auto_fill = nsh_core::AutoFill::Default;
+        cfg.editable = false;
+        config(surface, &view, &cfg);
+        assert!(!spell_on(), "a read-only Windows field never checks");
+    }
+
+    /// With `spellCheck` on and `autoCorrect` off, RichEdit checks the word
+    /// (underlines it) but the veto callback keeps the typed text.
+    #[test]
+    fn spell_check_without_auto_correct_keeps_typed_text() {
+        use windows::Win32::UI::{
+            Controls::RichEdit::{EM_GETAUTOCORRECTPROC, EM_GETLANGOPTIONS, IMF_SPELLCHECKING},
+            WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, PostMessageW},
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd = app.hwnd();
+        let (view, input, mut cfg) = make_input_with_family(surface, 508, "Segoe UI", "");
+        cfg.multiline = false;
+        cfg.auto_correct = false;
+        cfg.spell_check = Some(true);
+        config(surface, &view, &cfg);
+        view.insert_before(&surface.root, None);
+        set_focus(surface, Some(&view));
+        let (lang, _) = input
+            .with_editor(|e| e.send(EM_GETLANGOPTIONS, 0, 0))
+            .expect("RichEdit");
+        assert_ne!(lang.0 as u32 & IMF_SPELLCHECKING, 0);
+        let keep_typed: AutoCorrectProc = Some(keep_typed_word);
+        let keep_typed = keep_typed.map_or(0, |f| f as usize);
+        assert_eq!(
+            input
+                .with_editor(|e| e.send(EM_GETAUTOCORRECTPROC, 0, 0))
+                .expect("RichEdit")
+                .0
+                .0 as usize,
+            keep_typed
+        );
+        AUTOCORRECT_CANDIDATES.with(|calls| calls.set(0));
+        for (ch, vk, scan) in [
+            ('t', 0x54u16, 0x14u16),
+            ('e', 0x45, 0x12),
+            ('h', 0x48, 0x23),
+            (' ', 0x20, 0x39),
+        ] {
+            // SAFETY: posting to our own test window on this thread.
+            unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(ch as usize), LPARAM(1)).unwrap() };
+            let handled = key(
+                surface,
+                &KeyEvent {
+                    vk,
+                    down: true,
+                    repeat: false,
+                    modifiers: Modifiers::default(),
+                    scan,
+                    extended: false,
+                    sys: false,
+                    translated: true,
+                    time: None,
+                },
+            );
+            assert!(!handled);
+            let mut msg = MSG::default();
+            // SAFETY: removing our own message from this thread's queue.
+            let _ = unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CHAR, WM_CHAR, PM_REMOVE) };
+            char_input(surface, &ch.to_string());
+        }
+        assert_eq!(
+            input.text(),
+            "teh ",
+            "the autocorrect veto must keep the typed word"
+        );
+        assert!(
+            AUTOCORRECT_CANDIDATES.with(|calls| calls.get()) > 0,
+            "RichEdit must have asked for a correction to veto"
+        );
     }
 
     /// An explicit opaque `selectionColor` turns acetate selection off, so
