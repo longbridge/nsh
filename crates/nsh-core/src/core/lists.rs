@@ -512,6 +512,7 @@ impl<M: TextEngine> Core<M> {
         // Not on the first layout: there is nothing to clamp yet.
         let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
         list.resized |= list.viewport > 0.0 && main != list.viewport;
+        list.grew |= grew;
         list.viewport = main;
         list.border_start = if outer.is_none() { cells_inset.0 } else { 0.0 };
         list.inset = inset;
