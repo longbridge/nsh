@@ -35,7 +35,7 @@ use windows::{
         },
         UI::{
             Accessibility::*,
-            WindowsAndMessaging::{KillTimer, SetTimer, USER_TIMER_MINIMUM},
+            WindowsAndMessaging::{KillTimer, OBJID_CLIENT, SetTimer, USER_TIMER_MINIMUM},
         },
     },
     core::{
@@ -976,8 +976,13 @@ fn raise_focus_target(focus: FocusTarget) {
     let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId) };
 }
 
-/// `WM_GETOBJECT`: answers UI Automation's request with the root provider
-/// of window `window`.
+/// `WM_GETOBJECT`: answers a request for window `window` with its root
+/// provider. UI Automation asks for the root itself; Microsoft Active
+/// Accessibility for the window's client area, or for the element of an event
+/// (UI Automation numbers those from 1), which it makes an `IAccessible` for.
+/// The touch keyboard asks the second way: it opens for a tapped field, and
+/// stays, only when the focus is on one there. The window's own parts (title
+/// bar, caret, ...) are left to `DefWindowProc`.
 pub(super) fn get_object(
     surface: &Rc<Surface>,
     window: NodeId,
@@ -985,7 +990,8 @@ pub(super) fn get_object(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
-    if lparam.0 as i32 != UiaRootObjectId {
+    let object = lparam.0 as i32;
+    if object != UiaRootObjectId && object != OBJID_CLIENT.0 && object <= 0 {
         return None;
     }
     let root: IRawElementProviderSimple = Root {
@@ -994,7 +1000,8 @@ pub(super) fn get_object(
     }
     .into();
     // SAFETY: the window's own message, answered with a live provider.
-    Some(unsafe { UiaReturnRawElementProvider(hwnd, wparam, lparam, &root) })
+    let result = unsafe { UiaReturnRawElementProvider(hwnd, wparam, lparam, &root) };
+    (result.0 != 0).then_some(result)
 }
 
 // --- The root --------------------------------------------------------------
@@ -2758,6 +2765,69 @@ fn control_type(c: Control) -> UIA_CONTROLTYPE_ID {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The touch keyboard finds the focus through Microsoft Active
+    /// Accessibility, and opens only for an editable text there.
+    #[test]
+    fn active_accessibility_finds_the_focused_field() {
+        use windows::Win32::{
+            System::Variant::VT_DISPATCH,
+            UI::{
+                Accessibility::{AccessibleObjectFromWindow, IAccessible, ROLE_SYSTEM_TEXT},
+                WindowsAndMessaging::{OBJID_CARET, OBJID_WINDOW},
+            },
+        };
+        let app = crate::AppView::new(None, Default::default()).unwrap();
+        let (surface, hwnd) = (app.surface(), app.hwnd());
+        for item in [
+            nsh_core::MountItem::Create {
+                id: 2,
+                kind: ViewKind::Input,
+            },
+            nsh_core::MountItem::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ] {
+            surface.mounter.borrow_mut().apply(surface, &item);
+        }
+        let field = surface.view(2).unwrap();
+        field.state_mut().frame.size =
+            nsh_core::geometry::size(nsh_core::Points(200.0), nsh_core::Points(40.0));
+        crate::text_input::focus(&field);
+        assert_eq!(crate::text_input::focused(surface), Some(field.clone()));
+
+        // SAFETY: the test's own live window; the call fills the pointer
+        // with an owned interface, and the variants are initialized.
+        let role = unsafe {
+            let mut client = std::ptr::null_mut();
+            AccessibleObjectFromWindow(hwnd, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut client)
+                .unwrap();
+            let client = IAccessible::from_raw(client);
+            let focus = Var(client.accFocus().unwrap());
+            let inner = &*focus.0.Anonymous.Anonymous;
+            assert_eq!(inner.vt, VT_DISPATCH, "an element of its own");
+            let element: IAccessible = (*inner.Anonymous.pdispVal)
+                .as_ref()
+                .unwrap()
+                .cast()
+                .unwrap();
+            let role = Var(element.get_accRole(&Var::i32(0).0).unwrap());
+            (*role.0.Anonymous.Anonymous).Anonymous.lVal
+        };
+        assert_eq!(role, ROLE_SYSTEM_TEXT as i32);
+
+        for part in [OBJID_WINDOW, OBJID_CARET] {
+            let asked = LPARAM(part.0 as isize);
+            assert_eq!(
+                get_object(surface, ROOT_ID, hwnd, WPARAM(0), asked),
+                None,
+                "the window's own part {part:?}"
+            );
+        }
+        crate::text_input::destroyed(surface);
+    }
 
     #[test]
     fn controller_for_returns_the_direct_row_providers() {
