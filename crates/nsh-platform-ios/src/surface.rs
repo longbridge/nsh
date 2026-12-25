@@ -627,26 +627,27 @@ impl RootView {
     }
 
     /// The system's color scheme as the surface follows it, under any
-    /// appearance the app forces, which the core resolves over it: an
-    /// embedded view's superview's (its host app's), a standalone app's
-    /// scene's, as [`crate::system::set_appearance`] forces its window and
-    /// controller too.
+    /// appearance the app forces, which the core resolves over it: around an
+    /// embedded view, its superview's; in a standalone app, whose window and
+    /// controller are forced too ([`crate::system::set_appearance`]), the
+    /// screen's. A Mac Catalyst window keeps a style it was given after it
+    /// is cleared, so a standalone app there always follows the screen's.
     fn system_scheme(&self) -> ColorScheme {
-        let forced = self.ivars().appearance_set.get()
-            && self.overrideUserInterfaceStyle() != UIUserInterfaceStyle::Unspecified;
-        let traits = if !forced {
-            self.traitCollection()
-        } else if crate::app::RootController::for_surface(self).is_some() {
-            match self.window().and_then(|w| w.windowScene()) {
-                Some(scene) => UITraitEnvironment::traitCollection(&*scene),
-                None => UITraitEnvironment::traitCollection(&*UIScreen::mainScreen(self.mtm())),
-            }
+        let forced = self.overrideUserInterfaceStyle() != UIUserInterfaceStyle::Unspecified;
+        let standalone = crate::app::RootController::for_surface(self).is_some();
+        let around = if forced && !self.ivars().appearance_set.get() {
+            None
+        } else if standalone && (forced || cfg!(target_abi = "macabi")) {
+            let screen = self
+                .window()
+                .map_or_else(|| UIScreen::mainScreen(self.mtm()), |w| w.screen());
+            Some(UITraitEnvironment::traitCollection(&*screen))
+        } else if forced {
+            self.superview().map(|view| view.traitCollection())
         } else {
-            match self.superview() {
-                Some(around) => around.traitCollection(),
-                None => self.traitCollection(),
-            }
+            None
         };
+        let traits = around.unwrap_or_else(|| self.traitCollection());
         // SAFETY: a plain getter.
         if unsafe { traits.userInterfaceStyle() } == UIUserInterfaceStyle::Dark {
             ColorScheme::Dark
@@ -662,6 +663,12 @@ impl RootView {
     pub(crate) fn with_app_appearance(&self, apply: impl FnOnce()) {
         self.ivars().appearance_set.set(true);
         apply();
+        // From iOS 17 on a view's traits follow its styles later in the turn:
+        // read now, a style just cleared would pass for the system's.
+        if self.respondsToSelector(sel!(updateTraitsIfNeeded)) {
+            // SAFETY: a `UIView` method without arguments, checked above.
+            let () = unsafe { msg_send![self, updateTraitsIfNeeded] };
+        }
         self.publish_environment();
     }
 
