@@ -1220,7 +1220,7 @@ fn language(node: &Handle) -> Option<String> {
 }
 
 /// The TeX of MathML `node`, from its annotation (as KaTeX, MathJax and
-/// Pandoc write it) or its `alttext` attribute (as LaTeXML writes it).
+/// Pandoc write it) or a LaTeXML `<math class="ltx_Math">`'s `alttext`.
 fn tex_annotation(node: &Handle) -> Option<String> {
     fn is_tex_encoding(encoding: &str) -> bool {
         let media = encoding.split(';').next().unwrap_or_default().trim();
@@ -1246,6 +1246,9 @@ fn tex_annotation(node: &Handle) -> Option<String> {
         })
     }
     find(node, 0).or_else(|| {
+        if !has_class(node, "ltx_Math") {
+            return None;
+        }
         let tex = attr(node, "alttext")?.trim().to_owned();
         (!tex.is_empty()).then_some(tex)
     })
