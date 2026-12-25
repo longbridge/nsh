@@ -2354,6 +2354,11 @@ pub(crate) fn takes_pointer(root: &NshView, x: f32, y: f32) -> bool {
     pick(root, x, y, true).is_some_and(|hit| hit.item.is_some() || hit.view.id() != root.id())
 }
 
+/// The innermost view at `(x, y)` (root coordinates).
+pub(crate) fn pick_view(root: &NshView, x: f32, y: f32) -> Option<NshView> {
+    pick(root, x, y, true).map(|hit| hit.view)
+}
+
 /// Whether `(x, y)` (root coordinates) is covered for `own`: what the
 /// hit lands on paints after `own` (later siblings and their subtrees,
 /// dialogs above it, a hosted item of an ancestor drawn over it),

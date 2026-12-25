@@ -6,6 +6,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Path;
 import android.graphics.Rect;
+import android.os.Build;
 import android.text.InputType;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
@@ -241,6 +242,26 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * a scroll view to its end before it goes on to what is beside it, so it reached none but the last rows.
      */
     boolean rowsLayer;
+
+    /** It is dragged sideways where the system would go back (a slider's thumb at the edge of the screen). */
+    private boolean keepsEdgeSwipe;
+
+    void setKeepsEdgeSwipe(boolean keeps) {
+        if (keeps == keepsEdgeSwipe) return;
+        keepsEdgeSwipe = keeps;
+        excludeEdgeSwipe();
+    }
+
+    /**
+     * Has the system's back gesture leave the touches on this box to it, as {@code SeekBar} does for its thumb. The
+     * system follows the box as it moves; it has to know before the finger goes down, so a responder's grant is late.
+     */
+    private void excludeEdgeSwipe() {
+        if (Build.VERSION.SDK_INT < 29) return;
+        setSystemGestureExclusionRects(keepsEdgeSwipe
+                ? java.util.Collections.singletonList(new Rect(0, 0, getWidth(), getHeight()))
+                : java.util.Collections.emptyList());
+    }
 
     /** The scroll view beside this box that scrolls its rows, or null. */
     ScrollBox rowsScroll() {
@@ -504,6 +525,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
+        if (keepsEdgeSwipe) excludeEdgeSwipe();
         invalidateOutline();
         decor.applyPivot(this);
         if (content != null) content.layout(0, 0, w, h);

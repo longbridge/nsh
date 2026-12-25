@@ -4902,6 +4902,68 @@ pub(crate) fn copies_around(surface: &Surface, window: NodeId) -> bool {
         .is_some_and(|input| copy_is_elsewhere(surface, &input))
 }
 
+/// Clears a surrounding text selection in the focused field's own window scope
+/// when its document selection (`accessibility.value.text_selection`) changes
+/// to a new non-empty range (the editor selection is now newer than any
+/// selection outside it). Unchanged non-empty selections are left alone so
+/// selecting outside an already-selected editor still copies the outside text
+/// (nsh#6663).
+pub(crate) fn props_changed(
+    surface: &Surface,
+    view: &NshView,
+    old: &nsh_core::ViewProps,
+    props: &nsh_core::ViewProps,
+) {
+    let old_value = old.accessibility.value.as_ref();
+    let new_value = props.accessibility.value.as_ref();
+    let old_selection = old_value.and_then(|value| value.text_selection);
+    let new_selection = new_value.and_then(|value| value.text_selection);
+    let old_text = old_value.and_then(|value| value.text.as_deref());
+    let new_text = new_value.and_then(|value| value.text.as_deref());
+    if new_selection == old_selection
+        || new_text != old_text
+        || !new_selection.is_some_and(|(start, end)| start != end)
+        || !focused(surface).is_some_and(|field| field == *view)
+    {
+        return;
+    }
+    let window = crate::app_window::window_of(surface, view);
+    let clear_in_scope = || {
+        if !crate::navigation::in_input_scope(surface, view)
+            || !input_of(view).is_some_and(|input| {
+                let (start, end) = input.selection();
+                start == end
+            })
+        {
+            return;
+        }
+        if crate::text::has_selection(surface) {
+            crate::text::clear_selected();
+        }
+        if crate::selectable_view::has_selection(surface) {
+            crate::selectable_view::clear();
+        }
+    };
+    if window == nsh_core::ROOT_ID {
+        struct MainRoot<'a> {
+            surface: &'a Surface,
+            outer: Option<NshView>,
+        }
+        impl Drop for MainRoot<'_> {
+            fn drop(&mut self) {
+                *self.surface.input_root.borrow_mut() = self.outer.take();
+            }
+        }
+        let _main = MainRoot {
+            surface,
+            outer: surface.input_root.replace(None),
+        };
+        clear_in_scope();
+    } else if let Some(_window) = crate::app_window::enter(surface, window) {
+        clear_in_scope();
+    }
+}
+
 /// A key for the focused field; true when handled.
 pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if !event.down {
@@ -11328,7 +11390,10 @@ mod tests {
         };
 
         for multiline in [false, true] {
-            let surface = Surface::new(Default::default());
+            // A real window: without one, RichEdit drops the undo step of East Asian
+            // text inserted in a later clock tick than a preceding Backspace.
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface().clone();
             surface.record_events();
             let view = NshView::new(14, nsh_core::ViewKind::Input);
             create(&surface, &view);
