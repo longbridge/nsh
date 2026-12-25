@@ -342,7 +342,7 @@ pub(crate) fn native_use(entry: &Path) -> Result<nsh_bundler::NativeUse, BuildEr
         ui_sets: crate::ui_sets().to_vec(),
         app: AppInfo::default(),
         asset_root_from: None,
-        validate_output: false,
+        for_browser: false,
         extension: None,
     })?;
     Ok(bundle.native_use)
@@ -379,7 +379,7 @@ fn compile_with(
         ui_sets: crate::ui_sets().to_vec(),
         app,
         asset_root_from: None,
-        validate_output: skip_bytecode,
+        for_browser: skip_bytecode,
         extension: None,
     })?;
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);
@@ -811,7 +811,7 @@ mount(() => <Text>errors</Text>);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("lazy.ts"),
-            "export const answer = 42;
+            "export const answer = \"延迟加载\";
 ",
         )
         .unwrap();
@@ -820,7 +820,7 @@ mount(() => <Text>errors</Text>);
             &entry,
             r#"import { Text, mount } from "nsh";
 const load = () => import("./lazy");
-mount(() => <Text>{String(typeof load)}</Text>);
+mount(() => <Text>首页 {String(typeof load)}</Text>);
 "#,
         )
         .unwrap();
@@ -836,10 +836,13 @@ mount(() => <Text>{String(typeof load)}</Text>);
                 .all(|c| !c.code.is_empty() && c.bytecode.is_empty())
         );
         assert!(!web.summary("").contains("bytecode"));
+        assert!(web.code.contains("首页"), "{}", web.code);
+        assert!(web.chunks.iter().any(|c| c.code.contains("延迟加载")));
 
         let native = super::compile_package(&entry, false, &config).unwrap();
         assert!(!native.bytecode.is_empty());
         assert!(native.summary("").contains("bytecode"));
+        assert!(native.code.is_ascii(), "{}", native.code);
 
         let split = super::compile_split(&entry, false).unwrap();
         assert!(!split.bytecode.is_empty());
@@ -863,7 +866,7 @@ mount(() => <Text>{String(typeof load)}</Text>);
                 ..Default::default()
             })
             .is_ok(),
-            "default bundler path (validate_output = false) must not gate native builds on oxc regex parsing"
+            "default bundler path (for_browser = false) must not gate native builds on oxc regex parsing"
         );
         let entry_err = super::compile_package(&entry, true, &config)
             .err()

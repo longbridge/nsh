@@ -28,7 +28,8 @@ For code an app downloads (first-party updates, third-party mini apps): `nsh_pac
   them; `Strip::All` (`--strip-debug`) leaves `<null>:0:1`. The source the package carries is the same minified
   code, so stripping it from the bytecode as well hides nothing. Minified code is ASCII-only (`\uXXXX` escapes):
   QuickJS counts stack columns in UTF-8 bytes and source maps in UTF-16 units, and on a single minified line
-  any non-ASCII text before a throw would map the stack to later source.
+  any non-ASCII text before a throw would map the stack to later source. Only a web package, which
+  QuickJS never runs, keeps its text in UTF-8 (`BundleOptions::for_browser`).
   The minimum runtime defaults to the signing CLI's version (`RUNTIME_VERSION`, the workspace version): the bundle
   links against that CLI's native modules, so only it is known to run it. `nsh publish --min-runtime` / `nsh.json`
   `minRuntime` lowers it (`MAJOR.MINOR.PATCH`, never above the signer's; suffixes are ignored when comparing).

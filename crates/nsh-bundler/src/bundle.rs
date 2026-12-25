@@ -45,10 +45,12 @@ pub struct BundleOptions {
     /// imports are named from its app. The theme, capabilities and
     /// resolution stay the entry's. `None`: the entry's.
     pub asset_root_from: Option<PathBuf>,
-    /// Validate JS and regular-expression syntax on the emitted entry and
-    /// chunks during the `NativeUse` pass (used when QuickJS bytecode
-    /// compilation is skipped, e.g. `nsh package --target web`).
-    pub validate_output: bool,
+    /// A browser runs the output and QuickJS never compiles it
+    /// (`nsh package --target web`): JS and regular-expression syntax is
+    /// validated on the emitted entry and chunks during the `NativeUse`
+    /// pass, and minified code keeps its text in UTF-8 instead of `\uXXXX`
+    /// escapes.
+    pub for_browser: bool,
     /// Bundles an extension package with this id (`docs/dev/extensions.md`)
     /// instead of an app: the entry's default export (the `activate` its
     /// host calls) is its interface and must be there; it sets up nothing
@@ -857,13 +859,14 @@ async fn bundle_impl(
         // bytes, source maps count UTF-16 units; with non-ASCII text
         // earlier on a minified line they differ and a stack maps to later
         // source. Unminified code keeps its text, its lines stay right.
+        // A browser counts as source maps do, and its text is shorter.
         minify: Some(if options.minify {
             RawMinifyOptions::Object(RawMinifyOptionsDetailed {
                 mangle: Some(Default::default()),
                 mangle_properties: None,
                 compress: Some(Default::default()),
                 remove_whitespace: true,
-                ascii_only: true,
+                ascii_only: !options.for_browser,
             })
         } else {
             RawMinifyOptions::Bool(false)
@@ -975,7 +978,7 @@ async fn bundle_impl(
     }
     let is_native = |specifier: &str| natives.contains(specifier);
     let mut entry_native_use = crate::NativeUse::default();
-    if options.validate_output {
+    if options.for_browser {
         entry_native_use
             .add_checked("bundle.js", &code, is_native)
             .map_err(BundleError::other)?;
@@ -986,7 +989,7 @@ async fn bundle_impl(
     let mut chunk_native_use = std::collections::BTreeMap::new();
     for chunk in &chunks {
         let mut uses = crate::NativeUse::default();
-        if options.validate_output {
+        if options.for_browser {
             uses.add_checked(&chunk.id, &chunk.code, is_native)
                 .map_err(BundleError::other)?;
         } else {
@@ -3225,6 +3228,42 @@ mod tests {
         let bundle = bundle_app(&dir, false);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(bundle.code.is_ascii(), "{}", bundle.code);
+    }
+
+    /// `split` alone does not say a browser runs the output: `nsh build
+    /// --split` compiles its chunks to bytecode.
+    #[test]
+    fn minified_code_keeps_its_text_only_for_a_browser() {
+        let dir = app("browser-text");
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { mount, Text } from \"nsh\";\n\
+             const load = () => import(\"./lazy\");\n\
+             mount(() => <Text onPress={load}>错误上报</Text>);\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("lazy.ts"), "export const label = \"延迟加载\";\n").unwrap();
+        let build = |for_browser| {
+            bundle(&BundleOptions {
+                entry: dir.join("App.tsx"),
+                minify: true,
+                split: true,
+                for_browser,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let (browser, bytecode) = (build(true), build(false));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(browser.code.contains("错误上报"), "{}", browser.code);
+        assert!(
+            browser.chunks.iter().any(|c| c.code.contains("延迟加载")),
+            "{:?}",
+            browser.chunks
+        );
+        assert!(bytecode.code.is_ascii(), "{}", bytecode.code);
+        assert!(!bytecode.chunks.is_empty());
+        assert!(bytecode.chunks.iter().all(|c| c.code.is_ascii()));
     }
 
     #[test]
