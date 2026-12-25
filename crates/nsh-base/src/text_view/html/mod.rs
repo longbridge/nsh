@@ -1124,12 +1124,23 @@ fn is_hidden(node: &Handle) -> bool {
 
 /// The value of property `property` in `node`'s `style` attribute.
 fn style(node: &Handle, property: &str) -> Option<String> {
-    attr(node, "style")?.split(';').find_map(|decl| {
-        let (key, value) = decl.split_once(':')?;
-        key.trim()
-            .eq_ignore_ascii_case(property)
-            .then(|| value.trim().to_owned())
-    })
+    let style = attr(node, "style")?;
+    let mut last = None;
+    for decl in style.rsplit(';') {
+        let Some((key, value)) = decl.split_once(':') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case(property) || value.trim().is_empty() {
+            continue;
+        }
+        if let Some((value, priority)) = value.rsplit_once('!')
+            && priority.trim().eq_ignore_ascii_case("important")
+        {
+            return Some(value.trim().to_owned());
+        }
+        last.get_or_insert(value.trim());
+    }
+    last.map(str::to_owned)
 }
 
 fn is_blank_text(node: &Handle) -> bool {

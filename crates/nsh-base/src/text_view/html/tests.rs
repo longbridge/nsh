@@ -22,6 +22,15 @@ fn cell(text: &str) -> TableCell {
 }
 
 #[test]
+fn later_inline_declarations_win_at_equal_priority() {
+    let html = "<p style='display:none;display:block'>one</p>\
+                <p style='display:block; DISPLAY: none'>two</p>\
+                <p style='display:none !important; display:block'>three</p>\
+                <p style='display:none!important; display:block !IMPORTANT'>four</p>";
+    assert_eq!(doc(html), [p(vec![t("one")]), p(vec![t("four")])]);
+}
+
+#[test]
 fn paragraphs_and_containers() {
     assert_eq!(
         doc("<p>One</p><p>Two</p>"),
