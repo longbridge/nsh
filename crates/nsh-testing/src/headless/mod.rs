@@ -6522,6 +6522,51 @@ mod tests {
     }
 
     #[test]
+    fn an_auto_focused_input_keeps_the_focus_over_the_calls_before_it() {
+        // A menu's trigger given the focus back, then the field its choice
+        // made (#7994).
+        let mut app = start_linux(crate::windowed_root::<DisabledRegion>());
+        app.first_render().unwrap();
+        let Pick::One(trigger) = app.screen().view(&Selector::parse("id:after").unwrap()) else {
+            panic!("one view after the region");
+        };
+        let field = 9001;
+        app.apply(&MountBatch {
+            items: vec![
+                MountItem::Command {
+                    id: trigger,
+                    command: Command::Focus,
+                },
+                MountItem::Create {
+                    id: field,
+                    kind: nsh_core::ViewKind::Input,
+                },
+                MountItem::Input {
+                    id: field,
+                    config: Box::new(nsh_core::InputConfig {
+                        auto_focus: true,
+                        ..Default::default()
+                    }),
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: field,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: field,
+                    frame: nsh_core::Bounds::new(
+                        nsh_core::Point::new(Points(0.0), Points(0.0)),
+                        nsh_core::Size::new(Points(120.0), Points(30.0)),
+                    ),
+                },
+            ],
+        });
+        assert_eq!(app.screen().focused(), Some(field));
+        assert_eq!(app.screen().key_focus(), None);
+    }
+
+    #[test]
     fn a_closed_dialog_gives_no_focus_back_into_a_view_that_turned_disabled() {
         let mut app = start_linux(crate::windowed_root::<DisabledRegion>());
         app.first_render().unwrap();

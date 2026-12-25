@@ -462,8 +462,11 @@ impl<M: TextEngine> Core<M> {
         // A focus given back yields to one moved out of the popup anywhere
         // in this commit (in this round, or an earlier one's items),
         // whichever came first: the app's choice outranks a popup's
-        // closing. A move inside the popup (its items' keys typed ahead of
-        // the choice) or to a view that is gone does not.
+        // closing. An input made with `autoFocus` moves it too, though it
+        // takes the focus as it appears, with no command (#7994); one in
+        // another window takes that window's. A move inside the popup (its
+        // items' keys typed ahead of the choice) or to a view that is gone
+        // does not.
         if let Some((id, from, past)) = self.focus_back.take() {
             let origin = self
                 .focus_origins
@@ -471,21 +474,23 @@ impl<M: TextEngine> Core<M> {
                 .position(|&(to, _)| to == id)
                 .map(|i| self.focus_origins.swap_remove(i).1);
             let from = from.and_then(|from| self.key(from).ok());
-            let moved_out = |to: NodeId| {
-                self.key(to).is_ok_and(|key| {
-                    from.is_none_or(|from| !self.is_ancestor(from, key)) && !self.refuses_focus(key)
-                })
+            let takes = |key: Key| {
+                from.is_none_or(|from| !self.is_ancestor(from, key)) && !self.refuses_focus(key)
             };
+            let moved_out = |to: NodeId| self.key(to).is_ok_and(takes);
+            let window = self.key(id).ok().map(|key| self.window_of(key));
+            let appears =
+                |key: Key| takes(key) && self.shows_now(key) && window == Some(self.window_of(key));
             let moved = self.commands.iter().any(|(to, c)| {
                 matches!(c, Command::Focus | Command::FocusInPlace) && moved_out(*to)
-            }) || self.mount.iter().any(|m| {
-                matches!(
-                    m,
-                    MountItem::Command {
-                        id: to,
-                        command: Command::Focus | Command::FocusInPlace,
-                    } if moved_out(*to)
-                )
+            }) || self.mount.iter().enumerate().any(|(at, m)| match m {
+                MountItem::Command {
+                    id: to,
+                    command: Command::Focus | Command::FocusInPlace,
+                } => moved_out(*to),
+                m => self
+                    .auto_focused_by(m, &self.mount[..at])
+                    .is_some_and(appears),
             });
             // A Tab that closed the popup (or left a view unhandled) moves on
             // from `id`, however it opened: the key says where the focus goes.
