@@ -48,7 +48,7 @@ use windows::{
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
             Input::{
                 KeyboardAndMouse::{
-                    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
+                    GetAsyncKeyState, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
                     VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
                     VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
                 },
@@ -856,6 +856,79 @@ fn lost_key(surface: &Rc<Surface>, hwnd: HWND) {
     } else {
         let window = app_window_root(hwnd).unwrap_or(ROOT_ID);
         crate::text_input::window_focus_for(surface, window, false);
+    }
+}
+
+/// Resolves whether Win32 keyboard focus currently belongs to a descendant
+/// HWND of `hwnd`: directly from `thread_focus` (`GetFocus()`) for in-process
+/// children, or from `gui_focus` (`GetGUIThreadInfo(0).hwndFocus`) when
+/// `thread_focus` is `NULL` (out-of-process children such as WebView2) while
+/// our top-level root is foreground. Rejects both same-thread and cross-thread
+/// sibling controls in embedded host mode.
+fn focused_hwnd_in_subtree(
+    hwnd: HWND,
+    thread_focus: HWND,
+    in_foreground_window: bool,
+    gui_focus: Option<HWND>,
+    is_child: impl Fn(HWND, HWND) -> bool,
+) -> bool {
+    if !thread_focus.is_invalid() {
+        thread_focus != hwnd && is_child(hwnd, thread_focus)
+    } else {
+        in_foreground_window
+            && gui_focus.is_some_and(|focus| !focus.is_invalid() && is_child(hwnd, focus))
+    }
+}
+
+/// Pure decision helper for [`reclaim_keyboard`]: true when Win32 focus should
+/// be reclaimed to `hwnd` without stealing foreground activation from another
+/// app, window, or sibling control (same-thread or cross-thread).
+fn should_reclaim_keyboard(
+    valid_hwnd: bool,
+    background: bool,
+    focusable: bool,
+    already_focused: bool,
+    focused_in_subtree: bool,
+) -> bool {
+    valid_hwnd && !background && focusable && !already_focused && focused_in_subtree
+}
+
+/// Reclaims Win32 keyboard focus back to `hwnd` when focus is currently held by
+/// a child HWND (including an out-of-process embedded WebView2 where `GetFocus`
+/// on this thread returns `NULL` and `GetGUIThreadInfo(0)` reports the child
+/// HWND) inside our own subtree, without stealing foreground activation from
+/// another window, app, or sibling host control.
+pub(crate) fn reclaim_keyboard(hwnd: HWND) {
+    let valid_hwnd = !hwnd.is_invalid();
+    let background = in_background();
+    let focusable = shell(hwnd).is_none_or(|s| s.attrs().focusable);
+    if !valid_hwnd || background || !focusable {
+        return;
+    }
+    // SAFETY: plain read-only window queries and SetFocus on this thread's live window.
+    unsafe {
+        let focus = GetFocus();
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let in_foreground_window = !root.is_invalid() && GetForegroundWindow() == root;
+        let gui_focus = if focus.is_invalid() && in_foreground_window {
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            GetGUIThreadInfo(0, &mut info).ok().map(|()| info.hwndFocus)
+        } else {
+            None
+        };
+        let in_subtree = focused_hwnd_in_subtree(
+            hwnd,
+            focus,
+            in_foreground_window,
+            gui_focus,
+            |parent, child| IsChild(parent, child).as_bool(),
+        );
+        if should_reclaim_keyboard(valid_hwnd, background, focusable, focus == hwnd, in_subtree) {
+            let _ = SetFocus(Some(hwnd));
+        }
     }
 }
 
@@ -4224,7 +4297,6 @@ mod tests {
     #[test]
     fn bindings_use_the_character_of_the_window_that_received_the_key() {
         use nsh_core::keymap::{KeyBinding, Keymap, Keystroke, When};
-        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 
         let app = crate::AppView::new(None, Default::default()).unwrap();
         let surface = app.surface();
@@ -5439,5 +5511,128 @@ mod tests {
         assert_eq!(summary(&events[3]), (-32.0, 0.0, false));
         assert_eq!(summary(&events[4]), (0.0, -64.0, false));
         assert_eq!(summary(&events[5]), (112.0, 0.0, false));
+    }
+
+    #[test]
+    fn reclaim_keyboard_checks_hwnd_subtree_for_in_process_and_cross_thread_focus() {
+        let host = HWND(10 as _);
+        let own_child = HWND(11 as _);
+        let own_webview = HWND(12 as _);
+        let host_sibling = HWND(20 as _);
+        let null = HWND::default();
+        let is_child = |parent: HWND, child: HWND| {
+            parent == host && (child == own_child || child == own_webview)
+        };
+
+        // Out-of-process WebView2 child focused (GetFocus NULL, GetGUIThreadInfo hwndFocus is our child).
+        assert!(focused_hwnd_in_subtree(
+            host,
+            null,
+            true,
+            Some(own_webview),
+            is_child
+        ));
+        // Embedded host cross-thread sibling control focused (GetFocus NULL, root is foreground,
+        // but hwndFocus is NOT a child of our hwnd): must NOT steal focus.
+        assert!(!focused_hwnd_in_subtree(
+            host,
+            null,
+            true,
+            Some(host_sibling),
+            is_child
+        ));
+        // GetGUIThreadInfo returned None or NULL hwndFocus: cannot prove focus is in our subtree.
+        assert!(!focused_hwnd_in_subtree(host, null, true, None, is_child));
+        assert!(!focused_hwnd_in_subtree(
+            host,
+            null,
+            true,
+            Some(null),
+            is_child
+        ));
+        // Another app is foreground: must NOT reclaim even if gui_focus were stale.
+        assert!(!focused_hwnd_in_subtree(
+            host,
+            null,
+            false,
+            Some(own_webview),
+            is_child
+        ));
+        // In-process child HWND focused inside our window.
+        assert!(focused_hwnd_in_subtree(
+            host, own_child, true, None, is_child
+        ));
+        // Same-thread sibling control focused in embedded mode, or already focused on host.
+        assert!(!focused_hwnd_in_subtree(
+            host,
+            host_sibling,
+            true,
+            None,
+            is_child
+        ));
+        assert!(!focused_hwnd_in_subtree(host, host, true, None, is_child));
+
+        // Guard matrix on should_reclaim_keyboard.
+        assert!(should_reclaim_keyboard(true, false, true, false, true));
+        assert!(!should_reclaim_keyboard(true, false, true, false, false));
+        assert!(!should_reclaim_keyboard(true, true, true, false, true));
+        assert!(!should_reclaim_keyboard(true, false, false, false, true));
+        assert!(!should_reclaim_keyboard(false, false, true, false, true));
+        assert!(!should_reclaim_keyboard(true, false, true, true, true));
+
+        // Real Win32 HWND parent/child/sibling check via IsChild.
+        let surface = Surface::new(Default::default());
+        let parent = create(&surface, "NSH reclaim parent", (200, 150), None, false).unwrap();
+        let sibling = create(&surface, "NSH reclaim sibling", (200, 150), None, false).unwrap();
+        // SAFETY: creating temporary WS_CHILD static controls owned by our test windows.
+        unsafe {
+            let child_a = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD,
+                0,
+                0,
+                10,
+                10,
+                Some(parent),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let child_b = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD,
+                0,
+                0,
+                10,
+                10,
+                Some(sibling),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let win32_is_child = |p, c| IsChild(p, c).as_bool();
+            assert!(focused_hwnd_in_subtree(
+                parent,
+                HWND::default(),
+                true,
+                Some(child_a),
+                win32_is_child
+            ));
+            assert!(!focused_hwnd_in_subtree(
+                parent,
+                HWND::default(),
+                true,
+                Some(child_b),
+                win32_is_child
+            ));
+            let _ = DestroyWindow(parent);
+            let _ = DestroyWindow(sibling);
+        }
     }
 }
