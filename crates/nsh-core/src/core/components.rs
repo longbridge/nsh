@@ -7941,14 +7941,18 @@ impl<M: TextEngine> Core<M> {
             && nodes >= MIN_PARTED
             // The focus in the page is dropped with its view: a blur of a
             // view out of the window goes round the app first, the release
-            // with it.
-            && self.focus.is_none_or(|(focus, _)| {
-                old.iter().flatten().all(|e| {
-                    self.placed(e)
-                        .into_iter()
-                        .all(|id| self.key(id).is_ok_and(|k| !self.is_within(focus, k)))
+            // with it. (Freed earlier in this commit, the focused view is
+            // still named here.)
+            && self
+                .focus
+                .filter(|&(k, id)| self.nodes.get(k as usize).is_some_and(|n| n.id == id))
+                .is_none_or(|(focus, _)| {
+                    old.iter().flatten().all(|e| {
+                        self.placed(e)
+                            .into_iter()
+                            .all(|id| self.key(id).is_ok_and(|k| !self.is_within(focus, k)))
+                    })
                 })
-            })
     }
 
     /// Takes `e` out of the tree, for the next commit to release

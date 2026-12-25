@@ -649,6 +649,40 @@ fn what_can_be_told_apart_from_a_plain_page_is_released_at_once() {
     }
 }
 
+/// A focusable view and a large page beside it, which leave together.
+#[component]
+fn FocusBesidePage() -> impl IntoElement {
+    let on = signal(true);
+    view()
+        .on_press(move |_: &()| on.set(false))
+        .child(when(on, || view().focusable(true).on_blur(|_: &_| {})))
+        .child(when(on, || {
+            view().children((0..100).map(|i| view().child(text(format!("row {i}")))))
+        }))
+}
+
+#[test]
+fn a_large_page_leaves_after_the_view_with_the_focus() {
+    let mut c = core();
+    c.set_page_parting(true);
+    c.mount_root(&Root::of::<FocusBesidePage>());
+    let host = root_host(&c.commit().unwrap());
+    let focused = c
+        .nodes
+        .iter()
+        .find(|n| n.1.events.contains(EventKind::Blur));
+    let focused = focused.expect("the view that hears a blur").1.id;
+    c.set_states(focused, crate::tailwind::state::FOCUSED);
+    c.commit();
+    // The focused view is freed first: the page is asked about a focus
+    // whose node is gone.
+    let (_, deleted, left) = flip_page(&mut c, host);
+    assert_eq!((deleted, left), (1, true));
+    let batch = c.commit().expect("the release");
+    assert_eq!(gone(&batch), (0, 201));
+    assert!(c.focus.is_none());
+}
+
 /// Flips its branch there and back in one listener: each branch is a
 /// component with a prop.
 #[derive(Default)]
