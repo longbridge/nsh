@@ -448,7 +448,16 @@ impl App {
             vm.register_ts_module(&name, &source)
                 .map_err(|e| Error(format!("{name}: {e}")))?;
         }
+        let started = std::time::Instant::now();
         vm.load(path, source).map_err(|e| Error(e.to_string()))?;
+        let t = vm.load_timings();
+        log::info!(
+            "{path} started in {:.1?}: compile {:.1?}, native code {:.1?}, top level {:.1?}",
+            started.elapsed(),
+            t.compile,
+            t.jit,
+            t.init
+        );
         Ok(App { vm, shared })
     }
 

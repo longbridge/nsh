@@ -9111,6 +9111,7 @@ name = "tsl-bytecode"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tsl-diagnostics",
  "tsl-mir",
  "tsl-runtime",
 ]
