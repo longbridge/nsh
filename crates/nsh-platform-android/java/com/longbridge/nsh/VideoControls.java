@@ -40,6 +40,7 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
     private boolean playing;
     private final Runnable hide = this::hide;
     private final Runnable tick = this::tick;
+    private final AccessibilityManager.TouchExplorationStateChangeListener exploring = this::exploring;
 
     VideoControls(Context context, MediaController.MediaPlayerControl player) {
         super(context);
@@ -148,6 +149,28 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
         removeCallbacks(hide);
         removeCallbacks(tick);
         setVisibility(GONE);
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        accessibility.addTouchExplorationStateChangeListener(exploring);
+        exploring(accessibility.isTouchExplorationEnabled());
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        accessibility.removeTouchExplorationStateChangeListener(exploring);
+        super.onDetachedFromWindow();
+    }
+
+    /**
+     * A screen reader has the controls up from the start: a video without a label is no stop of its own, so there would
+     * be nothing to tap for them.
+     */
+    private void exploring(boolean on) {
+        if (on) show();
+        else if (isShowing()) stay();
     }
 
     /** Shows it for as long as from a first touch. With a screen reader on it stays: finding a button takes longer. */
