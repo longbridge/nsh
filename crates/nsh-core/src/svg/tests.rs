@@ -1379,6 +1379,16 @@ fn svg_large_drawings_that_share_little_are_accepted() {
         ),
         // Colors from a stylesheet.
         format!("<style>{rules}</style>{gradients}{classed}"),
+        // Embedded fonts, each for a part of Unicode.
+        format!(
+            "<style>{}rect{{fill:red}}</style><rect width='9' height='9'/>",
+            format!(
+                "@font-face{{font-family:'A';src:url(\"data:font/woff2;base64,{}\");unicode-range:{}}}",
+                "A".repeat(30_000),
+                "U+4E00-4E02,".repeat(90)
+            )
+            .repeat(100)
+        ),
         // An icon used many times.
         format!(
             "<symbol id='i' viewBox='0 0 9 9'><path d='M0 0h9v9z'/><circle r='3'/></symbol>{}",

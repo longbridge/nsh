@@ -16,7 +16,7 @@
 
 use resvg::usvg::roxmltree;
 
-use super::{Error, MAX_BYTES};
+use super::{Error, MAX_BYTES, MAX_DEPTH};
 
 /// The most units converting a document may take, about the memory a document
 /// of [`MAX_BYTES`] takes that is nothing but small shapes.
@@ -25,7 +25,10 @@ pub(super) const MAX_COST: u64 = 512 << 20;
 /// An element of usvg's own copy of the document, a `<use>`'s copies included,
 /// and each of its attributes.
 pub(super) const TREE_ELEMENT: u64 = 100;
-const TREE_ATTRIBUTE: u64 = 48;
+pub(super) const TREE_ATTRIBUTE: u64 = 48;
+
+/// Text, a comment and the like: usvg walks what a `<use>` refers to.
+pub(super) const TREE_NODE: u64 = 4;
 
 /// An element converted to a group, and to a path or an image.
 pub(super) const GROUP: u64 = 250;
@@ -68,12 +71,6 @@ pub(super) const VERTEX: u64 = 40;
 /// Another gradient whose attributes a gradient looks for its own in.
 pub(super) const GRADIENT_LINK: u64 = 600;
 
-/// The nesting whose lookups the cost of an element covers, and what each
-/// level beyond it adds: usvg looks for some twenty inherited properties in
-/// every ancestor of a shape.
-pub(super) const FREE_LEVELS: u32 = 16;
-pub(super) const LEVEL: u64 = 128;
-
 /// Trying a selector of a stylesheet on an element.
 pub(super) const SELECTOR_STEP: u64 = 4;
 
@@ -84,19 +81,20 @@ const MAX_ATTRIBUTES: usize = 4096;
 /// How much of an attribute value the cost of its element covers.
 const SHORT_VALUE: usize = 64;
 
-/// What usvg's copy of the document takes for an attribute: it splits a style
+/// What a style attribute takes in usvg's copy of the document: it is split
 /// into its declarations for every copy of the element.
-pub(super) fn copied_attribute(name: &str, value: &str) -> u64 {
-    if name == "style" {
-        TREE_ATTRIBUTE + 2 * value.len() as u64 + css_numbers(value)
-    } else {
-        TREE_ATTRIBUTE
-    }
+pub(super) fn copied_style(style: &str) -> u64 {
+    let len = style.len() as u64;
+    // Where each number without a unit is, counted from the start.
+    (2 * len).saturating_add(css_numbers(style).saturating_mul(len) / 8)
 }
 
 /// What parsing an attribute takes where its element is converted. What the
 /// descendants inherit from it is not in here.
 pub(super) fn attribute(node: roxmltree::Node<'_, '_>, name: &str, value: &str) -> u64 {
+    if value.len() <= SHORT_VALUE {
+        return 0;
+    }
     let len = value.len() as u64;
     match (node.tag_name().name(), name) {
         // Arcs become up to five curves of 26 bytes.
@@ -105,7 +103,7 @@ pub(super) fn attribute(node: roxmltree::Node<'_, '_>, name: &str, value: &str) 
         ("image" | "feImage", "href") => 2 * len,
         // Each function of a list makes a filter.
         (_, "filter") => 64 * long(value),
-        // Counted in `copied_attribute` and for what inherits it.
+        // Counted in `copied_style` and for what inherits it.
         (_, "style") => 0,
         _ => 8 * long(value),
     }
@@ -121,15 +119,31 @@ pub(super) fn filter_functions(value: &str) -> u64 {
     value.bytes().filter(|&b| b == b'(').count() as u64
 }
 
+/// What an element adds to each shape in it, `depth` levels down: usvg looks for
+/// some twenty inherited properties among the attributes of every ancestor. The
+/// cost of the shape covers a few levels of a few attributes.
+pub(super) fn lookups(depth: u32, attributes: usize) -> u64 {
+    let level = if depth > 16 { 128 } else { 0 };
+    level + 4 * attributes.saturating_sub(16) as u64
+}
+
 /// What a long value costs each of the shapes and spans that inherit it.
-pub(super) fn inherited(name: &str, value: &str, paints: u64, spans: u64) -> u64 {
+pub(super) fn inherited(name: &str, value: &str, depth: u32, paints: u64, spans: u64) -> u64 {
     let long = long(value);
     if long == 0 || !is_inherited(name) {
         return 0;
     }
     match name {
-        // Numbers, parsed and kept.
-        "stroke-dasharray" => (24 * long).saturating_mul(paints),
+        // Numbers, parsed and kept. One in `em` looks for the font size in the
+        // elements around.
+        "stroke-dasharray" => {
+            let unit = if value.contains(['m', 'x']) {
+                24 + 2 * u64::from(depth)
+            } else {
+                24
+            };
+            (unit * long).saturating_mul(paints)
+        }
         // Names, a string each, or variations.
         "font" | "font-family" | "font-variation-settings" => (32 * long).saturating_mul(spans),
         _ => (8 * long).saturating_mul(paints),
@@ -265,9 +279,10 @@ impl Number {
 }
 
 /// Refuses XML the parser takes far more than its length for, which it has no
-/// limits for: entities that repeat much text, and elements of many
-/// attributes.
+/// limits for: entities that repeat much text, elements of many attributes, and
+/// elements nested so deep that its recursion ends the process.
 pub(super) fn check_xml(text: &str) -> Result<(), Error> {
+    let mut depth = 0;
     if let Some(start) = text.find("<!ENTITY") {
         // From the first declaration to the end of the last one's value.
         let last = text.rfind("<!ENTITY").unwrap_or(start);
@@ -279,7 +294,7 @@ pub(super) fn check_xml(text: &str) -> Result<(), Error> {
                 .map_or(tail.len(), |close| open + 1 + close)
         });
         let declared = &text[start..last + end];
-        // The parser lets a reference lead to 255 more.
+        // The parser lets a reference lead to 255 more, 10 deep.
         let nested = if references(declared) > 0 { 256 } else { 1 };
         let expanded = references(text)
             .saturating_mul(declared.len())
@@ -287,30 +302,55 @@ pub(super) fn check_xml(text: &str) -> Result<(), Error> {
         if expanded > MAX_BYTES {
             return Err(Error::TooLarge);
         }
+        let tags = declared.matches('<').count() - declared.matches("<!").count();
+        depth = 10 * tags;
     }
-    // An attribute takes at least five bytes, and no value holds a `<`.
-    let long = text
-        .split('<')
-        .filter(|tag| tag.len() > 5 * MAX_ATTRIBUTES && !tag.starts_with(['!', '?']));
-    for tag in long {
-        let mut attributes = 0;
-        let mut rest = tag;
-        while let Some(at) = rest.find(['"', '\'', '>']) {
-            let close = &rest[at..=at];
-            if close == ">" {
-                break;
-            }
-            attributes += 1;
-            if attributes > MAX_ATTRIBUTES {
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at + 1..];
+        // What looks like a tag in these is none.
+        let hidden = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")];
+        if let Some((_, end)) = hidden.iter().find(|(start, _)| rest.starts_with(start)) {
+            rest = rest.find(end).map_or("", |at| &rest[at..]);
+        } else if rest.starts_with('/') {
+            depth = depth.saturating_sub(1);
+        } else if !rest.starts_with('!') && opens(&rest[..rest.find('<').unwrap_or(rest.len())])? {
+            depth += 1;
+            if depth > MAX_DEPTH as usize {
                 return Err(Error::TooManyNodes);
             }
-            let Some(end) = rest[at + 1..].find(close) else {
-                break;
-            };
-            rest = &rest[at + 1 + end + 1..];
         }
     }
     Ok(())
+}
+
+/// Whether the tag at the start of `text`, which goes on until the next one,
+/// opens an element that another tag closes. Refuses too many attributes.
+fn opens(text: &str) -> Result<bool, Error> {
+    let Some(end) = text.find('>') else {
+        return Ok(true);
+    };
+    // An attribute takes at least five bytes. A value may hold a `>`.
+    if text.len() <= 5 * MAX_ATTRIBUTES && !text[end + 1..].contains('>') {
+        return Ok(!text[..end].ends_with('/'));
+    }
+    let mut attributes = 0;
+    let mut rest = text;
+    while let Some(at) = rest.find(['"', '\'', '>']) {
+        let quote = &rest[at..=at];
+        if quote == ">" {
+            return Ok(!rest[..at].ends_with('/'));
+        }
+        attributes += 1;
+        if attributes > MAX_ATTRIBUTES {
+            return Err(Error::TooManyNodes);
+        }
+        let Some(close) = rest[at + 1..].find(quote) else {
+            break;
+        };
+        rest = &rest[at + 1 + close + 1..];
+    }
+    Ok(true)
 }
 
 /// The references to declared entities in `text`.
@@ -325,16 +365,28 @@ fn references(text: &str) -> usize {
         .count()
 }
 
-/// What the numbers in declarations take: after one without a unit the CSS
-/// parser fails to read the unit, and locates that by counting lines from the
-/// start of the text.
+/// The numbers in declarations.
 fn css_numbers(text: &str) -> u64 {
-    let numbers = text
-        .as_bytes()
+    text.as_bytes()
         .windows(2)
         .filter(|pair| matches!(pair, [b' ' | b',' | b':', b'0'..=b'9' | b'.' | b'+' | b'-']))
-        .count() as u64;
-    numbers.saturating_mul(text.len() as u64) / 8
+        .count() as u64
+}
+
+/// Whether every string and comment that starts in `text` ends in it.
+fn is_plain(text: &str) -> bool {
+    let commented = text.contains("/*") || text.contains("*/");
+    let mut rest = text;
+    while let Some(at) = rest.find(['"', '\'']) {
+        if commented || text.contains('\\') {
+            return false;
+        }
+        let Some(close) = rest[at + 1..].find(&rest[at..=at]) else {
+            return false;
+        };
+        rest = &rest[at + 1 + close + 1..];
+    }
+    text.matches("/*").count() == text.matches("*/").count()
 }
 
 /// Refuses a stylesheet the CSS parser copies too much of: a rule with a list
@@ -344,33 +396,35 @@ pub(super) fn check_stylesheet(text: &str) -> Result<(), Error> {
     let count = |text: &str, byte: u8| text.bytes().filter(|&b| b == byte).count() as u64;
     // `!important` ends a declaration without a semicolon too.
     let declarations = |text| count(text, b';') + count(text, b'!') + 1;
-    // What a brace belongs to is plain unless a string or a comment holds it.
+    // Where the braces are is plain unless a string or a comment holds some.
     let mut plain = true;
-    let mut copies = 0u64;
-    let mut selectors = 0;
+    let (mut copies, mut selectors, mut statements, mut numbers) = (0u64, 0, 0u64, 0u64);
     for part in text.split_inclusive(['{', '}']) {
-        let (single, double) = (count(part, b'\''), count(part, b'"'));
-        let comments = part.matches("/*").count() as u64;
-        plain &= single % 2 == 0
-            && double % 2 == 0
-            && u64::from(single > 0) + u64::from(double > 0) + u64::from(comments > 0) <= 1
-            && comments == part.matches("*/").count() as u64
-            && !(single + double > 0 && part.contains('\\'));
+        plain &= is_plain(part);
+        // The parser skips an at-rule as a whole.
+        let skipped = part.trim_start().starts_with('@');
         if part.ends_with('{') {
-            selectors = count(part, b',') + 1;
-        } else {
+            let list = count(part, b',') + 1;
+            selectors = if skipped { 0 } else { list };
+            statements += if skipped { 1 } else { list };
+        } else if selectors > 0 {
             copies = copies.saturating_add(selectors * declarations(part));
+            numbers += css_numbers(part);
             selectors = 0;
         }
+        statements += count(part, b'@');
     }
     if !plain {
+        statements = count(text, b'{') + count(text, b'@') + count(text, b',');
         copies = (count(text, b',') + 1).saturating_mul(declarations(text));
+        numbers = css_numbers(text);
     }
-    let numbers = css_numbers(text);
-    // Every statement the parser cannot read is located by counting lines from
-    // the start of the text.
-    let statements = count(text, b'{') + count(text, b'@') + count(text, b',');
-    let located = (statements.saturating_mul(text.len() as u64) / 16).saturating_add(numbers);
+    // The parser says where each statement it cannot read is, and each number
+    // without a unit, whose unit it cannot read, by counting lines from the
+    // start of the text.
+    let len = text.len() as u64;
+    let located =
+        (statements.saturating_mul(len) / 16).saturating_add(numbers.saturating_mul(len) / 8);
     if copies.saturating_mul(DECLARATION).saturating_add(located) > MAX_COST {
         return Err(Error::TooManyNodes);
     }

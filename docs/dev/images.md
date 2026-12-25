@@ -352,7 +352,13 @@
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each
   reference counts what it copies; a clip path, mask, pattern, marker or filter lays out its text where it is used,
   and a marker once per vertex), and it is nested at most 1024 elements deep: usvg lays out and outlines every glyph
-  while parsing, before the layer estimate runs. The system font database is scanned only when a document actually
+  while parsing, before the layer estimate runs. usvg also converts what elements share again for each use (a
+  gradient's stops for every shape, a marker at every vertex, an inherited dash list, a `<use>`'s path or image), so the
+  same walk over the XML, `check_text`, adds up what that takes with the costs in `svg/cost.rs`, in units of a byte held
+  or a nanosecond, and refuses the document over `cost::MAX_COST` (512 Mi units, what 16 MiB of small shapes take)
+  before usvg starts. When usvg is upgraded, compare the walk with its `parser/` and measure the costs again (method:
+  nsh-docs `dev/images.md`). `cost::check_xml` and `check_stylesheet` do the same for the XML and CSS parsers (entities,
+  attributes, nesting, selector lists). The system font database is scanned only when a document actually
   lays out text; an icon without `<text>` parses without it. A raster is at most
   `svg::MAX_SIDE` (8192) pixels a side and `svg::MAX_PIXELS` (16 Mi, 64 MiB of RGBA: a full-screen image on a 5K
   display fits) in all; a larger one is drawn smaller. resvg draws each isolated group (opacity, a mask, a clip path,

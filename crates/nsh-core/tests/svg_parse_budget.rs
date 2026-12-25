@@ -177,7 +177,19 @@ fn amplified_documents_are_refused_before_they_are_converted() {
         ("many spans", format!("<text>{}</text>", "<tspan>a</tspan>".repeat(20_000))),
         (
             "many shapes in many groups",
-            format!("{}{}{}", "<g>".repeat(300), rects(50_000, ""), "</g>".repeat(300)),
+            format!("{}{}{}", "<g>".repeat(100), rects(60_000, ""), "</g>".repeat(100)),
+        ),
+        (
+            "clip paths usvg makes",
+            "<svg width='1' height='1'/>".repeat(200_000),
+        ),
+        (
+            "copies of comments",
+            format!(
+                "<g id='a'>{}</g>{}",
+                "<!---->".repeat(100_000),
+                "<use href='#a'/>".repeat(20_000)
+            ),
         ),
         ("many attributes", {
             let attributes: String = (0..60_000).map(|i| format!("a{i}='' ")).collect();
@@ -193,6 +205,12 @@ fn amplified_documents_are_refused_before_they_are_converted() {
             peak < 16 * doc.len() + (4 << 20),
             "{name} held {peak} bytes"
         );
+    }
+
+    // The XML parser would overflow the stack of any thread.
+    for open in ["<g>", "<g a='/>'>", "<g><!--</g>--><![CDATA[</g>]]>"] {
+        let (result, _) = read(&document(&open.repeat(100_000)));
+        assert_eq!(result, Err(Error::TooManyNodes), "{open}");
     }
 
     // An entity repeats its text before there is a tree.
