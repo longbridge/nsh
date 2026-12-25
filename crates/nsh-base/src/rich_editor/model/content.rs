@@ -3,7 +3,7 @@
 //! into an NFA, then into a DFA whose states are [`ContentMatch`]es. A
 //! schema keeps the states of all its expressions in one table.
 
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, rc::Rc};
 
 use super::{Fragment, NodeType, Schema, schema::NodeTypeData};
 
@@ -241,15 +241,15 @@ impl ContentMatch {
     }
 }
 
-/// How deep parentheses and stacked quantifiers (`a+?`) nest: both are read
-/// and compiled recursively.
+/// How deep an expression nests, by parentheses and quantifiers (`(a+)?`):
+/// it is read and compiled recursively.
 const MAX_NESTING: usize = 64;
 
 /// The largest number in a `{min,max}`: each repeat is compiled on its own.
 const MAX_REPEAT: usize = 1000;
 
 /// The most states of an expression's NFA: a `+` compiles what it repeats
-/// twice, so nested ones double it.
+/// twice, so each one nested or repeated (`a++`) doubles it.
 const MAX_NFA_STATES: usize = 4096;
 
 /// The most edges of an expression's NFA (a group is an edge per type).
@@ -273,8 +273,10 @@ enum Expr {
 struct Stream<'a> {
     tokens: Vec<String>,
     pos: usize,
-    /// The parentheses open here and the quantifiers stacked so far.
-    nesting: usize,
+    /// The parentheses open here.
+    open: usize,
+    /// How deep the expression read last nests.
+    height: usize,
     inline: Option<bool>,
     types: &'a [NodeTypeData],
     names: &'a HashMap<String, usize>,
@@ -325,9 +327,12 @@ impl Stream<'_> {
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
         let mut exprs = vec![self.parse_seq()?];
+        let mut height = self.height;
         while self.eat("|") {
             exprs.push(self.parse_seq()?);
+            height = height.max(self.height);
         }
+        self.height = height;
         Ok(if exprs.len() == 1 {
             exprs.pop().unwrap()
         } else {
@@ -337,13 +342,16 @@ impl Stream<'_> {
 
     fn parse_seq(&mut self) -> Result<Expr, String> {
         let mut exprs = Vec::new();
+        let mut height = 0;
         loop {
             exprs.push(self.parse_subscript()?);
+            height = height.max(self.height);
             match self.next() {
                 Some(t) if t != ")" && t != "|" => {}
                 _ => break,
             }
         }
+        self.height = height;
         Ok(if exprs.len() == 1 {
             exprs.pop().unwrap()
         } else {
@@ -354,44 +362,19 @@ impl Stream<'_> {
     fn parse_subscript(&mut self) -> Result<Expr, String> {
         let mut expr = self.parse_atom()?;
         loop {
-            // A quantifier repeated (`a++`) says nothing new.
             if self.eat("+") {
-                if !matches!(expr, Expr::Plus(_)) {
-                    expr = Expr::Plus(self.operand(expr)?);
-                }
+                expr = Expr::Plus(Box::new(expr));
             } else if self.eat("*") {
-                if !matches!(expr, Expr::Star(_)) {
-                    expr = Expr::Star(self.operand(expr)?);
-                }
+                expr = Expr::Star(Box::new(expr));
             } else if self.eat("?") {
-                if !matches!(expr, Expr::Opt(_)) {
-                    expr = Expr::Opt(self.operand(expr)?);
-                }
+                expr = Expr::Opt(Box::new(expr));
             } else if self.eat("{") {
                 expr = self.parse_range(expr)?;
             } else {
                 return Ok(expr);
             }
+            self.height = nest(self.height)?;
         }
-    }
-
-    fn nest(&mut self) -> Result<(), String> {
-        self.nesting += 1;
-        if self.nesting > MAX_NESTING {
-            return Err(format!("Nested deeper than {MAX_NESTING} levels"));
-        }
-        Ok(())
-    }
-
-    /// `expr` for a quantifier to apply to.
-    fn operand(&mut self, expr: Expr) -> Result<Box<Expr>, String> {
-        if matches!(
-            expr,
-            Expr::Plus(_) | Expr::Star(_) | Expr::Opt(_) | Expr::Range(..)
-        ) {
-            self.nest()?;
-        }
-        Ok(Box::new(expr))
     }
 
     fn parse_num(&mut self) -> Result<usize, String> {
@@ -422,7 +405,7 @@ impl Stream<'_> {
         if max.is_some_and(|m| m < min) {
             return Err(format!("Range maximum below its minimum ({min}, {max:?})"));
         }
-        Ok(Expr::Range(self.operand(expr)?, min, max))
+        Ok(Expr::Range(Box::new(expr), min, max))
     }
 
     fn resolve_name(&self, name: &str) -> Result<Vec<usize>, String> {
@@ -444,12 +427,13 @@ impl Stream<'_> {
 
     fn parse_atom(&mut self) -> Result<Expr, String> {
         if self.eat("(") {
-            self.nest()?;
+            self.open = nest(self.open)?;
             let expr = self.parse_expr()?;
             if !self.eat(")") {
                 return Err("Missing closing paren".into());
             }
-            self.nesting -= 1;
+            self.open -= 1;
+            self.height = nest(self.height)?;
             return Ok(expr);
         }
         let Some(tok) = self.next().filter(|t| is_word(t)).map(str::to_owned) else {
@@ -466,12 +450,21 @@ impl Stream<'_> {
             exprs.push(Expr::Name(ty));
         }
         self.pos += 1;
+        self.height = 0;
         Ok(if exprs.len() == 1 {
             exprs.pop().unwrap()
         } else {
             Expr::Choice(exprs)
         })
     }
+}
+
+/// A level deeper than `depth`, up to [`MAX_NESTING`].
+fn nest(depth: usize) -> Result<usize, String> {
+    if depth == MAX_NESTING {
+        return Err(format!("Nested deeper than {MAX_NESTING} levels"));
+    }
+    Ok(depth + 1)
 }
 
 #[derive(Clone, Copy)]
@@ -579,35 +572,42 @@ impl Nfa {
         })
     }
 
-    /// The states reachable from `nodes` over null edges, sorted. A state
-    /// that only leads on is not one of them.
-    fn null_from(&self, nodes: Vec<usize>) -> Vec<usize> {
+    /// The states reachable from `nodes` over null edges, sorted, and
+    /// whether ProseMirror's `nullFrom` lists one twice: it does not look
+    /// before following a state that only leads on, which is not listed.
+    fn null_from(&self, nodes: Vec<usize>) -> (Vec<usize>, bool) {
         let mut seen = vec![false; self.states.len()];
         let mut result = Vec::new();
+        let mut twice = false;
+        // Taken from the end, so in the order a recursion visits them.
         let mut open = nodes;
-        while let Some(node) = open.pop() {
+        while let Some(mut node) = open.pop() {
+            let mut led = false;
+            while let [
+                Edge {
+                    term: None,
+                    to: Some(to),
+                },
+            ] = self.states[node][..]
+            {
+                node = to;
+                led = true;
+            }
             if std::mem::replace(&mut seen[node], true) {
+                twice |= led;
                 continue;
             }
-            let edges = &self.states[node];
-            let leads_on = edges.len() == 1 && edges[0].term.is_none() && edges[0].to.is_some();
-            if !leads_on {
-                result.push(node);
-            }
-            open.extend(
-                edges
-                    .iter()
-                    .filter(|e| e.term.is_none())
-                    .filter_map(|e| e.to),
-            );
+            result.push(node);
+            let null = self.states[node].iter().rev().filter(|e| e.term.is_none());
+            open.extend(null.filter_map(|e| e.to));
         }
         result.sort_unstable();
-        result
+        (result, twice)
     }
 
     /// The types that may come next in the set `states`, in order, and the
-    /// NFA states each leads to.
-    fn terms(&self, states: &[usize]) -> Vec<(usize, Vec<usize>)> {
+    /// set each leads to.
+    fn next_sets(&self, states: &[usize]) -> Vec<(usize, Vec<usize>)> {
         let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
         for &node in states {
             for e in &self.states[node] {
@@ -615,10 +615,14 @@ impl Nfa {
                     continue;
                 };
                 match out.iter_mut().find(|(t, _)| *t == term) {
+                    Some((_, targets)) if targets.last() == Some(&to) => {}
                     Some((_, targets)) => targets.push(to),
                     None => out.push((term, vec![to])),
                 }
             }
+        }
+        for (_, set) in &mut out {
+            *set = self.null_from(std::mem::take(set)).0;
         }
         out
     }
@@ -626,41 +630,60 @@ impl Nfa {
 
 /// Adds the DFA of `nfa` to `out_states`, returning its start state.
 fn explore(nfa: &Nfa, out_states: &mut Vec<MatchState>) -> Result<usize, String> {
+    let (start, twice) = nfa.null_from(vec![0]);
+    let mut sets: Vec<Rc<[usize]>> = vec![start.into()];
+    let mut labeled: HashMap<Rc<[usize]>, usize> = HashMap::new();
+    // A start set listing a state twice is no other set's equal, so its
+    // state is not come back to: what `a*{1,2} b` is filled with depends on
+    // it.
+    if !twice {
+        labeled.insert(sets[0].clone(), 0);
+    }
+    // Every set's own edges first, by the order the sets are found in.
+    let mut edges: Vec<Vec<(usize, usize)>> = Vec::new();
+    while let Some(states) = sets.get(edges.len()).cloned() {
+        let mut next = Vec::new();
+        for (term, set) in nfa.next_sets(&states) {
+            let index = match labeled.get(&set[..]) {
+                Some(&index) => index,
+                None if sets.len() == MAX_DFA_STATES => {
+                    return Err("Content expression too large".into());
+                }
+                None => {
+                    let set: Rc<[usize]> = set.into();
+                    sets.push(set.clone());
+                    labeled.insert(set, sets.len() - 1);
+                    sets.len() - 1
+                }
+            };
+            next.push((term, index));
+        }
+        edges.push(next);
+    }
+
+    // Then the states in depth-first order, as ProseMirror makes them.
     let accept = nfa.states.len() - 1;
     let first = out_states.len();
-    let mut labeled: HashMap<Vec<usize>, usize> = HashMap::new();
-    let mut enter = |states: Vec<usize>, out_states: &mut Vec<MatchState>| {
-        if let Some(&index) = labeled.get(&states) {
-            return Ok((index, None));
-        }
-        let index = out_states.len();
-        if index - first == MAX_DFA_STATES {
-            return Err("Content expression too large".to_owned());
-        }
-        out_states.push(MatchState {
-            valid_end: states.contains(&accept),
-            next: Vec::new(),
-        });
-        let terms = nfa.terms(&states).into_iter();
-        labeled.insert(states, index);
-        Ok((index, Some(terms)))
-    };
-    // Depth first, on a stack of its own: a long sequence is as deep as it
-    // is long.
-    let (start, terms) = enter(nfa.null_from(vec![0]), out_states)?;
-    let mut path: Vec<_> = terms.map(|terms| (start, terms)).into_iter().collect();
-    while let Some((index, terms)) = path.last_mut() {
-        let Some((term, targets)) = terms.next() else {
-            path.pop();
-            continue;
-        };
-        let (next, terms) = enter(nfa.null_from(targets), out_states)?;
-        out_states[*index].next.push((term, next));
-        if let Some(terms) = terms {
-            path.push((next, terms));
+    let mut placed: Vec<Option<usize>> = vec![None; sets.len()];
+    let mut order = Vec::with_capacity(sets.len());
+    let mut open = vec![0];
+    while let Some(set) = open.pop() {
+        if placed[set].is_none() {
+            placed[set] = Some(first + order.len());
+            order.push(set);
+            open.extend(edges[set].iter().rev().map(|&(_, to)| to));
         }
     }
-    Ok(start)
+    out_states.extend(order.into_iter().map(|set| {
+        MatchState {
+            valid_end: sets[set].contains(&accept),
+            next: edges[set]
+                .iter()
+                .filter_map(|&(term, to)| Some((term, placed[to]?)))
+                .collect(),
+        }
+    }));
+    Ok(first)
 }
 
 /// Compiles `expr` into `matches`, returning its start state (0, the shared
@@ -674,7 +697,8 @@ pub(crate) fn compile(
     let mut stream = Stream {
         tokens: tokenize(expr),
         pos: 0,
-        nesting: 0,
+        open: 0,
+        height: 0,
         inline: None,
         types,
         names,
@@ -817,6 +841,25 @@ mod tests {
         }
     }
 
+    /// What an expression is filled with depends on which sets of the NFA
+    /// are states of their own, not only on what it matches.
+    #[test]
+    fn fills_follow_prosemirrors_states() {
+        let filled = |content: &str| {
+            let schema = expr_schema(content).unwrap();
+            let doc = schema
+                .top_node_type()
+                .create_and_fill(None, Fragment::empty(), vec![])
+                .unwrap();
+            doc.content().to_string()
+        };
+        // The start lists a state twice, so the first `paragraph` leads on.
+        assert_eq!(filled("paragraph*{1,2} hr"), "<paragraph, hr>");
+        assert_eq!(filled("paragraph++ hr"), "<paragraph, paragraph, hr>");
+        assert_eq!(filled("paragraph* hr"), "<hr>");
+        assert_eq!(filled("paragraph+ hr"), "<paragraph, hr>");
+    }
+
     #[test]
     fn oversized_expressions_are_errors() {
         std::thread::Builder::new()
@@ -843,10 +886,10 @@ mod tests {
                 let ambiguous = "(paragraph | hr)* hr (paragraph | hr){20}";
                 assert!(error(ambiguous).contains("too large"));
 
-                // `+` repeated is `+`.
-                let plus = format!("paragraph{}", "+".repeat(1000));
-                assert!(!matches(&plus, ""));
-                assert!(matches(&plus, "paragraph paragraph"));
+                assert!(error(&format!("paragraph{}", "+".repeat(18))).contains("too large"));
+                assert!(matches("paragraph+++", "paragraph paragraph"));
+                // Nesting is how deep, not how many.
+                assert!(expr_schema(&"(paragraph*)? ".repeat(100)).is_ok());
 
                 // What the limits allow is no deeper than the stack.
                 let long = expr_schema("paragraph{1000}").unwrap();
