@@ -411,6 +411,42 @@ impl<M: TextEngine> Core<M> {
         false
     }
 
+    /// The input `item` of the batch makes with `autoFocus`: it takes the
+    /// focus as it appears, with no command. Later configs repeat the prop,
+    /// so one made in `before`, the items ahead of it.
+    pub(super) fn auto_focused_by(&self, item: &MountItem, before: &[MountItem]) -> Option<Key> {
+        let MountItem::Input { id, config } = item else {
+            return None;
+        };
+        let made = |m: &MountItem| matches!(m, MountItem::Create { id: made, .. } if made == id);
+        (config.auto_focus && before.iter().any(made))
+            .then(|| self.key(*id).ok())
+            .flatten()
+    }
+
+    /// Whether input `key` can take the focus at once: not disabled, hidden
+    /// or out of the tree. Android keeps the focus where it is until a view
+    /// shows, and it may never.
+    pub(super) fn takes_focus_now(&self, mut key: Key) -> bool {
+        if self.out_of_window(key) || self.disabled_in_tree(key) {
+            return false;
+        }
+        // A popup or a dialog is not in the view the app put it in, so
+        // `visibility: hidden` there leaves it shown.
+        let mut inside = true;
+        while key != NO_KEY {
+            let node = &self.nodes[key as usize];
+            if (inside && node.view_style.hidden)
+                || node.layout.is_some_and(|l| self.layout.displays_none(l))
+            {
+                return false;
+            }
+            inside &= !matches!(node.kind, Kind::Modal | Kind::Overlay);
+            key = node.parent;
+        }
+        true
+    }
+
     /// The first view under modal `key` (depth first) the keyboard focus
     /// can go to: an enabled input, or an enabled view that takes presses
     /// or is `focusable`, with no disabled view around it. Not in a hidden
