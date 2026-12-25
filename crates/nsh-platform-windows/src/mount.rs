@@ -672,6 +672,13 @@ impl Mounter {
             MountItem::ViewProps { id, props } => {
                 let Some(view) = &self.get(*id) else { return };
                 let mut old = std::mem::replace(&mut view.state_mut().props, props.clone());
+                if old.selection_margins != props.selection_margins {
+                    self.mark_selection_dirty(surface);
+                    old.selection_margins = props.selection_margins;
+                    if old == *props {
+                        return;
+                    }
+                }
                 if old.selectable_view != props.selectable_view
                     || old.continues_text != props.continues_text
                     || old.selection_document != props.selection_document

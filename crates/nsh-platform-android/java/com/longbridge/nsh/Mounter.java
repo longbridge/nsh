@@ -2664,6 +2664,8 @@ final class Mounter {
         }
         boolean selectableView = b.getInt() != 0;
         boolean continuesText = b.getInt() != 0;
+        float selectionMarginLeft = b.getFloat();
+        float selectionMarginRight = b.getFloat();
         int selectionDocument = b.getInt();
         int documentLine = b.getInt();
         // `contextMenu` (`encode.rs` `context_menu`): -1 unset (the system's
@@ -2708,6 +2710,8 @@ final class Mounter {
         if (v == null) return;
         if (v instanceof TextBox) {
             ((TextBox) v).continuesText = continuesText;
+            ((TextBox) v).selectionMarginLeft = selectionMarginLeft;
+            ((TextBox) v).selectionMarginRight = selectionMarginRight;
             ((TextBox) v).documentLine = documentLine;
         }
         SelectableView area = selectableViews.get(id);

@@ -160,6 +160,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
     boolean excluded;
     /** It continues the text before it (`ViewProps.continues_text`: a wrapped line's later part). */
     boolean continuesText;
+    /** Horizontal auto margins in dp expanding the text's selection hit box (`ViewProps.selection_margins`). */
+    float selectionMarginLeft;
+    float selectionMarginRight;
     /** The line of its selectable view's document it shows ({@code ViewProps::document_line}), -1 none. */
     int documentLine = -1;
     /** The selectable view whose gesture this touch is ({@link SelectableView}), if any. */

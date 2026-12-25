@@ -1575,6 +1575,12 @@ impl NshView {
         self.ivars().props.borrow().continues_text
     }
 
+    /// Horizontal auto margins `(left, right)` expanding a text's selection
+    /// hit box (`ViewProps::selection_margins`).
+    pub(crate) fn selection_margins(&self) -> (Points, Points) {
+        self.ivars().props.borrow().selection_margins
+    }
+
     /// The line of its area's document the text shows
     /// (`ViewProps::document_line`).
     pub(crate) fn document_line(&self) -> Option<u32> {
