@@ -1013,6 +1013,7 @@ final class Mounter {
         if (pendingFocus.id() != 0) retryFocus();
         if (!disabledNow.isEmpty()) releaseDisabledFocus();
         settleKeyboardLeaving();
+        reportCells();
         reportMoves();
         outputs(Native.afterBatch(handle(), seq));
     }
@@ -2741,6 +2742,10 @@ final class Mounter {
         if (v instanceof TextBox) ((TextBox) v).a11y = a;
         A11y before = a11y.get(id);
         a11y.put(id, a);
+        if (before != null && before.hidden && !a.hidden && host.accessibility() != null
+                && host.accessibility().isEnabled() && isCell(v)) {
+            cellsShown.add(v);
+        }
         if ((a.state & 1) != 0 && (before == null || (before.state & 1) == 0)) disabledNow.add(v);
         a.apply(v);
         updateFocusable(id, v);
@@ -2871,6 +2876,38 @@ final class Mounter {
         if (animating == null) return false;
         moved.add(source);
         return true;
+    }
+
+    /**
+     * The list cells this batch shows to accessibility services again: the core hides a cell that lost its row, and
+     * shows it before it sends the next row's texts.
+     */
+    private final java.util.ArrayList<View> cellsShown = new java.util.ArrayList<>();
+
+    /** Whether {@code v} is laid in a scroll view's content, as a list's cells are. */
+    private boolean isCell(View v) {
+        return v.getParent() instanceof Box && views.get(((Box) v.getParent()).id) instanceof ScrollBox;
+    }
+
+    /** Has services read the cells with another row again: from the cell, over any live region in it. */
+    private void reportCells() {
+        if (cellsShown.isEmpty()) return;
+        for (View cell : cellsShown) {
+            if (cell.getParent() != null && cell.isShown()) {
+                cell.getParent().notifySubtreeAccessibilityStateChanged(cell, cell,
+                        android.view.accessibility.AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+            }
+        }
+        cellsShown.clear();
+    }
+
+    /** Whether {@code v} is in a cell that this batch gives another row. */
+    boolean inCellShown(View v) {
+        if (cellsShown.isEmpty()) return false;
+        for (ViewParent at = v.getParent(); at instanceof View; at = at.getParent()) {
+            if (cellsShown.contains(at)) return true;
+        }
+        return false;
     }
 
     /** Sends the subtree changes the animated frames held, which also clears them on the views. */
