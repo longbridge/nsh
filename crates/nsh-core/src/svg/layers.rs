@@ -24,7 +24,7 @@
 //! resolver (it would hide its tree from this estimate), so it counts as
 //! over budget if one ever reaches the walker.
 
-use filtra::types::Primitive;
+use filtra::types::{Primitive, TransferFunction};
 use resvg::{tiny_skia::Transform, usvg};
 
 /// The most nodes the estimate visits, usvg's limit on a document's
@@ -68,6 +68,16 @@ impl Clamp {
             filtered: around(self.filtered),
             plain: around(self.plain),
         }
+    }
+}
+
+/// How many regions, of two `f32`s, a filter's plan makes of a transfer
+/// function.
+fn regions(function: &TransferFunction) -> usize {
+    match function {
+        TransferFunction::Identity | TransferFunction::Linear { .. } => 1,
+        TransferFunction::Table(values) | TransferFunction::Discrete(values) => values.len().max(1),
+        TransferFunction::Gamma { .. } => 255,
     }
 }
 
@@ -181,7 +191,7 @@ impl Walk {
 
     /// A filter on a layer of `size`: the buffers filtra plans for the
     /// results its primitives read later, none larger than the layer, beside
-    /// what one primitive works in.
+    /// what one primitive works in, and the plan itself.
     fn filter(
         &mut self,
         filter: &usvg::filter::Filter,
@@ -189,30 +199,59 @@ impl Walk {
         size: (f64, f64),
     ) -> Option<f64> {
         // Every use plans the filter anew, here and in resvg: it copies the
-        // inputs and matrices, and looks for a buffer for each node among
-        // those of the others.
+        // inputs, matrices and transfer functions, and looks for a buffer for
+        // each node among those of the others.
         let nodes = filter.nodes();
         self.charge(nodes.len().saturating_mul(1 + nodes.len() / 256))?;
+        // The plan lives while an `feImage` in it draws, so nested ones add
+        // up: at most a KiB of steps for a node.
+        let mut plan = 256.0 * nodes.len() as f64;
         for node in nodes {
             self.charge(node.inputs.len())?;
-            if let Primitive::ConvolveMatrix(matrix) = &node.primitive {
-                self.charge(matrix.kernel.len())?;
+            // Its id, and what a merge borrows of it.
+            plan += 16.0 * node.inputs.len() as f64;
+            match &node.primitive {
+                Primitive::ConvolveMatrix(matrix) => {
+                    self.charge(matrix.kernel.len())?;
+                    plan += matrix.kernel.len() as f64;
+                }
+                Primitive::ComponentTransfer(transfer) => {
+                    for function in [
+                        &transfer.red,
+                        &transfer.green,
+                        &transfer.blue,
+                        &transfer.alpha,
+                    ] {
+                        let regions = regions(function);
+                        self.charge(regions / 16)?;
+                        plan += 2.0 * regions as f64;
+                    }
+                }
+                _ => {}
             }
         }
         let (w, h) = size;
         let (sx, sy) = ts.get_scale();
         // Where the region falls does not change how many buffers there are.
-        let plan = filtra::Plan::new(
+        // The plan is dropped here, before the walk goes on into an `feImage`.
+        let buffers = filtra::Plan::new(
             filter,
             filtra::Transform::new(sx, sy, 0.0, 0.0),
             w as u32,
             h as u32,
-        );
-        // A blur keeps two images with a border, a morphology one, and a
-        // buffer that grows is alive beside the one it replaces.
-        let mut scratch = 2.0 * (w + 64.0) * (h + 64.0);
-        // The plan holds a copy of every matrix.
-        let mut kernels = 0.0;
+        )
+        .buffer_count() as f64;
+        // A buffer that grows is alive beside the one it replaces.
+        let mut scratch = w * h;
+        let bordered = (w + 64.0) * (h + 64.0);
+        let blur = |x: f32, y: f32| {
+            // Two planes. Along an axis of a small deviation they are not
+            // shrunk; with one deviation both are a quarter or less.
+            let (x, y) = (x * sx, y * sy);
+            let even = (x - y).abs() <= 0.001 * x.max(y);
+            let planes = if even { 1.0 } else { 2.0 };
+            planes * bordered
+        };
         let mut content = 0.0f64;
         for node in nodes {
             match &node.primitive {
@@ -226,20 +265,27 @@ impl Walk {
                     let ts = Transform::from_scale(sx, sy);
                     content = content.max(self.nodes(root, ts, clamp)?);
                 }
-                // The weights, and a row of `f32` channels for each row of
-                // them. A matrix of another size than its order is ignored.
+                Primitive::GaussianBlur(b) => {
+                    scratch = scratch.max(blur(b.std_dev_x, b.std_dev_y));
+                }
+                Primitive::DropShadow(b) => {
+                    scratch = scratch.max(blur(b.std_dev_x, b.std_dev_y));
+                }
+                // The image after its vertical pass, and a window of rows as
+                // high as the image, which may be copied as it grows.
+                Primitive::Morphology(_) => scratch = scratch.max(2.5 * bordered),
+                // A row of `f32` channels for each row of the matrix. One of
+                // another size than its order is ignored.
                 Primitive::ConvolveMatrix(matrix) => {
                     let (columns, rows) = (f64::from(matrix.order_x), f64::from(matrix.order_y));
-                    let weights = matrix.kernel.len() as f64;
-                    kernels += weights;
-                    if columns * rows == weights {
+                    if columns * rows == matrix.kernel.len() as f64 {
                         scratch = scratch.max(rows * 4.0 * (w + columns + 64.0));
                     }
                 }
                 _ => {}
             }
         }
-        Some(plan.buffer_count() as f64 * w * h + scratch + kernels + content)
+        Some(buffers * w * h + scratch + plan + content)
     }
 
     /// A clip path on a layer: a layer-sized pixmap and the alpha mask made

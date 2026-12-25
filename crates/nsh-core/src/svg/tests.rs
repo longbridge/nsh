@@ -959,6 +959,105 @@ fn svg_safety_use_chains_do_not_overflow_the_stack() {
 }
 
 #[test]
+fn svg_safety_nested_transfer_functions_are_counted() {
+    // A filter's plan holds 255 regions for a gamma function, and lives while
+    // the `feImage` in it draws the next filter.
+    let transfer = format!(
+        "<feComponentTransfer>{}</feComponentTransfer>",
+        ["R", "G", "B", "A"]
+            .map(|c| format!(r#"<feFunc{c} type="gamma"/>"#))
+            .concat()
+    );
+    let nested = |filters: usize, transfers: usize| {
+        let filters: String = (0..filters)
+            .map(|i| {
+                format!(
+                    r##"<filter id="f{i}" filterUnits="userSpaceOnUse" x="0" y="0" width="9" height="9"><feImage href="#g{}"/>{}</filter><g id="g{i}"><path d="M0 0h9v9z" filter="url(#f{i})"/></g>"##,
+                    i + 1,
+                    transfer.repeat(transfers)
+                )
+            })
+            .collect();
+        format!(r##"{OPEN}<defs>{filters}</defs><use href="#g0"/></svg>"##)
+    };
+    rasterize(nested(3, 3).as_bytes(), 9).unwrap();
+    let error = rasterize(nested(60, 2_000).as_bytes(), 9).unwrap_err();
+    assert!(
+        matches!(error, Error::OverBudget { .. } | Error::TooManyNodes),
+        "{error}"
+    );
+}
+
+#[test]
+fn svg_a_glow_over_a_4k_canvas_draws() {
+    // Layers, buffers and the blur's planes: about six canvases of the eight
+    // the budget holds.
+    let doc = r##"<svg xmlns="http://www.w3.org/2000/svg" width="3840" height="2160"><filter id="f"><feGaussianBlur stdDeviation="8"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter><path d="M0 0h3840v2160H0z" filter="url(#f)"/></svg>"##;
+    let tree = parse_with(
+        doc.as_bytes(),
+        &usvg::Options::default(),
+        &super::resolvers(false),
+    )
+    .unwrap();
+    let pixels =
+        super::layers::peak(&tree, tiny_skia::Transform::identity(), (3840, 2160)).unwrap();
+    assert!(pixels <= f64::from(super::MAX_LAYER_PIXELS), "{pixels}");
+}
+
+#[test]
+fn svg_safety_reference_cycles_and_deep_xml_do_not_overflow_the_stack() {
+    // usvg before 0.51 followed a cycle of three resources forever, and
+    // roxmltree before 0.21.2 recursed into each nested element: both ended
+    // the process, on a stack of any size.
+    type Link = fn(usize, usize) -> String;
+    let links: [(&str, Link); 4] = [
+        ("clip-path", |i, to| {
+            format!(
+                r##"<clipPath id="e{i}" clip-path="url(#e{to})"><path d="M0 0h9v9z"/></clipPath>"##
+            )
+        }),
+        ("mask", |i, to| {
+            format!(r##"<mask id="e{i}"><path d="M0 0h9v9z" mask="url(#e{to})"/></mask>"##)
+        }),
+        ("fill", |i, to| {
+            format!(
+                r##"<pattern id="e{i}" width="9" height="9" patternUnits="userSpaceOnUse"><path d="M0 0h9v9z" fill="url(#e{to})"/></pattern>"##
+            )
+        }),
+        ("filter", |i, to| {
+            format!(
+                r##"<filter id="e{i}"><feImage href="#g{i}"/></filter><g id="g{i}" filter="url(#e{to})"><path d="M0 0h9v9z"/></g>"##
+            )
+        }),
+    ];
+    let mut docs = Vec::new();
+    for (property, link) in links {
+        for count in [2, 3, 20] {
+            let cycle: String = (0..count).map(|i| link(i, (i + 1) % count)).collect();
+            docs.push(format!(
+                r##"{OPEN}{cycle}<path d="M0 0h9v9z" {property}="url(#e0)"/></svg>"##
+            ));
+        }
+    }
+    let nested = format!(
+        "{OPEN}{}{}</svg>",
+        "<g>".repeat(50_000),
+        "</g>".repeat(50_000)
+    );
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || {
+            for doc in docs {
+                rasterize(doc.as_bytes(), 10).unwrap_or_else(|e| panic!("{e}: {doc}"));
+            }
+            assert_eq!(size(nested.as_bytes()), Err(Error::TooManyNodes));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn svg_safety_whitespace_is_not_a_visited_node() {
     // usvg builds no node for a whitespace text node. Counting them makes a
     // document of 500 001 paths fail a bound usvg itself accepts.
