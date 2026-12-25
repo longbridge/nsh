@@ -428,9 +428,12 @@ fn decimals(x: f64) -> i32 {
     }
     let mut v = x.abs();
     let mut d = 0;
-    // A fixed relative tolerance can swallow a whole fraction at Unix
-    // timestamp magnitudes. Allow only rounding noise from scaling.
-    while d < 10 && (v - v.round()).abs() > 4.0 * f64::EPSILON * v.max(1.0) {
+    // A free slider's keyboard step comes from subtracting its bounds.
+    // Allow that rounding noise, but cap the relative tolerance so that
+    // a millisecond on a Unix timestamp still counts. Scaling a large
+    // value can itself round by a few units in the last place.
+    let tolerance = |v: f64| (1e-9 * v).clamp(1e-9, 1e-6).max(4.0 * f64::EPSILON * v);
+    while d < 10 && (v - v.round()).abs() > tolerance(v) {
         v *= 10.0;
         d += 1;
     }
@@ -564,6 +567,15 @@ mod tests {
         // No step: any value in the range.
         let free = linear(0.0, 1.0, 0.0);
         assert_eq!(free.snap(0.123), 0.123);
+    }
+
+    #[test]
+    fn a_free_slider_ignores_rounding_noise_in_the_width() {
+        let r = linear(36.5, 37.8, 0.0);
+        assert_eq!(r.decimals(), 3);
+        assert_eq!(r.format(36.93381), "36.934");
+        assert_eq!(decimals(1_700_000_000.123), 3);
+        assert_eq!(decimals(1_700_000_000.001), 3);
     }
 
     #[test]
