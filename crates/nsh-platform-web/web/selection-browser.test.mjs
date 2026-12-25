@@ -513,3 +513,101 @@ test('an input\'s selectionColor is its selection\'s background', { skip: !chrom
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
+
+// Runs and views are placed by their coordinates, so nothing on screen tells
+// their order in the DOM, which is the one a screen reader reads them in.
+test('a text\'s inline views are read, and left out of a copy, where they are in it', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-inline-views-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style = document.createElement('style'); style.textContent = KEYFRAMES; document.head.append(style);
+        const same = (got, want, what) => { if (got !== want) throw Error(what + ': ' + JSON.stringify(got) + ', not ' + JSON.stringify(want)); };
+        const player = Object.create(Player.prototype);
+        const root = document.createElement('div');
+        root.className = 'nsh-root'; root._id = 1; root._kind = 'view';
+        document.body.append(root);
+        player.root = root; player.views = new Map([[1, root]]);
+        player.changedStacks = new Set(); player.removals = []; player.appearing = []; player.disappearing = [];
+        const view = (id, text) => {
+          const el = document.createElement('div');
+          el.className = 'nsh-v'; el._id = id; el._kind = text ? 'text' : 'view'; el._events = new Set(); el._animation = {};
+          player.views.set(id, el);
+          return el;
+        };
+        const plain = (id, says) => ['t', id, 0, 0, 0, 0, [[0, 0, says, 0, 0]], [], true, null];
+        const text = view(2, true);
+        // A box holding a text, inside the text; another comes later.
+        for (const [box, inner] of [[3, 4], [5, 6]]) { view(box); view(inner, true); }
+        player.apply([['i', 1, 2, null], ['f', 2, 0, 0, 300, 40]]);
+        const sentence = (runs, words, places) => ['t', 2, 0, 0, 0, 0, runs, [], true, null, null, [], [], [], words, places];
+        const read = () => text.textContent;
+        const label = () => text.getAttribute('aria-label');
+        player.apply([
+          ['i', 2, 3, null], ['i', 3, 4, null], plain(4, 'red'),
+          sentence([[0, 0, 'Take the ', 0, 0], [90, 0, ' line', 0, 10, null, ' '], [0, 20, 'north.', 0, 16]],
+            ['Take the ', ' line north.'], [[60, 0, 0, 0]]),
+          ['f', 3, 60, 0, 30, 20],
+        ]);
+        same(read(), 'Take the red line north.', 'the DOM');
+        same(label(), 'Take the red line north.', 'the name');
+        // Its own words change, without the text around it.
+        const box = player.views.get(3);
+        player.apply([plain(4, 'blue')]);
+        same(label(), 'Take the blue line north.', 'the name after the view changed');
+        player.apply([['al', 3, 'Blue Line']]);
+        same(label(), 'Take the Blue Line line north.', 'the name with a labelled view');
+        player.apply([['al', 3, null]]);
+        // A view that comes before it, appended after it; the runs change and
+        // the line breaks after the second view. The first is never moved.
+        let moved = 0;
+        const seen = new MutationObserver(() => {});
+        seen.observe(text, { childList: true });
+        player.apply([
+          ['i', 2, 5, null], ['i', 5, 6, null], plain(6, 'Now'),
+          sentence([[30, 0, ' take the ', 0, 1, null, ' '], [0, 20, 'line', 0, 13], [40, 20, ' south.', 0, 17]],
+            ['', ' take the ', ' line south.'], [[0, 0, 0, 1], [90, 0, 0, 0]]),
+          ['f', 3, 90, 0, 30, 20], ['f', 5, 0, 0, 30, 20],
+        ]);
+        for (const r of seen.takeRecords()) if ([...r.removedNodes].includes(box)) moved++;
+        same(moved, 0, 'moves of the view that stayed');
+        same(read(), 'Now take the blue line south.', 'the DOM with two views');
+        same(label(), 'Now take the blue line south.', 'the name with two views');
+        // A copy leaves the views out, wherever the selection ends.
+        const runs = [...text.querySelectorAll(':scope > .nsh-run')];
+        getSelection().setBaseAndExtent(runs[0].firstChild, 0, runs[2].firstChild, 6);
+        same(player.selectedText(), ' take the  line south', 'the copy');
+        // Selected on its own, a view's text copies.
+        const inner = player.views.get(4).querySelector('.nsh-run').firstChild;
+        getSelection().setBaseAndExtent(inner, 0, inner, 4);
+        same(player.selectedText(), 'blue', 'the copy of a view');
+        // Cut to its first line, the text is still named by all of it.
+        player.apply([
+          sentence([[30, 0, ' take t…', 0, 1]], ['', ' take the ', ' line south.'], [[0, 0, 0, 1], null]),
+          ['f', 3, -100000, 0, 30, 20],
+        ]);
+        same(label(), 'Now take the blue line south.', 'the name of a cut text');
+        same(read(), 'Now take t…blue', 'the DOM of a cut text');
+        // Alone on its last line, a view comes after the break before it.
+        player.apply([
+          sentence([[30, 0, ' take the', 0, 1, null, ' ']], ['', ' take the ', ''], [[0, 0, 0, 1], [0, 20, 0, 2]]),
+          ['f', 3, 0, 20, 30, 20],
+        ]);
+        same(read(), 'Now take the blue', 'the DOM with a view on the last line');
+        // Without views it is a text as any other.
+        player.apply([['r', 3], ['r', 5], ['t', 2, 0, 0, 0, 0, [[0, 0, 'Gone', 0, 0]], [], true, null]]);
+        same(label(), 'Gone', 'the name without views');
+        same(read(), 'Gone', 'the DOM without views');
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});

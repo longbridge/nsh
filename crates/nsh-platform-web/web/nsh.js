@@ -1602,6 +1602,45 @@ function copiesAround(copies, run, before, start, end) {
   return out;
 }
 
+/** The name of text view `el`: its text, with the words of its inline views
+ * (`_inline`) where they are in it. */
+function textLabel(el) {
+  if (!el._inline) return el._textLabel;
+  const { words, views } = el._inline;
+  return words.map((part, i) => part + (views[i] ? viewWords(views[i]) : "")).join("").trimEnd();
+}
+
+/** What a screen reader reads of `el`, a view inside a text: its label, or
+ * the texts in it. */
+function viewWords(el) {
+  if (el._dying || el._removing || el._props?.hidden || CLASSES.hidden.has(el._class)) return "";
+  if (el._props?.label != null) return el._props.label;
+  if (el._textLabel != null) return textLabel(el);
+  return [...el.children].filter((child) => child._id !== undefined).map(viewWords).filter(Boolean).join(" ");
+}
+
+/**
+ * The runs a selection reached (`[run, text, from, to]`, in the DOM's order)
+ * as a copy takes them: a text's inline views are among its runs in the DOM,
+ * but its own runs stay together and the texts in those views come after
+ * them, as the native platforms list them. A selection that ends in the
+ * text's own runs passed over the views: they are left out (`copyText` says
+ * what they copy as), unless it started in them.
+ */
+function copyOrder(reached, range) {
+  const out = [];
+  for (const item of reached) {
+    const text = item[0].parentNode;
+    const at = text._inline ? out.findIndex(([run]) => run.parentNode !== text && text.contains(run)) : -1;
+    if (at < 0) out.push(item);
+    else out.splice(at, 0, item);
+  }
+  const end = range.endContainer;
+  const ended = (end?.nodeType === 1 ? end : end?.parentElement)?.closest(".nsh-run")?.parentNode;
+  if (!ended?._inline) return out;
+  return out.filter(([run]) => run.parentNode === ended || !ended.contains(run) || run.contains(range.startContainer));
+}
+
 /** The offset in a run of a boundary (`container`, `offset`) inside it. */
 function runOffset(run, container, offset) {
   const range = document.createRange();
@@ -3979,6 +4018,7 @@ class Player {
     // After the removals: what the batch took out of the page shows no class.
     if (CLASSES.unused.size >= CLASSES.sweepAt) sweepClasses();
     if (this.readingHosts?.size) this.orderReading();
+    if (this.inlining?.size) this.placeInline();
     if (this.relating?.size) this.linkRelations();
     if (this.viewportOverlays) this.syncFloats();
     if (this.focusing?.size) {
@@ -4119,10 +4159,79 @@ class Player {
    * value describes them look again at whether their content says it
    * (`valueNode`), after the batch. */
   contentChanged(el) {
+    this.inlineChanged(el.parentNode);
     if (!this.valued?.size) return;
     for (let view = el; view && view !== this.root; view = view.parentNode) {
       if (view._value != null) (this.relating ??= new Set()).add(view);
     }
+  }
+
+  /** What is read in `el` changed: the texts it is in, as (part of) an
+   * inline view, are named again after the batch (`placeInline`). */
+  inlineChanged(el) {
+    if (!this.inlining) return;
+    for (let view = el; view && view !== this.root; view = view.parentNode) {
+      if (view._inline) this.inlining.add(view._id);
+    }
+  }
+
+  /** The texts whose inline views came, moved or changed in the batch: each
+   * view goes among the runs in the DOM where it is in the text, which is
+   * the order a screen reader reads them in, and its words into the text's
+   * name. The core places a view by its frame alone, which finds it here.
+   * The views stay and the runs go around them, unless the views themselves
+   * changed places: a move may reload a frame or restart an animation. */
+  placeInline() {
+    const texts = [...this.inlining].map((id) => this.view(id)).filter((el) => el?._inline);
+    this.inlining.clear();
+    for (const el of texts) {
+      const { places } = el._inline;
+      this.lineBreaks(el);
+      const left = [...el.children].filter((child) => child._id !== undefined && child._frame && !child._dying && !child._removing);
+      const views = places.map((place) => {
+        const at = left.findIndex(({ _frame: [x, y] }) => place
+          ? Math.abs(x - place[0]) < 0.5 && Math.abs(y - place[1]) < 0.5
+          // Cut off by a line limit: the core moves it far away.
+          : x <= -100000);
+        return at < 0 ? null : left.splice(at, 1)[0];
+      });
+      el._inline.views = views;
+      // Beside run `run`: after it (0), before it (1) or after its line's
+      // break (2).
+      const beside = (run, side) => views.filter((view, i) => view && places[i]?.[2] === run && places[i][3] === side);
+      const order = [];
+      for (const run of el.querySelectorAll(":scope > .nsh-run")) {
+        const after = run.nextSibling;
+        order.push(...beside(run._run, 1), run, ...beside(run._run, 0));
+        // The line's break (`lineBreaks`) ends its line, views and all.
+        if (after?.nodeType === 3) order.push(after);
+        order.push(...beside(run._run, 2));
+      }
+      // Those cut off, and those of a text with no words, come last.
+      order.push(...views.filter((view) => view && !order.includes(view)));
+      const inline = new Set(views);
+      let next = null;
+      for (const view of order.filter((node) => inline.has(node)).reverse()) {
+        if (next && !(view.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING)) this.placeChild(el, view, next);
+        next = view;
+      }
+      // Appended runs stay under a border drawn over them.
+      next = el._borderOver && el._border?.parentNode === el ? el._border : null;
+      for (const node of order.reverse()) {
+        if (!inline.has(node)) this.placeChild(el, node, next);
+        next = node;
+      }
+    }
+    // Named once all are placed: a view may hold another such text.
+    for (const el of texts) this.nameText(el);
+  }
+
+  /** Text view `el` is named by its text, unless the app named it. */
+  nameText(el) {
+    el._textLabel = textLabel(el);
+    if (el._props?.label != null) return;
+    if (el._field) this.fieldAria(el, el._field);
+    else el.setAttribute("aria-label", el._textLabel);
   }
 
   /** View `el`'s value no longer describes it (it is gone). */
@@ -4403,6 +4512,7 @@ class Player {
     if (this.leftPlaying?.size) this.videosBack(child);
     this.showHosted(child);
     this.readingChanged(host);
+    if (parent._inline) this.inlining.add(parent._id);
     if (parent._kind === "stack") {
       this.changedStacks.add(parent);
       this.stackChanged(parent, child);
@@ -4639,6 +4749,7 @@ class Player {
     this.placeFrame(el);
     if (resized && el._clips) this.placeNestedBars(el);
     this.readingChanged(el.parentNode);
+    if (el.parentNode?._inline) this.inlining.add(el.parentNode._id);
     if (resized && el._corners) this.placeCorners(el);
     if (from && from.some((v, i) => v !== el._frame[i])) {
       const box = (f) => ({ left: this.leftOf(el, f), top: `${f[1]}px`, width: `${f[2]}px`, height: `${f[3]}px` });
@@ -4946,7 +5057,7 @@ class Player {
     el.style.setProperty(prop, value);
   }
 
-  op_t([, id, cx, cy, , , runs, styles, selectable, selection, color, backgrounds, links, copies, label]) {
+  op_t([, id, cx, cy, , , runs, styles, selectable, selection, color, backgrounds, links, copies, label, views]) {
     const el = this.view(id);
     if (!el) return;
     // What its attachments copy as (`copyText`): `[offset, text, run,
@@ -4961,12 +5072,13 @@ class Player {
     // Its `--nsh-selection`.
     swapClass(el, "_selection", this.styleClass(selection));
     // Named by all of it (`label`, sent when a line limit cut it), not by
-    // the lines left and their `…`.
-    el._textLabel = label ?? runs.map((r) => r[2] + (r[6] ?? "")).join("").trimEnd();
-    if (el._props?.label == null) {
-      if (el._field) this.fieldAria(el, el._field);
-      else el.setAttribute("aria-label", el._textLabel);
-    }
+    // the lines left and their `…`. With inline views (`views`: where they
+    // are) `label` is the words around them: theirs join it as the batch
+    // ends, when they are in it (`placeInline`).
+    el._inline = views ? { words: label, places: views, views: el._inline?.views ?? [] } : null;
+    if (views) (this.inlining ??= new Set()).add(id);
+    else el._textLabel = label ?? runs.map((r) => r[2] + (r[6] ?? "")).join("").trimEnd();
+    this.nameText(el);
     this.contentChanged(el);
   }
 
@@ -5572,6 +5684,7 @@ class Player {
   /** ARIA attributes from the accessibility props (`op_vp`). */
   updateAria(el) {
     const p = el._props ?? {};
+    this.inlineChanged(el.parentNode);
     const set = (name, value) => setAriaAttribute(el, name, value);
     // An input that takes presses is still a text box, read on its field:
     // its view is no button around it. Nor is a view that is no element
@@ -15005,7 +15118,7 @@ class Player {
       cells[cells.length - 1] += s;
     };
     const visibleRuns = [];
-    for (const [run, text, from, to] of reached) {
+    for (const [run, text, from, to] of reached.some(([run]) => run.parentNode._inline) ? copyOrder(reached, range) : reached) {
       const span = covered.get(run.parentNode);
       // A text taken from its start gets its list marker before it.
       if (from === 0 && from < to && this._isFirstRun(run)) {

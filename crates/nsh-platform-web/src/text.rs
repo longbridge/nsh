@@ -653,6 +653,42 @@ impl WebLayout {
         })
     }
 
+    /// The inline views of `text`, in text order: where the layout put each
+    /// (in the content box), and among the runs
+    /// ([`attachment_place`](Self::attachment_place)); `None` for one cut off
+    /// with the lines after `numberOfLines`. The padding of spans is no view,
+    /// and hidden views are left out, as [`AttributedText::visible_text`]
+    /// leaves out both: the views stand for its placeholders one by one.
+    pub(crate) fn inline_views(&self, text: &AttributedText) -> Vec<Option<InlineView>> {
+        text.attachments
+            .iter()
+            .zip(&self.attachments)
+            .filter(|(a, _)| a.height > Points::ZERO && !text.hidden_at(a.index))
+            .map(|(a, at)| {
+                let (x, y) = (*at)?;
+                let (run, side) = match self.attachment_place(a.index) {
+                    Some((run, true)) => (run, RunSide::Before),
+                    // Alone on the last line: after the break that led to it.
+                    Some((run, false)) if self.ends_before(run, a.index) => {
+                        (run, RunSide::AfterBreak)
+                    }
+                    Some((run, false)) => (run, RunSide::After),
+                    None => (0, RunSide::Before),
+                };
+                Some(InlineView { x, y, run, side })
+            })
+            .collect()
+    }
+
+    /// Whether run `run` is on a line above the attachment at `index`.
+    fn ends_before(&self, run: usize, index: u32) -> bool {
+        !self.hit.iter().any(|line| {
+            let has = |f: &dyn Fn(&HitPart) -> bool| line.parts.iter().any(f);
+            has(&|p| p.text.is_none() && p.start == index)
+                && has(&|p| p.text.as_ref().is_some_and(|t| t.run == run))
+        })
+    }
+
     /// Where a copy of the text puts the attachment at UTF-16 offset
     /// `index` among the runs, which hold no attachments: after the
     /// characters of run `r` (`false`: before the line's break after them)
@@ -687,6 +723,27 @@ impl WebLayout {
         }
         None
     }
+}
+
+/// Where an inline view of a text is: see [`WebLayout::inline_views`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InlineView {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    /// The run it is read beside, and on which side.
+    pub(crate) run: usize,
+    pub(crate) side: RunSide,
+}
+
+/// Where an inline view is beside a run; `nsh.js` (`placeInline`) reads the
+/// numbers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum RunSide {
+    /// After its characters, before its line's break.
+    After = 0,
+    Before = 1,
+    /// After its line's break.
+    AfterBreak = 2,
 }
 
 /// A line's drawn pieces, for hit testing, and where the caret can stand on

@@ -811,6 +811,9 @@ break's newline: a run's `after`) stand between the spans as text nodes (`Player
 what search engines and screen readers get; beside absolutely placed spans that whitespace collapses and shows nothing.
 A text a line limit cut (`numberOfLines`, `line-clamp-*`, `truncate`) keeps the drawn runs in its `textContent` but is
 named by all of its words: the `t` op then carries its visible text (`WebLayout::spoken_label`) as `op_t`'s label.
+Inline views stand among the runs in the DOM where they are in the text (`Player.placeInline`, as a batch ends), so
+screen readers read them in their place, and their words are part of the text's name. A copy still leaves them out or
+takes their `copyText` (`copyOrder`).
 A run whose line is taller or shorter than its font (a line height the text sets, a taller run beside it: `Run::line_height`)
 gets a `line-height` of its line and moves up by the half-leading the DOM adds (`Player.placeRun`, measured per font
 and height on the metrics probe, `lineBaseline`, as the browser snaps it), so its baseline stays where layout put it
