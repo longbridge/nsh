@@ -709,7 +709,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /**
      * The glyphs' reach over the first {@code shown} lines of {@code layout}, drawn with {@code drawn}: each run of one
      * paint (its metric spans applied) measured by {@code Paint.getTextBounds}, which shapes as the layout did
-     * (Minikin's cache keeps what it shaped), at its position on its line.
+     * (Minikin's cache keeps what it shaped), at its position on its line. On the UI thread only: it measures with
+     * {@link #INK} and {@link #RUN}.
      */
     static float[] ink(Layout layout, Layout drawn, int shown) {
         if (android.os.Build.VERSION.SDK_INT < 29) return null;

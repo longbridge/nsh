@@ -937,7 +937,8 @@ final class TextLayouts {
         /** With {@link #drawCoverage}'s paint. */
         PlainLine opaque() {
             if (opaque == null) {
-                TextPaint paint = new TextPaint(getPaint());
+                TextPaint paint = new TextPaint();
+                paint.set(getPaint());
                 paint.setColor(0xff000000);
                 paint.clearShadowLayer();
                 opaque = new PlainLine(getText(), paint, fontSize, getWidth(), getAlignment(), height, descent);

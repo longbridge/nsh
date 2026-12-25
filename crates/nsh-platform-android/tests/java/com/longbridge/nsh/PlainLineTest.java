@@ -145,6 +145,11 @@ public final class PlainLineTest extends android.app.Instrumentation {
         if (!Arrays.equals(k1, k2)) return t + ": ink " + Arrays.toString(k1) + ", not " + Arrays.toString(k2);
         if (TextLayouts.shownLines(a) != TextLayouts.shownLines(b)) return t + ": shows " + TextLayouts.shownLines(a) + " lines";
         if (!pixels) return null;
+        for (int start = 0; start < length; start++) {
+            r1 = TextLayouts.rangeRects(a, start, Math.min(length, start + 2), d);
+            r2 = TextLayouts.rangeRects(b, start, Math.min(length, start + 2), d);
+            if (!near(r1, r2)) return t + ": range from " + start + " " + Arrays.toString(r1) + ", not " + Arrays.toString(r2);
+        }
         if (!draw(a, false).sameAs(draw(b, false))) return t + ": other pixels";
         return draw(a, true).sameAs(draw(b, true)) ? null : t + ": covers other pixels";
     }
@@ -230,7 +235,7 @@ public final class PlainLineTest extends android.app.Instrumentation {
                 if (TextLayouts.measure(plain, box) != TextLayouts.measure(runs, box)) return t + ": measures otherwise in " + box;
                 Layout a = (Layout) TextLayouts.layout(plain, box, 100), b = (Layout) TextLayouts.layout(runs, box, 100);
                 // A box lands on whole pixels: one a hair narrower than the text holds it.
-                boolean holds = Math.ceil(box * t.density) >= width(TextLayouts.measure(plain, Float.NaN)) * t.density;
+                boolean holds = Math.ceil(box * t.density - 1e-3f) >= Math.round(width(TextLayouts.measure(plain, Float.NaN)) * t.density);
                 if (holds == a instanceof StaticLayout) return t + ": " + a.getClass() + " in " + box;
                 if (!holds && !Arrays.equals(TextLayouts.lines(a, t.density), TextLayouts.lines(b, t.density))) return t + ": other lines in " + box;
                 // And fits again.
@@ -242,6 +247,9 @@ public final class PlainLineTest extends android.app.Instrumentation {
 
     private static String otherTexts() {
         for (String text : RUNS) if (!fromRuns(new Text(text))) return "\"" + text + "\" is a plain line";
+        Text leftToRight = new Text("Two words");
+        leftToRight.align = 1 << 4;
+        if (fromRuns(leftToRight)) return "a text written from left to right is not a plain line";
         for (int style = 0; style < 12; style++) {
             Text t = new Text("Two words");
             if (style == 0) t.spacing = 1;
