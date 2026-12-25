@@ -181,6 +181,12 @@ fn specs() -> &'static Specs {
         PathOp::methods(&mut types, &mut path);
         CanvasOp::methods(&mut types, &mut context);
         CanvasOp::properties(&mut types, &mut properties);
+        debug_assert!(
+            path.iter()
+                .chain(&context)
+                .all(|m| m.params.len() <= MAX_ARGS),
+            "an operation takes more than MAX_ARGS arguments"
+        );
         Specs {
             path,
             context,
@@ -606,30 +612,83 @@ fn throw_not_recording(cx: *mut JsContext) -> JsValue {
     unsafe { qjs::JS_ThrowTypeError(cx, c"not a canvas context or path".as_ptr()) }
 }
 
-/// Records `code` and `args` (borrowed) on `this`'s recording.
-fn record(cx: *mut JsContext, this: JsValue, code: i32, args: &[JsValue]) -> JsValue {
-    let p = recording_ptr(cx, this);
-    // SAFETY: the recording `this` owns; each `&mut` is made only while no
-    // other recording is read (`to_rec` reads one, possibly this one).
-    unsafe {
-        let Some(r) = p.as_mut() else {
-            return throw_not_recording(cx);
-        };
-        if r.closed {
-            return UNDEFINED;
+/// The most arguments one operation records.
+const MAX_ARGS: usize = 8;
+
+/// An operation's arguments, converted before the recording is borrowed:
+/// converting one may run JS (a getter), which may record on the same
+/// context. On the stack: a drawing makes thousands of calls.
+struct Args {
+    items: [Rec; MAX_ARGS],
+    len: usize,
+    /// The animated values they hold (owned).
+    used: Vec<JsValue>,
+    budget: i64,
+}
+
+impl Args {
+    fn new() -> Args {
+        Args {
+            items: [const { Rec::Null }; MAX_ARGS],
+            len: 0,
+            used: Vec::new(),
+            budget: items_budget(),
         }
-        let start = r.out.len();
-        r.out.push(Rec::Num(code as f64));
-        let mut used = Vec::new();
-        let mut budget = items_budget();
-        for &a in args {
-            let rec = to_rec(cx, a, &mut used, 0, &mut budget);
-            (*p).out.push(rec);
-        }
-        (*p).used.append(&mut used);
-        offscreen::recorded(cx, &mut *p, start);
     }
+
+    fn push(&mut self, rec: Rec) {
+        self.items[self.len] = rec;
+        self.len += 1;
+    }
+
+    /// Converts `v`, which the caller keeps alive (JS may run).
+    fn convert(&mut self, cx: *mut JsContext, v: JsValue) {
+        let rec = to_rec(cx, v, &mut self.used, 0, &mut self.budget);
+        self.push(rec);
+    }
+}
+
+/// Whether `this`'s recording takes operations; `Err` is what the call
+/// returns when it does not.
+fn check_open(cx: *mut JsContext, this: JsValue) -> Result<(), JsValue> {
+    match recording(cx, this) {
+        None => Err(throw_not_recording(cx)),
+        Some(r) if r.closed => Err(UNDEFINED),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Adds operation `code` with the converted `args` to `this`'s recording.
+fn append(cx: *mut JsContext, this: JsValue, code: i32, args: Args) -> JsValue {
+    let Args {
+        items, len, used, ..
+    } = args;
+    // Checked again: the conversions may have run JS.
+    let Some(r) = recording(cx, this).filter(|r| !r.closed) else {
+        free_values(cx, used);
+        return UNDEFINED;
+    };
+    let start = r.out.len();
+    r.out.reserve(len + 1);
+    r.out.push(Rec::Num(code as f64));
+    r.out.extend(items.into_iter().take(len));
+    r.used.extend(used);
+    offscreen::recorded(cx, r, start);
     UNDEFINED
+}
+
+/// Records `code` and `args` on `this`'s recording. `args` are borrowed:
+/// the caller keeps them alive while JS runs, so one from the drawing state
+/// is dup'd first.
+fn record(cx: *mut JsContext, this: JsValue, code: i32, args: &[JsValue]) -> JsValue {
+    if let Err(result) = check_open(cx, this) {
+        return result;
+    }
+    let mut converted = Args::new();
+    for &a in args {
+        converted.convert(cx, a);
+    }
+    append(cx, this, code, converted)
 }
 
 fn free_values(cx: *mut JsContext, values: impl IntoIterator<Item = JsValue>) {
@@ -669,32 +728,18 @@ unsafe extern "C" fn record_method(
         Some(m) => m,
         None => &s.context[magic - s.path.len()],
     };
-    let p = recording_ptr(cx, this);
-    // SAFETY: as in `record`.
-    unsafe {
-        let Some(r) = p.as_mut() else {
-            return throw_not_recording(cx);
-        };
-        if r.closed {
-            return UNDEFINED;
-        }
-        r.out.reserve(m.params.len() + 1);
-        let start = r.out.len();
-        r.out.push(Rec::Num(m.code as f64));
-        let mut used = Vec::new();
-        let mut budget = items_budget();
-        for (i, param) in m.params.iter().enumerate() {
-            let a = arg(argc, argv, i);
-            let rec = match param.default {
-                Some(default) if is_undefined(a) => literal(default),
-                _ => to_rec(cx, a, &mut used, 0, &mut budget),
-            };
-            (*p).out.push(rec);
-        }
-        (*p).used.append(&mut used);
-        offscreen::recorded(cx, &mut *p, start);
+    if let Err(result) = check_open(cx, this) {
+        return result;
     }
-    UNDEFINED
+    let mut converted = Args::new();
+    for (i, param) in m.params.iter().enumerate() {
+        let a = arg(argc, argv, i);
+        match param.default {
+            Some(default) if is_undefined(a) => converted.push(literal(default)),
+            _ => converted.convert(cx, a),
+        }
+    }
+    append(cx, this, m.code, converted)
 }
 
 /// Property `magic`'s name, code (`None`: hand-written) and initial value.
@@ -772,10 +817,17 @@ unsafe extern "C" fn property_set(
         ("fillStyle", _) => record(cx, this, CV_FILL_STYLE, &[value]),
         ("strokeStyle", _) => record(cx, this, CV_STROKE_STYLE, &[value]),
         _ => {
-            let zero = new_number(0.0);
-            let x = r.state.get("shadowOffsetX").unwrap_or(zero);
-            let y = r.state.get("shadowOffsetY").unwrap_or(zero);
-            record(cx, this, CV_SHADOW_OFFSET, &[x, y])
+            // Owned: a getter that recording them runs may set the offsets
+            // again, which frees the state's.
+            let offset = |name| match r.state.get(name) {
+                // SAFETY: a dup of the kept value, freed below.
+                Some(v) => unsafe { qjs::JS_DupValue(cx, v) },
+                None => new_number(0.0),
+            };
+            let offsets = [offset("shadowOffsetX"), offset("shadowOffsetY")];
+            let out = record(cx, this, CV_SHADOW_OFFSET, &offsets);
+            free_values(cx, offsets);
+            out
         }
     }
 }
@@ -1059,9 +1111,13 @@ native!(
     |cx, this, a| {
         let text = dom::string_arg(cx, at(a, 0)).unwrap_or_default();
         let state = |name| {
-            recording(cx, this)
-                .and_then(|r| r.state.get(name))
-                .and_then(|f| dom::string_arg(cx, f))
+            let kept = recording(cx, this)?.state.get(name)?;
+            // SAFETY: a dup, freed below: a `toString` may set the property,
+            // which frees the state's.
+            let kept = unsafe { qjs::JS_DupValue(cx, kept) };
+            let text = dom::string_arg(cx, kept);
+            free_values(cx, [kept]);
+            text
         };
         let numeric = state("fontVariantNumeric")
             .as_deref()
@@ -1381,10 +1437,12 @@ unsafe extern "C" fn canvas_layout(
         let (w, h) = (field(bounds_size, c"width"), field(bounds_size, c"height"));
         qjs::JS_FreeValue(cx, bounds_size);
         qjs::JS_FreeValue(cx, bounds);
-        let current = reactive::peek(cx, size);
+        // Owned: `draw` got this object, whose fields may be getters by now.
+        let current = qjs::JS_DupValue(cx, reactive::peek(cx, size));
         let same = qjs::JS_IsObject(current)
             && field(current, c"width") == w
             && field(current, c"height") == h;
+        qjs::JS_FreeValue(cx, current);
         if !same {
             let s = qjs::JS_NewObject(cx);
             qjs::JS_SetPropertyStr(cx, s, c"width".as_ptr(), new_number(w));

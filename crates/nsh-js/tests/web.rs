@@ -2470,3 +2470,54 @@ fn number_format_reads_a_long_string_put_together() {
     );
     assert_eq!(out, "[true,true,true]");
 }
+
+/// An argument's getter runs JS while an operation is recorded: it may set
+/// the property being recorded, whose old value the recording still uses,
+/// and record operations of its own, which come before the one it is for.
+#[test]
+fn canvas_arguments_may_draw_on_their_context() {
+    use nsh_core::canvas::{CanvasOp, Num};
+
+    let host = Host::new().unwrap();
+    host.eval_source(
+        r#"
+        import { OffscreenCanvas } from "nsh";
+        const offsets = new OffscreenCanvas(10, 10).getContext("2d");
+        let armed = false;
+        let offset = {
+            get __av() {
+                if (!armed) return undefined;
+                offsets.shadowOffsetX = 0;
+                return 42;
+            },
+        };
+        const kept = new WeakRef(offset);
+        offsets.shadowOffsetX = offset;
+        offset = null;
+        armed = true;
+        offsets.shadowOffsetY = 1;
+        if (!kept.deref()) throw new Error("the recording uses a freed value");
+
+        const canvas = new OffscreenCanvas(10, 10);
+        const cx = canvas.getContext("2d");
+        cx.fillRect({ get __av() { cx.strokeRect(5, 6, 7, 8); return 42; } }, 2, 3, 4);
+        canvas.convertToBlob();
+        "#,
+    )
+    .unwrap();
+    let mut ops = Vec::new();
+    ops.extend(host.take_ops().ops);
+    let drawing = ops
+        .into_iter()
+        .find_map(|op| match op {
+            Op::RenderCanvas { request, .. } => Some(request.drawing),
+            _ => None,
+        })
+        .expect("a drawing");
+    let [CanvasOp::StrokeRect(stroke), CanvasOp::FillRect(fill)] = &drawing.ops[..] else {
+        panic!("{:?}", drawing.ops);
+    };
+    assert_eq!(*stroke, [5.0, 6.0, 7.0, 8.0].map(Num::Const));
+    assert_eq!(fill[0], Num::Slot(0));
+    assert_eq!(fill[1..], [2.0, 3.0, 4.0].map(Num::Const));
+}
