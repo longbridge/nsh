@@ -13,10 +13,13 @@
 //!   system is dark, black when light (panels don't say their color), and
 //!   painted again when the portal's `color-scheme` changes.
 //! - A primary click is `Activate`: the app's `onClick`, or, without one,
-//!   `ItemIsMenu` asks the panel to open the menu instead. The menu's items
-//!   are chosen through `Event(id, "clicked")` and reported as the menu bar's
-//!   are ([`crate::chrome::choose`]). A panel asking `AboutToShow` for
-//!   the root gets its reply after the app's menu-open handler has run.
+//!   `ItemIsMenu` asks the panel to open the menu instead. On X11, the click
+//!   reports `bounds` estimated from `Activate(x, y)` (or the pointer when a
+//!   panel sends `(0, 0)`) and the monitor's panel struts; on Wayland it is
+//!   `None`. The menu's items are chosen through `Event(id, "clicked")` and
+//!   reported as the menu bar's are ([`crate::chrome::choose`]). A panel asking
+//!   `AboutToShow` for the root gets its reply after the app's menu-open
+//!   handler has run.
 //! - Before a click, a panel on Wayland hands over an XDG activation token
 //!   (`ProvideXdgActivationToken`): it is kept for the app's next window
 //!   activation ([`crate::window::give_activation_token`]), so a window the
@@ -634,6 +637,7 @@ fn item_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
             crate::window::give_activation_token(token);
         }
     } else if method == "Activate" {
+        let activate_xy = params.get::<(i32, i32)>();
         let (surface, click) = TRAY.with(|t| {
             t.borrow()
                 .as_ref()
@@ -642,11 +646,11 @@ fn item_call(method: &str, params: &glib::Variant) -> Option<glib::Variant> {
         if click != 0
             && let Some(surface) = surface.upgrade()
         {
-            surface.event(
-                ROOT_ID,
-                EventKind::Menu,
-                EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(click)))]),
-            );
+            let mut payload = vec![("id", PayloadValue::Number(f64::from(click)))];
+            if let Some(bounds) = crate::x11::tray_click_bounds(activate_xy) {
+                payload.push(("bounds", PayloadValue::Bounds(bounds)));
+            }
+            surface.event(ROOT_ID, EventKind::Menu, EventPayload::Map(payload));
         }
     }
     // `ContextMenu`: hosts open the menu themselves; `Scroll`,

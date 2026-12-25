@@ -1896,7 +1896,7 @@ export interface TrayClickEvent {
   /** The icon's frame on the screen, in points, in the coordinates of
    * `displays()` and `setBounds` (from the primary display's top left,
    * `y` growing down): where to place a popup window beside it. `null`
-   * when the system does not say where the icon is (always on Linux). */
+   * when the system does not say where the icon is (Linux on Wayland). */
   bounds: Bounds | null;
 }
 
