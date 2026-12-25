@@ -197,6 +197,7 @@ pub type Done<V> = Box<dyn FnOnce(Result<(Decoded<V>, Lease), String>) + Send>;
 
 /// Called with an image, the exact cache [`Key`] it was decoded under, and the
 /// lease that keeps it, or why there is none.
+#[doc(hidden)]
 pub type KeyedDone<V> = Box<dyn FnOnce(Result<(Decoded<V>, Key, Lease), String>) + Send>;
 
 /// A backend's decoded images: decodes by [`Key`], in one budget.
@@ -441,6 +442,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
 
     /// The decoded image `request` asks for and its exact cache [`Key`], when
     /// it is in memory (for unbundled files, the last known version).
+    #[doc(hidden)]
     pub fn cached_keyed(&self, request: &Request) -> Option<(Decoded<V>, Key, Lease)> {
         let source = match &request.location {
             Location::File(path) if !request.context.bundled(path) => self.loader.file_key(path)?,
@@ -462,6 +464,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
     /// scheduling a background stat check for unbundled files without using a
     /// download slot), else on a loader thread. Dropping the ticket gives up
     /// waiting (and cancels the load when nobody else waits).
+    #[doc(hidden)]
     pub fn load_keyed(&self, request: Request, done: KeyedDone<V>) -> Ticket {
         if let Some((decoded, key, lease)) = self.cached_keyed(&request) {
             if let Some(check) = self.revalidate(&request, &key.source, None) {
@@ -516,6 +519,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
     /// new [`Key`] (dropping `on_change` without calling it if unchanged or
     /// gone). With `None`, performs a metadata-only check that retires stale
     /// L3/L4 entries without decoding bytes.
+    #[doc(hidden)]
     pub fn revalidate(
         &self,
         request: &Request,
