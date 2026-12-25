@@ -131,6 +131,13 @@ impl TableMap {
     /// JSON), and allocating it could exhaust memory.
     pub const MAX_SLOTS: usize = 1 << 20;
 
+    /// Whether a grid of `width` × `height` slots can be mapped.
+    pub(crate) fn fits(width: usize, height: usize) -> bool {
+        width
+            .checked_mul(height)
+            .is_some_and(|slots| slots <= Self::MAX_SLOTS)
+    }
+
     /// The map of `table` (a node whose type's `tableRole` is `table`).
     ///
     /// Computes the map on every call so no table subtrees or schemas are
@@ -157,10 +164,7 @@ impl TableMap {
         COMPUTED.with(|n| n.set(n.get() + 1));
         let width = find_width(table);
         let height = table.child_count();
-        let Some(slots) = width
-            .checked_mul(height)
-            .filter(|slots| *slots <= Self::MAX_SLOTS)
-        else {
+        if !Self::fits(width, height) {
             return TableMap {
                 width: 0,
                 height: 0,
@@ -169,8 +173,8 @@ impl TableMap {
                 rects: Vec::new(),
                 col_widths: Vec::new(),
             };
-        };
-        let mut map = vec![0usize; slots];
+        }
+        let mut map = vec![0usize; width * height];
         // Which slots are filled: a cell at relative position 0 is
         // impossible (the first row starts there), but the map keeps 0
         // for an empty slot as prosemirror-tables does.
@@ -459,7 +463,7 @@ impl TableMap {
                 while index < row_end_index && self.map[index] < row_start {
                     index += 1;
                 }
-                return if index == row_end_index {
+                return if index >= row_end_index {
                     row_end - 1
                 } else {
                     self.map[index]
