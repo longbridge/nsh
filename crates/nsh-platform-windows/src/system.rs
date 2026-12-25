@@ -168,7 +168,7 @@ use crate::{
     input::{Cursor, KeyEvent, PointerKind},
     render::{DrawCx, rect_f},
     richedit::{self, Editor, LineMetrics, Props},
-    surface::Surface,
+    surface::{Next, Surface},
     view::{Hosted, ItemPointer, NshView},
 };
 
@@ -1366,9 +1366,9 @@ fn fade(surface: &Rc<Surface>, serial: u64, to: f32, secs: f64, remove: bool) {
     };
     let from = kind.opacity().get();
     let mut start = None;
-    surface.on_draw_frame(move |surface, now| {
+    surface.on_frame(move |surface, now| {
         let Some((_, kind)) = find(serial) else {
-            return false;
+            return Next::Done;
         };
         let t0 = *start.get_or_insert(now);
         let t = ((now - t0) / secs).clamp(0.0, 1.0) as f32;
@@ -1379,12 +1379,15 @@ fn fade(surface: &Rc<Surface>, serial: u64, to: f32, secs: f64, remove: bool) {
         }
         if t < 1.0 {
             // A newer fade took over (a dialog answered while fading in).
-            return !matches!(&kind, OverlayKind::Dialog(d) if d.closing.get() && !remove);
+            if matches!(&kind, OverlayKind::Dialog(d) if d.closing.get() && !remove) {
+                return Next::Done;
+            }
+            return Next::At(t0 + secs + 0.001);
         }
         if remove {
             drop_overlay(surface, serial);
         }
-        false
+        Next::Done
     });
 }
 
