@@ -211,6 +211,52 @@ fn voiceover_reaches_the_cells_and_titles() {
     }
 }
 
+/// Android's host reads a row group that takes no pointer in the scroll
+/// view over it (`Box.rowsLayer`), so a screen reader reads the rows in view
+/// before it scrolls on; the box over them is then no element. Elsewhere
+/// the layers have no accessibility of their own.
+#[test]
+fn android_reads_the_rows_in_the_scroll_view_over_them() {
+    for os in [Os::Android, Os::MacOs] {
+        let viewport = Size::new(px(600.0), px(300.0));
+        let mut app = Headless::start(EngineConfig {
+            viewport,
+            environment: Environment {
+                window: viewport,
+                os,
+                ..Environment::default()
+            },
+            ..EngineConfig::new(nsh_testing::windowed_root::<Quotes>())
+        })
+        .unwrap();
+        let (groups, no_elements) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+        let (into_groups, into_no_elements) = (groups.clone(), no_elements.clone());
+        app.observe(move |_, batch| {
+            for item in &batch.items {
+                let MountItem::ViewProps { props, .. } = item else {
+                    continue;
+                };
+                if props.accessibility.role == AccessibilityRole::RowGroup {
+                    assert_eq!(props.pointer_events, PointerEvents::None);
+                    *into_groups.lock().unwrap() += 1;
+                }
+                if props.accessibility.accessible == Some(false) {
+                    *into_no_elements.lock().unwrap() += 1;
+                }
+            }
+        });
+        app.first_render().unwrap();
+        app.wait_for("AAPL").unwrap();
+        let expected = usize::from(os == Os::Android);
+        assert_eq!(*groups.lock().unwrap(), expected, "{os:?}: the rows' layer");
+        assert_eq!(
+            *no_elements.lock().unwrap(),
+            expected,
+            "{os:?}: the hit layer"
+        );
+    }
+}
+
 #[test]
 fn a_hidden_column_shows_no_title_or_cells() {
     let mut app = start::<HiddenQuote>();
