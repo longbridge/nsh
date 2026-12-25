@@ -56,6 +56,8 @@ final class A11y extends View.AccessibilityDelegate {
     String label, hint, testId;
     int role;
     int state;
+    /** The {@code disabled} prop; {@link #state}'s bit is also set by an {@code accessibilityState} alone. */
+    boolean disabled;
     boolean hasValue;
     float min = Float.NaN, max = Float.NaN, now = Float.NaN;
     String valueText;

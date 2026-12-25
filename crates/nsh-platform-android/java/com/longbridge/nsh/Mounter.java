@@ -2662,6 +2662,7 @@ final class Mounter {
         } else {
             panActivations.remove(id);
         }
+        a.disabled = b.getInt() != 0;
         boolean selectableView = b.getInt() != 0;
         boolean continuesText = b.getInt() != 0;
         int selectionDocument = b.getInt();
@@ -5083,10 +5084,13 @@ final class Mounter {
         disabledNow.clear();
     }
 
-    /** Whether `v` or a view around it is disabled. */
+    /** Whether `v` or a view around it has the `disabled` prop. */
     boolean disabled(View v) {
         for (View cur = v; cur != null; ) {
-            if (cur instanceof Node && !keyEnabled(((Node) cur).nodeId())) return true;
+            if (cur instanceof Node) {
+                A11y a = a11y.get(((Node) cur).nodeId());
+                if (a != null && a.disabled) return true;
+            }
             ViewParent parent = cur.getParent();
             cur = parent instanceof View ? (View) parent : null;
         }
