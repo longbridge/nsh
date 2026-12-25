@@ -12,8 +12,8 @@ use nsh_core::{
     platform::{ReservedRegion, ReservedRegionKind, ReservedRegions},
 };
 use nsh_engine::{
-    App, ColorScheme, Edges, Engine, EngineConfig, Environment, Idiom, Lifecycle, MainThreadTask,
-    MountSink, Policy,
+    App, AppError, AppErrorKind, ColorScheme, Edges, Engine, EngineConfig, Environment, Idiom,
+    Lifecycle, MainThreadTask, MountSink, Policy,
 };
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -48,7 +48,7 @@ use crate::{
     text::CoreTextEngine,
 };
 
-type ErrorHandler = Box<dyn Fn(&str)>;
+type ErrorHandler = Box<dyn Fn(&AppError)>;
 type SharedErrorHandler = Arc<MainThreadBound<RefCell<Option<ErrorHandler>>>>;
 type SharedHandler = Arc<MainThreadBound<RefCell<Option<Box<dyn Fn()>>>>>;
 /// A test session's model of the app (`nsh test --target ios`): every
@@ -130,17 +130,17 @@ impl MountSink for MainThreadSink {
         });
     }
 
-    fn report_error(&self, message: &str) {
+    fn report(&self, error: &AppError) {
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
-            model.error(message);
+            model.error(error.to_string());
         }
         let on_error = self.on_error.clone();
-        let message = message.to_owned();
+        let error = error.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
             if let Some(handler) = on_error.get(mtm).borrow().as_ref() {
-                handler(&message);
+                handler(&error);
             }
         });
     }
@@ -1300,7 +1300,7 @@ impl RootView {
             Err(err) => {
                 let message = format!("failed to start the engine: {err}");
                 log::error!("{message}");
-                return errors.report_error(&message);
+                return errors.report(&AppError::new(AppErrorKind::Load, &message));
             }
         };
         // The test moves its clock through the engine.
@@ -1576,9 +1576,16 @@ impl Surface {
         &self.view
     }
 
-    /// Receives fatal app errors (bundle failed to load, uncaught JS
-    /// exceptions) on the main thread. Errors are logged either way.
+    /// Receives the app's errors as text (the bundle failed to load, an
+    /// uncaught JS exception, which the app outlives, a stopped VM) on the
+    /// main thread. Errors are logged either way.
     pub fn set_error_handler(&self, handler: impl Fn(&str) + 'static) {
+        self.on_app_error(move |error| handler(&error.to_string()));
+    }
+
+    /// [`Surface::set_error_handler`] with the error's parts; the two
+    /// replace each other.
+    pub(crate) fn on_app_error(&self, handler: impl Fn(&AppError) + 'static) {
         *self.view.ivars().on_error.get(self.view.mtm()).borrow_mut() = Some(Box::new(handler));
     }
 
