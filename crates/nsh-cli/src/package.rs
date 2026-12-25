@@ -1701,7 +1701,7 @@ impl AppConfig {
             let result = (|| {
                 let resources = out.join("Resources");
                 fs::create_dir(&resources)?;
-                compile_host_icon(icon, &resources, "macosx", MACOS_MINIMUM)?;
+                compile_host_icon(Some(icon), None, &resources, "macosx", MACOS_MINIMUM)?;
                 fs::rename(resources.join("AppIcon.icns"), &image)
                     .context("install the host's icon")
             })();
@@ -1806,6 +1806,11 @@ fn nsh_version_error(required: &serde_json::Value, version: &str) -> Option<Stri
     (!req.matches(&this)).then(|| format!("this app requires nsh {text}; this is nsh {version}"))
 }
 
+/// The app's own iOS asset catalog, beside the `nsh.json` in `dir`.
+fn ios_asset_catalog(dir: &Path) -> Option<PathBuf> {
+    Some(dir.join("ios").join("Assets.xcassets")).filter(|catalog| catalog.is_dir())
+}
+
 /// Reads the `nsh.json` of `entry`, if any: beside it, or the one above
 /// that names it (`"entry"`, `nsh_bundler::app_dir::config_dir_of`);
 /// relative paths become absolute, from its directory.
@@ -1817,10 +1822,12 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
         Ok(Some(text)) => text,
         // An app without an `nsh.json` has the defaults.
         Ok(None) => {
-            return Ok(AppConfig {
+            let mut config = AppConfig {
                 localizations: app_localizations(dir, None),
                 ..AppConfig::default()
-            });
+            };
+            config.ios.asset_catalog = ios_asset_catalog(dir);
+            return Ok(config);
         }
         // One that exists but does not read (not UTF-8, no permission) is
         // not an absent one: its id, name and signing would silently be
@@ -1913,6 +1920,7 @@ pub(crate) fn read_config(entry: &Path) -> anyhow::Result<AppConfig> {
     for library in &mut config.android.libraries {
         library.path = dir.join(&library.path);
     }
+    config.ios.asset_catalog = ios_asset_catalog(dir);
     config.ios.extensions = crate::app_extensions::read(
         std::mem::take(&mut config.ios.extensions),
         dir,
@@ -2897,8 +2905,16 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     document_types(&mut info, &config.file_types());
     let icon = config.icon(PackageTarget::Ios);
     let launch_screen = config.ios.launch_screen.as_ref();
-    if icon.is_some() || launch_screen.is_some() {
-        let partial = compile_assets(icon, launch_screen, &app, sdk, minimum_os(&info))?;
+    let app_catalog = config.ios.asset_catalog.as_deref();
+    if icon.is_some() || launch_screen.is_some() || app_catalog.is_some() {
+        let partial = compile_assets(
+            icon,
+            launch_screen,
+            app_catalog,
+            &app,
+            sdk,
+            minimum_os(&info),
+        )?;
         for (key, value) in partial {
             info.insert(key, value);
         }
@@ -3705,7 +3721,7 @@ fn package_macos(
             let minimum = plist["LSMinimumSystemVersion"]
                 .as_string()
                 .unwrap_or(MACOS_MINIMUM);
-            let keys = compile_assets(Some(icon), None, &resources, "macosx", minimum)?;
+            let keys = compile_assets(Some(icon), None, None, &resources, "macosx", minimum)?;
             plist.extend(keys);
         } else {
             macos_icns(icon, &resources.join("AppIcon.icns"))?;
@@ -4808,28 +4824,95 @@ fn stage_composer_icon(path: &Path, work: &Path, name: &Path) -> anyhow::Result<
 /// Give every host the same output names, so switching apps or removing an
 /// icon leaves no document-specific fallback PNGs in the signed iOS bundle.
 pub(crate) fn compile_host_icon(
-    icon: &Path,
+    icon: Option<&Path>,
+    app_catalog: Option<&Path>,
     app: &Path,
     sdk: &str,
     minimum: &str,
 ) -> anyhow::Result<plist::Dictionary> {
-    if !is_composer_icon(icon) {
-        return compile_assets(Some(icon), None, app, sdk, minimum);
+    let Some(composer) = icon.filter(|icon| is_composer_icon(icon)) else {
+        return compile_assets(icon, None, app_catalog, app, sdk, minimum);
+    };
+    if let Some(catalog) = app_catalog {
+        // Under the document's own name, which a package gives the icon.
+        app_catalog_icons(catalog, icon)?;
     }
     let work = app.with_extension("xcassets-work");
-    let staged = stage_composer_icon(icon, &work, Path::new("AppIcon.icon"))?;
-    compile_assets(Some(&staged), None, app, sdk, minimum)
+    let staged = stage_composer_icon(composer, &work, Path::new("AppIcon.icon"))?;
+    compile_assets(Some(&staged), None, app_catalog, app, sdk, minimum)
 }
 
-/// Compiles the app's icon and iOS launch screen together into `Assets.car`
-/// for its deployment target, returning the Info.plist keys `actool` produces.
+/// The icon sets of the app's own asset catalog (`ios/Assets.xcassets`), in
+/// its groups too: the app's alternate icons, by name. Refuses the sets NSH
+/// writes itself, whichever of them this app has, and alternates of no
+/// `icon`.
+fn app_catalog_icons(catalog: &Path, icon: Option<&Path>) -> anyhow::Result<Vec<String>> {
+    let mut reserved = vec![
+        ("AppIcon.appiconset".to_owned(), "icon"),
+        (
+            format!("{LAUNCH_BACKGROUND}.colorset"),
+            "ios.launchScreen.background",
+        ),
+        (format!("{LAUNCH_IMAGE}.imageset"), "ios.launchScreen.image"),
+    ];
+    if let Some(name) = icon
+        .filter(|icon| is_composer_icon(icon))
+        .and_then(Path::file_stem)
+    {
+        reserved.push((format!("{}.appiconset", name.to_string_lossy()), "icon"));
+    }
+    let mut icons = Vec::new();
+    let mut dirs = vec![catalog.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+            let path = entry?.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if let Some((_, key)) = reserved
+                .iter()
+                .find(|(own, _)| own.to_lowercase() == name.to_lowercase())
+            {
+                bail!(
+                    "{} has the name of a set NSH writes: set nsh.json `{key}` instead, or rename it",
+                    path.display()
+                );
+            }
+            if let Some(name) = name.strip_suffix(".appiconset") {
+                icons.push(name.to_owned());
+            } else {
+                dirs.push(path);
+            }
+        }
+    }
+    icons.sort();
+    if icon.is_none()
+        && let Some(name) = icons.first()
+    {
+        bail!(
+            "{}: `{name}` is an alternate of the app's own icon: set nsh.json `icon` for iOS too",
+            catalog.display()
+        );
+    }
+    Ok(icons)
+}
+
+/// Compiles the app's icon, iOS launch screen and own iOS asset catalog
+/// (`app_catalog`, only read) together into `Assets.car` for its deployment
+/// target, returning the Info.plist keys `actool` produces.
 fn compile_assets(
     icon: Option<&Path>,
     launch_screen: Option<&crate::apple::LaunchScreen>,
+    app_catalog: Option<&Path>,
     app: &Path,
     sdk: &str,
     minimum: &str,
 ) -> anyhow::Result<plist::Dictionary> {
+    let alternates = match app_catalog {
+        Some(catalog) => app_catalog_icons(catalog, icon)?,
+        None => Vec::new(),
+    };
     let work = app.with_extension("xcassets-work");
     let catalog = work.join("Assets.xcassets");
     fs::create_dir_all(&catalog)?;
@@ -4897,11 +4980,21 @@ fn compile_assets(
     } else {
         command.args(["--target-device", "iphone", "--target-device", "ipad"]);
     }
-    let output = command
+    command
         .arg("--output-partial-info-plist")
         .arg(&partial)
         .args(["--output-format", "human-readable-text"])
-        .arg(&catalog)
+        .arg(&catalog);
+    if let Some(catalog) = app_catalog {
+        if !alternates.is_empty() {
+            command.arg("--include-all-app-icons");
+        }
+        // actool passes over a symlinked catalog without a word.
+        let catalog =
+            dunce::canonicalize(catalog).with_context(|| format!("read {}", catalog.display()))?;
+        command.arg("--warnings").arg(catalog);
+    }
+    let output = command
         .output()
         .context("run xcrun actool (is Xcode installed?)")?;
     if !output.status.success() || !partial.exists() {
@@ -4915,6 +5008,27 @@ fn compile_assets(
         .into_dictionary()
         .unwrap_or_default();
     fs::remove_dir_all(&work)?;
+    if let Some(catalog) = app_catalog {
+        // actool succeeds all the same: a set in a group with a namespace is
+        // an error it prints, one without its images a warning.
+        let printed = String::from_utf8_lossy(&output.stdout);
+        if printed.contains("/* com.apple.actool.document.errors */") {
+            bail!("actool did not compile {}: {printed}", catalog.display());
+        }
+        let compiled = keys
+            .get("CFBundleIcons")
+            .and_then(|icons| icons.as_dictionary()?.get("CFBundleAlternateIcons"))
+            .and_then(plist::Value::as_dictionary);
+        if let Some(name) = alternates
+            .iter()
+            .find(|name| !compiled.is_some_and(|icons| icons.contains_key(name)))
+        {
+            bail!(
+                "actool left the icon `{name}` out of {}: {printed}",
+                catalog.display()
+            );
+        }
+    }
     // A successful catalog build alone does not guarantee an icon.
     let icon_key = if sdk == "macosx" {
         "CFBundleIconName"
@@ -5069,7 +5183,7 @@ fn make_ipa(app: &Path, ipa: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// `nsh run --window-size` opens the window at its size, not at
     /// `nsh.json` `window.defaultSize`, which the host would otherwise
     /// resize the window to once the app loads (#3670).
@@ -8037,6 +8151,132 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Writes the icon set `name` into the asset catalog or group `dir`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn write_icon_set(dir: &Path, name: &str, color: [u8; 3]) {
+        let set = dir.join(format!("{name}.appiconset"));
+        fs::create_dir_all(&set).unwrap();
+        image::RgbImage::from_pixel(1024, 1024, image::Rgb(color))
+            .save(set.join("icon.png"))
+            .unwrap();
+        fs::write(
+            set.join("Contents.json"),
+            r#"{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn ios_asset_catalog_keeps_to_its_own_names() {
+        let dir = std::env::temp_dir().join(format!("nsh-catalog-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let catalog = dir.join("ios/Assets.xcassets");
+        fs::create_dir_all(catalog.join("Icons/Sunset.appiconset")).unwrap();
+        fs::create_dir_all(catalog.join("Berry.appiconset")).unwrap();
+        fs::create_dir_all(catalog.join("Brand.colorset")).unwrap();
+        fs::write(dir.join("App.tsx"), "").unwrap();
+        for json in [None, Some("{}")] {
+            if let Some(json) = json {
+                fs::write(dir.join("nsh.json"), json).unwrap();
+            }
+            let config = read_config(&dir.join("App.tsx")).unwrap();
+            assert_eq!(config.ios.asset_catalog.as_deref(), Some(&*catalog));
+        }
+
+        let png = Some(Path::new("icon.png"));
+        assert_eq!(
+            app_catalog_icons(&catalog, png).unwrap(),
+            ["Berry", "Sunset"]
+        );
+        let err = app_catalog_icons(&catalog, None).unwrap_err().to_string();
+        assert!(err.contains("`Berry`") && err.contains("`icon`"), "{err}");
+        let composer = Some(Path::new("art/berry.icon"));
+        let err = app_catalog_icons(&catalog, composer)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Berry.appiconset"), "{err}");
+        for (set, key) in [
+            ("appicon.appiconset", "`icon`"),
+            ("LaunchBackground.colorset", "`ios.launchScreen.background`"),
+            ("launchimage.imageset", "`ios.launchScreen.image`"),
+        ] {
+            let path = catalog.join("Icons").join(set);
+            fs::create_dir(&path).unwrap();
+            let err = app_catalog_icons(&catalog, png).unwrap_err().to_string();
+            assert!(err.contains(set) && err.contains(key), "{err}");
+            fs::remove_dir(&path).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Xcode"]
+    fn packages_the_apps_ios_asset_catalog() {
+        let dir = std::env::temp_dir().join(format!("nsh-catalog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("Notes.app");
+        fs::create_dir_all(&app).unwrap();
+        let real = dir.join("shared.xcassets");
+        write_icon_set(&real, "Sunset", [240, 110, 20]);
+        write_icon_set(&real.join("Group"), "paper-dark", [30, 30, 30]);
+        let icon = real.join("Sunset.appiconset/icon.png");
+        // As a checkout may share one.
+        let catalog = dir.join("Assets.xcassets");
+        std::os::unix::fs::symlink(&real, &catalog).unwrap();
+        let compile = |icon: Option<&Path>| {
+            compile_assets(
+                icon,
+                None,
+                Some(&catalog),
+                &app,
+                "iphonesimulator",
+                IOS_MINIMUM,
+            )
+        };
+        let keys = compile(Some(&icon)).unwrap();
+        for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+            let icons = keys[key].as_dictionary().unwrap();
+            let primary = icons["CFBundlePrimaryIcon"].as_dictionary().unwrap();
+            assert_eq!(primary["CFBundleIconName"].as_string(), Some("AppIcon"));
+            let alternates = icons["CFBundleAlternateIcons"].as_dictionary().unwrap();
+            let mut names: Vec<_> = alternates.keys().collect();
+            names.sort();
+            assert_eq!(names, ["Sunset", "paper-dark"]);
+        }
+
+        // actool succeeds for both, without a usable icon.
+        let png = real.join("Group/paper-dark.appiconset/icon.png");
+        fs::remove_file(&png).unwrap();
+        let err = compile(Some(&icon)).unwrap_err().to_string();
+        assert!(
+            err.contains("`paper-dark`") && err.contains("icon.png"),
+            "{err}"
+        );
+        fs::copy(&icon, &png).unwrap();
+        fs::write(
+            real.join("Group/Contents.json"),
+            r#"{"info":{"author":"xcode","version":1},"properties":{"provides-namespace":true}}"#,
+        )
+        .unwrap();
+        let err = compile(Some(&icon)).unwrap_err().to_string();
+        assert!(err.contains("Group/paper-dark"), "{err}");
+
+        // Colors alone need no `icon`.
+        fs::remove_dir_all(&real).unwrap();
+        let color = real.join("Brand.colorset");
+        fs::create_dir_all(&color).unwrap();
+        fs::write(
+            color.join("Contents.json"),
+            r#"{"colors":[{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"1","green":"0","blue":"0","alpha":"1"}}}],"info":{"author":"xcode","version":1}}"#,
+        )
+        .unwrap();
+        fs::remove_file(app.join("Assets.car")).unwrap();
+        assert!(compile(None).unwrap().is_empty());
+        assert!(app.join("Assets.car").is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "requires Xcode 26 or later"]
@@ -8051,7 +8291,7 @@ mod tests {
         .unwrap();
         let mac = dir.join("Resources");
         fs::create_dir_all(&mac).unwrap();
-        let keys = compile_assets(Some(&icon), None, &mac, "macosx", MACOS_MINIMUM).unwrap();
+        let keys = compile_assets(Some(&icon), None, None, &mac, "macosx", MACOS_MINIMUM).unwrap();
         assert!(icon.join("icon.json").is_file());
         assert_eq!(keys["CFBundleIconName"].as_string(), Some("Notes"));
         assert_eq!(keys["CFBundleIconFile"].as_string(), Some("Notes"));
@@ -8083,6 +8323,7 @@ mod tests {
         let keys = compile_assets(
             Some(&lowercase),
             Some(launch),
+            None,
             &ios,
             "iphonesimulator",
             IOS_MINIMUM,
