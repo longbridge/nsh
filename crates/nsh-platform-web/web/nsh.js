@@ -10180,7 +10180,10 @@ class Player {
    * it pops unless `popOnBack` is false. */
   goBack(screen) {
     if (screen._events?.has("onBackRequest")) this.event(screen._id, "onBackRequest");
-    if (screen._screen?.preventBack) return;
+    if (screen._screen?.preventBack) {
+      this.backRefused = true;
+      return;
+    }
     const stack = screen.parentNode;
     const screens = stack ? [...stack.children].filter((s) => s._kind === "screen") : [];
     const below = screens[screens.indexOf(screen) - 1];
@@ -11236,6 +11239,7 @@ class Player {
       // does not let go back gets its entry again.
       this.historyDepth = at;
       let popped = 0;
+      let refused = false;
       // The core answers a back press in the call that reports it: a
       // `Command::Back` with nothing to go back (`defaultBack`) comes while
       // it is asked.
@@ -11244,7 +11248,16 @@ class Player {
       if (e.hasUAVisualTransition) this.browserMoved();
       this.backAsked = true;
       try {
-        while (at + popped < have && this.browserBack()) popped++;
+        while (at + popped < have) {
+          this.backRefused = false;
+          const depth = this.backDepth();
+          if (!this.browserBack()) break;
+          // Only asked (`popOnBack` false, a dialog that does not close by
+          // itself), and the app did not go back as it answered.
+          refused = this.backRefused && this.backDepth() >= depth;
+          if (refused) break;
+          popped++;
+        }
       } finally {
         this.backAsked = false;
       }
@@ -11263,7 +11276,10 @@ class Player {
       // app's `onChange` sets the address of a page it went back to part of
       // the way).
       if (kept && !popped) this.pageUrl ??= this.shownUrl;
-      this.syncHistorySoon();
+      // Now, not a task later: the app may go back itself before that (a
+      // pop from a timer), and the address would go on the entry under it.
+      if (refused) this.syncHistory();
+      else this.syncHistorySoon();
       if (kept) return;
     }
     // The app went back: the address is the entry's (`UrlScheme.url()`),
@@ -11788,6 +11804,8 @@ class Player {
       el._closed = true;
       this.event(el._id, "onDismiss");
       this.dismiss(el, true);
+    } else {
+      this.backRefused = true;
     }
   }
 

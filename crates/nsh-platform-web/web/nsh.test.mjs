@@ -7952,6 +7952,73 @@ test("a back that pops a page the app gives an address to is the stack's alone, 
   assert.deepEqual(calls.splice(0), [["event", "onUrlScheme", { url: "https://a.test/inbox?tab=b", page: true, change: "back" }]]);
 });
 
+test("a back a page refuses gives its entry back at once, with its address, and moves nothing", (t) => {
+  const { player, calls, app, user, entries, at } = historyPlayer(t);
+  app.depth = 1;
+  player.setPageUrl("https://a.test/inbox?message=a");
+  // A page of `popOnBack={false}`, with one it covers.
+  let answer = () => {};
+  const asked = [];
+  const screen = { _id: 7, _screen: { preventBack: true }, _events: new Set(["onBackRequest"]) };
+  player.event = (id, name, payload) => {
+    if (name !== "onBackRequest") return calls.push(["event", name, payload]);
+    asked.push(id);
+    answer();
+  };
+  player.back = () => (player.goBack(screen), true);
+  const top = () => [at(), entries()[at()].url, entries()[at()].state.nsh];
+  calls.length = 0;
+  // Whatever the app's turn schedules comes after the entry.
+  const soon = player.syncHistorySoon;
+  player.syncHistorySoon = () => {};
+  user(-1);
+  assert.deepEqual(asked.splice(0), [7]);
+  assert.deepEqual(top(), [1, "https://a.test/inbox?message=a", 1]);
+  t.mock.timers.tick(2000);
+  assert.equal(calls.filter(([kind]) => kind === "event").length, 0, "the app's address did not move");
+  player.syncHistorySoon = soon;
+  // The user agrees later: the app's own pop goes back over it.
+  app.depth = 0;
+  player.syncHistory();
+  assert.deepEqual(top(), [0, "https://a.test/inbox", 0]);
+  t.mock.timers.tick(2000);
+  assert.ok(calls.every(([, , payload]) => !payload?.change));
+
+  // An address the app sets as it refuses is the entry's.
+  app.depth = 1;
+  player.setPageUrl("https://a.test/inbox?message=a");
+  answer = () => player.setPageUrl("https://a.test/inbox?message=a&asked");
+  user(-1);
+  assert.deepEqual(top(), [1, "https://a.test/inbox?message=a&asked", 1]);
+  // Back over two pages asks the top one once.
+  app.depth = 2;
+  player.syncHistory();
+  asked.length = 0;
+  answer = () => {};
+  user(-2);
+  assert.deepEqual(asked.splice(0), [7]);
+  assert.equal(top()[2], 2);
+  // An app that pops the page as it is asked went back.
+  calls.length = 0;
+  answer = () => app.depth--;
+  user(-1);
+  assert.equal(top()[2], 1);
+  assert.ok(!calls.some(([kind]) => kind === "push"));
+});
+
+test("a back a dialog only hears gives its entry back with its address", (t) => {
+  const { player, calls, app, user, entries, at } = historyPlayer(t);
+  app.depth = 1;
+  player.setPageUrl("https://a.test/inbox?dialog");
+  const modal = { _id: 9, _modal: { closeOnEscape: false } };
+  player.back = () => (player.requestClose(modal), true);
+  calls.length = 0;
+  user(-1);
+  assert.equal(entries()[at()].url, "https://a.test/inbox?dialog");
+  t.mock.timers.tick(2000);
+  assert.deepEqual(calls.filter(([kind]) => kind === "event"), [["event", "onRequestClose", { reason: "cancel" }]]);
+});
+
 test("a forward to a page the stack no longer has is still a link (open), not a change", (t) => {
   const { player, calls, app, user } = historyPlayer(t);
   app.depth = 1;
