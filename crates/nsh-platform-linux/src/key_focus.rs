@@ -3333,16 +3333,16 @@ mod tests {
             }
         }
 
-        /// A window whose field, an area when `multiline`, has the focus, and
-        /// its editor: `keys` are bound in every focus, their bindings
-        /// numbered from 1.
+        /// A window whose field, set up by `edit`, has the focus, and its
+        /// editor: `keys` are bound in every focus, their bindings numbered
+        /// from 1.
         fn bound_field(
             surface: &Rc<Surface>,
-            multiline: bool,
+            edit: impl FnOnce(&mut nsh_core::InputConfig),
             keys: &[&str],
         ) -> (gtk::Window, gtk::Widget) {
             let mut config = Box::<nsh_core::InputConfig>::default();
-            config.multiline = multiline;
+            edit(&mut config);
             apply(
                 surface,
                 &[
@@ -3386,6 +3386,15 @@ mod tests {
             assert!(wait_until(|| window.is_active()));
             assert!(wait_until(|| GtkWindowExt::focus(window)
                 .is_some_and(|f| f == *editor || f.is_ancestor(editor))));
+        }
+
+        /// Has `editor` type through GTK's own input method, whichever one the
+        /// desktop runs.
+        fn type_plainly(editor: &gtk::Widget) {
+            crate::text_input::im_context(editor)
+                .and_downcast::<gtk::IMMulticontext>()
+                .expect("GTK's choice of an input method")
+                .set_context_id(Some("gtk-im-context-simple"));
         }
 
         /// Has `editor` type through `im`.
@@ -3449,7 +3458,7 @@ mod tests {
                 let surface = surface();
                 // A binding of Backspace for every focus, as a `RichEditor`'s
                 // own keys are.
-                let (window, editor) = bound_field(&surface, false, &["backspace"]);
+                let (window, editor) = bound_field(&surface, |_| {}, &["backspace"]);
                 let im: hidden_preedit::Im = glib::Object::new();
                 set_im_context(&editor, &im);
                 crate::xtest::Xtest::with(|x| {
@@ -3482,12 +3491,12 @@ mod tests {
                 }
                 for multiline in [false, true] {
                     let surface = surface();
-                    let (window, editor) = bound_field(&surface, multiline, &["k", "shift+k", "e"]);
-                    // Whatever input method the desktop runs.
-                    crate::text_input::im_context(&editor)
-                        .and_downcast::<gtk::IMMulticontext>()
-                        .expect("GTK's choice of an input method")
-                        .set_context_id(Some("gtk-im-context-simple"));
+                    let (window, editor) = bound_field(
+                        &surface,
+                        |config| config.multiline = multiline,
+                        &["k", "shift+k", "e"],
+                    );
+                    type_plainly(&editor);
                     crate::xtest::Xtest::with(|x| {
                         type_in(x, &window, &editor);
                         let shift = crate::xtest::SHIFT_L;
@@ -3517,6 +3526,42 @@ mod tests {
             });
         }
 
+        /// What is typed in a masked field is a password's: a letter the app
+        /// binds is typed there, and the app does not hear of it.
+        #[test]
+        fn a_bound_letter_is_typed_in_a_masked_field() {
+            run(|| {
+                if !x11() {
+                    return;
+                }
+                let surface = surface();
+                let (window, editor) = bound_field(
+                    &surface,
+                    |config| config.secure = true,
+                    &["k", "shift+k", "f5"],
+                );
+                type_plainly(&editor);
+                crate::xtest::Xtest::with(|x| {
+                    type_in(x, &window, &editor);
+                    let shift = crate::xtest::SHIFT_L;
+                    assert_eq!(runs(&surface, x, &[], 'a'), None);
+                    assert_eq!(runs(&surface, x, &[], 'k'), None);
+                    assert_eq!(runs(&surface, x, &[shift], 'k'), None);
+                    frames();
+                    assert_eq!(text(&editor), "akK");
+                    // A key that types nothing keeps its binding.
+                    let f5 = crate::xtest::key_keysym(nsh_core::keymap::Key::F(5));
+                    assert!(x.key(f5, true));
+                    assert!(wait_until(
+                        || crate::keymap::held_binding(&surface) == Some(3)
+                    ));
+                    assert!(x.key(f5, false));
+                })
+                .expect("real XTest is required");
+                window.destroy();
+            });
+        }
+
         /// A bound letter stays with an input method that composes from it
         /// in a window of its own (#7330), and what it commits then is typed.
         #[test]
@@ -3526,7 +3571,7 @@ mod tests {
                     return;
                 }
                 let surface = surface();
-                let (window, editor) = bound_field(&surface, false, &["n", "i"]);
+                let (window, editor) = bound_field(&surface, |_| {}, &["n", "i"]);
                 let field = crate::text_input::im_context(&editor).expect("an input method");
                 let im: hidden_preedit::Im = glib::Object::new();
                 im.compose("ni", "\u{4f60}");

@@ -2406,9 +2406,10 @@ pub(crate) fn commit_composition(view: &NshView) {
 /// widget in it) takes the key `event`, offered before the app's bindings,
 /// which run in the capture phase and would otherwise take it from the
 /// field ([`crate::key_focus::press`]). A key it only types as the
-/// character the key names is not taken ([`takes_typing_key`]). False for a
-/// widget of no input, or a read-only one (whose editor has no input
-/// method).
+/// character the key names is not taken ([`takes_typing_key`]), save in a
+/// masked field: a password's characters are typed, whichever binding claims
+/// them, as on macOS and Windows. False for a widget of no input, or a
+/// read-only one (whose editor has no input method).
 pub(crate) fn input_method_takes(focus: &gtk::Widget, event: &gtk::gdk::Event) -> bool {
     let Some(view) = focus
         .ancestor(NshView::static_type())
@@ -2427,14 +2428,16 @@ pub(crate) fn input_method_takes(focus: &gtk::Widget, event: &gtk::gdk::Event) -
     let Some(im) = im_context(&editor) else {
         return false;
     };
+    let secure = input.config.borrow().secure;
     let composing = || input.composition.borrow().is_some();
     let typed = event
         .downcast_ref::<gtk::gdk::KeyEvent>()
         .and_then(|key| key.keyval().to_unicode())
         .filter(|c| !c.is_control());
     match typed {
-        Some(typed) if !composing() => takes_typing_key(&im, event, typed, composing),
-        // A key that types nothing, or one of a composition the field shows.
+        Some(typed) if !secure && !composing() => takes_typing_key(&im, event, typed, composing),
+        // A key that types nothing, a password's, or one of a composition the
+        // field shows.
         _ => im.filter_keypress(event),
     }
 }
