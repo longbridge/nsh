@@ -9,12 +9,13 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     core_text::{
-        TruncationGrowthCache, background_key, clamped_last_line, cuts_before_paragraph,
-        decoration_key, ellipsis_key, ellipsis_reaching_past, ellipsis_token, fixed_line_tops,
-        is_near_natural_line_height, line_ends_paragraph, line_metrics, measure_last_line_deficit,
-        paragraph_is_rtl, placed_line_ascent, reaches_past, segment_content_end, slant_fallbacks,
-        starts_rtl, strikethrough_key, styled_face, trimmed_line_width, truncated_line_growth,
-        truncated_line_x, underline_key,
+        DeviceScale, TruncationGrowthCache, background_key, clamped_last_line,
+        cuts_before_paragraph, decoration_key, ellipsis_key, ellipsis_reaching_past,
+        ellipsis_token, fixed_line_tops, is_near_natural_line_height, line_ends_paragraph,
+        line_metrics, measure_last_line_deficit, paragraph_is_rtl, placed_line_ascent,
+        reaches_past, segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key,
+        strut_baseline, styled_face, trimmed_line_width, truncated_line_growth, truncated_line_x,
+        underline_key,
     },
     generations::Generations,
 };
@@ -348,8 +349,12 @@ pub struct Prepared {
     /// breaks a line with ([`Prepared::breaking_width`]).
     compresses_punctuation: bool,
     /// How far the root strut's baseline is below its line's top with a
-    /// fixed `lineHeight` (`None`: no fixed line height).
+    /// fixed `lineHeight` (`None`: no fixed line height), in the whole points
+    /// CoreText places lines by.
     strut_up: Option<CGFloat>,
+    /// How far below that a browser has it on this screen
+    /// ([`strut_baseline`]): all lines move by it, down or (negative) up.
+    strut_shift: CGFloat,
     /// The root strut font's size.
     strut_size: CGFloat,
     /// Attachments: placeholder offset (UTF-16) and how far its top is
@@ -408,9 +413,9 @@ impl Measured {
 pub(crate) struct LaidLine {
     pub(crate) line: CFRetained<CTLine>,
     pub(crate) origin: CGPoint,
-    /// Effective ascent above the baseline when the line was moved down to
-    /// the root strut or left unexpanded on CoreText's natural-line-height
-    /// fast path (`None`: CoreText's own metrics).
+    /// Effective ascent above the baseline when the line was moved to the
+    /// root strut or its device pixel, or left unexpanded on CoreText's
+    /// natural-line-height fast path (`None`: CoreText's own metrics).
     strut_ascent: Option<CGFloat>,
     /// Its characters in the text (before any ellipsis).
     pub(crate) range: CFRange,
@@ -766,6 +771,8 @@ unsafe impl Sync for CoreTextLayout {}
 #[derive(Default)]
 pub struct CoreTextEngine {
     fonts: FontCache,
+    /// The screen the texts are laid out for.
+    scale: DeviceScale,
 }
 
 const WHOLE: CFRange = CFRange {
@@ -774,6 +781,14 @@ const WHOLE: CFRange = CFRange {
 };
 
 impl CoreTextEngine {
+    /// An engine laying texts out for the screen `scale` follows.
+    pub(crate) fn on_screen(scale: DeviceScale) -> Self {
+        Self {
+            scale,
+            ..Self::default()
+        }
+    }
+
     /// Where attachment `a` of `text` sits: how far its top is above the
     /// baseline, and its run delegate's ascent and descent
     /// (`TextAttachment::ascent` and `extent` in its placeholder's font).
@@ -1586,7 +1601,17 @@ fn prepare_options(
     // SAFETY: a valid attributed string.
     let framesetter = unsafe { CTFramesetter::with_attributed_string(attributed) };
     let strut_style = text.paragraph_strut_or_first();
-    let (strut_up, may_undermeasure_last_line) = if lh > 0.0 {
+    let attachments: Vec<_> = text
+        .attachments
+        .iter()
+        .map(|a| {
+            (
+                a.index as CFIndex,
+                engine.attachment_metrics(text, a, alignments).0,
+            )
+        })
+        .collect();
+    let (strut_up, strut_shift, may_undermeasure_last_line) = if lh > 0.0 {
         let strut_font = engine.fonts.get(&strut_style);
         // SAFETY: a valid font.
         let (ascent, descent, leading) = unsafe {
@@ -1600,15 +1625,27 @@ fn prepare_options(
         // points; quantize the strut the same way so a line of only
         // smaller spans lands exactly on a root-font line's baseline.
         let up = (ascent + (lh - (ascent + descent + leading)) / 2.0).round();
+        // An attachment or a raised run that needs the room the lines would
+        // move into keeps them all where CoreText puts them.
+        let moved = strut_baseline(ascent, descent, lh, engine.scale.get());
+        let fits = max_line_height <= lh + 1e-4
+            && text
+                .attachments
+                .iter()
+                .zip(&attachments)
+                .all(|(a, &(_, top))| {
+                    top <= moved + 0.01 && a.height.0 as CGFloat - top <= lh - moved + 0.01
+                });
+        let shift = if fits { moved - up } else { 0.0 };
         let near = !text.text.is_empty()
             && (is_near_natural_line_height(&strut_font, lh)
                 || text
                     .spans
                     .iter()
                     .any(|span| is_near_natural_line_height(&engine.fonts.get(&span.style), lh)));
-        (Some(up), near)
+        (Some(up), shift, near)
     } else {
-        (None, false)
+        (None, 0.0, false)
     };
     Prepared {
         framesetter,
@@ -1627,16 +1664,8 @@ fn prepare_options(
         compresses_punctuation: text.text.chars().any(is_cjk_punctuation),
         strut_size: strut_style.font_size.0 as CGFloat,
         strut_up,
-        attachments: text
-            .attachments
-            .iter()
-            .map(|a| {
-                (
-                    a.index as CFIndex,
-                    engine.attachment_metrics(text, a, alignments).0,
-                )
-            })
-            .collect(),
+        strut_shift,
+        attachments,
         breaks: hard_breaks(&text.text),
         indent: indent.map_or(0.0, |indent| indent.0 as CGFloat),
         flush_left: matches!(text.align, TextAlign::Auto | TextAlign::Left)
@@ -1963,6 +1992,14 @@ impl TextEngine for CoreTextEngine {
                     // record the placed ascent so that the boxes of `lines()`
                     // still have the full height.
                     line.strut_ascent = Some(placed_ascent);
+                }
+                // Every line then moves from CoreText's whole point to the
+                // device pixel, by as much, so that they stay level with each
+                // other. Its box stays where it is.
+                if prepared.strut_shift != 0.0 {
+                    line.origin.y -= prepared.strut_shift;
+                    let up = line.strut_ascent.unwrap_or(now.0);
+                    line.strut_ascent = Some(up + prepared.strut_shift);
                 }
             };
             if prepared.max_line_height <= prepared.line_height + 1e-4 {
@@ -2646,6 +2683,125 @@ mod first_baseline {
         );
         let (large, _) = baseline(24.0);
         assert!(large > small * 1.5, "{small} {large}");
+    }
+
+    /// A fixed line height puts its text on the device pixel a browser does,
+    /// not on the whole point CoreText does: 12/16 stands 12.5 down on a 2x
+    /// screen, where 13 left small labels low beside an icon. Every line
+    /// does, whatever it holds, and the lines' boxes stay where they were.
+    #[test]
+    fn a_fixed_line_height_stands_on_the_browsers_device_pixel() {
+        // The baselines Chromium 159 gives the system font at 1x, 2x and 3x.
+        let third = 1.0 / 3.0;
+        for (size, line_height, browser) in [
+            (11.0, 15.0, [12.0, 11.5, 11.0 + 2.0 * third]),
+            (12.0, 16.0, [12.0, 12.5, 12.0 + third]),
+            (12.0, 18.0, [13.0, 13.5, 13.0 + third]),
+            (13.0, 20.0, [15.0, 15.0, 15.0]),
+            (13.0, 21.0, [15.0, 15.5, 15.0 + third]),
+            (14.0, 20.0, [15.0, 15.0, 15.0 + third]),
+            (18.0, 28.0, [20.0, 20.5, 20.0 + 2.0 * third]),
+            (20.0, 28.0, [21.0, 21.5, 21.0 + third]),
+        ] {
+            let root = ResolvedTextStyle {
+                font_size: Points(size),
+                line_height: Points(line_height),
+                ..Default::default()
+            };
+            let small = ResolvedTextStyle {
+                font_size: Points(size - 2.0),
+                ..root
+            };
+            for (scale, browser) in [1.0, 2.0, 3.0].into_iter().zip(browser) {
+                let engine = CoreTextEngine::on_screen(DeviceScale::new(scale));
+                for (content, style, max_lines) in [
+                    ("Hxg", root, 0),
+                    ("\u{4e2d}\u{6587}", root, 0),
+                    ("code", small, 0),
+                    ("two lines of text, wrapped", root, 0),
+                    ("cut with an ellipsis at the end", root, 1),
+                    (
+                        "cut on its second line, \u{4e2d}\u{6587}\u{5b57} too long",
+                        root,
+                        2,
+                    ),
+                ] {
+                    let mut text = AttributedText {
+                        paragraph_strut: Some(root),
+                        max_lines,
+                        ..Default::default()
+                    };
+                    text.push(content, style);
+                    let prepared = engine.prepare(&text);
+                    let width = Points(size * 7.0);
+                    let layout = engine.layout(&prepared, engine.measure(&prepared, Some(width)));
+                    let what = format!("{content:?} {size}/{line_height} at {scale}x");
+                    let first = engine.first_baseline(&prepared, width).expect("a line").0;
+                    assert!(
+                        (first - browser).abs() < 0.01,
+                        "{what}: {first}, not {browser}"
+                    );
+                    for (i, line) in engine.lines(&layout).iter().enumerate() {
+                        let top = i as f32 * line_height;
+                        assert!(
+                            (line.y.0 - top).abs() < 0.01
+                                && (line.height.0 - line_height).abs() < 0.01
+                                && (line.ascender.0 - browser).abs() < 0.01,
+                            "{what}: line {i} is {line:?}"
+                        );
+                        // As tall as the line, where it was: the caret and
+                        // the selection behind it.
+                        let caret = engine
+                            .caret_rect(
+                                &layout,
+                                TextPosition::new(line.start, Affinity::Downstream),
+                            )
+                            .expect("a caret");
+                        let mut selected = Vec::new();
+                        engine.range_rects(&layout, line.start..line.start + 1, &mut selected);
+                        for bounds in [caret, selected[0]] {
+                            assert!(
+                                (bounds.origin.y.0 - top).abs() < 0.01
+                                    && (bounds.size.height.0 - line_height).abs() < 0.01,
+                                "{what}: line {i} has {bounds:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// An attachment moves with the text it stands on, and one as tall as
+    /// the line above its baseline keeps the text on CoreText's whole point:
+    /// it would stick out of the box half a point.
+    #[test]
+    fn an_attachment_keeps_its_place_on_the_moved_line() {
+        let engine = CoreTextEngine::on_screen(DeviceScale::new(2.0));
+        let style = ResolvedTextStyle {
+            font_size: Points(12.0),
+            line_height: Points(16.0),
+            ..Default::default()
+        };
+        for (height, baseline) in [(10.0, 12.5), (12.5, 12.5), (13.0, 13.0)] {
+            let mut text = AttributedText::default();
+            text.push("Ask ", style);
+            let mut alignments = nsh_core::AttachmentAlignments::default();
+            alignments.push(
+                &mut text,
+                Size::new(Points(10.0), Points(height)),
+                nsh_core::VerticalAlign::Baseline,
+                style,
+            );
+            let prepared = engine.prepare_aligned(&text, &alignments);
+            let size = engine.measure(&prepared, None);
+            let layout = engine.layout(&prepared, size);
+            let line = &engine.lines(&layout)[0];
+            assert_eq!((size.height.0, line.y.0, line.height.0), (16.0, 0.0, 16.0));
+            assert_eq!(line.ascender.0, baseline, "{height} pt");
+            let top = engine.attachments(&layout)[0].expect("shown").y.0;
+            assert_eq!(top, baseline - height, "{height} pt");
+        }
     }
 }
 

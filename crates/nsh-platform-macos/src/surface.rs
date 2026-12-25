@@ -56,6 +56,7 @@ use nsh_engine::{
     Chunk, Engine, EngineConfig, EngineControl, Environment, MainThreadTask, MountSink,
     perf::PerfMonitor,
 };
+use nsh_platform_apple::core_text::DeviceScale;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
@@ -467,6 +468,10 @@ pub(crate) struct Surface {
     /// pixel ratio until it has one), for the sink, on the engine thread,
     /// which paints the texts of a batch at it ([`crate::text::prerender`]).
     raster_scale: Arc<AtomicU64>,
+    /// The environment's pixel ratio, for the text engine, which puts
+    /// baselines on its device pixels. Set before the core hears of a new
+    /// one: the core then prepares every text again.
+    text_scale: DeviceScale,
     /// Live scroll offsets shared with [`Sink`] for off-screen text culling.
     raster_scrolls: Arc<Mutex<FxHashMap<NodeId, (f32, f32)>>>,
     /// Shows or hides the view's performance monitor
@@ -642,6 +647,7 @@ impl Surface {
             perf: RefCell::new(None),
             perf_on: Arc::new(AtomicBool::new(false)),
             raster_scale: Arc::new(AtomicU64::new(f64::from(environment.pixel_ratio).to_bits())),
+            text_scale: DeviceScale::default(),
             raster_scrolls: Arc::new(Mutex::new(FxHashMap::default())),
             perf_toggle: RefCell::new(None),
             perf_mode: RefCell::new(None),
@@ -737,6 +743,7 @@ impl Surface {
         let env = self.environment.get();
         config.viewport = Size::new(env.window.width, env.window.height);
         config.environment = env;
+        self.text_scale.set(f64::from(env.pixel_ratio));
         // A test session's app: the test's storage, network and trace.
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.borrow() {
@@ -801,7 +808,8 @@ impl Surface {
                 crate::app::engine_thread_lost();
             });
         }
-        match Engine::start_with(config, CoreTextEngine::default, sink, setup) {
+        let scale = self.text_scale.clone();
+        match Engine::start_with(config, || CoreTextEngine::on_screen(scale), sink, setup) {
             Ok(engine) => {
                 // The app's downloaded images go through its disk cache.
                 crate::image::set_disk_cache(self, engine.image_cache());
@@ -913,6 +921,7 @@ impl Surface {
         // The embedding app's settings over the system's.
         self.host_environment.get().apply(&mut environment);
         self.set_raster_scale(f64::from(environment.pixel_ratio));
+        self.text_scale.set(f64::from(environment.pixel_ratio));
         if self.environment.replace(environment) != environment {
             self.control(|c| c.set_environment(environment));
             crate::system::environment_applied(self);
@@ -950,6 +959,7 @@ impl Surface {
         }
         if env.pixel_ratio != scale {
             self.set_raster_scale(f64::from(scale));
+            self.text_scale.set(f64::from(scale));
         }
         env.window = size;
         env.pixel_ratio = scale;
