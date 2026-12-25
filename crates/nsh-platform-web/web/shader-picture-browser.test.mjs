@@ -1202,3 +1202,25 @@ test("a transition's pictures stay on the GPU", { skip: !chromium }, async () =>
   `);
   assert.deepEqual(got, ['gpu,gpu', 'false,false']);
 });
+
+test('a tinted image under a shader effect keeps its shape and clear corners', { skip: !chromium }, async () => {
+  const got = await inPage(STILL + `
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+      + '<circle cx="40" cy="40" r="24" fill="#ffffff"/></svg>';
+    const src = 'data:image/svg+xml,' + encodeURIComponent(svg);
+    const host = add(root, [0, 0, 80, 80]);
+    const view = add(host, [0, 0, 80, 80]);
+    const img = document.createElement('img');
+    img.src = src;
+    view.append(img);
+    await img.decode();
+    Object.assign(view, {
+      _kind: 'image', _img: img, _src: src, _tint: '#3355ff', _fit: 'contain', _position: '', _loaded: true,
+    });
+    player.applyTint(view);
+    show(host, 1, 0);
+    await frames(4);
+    return { corner: out(host, 6, 6), center: out(host, 40, 40) };
+  `);
+  assert.deepEqual(got, { corner: NONE, center: '51,85,255,255' });
+});
