@@ -928,6 +928,7 @@ impl<M: TextEngine> Core<M> {
             return false;
         }
         let (block_id, created, block_layout) = (block.id, block.created, block.layout);
+        let hidden = created && self.displays_none(key);
         let width = block_layout.and_then(|l| self.text_cx(l).attachment_width);
         let old = self.nodes[key as usize]
             .rare
@@ -954,11 +955,7 @@ impl<M: TextEngine> Core<M> {
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
-                let children = std::mem::take(&mut self.nodes[a as usize].children);
-                for &child in &children {
-                    self.emit_frames(child);
-                }
-                self.nodes[a as usize].children = children;
+                self.emit_attachment_frames(a, hidden);
             }
         }
         // Views that left the block and were not moved natively elsewhere.
@@ -1026,11 +1023,7 @@ impl<M: TextEngine> Core<M> {
             }
             resized = true;
             if self.nodes[a as usize].created {
-                let children = std::mem::take(&mut self.nodes[a as usize].children);
-                for &child in &children {
-                    self.emit_frames(child);
-                }
-                self.nodes[a as usize].children = children;
+                self.emit_attachment_frames(a, false);
             }
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);
