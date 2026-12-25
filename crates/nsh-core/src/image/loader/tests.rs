@@ -2094,3 +2094,37 @@ fn passive_revalidate_retires_changed_file_without_decoding() {
     assert!(images.cached_keyed(&req).is_none());
     assert_eq!(decodes.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn bytes_in_memory_decode_at_another_size_without_a_download_slot() {
+    let dir = TempDir::new("l3-other-size");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("photo.png");
+    let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    write_file_at(&path, &png(400, 400), time);
+
+    let loader = own_loader();
+    let (images, decodes) = images(&Budget::new(64 << 20), loader);
+    let load = |side: f32| {
+        let (tx, rx) = mpsc::channel();
+        let request = Request {
+            location: Location::File(path.clone()),
+            ..request(&Context::default(), "file:///unused.png", side)
+        };
+        images
+            .load(request, Box::new(move |r| tx.send(r).unwrap()))
+            .detach();
+        rx
+    };
+    assert!(next(&load(20.0)).is_ok());
+
+    let gate = Gate::default();
+    let context = gate.context();
+    let _busy = occupy(loader, &gate, &context);
+    assert!(next(&load(100.0)).is_ok());
+    assert_eq!(decodes.lock().unwrap().len(), 2);
+
+    // The file went: the load still ends, with an error.
+    std::fs::remove_file(&path).unwrap();
+    assert!(next(&load(200.0)).is_err());
+}

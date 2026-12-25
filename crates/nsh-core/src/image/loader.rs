@@ -711,6 +711,19 @@ impl Loader {
                 handler.finish(key, Err(error));
                 return Ticket::done();
             }
+        } else if let Location::File(path) = &location
+            && let Some(stamped) = self.file_key(path)
+            && self.encoded_exact(&stamped).is_some()
+        {
+            // Its bytes are in memory: only its stamp is missing, which must
+            // not wait for a download slot. No stamp is expected, so the
+            // check always answers.
+            return self.check_file(
+                path.clone(),
+                context.clone(),
+                String::new(),
+                Some(Box::new(move |source, bytes| handler.finish(source, bytes))),
+            );
         }
         self.start_reads();
         let mut reads = lock(&self.reads);
@@ -1234,6 +1247,7 @@ impl Loader {
     /// a dedicated stat thread that never uses a download slot. When the file
     /// changed, retires `expected` and runs `on_changed` (if supplied) with
     /// the new stamped key and file bytes.
+    /// An empty `expected` always runs it, also with why the file did not open.
     pub(crate) fn check_file(
         &'static self,
         path: PathBuf,
@@ -1310,8 +1324,16 @@ impl Loader {
             });
             let (file, info) = match opened {
                 Ok(opened) => opened,
-                Err(_) => {
+                Err(e) => {
                     self.forget_file_stamp(&check.path);
+                    // A read waits for its answer; a shown picture stays.
+                    if check.expected.is_empty()
+                        && !check.cancelled.load(Ordering::Relaxed)
+                        && let Some(done) = check.on_changed
+                    {
+                        let error = format!("{}: {e}", check.path.display());
+                        done(Location::File(check.path).key(), Err(error));
+                    }
                     continue;
                 }
             };
