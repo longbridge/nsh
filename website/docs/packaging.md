@@ -300,6 +300,9 @@ ignores `screenOrientation` and lets the app fill the window in any orientation 
 The back gesture and key already reach the app as Android 13's back callbacks, and the app already draws edge to edge,
 as API 35 asked.
 
+An app that targets less than API 33 gets the back gesture as a press of the back key, without the predictive back
+animation.
+
 ### Minimum API level
 
 Android packages run on API 26 (Android 8) or later, the level NSH's runtime runs on. An app whose
