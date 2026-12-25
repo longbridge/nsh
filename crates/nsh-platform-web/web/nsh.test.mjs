@@ -8006,6 +8006,28 @@ test("a back a page refuses gives its entry back at once, with its address, and 
   assert.ok(!calls.some(([kind]) => kind === "push"));
 });
 
+test("a page that opens a dialog as it refuses a back keeps its address under the dialog's entry", (t) => {
+  const { player, calls, app, user, entries, at } = historyPlayer(t);
+  app.depth = 1;
+  player.setPageUrl("https://a.test/inbox?message=a");
+  const screen = { _id: 7, _screen: { preventBack: true }, _events: new Set() };
+  // "Discard your changes?", opened in `onBackPress`.
+  player.back = () => (player.goBack(screen), (app.depth = 2), true);
+  calls.length = 0;
+  user(-1);
+  assert.deepEqual(entries().map((e) => [e.url, e.state.nsh]), [
+    ["https://a.test/inbox", 0],
+    ["https://a.test/inbox?message=a", 1],
+    ["https://a.test/inbox?message=a", 2],
+  ]);
+  // The user keeps editing: the dialog goes.
+  app.depth = 1;
+  player.syncHistory();
+  assert.deepEqual([at(), location.href], [1, "https://a.test/inbox?message=a"]);
+  t.mock.timers.tick(2000);
+  assert.ok(calls.every(([, , payload]) => !payload?.change));
+});
+
 test("a back a dialog only hears gives its entry back with its address", (t) => {
   const { player, calls, app, user, entries, at } = historyPlayer(t);
   app.depth = 1;

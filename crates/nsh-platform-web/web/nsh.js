@@ -11275,7 +11275,12 @@ class Player {
       // The app kept its page: its entry keeps the address it showed (an
       // app's `onChange` sets the address of a page it went back to part of
       // the way).
-      if (kept && !popped) this.pageUrl ??= this.shownUrl;
+      // The page's own depth, as a dialog it opened as it was asked has its
+      // entry above (`writeEarlierUrls`).
+      if (kept && !popped && this.pageUrl == null) {
+        this.pageUrl = this.shownUrl;
+        this.pageUrlDepth = have;
+      }
       // Now, not a task later: the app may go back itself before that (a
       // pop from a timer), and the address would go on the entry under it.
       if (refused) this.syncHistory();
