@@ -68,6 +68,7 @@ use nsh_core::{
     Bounds, Color, EventKind, EventPayload, FontSmoothing, InputConfig, Matrix, PayloadValue,
     Points, SubmitBehavior, TextAlign, ViewKind,
     geometry::{Point, Size, px},
+    platform::Os,
     tailwind::state,
     text_edit::{char_len, clip_chars},
 };
@@ -2888,9 +2889,12 @@ fn text_area_pasting(area: &TextArea, pasteboard: &NSPasteboard) -> bool {
 
 define_text_view!(
     /// The field editor of a single-line input ([`FieldCell`]): AppKit's
-    /// shared one, but for pastes, which an input reports (`onPaste`).
+    /// shared one, but for pastes, which an input reports (`onPaste`). Its
+    /// ivars remember AppKit's own continuous spell-checking state as first
+    /// seen.
     #[unsafe(super(NSTextView, NSText, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
+    #[ivars = Cell<Option<bool>>]
     #[name = "NshFieldEditor"]
     struct FieldEditor;
     surface = editor_surface;
@@ -3144,11 +3148,17 @@ macro_rules! define_field_cell {
                     // SAFETY: NSCell's own setup of the editor it returns.
                     let text: Retained<NSText> =
                         unsafe { msg_send![super(self), setUpFieldEditorAttributes: text] };
-                    if let Some(view) = text.downcast_ref::<NSTextView>()
+                    if let Some(view) = text.downcast_ref::<NSTextView>() {
+                        if let Some(cx) = cell_ctx(self)
+                            && let Some(input) = cx.input.upgrade()
+                        {
+                            let config = input.config.borrow();
+                            apply_field_spelling(view, &config);
+                        }
                         // SAFETY: AppKit's getter on the main thread.
-                        && let Some(layout) = unsafe { view.layoutManager() }
-                    {
-                        layout.setUsesFontLeading(false);
+                        if let Some(layout) = unsafe { view.layoutManager() } {
+                            layout.setUsesFontLeading(false);
+                        }
                     }
                     text
                 }
@@ -3344,6 +3354,101 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpellingSwitches {
+    spelling: bool,
+    correction: bool,
+    quotes: bool,
+    dashes: bool,
+    replacement: bool,
+}
+
+impl SpellingSwitches {
+    fn from_config(config: &InputConfig) -> Self {
+        spelling_switches(config, AutomaticCorrections::read)
+    }
+
+    fn apply(self, text: &NSTextView) {
+        text.setContinuousSpellCheckingEnabled(self.spelling);
+        text.setAutomaticSpellingCorrectionEnabled(self.correction);
+        text.setAutomaticQuoteSubstitutionEnabled(self.quotes);
+        text.setAutomaticDashSubstitutionEnabled(self.dashes);
+        text.setAutomaticTextReplacementEnabled(self.replacement);
+    }
+}
+
+/// The user's Keyboard > Text Input substitution preferences; `autoCorrect`
+/// decides whether they apply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AutomaticCorrections {
+    quotes: bool,
+    dashes: bool,
+    replacement: bool,
+}
+
+impl AutomaticCorrections {
+    fn read() -> Self {
+        Self {
+            quotes: NSSpellChecker::isAutomaticQuoteSubstitutionEnabled(),
+            dashes: NSSpellChecker::isAutomaticDashSubstitutionEnabled(),
+            replacement: NSSpellChecker::isAutomaticTextReplacementEnabled(),
+        }
+    }
+}
+
+/// Spelling for a single-line field: an explicit `spellCheck` or a password
+/// resolves from the config, else AppKit's own field-editor state (`None`
+/// when the editor is not the shared field editor).
+fn field_spelling(config: &InputConfig, appkit_default: Option<bool>) -> Option<bool> {
+    if config.secure || config.visible_password() || config.spell_check.is_some() {
+        Some(config.checks_spelling(Os::MacOs))
+    } else {
+        appkit_default
+    }
+}
+
+/// Applies spelling to a single-line field's editor, remembering AppKit's
+/// own state the first time the shared field editor is touched.
+fn apply_field_spelling(view: &NSTextView, config: &InputConfig) {
+    let default = view.downcast_ref::<FieldEditor>().map(|editor| {
+        if let Some(enabled) = editor.ivars().get() {
+            enabled
+        } else {
+            let enabled = view.isContinuousSpellCheckingEnabled();
+            editor.ivars().set(Some(enabled));
+            enabled
+        }
+    });
+    let Some(enabled) = field_spelling(config, default) else {
+        return;
+    };
+    if view.isContinuousSpellCheckingEnabled() != enabled {
+        view.setContinuousSpellCheckingEnabled(enabled);
+    }
+}
+
+/// The spelling and correction switches a multiline field's editor takes
+/// from `config`: spelling from [`InputConfig::checks_spelling`],
+/// corrections from `autoCorrect`.
+fn spelling_switches(
+    config: &InputConfig,
+    read_automatic: impl FnOnce() -> AutomaticCorrections,
+) -> SpellingSwitches {
+    let correction = config.auto_correct && !config.visible_password();
+    let automatic = if correction {
+        read_automatic()
+    } else {
+        AutomaticCorrections::default()
+    };
+    SpellingSwitches {
+        spelling: config.checks_spelling(Os::MacOs),
+        correction,
+        quotes: correction && automatic.quotes,
+        dashes: correction && automatic.dashes,
+        replacement: correction && automatic.replacement,
+    }
+}
+
 /// Reports the text an undo or redo changed in an input. AppKit's text
 /// views change their text without `textDidChange:` (nor a field's
 /// `controlTextDidChange:`) when the undo manager replays an edit, so JS
@@ -3411,7 +3516,7 @@ fn field_editor(mtm: MainThreadMarker, window: &objc2_app_kit::NSWindow) -> Reta
         {
             return editor.clone();
         }
-        let this = FieldEditor::alloc(mtm).set_ivars(());
+        let this = FieldEditor::alloc(mtm).set_ivars(Cell::new(None));
         // SAFETY: NSTextView's initializer (it makes its own text system).
         let editor: Retained<FieldEditor> =
             unsafe { msg_send![super(this), initWithFrame: ns_rect(0.0, 0.0, 0.0, 0.0)] };
@@ -4194,6 +4299,7 @@ impl InputState {
         // start and selects from there on release. A multiline input's
         // TextKit 2 view must not be asked for its `layoutManager`.
         if let Editor::Line { .. } = &*self.editor.borrow() {
+            apply_field_spelling(&view, &config);
             // SAFETY: the field editor's layout objects, on the main thread.
             unsafe {
                 if let (Some(layout), Some(container)) =
@@ -4758,22 +4864,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             text.setBaseWritingDirection(direction);
             text.setEditable(config.editable);
             text.setSelectable(true);
-            // Never in a password shown as plain text.
-            let correct = config.auto_correct && !config.visible_password();
-            text.setContinuousSpellCheckingEnabled(correct);
-            text.setAutomaticSpellingCorrectionEnabled(correct);
-            // Smart quotes, dashes and text replacement are the system's
-            // corrections too: off with `autoCorrect`, else the user's
-            // settings (Keyboard › Text Input), so typed code stays as typed.
-            text.setAutomaticQuoteSubstitutionEnabled(
-                correct && NSSpellChecker::isAutomaticQuoteSubstitutionEnabled(),
-            );
-            text.setAutomaticDashSubstitutionEnabled(
-                correct && NSSpellChecker::isAutomaticDashSubstitutionEnabled(),
-            );
-            text.setAutomaticTextReplacementEnabled(
-                correct && NSSpellChecker::isAutomaticTextReplacementEnabled(),
-            );
+            SpellingSwitches::from_config(config).apply(text);
             apply_paragraph(text, storage, &style);
             apply_kern(text, Some(storage), input_kern(&config.style));
             let applied = apply_text_locale(text, Some(storage), config.locale);
@@ -6748,6 +6839,97 @@ fn input_text(string: &NSString, range: NSRange) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_line_spelling_keeps_appkit_state_when_unset() {
+        let mut config = InputConfig::default();
+        config.auto_correct = false;
+        assert_eq!(
+            field_spelling(&config, Some(true)),
+            Some(true),
+            "unset keeps AppKit's own state, not autoCorrect"
+        );
+        assert_eq!(
+            field_spelling(&config, None),
+            None,
+            "a non-field editor is left alone"
+        );
+        config.spell_check = Some(true);
+        assert_eq!(field_spelling(&config, Some(false)), Some(true));
+        config.spell_check = Some(false);
+        config.auto_correct = true;
+        assert_eq!(field_spelling(&config, Some(true)), Some(false));
+        config.spell_check = Some(true);
+        config.secure = true;
+        assert_eq!(field_spelling(&config, Some(true)), Some(false));
+        config.secure = false;
+        config.auto_fill = nsh_core::AutoFill::Password;
+        assert_eq!(field_spelling(&config, Some(true)), Some(false));
+    }
+
+    #[test]
+    fn auto_correct_and_spell_check_are_separate_switches() {
+        let all = AutomaticCorrections {
+            quotes: true,
+            dashes: true,
+            replacement: true,
+        };
+        let mut config = InputConfig::default();
+        config.auto_correct = false;
+        config.spell_check = Some(true);
+        let reads = Cell::new(0);
+        let switches = spelling_switches(&config, || {
+            reads.set(reads.get() + 1);
+            all
+        });
+        assert_eq!(reads.get(), 0);
+        assert_eq!(
+            switches,
+            SpellingSwitches {
+                spelling: true,
+                correction: false,
+                quotes: false,
+                dashes: false,
+                replacement: false,
+            }
+        );
+        config.auto_correct = true;
+        config.spell_check = Some(false);
+        let reads = Cell::new(0);
+        let switches = spelling_switches(&config, || {
+            reads.set(reads.get() + 1);
+            AutomaticCorrections {
+                quotes: true,
+                dashes: false,
+                replacement: true,
+            }
+        });
+        assert_eq!(reads.get(), 1);
+        assert_eq!(
+            switches,
+            SpellingSwitches {
+                spelling: false,
+                correction: true,
+                quotes: true,
+                dashes: false,
+                replacement: true,
+            }
+        );
+        // Passwords (masked or shown as plain text) never check spelling.
+        config.spell_check = Some(true);
+        config.secure = true;
+        let switches = spelling_switches(&config, || all);
+        assert!(!switches.spelling);
+        assert!(switches.correction);
+        config.secure = false;
+        config.auto_fill = nsh_core::AutoFill::Password;
+        let switches = spelling_switches(&config, || all);
+        assert!(!switches.spelling);
+        assert!(!switches.correction);
+        assert!(!switches.quotes);
+        assert!(!switches.dashes);
+        assert!(!switches.replacement);
+    }
 
     #[test]
     fn input_text_preserves_unicode_and_replaces_incomplete_surrogates() {
