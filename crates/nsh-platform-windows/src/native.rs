@@ -230,11 +230,13 @@ pub trait NativeComponent {
     }
 
     /// Where the frame just shown put the view of a composed component
-    /// (`None`: it was not drawn, and its visual is out of the window's
-    /// tree): the component sets its visual to it (its transform, clip,
-    /// corners and opacity), and the window commits its composition after.
-    /// A window that closes while the component lives does not call it with
-    /// `None`; the component drops with its view.
+    /// (`None`: it was not drawn — including when its window is hidden or
+    /// minimized — and its visual is out of the window's tree): the component
+    /// sets its visual to it (its transform, clip, corners and opacity), and
+    /// the window commits its composition after. A secondary window that closes
+    /// while the component lives does not call it with `None`; a main or
+    /// embedded window destroyed by its host may call it with `None` once
+    /// before the component drops with its view.
     fn placed(&mut self, at: Option<crate::Placement>) {
         let _ = at;
     }

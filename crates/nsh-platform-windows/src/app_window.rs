@@ -900,8 +900,20 @@ fn release_surface(window: &AppWindow) {
     swap.take();
     drop(swap);
     let web = window.web.borrow().upgrade();
-    // Notify composed items (native components, web views) that they are no
-    // longer placed while the secondary window is hidden or minimized.
+    if let Some(c) = window.composition.as_ref() {
+        c.release_surfaces();
+    }
+    if let Some(web) = web.as_ref() {
+        web.release_surfaces();
+    }
+    crate::surface::cancel_retry(window.hwnd, &window.retry_count, &window.retry_armed);
+    crate::render::clear_subtree_motion_caches(&window.view);
+    window.prepared_size.set(None);
+    window.damage.whole();
+    window.invalid.set(false);
+    // Notify composed items (native components, web views) last, after the
+    // window's own surfaces and flags are torn down, so a re-entrant show
+    // from `placed(None)` cannot have its new surfaces detached behind it.
     // Closing a window does not call `placed(None)` (`NativeComponent::placed`).
     if !window.closed.get() {
         crate::surface::composed_placed(
@@ -912,17 +924,6 @@ fn release_surface(window: &AppWindow) {
             &[],
         );
     }
-    if let Some(c) = window.composition.as_ref() {
-        c.release_surfaces();
-    }
-    if let Some(web) = web {
-        web.release_surfaces();
-    }
-    crate::surface::cancel_retry(window.hwnd, &window.retry_count, &window.retry_armed);
-    crate::render::clear_subtree_motion_caches(&window.view);
-    window.prepared_size.set(None);
-    window.damage.whole();
-    window.invalid.set(false);
 }
 
 /// Drops swap chains and compositions for secondary app windows after a device
