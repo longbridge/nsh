@@ -607,16 +607,20 @@ impl<M: TextEngine> Core<M> {
         self.fitted_pending = pending;
     }
 
-    fn enclosing_text_font_multiplier(&self, key: Key) -> f32 {
+    /// The factor applied to text of `size` in the text around `key`.
+    fn enclosing_text_font_multiplier(&self, key: Key, size: Points) -> f32 {
         let mut k = self.nodes[key as usize].parent;
         while k != NO_KEY {
             let node = &self.nodes[k as usize];
             if node.kind == Kind::Text && !node.inline {
-                return node.rare().paragraph.font_multiplier(self.font_scale);
+                return node
+                    .rare()
+                    .paragraph
+                    .font_multiplier(&self.font_scaling, size);
             }
             k = node.parent;
         }
-        self.font_scale
+        self.font_scaling.multiplier(size)
     }
 
     fn canvas_natural_size(
@@ -628,8 +632,9 @@ impl<M: TextEngine> Core<M> {
         let Some(base) = self.nodes[key as usize].rare().canvas_font_size else {
             return Some(fit.size);
         };
-        let multiplier = self.enclosing_text_font_multiplier(key);
-        let raw = self.font_size_at(key) * multiplier / base.0;
+        let size = self.font_size_at(key);
+        let multiplier = self.enclosing_text_font_multiplier(key, Points(size));
+        let raw = size * multiplier / base.0;
         let scale = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
         Some(Size::new(
             Points(fit.size.width.0 * scale),

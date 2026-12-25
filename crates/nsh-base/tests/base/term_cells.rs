@@ -239,4 +239,18 @@ fn cells_cursor_and_rows_follow_the_users_text_size() {
         "cursor height should match scaled 25pt row height, got {}",
         cursor_scaled.size.height.0
     );
+
+    // A curve that grows text of this size less than the scale says.
+    app.set_environment("fontCurve", |env| {
+        env.font_scale = 2.0;
+        env.font_curve = nsh_core::platform::FontCurve::new(
+            [12.0, 15.0, 18.0, 21.0, 27.0, 30.0, 32.0, 34.0, 100.0].map(px),
+        );
+    })
+    .unwrap();
+    app.wait_until("curved grid reported", Duration::from_secs(5), |s| {
+        parse_grid_from(s).is_some_and(|(cols, rows)| cols < cols_scaled && rows == 6)
+    })
+    .unwrap();
+    assert_eq!(row_y(&app, "beta") - row_y(&app, "alpha"), 30.0);
 }

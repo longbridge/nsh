@@ -3228,6 +3228,10 @@ fn the_apps_font_scale_overrides_the_systems() {
     // The system's text size changes: the app's holds.
     engine.control().set_environment(Environment {
         font_scale: 2.0,
+        // Android's at 2: large text grows less.
+        font_curve: nsh_core::platform::FontCurve::new(
+            [16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(px),
+        ),
         color_scheme: nsh_core::platform::ColorScheme::Dark,
         ..Environment::default()
     });
@@ -3248,7 +3252,7 @@ fn the_apps_font_scale_overrides_the_systems() {
         system.iter().any(|b| shows(b, "scale 2 dark")),
         "{system:?}"
     );
-    assert_eq!(sample(&system), Some(size * 2.0));
+    assert_eq!((size, sample(&system)), (14.0, Some(26.0)));
 }
 
 const TOKENS: &str = r#"import { mount, Text, token } from "nsh";

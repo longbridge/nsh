@@ -13,6 +13,7 @@ use std::{
 use nsh_core::{
     element::FontWeight,
     geometry::{Bounds, Point as Pt, Points, Size, px},
+    platform::FontScaling,
 };
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
@@ -68,17 +69,17 @@ pub(crate) type MeasureFont = Rc<dyn Fn(&Font) -> Rc<dyn Fn(&str) -> Points>>;
 
 /// The font of a decoration's text (`family`, `size` and / or `weight`
 /// set, the editor's `base` otherwise), as drawn: its size grown by the
-/// user's text size (`scale`) as the editor's is. A row with larger text
+/// user's text size (`scaling`) as the editor's is. A row with larger text
 /// is taller in proportion: the editor's row height times the sizes'
 /// ratio, in whole points, never less than the editor's.
 pub(crate) fn face_font(
     base: &Font,
-    scale: f32,
+    scaling: &FontScaling,
     family: Option<&nsh_core::element::SharedString>,
     size: Option<Points>,
     weight: Option<FontWeight>,
 ) -> Font {
-    let size = size.map_or(base.size, |size| size * scale);
+    let size = size.map_or(base.size, |size| scaling.drawn(size));
     let line_height = if size > base.size && base.size.0 > 0.0 {
         Points((base.line_height.0 * size.0 / base.size.0).ceil())
     } else {
@@ -307,9 +308,9 @@ pub(crate) struct State {
     pub(crate) language: &'static LanguageConfig,
     pub(crate) options: EditOptions,
     pub(crate) font: Font,
-    /// How much the user's text size grows the app's font sizes
-    /// (`fontScale`; 1 in a terminal).
-    pub(crate) font_scale: f32,
+    /// How the user's text size grows the app's font sizes (`fontScale`;
+    /// not at all in a terminal).
+    pub(crate) font_scaling: FontScaling,
     /// The measures of the decorations' fonts.
     measure_font: MeasureFont,
     /// A decoration sets a font.
@@ -437,7 +438,7 @@ impl State {
             language,
             options,
             font,
-            font_scale: 1.0,
+            font_scaling: FontScaling::NONE,
             measure_font,
             has_fonts: false,
             diagnostics: Vec::new(),
@@ -543,7 +544,7 @@ impl State {
                 .and_then(|d| valid_size(d.font_size));
             let weight = innermost(&|d| valid_weight(d.font_weight).is_some())
                 .and_then(|d| valid_weight(d.font_weight));
-            let font = face_font(&self.font, self.font_scale, family, size, weight);
+            let font = face_font(&self.font, &self.font_scaling, family, size, weight);
             if font == self.font {
                 continue;
             }
@@ -1260,7 +1261,6 @@ impl State {
         }
         // The decorations' fonts, as the display map measures them (the
         // app's sizes: the core grows them as it grows the editor's).
-        let scale = self.font_scale.max(f32::EPSILON);
         let fonts: Vec<(Range<usize>, SpanFont)> = self
             .display
             .row_fonts(row)
@@ -1268,7 +1268,7 @@ impl State {
             .map(|(r, font)| {
                 let font = SpanFont {
                     family: font.family.clone(),
-                    size: font.size / scale,
+                    size: self.font_scaling.undrawn(font.size),
                     weight: font.weight,
                 };
                 (r, font)
@@ -1467,12 +1467,14 @@ impl State {
         })
         .collect();
         let height = self.display.row_height(row);
+        // The core grows the row's line height as the editor's font.
+        let grown = (self.font_scaling).multiplier(self.font_scaling.undrawn(self.font.size));
         RowContent {
             spans,
             folded,
             cut,
             line_decorations,
-            line_height: (height != self.line_height()).then(|| height / scale),
+            line_height: (height != self.line_height()).then(|| height / grown),
         }
     }
 
@@ -1791,10 +1793,9 @@ impl State {
     /// The font of a label at byte `at`: the decorations' font around it
     /// (the app's size, as spans take it); `None`: the editor's.
     pub(crate) fn label_font(&self, at: usize) -> Option<SpanFont> {
-        let scale = self.font_scale.max(f32::EPSILON);
         self.display.font_at(at).map(|font| SpanFont {
             family: font.family.clone(),
-            size: font.size / scale,
+            size: self.font_scaling.undrawn(font.size),
             weight: font.weight,
         })
     }
@@ -3947,7 +3948,7 @@ mod tests {
             weight: FontWeight::NORMAL,
             line_height: px(40.0),
         };
-        st.font_scale = 2.0;
+        st.font_scaling = FontScaling::linear(2.0);
         st.relayout();
         decorate(
             &mut st,
@@ -3968,6 +3969,45 @@ mod tests {
                 size: px(26.0),
                 weight: FontWeight::NORMAL,
             })
+        );
+    }
+
+    #[test]
+    fn a_decorations_size_grows_by_the_font_curve() {
+        let mut st = state("ab\n");
+        // The editor's 14 points as drawn at 26, its rows of 28 at 52.
+        st.font = Font {
+            family: "monospace".into(),
+            size: px(26.0),
+            weight: FontWeight::NORMAL,
+            line_height: px(52.0),
+        };
+        st.font_scaling = FontScaling {
+            scale: 2.0,
+            curve: nsh_core::platform::FontCurve::new(
+                [16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(Points),
+            ),
+        };
+        st.relayout();
+        decorate(
+            &mut st,
+            vec![EditorDecoration {
+                font_size: Some(px(24.0)),
+                ..decoration(0, 0, 2)
+            }],
+        );
+        // Drawn at 36 points in a 72 point row, which the core grows with
+        // the editor's font: 26 for its 14 points.
+        assert_eq!(st.display.row_height(0), px(72.0));
+        let content = st.row_content(0, None);
+        let line_height = content.line_height.expect("a taller row").0;
+        assert!(
+            (line_height * 26.0 / 14.0 - 72.0).abs() < 0.01,
+            "{line_height}"
+        );
+        assert_eq!(
+            content.spans[0].font.as_ref().map(|f| f.size),
+            Some(px(24.0))
         );
     }
 

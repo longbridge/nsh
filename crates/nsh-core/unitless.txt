@@ -258,6 +258,9 @@ ops::TouchPoint::push_coalesced(timestamp)                       # time
 platform::Environment.font_scale                                 # a font scale factor
 platform::Environment.keyboard_duration                          # time
 platform::Environment.pixel_ratio                                # device pixels per point
+platform::FontScaling.scale                                      # a font scale factor
+platform::FontScaling::linear(scale)                             # a font scale factor
+platform::FontScaling::multiplier ->                             # a font scale factor
 platform::HostEnvironment.font_scale                             # a font scale factor
 platform::PerfStats.fps                                          # a frame rate (frames per second)
 platform::PerfStats.refresh_rate                                 # a refresh rate (Hz)

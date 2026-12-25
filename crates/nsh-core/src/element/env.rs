@@ -35,6 +35,9 @@ pub struct Environment {
     pub accent_color: Option<super::AdaptiveColor>,
     /// The user's text size relative to the default.
     pub font_scale: f32,
+    /// How much text of each size grows
+    /// ([`crate::platform::Environment::font_curve`]).
+    pub font_curve: Option<crate::platform::FontCurve>,
     /// Less motion asked for.
     pub reduce_motion: bool,
     /// A screen reader runs.
@@ -156,6 +159,7 @@ impl Default for Environment {
             dark: false,
             accent_color: None,
             font_scale: 1.0,
+            font_curve: None,
             reduce_motion: false,
             screen_reader: false,
             reads_active_descendants: false,

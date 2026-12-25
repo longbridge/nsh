@@ -306,15 +306,16 @@ impl Default for Paragraph {
 }
 
 impl Paragraph {
-    /// The factor applied to font sizes for the user's text size setting.
-    fn font_multiplier(&self, font_scale: f32) -> f32 {
+    /// The factor applied to text of `size` for the user's text size setting.
+    fn font_multiplier(&self, scaling: &crate::platform::FontScaling, size: Points) -> f32 {
         if !self.allow_font_scaling {
             return 1.0;
         }
+        let multiplier = scaling.multiplier(size);
         if self.max_font_multiplier >= 1.0 {
-            font_scale.min(self.max_font_multiplier)
+            multiplier.min(self.max_font_multiplier)
         } else {
-            font_scale
+            multiplier
         }
     }
 }
@@ -2575,7 +2576,7 @@ pub struct Core<M: TextEngine> {
     /// with it (`currentColor`; [`Core::sync_colors`]).
     color_changed: Vec<(Key, NodeId)>,
     /// The user's preferred text size (1.0 is the default).
-    font_scale: f32,
+    font_scaling: crate::platform::FontScaling,
     /// How much larger than the platform's points the surface is drawn
     /// ([`Core::set_ui_scale`]; 1.0 is the default).
     ui_scale: f32,

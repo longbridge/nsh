@@ -402,7 +402,9 @@ impl<M: TextEngine> Core<M> {
                 .or(highlight),
             ..AttributedText::default()
         };
-        let multiplier = node.rare().paragraph.font_multiplier(self.font_scale);
+        let paragraph = node.rare().paragraph;
+        let scaling = self.font_scaling;
+        let multiplier = paragraph.font_multiplier(&scaling, base.font_size);
         let options = crate::TextOptions::default().indent(
             self.inherited_text_indent(key)
                 .map(|indent| indent * multiplier),
@@ -424,12 +426,13 @@ impl<M: TextEngine> Core<M> {
             ..
         } = parts;
         self.hide_attachments(key, false);
-        if multiplier != 1.0 {
+        if paragraph.allow_font_scaling && scaling != crate::platform::FontScaling::NONE {
             if let Some(strut) = &mut text.paragraph_strut {
                 *strut = scaled(*strut, multiplier);
             }
             for span in &mut text.spans {
-                span.style = scaled(span.style, multiplier);
+                let own = paragraph.font_multiplier(&scaling, span.style.font_size);
+                span.style = scaled_span(span.style, own, multiplier);
             }
         }
         self.watch_cut(key, &text);

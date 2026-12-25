@@ -105,6 +105,7 @@ struct EnvSignals {
     dark: Memo<bool>,
     accent_color: Memo<Option<AdaptiveColor>>,
     font_scale: Memo<f32>,
+    font_scaling: Memo<crate::platform::FontScaling>,
     reduce_motion: Memo<bool>,
     screen_reader: Memo<bool>,
     rtl: Memo<bool>,
@@ -154,6 +155,12 @@ impl EnvSignals {
                 dark: part!(dark),
                 accent_color: part!(accent_color),
                 font_scale: part!(font_scale),
+                font_scaling: computed(move || {
+                    signal.with(|e| crate::platform::FontScaling {
+                        scale: e.font_scale,
+                        curve: e.font_curve,
+                    })
+                }),
                 reduce_motion: part!(reduce_motion),
                 screen_reader: part!(screen_reader),
                 rtl: part!(rtl),
@@ -429,6 +436,13 @@ pub fn accent_color() -> Option<AdaptiveColor> {
 /// The user's text size relative to the default (TS: `fontScale()`).
 pub fn font_scale() -> f32 {
     env(|e| e.font_scale)
+}
+
+/// How the core grows the font size of each text for [`font_scale`], for
+/// components that measure in the size drawn.
+#[doc(hidden)]
+pub fn font_scaling() -> crate::platform::FontScaling {
+    env(|e| e.font_scaling)
 }
 
 /// The user asked for less motion (TS: `reduceMotion()`).
