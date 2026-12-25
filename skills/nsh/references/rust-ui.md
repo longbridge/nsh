@@ -75,7 +75,7 @@ pub fn docs() -> impl IntoElement {
 
 `input()` setters: `value`, `default_value`, `placeholder`, `placeholder_color`, `caret_color`, `selection_color`,
 `masked`, `multiline`, `readonly`, `max_length`, `keyboard_type`, `return_key_type`, `submit_behavior`, `auto_capitalize`,
-`auto_correct`, `auto_fill`, `auto_focus`, `selected_range`. Listeners: `on_change(&str)`, `on_submit(&str)`, `on_focus`,
+`auto_correct`, `spell_check`, `auto_fill`, `auto_focus`, `selected_range`. Listeners: `on_change(&str)`, `on_submit(&str)`, `on_focus`,
 `on_blur`, `on_key_press(&str)`, `on_selection_change`, `on_composition_change`, `on_paste`.
 
 ```rust

@@ -220,7 +220,8 @@ input()
 | `keyboardType` | `KeyboardType` | `"default"` | 键盘布局。 |
 | `returnKeyType` | `ReturnKeyType` | `"default"` | 回车键上的文字。 |
 | `autoCapitalize` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | 自动大写。 |
-| `autoCorrect` | `boolean` | `true` | 系统的自动更正：拼写，以及 iOS、macOS 上的智能引号、破折号和文本替换。输入代码或标识符时关掉它。 |
+| `autoCorrect` | `boolean` | `true` | 系统的自动替换，以及 iOS、macOS 上的智能引号、破折号和文本替换。输入代码或标识符时关掉它。拼写由 `spellCheck` 控制。 |
+| `spellCheck` | `boolean` | 平台默认 | 是否用下划线标出拼写错误的单词，并提供系统建议。未设置时，Android、Windows、Web 和 macOS 多行输入框跟随 `autoCorrect`。iOS 默认保持开启。macOS 单行输入框保留 AppKit 自身状态。Linux 忽略该项，不绘制下划线。密码和 Windows 只读字段从不检查。 |
 | `autoComplete` | `AutoComplete` | | 输入框内容的类型，用于自动填充。 |
 | `multiline` | `boolean` | `false` | 多行；回车插入换行（`submitBehavior` 另有设置时除外）。 |
 | `maxLength` | `number` | | 用户最多能输入的字符数，各平台都按 Unicode 码点计数：像 😀 这样的表情或一个生僻汉字都算一个。超出的粘贴只插入放得下的部分，与浏览器一致，不会把带肤色的表情这类字符从中间截开。 |
@@ -238,6 +239,8 @@ input()
 | `ios={{ textContentType }}` | `TextContentType` | | iOS 对 `autoComplete` 取值的叫法。 |
 
 [`RichEditor`](../elements/rich-editor.md#自动更正与自动大写) 也接受 `autoCapitalize` 和 `autoCorrect`，两者默认关闭。
+
+在 Android 上，开启 `spellCheck` 而关闭 `autoCorrect` 时，键盘仍会显示建议，但不会自动更正。关闭 `spellCheck` 时，键盘建议和自动更正也会停止。在 Windows 上，自动替换跟随拼写开关：关闭 `spellCheck` 时，自动替换也会关闭。开启 `spellCheck` 时，关闭 `autoCorrect` 会保留下划线，但不会自动替换。
 
 事件：
 
@@ -295,9 +298,9 @@ input()
 
 自动填充（`.auto_fill(AutoFill::Email)`，TSX 的 `autoComplete`）告诉系统字段里装的是什么，系统就能提供已保存的姓名、地址、密码以及短信中的验证码。Rust 的 `AutoFill` 每种内容一个变体（`Name`、`GivenName`、`FamilyName`、`Email`、`Tel`、`Username`、`Password`、`NewPassword`、`OneTimeCode`、`StreetAddress`、`PostalCode`、`Country`、`CreditCardNumber`、`Url`、`Birthdate` 等，以及 `Off`）。TSX 接受以下取值：`"name"`、`"given-name"`、`"family-name"`、`"email"`、`"tel"`、`"username"`、`"current-password"`、`"new-password"`、`"one-time-code"`、`"street-address"`、`"postal-code"`、`"country"`、`"cc-number"`、`"cc-exp"`、`"cc-csc"`、`"url"`、`"birthdate-full"` 等，或 `"off"`。iOS 自己的名字（`"emailAddress"`、`"oneTimeCode"` 等）也可以用在 `autoComplete` 或 `ios={{ textContentType }}` 中。
 
-未开启 `masked` 的密码框（例如点了“显示密码”之后）就是以明文显示的密码：`autoComplete` 为 `"current-password"` 或 `"new-password"`（`AutoFill::Password`、`AutoFill::NewPassword`）且 `masked` 关闭时，Android 使用可见密码键盘，iOS 使用 ASCII 键盘，各平台都不会自动大写、提供建议或自动更正，无论 `autoCapitalize` 和 `autoCorrect` 如何设置。显示/隐藏按钮只需切换 `masked`。
+`masked` 关闭且 `autoComplete` 为 `"current-password"` 或 `"new-password"`（`AutoFill::Password`、`AutoFill::NewPassword`）的密码框会以明文显示。Android 为它使用可见密码键盘，iOS 使用 ASCII 键盘。各平台都不会自动大写、提供建议、自动更正或检查拼写，无论 `autoCapitalize`、`autoCorrect` 和 `spellCheck` 如何设置。显示/隐藏按钮只需切换 `masked`。
 
-在 iOS 上，修改 `keyboardType`、`returnKeyType`、`autoCapitalize`、`autoCorrect`、`autoComplete` 或 `keyboardAppearance` 会立即反映到键盘上，输入框有焦点时也是如此。
+在 iOS 上，修改 `keyboardType`、`returnKeyType`、`autoCapitalize`、`autoCorrect`、`spellCheck`、`autoComplete` 或 `keyboardAppearance` 会立即反映到键盘上，输入框有焦点时也是如此。
 
 ```tsx tabs
 <Input keyboardType="email-address" autoCapitalize="none" autoCorrect={false} autoComplete="email" placeholder="E-mail" />

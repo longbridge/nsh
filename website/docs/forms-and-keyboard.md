@@ -220,7 +220,8 @@ In Rust, each prop is a method of `input()` named in snake case (`.placeholder(.
 | `keyboardType` | `KeyboardType` | `"default"` | The keyboard layout. |
 | `returnKeyType` | `ReturnKeyType` | `"default"` | The return key's label. |
 | `autoCapitalize` | `"none" \| "sentences" \| "words" \| "characters"` | `"sentences"` | Automatic capitalization. |
-| `autoCorrect` | `boolean` | `true` | The system's corrections: spelling and, on iOS and macOS, smart quotes, dashes and text replacement. Turn it off for code and identifiers. |
+| `autoCorrect` | `boolean` | `true` | The system's automatic replacements and, on iOS and macOS, smart quotes, dashes and text replacement. Turn it off for code and identifiers. Spelling is `spellCheck`'s. |
+| `spellCheck` | `boolean` | platform default | Whether misspelled words are underlined, with the system's suggestions. When unset, it follows `autoCorrect` on Android, Windows, the web and macOS multiline fields. On iOS spelling stays on by default. macOS single-line fields keep AppKit's own state. Linux ignores it and draws no underline. Passwords and read-only Windows fields never check. |
 | `autoComplete` | `AutoComplete` | | What the input holds, for autofill. |
 | `multiline` | `boolean` | `false` | Several lines; return inserts a line break unless `submitBehavior` says otherwise. |
 | `maxLength` | `number` | | The most characters the user can enter, counted as Unicode code points on every platform: an emoji such as 😀 or a rare CJK character counts once. A longer paste goes in cut to what fits, as in a browser, never inside a character such as an emoji with its skin tone. |
@@ -238,6 +239,8 @@ In Rust, each prop is a method of `input()` named in snake case (`.placeholder(.
 | `ios={{ textContentType }}` | `TextContentType` | | iOS's names for `autoComplete` values. |
 
 A [`RichEditor`](../elements/rich-editor.md#corrections-and-capitals) takes `autoCapitalize` and `autoCorrect` too, both off by default.
+
+On Android, `spellCheck` on with `autoCorrect` off keeps keyboard suggestions and stops automatic correction. `spellCheck` off stops suggestions and automatic correction too. On Windows, automatic replacement follows spelling: with `spellCheck` off, automatic replacement is off too. With `spellCheck` on, `autoCorrect` off keeps the underlines without automatic replacement.
 
 Events:
 
@@ -297,9 +300,9 @@ On iOS, `.keyboard_appearance(KeyboardAppearance::Dark)` (TSX `ios={{ keyboardAp
 
 Autofill (`.auto_fill(AutoFill::Email)`, TSX `autoComplete`) tells the system what the field holds, so it can offer saved names, addresses, passwords and one-time codes from messages. Rust's `AutoFill` has a variant per kind (`Name`, `GivenName`, `FamilyName`, `Email`, `Tel`, `Username`, `Password`, `NewPassword`, `OneTimeCode`, `StreetAddress`, `PostalCode`, `Country`, `CreditCardNumber`, `Url`, `Birthdate`, ..., and `Off`). TSX takes these values: `"name"`, `"given-name"`, `"family-name"`, `"email"`, `"tel"`, `"username"`, `"current-password"`, `"new-password"`, `"one-time-code"`, `"street-address"`, `"postal-code"`, `"country"`, `"cc-number"`, `"cc-exp"`, `"cc-csc"`, `"url"`, `"birthdate-full"` and others, or `"off"`; iOS's own names (`"emailAddress"`, `"oneTimeCode"`, ...) are accepted too, in `autoComplete` or `ios={{ textContentType }}`.
 
-A password field that is not masked, as after a "show password" toggle, is a password shown as plain text: with `autoComplete` `"current-password"` or `"new-password"` (`AutoFill::Password`, `AutoFill::NewPassword`) and `masked` off, it gets Android's visible password keyboard and iOS's ASCII keyboard, and no platform capitalizes, suggests or corrects it, whatever `autoCapitalize` and `autoCorrect` say. Toggling `masked` is all a reveal button needs.
+A password field with `masked` off and `autoComplete` set to `"current-password"` or `"new-password"` (`AutoFill::Password`, `AutoFill::NewPassword`) is shown as plain text. Android gives it the visible password keyboard, and iOS gives it the ASCII keyboard. No platform capitalizes, suggests, corrects or checks the spelling of that field, whatever `autoCapitalize`, `autoCorrect` and `spellCheck` say. Toggling `masked` is all a reveal button needs.
 
-On iOS a change of `keyboardType`, `returnKeyType`, `autoCapitalize`, `autoCorrect`, `autoComplete` or `keyboardAppearance` shows on the keyboard at once, also while the input has the focus.
+On iOS a change of `keyboardType`, `returnKeyType`, `autoCapitalize`, `autoCorrect`, `spellCheck`, `autoComplete` or `keyboardAppearance` shows on the keyboard at once, also while the input has the focus.
 
 ```tsx tabs
 <Input keyboardType="email-address" autoCapitalize="none" autoCorrect={false} autoComplete="email" placeholder="E-mail" />
