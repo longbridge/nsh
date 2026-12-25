@@ -16,7 +16,11 @@
   reusable bitmaps are entries of the process
   image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
   its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,
-  baked shadows and menu icons (`Caches.java`). Run the ARM64 device regression with
+  baked shadows and menu icons (`Caches.java`). A file's bitmaps are kept under its size, inode and modification time as
+  well (`Images.stamp`): a view that finds one shows it at once, a decode thread then looks at the file, and one written
+  again since replaces the picture without a fade or load events (`Mounter.imageChanged`). A view already showing a file
+  does not follow it, and a canvas, a placeholder or a notification that got the old picture keeps it; the next one gets
+  the new. Run the ARM64 device regression with
   `python3 crates/nsh-platform-android/tests/image-budget/run.py` (Android SDK 35, NDK, JDK 17 and the
   `aarch64-linux-android` Rust target; `ANDROID_SERIAL` selects a device). During development `asset:/path` goes through the dev
   server's `/assets/`; `nsh build` copies assets to `out/assets/`, `nsh package` puts them in the app. Cache keys include the decode
