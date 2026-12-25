@@ -228,7 +228,9 @@ bubble back up. What NSH adds:
   the binding, and the character is kept from the field; in a masked field it is typed and the binding does not run.
   GDK does not mark auto-repeats: a binding without `repeat` fires once until the window's capture-phase key
   controller sees a release.
-- **Focus**: Tab / Shift+Tab is GTK's, in screen order (GTK sorts a container's children by position); hidden screens
+- **Focus**: Tab / Shift+Tab is GTK's, in screen order (GTK sorts a container's children by position). While an overlay
+  with a place in the Tab order shows (`ViewProps::tab_after`: a popover's content follows its trigger; a tooltip has one too),
+  `key_focus::tab_through_overlays` walks the views itself, in the same screen order but for the overlay. Hidden screens
   are not child visible, and the views under the newest dialog cannot take the focus. Closing or releasing a dialog
   restores the prior keyboard focus inside its window when no other control has taken it and no newer modal remains
   above it; editor and rich-editor caret sinks reject pointer targeting (`can_target == false`) but still regain
