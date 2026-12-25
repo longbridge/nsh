@@ -273,7 +273,7 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   `icon.stamp` and `icon.plist` in `.nsh/ios`); `--target android` installs it under the package derived from that id
   (`android::derive_application_id`), with the `name` as its label and the Android `icon`, both in the APK's build
   stamp (`android_host_version`). Extensions keep their identifiers under the app's.
-  The Android host merges the app's `permissions`, `queries`, `application` and
+  The Android host merges the app's `permissions`, `features`, `queries`, `application` and
   `libraries` with its crates' entries in package order (`ModuleMeta::apply_android`). The same merged entries
   feed the stamp and the APK. The shared Android test host takes only the crates' entries. An app without an `id`, and
   `nsh test` (`test_ios.rs`, `test_android.rs`), which runs every app its tests open, use the shared host
@@ -1472,12 +1472,12 @@ binaries, cleaning old versions, per-target support checks and an OTA check of t
 
 `crates/nsh-cli/src/module_meta.rs`. A crate the app links (an nshm, the app's own crate or anything they depend on)
 may declare what the packaged app needs, for itself or per feature: `Info.plist` keys, their translations and
-entitlements on iOS and macOS, linker arguments on iOS, permissions, queries and components on Android. The CLI reads them from the app's dependency graph with the features
+entitlements on iOS and macOS, linker arguments on iOS, permissions, features, queries and components on Android. The CLI reads them from the app's dependency graph with the features
 Cargo turns on (for each architecture of a macOS package, in one `cargo metadata` run with `--filter-platform` once per
 triple) and adds them to iOS, macOS and Android packages; `nsh run`'s development hosts get the iOS `Info.plist`
 keys, the Android entries and the linker arguments, not the entitlements. The app's `nsh.json` wins and settles what two crates disagree on
 (checked per target platform: an iOS clash never stops a macOS or Android package, nor does a macOS clash stop an iOS or
-Android one); keys NSH sets itself stay NSH's. Android permissions are checked and spelled out as `nsh.json`'s are. Keys
+Android one); keys NSH sets itself stay NSH's. Android permissions are checked and spelled out as `nsh.json`'s are; an Android feature is required when any crate or library requires it, unless `nsh.json` lists it. Keys
 this CLI does not know are reported and left out, so the format can grow.
 
 Linker arguments (`ios.linkerArgs`) are one per array entry and reach the link of the app's iOS binary

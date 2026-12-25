@@ -77,6 +77,7 @@ use nsh_core::{
         touchpad_wait, transforms,
     },
     platform::InputModality,
+    scroll::wheel_glide::Notches,
     tailwind::state::{HOVERED, PRESSED},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -196,6 +197,8 @@ pub(crate) struct WheelEvent {
     /// From a precision touchpad or a high-resolution wheel (not whole
     /// notches).
     pub(crate) precise: bool,
+    /// How many notches a mouse wheel turned, without a sign.
+    pub(crate) notches: f32,
     /// Modifiers held (Ctrl + wheel zooms, Shift + wheel scrolls
     /// sideways).
     pub(crate) modifiers: Modifiers,
@@ -1436,7 +1439,9 @@ pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) -> bool {
     let kind = if event.precise {
         WheelInput::Touchpad { phased: false }
     } else {
-        WheelInput::Step
+        WheelInput::Step {
+            notches: event.notches,
+        }
     };
     wheel_input(surface, x, y, dx, dy, event.time * 1000.0, kind)
 }
@@ -3510,8 +3515,8 @@ fn set_hover_item(surface: &Rc<Surface>, item: Option<Item>, at: (f32, f32), mod
 /// How a scroll event scrolls.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum WheelInput {
-    /// A mouse wheel notch (points).
-    Step,
+    /// A mouse wheel moved by points, turned by so many notches.
+    Step { notches: f32 },
     /// A precise (touchpad) scroll moved by points; `phased` when its
     /// gesture has phases (it ends by them rather than a pause).
     Touchpad { phased: bool },
@@ -3620,7 +3625,7 @@ fn wheel_input(
 ) -> bool {
     let input = &surface.input;
     match kind {
-        WheelInput::Step => {
+        WheelInput::Step { notches } => {
             if dx == 0.0 && dy == 0.0 {
                 return false;
             }
@@ -3646,7 +3651,8 @@ fn wheel_input(
             let (dx, dy) = if view.kind() == ViewKind::Scroll {
                 let line = crate::events::LINE;
                 let line = nsh_core::geometry::point(Points(line), Points(line));
-                match crate::scroll::wheel_notch(surface, &view, dx, dy, line) {
+                let turned = Notches::new(notches, time);
+                match crate::scroll::wheel_notch(surface, &view, dx, dy, line, turned) {
                     Some(d) => d,
                     None => return true,
                 }
@@ -4843,6 +4849,7 @@ mod tests {
             dx: 0.0,
             dy,
             precise: true,
+            notches: 0.0,
             modifiers: Modifiers::default(),
             time,
         };
@@ -5114,6 +5121,7 @@ mod tests {
                     dx: 0.0,
                     dy: -ZOOM_NOTCH.0,
                     precise: false,
+                    notches: 1.0,
                     modifiers: ctrl,
                     time: 0.0,
                 },

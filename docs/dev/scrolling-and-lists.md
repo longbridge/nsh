@@ -65,9 +65,16 @@
   on macOS and Linux, a short glide on Windows) unless the view sets `smoothWheel`: then each notch glides on
   Chromium's curve (`nsh_core::scroll::wheel_glide`; `wheel_smooth` for the shared backends, macOS's `scroll.rs` for
   its own), a run of notches one motion, except where notches step through snap points or pages, zoom, or the system
-  reduces motion. `wheelLineHeight` sets a wheel line's length in points instead of the platform's (each backend
-  hands `wheel_line` its own line). iOS, Android and the web ignore both: their scroll views are the system's and the
-  browser's, whose wheels already scroll as theirs do. With a
+  reduces motion. `wheelMomentum` glides them with momentum in its place, under the same conditions (`Glide::notch`):
+  a notch moves part of its way at once and decays over the rest, a run's speed lengthens its notches (`FEELS`), and
+  a fast run coasts on for a time at its speed (`COAST_*`), critically damped, so the speed only falls after the last
+  notch; a turn drops what is left, and a pause (`RUN_GAP`) starts a new run. Speeds and a run's length are in notches,
+  not points, so a slow wheel goes line by line however long a line is (a tenth of a window on Linux, `wheelLineHeight`
+  anywhere). Each backend hands the glide how many notches an event turned and when (`Notches`: the event's own time,
+  except on GPUI, whose events have none); the parts a high-resolution wheel sends count once they add up to a notch.
+  `wheelLineHeight` sets a wheel line's length in points instead of the platform's (each backend hands `wheel_line`
+  its own line). iOS, Android and the web ignore all three: their scroll views are the system's and the browser's,
+  whose wheels already scroll as theirs do. With a
   mouse alone, pull to refresh needs a touchpad that rubber-bands (macOS): apps offer another way on the desktop.
 - **Diagonal touchpad scrolls**: a scroll view scrolls along one axis, so a gesture over one in another across it
   (columns in rows, a code block in a page) goes to two. The first view (`scroll_target`) keeps its axis to the end of

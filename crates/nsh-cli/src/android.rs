@@ -387,6 +387,10 @@ pub(crate) struct Apk<'a> {
     /// mapped to their owning crate. Entries absent from this map have
     /// explicit app provenance and take precedence over AAR libraries.
     pub(crate) permission_owners: Option<&'a BTreeMap<String, String>>,
+    /// The features the app and its crates declare (`android.features`),
+    /// each once: the app's own word on one overrides crates and AAR
+    /// libraries.
+    pub(crate) features: &'a [crate::package::AndroidFeature],
     /// Elements the app's crates add to the manifest's `<queries>`
     /// ([`crate::module_meta`]): the other apps they start.
     pub(crate) queries: &'a [String],
@@ -1310,6 +1314,13 @@ fn manifest_xml(
     } else {
         r#" android:allowBackup="false""#
     };
+    // The bold text setting is Android 12's, and its value one the manifest
+    // of an app that targets an earlier level does not compile with.
+    let bold_text = if apk.target_sdk >= 31 {
+        "|fontWeightAdjustment"
+    } else {
+        ""
+    };
     let rust = if apk.rust {
         "\n        <meta-data android:name=\"com.longbridge.nsh.RUST\" android:value=\"true\" />"
     } else {
@@ -1354,9 +1365,28 @@ fn manifest_xml(
             xml
         })
         .collect();
+    // With libraries they are in `additions.top`, merged with theirs.
+    let features: String = if additions.merged_crate_permissions {
+        String::new()
+    } else {
+        apk.features
+            .iter()
+            .map(|feature| {
+                let required = if feature.required {
+                    ""
+                } else {
+                    " android:required=\"false\""
+                };
+                format!(
+                    "\n    <uses-feature android:name=\"{}\"{required} />",
+                    xml_attribute(&feature.name)
+                )
+            })
+            .collect()
+    };
     let receiver = receiver_permission(apk.package);
     let permissions = format!(
-        "\n    <!-- Keeps the receivers registered at run time to the app before\n        Android 13, as `RECEIVER_NOT_EXPORTED` does from 13. -->\n    <permission android:name=\"{receiver}\" android:protectionLevel=\"signature\" />\n    <uses-permission android:name=\"{receiver}\" />{permissions}{}",
+        "\n    <!-- Keeps the receivers registered at run time to the app before\n        Android 13, as `RECEIVER_NOT_EXPORTED` does from 13. -->\n    <permission android:name=\"{receiver}\" android:protectionLevel=\"signature\" />\n    <uses-permission android:name=\"{receiver}\" />{permissions}{features}{}",
         additions.top
     );
     // A link opens the running app (`onNewIntent`), not another activity in
@@ -1488,7 +1518,7 @@ fn manifest_xml(
             android:grantUriPermissions="true" />{updater_provider}
         <activity android:name="{activity}" android:exported="true"{launch_mode}{screen_orientation}
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale{bold_text}|locale|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -2857,6 +2887,7 @@ mod tests {
             manifest_placeholders: Some(&NO_PLACEHOLDERS),
             permissions: &[],
             permission_owners: None,
+            features: &[],
             queries: &[],
             application: &[],
             schemes: &[],
@@ -3682,7 +3713,7 @@ mod tests {
             android:grantUriPermissions="true" />
         <activity android:name="com.longbridge.nsh.AppActivity" android:exported="true"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -4036,6 +4067,23 @@ mod tests {
         match &file.contents {
             super::ResContents::Text(text) => text.clone(),
             super::ResContents::Copy(path) => panic!("res/{dir} copies {}", path.display()),
+        }
+    }
+
+    /// `aapt2` refuses a `configChanges` value the target's SDK lacks.
+    #[test]
+    fn bold_text_is_handled_from_the_level_that_has_it() {
+        for (target_sdk, handled) in [(28, false), (30, false), (31, true)] {
+            let manifest = manifest_of(&super::Apk {
+                target_sdk,
+                ..apk(false, false)
+            });
+            let changes = if handled {
+                "|fontScale|fontWeightAdjustment|locale|"
+            } else {
+                "|fontScale|locale|"
+            };
+            assert!(manifest.contains(changes), "{target_sdk}: {manifest}");
         }
     }
 

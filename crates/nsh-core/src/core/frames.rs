@@ -44,6 +44,7 @@ impl<M: TextEngine> Core<M> {
             l.size.width,
             l.size.height,
         );
+        let mut mirrored = false;
         if mirror_rtl
             && let Some(parent) = self.nodes.get(self.nodes[key as usize].parent as usize)
             && parent.rtl
@@ -63,12 +64,34 @@ impl<M: TextEngine> Core<M> {
                 content.width.max(parent.frame.size.width)
             };
             frame.origin.x = width - frame.origin.x - frame.size.width;
+            mirrored = true;
         }
+        let selection_margins = if self.nodes[key as usize].kind == Kind::Text {
+            let style_margin = self.layout.style(layout).margin;
+            let left = if style_margin.left.is_auto() {
+                Points(round(unrounded.margin.left, ratio.width).max(0.0))
+            } else {
+                Points::ZERO
+            };
+            let right = if style_margin.right.is_auto() {
+                Points(round(unrounded.margin.right, ratio.width).max(0.0))
+            } else {
+                Points::ZERO
+            };
+            if mirrored {
+                (right, left)
+            } else {
+                (left, right)
+            }
+        } else {
+            (Points::ZERO, Points::ZERO)
+        };
         FrameGeometry {
             escaping,
             containing,
             rounded: l,
             frame,
+            selection_margins,
         }
     }
 
@@ -163,6 +186,7 @@ impl<M: TextEngine> Core<M> {
             containing,
             rounded: l,
             mut frame,
+            selection_margins,
         } = self.frame_geometry(key, layout, &unrounded, origin, ratio, !node.decoration);
         let inner = Origin::of(
             taffy::Point {
@@ -239,6 +263,13 @@ impl<M: TextEngine> Core<M> {
                 && cx.content_box != content_box(&l)
             {
                 self.queue_text(key);
+            }
+            if self.nodes[key as usize].rare().selection_margins != selection_margins {
+                let node = &mut self.nodes[key as usize];
+                node.rare_mut().selection_margins = selection_margins;
+                let id = node.id;
+                let props = node.mounted_props();
+                self.mount.push(MountItem::ViewProps { id, props });
             }
             self.emit_attached_frames(key, false);
         }

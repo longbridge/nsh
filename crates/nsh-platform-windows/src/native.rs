@@ -230,11 +230,21 @@ pub trait NativeComponent {
     }
 
     /// Where the frame just shown put the view of a composed component
-    /// (`None`: it was not drawn, and its visual is out of the window's
-    /// tree): the component sets its visual to it (its transform, clip,
-    /// corners and opacity), and the window commits its composition after.
-    /// A window that closes while the component lives does not call it with
-    /// `None`; the component drops with its view.
+    /// (`None`: it was not drawn — including when its window is hidden or
+    /// minimized — and its visual is out of the window's tree): the component
+    /// sets its visual to it (its transform, clip, corners and opacity), and
+    /// the window commits its composition after. [`crate::Placement::size`],
+    /// `clip` and `radii` are in physical pixels already; a component that
+    /// needs the window's points-to-pixels scale (for logical drawing metrics
+    /// or [`Pointer`] positions) can take it as a prop from
+    /// `currentWindow().state()?.scaleFactor ?? pixelRatio()` (in Rust:
+    /// `current_window().state()` falling back to `pixel_ratio()`, since
+    /// `state()` is `None` in an embedded view), or read
+    /// [`crate::element_bounds`] inside a function passed to
+    /// `run_on_main_thread` using the element's `ref` node passed in by the
+    /// app. A secondary window that closes while the component lives does not
+    /// call it with `None`; a main or embedded window destroyed by its host may
+    /// call it with `None` once before the component drops with its view.
     fn placed(&mut self, at: Option<crate::Placement>) {
         let _ = at;
     }
