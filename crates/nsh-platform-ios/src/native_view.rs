@@ -1630,6 +1630,12 @@ impl NshView {
         self.ivars().props.borrow().accessibility.state.disabled
     }
 
+    /// The view is `disabled`, not only said to be so to assistive
+    /// technologies ([`Self::accessibility_disabled`]).
+    pub(crate) fn disabled(&self) -> bool {
+        self.ivars().props.borrow().disabled
+    }
+
     /// The view has press handlers.
     pub(crate) fn set_pressable(&self, pressable: bool, control: &EngineControl) {
         self.ivars().pressable.set(pressable);
