@@ -40,7 +40,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak,
@@ -273,8 +273,8 @@ impl Context {
     }
 
     /// Whether `location` is a file outside [`Self::asset_base`], whose size
-    /// and modification time must be checked on a read thread.
-    pub(crate) fn unbundled_file(&self, location: &Location) -> bool {
+    /// and modification time must be checked off the UI thread.
+    pub fn is_unbundled_file(&self, location: &Location) -> bool {
         matches!(location, Location::File(path) if !self.bundled(path))
     }
 }
@@ -482,6 +482,19 @@ impl ReadHandler for BytesWaiter {
 /// stamped source key is superseded or removed.
 pub(crate) trait Stale: Send + Sync {
     fn stale(&self, source: &str);
+    /// Whether this cache still retains any entry under `source`.
+    fn holds(&self, source: &str) -> bool;
+}
+
+type FileChanged = Box<dyn FnOnce(String, Result<ImageData, String>) + Send>;
+
+struct FileCheck {
+    id: u64,
+    path: PathBuf,
+    context: Context,
+    expected: String,
+    cancelled: Arc<AtomicBool>,
+    on_changed: Option<FileChanged>,
 }
 
 /// A request's hold on its load: dropping it stops waiting (and cancels
@@ -552,6 +565,9 @@ pub struct Loader {
     failures: Mutex<HashMap<String, (Instant, String)>>,
     files: Mutex<HashMap<PathBuf, String>>,
     stale: Mutex<Vec<Weak<dyn Stale>>>,
+    checks: Mutex<VecDeque<FileCheck>>,
+    check_ready: Condvar,
+    checks_started: OnceLock<()>,
     reads_started: OnceLock<()>,
     seq: AtomicU64,
 }
@@ -573,6 +589,9 @@ impl Default for Loader {
             failures: Mutex::default(),
             files: Mutex::default(),
             stale: Mutex::default(),
+            checks: Mutex::default(),
+            check_ready: Condvar::new(),
+            checks_started: OnceLock::new(),
             reads_started: OnceLock::new(),
             seq: AtomicU64::new(0),
         }
@@ -682,7 +701,7 @@ impl Loader {
             handler.finish(key, Ok(data.clone()));
             return Ticket::done();
         }
-        let unbundled = context.unbundled_file(&location);
+        let unbundled = context.is_unbundled_file(&location);
         if !unbundled {
             if let Some(bytes) = self.encoded_exact(&key) {
                 handler.finish(key, Ok(bytes));
@@ -1159,12 +1178,171 @@ impl Loader {
     }
 
     fn keep_encoded(&self, key: &str, bytes: &ImageData) {
-        lock(&self.encoded).insert(key, bytes.clone());
+        let evicted = lock(&self.encoded).insert(key, bytes.clone());
+        for old in evicted {
+            self.forget_if_unused(&old);
+        }
     }
 
     /// The latest stamped source key recorded for an unbundled `path`.
     pub(crate) fn file_key(&self, path: &Path) -> Option<String> {
         lock(&self.files).get(path).cloned()
+    }
+
+    /// Whether `source` is still the current recorded stamp (or not a stamped
+    /// unbundled file key at all).
+    pub(crate) fn is_current_file_source(&self, source: &str) -> bool {
+        let Some(path) = stamped_file_path(source) else {
+            return true;
+        };
+        self.file_key(path).as_deref() == Some(source)
+    }
+
+    /// Drops `source` from `self.files` once neither L3 nor any registered L4
+    /// cache retains an entry for it.
+    pub(crate) fn forget_if_unused(&self, source: &str) {
+        let Some(path) = stamped_file_path(source) else {
+            return;
+        };
+        if lock(&self.encoded).entries.contains_key(source) {
+            return;
+        }
+        let caches: Vec<Arc<dyn Stale>> = {
+            let mut stale = lock(&self.stale);
+            stale.retain(|c| c.strong_count() > 0);
+            stale.iter().filter_map(Weak::upgrade).collect()
+        };
+        if caches.iter().any(|c| c.holds(source)) {
+            return;
+        }
+        let mut files = lock(&self.files);
+        if files.get(path).is_some_and(|current| current == source) {
+            files.remove(path);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_files(&self) -> usize {
+        lock(&self.files).len()
+    }
+
+    /// Checks whether an unbundled file at `path` still matches `expected` on
+    /// a dedicated stat thread that never uses a download slot. When the file
+    /// changed, retires `expected` and runs `on_changed` (if supplied) with
+    /// the new stamped key and file bytes.
+    pub(crate) fn check_file(
+        &'static self,
+        path: PathBuf,
+        context: Context,
+        expected: String,
+        on_changed: Option<FileChanged>,
+    ) -> Ticket {
+        self.checks_started.get_or_init(|| {
+            let spawned = std::thread::Builder::new()
+                .name("nsh-image-stat".into())
+                .spawn(move || self.check_loop());
+            if let Err(e) = spawned {
+                log::warn!("image stat thread failed to start: {e}");
+            }
+        });
+        let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        {
+            let mut checks = lock(&self.checks);
+            if on_changed.is_none()
+                && checks.iter().any(|c| {
+                    !c.cancelled.load(Ordering::Relaxed)
+                        && c.on_changed.is_none()
+                        && c.path == path
+                        && c.expected == expected
+                })
+            {
+                return Ticket::done();
+            }
+            checks.push_back(FileCheck {
+                id,
+                path,
+                context,
+                expected,
+                cancelled: cancelled.clone(),
+                on_changed,
+            });
+        }
+        self.check_ready.notify_one();
+        Ticket::new(
+            move || {
+                cancelled.store(true, Ordering::Relaxed);
+                let mut checks = lock(&self.checks);
+                if let Some(pos) = checks.iter().position(|c| c.id == id) {
+                    let removed = checks.remove(pos);
+                    drop(checks);
+                    drop(removed);
+                }
+            },
+            None,
+        )
+    }
+
+    fn check_loop(&'static self) {
+        loop {
+            let check = {
+                let mut checks = lock(&self.checks);
+                loop {
+                    if let Some(check) = checks.pop_front() {
+                        break check;
+                    }
+                    checks = self
+                        .check_ready
+                        .wait(checks)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            if check.cancelled.load(Ordering::Relaxed) {
+                continue;
+            }
+            let opened = open_file(&check.path, &check.context.media_files).and_then(|file| {
+                let info = file.metadata().map_err(|e| e.to_string())?;
+                Ok((file, info))
+            });
+            let (file, info) = match opened {
+                Ok(opened) => opened,
+                Err(_) => {
+                    self.forget_file_stamp(&check.path);
+                    continue;
+                }
+            };
+            let stamped = stamped_file_key(&check.path, &info);
+            if stamped == check.expected {
+                drop(file);
+                continue;
+            }
+            self.update_file_stamp(&check.path, &stamped);
+            let Some(on_changed) = check.on_changed else {
+                drop(file);
+                continue;
+            };
+            if check.cancelled.load(Ordering::Relaxed) {
+                drop(file);
+                continue;
+            }
+            let result = match self.encoded_exact(&stamped) {
+                Some(bytes) => {
+                    drop(file);
+                    Ok(bytes)
+                }
+                None => {
+                    let read = read_opened_file(file, Some(&info))
+                        .map_err(|e| format!("{}: {e}", check.path.display()));
+                    if let Ok(bytes) = &read {
+                        self.keep_encoded(&stamped, bytes);
+                    }
+                    read
+                }
+            };
+            if !check.cancelled.load(Ordering::Relaxed) {
+                on_changed(stamped, result);
+            }
+        }
     }
 
     pub(crate) fn watch_stale(&self, cache: Weak<dyn Stale>) {
@@ -1241,7 +1419,10 @@ impl Loader {
     /// keep less; 0 keeps none, so a decode at another size reads the disk
     /// again.
     pub fn set_encoded_limit(&self, limit: usize) {
-        lock(&self.encoded).set_limit(limit);
+        let evicted = lock(&self.encoded).set_limit(limit);
+        for old in evicted {
+            self.forget_if_unused(&old);
+        }
     }
 
     /// Why `key` failed, if it did in the last [`FAILURE_TTL`].
@@ -1352,6 +1533,21 @@ fn stamped_file_key(path: &Path, info: &std::fs::Metadata) -> String {
         Err(_) => key.push_str("none"),
     }
     key
+}
+
+/// Extracts the path from a key built by [`stamped_file_key`].
+fn stamped_file_path(source: &str) -> Option<&Path> {
+    let (prefix, stamp) = source.rsplit_once('#')?;
+    let path = prefix.strip_prefix("file://")?;
+    let (len, time) = stamp.split_once(':')?;
+    if len.is_empty() || !len.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let valid_time = time == "none"
+        || time
+            .strip_prefix(['+', '-'])
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    valid_time.then(|| Path::new(path))
 }
 
 fn open_file(path: &Path, files: &crate::access::MediaFiles) -> Result<std::fs::File, String> {
@@ -1633,21 +1829,22 @@ impl Encoded {
         Some(bytes.clone())
     }
 
-    fn insert(&mut self, key: &str, bytes: ImageData) {
+    fn insert(&mut self, key: &str, bytes: ImageData) -> Vec<String> {
         let size = bytes.len();
         if size > self.limit / 4 {
-            return;
+            return Vec::new();
         }
         self.clock += 1;
         if let Some((old, _)) = self.entries.insert(key.to_owned(), (bytes, self.clock)) {
             self.used -= old.len();
         }
         self.used += size;
-        self.evict();
+        self.evict()
     }
 
-    fn set_limit(&mut self, limit: usize) {
+    fn set_limit(&mut self, limit: usize) -> Vec<String> {
         self.limit = limit;
+        let mut evicted = Vec::new();
         // What a new limit no longer takes in: over a quarter of it.
         let big: Vec<String> = self
             .entries
@@ -1658,13 +1855,16 @@ impl Encoded {
         for key in big {
             if let Some((bytes, _)) = self.entries.remove(&key) {
                 self.used -= bytes.len();
+                evicted.push(key);
             }
         }
-        self.evict();
+        evicted.extend(self.evict());
+        evicted
     }
 
     /// Drops the least recently used until what is kept fits.
-    fn evict(&mut self) {
+    fn evict(&mut self) -> Vec<String> {
+        let mut evicted = Vec::new();
         // A few hundred entries at most: a scan for the oldest beats an
         // ordered index kept up to date on every hit.
         while self.used > self.limit {
@@ -1678,8 +1878,10 @@ impl Encoded {
             };
             if let Some((bytes, _)) = self.entries.remove(&oldest) {
                 self.used -= bytes.len();
+                evicted.push(oldest);
             }
         }
+        evicted
     }
 
     fn remove(&mut self, key: &str) {

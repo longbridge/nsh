@@ -195,6 +195,10 @@ pub type Decoder<V> =
 /// Called with an image and the lease that keeps it, or why there is none.
 pub type Done<V> = Box<dyn FnOnce(Result<(Decoded<V>, Lease), String>) + Send>;
 
+/// Called with an image, the exact cache [`Key`] it was decoded under, and the
+/// lease that keeps it, or why there is none.
+pub type KeyedDone<V> = Box<dyn FnOnce(Result<(Decoded<V>, Key, Lease), String>) + Send>;
+
 /// A backend's decoded images: decodes by [`Key`], in one budget.
 pub struct Images<V> {
     memory: MemoryCache<Key, Decoded<V>>,
@@ -219,6 +223,9 @@ struct Shared<V> {
     pending: Mutex<HashMap<Key, Pending<V>>>,
     /// Natural sizes and the number of decoded entries that keep them.
     naturals: Arc<Mutex<HashMap<String, (Natural, usize)>>>,
+    /// Loader owning stale notifications and `files` tracking for this cache.
+    #[cfg_attr(not(test), allow(dead_code))]
+    loader_ref: Arc<Mutex<&'static Loader>>,
     waiters: AtomicU64,
 }
 
@@ -228,10 +235,14 @@ impl<V: Clone + Send + Sync + 'static> Stale for Shared<V> {
             self.memory.retire_where(|key| key.source == source);
         }
     }
+
+    fn holds(&self, source: &str) -> bool {
+        lock(&self.naturals).contains_key(source)
+    }
 }
 
 struct Pending<V> {
-    waiters: Vec<(u64, Done<V>)>,
+    waiters: Vec<(u64, KeyedDone<V>)>,
     ticket: Ticket,
 }
 
@@ -253,7 +264,7 @@ struct ImageRead<V> {
     request: Request,
     id: u64,
     stage: Arc<Mutex<Stage>>,
-    done: Option<Done<V>>,
+    done: Option<KeyedDone<V>>,
 }
 
 impl<V: Clone + Send + Sync + 'static> ReadHandler for ImageRead<V> {
@@ -268,7 +279,7 @@ impl<V: Clone + Send + Sync + 'static> ReadHandler for ImageRead<V> {
         }
         let natural = self.images.natural(source_key)?;
         let (key, _) = self.images.key(&self.request, source_key, Some(natural));
-        let hit = self.images.memory.get(&key)?;
+        let (decoded, lease) = self.images.memory.get(&key)?;
         let done = self.done.take()?;
         let stage = self.stage.clone();
         Some(Box::new(move || {
@@ -281,7 +292,7 @@ impl<V: Clone + Send + Sync + 'static> ReadHandler for ImageRead<V> {
                 s.read.take()
             };
             drop(read);
-            done(Ok(hit));
+            done(Ok((decoded, key, lease)));
         }))
     }
 
@@ -334,15 +345,26 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
     ) -> Self {
         let naturals = Arc::new(Mutex::new(HashMap::<String, (Natural, usize)>::new()));
         let retained = naturals.clone();
+        let loader_ref = Arc::new(Mutex::new(loader()));
+        let evict_loader = loader_ref.clone();
         let memory = MemoryCache::with_on_evict(budget, move |key: &Key, d: &Decoded<V>| {
-            {
+            let dropped_last = {
                 let mut naturals = lock(&retained);
                 if let Some((_, entries)) = naturals.get_mut(&key.source) {
                     *entries -= 1;
                     if *entries == 0 {
                         naturals.remove(&key.source);
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
                 }
+            };
+            if dropped_last {
+                let l = *lock(&evict_loader);
+                l.forget_if_unused(&key.source);
             }
             on_evict(&d.value);
         });
@@ -351,6 +373,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             decoder: Box::new(decoder),
             pending: Mutex::default(),
             naturals,
+            loader_ref,
             waiters: AtomicU64::new(0),
         });
         let loader = loader();
@@ -365,6 +388,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
     /// These images, loaded by `loader` (tests: a loader of their own).
     #[cfg(test)]
     pub(crate) fn on(mut self, loader: &'static Loader) -> Self {
+        *lock(&self.shared.loader_ref) = loader;
         loader.watch_stale(Arc::downgrade(&self.shared) as Weak<dyn Stale>);
         self.loader = loader;
         self
@@ -415,23 +439,52 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         self.key(request, &source, Some(natural)).0
     }
 
-    /// The decoded image `request` asks for, when it is in memory.
-    pub fn cached(&self, request: &Request) -> Option<(Decoded<V>, Lease)> {
-        if request.context.unbundled_file(&request.location) {
-            return None;
-        }
-        let source = request.location.key();
+    /// The decoded image `request` asks for and its exact cache [`Key`], when
+    /// it is in memory (for unbundled files, the last known version).
+    pub fn cached_keyed(&self, request: &Request) -> Option<(Decoded<V>, Key, Lease)> {
+        let source = match &request.location {
+            Location::File(path) if !request.context.bundled(path) => self.loader.file_key(path)?,
+            location => location.key(),
+        };
         let natural = self.natural(&source)?;
-        self.memory
-            .get(&self.key(request, &source, Some(natural)).0)
+        let (key, _) = self.key(request, &source, Some(natural));
+        let (decoded, lease) = self.memory.get(&key)?;
+        Some((decoded, key, lease))
     }
 
-    /// Loads `request`'s image and calls `done` with it: here and now when
-    /// it is in memory, else on a loader thread. Dropping the ticket gives
-    /// up waiting (and cancels the load when nobody else waits).
-    pub fn load(&self, request: Request, done: Done<V>) -> Ticket {
-        if let Some(hit) = self.cached(&request) {
-            done(Ok(hit));
+    /// The decoded image `request` asks for, when it is in memory.
+    pub fn cached(&self, request: &Request) -> Option<(Decoded<V>, Lease)> {
+        self.cached_keyed(request).map(|(d, _, l)| (d, l))
+    }
+
+    /// Queues a passive metadata check for an unbundled file against
+    /// `current_source` on the stat thread without decoding bytes or using a
+    /// download slot; if the file changed, stale L3 and L4 entries are retired
+    /// so the next load reads the new file.
+    pub fn check_cached(&self, request: &Request, current_source: &str) {
+        if let Location::File(path) = &request.location
+            && !request.context.bundled(path)
+        {
+            self.loader
+                .check_file(
+                    path.clone(),
+                    request.context.clone(),
+                    current_source.to_owned(),
+                    None,
+                )
+                .detach();
+        }
+    }
+
+    /// Loads `request`'s image and calls `done` with it and the exact cache
+    /// [`Key`] it was decoded under: here and now when it is in memory (also
+    /// scheduling a background stat check for unbundled files without using a
+    /// download slot), else on a loader thread. Dropping the ticket gives up
+    /// waiting (and cancels the load when nobody else waits).
+    pub fn load_keyed(&self, request: Request, done: KeyedDone<V>) -> Ticket {
+        if let Some((decoded, key, lease)) = self.cached_keyed(&request) {
+            self.check_cached(&request, &key.source);
+            done(Ok((decoded, key, lease)));
             return Ticket::done();
         }
         let id = self.shared.waiters.fetch_add(1, Ordering::Relaxed) + 1;
@@ -464,6 +517,73 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         Ticket::new(move || images.give_up(&stage, id), reprioritize)
     }
 
+    /// Loads `request`'s image and calls `done` with it: here and now when
+    /// it is in memory, else on a loader thread. Dropping the ticket gives
+    /// up waiting (and cancels the load when nobody else waits).
+    pub fn load(&self, request: Request, done: Done<V>) -> Ticket {
+        self.load_keyed(
+            request,
+            Box::new(move |result| done(result.map(|(d, _, l)| (d, l)))),
+        )
+    }
+
+    /// Checks an unbundled file against `current_source` on a dedicated stat
+    /// thread (never taking a download slot). If the file changed, decodes the
+    /// new version and calls `on_change` with it and its new [`Key`]; if
+    /// unchanged or gone, `on_change` is dropped without being called.
+    pub fn revalidate(
+        &self,
+        request: &Request,
+        current_source: &str,
+        on_change: KeyedDone<V>,
+    ) -> Option<Ticket> {
+        let Location::File(path) = &request.location else {
+            return None;
+        };
+        if request.context.bundled(path) {
+            return None;
+        }
+        let id = self.shared.waiters.fetch_add(1, Ordering::Relaxed) + 1;
+        let stage = Arc::new(Mutex::new(Stage::default()));
+        let images = self.clone();
+        let req = request.clone();
+        let decode_stage = stage.clone();
+        let check = self.loader.check_file(
+            path.clone(),
+            request.context.clone(),
+            current_source.to_owned(),
+            Some(Box::new(move |stamped, result| match result {
+                Ok(bytes) => {
+                    images.decode(&req, stamped, bytes, id, &decode_stage, on_change);
+                }
+                Err(error) => {
+                    let read = {
+                        let mut s = lock(&decode_stage);
+                        if s.cancelled {
+                            return;
+                        }
+                        s.finished = true;
+                        s.read.take()
+                    };
+                    drop(read);
+                    on_change(Err(error));
+                }
+            })),
+        );
+        let reprioritize = check.reprioritize.clone();
+        {
+            let mut s = lock(&stage);
+            if !s.cancelled && !s.finished && s.decode.is_none() {
+                s.read = Some(check);
+            }
+        }
+        let images = self.clone();
+        Some(Ticket::new(
+            move || images.give_up(&stage, id),
+            reprioritize,
+        ))
+    }
+
     /// The bytes of `request` arrived: decodes them, or waits for the decode
     /// of the same key running.
     fn decode(
@@ -473,7 +593,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         bytes: ImageData,
         id: u64,
         stage: &Mutex<Stage>,
-        done: Done<V>,
+        done: KeyedDone<V>,
     ) {
         let natural = self
             .natural(&source)
@@ -490,9 +610,9 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             }
             let read = s.read.take();
             let mut pending = lock(&self.shared.pending);
-            if let Some(hit) = self.memory.get(&key) {
+            if let Some((decoded, lease)) = self.memory.get(&key) {
                 s.finished = true;
-                (read, Some((done, hit)))
+                (read, Some((done, decoded, key, lease)))
             } else {
                 s.decode = Some(key.clone());
                 if let Some(p) = pending.get_mut(&key) {
@@ -517,8 +637,8 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             }
         };
         drop(read);
-        if let Some((done, hit)) = hit {
-            done(Ok(hit));
+        if let Some((done, decoded, key, lease)) = hit {
+            done(Ok((decoded, key, lease)));
         }
     }
 
@@ -531,6 +651,9 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         match result {
             Ok((value, natural, cost)) => {
                 let decoded = Decoded { value, natural };
+                // A file replaced mid-decode keeps its own key for waiters
+                // while retiring immediately once those leases end.
+                let transient = transient || !self.loader.is_current_file_source(&key.source);
                 // Register before inserting: insertion can evict another bucket
                 // of this source (or replace this key). Its callback releases
                 // only that entry's hold, including concurrent replacements.
@@ -547,7 +670,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
                     self.memory.insert(key.clone(), decoded.clone(), cost)
                 };
                 for (_, done) in take(&key) {
-                    done(Ok((decoded.clone(), lease.clone())));
+                    done(Ok((decoded.clone(), key.clone(), lease.clone())));
                 }
             }
             Err(error) => {

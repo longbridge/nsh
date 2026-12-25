@@ -19,32 +19,83 @@ impl Stale for StaleDrawings {
     fn stale(&self, source: &str) {
         self.0.retire_where(|key| key.as_str() == source);
     }
+
+    fn holds(&self, source: &str) -> bool {
+        self.0.contains(&source.to_owned())
+    }
 }
 
 /// The drawings by source key.
 fn drawings() -> &'static MemoryCache<String, Arc<Drawing>> {
     static DRAWINGS: LazyLock<Arc<StaleDrawings>> = LazyLock::new(|| {
-        let stale = Arc::new(StaleDrawings(MemoryCache::new(crate::image::budget())));
+        let cache = MemoryCache::with_on_evict(crate::image::budget(), |key: &String, _| {
+            loader().forget_if_unused(key);
+        });
+        let stale = Arc::new(StaleDrawings(cache));
         loader().watch_stale(Arc::downgrade(&stale) as Weak<dyn Stale>);
         stale
     });
     &DRAWINGS.0
 }
 
-/// The drawing of `location` here and now: in memory, or parsed from the
+/// The drawing of `location` and its source key here and now: in memory
+/// (including the last known version of an unbundled file), or parsed from the
 /// bytes it carries (inline markup).
-pub(crate) fn now(location: &Location, context: &Context) -> Option<(Arc<Drawing>, Lease)> {
-    if context.unbundled_file(location) {
-        return None;
-    }
-    let key = location.key();
-    if let Some(hit) = drawings().get(&key) {
-        return Some(hit);
+pub(crate) fn now_keyed(
+    location: &Location,
+    context: &Context,
+) -> Option<(Arc<Drawing>, String, Lease)> {
+    let key = match location {
+        Location::File(path) if !context.bundled(path) => loader().file_key(path)?,
+        _ => location.key(),
+    };
+    if let Some((drawing, lease)) = drawings().get(&key) {
+        return Some((drawing, key, lease));
     }
     match location {
-        Location::Memory(_, bytes) => Some(parsed(key, bytes)),
+        Location::Memory(_, bytes) => {
+            let (drawing, lease) = parsed(key.clone(), bytes);
+            Some((drawing, key, lease))
+        }
         _ => None,
     }
+}
+
+/// Checks an unbundled SVG file against `current_source` on the dedicated stat
+/// thread; resolves to `Some((drawing, lease))` only when the file changed.
+pub(crate) fn revalidate(
+    location: Location,
+    context: Context,
+    current_source: String,
+) -> Option<impl Future<Output = Option<(Arc<Drawing>, Lease)>>> {
+    let Location::File(path) = location else {
+        return None;
+    };
+    if context.bundled(&path) {
+        return None;
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let ticket = loader().check_file(
+        path,
+        context,
+        current_source,
+        Some(Box::new(move |source_key, bytes| {
+            loader()
+                .decode(Priority::Visible, move || {
+                    if let Ok(bytes) = bytes {
+                        let shown = drawings()
+                            .get(&source_key)
+                            .unwrap_or_else(|| parsed(source_key, &bytes));
+                        let _ = tx.send(shown);
+                    }
+                })
+                .detach();
+        })),
+    );
+    Some(async move {
+        let _ticket = ticket;
+        rx.await.ok()
+    })
 }
 
 struct DrawingRead {
@@ -117,7 +168,11 @@ fn parsed(key: String, bytes: &ImageData) -> (Arc<Drawing>, Lease) {
         log::warn!("svg: {e}");
         Drawing::default()
     }));
-    let lease = drawings().insert(key, drawing.clone(), cost(&drawing));
+    let lease = if loader().is_current_file_source(&key) {
+        drawings().insert(key, drawing.clone(), cost(&drawing))
+    } else {
+        drawings().insert_transient(key, drawing.clone(), cost(&drawing))
+    };
     (drawing, lease)
 }
 

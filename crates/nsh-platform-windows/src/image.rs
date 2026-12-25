@@ -888,6 +888,13 @@ impl Drop for Load {
     }
 }
 
+fn unbundled_check(request: &Request, key: &Key) -> Option<(Request, String)> {
+    request
+        .context
+        .is_unbundled_file(&request.location)
+        .then(|| (request.clone(), key.source.clone()))
+}
+
 /// Loads `source` at `want` for `surface`; `done` runs on the calling UI
 /// thread (the surface's).
 /// Returns the load while it runs, `None` when `done` already ran (in
@@ -904,10 +911,26 @@ fn fetch(
     progress: Option<Progress>,
     done: Done,
 ) -> Option<Load> {
+    let (load, check) = fetch_inner(surface, source, want, frames, priority, progress, done);
+    if let Some((request, current_source)) = check {
+        images().check_cached(&request, &current_source);
+    }
+    load
+}
+
+fn fetch_inner(
+    surface: &Surface,
+    source: &ImageSource,
+    want: Want,
+    frames: Frames,
+    priority: Priority,
+    progress: Option<Progress>,
+    done: Done,
+) -> (Option<Load>, Option<(Request, String)>) {
     let context = context(surface, &source.uri);
     let Some(location) = context.locate(source) else {
         done(Err(format!("unsupported image source `{}`", source.uri)));
-        return None;
+        return (None, None);
     };
     let listener = next_id();
     let ui = surface.ui_thread();
@@ -931,35 +954,34 @@ fn fetch(
         progress,
     };
     // In memory: here and now, as the callers expect.
-    if let Some((decoded, lease)) = images().cached(&request) {
+    if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         // Decoded for `getSize`, it may not know its key yet.
-        decoded
-            .value
-            .adopt(&images().key_of(&request, decoded.natural));
+        decoded.value.adopt(&key);
+        let check = unbundled_check(&request, &key);
         done(Ok((decoded.value, lease)));
-        return None;
+        return (None, check);
     }
     let (id, done) = on_main(move |result| {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(result);
     });
-    let keyed = request.clone();
-    let ticket = images().load(
+    let ticket = images().load_keyed(
         request,
         Box::new(move |result| {
-            done(result.map(|(decoded, lease)| {
-                decoded
-                    .value
-                    .adopt(&images().key_of(&keyed, decoded.natural));
+            done(result.map(|(decoded, key, lease)| {
+                decoded.value.adopt(&key);
                 (decoded.value, lease)
             }))
         }),
     );
-    Some(Load {
-        ticket: Some(ticket),
-        ids: (id, listener),
-    })
+    (
+        Some(Load {
+            ticket: Some(ticket),
+            ids: (id, listener),
+        }),
+        None,
+    )
 }
 
 /// A menu item's icon, as decoded (at least as large as it shows).
@@ -1145,6 +1167,8 @@ pub(crate) struct ImageState {
     lease: Lease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// Background stat check refreshing a cached unbundled file.
+    refresh: Option<Ticket>,
     /// The placeholder's picture, until the image shows.
     placeholder: Option<Picture>,
     placeholder_lease: Lease,
@@ -1473,6 +1497,7 @@ pub(crate) fn set(
             image.image = None;
             image.lease = Lease::none();
             image.load = None;
+            image.refresh = None;
             image.alpha = 1.0;
             image.fade = None;
             image.playback = None;
@@ -1587,7 +1612,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                 }
             }
         };
-        let load = fetch(
+        let (load, check) = fetch_inner(
             surface,
             &source,
             want,
@@ -1605,6 +1630,38 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             }
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
+            }
+        } else if let Some((request, current_source)) = check
+            && view
+                .state()
+                .image
+                .as_ref()
+                .is_some_and(|i| i.generation == generation)
+        {
+            let ui = surface.ui_thread();
+            let refresh = images().revalidate(
+                &request,
+                &current_source,
+                Box::new(move |result| {
+                    let Ok((decoded, key, lease)) = result else {
+                        return;
+                    };
+                    decoded.value.adopt(&key);
+                    let picture = decoded.value;
+                    ui.invoke(move || {
+                        let (Some(surface), Some(view)) =
+                            (Surface::by_key(owner.0), owner_view(owner))
+                        else {
+                            return;
+                        };
+                        refreshed(&surface, &view, generation, picture, lease);
+                    });
+                }),
+            );
+            if let Some(i) = view.state_mut().image.as_mut()
+                && i.generation == generation
+            {
+                i.refresh = refresh;
             }
         }
     }
@@ -1723,6 +1780,7 @@ fn reload_for_scale(surface: &Rc<Surface>, view: &NshView, scale: f32, scale_cha
                     let current = decoded_longest(picture);
                     if should_reload(picture.natural, current, longest, scale_changed) {
                         image.loaded_scale.set(scale);
+                        image.refresh = None;
                         Some((image.generation, image.owner, source.clone(), want))
                     } else {
                         None
@@ -1836,6 +1894,34 @@ fn reload_for_scale(surface: &Rc<Surface>, view: &NshView, scale: f32, scale_cha
             i.placeholder_load = Some(load);
         }
     }
+}
+
+/// Swaps a background-revalidated unbundled file into `view` without
+/// replaying fade-in or emitting duplicate load events.
+fn refreshed(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    generation: u64,
+    picture: Picture,
+    lease: Lease,
+) {
+    {
+        let mut s = view.state_mut();
+        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+            return;
+        };
+        image.refresh = None;
+        image.image = Some(picture.clone());
+        image.lease = lease;
+        image.playback = picture.animation.clone().map(Playback::new);
+        let owner = image.owner;
+        if let Some(p) = image.playback.as_mut() {
+            p.advance(owner);
+        }
+    }
+    view.changed();
+    let scale = crate::app_window::window_showing(surface, view).1;
+    reload_for_scale(surface, view, scale, false);
 }
 
 /// The source of `view` loaded (or failed); `waited`: it was not cached,

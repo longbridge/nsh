@@ -410,6 +410,49 @@ impl Drop for Load {
     }
 }
 
+fn unbundled_check(request: &Request, key: &nsh_core::image::Key) -> Option<(Request, String)> {
+    request
+        .context
+        .is_unbundled_file(&request.location)
+        .then(|| (request.clone(), key.source.clone()))
+}
+
+/// A pending background refresh for a cached unbundled file. Removing `id`
+/// from `WAITING` on drop ensures unchanged checks never leak main-thread
+/// callbacks even though `revalidate` drops `on_change` without calling it.
+struct Refresh {
+    _ticket: Ticket,
+    id: u64,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        self.active
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        WAITING.with_borrow_mut(|w| w.remove(&self.id));
+    }
+}
+
+struct RefreshGuard {
+    id: u64,
+    active: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        if self
+            .active
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            let id = self.id;
+            glib::MainContext::default().invoke(move || {
+                WAITING.with_borrow_mut(|w| w.remove(&id));
+            });
+        }
+    }
+}
+
 /// Loads `source` at `want` for `surface`; `done` runs on the main thread.
 /// Returns the load while it runs, `None` when `done` already ran (in
 /// memory, or a source that cannot load).
@@ -425,10 +468,26 @@ fn fetch(
     progress: Option<Progress>,
     done: Done,
 ) -> Option<Load> {
+    let (load, check) = fetch_inner(surface, source, want, frames, priority, progress, done);
+    if let Some((request, current_source)) = check {
+        images().check_cached(&request, &current_source);
+    }
+    load
+}
+
+fn fetch_inner(
+    surface: &Surface,
+    source: &ImageSource,
+    want: Want,
+    frames: Frames,
+    priority: Priority,
+    progress: Option<Progress>,
+    done: Done,
+) -> (Option<Load>, Option<(Request, String)>) {
     let context = context(surface, &source.uri);
     let Some(location) = context.locate(source) else {
         done(Err(format!("unsupported image source `{}`", source.uri)));
-        return None;
+        return (None, None);
     };
     let listener = next_id();
     let progress = progress.map(|p| {
@@ -441,10 +500,6 @@ fn fetch(
             });
         }) as nsh_core::image::loader::Progress
     });
-    let (id, done) = on_main(move |result| {
-        PROGRESS.with_borrow_mut(|p| p.remove(&listener));
-        done(result);
-    });
     let request = Request {
         location,
         context,
@@ -454,19 +509,27 @@ fn fetch(
         priority,
         progress,
     };
-    let ticket = images().load(
+    if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
+        PROGRESS.with_borrow_mut(|p| p.remove(&listener));
+        let check = unbundled_check(&request, &key);
+        done(Ok((decoded.value, lease)));
+        return (None, check);
+    }
+    let (id, done) = on_main(move |result| {
+        PROGRESS.with_borrow_mut(|p| p.remove(&listener));
+        done(result);
+    });
+    let ticket = images().load_keyed(
         request,
-        Box::new(move |result| done(result.map(|(decoded, lease)| (decoded.value, lease)))),
+        Box::new(move |result| done(result.map(|(decoded, _, lease)| (decoded.value, lease)))),
     );
-    if WAITING.with_borrow(|w| w.contains_key(&id)) {
+    (
         Some(Load {
             ticket: Some(ticket),
             ids: (id, listener),
-        })
-    } else {
-        ticket.detach();
-        None
-    }
+        }),
+        None,
+    )
 }
 
 /// Loads the bitmap `uri` (`https://…`, `asset:/…`, a file path, `data:`)
@@ -603,6 +666,8 @@ pub(crate) struct ImageState {
     lease: Lease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// Background stat check refreshing a cached unbundled file.
+    refresh: Option<Refresh>,
     /// The placeholder's picture, until the image shows.
     placeholder: Option<Picture>,
     placeholder_lease: Lease,
@@ -822,6 +887,7 @@ pub(crate) fn set(
             image.image = None;
             image.lease = Lease::none();
             image.load = None;
+            image.refresh = None;
             image.alpha = 1.0;
             image.fade = None;
             if let Some(mut p) = image.playback.take() {
@@ -925,7 +991,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                 }
             }
         };
-        let load = fetch(
+        let (load, check) = fetch_inner(
             surface,
             &source,
             want,
@@ -943,6 +1009,53 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             }
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
+            }
+        } else if let Some((request, current_source)) = check
+            && view
+                .state()
+                .image
+                .as_ref()
+                .is_some_and(|i| i.generation == generation)
+        {
+            let refresh_weak = weak.clone();
+            let (refresh_id, run) = on_main(move |result: (Picture, Lease)| {
+                if let Some(view) = refresh_weak.upgrade() {
+                    refreshed(&view, generation, result);
+                }
+            });
+            let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let guard = RefreshGuard {
+                id: refresh_id,
+                active: active.clone(),
+            };
+            let ticket = images().revalidate(
+                &request,
+                &current_source,
+                Box::new(move |result| {
+                    let guard = guard;
+                    let Ok((decoded, _, lease)) = result else {
+                        return;
+                    };
+                    if guard
+                        .active
+                        .swap(false, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        run((decoded.value, lease));
+                    }
+                }),
+            );
+            if let Some(ticket) = ticket
+                && let Some(i) = view.state_mut().image.as_mut()
+                && i.generation == generation
+            {
+                i.refresh = Some(Refresh {
+                    _ticket: ticket,
+                    id: refresh_id,
+                    active,
+                });
+            } else {
+                active.store(false, std::sync::atomic::Ordering::Relaxed);
+                WAITING.with_borrow_mut(|w| w.remove(&refresh_id));
             }
         }
     }
@@ -1067,6 +1180,11 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
         drop(s);
         view.changed();
     };
+    if let Some(i) = view.state_mut().image.as_mut()
+        && i.generation == generation
+    {
+        i.refresh = None;
+    }
     let load = fetch(
         surface,
         &source,
@@ -1109,6 +1227,36 @@ pub(crate) fn rescaled(surface: &Surface) {
         }
     }
     walk(surface, surface.root.upcast_ref());
+}
+
+/// Swaps a background-revalidated unbundled file into `view` without
+/// replaying fade-in or emitting duplicate load events.
+fn refreshed(view: &NshView, generation: u64, (picture, lease): (Picture, Lease)) {
+    let hook = {
+        let mut s = view.state_mut();
+        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+            return;
+        };
+        image.refresh = None;
+        image.image = Some(picture.clone());
+        image.lease = lease;
+        if let Some(mut old) = image.playback.take() {
+            old.pause();
+        }
+        image.playback = picture.animation.clone().map(|animation| Playback {
+            animation,
+            timeline: Timeline::default(),
+            timer: None,
+            serial: 0,
+        });
+        image.playback.is_some() && !std::mem::replace(&mut image.hooked, true)
+    };
+    if hook {
+        view.connect_map(play);
+        view.connect_unmap(pause);
+    }
+    play(view);
+    view.changed();
 }
 
 /// The source of `view` loaded (or failed); `waited`: it was not cached,
