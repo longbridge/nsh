@@ -1,0 +1,66 @@
+name: Windows undo stress
+
+# Temporary: runs one flaky test many times on this branch only.
+on:
+  push:
+    branches: [windows-undo-stress]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  stress:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      RUST_MIN_STACK: "268435456"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/cargo
+        with:
+          cache: windows
+          lockfiles: |
+            Cargo.lock
+            .github/workflows/windows.yml
+      - name: Build
+        shell: bash
+        run: |
+          cargo test -p nsh-platform-windows --lib --no-run --message-format=json > build.json
+          exe=$(jq -r 'select(.executable != null and .target.name == "nsh_platform_windows") | .executable' build.json | tail -1)
+          cp "$(cygpath -u "$exe")" stress.exe
+      - name: Stress
+        shell: bash
+        run: |
+          export NSH_CLIPPED_COMMIT_UNDO_ALONE=1
+          t=text_input::tests::clipped_commit_preserves_earlier_undo_history
+          mkdir -p out
+          round() { # name, processes at once, seconds; the environment is the caller's
+            local name=$1 jobs=$2 end=$((SECONDS + $3))
+            for j in $(seq "$jobs"); do
+              ( n=0; f=0
+                while (( SECONDS < end )); do
+                  n=$((n + 1))
+                  if ! ./stress.exe --exact $t --nocapture > "out/$name-$j.log" 2>&1; then
+                    f=$((f + 1)); cp "out/$name-$j.log" "out/$name-FAIL-$j-$f.log"
+                  fi
+                done
+                echo "$n $f" > "out/$name-$j.count" ) &
+            done
+            wait
+            echo "## $name: $(cat out/$name-*.count | awk '{n+=$1; f+=$2} END {print n " runs, " f " failed"}')"
+            grep -h 'panicked at' out/$name-FAIL-*.log 2>/dev/null | sed 's/([0-9]*)//' | sort | uniq -c || true
+          }
+          round plain-1 1 240
+          round plain-4 4 420
+          round plain-16 16 420
+          UNDO_TRACE=1 round trace-16 16 420
+          UNDO_STOP_GROUP=1 round stop-16 16 420
+          echo "=== a passing trace"; UNDO_TRACE=1 ./stress.exe --exact $t --nocapture | grep TRACE | tail -40
+          for f in $(ls out/trace-16-FAIL-*.log 2>/dev/null | head -6); do echo "=== $f"; grep -E 'TRACE|panicked|left|right' "$f" | tail -30; done

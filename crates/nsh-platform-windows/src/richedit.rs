@@ -1448,6 +1448,7 @@ impl Editor {
                 })
         };
         let orig_units = self.text_units();
+        self.trace("replace_via_undo: start");
         let mut undone = 0usize;
         let mut matched = false;
         while undone < MAX_UNDO_STEPS && self.send(EM_CANUNDO, 0, 0).0.0 != 0 {
@@ -1456,12 +1457,14 @@ impl Editor {
                 break;
             }
             undone += 1;
+            self.trace("replace_via_undo: undid one step");
             if matches(&self.text_units()) {
                 matched = true;
                 break;
             }
         }
         if !matched {
+            self.trace("replace_via_undo: NOT MATCHED, falling back");
             for _ in 0..undone {
                 let _ = self.send(EM_REDO, 0, 0);
             }
@@ -1492,9 +1495,25 @@ impl Editor {
             .chain(Some(0))
             .collect();
         let _ = self.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
+        self.trace("replace_via_undo: replayed");
         self.invalidate_empty();
         self.host().notes.set(saved_notes);
         true
+    }
+
+    pub(crate) fn trace(&self, what: &str) {
+        if std::env::var_os("UNDO_TRACE").is_some() {
+            let can = self.send(0x00C6, 0, 0).0.0;
+            let redo = self.send(0x0455, 0, 0).0.0;
+            let name = self.send(0x0456, 0, 0).0.0;
+            println!(
+                "TRACE {:?} {what}: text={:?} canundo={can} canredo={redo} undoname={name}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap(),
+                String::from_utf16_lossy(&self.text_units())
+            );
+        }
     }
 
     /// Deletes the UTF-16 range `start..end` without pushing an undo entry

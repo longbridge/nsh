@@ -11448,8 +11448,15 @@ mod tests {
             assert!(key(&surface, &key_event(0x41, ctrl)));
             char_input(&surface, "x");
             assert_eq!(input.text(), "x", "multiline={multiline}");
+            println!("TRACE last section multiline={multiline}");
+            input.with_editor(|e| e.trace("typed x"));
+            if std::env::var_os("UNDO_STOP_GROUP").is_some() {
+                input.send(EM_STOPGROUPTYPING, 0, 0);
+            }
             raw_insert("你好世界");
+            input.with_editor(|e| e.trace("inserted"));
             process(&surface, &view, &input);
+            input.with_editor(|e| e.trace("processed"));
             assert_eq!(input.text(), "x你好", "multiline={multiline}");
             assert_eq!(input.selection(), (3, 3), "multiline={multiline}");
             assert!(key(&surface, &key_event(0x5A, ctrl)));
