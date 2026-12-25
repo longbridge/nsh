@@ -423,8 +423,9 @@ fn hidden_words_drawn_from_the_text_keep_its_typesetting() {
 
 #[test]
 fn hidden_words_are_typeset_again_where_colors_are_typeset() {
-    let mut c = three_words(
+    let mut c = three_words_with(
         false,
+        true,
         vec![style_op(14, &[("visibility", StyleValue::Str("hidden"))])],
     );
     let (_, first, content) = mounted_words(&c.commit().unwrap()).expect("mounted");
@@ -451,6 +452,7 @@ fn typewriter_letters_keep_measurements_where_colors_are_typeset() {
     let mut c = Core::new(
         FakeEngine {
             colors_at_draw: false,
+            shapes_across_paint_spans: true,
             ..FakeEngine::default()
         },
         size_pt(320.0, 480.0),
@@ -596,6 +598,216 @@ fn typewriter_letters_keep_measurements_where_colors_are_typeset() {
         (initial.0 + step, initial.1, initial.2 + step),
         "cached measurements shared across span splits"
     );
+}
+
+/// Shapes each span independently: each char is 10pt wide, and each adjacent
+/// `('A', 'V')` pair inside the same span kerns `-2pt`. Splitting `'A'` and
+/// `'V'` across spans loses that kerning, matching the web DOM and per-span
+/// metric engines where `shapes_across_paint_spans` must remain `false`.
+#[derive(Default)]
+struct SplitSensitiveEngine {
+    measures: Cell<u32>,
+}
+
+impl TextEngine for SplitSensitiveEngine {
+    /// Unwrapped span-shaped width.
+    type Prepared = f32;
+
+    fn prepare(&self, text: &AttributedText) -> f32 {
+        let units: Vec<u16> = text.text.encode_utf16().collect();
+        let mut width = 0.0f32;
+        for span in &text.spans {
+            let slice = &units[span.start as usize..span.end as usize];
+            width += slice.len() as f32 * 10.0;
+            for pair in slice.windows(2) {
+                if pair[0] == u16::from(b'A') && pair[1] == u16::from(b'V') {
+                    width -= 2.0;
+                }
+            }
+        }
+        width
+    }
+
+    fn measure(&self, &width: &f32, max_width: Option<Points>) -> Size<Points> {
+        self.measures.set(self.measures.get() + 1);
+        match max_width.map(|m| m.0) {
+            Some(max) if width > max && max > 0.0 => size_pt(max, (width / max).ceil() * 16.0),
+            _ => size_pt(width, 16.0),
+        }
+    }
+
+    fn layout(&self, &width: &f32, box_size: Size<Points>) -> TextLayout {
+        TextLayout(Arc::new((width, box_size)))
+    }
+}
+
+#[test]
+fn split_sensitive_typewriter_remeasures_on_span_boundary_changes() {
+    let mut c = Core::new(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
+    let word = "AVAVAVAV";
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(2, &[("alignItems", StyleValue::Str("flex-start"))]),
+        Op::Create {
+            id: 10,
+            tag: Tag::Text,
+        },
+    ];
+    for (i, ch) in word.bytes().enumerate() {
+        let (span, raw) = (12 + i as u32 * 2, 13 + i as u32 * 2);
+        ops.extend([
+            Op::Create {
+                id: span,
+                tag: Tag::Text,
+            },
+            style_op(span, &[("visibility", StyleValue::Str("hidden"))]),
+            Op::CreateText {
+                id: raw,
+                text: (ch as char).to_string(),
+            },
+            Op::Insert {
+                parent: span,
+                child: raw,
+                before: None,
+            },
+            Op::Insert {
+                parent: 10,
+                child: span,
+                before: None,
+            },
+        ]);
+    }
+    ops.extend([
+        Op::Insert {
+            parent: 2,
+            child: 10,
+            before: None,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ]);
+    apply(&mut c, ops);
+    let (_, _, initial_box) = mounted_words(&c.commit().unwrap()).expect("mounted");
+    assert_eq!(initial_box.size, size_pt(72.0, 16.0));
+
+    let expected_widths = [74.0, 72.0, 74.0, 72.0, 74.0, 72.0, 74.0, 72.0];
+    for (i, want_w) in expected_widths.into_iter().enumerate() {
+        let span = 12 + i as u32 * 2;
+        apply(
+            &mut c,
+            vec![style_op(
+                span,
+                &[("visibility", StyleValue::Str("visible"))],
+            )],
+        );
+        let (_, _, content) = mounted_words(&c.commit().unwrap()).expect("mounted");
+        assert_eq!(
+            content.size,
+            size_pt(want_w, 16.0),
+            "step {}: split-sensitive engine must keep exact kerning width",
+            i + 1
+        );
+    }
+}
+
+#[test]
+fn split_sensitive_static_texts_do_not_share_measure_cache_across_span_cuts() {
+    let mut c = Core::new(SplitSensitiveEngine::default(), size_pt(320.0, 480.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("alignItems", StyleValue::Str("flex-start"))]),
+            Op::Create {
+                id: 10,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 11,
+                text: "AVAVAVAV".into(),
+            },
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 10,
+                before: None,
+            },
+            Op::Create {
+                id: 20,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 22,
+                tag: Tag::Text,
+            },
+            style_op(22, &[("color", StyleValue::Str("#ff0000"))]),
+            Op::CreateText {
+                id: 23,
+                text: "A".into(),
+            },
+            Op::Insert {
+                parent: 22,
+                child: 23,
+                before: None,
+            },
+            Op::Create {
+                id: 24,
+                tag: Tag::Text,
+            },
+            style_op(24, &[("color", StyleValue::Str("#0000ff"))]),
+            Op::CreateText {
+                id: 25,
+                text: "VAVAVAV".into(),
+            },
+            Op::Insert {
+                parent: 24,
+                child: 25,
+                before: None,
+            },
+            Op::Insert {
+                parent: 20,
+                child: 22,
+                before: None,
+            },
+            Op::Insert {
+                parent: 20,
+                child: 24,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 20,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let content_of = |target: NodeId| {
+        batch.items.iter().find_map(|item| match item {
+            MountItem::Text { id, content, .. } if *id == target => Some(*content),
+            _ => None,
+        })
+    };
+    assert_eq!(content_of(10).unwrap().size, size_pt(72.0, 16.0));
+    assert_eq!(content_of(20).unwrap().size, size_pt(74.0, 16.0));
 }
 
 /// A GPU view named from JS gets its registered renderer's source with its

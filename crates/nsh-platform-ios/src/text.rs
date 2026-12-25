@@ -1673,6 +1673,12 @@ impl TextEngine for CoreTextEngine {
         prepare_options(self, text, alignments, options.indent)
     }
 
+    fn shapes_across_paint_spans(&self) -> bool {
+        // CoreText shapes the full CFAttributedString across color, decoration,
+        // and background attribute runs.
+        true
+    }
+
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {
         let width = max_width.map_or(CGFloat::MAX, |w| w.0 as CGFloat);
         let last = (prepared.max_lines > 0).then(|| prepared.last_line(prepared.max_lines, width));

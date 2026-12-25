@@ -550,6 +550,11 @@ impl TextEngine for CellTextEngine {
         Some(self.cells.height() * ascent as f32)
     }
 
+    fn shapes_across_paint_spans(&self) -> bool {
+        // Cell widths depend only on grapheme widths and attachments, never on span breaks.
+        true
+    }
+
     fn layout(&self, text: &Self::Prepared, size: Size<Points>) -> TextLayout {
         let rows = self.rows(text, Some(size.width));
         let text = &text.text;

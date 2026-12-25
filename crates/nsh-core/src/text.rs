@@ -668,16 +668,22 @@ impl AttachmentAlignments {
         self.values.is_empty() && self.baselines.is_empty() && self.shifts.is_empty()
     }
 
-    /// The text's layout hash including attachment alignment.
-    pub fn layout_hash(&self, text: &AttributedText) -> u64 {
+    /// Whether the two texts have the same layout hash when `merge_paint_spans`
+    /// controls whether adjacent paint-only spans coalesce.
+    pub(crate) fn layout_hash_for(&self, text: &AttributedText, merge_paint_spans: bool) -> u64 {
         if self.is_empty() {
-            return text.layout_hash();
+            return text.layout_hash_for(merge_paint_spans);
         }
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        text.layout_hash().hash(&mut h);
+        text.layout_hash_for(merge_paint_spans).hash(&mut h);
         self.hash(&mut h);
         h.finish()
+    }
+
+    /// The text's layout hash including attachment alignment.
+    pub fn layout_hash(&self, text: &AttributedText) -> u64 {
+        self.layout_hash_for(text, false)
     }
 }
 
@@ -1504,6 +1510,21 @@ impl AttributedText {
     /// True if both texts lay out identically: same characters, runs,
     /// metrics and alignment. Decorative attributes (colors) are ignored.
     pub fn layout_eq(&self, other: &Self) -> bool {
+        self.layout_eq_for(other, false)
+    }
+
+    /// Like [`Self::layout_eq`], coalescing contiguous non-empty spans whose
+    /// layout metrics match when `merge_paint_spans` is `true`
+    /// ([`TextEngine::shapes_across_paint_spans`]).
+    pub(crate) fn layout_eq_for(&self, other: &Self, merge_paint_spans: bool) -> bool {
+        let spans_eq = if merge_paint_spans {
+            spans_layout_eq(&self.spans, &other.spans)
+        } else {
+            self.spans.len() == other.spans.len()
+                && self.spans.iter().zip(&other.spans).all(|(a, b)| {
+                    a.start == b.start && a.end == b.end && a.style.layout_eq(&b.style)
+                })
+        };
         self.align == other.align
             && self.paragraph_strut_layout_eq(other)
             && self.writing_direction == other.writing_direction
@@ -1514,12 +1535,17 @@ impl AttributedText {
             && self.no_wrap == other.no_wrap
             && self.text == other.text
             && self.attachments == other.attachments
-            && spans_layout_eq(&self.spans, &other.spans)
+            && spans_eq
     }
 
     /// A 64-bit hash of everything [`AttributedText::layout_eq`] compares.
     /// SipHash (not Fx): it keys a cache without a full equality check.
     pub fn layout_hash(&self) -> u64 {
+        self.layout_hash_for(false)
+    }
+
+    /// Like [`Self::layout_hash`], matching [`Self::layout_eq_for`].
+    pub(crate) fn layout_hash_for(&self, merge_paint_spans: bool) -> u64 {
         let mut h = std::hash::DefaultHasher::new();
         self.text.hash(&mut h);
         let strut = self.paragraph_strut_or_first();
@@ -1542,20 +1568,31 @@ impl AttributedText {
         )
             .hash(&mut h);
         (self.max_lines, self.ellipsize, self.no_wrap).hash(&mut h);
-        for (start, end, style) in layout_runs(&self.spans) {
-            (start, end, style.font_weight).hash(&mut h);
-            (
-                style.font_family,
-                style.italic,
-                style.font_variant,
-                style.font_feature_settings,
-                style.font_variation_settings,
-            )
-                .hash(&mut h);
-            points_bits(style.font_size).hash(&mut h);
-            points_bits(style.line_height).hash(&mut h);
-            points_bits(style.letter_spacing).hash(&mut h);
-            points_bits(style.baseline_shift).hash(&mut h);
+        let hash_run =
+            |h: &mut std::hash::DefaultHasher, start: u32, end: u32, style: &ResolvedTextStyle| {
+                (start, end, style.font_weight).hash(h);
+                (
+                    style.font_family,
+                    style.italic,
+                    style.font_variant,
+                    style.font_feature_settings,
+                    style.font_variation_settings,
+                )
+                    .hash(h);
+                points_bits(style.font_size).hash(h);
+                points_bits(style.line_height).hash(h);
+                points_bits(style.letter_spacing).hash(h);
+                points_bits(style.baseline_shift).hash(h);
+            };
+        if merge_paint_spans {
+            for (start, end, style) in layout_runs(&self.spans) {
+                hash_run(&mut h, start, end, style);
+            }
+        } else {
+            self.spans.len().hash(&mut h);
+            for span in &self.spans {
+                hash_run(&mut h, span.start, span.end, &span.style);
+            }
         }
         for a in &self.attachments {
             (a.index, points_bits(a.width), points_bits(a.height)).hash(&mut h);
@@ -1777,6 +1814,19 @@ pub trait TextEngine {
         false
     }
 
+    /// Whether adjacent spans that differ only in paint attributes (colors,
+    /// decorations, backgrounds and [`ResolvedTextStyle::hidden`]) shape and
+    /// measure identically to a single merged span.
+    ///
+    /// Defaults to `false`, because engines that shape each span separately
+    /// (such as the web DOM or platforms attaching metric spans per run) may
+    /// produce a different advance across a span boundary. Engines that shape
+    /// across paint-only boundaries can override this to `true` so visibility
+    /// and color-only changes keep cached measurements.
+    fn shapes_across_paint_spans(&self) -> bool {
+        false
+    }
+
     /// The final layout in a box of exactly `size`, for drawing.
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout;
 
@@ -1903,6 +1953,10 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
 
     fn draws_colors_from_text(&self) -> bool {
         (**self).draws_colors_from_text()
+    }
+
+    fn shapes_across_paint_spans(&self) -> bool {
+        (**self).shapes_across_paint_spans()
     }
 
     fn uniform_input_line_height(&self) -> bool {
@@ -3557,12 +3611,17 @@ mod tests {
             },
         );
         assert_eq!(split.spans.len(), 5);
-        assert!(whole.layout_eq(&split));
-        assert!(split.layout_eq(&whole));
-        assert_eq!(whole.layout_hash(), split.layout_hash());
+        // Without engine opt-in (`merge_paint_spans = false`), span boundaries stay distinct.
+        assert!(!whole.layout_eq(&split));
+        assert!(!split.layout_eq(&whole));
+        assert_ne!(whole.layout_hash(), split.layout_hash());
+        // With `merge_paint_spans = true`, paint-only and hidden splits coalesce.
+        assert!(whole.layout_eq_for(&split, true));
+        assert!(split.layout_eq_for(&whole, true));
+        assert_eq!(whole.layout_hash_for(true), split.layout_hash_for(true));
 
         // Revealing hidden letters one by one moves and merges span joints
-        // without changing layout identity or hash.
+        // without changing layout identity or hash when coalescing is enabled.
         for revealed in 0..=5 {
             let mut step = AttributedText {
                 paragraph_strut: Some(base),
@@ -3570,8 +3629,8 @@ mod tests {
             };
             step.push(&"hello"[..revealed], base);
             step.push(&"hello"[revealed..], base.hide());
-            assert!(whole.layout_eq(&step));
-            assert_eq!(whole.layout_hash(), step.layout_hash());
+            assert!(whole.layout_eq_for(&step, true));
+            assert_eq!(whole.layout_hash_for(true), step.layout_hash_for(true));
         }
 
         // Empty spans in a directly constructed text are skipped, and `-0.0`
@@ -3624,8 +3683,22 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert!(whole.layout_eq(&with_empty));
-        assert_eq!(whole.layout_hash(), with_empty.layout_hash());
+        assert!(whole.layout_eq_for(&with_empty, true));
+        assert_eq!(
+            whole.layout_hash_for(true),
+            with_empty.layout_hash_for(true)
+        );
+        // Even without coalescing, `-0.0` matches `+0.0` for identical span shapes.
+        let mut neg_whole = AttributedText {
+            paragraph_strut: Some(ResolvedTextStyle {
+                line_height: Points(-0.0),
+                ..base
+            }),
+            ..Default::default()
+        };
+        neg_whole.push("hello", neg_zero);
+        assert!(whole.layout_eq(&neg_whole));
+        assert_eq!(whole.layout_hash(), neg_whole.layout_hash());
 
         let mut att_pos = whole.clone();
         att_pos.attachments.push(TextAttachment {
@@ -3641,6 +3714,8 @@ mod tests {
         });
         assert!(att_pos.layout_eq(&att_neg));
         assert_eq!(att_pos.layout_hash(), att_neg.layout_hash());
+        assert!(att_pos.layout_eq_for(&att_neg, true));
+        assert_eq!(att_pos.layout_hash_for(true), att_neg.layout_hash_for(true));
     }
 
     #[test]
@@ -3704,6 +3779,8 @@ mod tests {
             assert!(!whole.layout_eq(&mixed), "metric change must not coalesce");
             assert!(!mixed.layout_eq(&whole), "symmetric");
             assert_ne!(whole.layout_hash(), mixed.layout_hash());
+            assert!(!whole.layout_eq_for(&mixed, true));
+            assert_ne!(whole.layout_hash_for(true), mixed.layout_hash_for(true));
         }
 
         // Non-contiguous spans with a gap never coalesce across the gap.
@@ -3727,6 +3804,8 @@ mod tests {
         assert!(!whole.layout_eq(&gapped));
         assert!(!gapped.layout_eq(&whole));
         assert_ne!(whole.layout_hash(), gapped.layout_hash());
+        assert!(!whole.layout_eq_for(&gapped, true));
+        assert_ne!(whole.layout_hash_for(true), gapped.layout_hash_for(true));
 
         // A shorter span list never matches a longer one sharing its prefix.
         let short = AttributedText {
@@ -3742,6 +3821,8 @@ mod tests {
         assert!(!short.layout_eq(&gapped));
         assert!(!gapped.layout_eq(&short));
         assert_ne!(short.layout_hash(), gapped.layout_hash());
+        assert!(!short.layout_eq_for(&gapped, true));
+        assert_ne!(short.layout_hash_for(true), gapped.layout_hash_for(true));
     }
 
     #[test]
