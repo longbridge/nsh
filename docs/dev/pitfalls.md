@@ -562,6 +562,10 @@ Things that were found the hard way. Read the section of the area you change bef
   it and show: a view that only places absolute children (`DataTable`'s row origins) needs the size of what it holds;
   1 × 1 works only until it is scrolled away. It also stops at views an ancestor clips away
   (`native_view.rs` `cut_from_table` leaves out the rows a table keeps beyond its edges).
+- **iOS, VoiceOver's three-finger swipe asks each view up from the element** (`accessibilityScroll:`). A `DataTable`'s cells
+  are beside its scroll views, not in them, so UIKit finds nothing to scroll: a `grid` or `table` pages the scroll view
+  inside it (`native_view.rs` `page_inside`). A state is said only on an element, so what a selected row or cell holds
+  carries the selected trait (`in_selected`), except controls, which say their own.
 - **iOS, VoiceOver's increment / decrement**: VoiceOver calls `accessibilityIncrement` / `accessibilityDecrement`
   (swipe up / down) only on elements with `UIAccessibilityTraitAdjustable`, so an element with those actions gets the
   trait on top of its role's (`native_view.rs` `traits`; an image with them is announced as an adjustable image). It
