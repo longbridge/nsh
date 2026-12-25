@@ -9263,19 +9263,19 @@ impl<M: TextEngine> Core<M> {
         else {
             return;
         };
-        let focus = self
+        let focused = self
             .focus
             .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id));
-        let window = focus.map_or(crate::ROOT_ID, |(key, _)| self.key_window(key));
+        let window = focused.map_or(crate::ROOT_ID, |(key, _)| self.key_window(key));
         let focus = KeyFocus {
-            editing: focus.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
+            editing: focused.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
             ..KeyFocus::default()
         };
         let mut below = binding;
         loop {
             let found = keymap.find_below(below, window, keystroke, focus, false);
             let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
-                return;
+                break;
             };
             if id < crate::element::keys::FIRST_ID {
                 self.events.push(JsEvent::Event(
@@ -9291,6 +9291,35 @@ impl<M: TextEngine> Core<M> {
             }
             below = id;
         }
+        // The platform took the key as used, so an Escape in a dialog, which
+        // closes it unused, goes back from here, in the dialog's window.
+        let escape = crate::keymap::Keystroke {
+            modifiers: crate::keymap::Modifiers::default(),
+            key: crate::keymap::Key::Escape,
+        };
+        if keystroke == escape && focused.is_some_and(|(key, _)| self.in_modal(key, window)) {
+            let _ = self.apply_op(Op::Command {
+                id: window,
+                command: Command::Back,
+            });
+        }
+    }
+
+    /// Whether `key` is inside a dialog of `window`, its window (whose own
+    /// root is a modal too, but no dialog).
+    fn in_modal(&self, key: Key, window: NodeId) -> bool {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.id == window {
+                return false;
+            }
+            if node.kind == Kind::Modal {
+                return true;
+            }
+            k = node.parent;
+        }
+        false
     }
 
     fn apply_action(&mut self, action: Action) {

@@ -1031,7 +1031,7 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
             );
         }
         Command::Haptic(haptic) => perform_haptic(*haptic),
-        Command::Back => crate::navigation::default_back(surface),
+        Command::Back => crate::navigation::default_back(surface, id),
         Command::ExitApp => {
             // Closing calls the window delegate synchronously, which stops
             // the surface and clears its mounter. Wait until this batch has

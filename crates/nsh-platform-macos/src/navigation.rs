@@ -1580,15 +1580,17 @@ fn go_back_in(surface: &Rc<Surface>, root: &NshView) -> bool {
     }
 }
 
-/// `Command::Back`: goes back as without the app's listeners, once the
-/// batch being applied is in.
-pub(crate) fn default_back(surface: &Rc<Surface>) {
+/// `Command::Back`: goes back as without the app's listeners in window
+/// `window` (its root), if it is still open, once the batch being applied
+/// is in.
+pub(crate) fn default_back(surface: &Rc<Surface>, window: NodeId) {
     let key = surface.key();
     dispatch2::DispatchQueue::main().exec_async(move || {
         if let Some(surface) = Surface::with_key(key)
+            && let Some(root) = crate::window::root_view(&surface, window)
             && let Ok(mut nav) = surface.nav.try_borrow_mut()
         {
-            crate::surface::quiet(|| nav.default_back(&surface, &surface.root));
+            crate::surface::quiet(|| nav.default_back(&surface, &root));
         }
     });
 }

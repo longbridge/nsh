@@ -337,7 +337,9 @@ shows it as `selected`, the caret being hidden. An atom drawn without a node vie
 turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
 a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it, and elsewhere it
 passes the key on to the binding below the editor's (`KeyBindingHandle::pass_on`), so the app's Escape shortcut
-runs (Escape stays bound for the plugins' own, a suggestion's). Any other key left at the end goes on the same way, an app's
+runs (Escape stays bound for the plugins' own, a suggestion's). With no such binding, an Escape inside a dialog goes
+back in its window (`Command::Back` to the window's root, from the core's `pass_key`), as one nothing used would: the
+platform took the key for the editor's. Any other key left at the end goes on to the app's bindings the same way, an app's
 Command+S, unless it repeats while held (`Rv::pass_on`). What follows the plugins is `key_default`. A key a JS plugin
 captured (`captureKeys`) is taken at once, so the press never waits for JS; `hand_back_later` awaits the handler's
 answer and, when it is `false` (ProseMirror's `handleKeyDown` returning `false`), runs `key_default` for the key in

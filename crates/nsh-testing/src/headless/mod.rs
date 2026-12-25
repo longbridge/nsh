@@ -1743,8 +1743,8 @@ impl Headless {
                 EventPayload::file_answer(id, paths),
             );
         }
-        if self.screen.take_back_asked() {
-            self.go_back(false);
+        if let Some(window) = self.screen.take_back_asked() {
+            self.go_back_to(self.screen.back_target_in(window));
         }
         // A page's history follows its pages, dialogs and address.
         self.sync_history();
@@ -2454,7 +2454,7 @@ impl Headless {
         {
             return self.done();
         }
-        if !self.go_back(true) {
+        if !self.go_back() {
             return Err(format!(
                 "{}; {}",
                 failure::NOTHING_TO_GO_BACK_FROM,
@@ -2469,7 +2469,7 @@ impl Headless {
     /// `keyboard.press("escape")` that have already run them).
     pub(super) fn back_step(&mut self) -> Result<(), String> {
         self.step("back");
-        if !self.go_back(true) {
+        if !self.go_back() {
             return Err(format!(
                 "{}; {}",
                 failure::NOTHING_TO_GO_BACK_FROM,
@@ -2501,20 +2501,23 @@ impl Headless {
         self.done()
     }
 
-    /// Goes back as a platform does; false when nothing could. `ask`: the
+    /// Goes back as a platform does; false when nothing could. The
     /// root's back listener hears it first, outside dialogs (the overlays'
     /// `onCancel`, `BackHandler`; what none takes comes back as the app's
     /// `Command::Back`, which goes back without asking).
-    fn go_back(&mut self, ask: bool) -> bool {
+    fn go_back(&mut self) -> bool {
         let control = self.engine.control();
         let target = self.screen.back_target();
-        if ask
-            && !matches!(target, Back::Close { .. })
-            && self.screen.hears(ROOT_ID, EventKind::BackPress)
+        if !matches!(target, Back::Close { .. }) && self.screen.hears(ROOT_ID, EventKind::BackPress)
         {
             control.dispatch_event(ROOT_ID, EventKind::BackPress, EventPayload::None);
             return true;
         }
+        self.go_back_to(target)
+    }
+
+    fn go_back_to(&mut self, target: Back) -> bool {
+        let control = self.engine.control();
         match target {
             Back::Pop(screen) => {
                 // Platforms tell a page that listens of every back press.

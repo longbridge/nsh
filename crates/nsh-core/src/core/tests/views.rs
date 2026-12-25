@@ -6787,6 +6787,97 @@ fn PassesOn() -> impl IntoElement {
         .child(input())
 }
 
+/// `key` bound only to pass it on, around an input in a dialog or not, in
+/// a window of the app's own or the main one.
+#[component]
+fn PassesOnAround(props: PassesOnAroundProps) -> impl IntoElement {
+    let PassesOnAroundProps { key, dialog, own } = props;
+    let content = move || {
+        let handle = Rc::new(std::cell::RefCell::new(
+            None::<crate::element::KeyBindingHandle>,
+        ));
+        let always = KeyOptions {
+            when: crate::keymap::When::Always,
+            ..Default::default()
+        };
+        let bound = crate::element::on_key_with_handle(&key, always, {
+            let handle = handle.clone();
+            move |_| {
+                if let Some(handle) = handle.borrow().as_ref() {
+                    handle.pass_on();
+                }
+            }
+        });
+        *handle.borrow_mut() = Some(bound);
+        if dialog {
+            view().child(crate::element::modal().child(view().child(input())))
+        } else {
+            view().child(input())
+        }
+    };
+    if own {
+        view().child(crate::element::desktop::window().id("own").content(content))
+    } else {
+        content()
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PassesOnAroundProps {
+    key: String,
+    dialog: bool,
+    own: bool,
+}
+
+#[test]
+fn a_passed_on_escape_nothing_takes_goes_back_only_in_a_dialog() {
+    for (key, dialog, focused, backs) in [
+        ("escape", true, true, 1),
+        ("escape", true, false, 0),
+        ("escape", false, true, 0),
+        ("shift+escape", true, true, 0),
+        ("ctrl+s", true, true, 0),
+    ] {
+        for own in [false, true] {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os: crate::platform::Os::MacOs,
+                ..Default::default()
+            });
+            c.mount_root(&Root::new::<PassesOnAround>(move || PassesOnAroundProps {
+                key: key.into(),
+                dialog,
+                own,
+            }));
+            let (passing, input) = passing_binding_and_input(&c.commit().unwrap());
+            let window = c.key_window(c.key(input).unwrap());
+            assert_eq!(window != ROOT_ID, own);
+            if focused {
+                c.set_states(input, crate::tailwind::state::FOCUSED);
+                c.commit();
+            }
+            assert!(fire_binding(&mut c, passing));
+            let went: Vec<NodeId> = c
+                .commit()
+                .iter()
+                .flat_map(|batch| &batch.items)
+                .filter_map(|i| match i {
+                    MountItem::Command {
+                        id,
+                        command: crate::Command::Back,
+                    } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                went,
+                vec![window; backs],
+                "{key}, dialog {dialog}, focused {focused}, own window {own}"
+            );
+        }
+    }
+}
+
 /// The newest binding of the table, and the input.
 fn passing_binding_and_input(batch: &MountBatch) -> (u32, NodeId) {
     let binding = batch.items.iter().rev().find_map(|i| match i {

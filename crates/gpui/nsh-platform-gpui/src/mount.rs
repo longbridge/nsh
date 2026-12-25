@@ -622,7 +622,7 @@ impl Mounter {
                     crate::native::command(surface, view, command);
                 }
             }
-            Command::Back => crate::navigation::default_back(surface),
+            Command::Back => crate::navigation::default_back(surface, id),
             Command::Desktop(command) => crate::window::command(surface, id, view, command),
             other => crate::system::command(surface, id, other),
         }
