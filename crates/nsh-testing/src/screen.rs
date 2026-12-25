@@ -4616,20 +4616,39 @@ impl Screen {
         None
     }
 
-    /// The innermost scroll view at `id` or around it that a wheel by
-    /// `delta` moves, within `id`'s window: the core's own choice for a
-    /// wheel ([`nsh_core::input::scroll_target`]) — scroll views along the
-    /// wheel's axis first (a vertical wheel over a horizontal carousel
-    /// scrolls the page around it), an inner one passing the wheel on at
-    /// its edge, and a disabled (`.scrollable(false)`) one taking nothing.
-    pub(crate) fn wheel_scroll(&self, id: NodeId, delta: Point<Points>) -> Option<NodeId> {
-        nsh_core::input::scroll_target(
-            self.window_chain(id),
-            delta.x,
-            delta.y,
-            |&id| self.scroll(id).map(|scroll| scroll.horizontal),
-            |&id| self.scroll_can_move(id, delta),
-        )
+    /// The scroll views at `id` or around it that a wheel by `delta` moves,
+    /// within `id`'s window, and how far each one: the innermost the core
+    /// picks for a wheel ([`nsh_core::input::scroll_target`]) — scroll views
+    /// along the wheel's axis first (a vertical wheel over a horizontal
+    /// carousel scrolls the page around it), an inner one passing the wheel
+    /// on at its edge, and a disabled (`.scrollable(false)`) one taking
+    /// nothing — and, for a diagonal one, the one that takes its other axis
+    /// ([`nsh_core::input::touchpad_target`]). The wheel is a touchpad's
+    /// whole scroll.
+    pub(crate) fn wheel_scrolls(
+        &self,
+        id: NodeId,
+        delta: Point<Points>,
+    ) -> Vec<(NodeId, Point<Points>)> {
+        let views = self.window_chain(id);
+        let axis = |&id: &NodeId| self.scroll(id).map(|scroll| scroll.horizontal);
+        let takes = |&id: &NodeId, by: Point<Points>| self.scroll_can_move(id, by);
+        let target = nsh_core::input::scroll_target(views.clone(), delta.x, delta.y, axis, |id| {
+            takes(id, delta)
+        });
+        let joins = |&id: &NodeId| {
+            self.scroll(id)
+                .is_some_and(|scroll| scroll.behavior.pans_freely())
+        };
+        let Some((view, mut cross)) =
+            nsh_core::input::touchpad_target(views, target, delta, axis, takes, joins)
+        else {
+            return Vec::new();
+        };
+        let step = cross.step(delta, takes);
+        std::iter::once((view, step.own))
+            .chain(step.across)
+            .collect()
     }
 
     /// Whether scroll view `id` can move by `delta` (positive moves the
