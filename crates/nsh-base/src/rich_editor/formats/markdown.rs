@@ -18,7 +18,6 @@
 //! controls in angle brackets.
 //! The writer escapes plain URLs and email addresses so they stay unlinked.
 //! When bold and italic start together, the longer run opens first.
-//! Character references keep Unicode spaces inside emphasis and strikethrough.
 //! Headings use character references for leading and trailing spaces and tabs.
 //! Multiline headings use setext underlines where possible. A hard break
 //! at the end or in levels three to six reads back as a text newline.
@@ -46,7 +45,7 @@ use serde_json::Value;
 use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions, block_image};
 use crate::{
     mdast_parse::{html_end, to_mdast},
-    mdast_tree::{Mdast, is_punctuation, plain_text},
+    mdast_tree::{Mdast, plain_text},
     rich_editor::{
         model::{Attrs, Fragment, Mark, Node, Schema},
         tables::{TableRole, colspan, rowspan, table_node_types, table_role},
@@ -876,7 +875,7 @@ fn image_text(node: &Node) -> String {
     };
     format!(
         "![{}]({})",
-        escape(attr("alt"), false, true),
+        escape(attr("alt"), false, true, 0),
         destination(attr("src"), attr("title"))
     )
 }
@@ -1127,6 +1126,14 @@ impl Writer<'_> {
     /// A textblock's inline content with its marks.
     fn inline(&self, block: &Fragment, heading_level: Option<u64>) -> String {
         let n = self.names;
+        // Unicode spaces prevent emphasis and strike delimiters from opening
+        // or closing. They are ordinary text in link labels and paragraphs.
+        let edge_space = |c: char, marks: &[Mark]| {
+            matches!(c, ' ' | '\t')
+                || (c >= '\u{a0}'
+                    && c.is_whitespace()
+                    && marks.iter().any(|m| m.ty.name() != n.link))
+        };
         let mut out = String::new();
         let mut open: Vec<Mark> = Vec::new();
         let mut line_start = true;
@@ -1160,23 +1167,13 @@ impl Writer<'_> {
                     (m.ty.name() == n.strong || m.ty.name() == n.emphasis)
                         && m.is_in_set(&open[keep..])
                 });
-            // The '&' and ';' of a reference count as punctuation. A word
-            // touching the other side of the delimiter needs a reference
-            // too. Check the node in case its only space is already encoded.
-            let after_space = keep < open.len()
-                && keep == marks.len()
-                && open[keep].ty.name() != n.link
-                && block
-                    .child(i - 1)
-                    .text()
-                    .is_some_and(|s| s.ends_with(is_unicode_space));
             // Close the open marks this child does not continue, from the
             // innermost, with trailing whitespace moved after them.
             if keep < open.len() {
-                let trimmed = out.trim_end_matches([' ', '\t']).len();
+                let trimmed = out.trim_end_matches(|c| edge_space(c, &open[keep..])).len();
                 let ws = out.split_off(trimmed);
                 for mark in open.drain(keep..).rev() {
-                    self.close(&mark, &mut out);
+                    out.push_str(&self.close(&mark));
                 }
                 out.push_str(&ws);
             }
@@ -1203,7 +1200,17 @@ impl Writer<'_> {
                     // same line ending references as a link label.
                     let single_line =
                         heading_level.is_some_and(|level| heading_needs_references(text, level));
-                    escape(text, line_start, linked || single_line)
+                    // A bare www. can become a link once the leading
+                    // spaces move outside the opening delimiter.
+                    let start = if keep < marks.len() {
+                        text.len()
+                            - text
+                                .trim_start_matches(|c| edge_space(c, &marks[keep..]))
+                                .len()
+                    } else {
+                        0
+                    };
+                    escape(text, line_start, linked || single_line, start)
                 }
             } else if child.ty().name() == n.hard_break {
                 // A hard break needs a following line in the same block.
@@ -1237,18 +1244,10 @@ impl Writer<'_> {
                 // must touch the text to open. When nothing follows the
                 // whitespace (or the node has no Markdown form), skip
                 // opening marks so they do not close empty.
-                let trimmed = content.trim_start_matches([' ', '\t']);
+                let trimmed = content.trim_start_matches(|c| edge_space(c, &marks[keep..]));
                 out.push_str(&content[..content.len() - trimmed.len()]);
                 if !trimmed.is_empty() {
                     self.nest_emphasis(&mut marks, keep, &block.children()[i + 1..], &out);
-                    let space = trimmed.starts_with(is_unicode_space)
-                        && marks.last().is_some_and(|m| m.ty.name() != n.link);
-                    if space
-                        && marks[keep].ty.name() != n.link
-                        && out.ends_with(needs_outer_reference)
-                    {
-                        reference_last(&mut out);
-                    }
                     for mark in &marks[keep..] {
                         // A `!` before a link's `[` would make it an image.
                         // `escape` sees one text node at a time, so such a
@@ -1259,21 +1258,17 @@ impl Writer<'_> {
                         out.push_str(&self.open(mark));
                     }
                     open.extend_from_slice(&marks[keep..]);
-                    push_after_mark(&mut out, trimmed, space);
+                    out.push_str(trimmed);
                 }
             } else {
-                push_after_mark(
-                    &mut out,
-                    &content,
-                    after_space && content.starts_with(needs_outer_reference),
-                );
+                out.push_str(&content);
             }
             line_start = out.ends_with('\n');
         }
-        let trimmed = out.trim_end_matches([' ', '\t']).len();
+        let trimmed = out.trim_end_matches(|c| edge_space(c, &open)).len();
         let ws = out.split_off(trimmed);
         for mark in open.drain(..).rev() {
-            self.close(&mark, &mut out);
+            out.push_str(&self.close(&mark));
         }
         out.push_str(&ws);
         // Keep the reference outside the marks. Leave blank paragraphs alone.
@@ -1349,7 +1344,7 @@ impl Writer<'_> {
         }
     }
 
-    fn close(&self, mark: &Mark, out: &mut String) {
+    fn close(&self, mark: &Mark) -> String {
         if mark.ty.name() == self.names.link {
             let attr = |k: &str| {
                 mark.attrs
@@ -1358,40 +1353,11 @@ impl Writer<'_> {
                     .unwrap_or("")
                     .to_string()
             };
-            let _ = write!(out, "]({})", destination(&attr("href"), &attr("title")));
+            format!("]({})", destination(&attr("href"), &attr("title")))
         } else {
-            if out.ends_with(is_unicode_space) {
-                reference_last(out);
-            }
-            out.push_str(&self.open(mark));
+            self.open(mark)
         }
     }
-}
-
-/// A literal space just inside an emphasis or strike delimiter disables it.
-/// ASCII spaces and tabs move outside as before. A numeric reference for a
-/// C1 control (U+0085) would decode to the replacement character.
-fn is_unicode_space(c: char) -> bool {
-    c >= '\u{a0}' && c.is_whitespace()
-}
-
-fn needs_outer_reference(c: char) -> bool {
-    // A word beside a mark need not initialize the Unicode punctuation regex.
-    c.is_alphanumeric() || (!c.is_whitespace() && !c.is_control() && !is_punctuation(c))
-}
-
-fn reference_last(out: &mut String) {
-    let c = out.pop().unwrap();
-    let _ = write!(out, "&#{};", u32::from(c));
-}
-
-fn push_after_mark(out: &mut String, mut text: &str, reference_first: bool) {
-    if reference_first {
-        let c = text.chars().next().unwrap();
-        let _ = write!(out, "&#{};", u32::from(c));
-        text = &text[c.len_utf8()..];
-    }
-    out.push_str(text);
 }
 
 fn prefix_lines(text: &str, prefix: &str, empty: &str) -> String {
@@ -1609,7 +1575,8 @@ fn autolink_separator(before: &str, rest: &[char]) -> bool {
 /// Escapes text so it reads back as the same text: the characters that
 /// open inline syntax everywhere, and what starts a block at a line's
 /// start (`#`, `>`, list markers, setext underlines).
-fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
+/// `start` counts the leading bytes of whitespace outside the marks.
+fn escape(text: &str, mut line_start: bool, in_label: bool, start: usize) -> String {
     let inline_special = |c| matches!(c, '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '~' | '|');
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
@@ -1662,7 +1629,9 @@ fn escape(text: &str, mut line_start: bool, in_label: bool) -> String {
                 out.push('\\')
             }
             '!' if chars.get(i + 1) == Some(&'[') => out.push('\\'),
-            ':' | '.' | '@' if escape_autolinks && autolink_separator(&out, &chars[i..]) => {
+            ':' | '.' | '@'
+                if escape_autolinks && autolink_separator(&out[start..], &chars[i..]) =>
+            {
                 out.push('\\')
             }
             _ => {}
@@ -2279,45 +2248,6 @@ mod tests {
     }
 
     #[test]
-    fn unicode_spaces_inside_mark_delimiters_round_trip() {
-        for md in [
-            "**&#160;Plan**\n",
-            "## *计划&#12288;*\n",
-            "a ~~&#8239;old&#8239;~~ b\n",
-            "**one *&#8195;two&#160;* three**\n",
-            "[**&#160;Plan&#12288;**](/guide)\n",
-            "***&#160;***\n",
-            "（**&#160;计划&#12288;**）\n",
-        ] {
-            assert_eq!(round_trip(md).1, md);
-        }
-    }
-
-    #[test]
-    fn marked_unicode_spaces_next_to_words_round_trip() {
-        for md in [
-            "pla&#110;**&#160;A**",
-            "*A&#160;*&#112;lan",
-            "&#30002;~~&#12288;计划&#12288;~~&#20057;",
-            "&#97;**&#160;**&#98;",
-            "e&#769;**&#160;Plan**",
-        ] {
-            round_trip(md);
-        }
-    }
-
-    #[test]
-    fn unicode_spaces_away_from_mark_delimiters_stay_literal() {
-        for md in [
-            "a\u{a0}**one\u{202f}two**\u{3000}b\n",
-            "[\u{a0}Plan\u{3000}](/guide)\n",
-            "`\u{202f}code\u{a0}`\n",
-        ] {
-            assert_eq!(round_trip(md).1, md);
-        }
-    }
-
-    #[test]
     fn nested_emphasis_keeps_the_longer_mark_open() {
         for (md, expected) in [
             ("**_重要_：请保存**", "***重要*：请保存**"),
@@ -2673,6 +2603,8 @@ mod tests {
     #[test]
     fn paragraph_trailing_whitespace_round_trips() {
         for md in [
+            "\u{a0}&#32;\n",
+            "\u{3000}&#9;\n",
             "text&#32;\n",
             "text &#32;\n",
             "text\t&#9;\n",
@@ -2694,6 +2626,7 @@ mod tests {
             "first &#32;\rsecond",
             "first &#32;\r\nsecond",
             "**first &#32;\nsecond**",
+            "&#32;**&#32;\nsecond**",
             "> first &#32;\n> second",
             "- first &#32;\n  second",
         ] {
@@ -2750,6 +2683,44 @@ mod tests {
             MarkdownFormat::default().serialize(&doc).unwrap(),
             "a **b** c\n"
         );
+    }
+
+    #[test]
+    fn unicode_spaces_move_outside_emphasis_and_strikethrough() {
+        let schema = starter::schema();
+        let f = MarkdownFormat::default();
+        for (input, expected) in [
+            ("pla&#110;**&#160;A**", "plan\u{a0}**A**"),
+            ("**&#160;www.example.org**", "\u{a0}**www\\.example.org**"),
+            ("## *计划&#12288;*", "## *计划*\u{3000}"),
+            (
+                "&#30002;~~&#12288;旧&#8239;~~&#20057;",
+                "甲\u{3000}~~旧~~\u{202f}乙",
+            ),
+            (
+                "**one *&#8195;two&#160;* three**",
+                "**one \u{2003}*two*\u{a0} three**",
+            ),
+            ("***&#160;***", "\u{a0}"),
+        ] {
+            let doc = f.parse(&schema, input).unwrap();
+            let out = f.serialize(&doc).unwrap();
+            assert_eq!(out, format!("{expected}\n"));
+            let (again, stable) = round_trip(&out);
+            assert_eq!(again.text_content(), doc.text_content());
+            assert_eq!(stable, out);
+        }
+    }
+
+    #[test]
+    fn unicode_spaces_in_text_links_and_code_stay_literal() {
+        for md in [
+            "a\u{a0}**one\u{202f}two**\u{3000}b\n",
+            "[\u{a0}Plan\u{3000}](/guide)\n",
+            "`\u{202f}code\u{a0}`\n",
+        ] {
+            assert_eq!(round_trip(md).1, md);
+        }
     }
 
     #[test]

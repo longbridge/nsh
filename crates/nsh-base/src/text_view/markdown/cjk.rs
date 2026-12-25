@@ -15,9 +15,9 @@
 //! tree after parsing. `_` reads the same under both rules, and text
 //! without CJK characters is never changed.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::OnceLock};
 
-use crate::mdast_tree::is_punctuation;
+use regex::Regex;
 
 /// What is placed beside a delimiter run: a noncharacter (Unicode keeps
 /// them for a program's internal use), which `markdown-rs` classes with
@@ -160,6 +160,17 @@ fn escaped(bytes: &[u8], at: usize) -> bool {
         .count()
         % 2
         == 1
+}
+
+/// Unicode punctuation as CommonMark counts it: the general categories P
+/// (punctuation) and S (symbols).
+fn is_punctuation(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_punctuation();
+    }
+    static PUNCTUATION: OnceLock<Regex> = OnceLock::new();
+    let regex = PUNCTUATION.get_or_init(|| Regex::new(r"[\p{P}\p{S}]").expect("valid pattern"));
+    regex.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
 /// Whether `c` is a CJK character as the amendment defines it: East Asian

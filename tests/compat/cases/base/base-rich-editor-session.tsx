@@ -77,8 +77,8 @@ function App() {
     });
     step("Unicode spaces", () => {
       const md = schema.serialize(schema.parseMarkdown("**&#160;Plan&#12288;**"));
-      const run = schema.parseMarkdown(md).content?.[0].content?.[0];
-      return `${run?.marks?.[0]?.type} ${run?.text === "\u00a0Plan\u3000"}`;
+      const runs = schema.parseMarkdown(md).content?.[0].content;
+      return `${md === "\u00a0**Plan**\u3000\n"} ${runs?.[1]?.text} ${runs?.[1]?.marks?.[0]?.type}`;
     });
     step("Link label", () => {
       const label = schema.parseMarkdown('[https://example.org](/guide "Guide")').content?.[0].content?.[0];
