@@ -4238,9 +4238,21 @@ pub enum Prop {
     /// `autoCapitalize`: automatic capitalization (default `"sentences"`).
     #[prop(js = "autoCapitalize", on = INPUT)]
     AutoCapitalize(AutoCapitalize),
-    /// `autoCorrect`: the system's corrections (default true).
+    /// `autoCorrect`: the system's automatic replacements, smart quotes,
+    /// dashes and text replacement (default true), separate from `spellCheck`.
     #[prop(js = "autoCorrect", default = true, on = INPUT)]
     AutoCorrect(bool),
+    /// `spellCheck`: whether misspelled words are underlined, with the
+    /// system's suggestions. Unset follows `autoCorrect` on Android, Windows,
+    /// the web and macOS multiline fields, stays on by default on iOS, and
+    /// keeps AppKit's own state on macOS single-line fields. Linux ignores it
+    /// and resolves to `autoCorrect`; GTK draws no underline. Passwords and
+    /// read-only Windows fields never check. On Android, spelling on with
+    /// `autoCorrect` off keeps keyboard suggestions and stops automatic
+    /// correction; spelling off also stops automatic correction. On Windows,
+    /// spelling off also stops automatic replacement.
+    #[prop(js = "spellCheck", on = INPUT)]
+    SpellCheck(Option<bool>),
     /// `multiline`: several lines; return inserts a line break.
     #[prop(js = "multiline", on = INPUT)]
     Multiline(bool),
