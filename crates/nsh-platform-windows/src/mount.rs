@@ -679,6 +679,7 @@ impl Mounter {
                     self.mark_selection_dirty(surface);
                 }
                 crate::input::props_changed(surface, view);
+                crate::text_input::props_changed(surface, view, &old, props);
                 crate::access::props_changed(view);
 
                 // Moving a Select highlight changes the trigger's active descendant.
