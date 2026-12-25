@@ -293,6 +293,18 @@ The rest of the Rust face is the builder's.
   platform's engine streams it (HTTP ranges, buffering, its own cache). One
   check in the core (`allows_media`, the same as `Prop::Source` for a video).
   The disk cache does not apply to players.
+- Players open neither a `data:` URI nor a `blob:` URL (`core/audio_source.rs`,
+  not on the web): the runtime takes a `blob:` URL's bytes in the constructor,
+  so revoking it later changes nothing, and the core holds the `Open` and the
+  commands after it. The first `preload` or `play` writes the bytes to a
+  temporary file off the engine thread (`core/temp_media.rs`, shared with
+  `<Video>`); then the platform gets `Open` with its path and what was asked
+  meanwhile (the last settings, the last of successive seeks). The file goes
+  with `dispose` or the core. A malformed URI is `not-supported`, a failed
+  write `failed`, and the next `play()` tries again. An `AudioBackend` gets
+  `src` as written.
+- `Sound.load` of a `blob:` URL takes the blob's bytes in the call and loads
+  them as bytes the app gave.
 - Threads: every command goes in the commit's batch; every event comes back
   on the root as `EventKind::Audio`, dispatched to the sound's or player's
   listeners in the next JS turn (`Callback::post`).

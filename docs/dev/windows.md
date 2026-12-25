@@ -20,7 +20,9 @@ Windows 10 1809 or later (Windows 11 recommended) and:
 - LLVM provides `libclang` for the QuickJS bindings on Windows. bindgen finds LLVM in
   `C:\Program Files\LLVM`. For other installations, set `LIBCLANG_PATH` to LLVM's `bin` directory.
 
-Off Windows the crates are empty (like the other platform crates off their targets), so check them on Windows:
+Off Windows the crates are empty (like the other platform crates off their targets), so check them on Windows
+(checking `--no-default-features` for `x86_64-pc-windows-msvc` from macOS or Linux skips `cxx_guard.cpp` with a
+warning when no MSVC-like C++ compiler is available; default features still need a target C compiler for QuickJS):
 
 ```sh
 cargo clippy -p nsh-platform-windows -p nsh-windows-host -p nsh-windows-app --all-targets

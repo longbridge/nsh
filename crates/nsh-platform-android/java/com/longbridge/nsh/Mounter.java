@@ -1010,6 +1010,7 @@ final class Mounter {
         // batch that pushes it finds the page placed only now, so it is
         // focused before the frame draws.
         if (pendingFocus.id() != 0) retryFocus();
+        if (!disabledNow.isEmpty()) releaseDisabledFocus();
         settleKeyboardLeaving();
         reportMoves();
         outputs(Native.afterBatch(handle(), seq));
@@ -2738,6 +2739,7 @@ final class Mounter {
         if (v instanceof TextBox) ((TextBox) v).a11y = a;
         A11y before = a11y.get(id);
         a11y.put(id, a);
+        if ((a.state & 1) != 0 && (before == null || (before.state & 1) == 0)) disabledNow.add(v);
         a.apply(v);
         updateFocusable(id, v);
         // After the new delegate is in place: services answer by querying the node.
@@ -5052,6 +5054,43 @@ final class Mounter {
             }
         }
         v.clearFocus();
+    }
+
+    /** The views this batch disabled. */
+    private final java.util.ArrayList<View> disabledNow = new java.util.ArrayList<>();
+
+    /**
+     * A view that was disabled does not keep the keyboard focus, nor does a field or a view in it: what the user types
+     * next would still go there. At the end of the batch, where a field the batch focused has the focus already and
+     * the keyboard stays up for it.
+     */
+    private void releaseDisabledFocus() {
+        for (View v : disabledNow) {
+            View f = v.findFocus();
+            if (f == null) continue;
+            InputBox input = inputOf(f);
+            if (input != null) {
+                input.blur();
+                continue;
+            }
+            // A web view's page may have the keyboard.
+            if (f.onCheckIsTextEditor()) {
+                InputMethodManager imm = (InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);
+                imm.hideSoftInputFromWindow(f.getWindowToken(), 0);
+            }
+            releaseFocus(f);
+        }
+        disabledNow.clear();
+    }
+
+    /** Whether `v` or a view around it is disabled. */
+    boolean disabled(View v) {
+        for (View cur = v; cur != null; ) {
+            if (cur instanceof Node && !keyEnabled(((Node) cur).nodeId())) return true;
+            ViewParent parent = cur.getParent();
+            cur = parent instanceof View ? (View) parent : null;
+        }
+        return false;
     }
 
     /** An input blurring: the focus leaves its own window, not another window's. */

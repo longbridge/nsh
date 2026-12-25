@@ -232,7 +232,7 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
     let value = |n| anim.as_ref().map_or(0.0, |a| a.value(n));
     let origin = s.origin();
     for c in &s.sticky {
-        let extra = c.offset.map_or(0.0, &value);
+        let extra = c.offset.map_or(0.0, value);
         let mut shift = c.shift(origin, s.horizontal, Points(extra));
         if c.pinned {
             shift.x += bar_shift.x;
