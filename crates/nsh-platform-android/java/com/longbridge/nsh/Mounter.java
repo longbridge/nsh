@@ -1845,7 +1845,10 @@ final class Mounter {
         View v = views.get(id);
         int background = b.getInt();
         float[] radii = {b.getFloat(), b.getFloat(), b.getFloat(), b.getFloat()};
-        boolean continuous = b.getInt() != 0;
+        // encode.rs view_style: an optional CSS K only for non-round shapes.
+        int cornerFlags = b.getInt();
+        boolean continuous = (cornerFlags & 1) != 0;
+        float cornerShape = (cornerFlags & 2) != 0 ? b.getFloat() : 1;
         float[] borderWidths = {b.getFloat(), b.getFloat(), b.getFloat(), b.getFloat()};
         int[] borderColors = {b.getInt(), b.getInt(), b.getInt(), b.getInt()};
         int borderStyle = b.getInt();
@@ -1907,6 +1910,7 @@ final class Mounter {
             rippleMaskDirty(id);
             decor.borderStyle = borderStyle;
             decor.continuous = continuous;
+            decor.cornerShape = cornerShape;
             decor.originX = originXFraction ? originX : originX * density;
             decor.originXFraction = originXFraction;
             decor.originY = originYFraction ? originY : originY * density;

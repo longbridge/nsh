@@ -257,7 +257,7 @@ A side whose width is set and whose color nothing sets is drawn in the text colo
 
 | Key | Type | Rust | Description |
 |---|---|---|---|
-| `borderRadius` | `number` | `.rounded(r)`, `.rounded_lg()` | Radius of all four corners. |
+| `borderRadius` | `number` \| `"calc(...)"` | `.rounded(r)`, `.rounded_lg()` | Radius of all four corners. |
 | `borderTopLeftRadius` | `number` | `.rounded_tl(r)` | Top-left corner. |
 | `borderTopRightRadius` | `number` | `.rounded_tr(r)` | Top-right corner. |
 | `borderBottomRightRadius` | `number` | `.rounded_br(r)` | Bottom-right corner. |
@@ -267,6 +267,7 @@ A side whose width is set and whose color nothing sets is drawn in the text colo
 | `borderBottomStartRadius` | `number` | `.rounded_es(r)` | Bottom corner on the inline start side. |
 | `borderBottomEndRadius` | `number` | `.rounded_ee(r)` | Bottom corner on the inline end side. |
 | `borderCurve` | `"circular" \| "continuous"` | `.border_curve(curve)` | `"continuous"`: corners whose curvature eases into the edges, like iOS app icons. Where the box is too small the curve falls back to circular, so pills stay pills. Works on both platforms. |
+| `cornerShape` | `"round"`, `"squircle"`, `"square"`, `"bevel"`, `"scoop"`, `"notch"` or `"superellipse(K)"` | `.corner_shape(CornerShape::SQUIRCLE)` | One shape for all four corners. Defaults to `round`. Does not rescale the radius. The last of this and `borderCurve` wins. |
 
 ### Outline
 

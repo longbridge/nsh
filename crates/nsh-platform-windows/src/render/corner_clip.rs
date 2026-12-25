@@ -27,7 +27,7 @@ pub(super) fn draw_panel(
     // Partial-frame damage is handled uniformly by `DrawCx::clip_rounded`
     // (for both circular and continuous corners); this helper only splits
     // whole frames of large continuous-corner panels.
-    if cx.damage.is_some() {
+    if cx.damage.is_some() || !state.style.corner_shape().is_round() {
         return false;
     }
 

@@ -29,7 +29,8 @@
   properties keep React Native's / Yoga's defaults ("CSS's meanings" below).
 - **Extensions**, the keys and classes NSH has that CSS / Tailwind do not: `placeholderColor` (`<Input>`'s
   `InputStyle`), `selectionColor` (inputs and selectable texts), `tintColor` (`<Image>`; class `tint-*`),
-  `borderCurve` (`continuous` corners, class `corner-squircle`; the web draws them with CSS `corner-shape: superellipse()` fitted to the native curve, where the browser has it), `glassEffect` (Apple's
+  `borderCurve` (`continuous` corners, class `corner-squircle`; the web draws them with CSS `corner-shape: superellipse()` fitted to the native curve, where the browser has it),
+  `cornerShape` (a CSS shape at the specified radius, class `corner-[superellipse(2)]`), `glassEffect` (Apple's
   Liquid Glass on iOS 26 / macOS 26, NSH's own glass material on Android 13, the `backdropFilter` elsewhere; classes `glass`, `glass-clear`, `glass-none`), `glassTintColor` (the tint of that
   glass on iOS 26, macOS 26 and Android 13), `glassEffect`'s `interactive` word (`"regular interactive"`, `Glass` in `effects.rs`: interactive Liquid Glass on iOS 26 and macOS 27 and later, NSH's press response on Android 13 and later, kept in `ViewStyle::glass_interactive`; clips content to the glass shape regardless of `overflow`), `writingDirection` (a text's base direction, from
   its content by default as the platforms' text views do, beside `direction`, the layout's), `textAlignVertical` (where
@@ -148,10 +149,12 @@
   when they differ, so it follows the appearance with no `dark:`) and depends on `deps::THEME`. A number becomes
   a length in pixels (`[12px]`), except to the utilities that take a factor (`scale-*`, `takes_factor`) and after a
   `number:` hint, where it stays bare (`scale-(--press)` is `scale-[0.97]`). A `var(--name)` inside an arbitrary
-  value is replaced the same way (`rounded-[var(--radius)]` is `rounded-[12px]`); other functions there stay as
-  written, and arbitrary lengths accept a restricted `calc()` (either `length + length` / `length - length` in `px` /
-  `rem` / `pt`, or a length scaled by unitless `*` / `/` factors, with or without `_` spaces around operators:
-  `rounded-[calc(var(--radius)*0.8)]`, `text-[length:calc(var(--text-ui)*14/13)]`; `calc(env(...))` on spacing
+  value is replaced the same way (`rounded-[var(--radius)]` is `rounded-[12px]`), except that unitless tokens
+  stay bare inside `pow()` and `superellipse()`. Arbitrary lengths and TSX `borderRadius` share `calc::length`,
+  a bounded `calc()` parser (4096 bytes, 32 nesting levels, 512 primary expressions) for `px` /
+  `rem` / `pt`, parentheses, sums of like dimensions, unitless factors and unitless `pow(base, exponent)`.
+  Arbitrary values work with or without `_` spaces around operators
+  (`rounded-[calc(var(--radius)*0.8)]`, `text-[length:calc(var(--text-ui)*14/13)]`; `calc(env(...))` on spacing
   utilities keeps its own path). When the design
   tokens the app draws with change (`Core::set_tokens`, `set_host_tokens`; a host's keep the app's names they lack,
   `Tokens::over`), `Core::class_tokens_changed` drops the cached strings that name tokens and resolves
@@ -385,7 +388,15 @@
   order the widths come in, as `outlineStyle: "none"` does, `Pending`), `borderRadius` + the four `borderTopLeftRadius`-style corners, `borderCurve`
   (`continuous`: corners easing into the edges, Figma's 60% corner smoothing, shrinking to circular where the box is too
   small, so pills stay pills; the outline geometry is `nsh_core::shape::rounded_rect`, ported to `Decor.java`, where Android below API 30 casts the shadow of the smallest corner's round rect instead, as API 28 and 29 take only convex outlines and smoothed corners are not always convex; iOS layers that
-  draw their own corners use `cornerCurve`), `overflow`, `opacity`,
+  draw their own corners use `cornerCurve`), `cornerShape` (one CSS shape per view; the last of this and
+  `borderCurve` wins). `CornerShape::superellipse(k)` takes CSS K, not the power. A negative K reflects the
+  corresponding positive curve about the bevel. `shape::shaped_rect` fits the path to the radii without
+  compensating them. Use `CornerShape::compensated_radius` to preserve the diagonal cut explicitly. Web passes
+  the shape to CSS where supported, otherwise keeping the round base radius. A clipped ancestor of a backdrop
+  filter keeps the Chromium workaround (round corners); canvas captures still use `roundRect`. Native materials
+  such as Liquid Glass can be masked to the path, but their optical edges use the system's radius API.
+  A shape changes painting, not the hit area on every platform; use `clipPath` for shape-based hit testing.
+  Also `overflow`, `opacity`,
   the transform properties as CSS composes them (`Style::set_transform`: `translate`, `rotate`, `scale`, then
   `transform`, CSS's string of `translate()` / `scale()` / `rotate()` / `rotateX()` / `rotateY()` / `skew()` /
   `perspective()` functions (`transform::parse_css`) or a list of steps whose amounts may be animated values, which

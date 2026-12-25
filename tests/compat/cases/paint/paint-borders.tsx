@@ -52,6 +52,11 @@ function App() {
       />
       <View testID="circular" style={{ height: 8, borderRadius: 4, borderCurve: "circular" }} />
       <View testID="continuous" style={{ height: 8, borderRadius: 4, borderCurve: "continuous" }} />
+      <View
+        testID="superellipse"
+        class="corner-squircle"
+        style={{ height: 8, borderRadius: "calc(1px * pow(2, 2))", cornerShape: "superellipse(2)" }}
+      />
       <View style={{ direction: "ltr" }}>
         <View
           testID="ltr"

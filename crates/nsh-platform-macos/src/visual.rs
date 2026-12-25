@@ -25,9 +25,9 @@
 use std::cell::Cell;
 
 use nsh_core::{
-    BlendMode, BorderStyle, BoxShadow, ClipPath, Color, CornerRadii, Filter, GlassEffect, Gradient,
-    GradientKind, GradientSize, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial,
-    MacOsBackdropState, ViewStyle,
+    BlendMode, BorderStyle, BoxShadow, ClipPath, Color, CornerRadii, CornerShape, Filter,
+    GlassEffect, Gradient, GradientKind, GradientSize, MacOsBackdrop, MacOsBackdropBlending,
+    MacOsBackdropMaterial, MacOsBackdropState, ViewStyle,
     canvas::FillRule,
     geometry::{Points, px},
 };
@@ -53,7 +53,7 @@ use objc2_quartz_core::{
 };
 
 use crate::{
-    decor::{cg_color, inset, rounded},
+    decor::{cg_color, inset, shaped},
     view::{Container, NshView, ViewState},
 };
 
@@ -111,6 +111,7 @@ pub(crate) fn set_blend(layer: &CALayer, mode: BlendMode) {
 /// The effect layers of one view.
 #[derive(Default)]
 pub(crate) struct Visual {
+    corner_shape: CornerShape,
     /// The holder masked to all but the box, and one caster per shadow.
     shadows: Option<(Retained<CALayer>, Vec<Retained<CAShapeLayer>>)>,
     /// The holder clipped to the padding box, and one caster per shadow.
@@ -159,6 +160,7 @@ impl AsRef<CALayer> for InsetCaster {
 struct InsetShape {
     shadow: BoxShadow,
     radii: CornerRadii,
+    corner_shape: CornerShape,
 }
 
 /// What draws a view's backdrop.
@@ -199,7 +201,7 @@ struct Backdrop {
     /// The frame, corners and bounds clipping last applied to the host:
     /// writing the same frame or corner radius again is not free, since
     /// `NSGlassEffectView` lays its SwiftUI content out again for each.
-    shape: Option<(CGRect, CornerRadii, bool)>,
+    shape: Option<(CGRect, CornerRadii, CornerShape, bool)>,
 }
 
 define_class!(
@@ -779,6 +781,7 @@ impl Visual {
     /// It holds no layer, as a new one.
     pub(crate) fn is_empty(&self) -> bool {
         let Self {
+            corner_shape: _,
             shadows,
             insets,
             gradients,
@@ -823,6 +826,7 @@ impl Visual {
         heading: Option<CGSize>,
     ) {
         let style = state.style();
+        self.corner_shape = style.corner_shape();
         let text = kind == crate::decor::Kind::Text;
         let effects = style.effects.as_deref();
         // `backgroundClip: "text"`: the gradients paint inside the text's
@@ -1041,7 +1045,7 @@ impl Visual {
                 CGMutablePath::add_path(
                     Some(&path),
                     std::ptr::null(),
-                    Some(&rounded(local, radii)),
+                    Some(&shaped(local, radii, self.corner_shape)),
                 );
             }
             // The mask covers all it lets through: in-process renderings
@@ -1054,12 +1058,12 @@ impl Visual {
         // The box, which the mask hides, a point in from its edge: the mask's
         // edge is antialiased, and along the rounded corners its partly
         // covered pixels showed the opaque stand-in as a dark arc.
-        let content = rounded(grow(local, -1.0), grown(radii, px(-1.0)));
+        let content = shaped(grow(local, -1.0), grown(radii, px(-1.0)), self.corner_shape);
         // CSS order is top first; later sublayers draw on top.
         for (l, s) in casters.iter().zip(shadows.iter().rev()) {
             let shape = grow(local, s.spread.0 as CGFloat);
             l.setFrame(local);
-            let path = rounded(shape, grown(radii, s.spread));
+            let path = shaped(shape, grown(radii, s.spread), self.corner_shape);
             cast(l, &path, &content, s, s.offset_x.0, s.offset_y.0);
             if covered {
                 // Nothing to hide the stand-in content: the shadow only.
@@ -1091,7 +1095,7 @@ impl Visual {
         // Inside the padding box.
         let padding = inset(local, border as CGFloat);
         let inner_radii = radii.inset(px(border));
-        match crate::decor::shared(&inner_radii) {
+        match crate::decor::shared(&inner_radii).filter(|_| self.corner_shape.is_round()) {
             Some(r) => {
                 // Rounded bounds clip at no cost per frame (a mask has one):
                 // the holder is the padding box, its sublayers keep the
@@ -1107,9 +1111,10 @@ impl Visual {
                 holder.setCornerRadius(0.0);
                 holder.setMasksToBounds(false);
                 holder.setFrame(local);
+                holder.setBounds(local);
                 let mask = mask_layer(holder);
                 mask.setFrame(local);
-                mask.setPath(Some(&rounded(padding, inner_radii)));
+                mask.setPath(Some(&shaped(padding, inner_radii, self.corner_shape)));
             }
         }
         resize(casters, shadows.len(), holder, InsetCaster::new);
@@ -1125,6 +1130,7 @@ impl Visual {
             let shape = InsetShape {
                 shadow: **s,
                 radii: inner_radii,
+                corner_shape: self.corner_shape,
             };
             if caster.stretch(shape, padding) {
                 continue;
@@ -1145,7 +1151,12 @@ impl Visual {
             unsafe {
                 CGMutablePath::add_rect(Some(&path), std::ptr::null(), grow(local, reach));
             }
-            add_reversed(&path, hole, grown(inner_radii, -s.spread));
+            add_reversed(
+                &path,
+                hole,
+                grown(inner_radii, -s.spread),
+                self.corner_shape,
+            );
             cast(&caster.layer, &path, &content, s, 0.0, 0.0);
         }
     }
@@ -1162,7 +1173,7 @@ impl Visual {
             g.setZPosition(GRADIENT_Z);
             g
         });
-        let shared = crate::decor::shared(&radii);
+        let shared = crate::decor::shared(&radii).filter(|_| self.corner_shape.is_round());
         // CSS order is top first.
         for (g, gradient) in self.gradients.iter().zip(gradients.iter().rev()) {
             g.setFrame(local);
@@ -1178,7 +1189,7 @@ impl Visual {
                     g.setMasksToBounds(false);
                     let mask = mask_layer(g);
                     mask.setFrame(local);
-                    mask.setPath(Some(&rounded(local, radii)));
+                    mask.setPath(Some(&shaped(local, radii, self.corner_shape)));
                 }
             }
             shape_gradient(g, gradient, local.size);
@@ -1215,7 +1226,11 @@ impl Visual {
             grown(radii, d)
         };
         l.setFrame(local);
-        l.setPath(Some(&rounded(grow(local, d.0 as CGFloat), radii)));
+        l.setPath(Some(&shaped(
+            grow(local, d.0 as CGFloat),
+            radii,
+            self.corner_shape,
+        )));
         l.setLineWidth(o.width.0 as CGFloat);
         l.setStrokeColor(cg_color(o.color).as_deref());
         let w = o.width.0 as f64;
@@ -1369,7 +1384,7 @@ impl Visual {
         v.setOpacity((1.0 - brightness.max(0.0)).min(1.0));
         let mask = mask_layer(v);
         mask.setFrame(local);
-        mask.setPath(Some(&rounded(local, radii)));
+        mask.setPath(Some(&shaped(local, radii, self.corner_shape)));
     }
 
     /// The filters that draw `brightness`: the `CIColorMatrix` named
@@ -1448,8 +1463,8 @@ impl Visual {
             self.backdrop = Some(backdrop);
         }
         let b = self.backdrop.as_mut().expect("just inserted");
-        let shared_radius = crate::decor::shared(&radii);
-        if b.shape.is_none_or(|(frame, _, _)| frame != local) {
+        let shared_radius = crate::decor::shared(&radii).filter(|_| self.corner_shape.is_round());
+        if b.shape.is_none_or(|(frame, _, _, _)| frame != local) {
             b.view.setFrame(local);
         }
         match kind {
@@ -1502,7 +1517,9 @@ impl Visual {
                         b.glass_size = size;
                     }
                     // The glass draws its own rounded shape.
-                    if b.shape.is_none_or(|(_, old, _)| old != radii) {
+                    if b.shape.is_none_or(|(_, old, old_shape, _)| {
+                        old != radii || old_shape != self.corner_shape
+                    }) {
                         let r = shared_radius.unwrap_or(0.0) as CGFloat;
                         // SAFETY: NSGlassEffectView's `setCornerRadius:`, a
                         // CGFloat, on the main thread.
@@ -1515,7 +1532,7 @@ impl Visual {
         // The host still crops an oversized glass during layout animation and masks asymmetric corners below.
         let clip_bounds = shared_radius.is_some()
             && (!b.interactive || heading.is_some() || b.glass_size != local.size);
-        let shape = (local, radii, clip_bounds);
+        let shape = (local, radii, self.corner_shape, clip_bounds);
         if b.shape == Some(shape) {
             return;
         }
@@ -1533,6 +1550,7 @@ impl Visual {
                 unsafe { layer.setMask(None) };
             }
             None => {
+                layer.setCornerRadius(0.0);
                 layer.setMasksToBounds(false);
                 let mask = mask_layer(&layer);
                 mask.setFrame(local);
@@ -1543,7 +1561,7 @@ impl Visual {
                     std::mem::swap(&mut mask_radii.top_left, &mut mask_radii.bottom_left);
                     std::mem::swap(&mut mask_radii.top_right, &mut mask_radii.bottom_right);
                 }
-                mask.setPath(Some(&rounded(local, mask_radii)));
+                mask.setPath(Some(&shaped(local, mask_radii, self.corner_shape)));
             }
         }
     }
@@ -1786,7 +1804,7 @@ impl InsetShape {
         // of these dimensions; valid mutable paths, a null transform.
         unsafe {
             CGMutablePath::add_rect(Some(&path), std::ptr::null(), grow(bounds, side));
-            add_reversed(&path, hole, grown(self.radii, -s.spread));
+            add_reversed(&path, hole, grown(self.radii, -s.spread), self.corner_shape);
             let cx = CGBitmapContextCreate(
                 std::ptr::null_mut(),
                 pixels,
@@ -1889,8 +1907,13 @@ fn grown(radii: CornerRadii, d: Points) -> CornerRadii {
 
 /// Adds a rounded rectangle to `path` counterclockwise (a hole under the
 /// non-zero rule of shadow paths).
-fn add_reversed(path: &CFRetained<CGMutablePath>, rect: CGRect, radii: CornerRadii) {
-    crate::decor::add_rounded(path, rect, radii, true);
+fn add_reversed(
+    path: &CFRetained<CGMutablePath>,
+    rect: CGRect,
+    radii: CornerRadii,
+    corner_shape: CornerShape,
+) {
+    crate::decor::add_shaped(path, rect, radii, corner_shape, true);
 }
 
 /// Whether `layer`'s mask is `want` (or both are none).
@@ -2102,6 +2125,7 @@ mod tests {
                     ..BoxShadow::default()
                 },
                 radii: CornerRadii::all(px(12.0)),
+                corner_shape: CornerShape::ROUND,
             };
             let image = shape.picture().unwrap();
             let side = CGImage::width(Some(&image));

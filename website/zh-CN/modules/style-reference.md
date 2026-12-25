@@ -257,7 +257,7 @@ view().h(px(120.0)).rounded(px(16.0)).bg_linear(deg(135.0)).gradient_from(rgb(0x
 
 | 键 | 类型 | Rust | 说明 |
 |---|---|---|---|
-| `borderRadius` | `number` | `.rounded(r)`、`.rounded_lg()` | 四个角的半径。 |
+| `borderRadius` | `number` \| `"calc(...)"` | `.rounded(r)`、`.rounded_lg()` | 四个角的半径。 |
 | `borderTopLeftRadius` | `number` | `.rounded_tl(r)` | 左上角。 |
 | `borderTopRightRadius` | `number` | `.rounded_tr(r)` | 右上角。 |
 | `borderBottomRightRadius` | `number` | `.rounded_br(r)` | 右下角。 |
@@ -267,6 +267,7 @@ view().h(px(120.0)).rounded(px(16.0)).bg_linear(deg(135.0)).gradient_from(rgb(0x
 | `borderBottomStartRadius` | `number` | `.rounded_es(r)` | 行内起始侧的下角。 |
 | `borderBottomEndRadius` | `number` | `.rounded_ee(r)` | 行内结束侧的下角。 |
 | `borderCurve` | `"circular" \| "continuous"` | `.border_curve(curve)` | `"continuous"`：曲率平滑过渡到直边的圆角，类似 iOS 应用图标。盒子太小时退回普通圆角，所以胶囊形依然是胶囊形。两个平台都支持。 |
+| `cornerShape` | `"round"`、`"squircle"`、`"square"`、`"bevel"`、`"scoop"`、`"notch"` 或 `"superellipse(K)"` | `.corner_shape(CornerShape::SQUIRCLE)` | 默认 `round`。四个角共用一个形状，半径不自动补偿。与 `borderCurve` 后设置者生效。 |
 
 ### 轮廓线
 

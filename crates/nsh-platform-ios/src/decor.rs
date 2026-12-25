@@ -2,19 +2,19 @@
 //! Core Animation (no `drawRect`, no offscreen bitmaps where avoidable).
 //!
 //! The cheap path is the view's own layer: `cornerRadius` + `maskedCorners`
-//! covers every shape whose rounded corners share one radius. Only corners
-//! with different radii need shape layers, and only a view that both clips
+//! covers ordinary rounded corners that share one radius. Custom corner
+//! shapes and corners with different radii need shape layers, and only a view that both clips
 //! its children and draws outside its bounds (an outer box shadow, an
 //! outline) needs an extra content view (clipping a layer also clips what it
 //! draws outside).
 //!
 //! A `drop-shadow()` filter is the layer's own shadow: it follows the
-//! content. Known limits: scroll views and lists take one radius (the
-//! largest); a `<text>` with different radii is masked.
+//! content. Known limits: ordinary rounded scroll views and lists take one
+//! radius (the largest); a `<text>` with different radii is masked.
 
 use nsh_core::{
-    BorderStyle, Borders, Color, CornerRadii, ImageRendering, ObjectPosition, Points, ResizeMode,
-    SharedResize, ViewStyle,
+    BorderStyle, Borders, Color, CornerRadii, CornerShape, ImageRendering, ObjectPosition, Points,
+    ResizeMode, SharedResize, ViewStyle,
     geometry::{Point, px, size},
 };
 use nsh_platform_apple::border_parts::parts_path;
@@ -55,11 +55,11 @@ pub(crate) enum Kind {
 /// Extra layers of one view, created on demand.
 #[derive(Default)]
 pub(crate) struct Decor {
-    /// Background for corners of different radii.
+    /// Background for custom shapes or corners of different radii.
     fill: Option<Retained<CAShapeLayer>>,
-    /// Border for corners of different radii.
+    /// Border for custom shapes or corners of different radii.
     stroke: Option<Retained<CAShapeLayer>>,
-    /// Clip shape for corners of different radii.
+    /// Clip for custom shapes or corners of different radii.
     mask: Option<Retained<CAShapeLayer>>,
     /// Holds the children while the view both clips them and casts a shadow.
     content: Option<Retained<UIView>>,
@@ -650,6 +650,7 @@ impl Decor {
         // layer's own (self-clamping) radius needs no size: views without
         // paths are not reshaped on resize.
         let raw = style.radii();
+        let shape = style.corner_shape();
         let radii = raw.fit(size(px(w), px(h)));
         let borders = &style.borders;
         // Sides that differ are drawn as colored rings; equal sides by the
@@ -663,11 +664,17 @@ impl Decor {
         let dashed = borders.style != BorderStyle::Solid;
 
         // Corners sharing one radius are drawn by the layer itself. Scroll
-        // views always do so (their sublayers scroll): the largest radius
+        // views with ordinary rounded corners do so: the largest radius
         // stands in for the others.
-        let shared = raw.shared().map(|r| r.0).or_else(|| {
-            (kind == Kind::Scroll).then(|| raw.to_array().into_iter().fold(0.0, |m, r| r.0.max(m)))
-        });
+        let shared = shape
+            .is_round()
+            .then(|| {
+                raw.shared().map(|r| r.0).or_else(|| {
+                    (kind == Kind::Scroll)
+                        .then(|| raw.to_array().into_iter().fold(0.0, |m, r| r.0.max(m)))
+                })
+            })
+            .flatten();
         let corners = corner_mask(&raw);
         let outside = crate::visual::draws_outside(style);
         // A clip path's mask takes the view's own layer, so the children
@@ -692,7 +699,9 @@ impl Decor {
         let fill =
             (shared.is_none() || (raw.continuous && stroke) || crate::visual::has_backdrop(style))
                 && kind != Kind::Text;
-        let mask = shared.is_none() && (style.overflow_hidden || kind == Kind::Text) && !content;
+        let mask = shared.is_none()
+            && (style.overflow_hidden || matches!(kind, Kind::Text | Kind::Scroll))
+            && !content;
 
         self.sized = kind == Kind::Image
             || shared.is_none()
@@ -771,7 +780,7 @@ impl Decor {
         if let Some(f) = &self.fill {
             crate::visual::ensure_parent(&fill_paint, f);
             f.setFrame(local);
-            f.setPath(Some(&rounded(local, radii)));
+            f.setPath(Some(&shaped(local, radii, shape)));
         }
         self.set_background(view, background);
 
@@ -803,9 +812,10 @@ impl Decor {
             });
             let half = (bw / 2.0) as CGFloat;
             s.setFrame(local);
-            s.setPath(Some(&rounded(
+            s.setPath(Some(&shaped(
                 inset(local, half),
                 radii.inset(px(bw / 2.0)),
+                shape,
             )));
             s.setLineWidth(bw as CGFloat);
             s.setStrokeColor(cg_color(bc).as_deref());
@@ -837,6 +847,7 @@ impl Decor {
             ring.then_some(borders),
             local,
             radii,
+            shape,
             border_behind,
         );
         let ca_border = border && !stroke;
@@ -864,7 +875,7 @@ impl Decor {
                     }
                     None => {
                         cl.setMasksToBounds(false);
-                        let m = shape_mask(&mut self.mask, local, radii);
+                        let m = shape_mask(&mut self.mask, local, radii, shape);
                         // SAFETY: a mask layer owned by this decoration.
                         unsafe { cl.setMask(Some(&m)) };
                     }
@@ -882,7 +893,7 @@ impl Decor {
                 kind == Kind::Scroll || (style.overflow_hidden && shared.is_some() && !glass);
             layer.setMasksToBounds(clips);
             if mask {
-                let m = shape_mask(&mut self.mask, local, radii);
+                let m = shape_mask(&mut self.mask, local, radii, shape);
                 // SAFETY: a mask layer owned by this decoration.
                 unsafe { layer.setMask(Some(&m)) };
             } else if let Some(prev) = self.mask.take()
@@ -909,7 +920,7 @@ impl Decor {
                 unsafe { image.setMask(None) };
             } else {
                 let m = CAShapeLayer::new();
-                m.setPath(Some(&rounded(local, radii)));
+                m.setPath(Some(&shaped(local, radii, shape)));
                 // SAFETY: a fresh mask layer, owned by the image layer.
                 unsafe { image.setMask(Some(&m)) };
             }
@@ -938,6 +949,7 @@ impl Decor {
             self.back_overlay.as_deref(),
             self.front_overlay.as_deref(),
             kind,
+            self.mask.as_deref().filter(|_| self.content.is_none()),
             mtm,
         );
         if kind == Kind::Scroll {
@@ -954,12 +966,14 @@ impl Decor {
     /// Draws borders with differing sides: the ring between the outer and
     /// the inner edge, one layer per color, masked to its sides' parts of
     /// the box (`nsh_platform_apple::border_parts`).
+    #[allow(clippy::too_many_arguments)]
     fn set_ring(
         &mut self,
         layer: &CALayer,
         borders: Option<&Borders>,
         local: CGRect,
         radii: CornerRadii,
+        shape: CornerShape,
         behind: bool,
     ) {
         let Some(b) = borders else {
@@ -969,7 +983,7 @@ impl Decor {
             return;
         };
         let [top, right, bottom, left] = b.widths.to_array().map(|w| w.0 as CGFloat);
-        let ring = ring_path(local, radii, [top, right, bottom, left]);
+        let ring = ring_path(local, radii, shape, [top, right, bottom, left]);
         let same_color = b.colors.iter().all(|&c| c == b.colors[0]);
         let count = if same_color { 1 } else { 4 };
         while self.ring.len() > count {
@@ -1242,7 +1256,12 @@ pub(crate) fn clip_to_box(
     quiet(|| {
         layer.setFrame(local);
         layer.setContentsScale(scale);
-        match raw.shared() {
+        match style
+            .corner_shape()
+            .is_round()
+            .then(|| raw.shared())
+            .flatten()
+        {
             // One radius: the layer's own corners clip it.
             Some(r) => {
                 let half = w.min(h).max(0.0) / 2.0;
@@ -1261,7 +1280,12 @@ pub(crate) fn clip_to_box(
             None => {
                 set_corners(layer, 0.0, corner_mask(&raw), raw.continuous);
                 layer.setMasksToBounds(false);
-                let shape = shape_mask(mask, local, raw.fit(size(px(w), px(h))));
+                let shape = shape_mask(
+                    mask,
+                    local,
+                    raw.fit(size(px(w), px(h))),
+                    style.corner_shape(),
+                );
                 // SAFETY: a mask layer owned by the caller's `mask`.
                 unsafe { layer.setMask(Some(&shape)) };
             }
@@ -1273,10 +1297,11 @@ fn shape_mask(
     slot: &mut Option<Retained<CAShapeLayer>>,
     rect: CGRect,
     radii: CornerRadii,
+    shape: CornerShape,
 ) -> Retained<CAShapeLayer> {
     let mask = slot.get_or_insert_with(CAShapeLayer::new).clone();
     mask.setFrame(rect);
-    mask.setPath(Some(&rounded(rect, radii)));
+    mask.setPath(Some(&shaped(rect, radii, shape)));
     mask
 }
 
@@ -1313,8 +1338,13 @@ pub(crate) fn inset(rect: CGRect, d: CGFloat) -> CGRect {
 /// The area between the outer edge (corners `radii`) and the inner edge of
 /// borders `[top, right, bottom, left]` wide, for an even-odd fill. Inner
 /// corners are elliptical where the adjacent sides differ.
-fn ring_path(rect: CGRect, radii: CornerRadii, widths: [CGFloat; 4]) -> CFRetained<CGMutablePath> {
-    let path = rounded(rect, radii);
+fn ring_path(
+    rect: CGRect,
+    radii: CornerRadii,
+    shape: CornerShape,
+    widths: [CGFloat; 4],
+) -> CFRetained<CGMutablePath> {
+    let path = shaped(rect, radii, shape);
     let [top, right, bottom, left] = widths;
     let inner = CGRect::new(
         CGPoint::new(rect.origin.x + left, rect.origin.y + top),
@@ -1335,7 +1365,7 @@ fn ring_path(rect: CGRect, radii: CornerRadii, widths: [CGFloat; 4]) -> CFRetain
         corner(br, right, bottom),
         corner(bl, left, bottom),
     ];
-    add_outline(&path, inner, corners, radii.continuous, false);
+    add_outline(&path, inner, corners, radii.continuous, shape, false);
     path
 }
 
@@ -1457,30 +1487,64 @@ pub(crate) fn outline(view: &UIView) -> Retained<UIBezierPath> {
 
 /// A rectangle with the corners `radii` (circular or continuous).
 pub(crate) fn rounded(rect: CGRect, radii: CornerRadii) -> CFRetained<CGMutablePath> {
+    shaped(rect, radii, CornerShape::ROUND)
+}
+
+/// A rectangle with the style's corner shape.
+pub(crate) fn shaped(
+    rect: CGRect,
+    radii: CornerRadii,
+    shape: CornerShape,
+) -> CFRetained<CGMutablePath> {
     let path = CGMutablePath::new();
-    add_rounded(&path, rect, radii, false);
+    add_shaped(&path, rect, radii, shape, false);
     path
 }
 
-/// Adds a rectangle with the corners `radii` to `path`, counterclockwise
-/// with `reverse` (a hole under the non-zero rule).
-pub(crate) fn add_rounded(path: &CGMutablePath, rect: CGRect, radii: CornerRadii, reverse: bool) {
+/// Adds a shaped rectangle, optionally reversed for a non-zero winding hole.
+pub(crate) fn add_shaped(
+    path: &CGMutablePath,
+    rect: CGRect,
+    radii: CornerRadii,
+    shape: CornerShape,
+    reverse: bool,
+) {
     let corners = radii.to_array().map(|r| (r.0 as CGFloat, r.0 as CGFloat));
-    add_outline(path, rect, corners, radii.continuous, reverse);
+    add_outline(path, rect, corners, radii.continuous, shape, reverse);
 }
 
-/// Adds `nsh_core::shape::rounded_rect` to `path`.
+/// Adds `nsh_core::shape::shaped_rect` to `path`.
 fn add_outline(
     path: &CGMutablePath,
     rect: CGRect,
     corners: [(CGFloat, CGFloat); 4],
     continuous: bool,
+    shape: CornerShape,
     reverse: bool,
 ) {
     use nsh_core::{
         Corners, Point, Points,
         geometry::{bounds, point, size},
         shape::Segment,
+    };
+    // Insets and spread can make elliptical inner corners overlap. Preserve
+    // legacy rounding, but fit custom outlines before handing them to core.
+    let corners = if shape.is_round() {
+        corners
+    } else {
+        let [tl, tr, br, bl] = corners;
+        let mut factor: CGFloat = 1.0;
+        for (extent, sum) in [
+            (rect.size.width, tl.0 + tr.0),
+            (rect.size.width, bl.0 + br.0),
+            (rect.size.height, tl.1 + bl.1),
+            (rect.size.height, tr.1 + br.1),
+        ] {
+            if sum > 0.0 {
+                factor = factor.min(extent.max(0.0) / sum);
+            }
+        }
+        corners.map(|(h, v)| (h * factor, v * factor))
     };
     let pt = |v: CGFloat| Points(v as f32);
     let rect = bounds(
@@ -1497,7 +1561,7 @@ fn add_outline(
     let cg = |p: Point<Points>| (p.x.0 as CGFloat, p.y.0 as CGFloat);
     let p = Some(path);
     let m = std::ptr::null();
-    nsh_core::shape::rounded_rect(rect, corners, continuous, reverse, &mut |s| {
+    nsh_core::shape::shaped_rect(rect, corners, continuous, shape, reverse, &mut |s| {
         // SAFETY: a valid mutable path and a null transform.
         unsafe {
             match s {
@@ -1558,6 +1622,139 @@ mod tests {
 
     use super::*;
     use crate::test_tree::TestTree;
+
+    #[test]
+    fn custom_corners_use_paths_and_restore_native_rounding() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 80.0));
+        let mut style = ViewStyle::default();
+        style.border_radius = px(20.0);
+        style.overflow_hidden = true;
+        for kind in [Kind::View, Kind::Text, Kind::Image] {
+            let view = UIView::initWithFrame(UIView::alloc(mtm), local);
+            let mut decor = if kind == Kind::Image {
+                Decor::for_image()
+            } else {
+                Decor::default()
+            };
+            style.set_corner_shape(CornerShape::SQUIRCLE);
+            decor.apply(&view, kind, &style, Color::BLACK, mtm);
+            assert_eq!(view.layer().cornerRadius(), 0.0);
+            assert!(view.layer().mask().is_some());
+            assert!(decor.sized());
+            if let Some(image) = &decor.image {
+                assert_eq!(image.cornerRadius(), 0.0);
+                assert!(image.mask().is_some());
+            }
+            style.set_corner_shape(CornerShape::ROUND);
+            decor.apply(&view, kind, &style, Color::BLACK, mtm);
+            assert_eq!(view.layer().cornerRadius(), 20.0);
+            assert!(view.layer().mask().is_none());
+        }
+        let layer = CALayer::new();
+        let mut mask = None;
+        style.set_corner_shape(CornerShape::SQUIRCLE);
+        clip_to_box(&layer, &mut mask, local.size, &style, 2.0);
+        assert_eq!(layer.cornerRadius(), 0.0);
+        assert!(mask.is_some());
+        style.set_corner_shape(CornerShape::ROUND);
+        clip_to_box(&layer, &mut mask, local.size, &style, 2.0);
+        assert_eq!(layer.cornerRadius(), 20.0);
+        assert!(mask.is_none());
+    }
+
+    #[test]
+    fn custom_corner_borders_keep_nonuniform_side_masks() {
+        // SAFETY: the view lives on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let view = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 80.0)),
+        );
+        let mut style = Style::default();
+        style.set("borderRadius", StyleValue::Number(24.0)).unwrap();
+        for (side, width, color) in [
+            ("Top", 4.0, "red"),
+            ("Right", 8.0, "green"),
+            ("Bottom", 12.0, "blue"),
+            ("Left", 16.0, "black"),
+        ] {
+            style
+                .set(&format!("border{side}Width"), StyleValue::Number(width))
+                .unwrap();
+            style
+                .set(&format!("border{side}Color"), StyleValue::Str(color))
+                .unwrap();
+        }
+        let mut decor = Decor::default();
+        for shape in [
+            CornerShape::SQUIRCLE,
+            CornerShape::BEVEL,
+            CornerShape::NOTCH,
+            CornerShape::SCOOP,
+            CornerShape::SQUARE,
+        ] {
+            style.view.set_corner_shape(shape);
+            decor.apply(&view, Kind::View, &style.view, Color::BLACK, mtm);
+            assert_eq!(view.layer().cornerRadius(), 0.0);
+            assert_eq!(view.layer().borderWidth(), 0.0);
+            assert_eq!(decor.ring.len(), 4);
+            assert!(decor.stroke.is_none());
+            for ring in &decor.ring {
+                assert!(ring.path().is_some());
+                assert!(ring.mask().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn custom_scroll_corner_mask_composes_and_tracks_the_viewport() {
+        // SAFETY: the scroll view lives on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let scroll = crate::native_view::scroll_view(mtm);
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 80.0));
+        scroll.setFrame(local);
+        scroll.setContentSize(CGSize::new(100.0, 500.0));
+        let mut style = Style::default();
+        style.set("borderRadius", StyleValue::Number(20.0)).unwrap();
+        style.view.set_corner_shape(CornerShape::SQUIRCLE);
+        let mut decor = Decor::default();
+        decor.apply(&scroll, Kind::Scroll, &style.view, Color::BLACK, mtm);
+        scroll.setContentOffset(CGPoint::new(0.0, 100.0));
+        assert_eq!(scroll.layer().cornerRadius(), 0.0);
+        assert_eq!(
+            scroll.layer().mask().unwrap().position(),
+            scroll.bounds().origin
+        );
+        style
+            .set("clipPath", StyleValue::Str("inset(0 0 0 10px)"))
+            .unwrap();
+        style
+            .set(
+                "maskImage",
+                StyleValue::Str("linear-gradient(black, transparent)"),
+            )
+            .unwrap();
+        decor.apply(&scroll, Kind::Scroll, &style.view, Color::BLACK, mtm);
+        let top = scroll.layer().mask().unwrap();
+        let gradient = top.mask().unwrap();
+        let corner = gradient.mask().unwrap();
+        let expected: &CALayer = decor.mask.as_deref().unwrap();
+        assert!(std::ptr::eq(&*corner, expected));
+        assert_eq!(corner.frame(), local);
+        scroll.setContentOffset(CGPoint::new(0.0, 200.0));
+        assert_eq!(top.position(), scroll.bounds().origin);
+        assert_eq!(corner.frame(), local);
+        style.set("clipPath", StyleValue::Str("none")).unwrap();
+        style.set("maskImage", StyleValue::Str("none")).unwrap();
+        decor.apply(&scroll, Kind::Scroll, &style.view, Color::BLACK, mtm);
+        assert!(scroll.layer().mask().unwrap().mask().is_none());
+        assert_eq!(
+            scroll.layer().mask().unwrap().position(),
+            scroll.bounds().origin
+        );
+    }
 
     #[test]
     fn scroll_masks_stay_in_the_viewport() {

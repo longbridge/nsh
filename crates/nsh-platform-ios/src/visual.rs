@@ -14,8 +14,8 @@
 use std::cell::Cell;
 
 use nsh_core::{
-    BackdropMaterial, BorderStyle, BoxShadow, ClipPath, Color, CornerRadii, Filter, GlassEffect,
-    Gradient, GradientKind, GradientSize, ViewStyle,
+    BackdropMaterial, BorderStyle, BoxShadow, ClipPath, Color, CornerRadii, CornerShape, Filter,
+    GlassEffect, Gradient, GradientKind, GradientSize, ViewStyle,
     canvas::FillRule,
     geometry::{Points, px},
 };
@@ -37,7 +37,7 @@ use objc2_ui_kit::{
     UIViewPropertyAnimator, UIVisualEffect, UIVisualEffectView,
 };
 
-use crate::decor::{Kind, cg_color, inset, rounded};
+use crate::decor::{Kind, cg_color, inset, shaped};
 
 /// Shadows sit below the background and the children.
 const SHADOW_Z: CGFloat = -2048.0;
@@ -144,11 +144,12 @@ impl BackdropSpec {
     }
 }
 
-/// Raw (unclamped) and size-fitted corner radii passed to [`Visual::set_backdrop`].
+/// Raw and fitted radii, and the corner shape, passed to [`Visual::set_backdrop`].
 #[derive(Clone, Copy)]
 struct BackdropCorners {
     raw: CornerRadii,
     fitted: CornerRadii,
+    shape: CornerShape,
 }
 
 /// Corner shape applied to a `UIGlassEffect` view via iOS 26's `UICornerConfiguration`.
@@ -186,8 +187,8 @@ struct Backdrop {
     /// The last corner configuration applied to a glass `view`.
     glass_corners: Option<GlassCornerKey>,
     /// The size and radii the effect view's mask view was made for, while
-    /// it has one (corners of unequal radii).
-    mask: Option<(CGSize, CornerRadii)>,
+    /// it has one (custom shapes or corners of unequal radii).
+    mask: Option<(CGSize, CornerRadii, CornerShape)>,
 }
 
 impl Drop for Backdrop {
@@ -570,9 +571,11 @@ impl Visual {
         back: Option<&CALayer>,
         front: Option<&CALayer>,
         kind: Kind,
+        corner_mask: Option<&CAShapeLayer>,
         mtm: MainThreadMarker,
     ) {
         let layer = view.layer();
+        let shape = style.corner_shape();
         let paint = glass.map_or_else(|| layer.clone(), |g| g.layer());
         // On a scroll view, viewport-fixed overlays replace the scrolling
         // `paint` / `layer` for the layers they hold (see `Decor`).
@@ -588,13 +591,13 @@ impl Visual {
             .iter()
             .filter(|s| s.inset && s.is_visible())
             .collect();
-        self.set_shadows(&layer, &outer, local, radii);
+        self.set_shadows(&layer, &outer, local, radii, shape);
         // Text draws in the layer's own contents, below every sublayer:
         // effects inside the box would cover it.
         let text = kind == Kind::Text;
         let inner: &[&BoxShadow] = if text { &[] } else { &inner };
         let border = style.borders.uniform().map_or(0.0, |(w, _)| w.0);
-        self.set_insets(back_paint, inner, local, radii, border);
+        self.set_insets(back_paint, inner, local, radii, shape, border);
         // `backgroundClip: "text"`: the gradients paint inside the text's
         // glyphs (`text_view.rs`), not over the box.
         let gradients = if text || effects.is_some_and(|e| e.background_clip_text) {
@@ -602,10 +605,10 @@ impl Visual {
         } else {
             effects.map_or(&[][..], |e| &e.background_images[..])
         };
-        self.set_gradients(back_paint, gradients, local, radii);
+        self.set_gradients(back_paint, gradients, local, radii, shape);
         self.set_outline(front_layer, style, local, radii);
         let brightness = filter_brightness(style);
-        self.set_veil(front_layer, brightness, local, radii);
+        self.set_veil(front_layer, brightness, local, radii, shape);
         let blur = effects.map_or(0.0, |e| {
             e.backdrop_filters
                 .iter()
@@ -636,6 +639,7 @@ impl Visual {
             BackdropCorners {
                 raw: style.radii(),
                 fitted: radii,
+                shape,
             },
             mtm,
         );
@@ -648,6 +652,7 @@ impl Visual {
             style.clip_path(),
             local,
             kind == Kind::Scroll,
+            corner_mask,
         );
     }
 
@@ -657,20 +662,22 @@ impl Visual {
         shadows: &[&BoxShadow],
         local: CGRect,
         radii: CornerRadii,
+        shape: CornerShape,
     ) {
+        let corner_shape = shape;
         resize(&mut self.shadows, shadows.len(), layer, || {
             let l = CALayer::new();
             l.setZPosition(SHADOW_Z);
             l
         });
-        let box_path = rounded(local, radii);
+        let box_path = shaped(local, radii, shape);
         // CSS order is top first; later sublayers draw on top.
         for (l, s) in self.shadows.iter().zip(shadows.iter().rev()) {
             let spread = s.spread.0 as CGFloat;
             let shape = grow(local, spread);
             l.setFrame(local);
             crate::interaction::animate_geometry(l, ns_string!("shadowPath"), || {
-                l.setShadowPath(Some(&rounded(shape, grown(radii, s.spread))));
+                l.setShadowPath(Some(&shaped(shape, grown(radii, s.spread), corner_shape)));
             });
             l.setShadowColor(cg_color(Color(s.color.0 | 0xff)).as_deref());
             l.setShadowOpacity((s.color.0 & 0xff) as f32 / 255.0);
@@ -701,12 +708,14 @@ impl Visual {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn set_insets(
         &mut self,
         layer: &CALayer,
         shadows: &[&BoxShadow],
         local: CGRect,
         radii: CornerRadii,
+        shape: CornerShape,
         border: f32,
     ) {
         if shadows.is_empty() {
@@ -727,7 +736,7 @@ impl Visual {
         holder.setFrame(local);
         let mask = mask_layer(holder);
         mask.setFrame(local);
-        mask.setPath(Some(&rounded(padding, inner_radii)));
+        mask.setPath(Some(&shaped(padding, inner_radii, shape)));
         resize(shapes, shadows.len(), holder, CAShapeLayer::new);
         for (l, s) in shapes.iter().zip(shadows.iter().rev()) {
             let reach = (s.offset_x.0.abs().max(s.offset_y.0.abs())
@@ -746,7 +755,7 @@ impl Visual {
             unsafe {
                 CGMutablePath::add_rect(Some(&path), std::ptr::null(), grow(local, reach));
             }
-            add_reversed(&path, hole, grown(inner_radii, -s.spread));
+            add_reversed(&path, hole, grown(inner_radii, -s.spread), shape);
             l.setFrame(local);
             l.setShadowPath(Some(&path));
             l.setShadowColor(cg_color(Color(s.color.0 | 0xff)).as_deref());
@@ -762,13 +771,17 @@ impl Visual {
         gradients: &[Gradient],
         local: CGRect,
         radii: CornerRadii,
+        shape: CornerShape,
     ) {
         resize(&mut self.gradients, gradients.len(), layer, || {
             let g = CAGradientLayer::new();
             g.setZPosition(GRADIENT_Z);
             g
         });
-        let shared = radii.shared().map(|r| r.0);
+        let shared = shape
+            .is_round()
+            .then(|| radii.shared().map(|r| r.0))
+            .flatten();
         // CSS order is top first.
         for (g, gradient) in self.gradients.iter().zip(gradients.iter().rev()) {
             ensure_parent(layer, g);
@@ -790,7 +803,7 @@ impl Visual {
                     g.setMasksToBounds(false);
                     let mask = mask_layer(g);
                     mask.setFrame(local);
-                    mask.setPath(Some(&rounded(local, radii)));
+                    mask.setPath(Some(&shaped(local, radii, shape)));
                 }
             }
             shape_gradient(g, gradient, local.size);
@@ -827,7 +840,11 @@ impl Visual {
             grown(radii, d)
         };
         l.setFrame(local);
-        l.setPath(Some(&rounded(grow(local, d.0 as CGFloat), radii)));
+        l.setPath(Some(&shaped(
+            grow(local, d.0 as CGFloat),
+            radii,
+            style.corner_shape(),
+        )));
         l.setLineWidth(o.width.0 as CGFloat);
         l.setStrokeColor(cg_color(o.color).as_deref());
         let w = o.width.0 as f64;
@@ -855,7 +872,14 @@ impl Visual {
 
     /// `brightness()` below 1: a black veil over the view (exact for opaque
     /// content). Brighter values are not drawn on iOS.
-    fn set_veil(&mut self, layer: &CALayer, brightness: f32, local: CGRect, radii: CornerRadii) {
+    fn set_veil(
+        &mut self,
+        layer: &CALayer,
+        brightness: f32,
+        local: CGRect,
+        radii: CornerRadii,
+        shape: CornerShape,
+    ) {
         if brightness >= 1.0 {
             if let Some(v) = self.veil.take() {
                 v.removeFromSuperlayer();
@@ -873,7 +897,7 @@ impl Visual {
         v.setOpacity((1.0 - brightness.max(0.0)).min(1.0));
         let mask = mask_layer(v);
         mask.setFrame(local);
-        mask.setPath(Some(&rounded(local, radii)));
+        mask.setPath(Some(&shaped(local, radii, shape)));
     }
 
     /// `clip-path` and `mask-image`, on the view's own layer, so they cover
@@ -887,6 +911,7 @@ impl Visual {
     /// `mask-image`: a gradient whose alpha decides how much of the view is
     /// drawn. CSS composites several mask layers; this draws the topmost
     /// one, which is what a fade along one edge needs.
+    #[allow(clippy::too_many_arguments)]
     fn set_masks(
         &mut self,
         view: &UIView,
@@ -895,6 +920,7 @@ impl Visual {
         clip: Option<&ClipPath>,
         local: CGRect,
         scroll: bool,
+        corner: Option<&CAShapeLayer>,
     ) {
         // Only a mask of ours is taken off: the decoration may have masked
         // the layer to its corners in the same pass.
@@ -959,15 +985,43 @@ impl Visual {
                 self.clip.take().and(None)
             }
         };
+        // Compose the corner clip below CSS masks, rather than replacing it.
+        // Only the outermost scroll mask follows the viewport's origin.
+        if let Some(corner) = corner {
+            if scroll {
+                corner.setAnchorPoint(CGPoint::ZERO);
+            }
+            crate::decor::quiet_frame(
+                corner,
+                if scroll && shape.is_none() && gradient.is_none() {
+                    layer.bounds()
+                } else {
+                    local
+                },
+            );
+            // SAFETY: clearing a previous composition owned here.
+            unsafe { corner.setMask(None) };
+        }
+        if let Some(gradient) = &gradient {
+            // SAFETY: the corner layer is owned by the decoration and has no superlayer.
+            unsafe { gradient.setMask(corner.map(|c| &**c)) };
+        }
         let top: Option<&CALayer> = match (&shape, &gradient) {
             (Some(shape), gradient) => {
                 // SAFETY: the shape owns the gradient as its mask, which has
                 // no superlayer of its own.
-                unsafe { shape.setMask(gradient.as_deref().map(|g| &**g)) };
+                unsafe {
+                    shape.setMask(
+                        gradient
+                            .as_deref()
+                            .map(|g| &**g)
+                            .or_else(|| corner.map(|c| &**c)),
+                    )
+                };
                 Some(shape)
             }
             (None, Some(gradient)) => Some(gradient),
-            (None, None) => None,
+            (None, None) => corner.map(|c| &**c),
         };
         if top.is_some() || ours {
             // SAFETY: the layer owns the mask, which has no superlayer of
@@ -1075,7 +1129,13 @@ impl Visual {
                 update_glass_tint(&b.view, spec.tint);
                 b.spec.tint = spec.tint;
             }
-            if b.is_glass {
+            if b.is_glass && !corners.shape.is_round() {
+                // UIKit's radius configuration cannot describe custom shapes.
+                // Clear it before clipping the effect through a mask view.
+                set_glass_corners(&b.view, GlassCornerKey::Uniform(0.0));
+                b.glass_corners = None;
+            }
+            if b.is_glass && corners.shape.is_round() {
                 let key = GlassCornerKey::from_radii(corners.raw, corners.fitted);
                 if b.glass_corners != Some(key) && set_glass_corners(&b.view, key) {
                     if b.mask.take().is_some() {
@@ -1088,7 +1148,12 @@ impl Visual {
             if b.glass_corners.is_none() {
                 let radii = corners.fitted;
                 let layer = b.view.layer();
-                match radii.shared().map(|r| r.0) {
+                match corners
+                    .shape
+                    .is_round()
+                    .then(|| radii.shared().map(|r| r.0))
+                    .flatten()
+                {
                     Some(r) => {
                         // A shape the corners draw: the mask of another shape
                         // goes.
@@ -1113,14 +1178,14 @@ impl Visual {
                         // afterwards does not reshape the effect: a new size or
                         // shape takes a new mask view, made whole before it is
                         // set.
-                        let shape = (local.size, radii);
+                        let shape = (local.size, radii, corners.shape);
                         if b.mask != Some(shape) {
                             let bounds = CGRect::new(CGPoint::new(0.0, 0.0), local.size);
                             let mask = UIView::initWithFrame(UIView::alloc(mtm), bounds);
                             mask.setBackgroundColor(Some(&UIColor::blackColor()));
                             mask.setUserInteractionEnabled(false);
                             let path = CAShapeLayer::new();
-                            path.setPath(Some(&rounded(bounds, radii)));
+                            path.setPath(Some(&shaped(bounds, radii, corners.shape)));
                             // SAFETY: a fresh mask layer owned by the mask view,
                             // which is no effect view.
                             unsafe { mask.layer().setMask(Some(&path)) };
@@ -1217,8 +1282,13 @@ fn grown(radii: CornerRadii, d: Points) -> CornerRadii {
 
 /// Adds a rounded rectangle to `path` counterclockwise (a hole under the
 /// non-zero rule of shadow paths).
-fn add_reversed(path: &CFRetained<CGMutablePath>, rect: CGRect, radii: CornerRadii) {
-    crate::decor::add_rounded(path, rect, radii, true);
+fn add_reversed(
+    path: &CFRetained<CGMutablePath>,
+    rect: CGRect,
+    radii: CornerRadii,
+    shape: CornerShape,
+) {
+    crate::decor::add_shaped(path, rect, radii, shape, true);
 }
 
 /// Configures `g` to draw `gradient` over a `size` box.

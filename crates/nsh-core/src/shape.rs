@@ -8,6 +8,10 @@
 //! iOS). Where the box is too small for the transitions they shrink, down to
 //! a circular corner, so `rounded-full` stays a pill.
 
+mod superellipse;
+
+pub use superellipse::CornerShape;
+
 use crate::geometry::{Bounds, Corners, Point, Points, Size};
 
 /// Corner smoothing of continuous corners (0: circular, 1: maximal).
@@ -41,6 +45,25 @@ pub fn rounded_rect(
     reverse: bool,
     out: &mut impl FnMut(Segment),
 ) {
+    shaped_rect(rect, corners, continuous, CornerShape::ROUND, reverse, out);
+}
+
+/// Like [`rounded_rect`], with an explicit CSS corner shape. The ordinary
+/// shape keeps the selected `borderCurve`; other shapes use the specified
+/// radii as their extent along each edge, without additional smoothing.
+pub fn shaped_rect(
+    rect: Bounds<Points>,
+    corners: Corners<Corner>,
+    continuous: bool,
+    shape: CornerShape,
+    reverse: bool,
+    out: &mut impl FnMut(Segment),
+) {
+    // Beyond this K, the diagonal cut is smaller than f32 precision.
+    let square = shape.exponent() >= 24.0;
+    let notch = shape.exponent() <= -24.0;
+    let curve = (!shape.is_round() && !square && !notch && shape != CornerShape::BEVEL)
+        .then(|| superellipse::Curve::new(shape));
     // Computed in `f64`, as the platforms' path APIs take it.
     let (x0, y0) = (f64::from(rect.origin.x.0), f64::from(rect.origin.y.0));
     let (w, h) = (f64::from(rect.size.width.0), f64::from(rect.size.height.0));
@@ -168,12 +191,30 @@ pub fn rounded_rect(
                 s.at.1 + s.u.1 * a * su + s.v.1 * b * sv,
             )
         };
-        if r <= 0.0 {
+        if r <= 0.0 || square || (!shape.is_round() && s.ru.min(s.rv) <= 0.0) {
             out(if i == 0 {
                 Segment::Move(at(s.at))
             } else {
                 Segment::Line(at(s.at))
             });
+            continue;
+        }
+        if !shape.is_round() {
+            let point = |x, y| at(pt((x - 1.0) * r, y * r));
+            let start = point(0.0, 0.0);
+            out(if i == 0 {
+                Segment::Move(start)
+            } else {
+                Segment::Line(start)
+            });
+            if let Some(curve) = &curve {
+                curve.draw(point, out);
+            } else {
+                if notch {
+                    out(Segment::Line(point(0.0, 1.0)));
+                }
+                out(Segment::Line(point(1.0, 1.0)));
+            }
             continue;
         }
         // How far the corner may spread, in the frame of radius `r`.

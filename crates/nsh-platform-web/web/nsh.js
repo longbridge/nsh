@@ -583,7 +583,7 @@ const KEYFRAMES = `
 .nsh-sticky > .nsh-border { z-index: 6; }
 .nsh-fill { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border: 0; }
 img.nsh-fill { pointer-events: none; }
-.nsh-shader { pointer-events: none; border-radius: inherit; }
+.nsh-shader { pointer-events: none; border-radius: inherit; corner-shape: inherit; }
 /* A shader effect, a running shader transition, the root under a screen effect (op_sh): its children show through its
    shader's canvas over them; at opacity 0 they keep their pointer events. Its inset shadows are its own, as its
    background: the canvas is over them, and has no shadows. */
@@ -660,7 +660,7 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
    during a push or pop. Not drawn when the page's own
    background is opaque (op_scr), which already hides it; in the screen's stacking context it stays under its children. */
 .nsh-screen-fill::after { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit;
-  background: #fff; pointer-events: none; }
+  corner-shape: inherit; background: #fff; pointer-events: none; }
 .nsh-dark .nsh-screen-fill::after { background: #000; }
 /* Modals: transparent layers over the root; what shows is the app's. */
 .nsh-modal { transition: transform .35s cubic-bezier(.2,.8,.2,1), opacity .25s ease; z-index: 100; }
@@ -1199,8 +1199,15 @@ function defineClass(name, text, replace, weight = 2) {
   }
 }
 
-/** Whether the browser draws `corner-shape` (Chromium; not Safari or Firefox so far). */
-const CORNER_SHAPE = typeof CSS !== "undefined" && CSS.supports?.("corner-shape", "squircle");
+/** Whether the browser draws the numeric `corner-shape` values we use. */
+const CORNER_SHAPE = typeof CSS !== "undefined" && CSS.supports?.("corner-shape", "superellipse(2)");
+/** Cache support for explicit shapes, including the square and notch limits. */
+const CORNER_SHAPES = new Map();
+function supportsCornerShape(shape) {
+  if (!CORNER_SHAPE) return false;
+  if (!CORNER_SHAPES.has(shape)) CORNER_SHAPES.set(shape, !!CSS.supports("corner-shape", shape));
+  return CORNER_SHAPES.get(shape);
+}
 /** How far along each edge a continuous corner of radius 1 reaches, as Core Animation's. */
 const CONTINUOUS_REACH = 1.528;
 /** The `superellipse()` that at that reach passes where a circle of radius 1 does on the diagonal. */
@@ -4778,7 +4785,8 @@ class Player {
       el._border = null;
     }
     this.placeInset(el, border && this.styleClass(border), framed && el.isConnected);
-    el._corners = corners.length ? corners : null;
+    el._corners = corners.length ? (corners.length > 4 ? corners.slice(0, 4) : corners) : null;
+    el._cornerShape = corners[4] || null;
     this.placeCorners(el);
     if (el._kind === "image") {
       el._tint = tint;
@@ -4825,6 +4833,8 @@ class Player {
    * diagonal, so a radius looks as round as on the native backends. Without
    * room to reach that far they stay circular, so a pill stays a pill, as
    * `nsh-platform-macos`'s; so do browsers without `corner-shape`.
+   * Explicit shapes instead use their CSS radius unchanged, letting CSS
+   * fit the radii to the box. Unsupported values retain the round base CSS.
    *
    * Chromium (verified in 156) shows no backdrop filter, or one without its
    * mask, inside a view that clips with `corner-shape` corners. A clipping
@@ -4835,10 +4845,13 @@ class Player {
   placeCorners(el) {
     const r = el._corners;
     const f = el._frame;
-    const fits = CORNER_SHAPE && r && f && Math.max(...r) * CONTINUOUS_REACH <= Math.min(f[2], f[3]) / 2;
+    const shape = el._cornerShape;
+    const fits = r && (shape
+      ? supportsCornerShape(shape)
+      : CORNER_SHAPE && f && Math.max(...r) * CONTINUOUS_REACH <= Math.min(f[2], f[3]) / 2);
     const name = fits
       ? cssClass(
-          `border-radius:${r.map((v) => `${v * CONTINUOUS_REACH}px`).join(" ")};corner-shape:superellipse(${CONTINUOUS_SUPERELLIPSE});--nsh-round:${r.map((v) => `${v}px`).join(" ")};`,
+          `border-radius:${r.map((v) => `${shape ? v : v * CONTINUOUS_REACH}px`).join(" ")};corner-shape:${shape || `superellipse(${CONTINUOUS_SUPERELLIPSE})`};--nsh-round:${r.map((v) => `${v}px`).join(" ")};`,
           3,
         )
       : null;

@@ -189,9 +189,42 @@ view()
 - **The color** of a side whose width is set and whose color is not is the text color, as CSS's `currentColor`: `{ borderWidth: 1, color: "#0969da" }` draws a blue border.
 - **Radii** per corner: `borderTopLeftRadius`, `borderTopRightRadius`, `borderBottomRightRadius`, `borderBottomLeftRadius`, and `borderTopStartRadius` / `borderTopEndRadius` / `borderBottomStartRadius` / `borderBottomEndRadius` (top start, top end, bottom start, bottom end), which follow the [layout direction](./layout.md#right-to-left) (`.rounded_tl(..)`, ..., `.rounded_ss(..)`, `.rounded_se(..)`, `.rounded_es(..)`, `.rounded_ee(..)` in Rust, and the presets `.rounded_lg()`, `.rounded_full()`, ...).
 - **`borderCurve: "continuous"`** (`.border_curve(BorderCurve::Continuous)`, the class `corner-squircle`) draws superellipse corners, whose curvature eases into the edges, like iOS app icons: on iOS, Android, macOS, Linux and Windows, and on the web where the browser has CSS `corner-shape` (Chromium); elsewhere circular corners of the same radius. A pill (`borderRadius` of half the height) stays a pill.
+- **`cornerShape`** sets the CSS shape of all four corners. `"squircle"` means `"superellipse(2)"`, not `borderCurve: "continuous"`. If you set both properties, the last one wins.
 - **`overflow: "hidden"`** (`.overflow_hidden()`) clips children to the rounded shape. What it clips away is clipped in layout too: it does not reach an enclosing scroll view's content size, so a box that lays a child out wider than itself and scales it down with a `transform` (transforms do not affect layout) leaves the scroll view alone.
 
 Radii larger than half the side are clamped, so `borderRadius: 9999` (`.rounded_full()`) makes a circle or a pill.
+
+### Keep the same diagonal cut
+
+`superellipse(K)` takes a shape parameter. `1` gives a circular arc (`round`), `0` a straight cut (`bevel`) and `-1` an inward arc (`scoop`). `square` keeps the original corner and `notch` cuts a rectangle out of it. At zero radius they all look alike.
+
+Changing `K` does not rescale the radius. To make a `squircle` cross the diagonal at the same point as a 60px circular corner, adjust the radius:
+
+```tsx tabs
+import { platform, View } from "nsh";
+
+const css = (globalThis as { CSS?: { supports(key: string, value: string): boolean } }).CSS;
+const shaped = platform.os !== "web" || css?.supports("corner-shape", "superellipse(2)");
+
+<View style={{
+  width: 300, height: 240, backgroundColor: "#0969da",
+  cornerShape: shaped ? "superellipse(2)" : "round",
+  borderRadius: shaped
+    ? "calc(60px * (1 - pow(0.5, 1 / 2)) / (1 - pow(0.5, 1 / pow(2, 2))))"
+    : 60,
+}} />
+```
+
+```rust tabs
+let shape = CornerShape::SQUIRCLE;
+let radius = shape.compensated_radius(px(60.0)).unwrap();
+view().w(px(300.0)).h(px(240.0)).bg(rgb(0x0969da))
+    .corner_shape(shape).rounded(radius)
+```
+
+The adjusted radius is about 110.454px. Both curves meet the diagonal about 17.574px from each edge. A smaller box can still limit the radius. In Rust, use `CornerShape::superellipse(k)` for a custom `K`. A square cannot preserve a nonzero cut, so `compensated_radius` returns `None` for that case.
+
+On the web, NSH draws unsupported shapes as circular corners at the supplied radius. The TSX example also checks support before adjusting the radius, like a CSS `@supports` rule. This keeps the original 60px on older browsers. For theme variables see [Tailwind](./tailwind.md).
 
 ## Shadows
 
@@ -595,6 +628,7 @@ These keys and classes carry what native platforms do beyond CSS:
 | `selectionColor` | `selection:bg-*` | The selection highlight of an `<Input>` or a selectable `<Text>`: an opaque color is a tint drawn at the opacity of the system's own highlight, a translucent one the highlight as written (`selection:bg-primary/20`) |
 | `tintColor` | `tint-*` | Recolors an `<Image>`'s opaque pixels (template images, icons) |
 | `borderCurve` | | `"continuous"`: corners that ease into the edges, as the system's own (Apple's continuous corners) |
+| `cornerShape` | `corner-[superellipse(2)]` | CSS corner shape within the specified radii |
 | `glassEffect` | | Apple's Liquid Glass behind the view on iOS 26 and macOS 26, a matching material on Android 13, the `backdropFilter` elsewhere |
 | `glassTintColor` | | The tint of that glass on iOS 26, macOS 26 and Android 13; `null` restores the native default |
 | `writingDirection` | | A text's base direction, `"auto"` (the default: from its content, as the platforms' text views do), `"ltr"` or `"rtl"`; `direction` sets the layout's |

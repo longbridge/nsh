@@ -1322,10 +1322,16 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             }
         }
         if (content != null) {
+            boolean recorded = content.decor.needsPathClip(true);
+            boolean changed = content.decor.cornerShape != decor.cornerShape || content.decor.continuous != decor.continuous
+                    || !java.util.Arrays.equals(content.decor.radii, decor.radii);
             System.arraycopy(decor.radii, 0, content.decor.radii, 0, 4);
             content.decor.continuous = decor.continuous;
+            content.decor.cornerShape = decor.cornerShape;
             content.clip = true;
             content.decor.clip(content, true);
+            // Path clipping is recorded in the wrapper, not a mutable RenderNode outline property.
+            if (changed && (recorded || content.decor.needsPathClip(true))) content.invalidate();
             decor.clip(this, false);
         } else {
             decor.clip(this, clip && !outlinePathClip());
@@ -1340,6 +1346,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         // Where it clips by path, that is in what it recorded.
         boolean recorded = content.decor.needsPathClip(true);
         System.arraycopy(decor.radii, 0, content.decor.radii, 0, 4);
+        content.decor.continuous = decor.continuous;
+        content.decor.cornerShape = decor.cornerShape;
         content.decor.cornersChanged(content, moving);
         if (recorded || content.decor.needsPathClip(true)) content.invalidate();
     }
@@ -1396,7 +1404,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             // draws it that way (SIGTRAP in `WebViewFunctor::drawVk`, WebView 157 on Android
             // 17). A box holding one clips to the path instead, which draws its children once.
             // Nor while a shared element's move scales the children: the pieces take their unscaled bounds.
-            if (decor.clipsContinuous() && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
+            if (decor.clipsCustom() && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && scaling() == null
                     && outside(shape, inset)) {
                 drawInCorners(canvas);
                 return;
@@ -1721,19 +1729,20 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * squares meet on pixel edges (`clipRect` does not antialias).
      */
     private float[] edges;
-    /** What {@link #outside} is for: width, height, inset and the four radii. */
+    /** What {@link #outside} is for: size, inset, radii, smoothing and corner shape. */
     private float[] outsideFor;
     private android.graphics.Paint eraser;
 
     /** Updates {@link #outside} for `shape`; false where the paths could not be made. */
     private boolean outside(Path shape, float inset) {
         float w = getWidth(), h = getHeight();
-        float[] key = {w, h, inset, decor.radii[0], decor.radii[1], decor.radii[2], decor.radii[3]};
+        float[] key = {w, h, inset, decor.radii[0], decor.radii[1], decor.radii[2], decor.radii[3],
+                decor.continuous ? 1 : 0, decor.cornerShape};
         if (eraser != null && outside != null && java.util.Arrays.equals(key, outsideFor)) return true;
         if (outside == null) {
             outside = new Path[4];
             edges = new float[8];
-            outsideFor = new float[7];
+            outsideFor = new float[key.length];
         }
         float left = inset, top = inset, right = w - inset, bottom = h - inset;
         float cx = (left + right) / 2, cy = (top + bottom) / 2;

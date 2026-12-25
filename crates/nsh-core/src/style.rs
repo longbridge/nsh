@@ -11,7 +11,7 @@ use taffy::{
 };
 
 use crate::{
-    css,
+    CornerShape, css,
     effects::{
         BackdropMaterial, BlendMode, BoxShadow, ClipPath, Cursor, Effects, Filter, GlassEffect,
         Gradient, KeyframeAnimation, Keyframes, MacOsBackdrop, Outline, Transition,
@@ -1059,6 +1059,9 @@ pub struct ViewStyle {
     pub corner_radius: Corners<Option<Points>>,
     /// `borderCurve: "continuous"`.
     pub continuous_corners: bool,
+    /// CSS `cornerShape`. Use [`ViewStyle::set_corner_shape`] to switch
+    /// from the platform's continuous curve to this shape.
+    pub corner_shape: CornerShape,
     /// Borders (their widths also affect layout).
     pub borders: Borders,
     /// Opacity in `0.0..=1.0`.
@@ -1741,6 +1744,21 @@ impl ViewStyle {
         self.effects.as_deref().and_then(|e| e.clip_path.as_ref())
     }
 
+    /// The CSS shape. A platform continuous corner uses the legacy path.
+    pub fn corner_shape(&self) -> CornerShape {
+        if self.continuous_corners {
+            CornerShape::ROUND
+        } else {
+            self.corner_shape
+        }
+    }
+
+    /// Selects the CSS curve in place of `borderCurve`.
+    pub fn set_corner_shape(&mut self, shape: CornerShape) {
+        self.continuous_corners = false;
+        self.corner_shape = shape;
+    }
+
     /// The radius of each corner (before fitting them to a size with
     /// [`CornerRadii::fit`]).
     pub fn radii(&self) -> CornerRadii {
@@ -1772,6 +1790,7 @@ impl ViewStyle {
             bottom_left: None,
         },
         continuous_corners: false,
+        corner_shape: CornerShape::ROUND,
         borders: Borders::NONE,
         opacity: 1.0,
         overflow_hidden: false,
@@ -2708,7 +2727,7 @@ style_keys! {
     BorderBottomEndRadius = "borderBottomEndRadius": View "number",
     BorderBottomStartRadius = "borderBottomStartRadius": View "number",
     BackgroundColor = "backgroundColor": View "ColorValue | AnimatedNode",
-    BorderRadius = "borderRadius": View "number",
+    BorderRadius = "borderRadius": View "number | `calc(${string})`" "Points or a length expression, for example `calc(12px * pow(2, 0.5))`.",
     BorderTopLeftRadius = "borderTopLeftRadius": View "number",
     BorderTopRightRadius = "borderTopRightRadius": View "number",
     BorderBottomRightRadius = "borderBottomRightRadius": View "number",
@@ -2719,6 +2738,7 @@ style_keys! {
     BorderBottomColor = "borderBottomColor": View "ColorValue",
     BorderLeftColor = "borderLeftColor": View "ColorValue",
     BorderStyle = "borderStyle": View "\"solid\" | \"dashed\" | \"dotted\" | \"none\" | \"hidden\"" "`none` and `hidden`: no border whatever the widths (they take no space).",
+    CornerShape = "cornerShape": View "\"round\" | \"squircle\" | \"square\" | \"bevel\" | \"scoop\" | \"notch\" | `superellipse(${string})`" "The CSS shape inside all four corner radii. The last of this and `borderCurve` wins.",
     BorderCurve = "borderCurve": View "\"circular\" | \"continuous\"" "`continuous`: corners whose curvature eases into the edges (iOS app icons).",
     TintColor = "tintColor": Image "ColorValue" "Recolors a template image.",
     AccentColor = "accentColor": View "ColorValue" "CSS's `accent-color`: the color a system control shows its state in (`accent-*`), which a native component gets as its `accentColor` prop, such as a system switch's track when on; the control's own color when unset. Set on the control itself (not inherited).",
@@ -2863,6 +2883,8 @@ pub enum PropertyValue {
     /// A flag (`overflow: hidden`, `visibility: hidden`, `borderCurve:
     /// continuous`, `backfaceVisibility: hidden`).
     Bool(bool),
+    /// The CSS shape of a view's corners.
+    CornerShape(CornerShape),
     /// A color or unset.
     Color(Option<Color>),
     /// CSS's `currentColor`, written out: the node's text color.
@@ -3016,6 +3038,7 @@ impl std::hash::Hash for PropertyValue {
             V::VerticalAlign(v) => v.hash(state),
             V::OptBool(b) => b.hash(state),
             V::Bool(b) => b.hash(state),
+            V::CornerShape(shape) => shape.hash(state),
             V::Color(c) => c.hash(state),
             V::Deferred(s, _) => s.hash(state),
             V::BorderStyle(s, b) => (discriminant(s), b).hash(state),
@@ -4213,7 +4236,16 @@ impl StyleKey {
                 let (points, em) = font_size(value)?;
                 PropertyValue::FontSize(points, em.map(of))
             }
-            K::BorderRadius => PropertyValue::Points(px(number(value, 0.0)?)),
+            K::BorderRadius => PropertyValue::Points(px(match value {
+                StyleValue::Str(s) => crate::calc::length(s, REM_SIZE.0)
+                    .filter(|&n| n >= 0.0)
+                    .ok_or(StyleError::InvalidValue)?,
+                _ => number(value, 0.0)?,
+            })),
+            K::CornerShape => PropertyValue::CornerShape(match keyword(value)? {
+                None => CornerShape::ROUND,
+                Some(s) => CornerShape::parse(s).ok_or(StyleError::InvalidValue)?,
+            }),
             K::BorderStyle | K::OutlineStyle => {
                 // `none` (and `hidden`) draws and lays out no line whatever
                 // the width, set before or after it (CSS).
@@ -5185,7 +5217,11 @@ impl Style {
                     };
                 }
             }
-            (K::BorderCurve, V::Bool(v)) => self.view.continuous_corners = *v,
+            (K::CornerShape, V::CornerShape(shape)) => self.view.set_corner_shape(*shape),
+            (K::BorderCurve, V::Bool(v)) => {
+                self.view.corner_shape = CornerShape::ROUND;
+                self.view.continuous_corners = *v;
+            }
             (K::TintColor, V::Color(c)) => self.view.tint_color = *c,
             (K::AccentColor, V::Color(c)) => self.view.accent_color = *c,
             (K::GlassTintColor, V::Color(c)) => self.view.glass_tint_color = *c,
@@ -6880,6 +6916,45 @@ mod tests {
         assert_eq!(r.shared(), Some(px(12.0)));
         assert_eq!(CornerRadii::default().shared(), Some(px(0.0)));
         assert!(CornerRadii::default().is_zero());
+    }
+
+    #[test]
+    fn corner_shape_and_radius_expressions() {
+        use StyleValue::{Null, Str};
+        let mut s = Style::default();
+        s.set("borderCurve", Str("continuous")).unwrap();
+        s.set("cornerShape", Str("superellipse(calc(1 + 1))"))
+            .unwrap();
+        assert_eq!(s.view.corner_shape(), CornerShape::SQUIRCLE);
+        assert!(!s.view.continuous_corners);
+        s.set(
+            "borderRadius",
+            Str("calc(60px * (1 - pow(0.5, 1 / 2)) / (1 - pow(0.5, 1 / pow(2, 2))))"),
+        )
+        .unwrap();
+        let r = CornerShape::SQUIRCLE.compensated_radius(px(60.0)).unwrap();
+        assert!((s.view.radii().top_left.0 - r.0).abs() < 0.001);
+        s.set("cornerShape", Null).unwrap();
+        assert!(s.view.corner_shape().is_round());
+        for bad in [
+            "superellipse()",
+            "superellipse(1e99)",
+            "superellipse(1px)",
+            "superellipse(NaN)",
+            "scoop bevel",
+            "continuous",
+        ] {
+            assert!(s.set("cornerShape", Str(bad)).is_err(), "{bad}");
+        }
+        for bad in [
+            "60px",
+            "calc(2)",
+            "calc(2px * pow(-2, 0.5))",
+            "calc(2px / 0)",
+            "calc(1px - 2px)",
+        ] {
+            assert!(s.set("borderRadius", Str(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

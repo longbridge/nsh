@@ -189,9 +189,42 @@ view()
 - **颜色**：设置了宽度而没有设置颜色的边，用文字颜色绘制，与 CSS 的 `currentColor` 相同：`{ borderWidth: 1, color: "#0969da" }` 画出蓝色边框。
 - **圆角半径**可按角设置：`borderTopLeftRadius`、`borderTopRightRadius`、`borderBottomRightRadius`、`borderBottomLeftRadius`，以及跟随[布局方向](./layout.md)的 `borderTopStartRadius` / `borderTopEndRadius` / `borderBottomStartRadius` / `borderBottomEndRadius`（顶部起始、顶部结束、底部起始、底部结束；Rust 中的 `.rounded_tl(..)` 等、`.rounded_ss(..)`、`.rounded_se(..)`、`.rounded_es(..)`、`.rounded_ee(..)`，以及预设 `.rounded_lg()`、`.rounded_full()` 等）。
 - **`borderCurve: "continuous"`**（`.border_curve(BorderCurve::Continuous)`，类名 `corner-squircle`）绘制超椭圆圆角，曲率平滑过渡到边，就像 iOS 应用图标：iOS、Android、macOS、Linux、Windows 支持，Web 上在浏览器支持 CSS `corner-shape` 时生效（Chromium）；其他情况下是相同半径的圆角。胶囊形状（`borderRadius` 为高度一半）仍是胶囊。
+- **`cornerShape`** 指定四个角的 CSS 形状。`"squircle"` 等于 `"superellipse(2)"`，与 `borderCurve: "continuous"` 不同。两者同时设置时，后设置的生效。
 - **`overflow: "hidden"`**（`.overflow_hidden()`）把子视图裁剪到圆角形状内。裁掉的部分在布局上同样被裁掉：它不会进入外层滚动视图的内容尺寸，所以一个盒子把子视图按更大的尺寸排版、再用 `transform` 缩小（transform 不影响布局）时，不会让滚动视图多出可滚动的范围。
 
 超过边长一半的半径会被截断，所以 `borderRadius: 9999`（`.rounded_full()`）会得到圆形或胶囊。
+
+### 改变角形，保持切入深度
+
+`superellipse(K)` 的 `K` 决定角形。`1` 是圆角（`round`），`0` 是斜切（`bevel`），`-1` 是内凹圆弧（`scoop`）。`square` 保留直角，`notch` 切去一个矩形。半径为零时，这些角形看起来都一样。
+
+改变 `K` 不会自动改变半径。要让 `squircle` 在 45° 对角线上经过与 60px 圆角相同的点，可以这样换算：
+
+```tsx tabs
+import { platform, View } from "nsh";
+
+const css = (globalThis as { CSS?: { supports(key: string, value: string): boolean } }).CSS;
+const shaped = platform.os !== "web" || css?.supports("corner-shape", "superellipse(2)");
+
+<View style={{
+  width: 300, height: 240, backgroundColor: "#0969da",
+  cornerShape: shaped ? "superellipse(2)" : "round",
+  borderRadius: shaped
+    ? "calc(60px * (1 - pow(0.5, 1 / 2)) / (1 - pow(0.5, 1 / pow(2, 2))))"
+    : 60,
+}} />
+```
+
+```rust tabs
+let shape = CornerShape::SQUIRCLE;
+let radius = shape.compensated_radius(px(60.0)).unwrap();
+view().w(px(300.0)).h(px(240.0)).bg(rgb(0x0969da))
+    .corner_shape(shape).rounded(radius)
+```
+
+换算后的半径约为 110.454px。两条曲线与对角线的交点距相邻两边各约 17.574px。盒子太小时，半径仍会缩小。Rust 也可以用 `CornerShape::superellipse(k)` 自定义 `K`。直角无法保留非零切入深度，此时 `compensated_radius` 返回 `None`。
+
+浏览器不支持指定的形状时，NSH 按传入的半径画圆角。上面的 TSX 示例在换算半径前也做了一次检测，相当于 CSS 的 `@supports`，让旧浏览器保留最初的 60px。要通过主题调整 `K` 和半径，见 [Tailwind](./tailwind.md)。
 
 ## 阴影
 
@@ -566,6 +599,7 @@ view()
 | `selectionColor` | `selection:bg-*` | `<Input>` 或可选中 `<Text>` 的选区高亮：不透明的颜色是着色，按系统自身高亮的不透明度绘制；半透明的颜色按原样作为高亮（`selection:bg-primary/20`） |
 | `tintColor` | `tint-*` | 重新给 `<Image>` 的不透明像素上色（模板图片、图标） |
 | `borderCurve` | | `"continuous"`：与边平滑衔接的圆角，与系统自身的圆角一致（Apple 的连续圆角） |
+| `cornerShape` | `corner-[superellipse(2)]` | CSS 角形，半径由 `borderRadius` 指定 |
 | `glassEffect` | | 在 iOS 26 和 macOS 26 上于视图背后绘制 Apple 的 Liquid Glass，在 Android 13 上绘制外观一致的材质，其他平台使用 `backdropFilter` |
 | `glassTintColor` | | 该玻璃在 iOS 26、macOS 26 和 Android 13 上的染色；`null` 恢复原生默认值 |
 | `writingDirection` | | 文字的基础方向：`"auto"`（默认，按内容判断，与平台自带的文字控件一致）、`"ltr"` 或 `"rtl"`；布局方向由 `direction` 设置 |

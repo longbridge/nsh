@@ -1838,6 +1838,16 @@ mod tests {
     }
 
     #[test]
+    fn superellipse_and_radius_reach_the_view() {
+        let mut s = nsh_core::Style::default();
+        style("{ cornerShape: 'superellipse(2)', borderRadius: 'calc(60px * (1 - pow(0.5, 1 / 2)) / (1 - pow(0.5, 1 / pow(2, 2))))' }").apply(&mut s);
+        assert_eq!(s.view.corner_shape(), nsh_core::CornerShape::SQUIRCLE);
+        assert!((s.view.border_radius.0 - 110.453_78).abs() < 0.001);
+        style("{ cornerShape: null }").apply(&mut s);
+        assert!(s.view.corner_shape().is_round());
+    }
+
+    #[test]
     fn shadows_take_their_layers() {
         // The structured form draws what the string draws.
         let drawn = |source: &str| {

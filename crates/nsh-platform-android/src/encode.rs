@@ -1335,7 +1335,13 @@ fn view_style(e: &mut Encoded, s: &ViewStyle) {
     for r in radii.to_array() {
         e.float(r.0);
     }
-    e.bool(radii.continuous);
+    // Mounter.style: bit 0 retains legacy smoothing; bit 1 adds a CSS K.
+    // Ordinary rounded views keep the same payload size and native fast path.
+    let shape = s.corner_shape();
+    e.int(i32::from(radii.continuous) | if shape.is_round() { 0 } else { 2 });
+    if !shape.is_round() {
+        e.float(shape.exponent());
+    }
     let b = &s.borders;
     for w in b.widths.to_array() {
         e.float(w.0);

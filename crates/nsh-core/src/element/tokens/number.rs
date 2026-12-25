@@ -1,5 +1,5 @@
 //! Number tokens' values as CSS writes them: lengths in `px` or `rem`,
-//! unitless numbers, `var()`, `calc()`, `min()`, `max()` and `clamp()`.
+//! unitless numbers, `var()`, `calc()`, `min()`, `max()`, `clamp()` and `pow()`.
 //! The UI sets that read theme files read numbers with
 //! [`resolve_number_vars`], and [`super::Tokens::over`] works out again
 //! with it the numbers written with others, so both read them alike.
@@ -105,8 +105,30 @@ pub fn resolve_number_vars(
         pos: 0,
         var: &mut var,
         depth,
+        arithmetic_rem: None,
+        values: 0,
     }
     .parse_value()
+}
+
+/// Restricted, variable-free arithmetic for Tailwind lengths and factors.
+/// Theme parsing keeps its legacy mixed-kind and comparison semantics.
+pub(crate) fn arithmetic(value: &str, rem: f32) -> Option<TokenNumber> {
+    if value.len() > 4096 || !rem.is_finite() {
+        return None;
+    }
+    NumberParser {
+        name: "",
+        input: value,
+        pos: 0,
+        var: &mut |_: &str, _: usize| Ok(None),
+        depth: 0,
+        arithmetic_rem: Some(rem),
+        values: 0,
+    }
+    .parse_value()
+    .ok()
+    .flatten()
 }
 
 /// Whether `c` is a CSS identifier character (matching CSS Syntax Level 3).
@@ -208,6 +230,9 @@ struct NumberParser<'a, 'v, F> {
     pos: usize,
     var: &'v mut F,
     depth: usize,
+    // Some: strict dimensions, compact Tailwind operators, absolute units only.
+    arithmetic_rem: Option<f32>,
+    values: usize,
 }
 
 impl<'a, F> NumberParser<'a, '_, F>
@@ -241,6 +266,8 @@ where
         self.skip_ws();
         let value = if self.starts_with_ci("calc(") {
             self.parse_group("calc(".len())?
+        } else if self.starts_with_ci("pow(") {
+            self.parse_pow()?
         } else if let Some(function) = self.comparison_function() {
             self.parse_comparison(function)?
         } else if self.starts_with_ci("var(") {
@@ -256,7 +283,7 @@ where
     }
 
     fn parse_group(&mut self, open_len: usize) -> Result<Option<TokenNumber>, String> {
-        if self.depth >= MAX_EXPR_DEPTH {
+        if self.depth >= self.depth_limit() {
             return Ok(None);
         }
         self.pos += open_len;
@@ -285,14 +312,15 @@ where
                 self.pos = before_ws;
                 break;
             };
-            // CSS `calc()` requires whitespace on both sides of binary `+` and `-`.
-            if self.pos == before_ws {
+            let ws_before = self.pos > before_ws;
+            // Theme values retain CSS whitespace; Tailwind also takes compact sums.
+            if self.arithmetic_rem.is_none() && !ws_before {
                 return Ok(None);
             }
             self.pos += 1;
             let after_op = self.pos;
             self.skip_ws();
-            if self.pos == after_op {
+            if ws_before != (self.pos > after_op) {
                 return Ok(None);
             }
             let Some(rhs) = self.parse_mul_div()? else {
@@ -306,7 +334,11 @@ where
             if !next.is_finite() {
                 return Ok(None);
             }
-            acc = TokenNumber::new(next, acc.kind.same(rhs.kind));
+            let kind = acc.kind.same(rhs.kind);
+            if self.arithmetic_rem.is_some() && kind == NumberKind::Unknown {
+                return Ok(None);
+            }
+            acc = TokenNumber::new(next, kind);
         }
         Ok(Some(acc))
     }
@@ -337,13 +369,26 @@ where
             if !next.is_finite() {
                 return Ok(None);
             }
-            acc = TokenNumber::new(next, acc.kind.times(rhs.kind, op == b'/'));
+            let kind = acc.kind.times(rhs.kind, op == b'/');
+            if self.arithmetic_rem.is_some()
+                && (kind == NumberKind::Unknown || op == b'/' && rhs.kind != NumberKind::Unitless)
+            {
+                return Ok(None);
+            }
+            acc = TokenNumber::new(next, kind);
         }
         Ok(Some(acc))
     }
 
     fn parse_primary(&mut self) -> Result<Option<TokenNumber>, String> {
+        if self.arithmetic_rem.is_some() && self.values >= 512 {
+            return Ok(None);
+        }
+        self.values += 1;
         self.skip_ws();
+        if self.starts_with_ci("pow(") {
+            return self.parse_pow();
+        }
         if self.starts_with_ci("calc(") {
             return self.parse_group("calc(".len());
         }
@@ -359,9 +404,48 @@ where
         Ok(self.parse_signed_literal())
     }
 
+    fn depth_limit(&self) -> usize {
+        if self.arithmetic_rem.is_some() {
+            32
+        } else {
+            MAX_EXPR_DEPTH
+        }
+    }
+
+    /// pow() takes exactly two unitless expressions, with a finite real result.
+    fn parse_pow(&mut self) -> Result<Option<TokenNumber>, String> {
+        if self.depth >= self.depth_limit() {
+            return Ok(None);
+        }
+        self.pos += "pow(".len();
+        self.depth += 1;
+        let args = self.parse_arguments();
+        self.depth -= 1;
+        let Some(args) = args? else {
+            return Ok(None);
+        };
+        let [base, exponent] = args.as_slice() else {
+            return Ok(None);
+        };
+        if base.kind != NumberKind::Unitless
+            || exponent.kind != NumberKind::Unitless
+            || base.value < 0.0 && exponent.value.fract() != 0.0
+            || base.value == 0.0 && exponent.value < 0.0
+        {
+            return Ok(None);
+        }
+        let value = base.value.powf(exponent.value);
+        Ok(value
+            .is_finite()
+            .then_some(TokenNumber::new(value, NumberKind::Unitless)))
+    }
+
     /// The CSS comparison function (`min(`, `max(`, `clamp(`) at the
     /// cursor, if any.
     fn comparison_function(&self) -> Option<Comparison> {
+        if self.arithmetic_rem.is_some() {
+            return None;
+        }
         [
             ("min(", Comparison::Min),
             ("max(", Comparison::Max),
@@ -374,7 +458,7 @@ where
     /// `min(a, ...)`, `max(a, ...)` (one argument or more) or
     /// `clamp(min, value, max)`, each argument a `calc()` sum.
     fn parse_comparison(&mut self, function: Comparison) -> Result<Option<TokenNumber>, String> {
-        if self.depth >= MAX_EXPR_DEPTH {
+        if self.depth >= self.depth_limit() {
             return Ok(None);
         }
         self.pos += function.open_len();
@@ -411,6 +495,9 @@ where
                 return Ok(None);
             };
             args.push(arg);
+            if self.arithmetic_rem.is_some() && args.len() > 2 {
+                return Ok(None);
+            }
             self.skip_ws();
             match self.peek_byte() {
                 Some(b',') => self.pos += 1,
@@ -424,6 +511,9 @@ where
     }
 
     fn parse_var(&mut self) -> Result<Option<TokenNumber>, String> {
+        if self.arithmetic_rem.is_some() {
+            return Ok(None);
+        }
         self.pos += "var(".len();
         let (var, fallback, consumed) = parse_var_call(self.name, self.rest())?;
         self.pos += consumed;
@@ -434,7 +524,7 @@ where
         let Some(fallback) = fallback else {
             return Ok(None);
         };
-        if self.depth >= MAX_EXPR_DEPTH {
+        if self.depth >= self.depth_limit() {
             return Ok(None);
         }
         NumberParser {
@@ -443,6 +533,8 @@ where
             pos: 0,
             var: &mut *self.var,
             depth: self.depth + 1,
+            arithmetic_rem: self.arithmetic_rem,
+            values: self.values,
         }
         .parse_value()
     }
@@ -506,7 +598,12 @@ where
             i += 1;
         } else {
             for (offset, c) in self.input[i..].char_indices() {
-                if is_ident_char(c) {
+                let is_unit_char = if self.arithmetic_rem.is_some() {
+                    c.is_ascii_alphabetic()
+                } else {
+                    is_ident_char(c)
+                };
+                if is_unit_char {
                     i = unit_start + offset + c.len_utf8();
                 } else {
                     break;
@@ -519,7 +616,9 @@ where
         } else if unit.eq_ignore_ascii_case("px") {
             (1.0, NumberKind::Length)
         } else if unit.eq_ignore_ascii_case("rem") {
-            (REM, NumberKind::Length)
+            (self.arithmetic_rem.unwrap_or(REM), NumberKind::Length)
+        } else if self.arithmetic_rem.is_some() && unit.eq_ignore_ascii_case("pt") {
+            (4.0 / 3.0, NumberKind::Length)
         } else {
             return None;
         };
@@ -529,5 +628,57 @@ where
         }
         self.pos = i;
         Some(TokenNumber::new(value, kind))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pow_resolves_unitless_theme_variables() {
+        let result = resolve_number_vars("n", "pow(2, var(--k))", 0, |name, _| {
+            assert_eq!(name, "k");
+            Ok(Some(Some(TokenNumber::new(2.0, NumberKind::Unitless))))
+        })
+        .unwrap();
+        assert_eq!(result, Some(TokenNumber::new(4.0, NumberKind::Unitless)));
+        for expression in [
+            "pow(2px, 2)",
+            "pow(2, 2px)",
+            "pow(-2, .5)",
+            "pow(0, -1)",
+            "pow(2)",
+            "pow(2, 2, 2)",
+        ] {
+            assert_eq!(
+                resolve_number_vars("n", expression, 0, |_, _| Ok(None)).unwrap(),
+                None,
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_theme_arithmetic_remains_permissive() {
+        for (expression, value, kind) in [
+            ("calc(4px + 1)", 5.0, NumberKind::Unknown),
+            ("calc(4px / 2px)", 2.0, NumberKind::Unitless),
+            ("min(4px, 2px)", 2.0, NumberKind::Length),
+            ("calc(1rem * 2)", 32.0, NumberKind::Length),
+        ] {
+            assert_eq!(
+                resolve_number_vars("n", expression, 0, |_, _| Ok(None)).unwrap(),
+                Some(TokenNumber::new(value, kind)),
+                "{expression}"
+            );
+        }
+        for expression in ["calc(4px+1px)", "calc(4px -1px)", "2pt"] {
+            assert_eq!(
+                resolve_number_vars("n", expression, 0, |_, _| Ok(None)).unwrap(),
+                None,
+                "{expression}"
+            );
+        }
     }
 }

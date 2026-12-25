@@ -2554,6 +2554,14 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Draws the CSS shape within the specified corner radii. The last
+    /// of this and `border_curve` wins.
+    fn corner_shape(mut self, shape: crate::CornerShape) -> Self {
+        self.style()
+            .value(StyleKey::CornerShape, PropertyValue::CornerShape(shape));
+        self
+    }
+
     /// The top left corner's radius.
     fn rounded_tl(mut self, radius: impl IntoReactive<Length>) -> Self {
         self.style().bind_value(radius, |s, radius: Length| {
@@ -5109,6 +5117,12 @@ mod tests {
             "outline-dotted outline-2",
         );
         same(s().outline_dashed(), "outline-dashed");
+        same(
+            s().rounded(px(60.0))
+                .corner_shape(crate::CornerShape::SQUIRCLE),
+            "rounded-[60px] corner-[superellipse(2)]",
+        );
+        same(s().corner_shape(crate::CornerShape::NOTCH), "corner-notch");
         let curved = s().border_curve(BorderCurve::Continuous).lower();
         let mut style = Style::default();
         let _ = style.set_key(StyleKey::BorderCurve, crate::StyleValue::Str("continuous"));

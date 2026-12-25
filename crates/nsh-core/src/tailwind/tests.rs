@@ -944,6 +944,64 @@ fn transforms() {
 }
 
 #[test]
+fn explicit_corner_shapes() {
+    use crate::CornerShape as Shape;
+    for (class, shape) in [
+        ("corner-[squircle]", Shape::SQUIRCLE),
+        ("corner-[superellipse(2)]", Shape::SQUIRCLE),
+        ("corner-[superellipse(-1)]", Shape::SCOOP),
+        (
+            "corner-[superellipse(1.7)]",
+            Shape::superellipse(1.7).unwrap(),
+        ),
+        ("corner-bevel", Shape::BEVEL),
+        ("corner-square", Shape::SQUARE),
+        ("corner-notch", Shape::NOTCH),
+        ("corner-scoop", Shape::SCOOP),
+    ] {
+        let v = styled(class).view;
+        assert_eq!(v.corner_shape(), shape, "{class}");
+        assert!(!v.continuous_corners);
+    }
+    let mut tokens = ui_theme();
+    tokens.set_number("k", 2.0);
+    tokens.set_number("n", 4.0);
+    tokens.mark_unitless("k");
+    tokens.mark_unitless("n");
+    tokens.set_number("r", 60.0);
+    let mut theme = Theme::default();
+    theme.set_tokens(&tokens);
+    let class = "corner-[superellipse(var(--k))] rounded-[calc(var(--r)*(1-pow(0.5,1/2))/(1-pow(0.5,1/var(--n))))]";
+    let v = styled_in(&theme, class).view;
+    assert_eq!(v.corner_shape(), Shape::SQUIRCLE);
+    assert!((v.border_radius.0 - 110.453_78).abs() < 0.001);
+    assert_ne!(parse(&theme, class).deps() & deps::THEME, 0);
+    tokens.set_number("k", 1.0);
+    tokens.set_number("n", 2.0);
+    tokens.mark_unitless("k");
+    tokens.mark_unitless("n");
+    theme.set_tokens(&tokens);
+    let v = styled_in(&theme, class).view;
+    assert_eq!(v.corner_shape(), Shape::ROUND);
+    assert!((v.border_radius.0 - 60.0).abs() < 0.001);
+    let v = styled("corner-squircle corner-bevel").view;
+    assert_eq!(v.corner_shape(), Shape::BEVEL);
+    assert!(!v.continuous_corners);
+    let v = styled("corner-bevel corner-squircle").view;
+    assert!(v.continuous_corners);
+    assert!(v.corner_shape().is_round());
+    for class in [
+        "corner-[superellipse(NaN)]",
+        "corner-[2]",
+        "corner-[superellipse(2px)]",
+        "corner-[superellipse(var(--r))]",
+        "corner-[superellipse(1)_bevel]",
+    ] {
+        assert!(!parse(&theme, class).unknown().is_empty(), "{class}");
+    }
+}
+
+#[test]
 fn corner_shapes() {
     assert!(styled("rounded-xl corner-squircle").view.continuous_corners);
     assert!(
@@ -3351,6 +3409,7 @@ fn var_of_a_token_in_an_arbitrary_value() {
 fn calc_in_arbitrary_length() {
     let mut tokens = ui_theme();
     tokens.set_number("radius-ui", 10.0);
+    tokens.set_number("radius", 60.0);
     tokens.set_number("text-ui", 13.0);
     tokens.set_number("x", 20.0);
     tokens.set_number("a", 10.0);
@@ -3378,13 +3437,45 @@ fn calc_in_arbitrary_length() {
         ("rounded-[calc(var(--radius-ui)_+_4px)]", 14.0),
         ("rounded-[calc(var(--radius-ui)_-_2px)]", 8.0),
         ("rounded-[calc(var(--radius-ui)_*_0.8)]", 8.0),
+        ("rounded-[calc(calc(10px+4px))]", 14.0),
+        ("rounded-[calc((10px+4px)*2)]", 28.0),
+        ("rounded-[calc(10px+2px*3)]", 16.0),
+        ("rounded-[calc(10px*2+4px)]", 24.0),
+        ("rounded-[calc(12pt/2)]", 8.0),
+        ("rounded-[calc(1e1PX*pow(2,2))]", 40.0),
+        ("rounded-[calc(10px*(1+pow(0.5,1/2)))]", 17.071068),
     ] {
-        assert_eq!(
-            styled_in(&theme, class).view.border_radius,
-            px(expected),
-            "{class}"
-        );
+        let actual = styled_in(&theme, class).view.border_radius;
+        assert!((actual.0 - expected).abs() < 0.0001, "{class}: {actual:?}");
     }
+    for class in [
+        "rounded-[calc(60px*(1-pow(0.5,1/2))/(1-pow(0.5,1/pow(2,2))))]",
+        "rounded-[calc(var(--radius)*(1-pow(0.5,1/2))/(1-pow(0.5,1/pow(2,2))))]",
+        "rounded-[calc(60px_*_(1_-_pow(0.5,_1_/_2))_/_(1_-_pow(0.5,_1_/_pow(2,_2))))]",
+    ] {
+        let list = parse(&theme, class);
+        assert!(list.unknown().is_empty(), "{class}: {:?}", list.unknown());
+        let actual = styled_in(&theme, class).view.border_radius;
+        assert!((actual.0 - 110.45378).abs() < 0.0001, "{class}: {actual:?}");
+        if class.contains("var(") {
+            assert_ne!(list.deps() & deps::THEME, 0, "{class}");
+        }
+    }
+    assert_eq!(
+        styled_in(&theme, "w-[calc((var(--a)+var(--b))*2)]")
+            .layout
+            .size
+            .width,
+        taffy::Dimension::length(28.0)
+    );
+    assert_eq!(
+        styled_in(&theme, "w-[calc(10px+2px*3)]").layout.size.width,
+        taffy::Dimension::length(16.0)
+    );
+    assert_eq!(
+        styled_in(&theme, "w-[calc(10px*2+4px)]").layout.size.width,
+        taffy::Dimension::length(24.0)
+    );
     assert_eq!(
         styled_in(&theme, "h-[calc(var(--x)*2)]").layout.size.height,
         taffy::Dimension::length(40.0)
@@ -3436,7 +3527,7 @@ fn calc_in_arbitrary_length() {
     );
 
     // Representative rejections: unknown token, division by zero, illegal dimensions,
-    // unsupported units, and forms outside the restricted grammar.
+    // unsupported units, malformed syntax and invalid pow() arguments.
     for bad in [
         "rounded-[calc(var(--nope)*0.8)]",
         "rounded-[calc(var(--radius-ui)/0)]",
@@ -3448,11 +3539,7 @@ fn calc_in_arbitrary_length() {
         "rounded-[calc(2/10px)]",
         "w-[calc(100%-20px)]",
         "rounded-[calc(10em+2px)]",
-        "w-[calc((var(--a)+var(--b))*2)]",
-        "rounded-[calc(calc(10px+4px))]",
         "rounded-[calc(2*4)]",
-        "w-[calc(10px+2px*3)]",
-        "w-[calc(10px*2+4px)]",
         "rounded-[calc(10px_-4px)]",
         "rounded-[calc(1e38px*10)]",
         "rounded-[calc()]",
@@ -3460,6 +3547,17 @@ fn calc_in_arbitrary_length() {
         "rounded-[calc(10px+4px))]",
         "rounded-[calc(var(--primary)*2)]",
         "rounded-[calc(2px-10px)]",
+        "rounded-[calc(10px*pow(-2,0.5))]",
+        "rounded-[calc(10px*pow(0,-1))]",
+        "rounded-[calc(10px*pow(2px,2))]",
+        "rounded-[calc(10px*pow(2,2px))]",
+        "rounded-[calc(10px*pow(2))]",
+        "rounded-[calc(10px*pow(2,2,2))]",
+        "rounded-[calc(10px*pow(1e20,2))]",
+        "rounded-[calc(10px/(1-pow(2,0)))]",
+        "rounded-[calc(10px*(1+2px))]",
+        "rounded-[calc(10px*min(1,2))]",
+        "rounded-[calc(10px*pow(2,2))junk]",
     ] {
         let list = parse(&theme, bad);
         assert_eq!(list.unknown().len(), 1, "expected unknown: {bad}");

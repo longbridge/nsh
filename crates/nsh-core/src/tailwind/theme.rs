@@ -256,7 +256,13 @@ impl ClassTokens {
                 match (color, self.numbers.get(name)) {
                     (Some(c), _) => hex(&mut out, c),
                     (None, _) if let Some(f) = font => out.push_str(&escape_arbitrary_font(f)),
-                    (None, Some(n)) if hint == Some("number") || (hint.is_none() && factor) => {
+                    (None, Some(n))
+                        if hint == Some("number")
+                            || (hint.is_none()
+                                && (factor
+                                    || (self.unitless.contains(name)
+                                        && inside_number_function(&out)))) =>
+                    {
                         let _ = write!(out, "{n}");
                     }
                     (None, Some(n)) => {
@@ -304,6 +310,22 @@ fn value_hint(before: &str) -> Option<String> {
         .strip_suffix(':')
         .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
         .map(str::to_owned)
+}
+
+/// Preserve the kind of a `pow()` or `superellipse()` argument. Outside
+/// those functions, number tokens keep their default length interpretation.
+fn inside_number_function(prefix: &str) -> bool {
+    let mut depth = 0;
+    for (i, c) in prefix.match_indices(['(', ')']).rev() {
+        if c == ")" {
+            depth += 1;
+        } else if depth > 0 {
+            depth -= 1;
+        } else if prefix[..i].ends_with("pow") || prefix[..i].ends_with("superellipse") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `utility`'s value is a unitless factor, as CSS's `scale`

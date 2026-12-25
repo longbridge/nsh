@@ -48,6 +48,7 @@ pub use crate::element::{
     ComponentRef,
     Composition,
     ContextMenuEvent,
+    CornerShape,
     Corners,
     Cursor,
     Curve,
