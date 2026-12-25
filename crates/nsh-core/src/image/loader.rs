@@ -41,12 +41,12 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, HashMap},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock,
+        Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use super::{DiskCache, ImageData};
@@ -263,6 +263,20 @@ impl Context {
         }
         resolve(uri, self.asset_base.as_ref())
     }
+
+    /// Whether `path` is one of this surface's bundled [`Self::asset_base`]
+    /// files, which do not change while the app runs.
+    pub(crate) fn bundled(&self, path: &Path) -> bool {
+        self.asset_base
+            .as_ref()
+            .is_some_and(|base| base.holds(path))
+    }
+
+    /// Whether `location` is a file outside [`Self::asset_base`], whose size
+    /// and modification time must be checked on a read thread.
+    pub(crate) fn unbundled_file(&self, location: &Location) -> bool {
+        matches!(location, Location::File(path) if !self.bundled(path))
+    }
 }
 
 crate::pooled_thread_local! {
@@ -434,6 +448,42 @@ pub type Progress = Arc<dyn Fn(u64, u64) + Send + Sync>;
 /// Called with a read's bytes, or why there are none.
 pub type BytesDone = Box<dyn FnOnce(Result<ImageData, String>) + Send>;
 
+/// Delivers a loader read together with its resolved source key (stamped
+/// with size and modification time for files outside [`AssetBase`]).
+pub(crate) trait ReadHandler: Send {
+    /// Whether [`Self::cached`] can answer from L4 once an unbundled file's
+    /// stamped key is known, before reading its bytes.
+    fn has_cached_check(&self) -> bool {
+        false
+    }
+
+    /// Checks whether the caller's L4 cache already holds `source_key`.
+    /// Returning `Some(deliver)` skips reading the file's bytes for this
+    /// waiter and runs `deliver` once the waiter leaves the read queue.
+    fn cached(&mut self, _source_key: &str) -> Option<Box<dyn FnOnce() + Send>> {
+        None
+    }
+
+    /// Delivers `result` under `source_key`.
+    fn finish(self: Box<Self>, source_key: String, result: Result<ImageData, String>);
+}
+
+struct BytesWaiter(Option<BytesDone>);
+
+impl ReadHandler for BytesWaiter {
+    fn finish(mut self: Box<Self>, _source_key: String, result: Result<ImageData, String>) {
+        if let Some(done) = self.0.take() {
+            done(result);
+        }
+    }
+}
+
+/// A decoded cache that retires entries when an unbundled file's previous
+/// stamped source key is superseded or removed.
+pub(crate) trait Stale: Send + Sync {
+    fn stale(&self, source: &str);
+}
+
 /// A request's hold on its load: dropping it stops waiting (and cancels
 /// the load when nobody else waits for it). [`Ticket::detach`] keeps the
 /// load and its callback.
@@ -500,6 +550,8 @@ pub struct Loader {
     decode_ready: Condvar,
     encoded: Mutex<Encoded>,
     failures: Mutex<HashMap<String, (Instant, String)>>,
+    files: Mutex<HashMap<PathBuf, String>>,
+    stale: Mutex<Vec<Weak<dyn Stale>>>,
     reads_started: OnceLock<()>,
     seq: AtomicU64,
 }
@@ -519,6 +571,8 @@ impl Default for Loader {
             decode_ready: Condvar::new(),
             encoded: Mutex::new(Encoded::new(ENCODED_BYTES)),
             failures: Mutex::default(),
+            files: Mutex::default(),
+            stale: Mutex::default(),
             reads_started: OnceLock::new(),
             seq: AtomicU64::new(0),
         }
@@ -555,7 +609,7 @@ struct ReadJob {
 struct ReadWaiter {
     id: u64,
     priority: Priority,
-    done: BytesDone,
+    handler: Option<Box<dyn ReadHandler>>,
     progress: Option<Progress>,
 }
 
@@ -606,31 +660,51 @@ impl Loader {
         progress: Option<Progress>,
         done: BytesDone,
     ) -> Ticket {
+        self.read_keyed(
+            location,
+            context,
+            priority,
+            progress,
+            Box::new(BytesWaiter(Some(done))),
+        )
+    }
+
+    pub(crate) fn read_keyed(
+        &'static self,
+        location: Location,
+        context: &Context,
+        priority: Priority,
+        progress: Option<Progress>,
+        handler: Box<dyn ReadHandler>,
+    ) -> Ticket {
         let key = location.key();
         if let Location::Memory(_, data) = &location {
-            done(Ok(data.clone()));
+            handler.finish(key, Ok(data.clone()));
             return Ticket::done();
         }
-        if let Some(bytes) = self.encoded(&key) {
-            done(Ok(bytes));
-            return Ticket::done();
-        }
-        if let Some(error) = self.failed(&key) {
-            done(Err(error));
-            return Ticket::done();
+        let unbundled = context.unbundled_file(&location);
+        if !unbundled {
+            if let Some(bytes) = self.encoded_exact(&key) {
+                handler.finish(key, Ok(bytes));
+                return Ticket::done();
+            }
+            if let Some(error) = self.failed(&key) {
+                handler.finish(key, Err(error));
+                return Ticket::done();
+            }
         }
         self.start_reads();
         let mut reads = lock(&self.reads);
         // A read of the key may have ended since: it kept its bytes (or its
         // failure) before it left the jobs.
-        if !reads.jobs.contains_key(&key) {
-            let ended = match self.encoded(&key) {
+        if !unbundled && !reads.jobs.contains_key(&key) {
+            let ended = match self.encoded_exact(&key) {
                 Some(bytes) => Some(Ok(bytes)),
                 None => self.failed(&key).map(Err),
             };
             if let Some(result) = ended {
                 drop(reads);
-                done(result);
+                handler.finish(key, result);
                 return Ticket::done();
             }
         }
@@ -639,7 +713,7 @@ impl Loader {
         let waiter = ReadWaiter {
             id,
             priority,
-            done,
+            handler: Some(handler),
             progress,
         };
         // A read given up on may still be running: a new one replaces it.
@@ -653,7 +727,9 @@ impl Loader {
         } else {
             let Some(turned_away) = self.make_room(&mut reads, priority) else {
                 drop(reads);
-                (waiter.done)(Err("too many images are loading".into()));
+                if let Some(handler) = waiter.handler {
+                    handler.finish(key, Err("too many images are loading".into()));
+                }
                 return Ticket::done();
             };
             let seq = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -671,8 +747,15 @@ impl Loader {
                 },
             );
             drop(reads);
-            for waiter in turned_away {
-                (waiter.done)(Err("too many images are loading".into()));
+            if let Some((evicted_key, evicted_waiters)) = turned_away {
+                for w in evicted_waiters {
+                    if let Some(handler) = w.handler {
+                        handler.finish(
+                            evicted_key.clone(),
+                            Err("too many images are loading".into()),
+                        );
+                    }
+                }
             }
             self.ready.notify_all();
             return self.read_ticket(key, id);
@@ -684,10 +767,14 @@ impl Loader {
     /// Makes room in the queue for a read of `priority`: turns away the
     /// newest waiting read of a lower priority when it is full. `None`: the
     /// new read is the one turned away.
-    fn make_room(&self, reads: &mut Reads, priority: Priority) -> Option<Vec<ReadWaiter>> {
+    fn make_room(
+        &self,
+        reads: &mut Reads,
+        priority: Priority,
+    ) -> Option<Option<(String, Vec<ReadWaiter>)>> {
         let queued = reads.jobs.values().filter(|j| !j.running).count();
         if queued < MAX_QUEUED {
-            return Some(Vec::new());
+            return Some(None);
         }
         let lowest = reads
             .jobs
@@ -697,7 +784,7 @@ impl Loader {
             .map(|(k, _)| k.clone())?;
         let job = reads.jobs.remove(&lowest)?;
         job.cancelled.store(true, Ordering::Relaxed);
-        Some(job.waiters)
+        Some(Some((lowest, job.waiters)))
     }
 
     fn read_ticket(&'static self, key: String, id: u64) -> Ticket {
@@ -721,18 +808,195 @@ impl Loader {
 
     /// Waiter `id` of `key`'s read gave up: a read nobody waits for goes.
     fn stop_waiting(&self, key: &str, id: u64) {
+        let mut dropped = Vec::new();
+        {
+            let mut reads = lock(&self.reads);
+            let Some(job) = reads.jobs.get_mut(key) else {
+                return;
+            };
+            let mut i = 0;
+            while i < job.waiters.len() {
+                if job.waiters[i].id == id {
+                    dropped.push(job.waiters.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            job.reprioritize();
+            if !job.waiters.is_empty() {
+                return;
+            }
+            job.cancelled.store(true, Ordering::Relaxed);
+            if !job.running
+                && let Some(removed) = reads.jobs.remove(key)
+            {
+                dropped.extend(removed.waiters);
+            }
+        }
+        drop(dropped);
+    }
+
+    fn finish_job(&self, key: &str, seq: u64, host: &str) -> Vec<ReadWaiter> {
         let mut reads = lock(&self.reads);
-        let Some(job) = reads.jobs.get_mut(key) else {
-            return;
-        };
-        job.waiters.retain(|w| w.id != id);
-        job.reprioritize();
-        if !job.waiters.is_empty() {
+        reads.running -= 1;
+        if let Some(n) = reads.hosts.get_mut(host) {
+            *n -= 1;
+            if *n == 0 {
+                reads.hosts.remove(host);
+            }
+        }
+        // Unless a new read of the key replaced this one.
+        let ours = reads.jobs.get(key).is_some_and(|j| j.seq == seq);
+        let job = ours.then(|| reads.jobs.remove(key)).flatten();
+        job.map(|j| j.waiters).unwrap_or_default()
+    }
+
+    fn read_unbundled_job(
+        &'static self,
+        key: &str,
+        seq: u64,
+        host: &str,
+        path: &Path,
+        context: &Context,
+        cancelled: &AtomicBool,
+    ) {
+        if cancelled.load(Ordering::Relaxed) {
+            let waiters = self.finish_job(key, seq, host);
+            self.ready.notify_all();
+            drop(waiters);
             return;
         }
-        job.cancelled.store(true, Ordering::Relaxed);
-        if !job.running {
-            reads.jobs.remove(key);
+        let opened = open_file(path, &context.media_files).and_then(|file| {
+            let info = file.metadata().map_err(|e| e.to_string())?;
+            Ok((file, info))
+        });
+        let (file, info) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                self.forget_file_stamp(path);
+                let result = Err(format!("{}: {e}", path.display()));
+                let waiters = self.finish_job(key, seq, host);
+                self.ready.notify_all();
+                if !cancelled.load(Ordering::Relaxed) {
+                    for w in waiters {
+                        if let Some(handler) = w.handler {
+                            handler.finish(key.to_owned(), result.clone());
+                        }
+                    }
+                }
+                return;
+            }
+        };
+        let stamped = stamped_file_key(path, &info);
+        self.update_file_stamp(path, &stamped);
+
+        enum Checked {
+            Hit(Box<dyn FnOnce() + Send>),
+            Miss(Box<dyn ReadHandler>),
+        }
+
+        let checks: Vec<(u64, Box<dyn ReadHandler>)> = {
+            let mut reads = lock(&self.reads);
+            match reads.jobs.get_mut(key) {
+                Some(job) if job.seq == seq => job
+                    .waiters
+                    .iter_mut()
+                    .filter(|w| w.handler.as_ref().is_some_and(|h| h.has_cached_check()))
+                    .filter_map(|w| Some((w.id, w.handler.take()?)))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        if !checks.is_empty() {
+            let mut checked = Vec::with_capacity(checks.len());
+            for (id, mut handler) in checks {
+                let outcome = match handler.cached(&stamped) {
+                    Some(deliver) => Checked::Hit(deliver),
+                    None => Checked::Miss(handler),
+                };
+                checked.push((id, outcome));
+            }
+            let mut hits = Vec::new();
+            let mut discarded = Vec::new();
+            let mut done_without_read = false;
+            {
+                let mut reads = lock(&self.reads);
+                if let Some(job) = reads.jobs.get_mut(key)
+                    && job.seq == seq
+                {
+                    for (id, outcome) in checked {
+                        let Some(pos) = job.waiters.iter().position(|w| w.id == id) else {
+                            discarded.push(outcome);
+                            continue;
+                        };
+                        match outcome {
+                            Checked::Hit(deliver) => {
+                                job.waiters.remove(pos);
+                                hits.push(deliver);
+                            }
+                            Checked::Miss(handler) => {
+                                job.waiters[pos].handler = Some(handler);
+                            }
+                        }
+                    }
+                    job.reprioritize();
+                    if job.waiters.is_empty() {
+                        job.cancelled.store(true, Ordering::Relaxed);
+                        reads.jobs.remove(key);
+                        reads.running -= 1;
+                        if let Some(n) = reads.hosts.get_mut(host) {
+                            *n -= 1;
+                            if *n == 0 {
+                                reads.hosts.remove(host);
+                            }
+                        }
+                        done_without_read = true;
+                    }
+                } else {
+                    discarded = checked.into_iter().map(|(_, o)| o).collect();
+                }
+            }
+            drop(discarded);
+            for deliver in hits {
+                deliver();
+            }
+            if done_without_read {
+                drop(file);
+                self.ready.notify_all();
+                return;
+            }
+        }
+
+        if cancelled.load(Ordering::Relaxed) {
+            drop(file);
+            let waiters = self.finish_job(key, seq, host);
+            self.ready.notify_all();
+            drop(waiters);
+            return;
+        }
+        let result = match self.encoded_exact(&stamped) {
+            Some(bytes) => {
+                drop(file);
+                Ok(bytes)
+            }
+            None => {
+                let read = read_opened_file(file, Some(&info))
+                    .map_err(|e| format!("{}: {e}", path.display()));
+                if let Ok(bytes) = &read {
+                    self.keep_encoded(&stamped, bytes);
+                }
+                read
+            }
+        };
+        let waiters = self.finish_job(key, seq, host);
+        self.ready.notify_all();
+        if cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        for w in waiters {
+            if let Some(handler) = w.handler {
+                handler.finish(stamped.clone(), result.clone());
+            }
         }
     }
 
@@ -762,6 +1026,12 @@ impl Loader {
                     reads = self.ready.wait(reads).unwrap_or_else(|e| e.into_inner());
                 }
             };
+            if let Location::File(path) = &location
+                && !context.bundled(path)
+            {
+                self.read_unbundled_job(&key, seq, &host, path, &context, &cancelled);
+                continue;
+            }
             let mut last: Option<Instant> = None;
             let mut report = |loaded: u64, total: u64| {
                 let now = Instant::now();
@@ -794,26 +1064,15 @@ impl Loader {
                 }
                 _ => {}
             }
-            let waiters = {
-                let mut reads = lock(&self.reads);
-                reads.running -= 1;
-                if let Some(n) = reads.hosts.get_mut(&host) {
-                    *n -= 1;
-                    if *n == 0 {
-                        reads.hosts.remove(&host);
-                    }
-                }
-                // Unless a new read of the key replaced this one.
-                let ours = reads.jobs.get(&key).is_some_and(|j| j.seq == seq);
-                let job = ours.then(|| reads.jobs.remove(&key)).flatten();
-                job.map(|j| j.waiters).unwrap_or_default()
-            };
+            let waiters = self.finish_job(&key, seq, &host);
             self.ready.notify_all();
             if cancelled.load(Ordering::Relaxed) {
                 continue;
             }
             for w in waiters {
-                (w.done)(result.clone());
+                if let Some(handler) = w.handler {
+                    handler.finish(key.clone(), result.clone());
+                }
             }
         }
     }
@@ -886,11 +1145,89 @@ impl Loader {
 
     /// `key`'s bytes, when L3 has them.
     pub fn encoded(&self, key: &str) -> Option<ImageData> {
+        if let Some(bytes) = self.encoded_exact(key) {
+            return Some(bytes);
+        }
+        let stamped = key
+            .strip_prefix("file://")
+            .and_then(|path| self.file_key(Path::new(path)))?;
+        self.encoded_exact(&stamped)
+    }
+
+    fn encoded_exact(&self, key: &str) -> Option<ImageData> {
         lock(&self.encoded).get(key)
     }
 
     fn keep_encoded(&self, key: &str, bytes: &ImageData) {
         lock(&self.encoded).insert(key, bytes.clone());
+    }
+
+    /// The latest stamped source key recorded for an unbundled `path`.
+    pub(crate) fn file_key(&self, path: &Path) -> Option<String> {
+        lock(&self.files).get(path).cloned()
+    }
+
+    pub(crate) fn watch_stale(&self, cache: Weak<dyn Stale>) {
+        let mut stale = lock(&self.stale);
+        stale.retain(|c| c.strong_count() > 0);
+        stale.push(cache);
+    }
+
+    fn update_file_stamp(&self, path: &Path, stamped: &str) {
+        let previous = {
+            let mut files = lock(&self.files);
+            match files.get(path) {
+                Some(current) if current.as_str() == stamped => None,
+                _ => files.insert(path.to_path_buf(), stamped.to_owned()),
+            }
+        };
+        if let Some(old) = previous {
+            self.evict_stale_key(&old);
+        }
+    }
+
+    fn forget_file_stamp(&self, path: &Path) {
+        let previous = lock(&self.files).remove(path);
+        if let Some(old) = previous {
+            self.evict_stale_key(&old);
+        }
+    }
+
+    fn evict_stale_key(&self, old: &str) {
+        lock(&self.encoded).remove(old);
+        lock(&self.failures).remove(old);
+        let caches: Vec<Arc<dyn Stale>> = {
+            let mut stale = lock(&self.stale);
+            stale.retain(|c| c.strong_count() > 0);
+            stale.iter().filter_map(Weak::upgrade).collect()
+        };
+        for cache in caches {
+            cache.stale(old);
+        }
+    }
+
+    fn read_unbundled_file_now(
+        &self,
+        path: &Path,
+        files: &crate::access::MediaFiles,
+    ) -> Result<ImageData, String> {
+        let opened = open_file(path, files).and_then(|file| {
+            let info = file.metadata().map_err(|e| e.to_string())?;
+            Ok((file, info))
+        });
+        let (file, info) = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                self.forget_file_stamp(path);
+                return Err(format!("{}: {e}", path.display()));
+            }
+        };
+        let stamped = stamped_file_key(path, &info);
+        self.update_file_stamp(path, &stamped);
+        if let Some(bytes) = self.encoded_exact(&stamped) {
+            return Ok(bytes);
+        }
+        read_opened_file(file, Some(&info)).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// The most L3's encoded bytes take, in bytes.
@@ -923,6 +1260,7 @@ impl Loader {
     pub fn clear(&self) {
         lock(&self.encoded).clear();
         lock(&self.failures).clear();
+        lock(&self.files).clear();
     }
 }
 
@@ -966,12 +1304,8 @@ fn read(
         Location::File(path) => {
             // A bundled file is the app's own: not one of its `fs.read`
             // reads.
-            let bundled = context
-                .asset_base
-                .as_ref()
-                .is_some_and(|base| base.holds(path));
             let none = crate::access::MediaFiles::default();
-            let files = if bundled {
+            let files = if context.bundled(path) {
                 &none
             } else {
                 &*context.media_files
@@ -990,28 +1324,52 @@ fn read(
 /// Reads `location`'s bytes here and now (blocking; the engine's bundled
 /// fonts), through L3 but no queue.
 pub fn read_now(location: &Location, context: &Context) -> Result<ImageData, String> {
-    if let Some(bytes) = loader().encoded(&location.key()) {
+    if let Location::File(path) = location
+        && !context.bundled(path)
+    {
+        return loader().read_unbundled_file_now(path, &context.media_files);
+    }
+    if let Some(bytes) = loader().encoded_exact(&location.key()) {
         return Ok(bytes);
     }
     read(location, context, &AtomicBool::new(false), &mut |_, _| {})
 }
 
-/// Reads up to [`MAX_BYTES`] from the file at `path`: for an app with `fs.read` roots, through the
-/// root that holds it, so a link made after the check is not followed out
-/// of it ([`crate::access::MediaFiles::open`]).
-pub fn read_file(
-    path: &std::path::Path,
-    files: &crate::access::MediaFiles,
-) -> Result<ImageData, String> {
-    use std::io::Read;
-    let file = match files.open(path) {
+/// A deterministic source key for an unbundled file from its path, byte
+/// length and modification time.
+fn stamped_file_key(path: &Path, info: &std::fs::Metadata) -> String {
+    use std::fmt::Write;
+    let mut key = format!("file://{}#{}:", path.display(), info.len());
+    match info.modified() {
+        Ok(time) => match time.duration_since(UNIX_EPOCH) {
+            Ok(d) => {
+                let _ = write!(key, "+{}", d.as_nanos());
+            }
+            Err(e) => {
+                let _ = write!(key, "-{}", e.duration().as_nanos());
+            }
+        },
+        Err(_) => key.push_str("none"),
+    }
+    key
+}
+
+fn open_file(path: &Path, files: &crate::access::MediaFiles) -> Result<std::fs::File, String> {
+    match files.open(path) {
         Some(file) => file,
         None => std::fs::File::open(path),
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+}
+
+fn read_opened_file(
+    file: std::fs::File,
+    info: Option<&std::fs::Metadata>,
+) -> Result<ImageData, String> {
+    use std::io::Read;
     // Avoid allocating up to the limit for a known oversized file. The
     // bounded read still covers growing files and streams of unknown size.
-    if file.metadata().is_ok_and(|info| info.len() > MAX_BYTES) {
+    if info.is_some_and(|info| info.len() > MAX_BYTES) {
         return Err(format!("larger than {MAX_BYTES} bytes"));
     }
     let mut bytes = Vec::new();
@@ -1022,6 +1380,15 @@ pub fn read_file(
         return Err(format!("larger than {MAX_BYTES} bytes"));
     }
     Ok(bytes.into())
+}
+
+/// Reads up to [`MAX_BYTES`] from the file at `path`: for an app with `fs.read` roots, through the
+/// root that holds it, so a link made after the check is not followed out
+/// of it ([`crate::access::MediaFiles::open`]).
+pub fn read_file(path: &Path, files: &crate::access::MediaFiles) -> Result<ImageData, String> {
+    let file = open_file(path, files)?;
+    let info = file.metadata().ok();
+    read_opened_file(file, info.as_ref())
 }
 
 fn fetch(
@@ -1312,6 +1679,12 @@ impl Encoded {
             if let Some((bytes, _)) = self.entries.remove(&oldest) {
                 self.used -= bytes.len();
             }
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some((bytes, _)) = self.entries.remove(key) {
+            self.used -= bytes.len();
         }
     }
 

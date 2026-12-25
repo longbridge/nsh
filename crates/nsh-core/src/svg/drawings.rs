@@ -3,26 +3,40 @@
 //! leased while an element shows it and shared by every size, as it is
 //! vector.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 
 use crate::{
     canvas::Drawing,
     image::{
         ImageData, Lease, MemoryCache,
-        loader::{Context, Location, Priority, loader},
+        loader::{Context, Location, Priority, ReadHandler, Stale, loader},
     },
 };
 
+struct StaleDrawings(MemoryCache<String, Arc<Drawing>>);
+
+impl Stale for StaleDrawings {
+    fn stale(&self, source: &str) {
+        self.0.retire_where(|key| key.as_str() == source);
+    }
+}
+
 /// The drawings by source key.
 fn drawings() -> &'static MemoryCache<String, Arc<Drawing>> {
-    static DRAWINGS: LazyLock<MemoryCache<String, Arc<Drawing>>> =
-        LazyLock::new(|| MemoryCache::new(crate::image::budget()));
-    &DRAWINGS
+    static DRAWINGS: LazyLock<Arc<StaleDrawings>> = LazyLock::new(|| {
+        let stale = Arc::new(StaleDrawings(MemoryCache::new(crate::image::budget())));
+        loader().watch_stale(Arc::downgrade(&stale) as Weak<dyn Stale>);
+        stale
+    });
+    &DRAWINGS.0
 }
 
 /// The drawing of `location` here and now: in memory, or parsed from the
 /// bytes it carries (inline markup).
-pub(crate) fn now(location: &Location) -> Option<(Arc<Drawing>, Lease)> {
+pub(crate) fn now(location: &Location, context: &Context) -> Option<(Arc<Drawing>, Lease)> {
+    if context.unbundled_file(location) {
+        return None;
+    }
     let key = location.key();
     if let Some(hit) = drawings().get(&key) {
         return Some(hit);
@@ -30,6 +44,46 @@ pub(crate) fn now(location: &Location) -> Option<(Arc<Drawing>, Lease)> {
     match location {
         Location::Memory(_, bytes) => Some(parsed(key, bytes)),
         _ => None,
+    }
+}
+
+struct DrawingRead {
+    tx: Option<tokio::sync::oneshot::Sender<(Arc<Drawing>, Lease)>>,
+}
+
+impl ReadHandler for DrawingRead {
+    fn has_cached_check(&self) -> bool {
+        true
+    }
+
+    fn cached(&mut self, source_key: &str) -> Option<Box<dyn FnOnce() + Send>> {
+        let key = source_key.to_owned();
+        let hit = drawings().get(&key)?;
+        let tx = self.tx.take()?;
+        Some(Box::new(move || {
+            let _ = tx.send(hit);
+        }))
+    }
+
+    fn finish(mut self: Box<Self>, source_key: String, bytes: Result<ImageData, String>) {
+        let Some(tx) = self.tx.take() else {
+            return;
+        };
+        loader()
+            .decode(Priority::Visible, move || {
+                let shown = match bytes {
+                    // Another element may have parsed it meanwhile.
+                    Ok(bytes) => drawings()
+                        .get(&source_key)
+                        .unwrap_or_else(|| parsed(source_key, &bytes)),
+                    Err(e) => {
+                        log::warn!("svg: {e}");
+                        (Arc::default(), Lease::none())
+                    }
+                };
+                let _ = tx.send(shown);
+            })
+            .detach();
     }
 }
 
@@ -41,27 +95,12 @@ pub(crate) fn load(
     context: Context,
 ) -> impl Future<Output = (Arc<Drawing>, Lease)> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let key = location.key();
-    let ticket = loader().read(
+    let ticket = loader().read_keyed(
         location,
         &context,
         Priority::Visible,
         None,
-        Box::new(move |bytes| {
-            loader()
-                .decode(Priority::Visible, move || {
-                    let shown = match bytes {
-                        // Another element may have parsed it meanwhile.
-                        Ok(bytes) => drawings().get(&key).unwrap_or_else(|| parsed(key, &bytes)),
-                        Err(e) => {
-                            log::warn!("svg: {e}");
-                            (Arc::default(), Lease::none())
-                        }
-                    };
-                    let _ = tx.send(shown);
-                })
-                .detach();
-        }),
+        Box::new(DrawingRead { tx: Some(tx) }),
     );
     async move {
         let _ticket = ticket;

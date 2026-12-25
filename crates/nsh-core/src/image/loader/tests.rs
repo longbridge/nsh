@@ -1304,3 +1304,310 @@ fn in_memory_images_start_no_read_threads_and_decodes_start_threads_on_demand() 
     drop(releases);
     assert!(loader.reads_started.get().is_none());
 }
+
+/// Writes `bytes` to `path` and sets its modification time deterministically
+/// on the same writable handle (Windows `SetFileTime` requires write access).
+fn write_file_at(path: &Path, bytes: &[u8], modified: std::time::SystemTime) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    file.flush().unwrap();
+    file.set_modified(modified).unwrap();
+}
+
+#[test]
+fn replacing_an_unbundled_file_reloads_its_bytes_and_decoded_image() {
+    let dir = TempDir::new("reload-file");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("photo.png");
+    let context = Context::default();
+    let loader = own_loader();
+    let budget = Budget::new(64 << 20);
+    let decodes = Arc::new(AtomicUsize::new(0));
+    let count = decodes.clone();
+    let images = Images::new(&budget, move |bytes: &ImageData, target: &Target| {
+        count.fetch_add(1, Ordering::Relaxed);
+        let natural = target.natural.ok_or("no size")?;
+        Ok((bytes.to_vec(), natural, 64))
+    })
+    .on(loader);
+
+    let read_bytes = |path: &Path| {
+        let (tx, rx) = mpsc::channel();
+        loader
+            .read(
+                Location::File(path.to_path_buf()),
+                &context,
+                Priority::Visible,
+                None,
+                Box::new(move |r| tx.send(r.map(|b| b.to_vec())).unwrap()),
+            )
+            .detach();
+        next(&rx)
+    };
+    let load_image = |path: &Path| {
+        let req = Request {
+            location: Location::File(path.to_path_buf()),
+            context: context.clone(),
+            declared: None,
+            want: Want::natural(1.0),
+            frames: Frames::All,
+            priority: Priority::Visible,
+            progress: None,
+        };
+        let (tx, rx) = mpsc::channel();
+        images
+            .load(req, Box::new(move |r| tx.send(r).unwrap()))
+            .detach();
+        next(&rx)
+    };
+
+    // A missing unbundled file is not pinned by `FAILURE_TTL`: creating it
+    // next loads immediately.
+    assert!(read_bytes(&path).is_err());
+
+    let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let first = crate::image::rgba_png(2, 2, &[10; 2 * 2 * 4]);
+    let second = crate::image::rgba_png(4, 3, &[200; 4 * 3 * 4]);
+    let third = crate::image::rgba_png(3, 1, &[77; 3 * 4]);
+    assert_ne!(first.len(), second.len());
+
+    write_file_at(&path, &first, t1);
+    assert_eq!(read_bytes(&path).unwrap(), first);
+    let (decoded, lease) = load_image(&path).unwrap();
+    assert_eq!(decoded.value, first);
+    assert_eq!(decoded.natural, Natural::Pixels(2, 2));
+    assert_eq!(decodes.load(Ordering::Relaxed), 1);
+    drop(lease);
+
+    // Overwritten with a differently sized image (even at the same timestamp):
+    // both `Loader::read` and `Images::load` load the new file and retire the
+    // stale L3 and unleased L4 entries.
+    write_file_at(&path, &second, t1);
+    assert_eq!(read_bytes(&path).unwrap(), second);
+    assert_eq!(lock(&loader.encoded).entries.len(), 1);
+    let (decoded, lease) = load_image(&path).unwrap();
+    assert_eq!(decoded.value, second);
+    assert_eq!(decoded.natural, Natural::Pixels(4, 3));
+    assert_eq!(decodes.load(Ordering::Relaxed), 2);
+    assert_eq!(images.memory().len(), 1);
+    drop(lease);
+
+    // `read_now` also checks unbundled files rather than returning stale L3.
+    let (tx, rx) = mpsc::channel();
+    super::loader()
+        .read(
+            Location::File(path.clone()),
+            &context,
+            Priority::Visible,
+            None,
+            Box::new(move |r| tx.send(r.map(|b| b.to_vec())).unwrap()),
+        )
+        .detach();
+    assert_eq!(next(&rx).unwrap(), second);
+    assert!(
+        super::loader()
+            .encoded(&Location::File(path.clone()).key())
+            .is_some()
+    );
+
+    write_file_at(&path, &third, t1 + Duration::from_secs(2));
+    assert_eq!(
+        read_now(&Location::File(path.clone()), &context)
+            .unwrap()
+            .bytes(),
+        &third[..]
+    );
+    assert!(
+        super::loader()
+            .encoded(&Location::File(path).key())
+            .is_none()
+    );
+}
+
+#[test]
+fn same_size_file_replacement_with_newer_mtime_reloads_and_updates_key_of() {
+    let dir = TempDir::new("reload-mtime");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("swatch.png");
+    let red = crate::image::rgba_png(1, 1, &[255, 0, 0, 255]);
+    let blue = crate::image::rgba_png(1, 1, &[0, 0, 255, 255]);
+    assert_eq!(red.len(), blue.len());
+
+    let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let t2 = t1 + Duration::from_secs(2);
+    let loader = own_loader();
+    let budget = Budget::new(64 << 20);
+    let images = Images::new(&budget, move |bytes: &ImageData, target: &Target| {
+        let natural = target.natural.ok_or("no size")?;
+        Ok((bytes.to_vec(), natural, 16))
+    })
+    .on(loader);
+    let req = Request {
+        location: Location::File(path.clone()),
+        context: Context::default(),
+        declared: None,
+        want: Want::natural(1.0),
+        frames: Frames::All,
+        priority: Priority::Visible,
+        progress: None,
+    };
+
+    write_file_at(&path, &red, t1);
+    let (tx, rx) = mpsc::channel();
+    images
+        .load(
+            req.clone(),
+            Box::new(move |r| {
+                tx.send(r).unwrap();
+            }),
+        )
+        .detach();
+    let (first, lease) = next(&rx).unwrap();
+    assert_eq!(first.value, red);
+    let key1 = images.key_of(&req, first.natural);
+    assert!(images.memory().contains(&key1));
+    drop(lease);
+
+    write_file_at(&path, &blue, t2);
+    assert!(images.cached(&req).is_none());
+    let (tx, rx) = mpsc::channel();
+    images
+        .load(
+            req.clone(),
+            Box::new(move |r| {
+                tx.send(r).unwrap();
+            }),
+        )
+        .detach();
+    let (second, _lease) = next(&rx).unwrap();
+    assert_eq!(second.value, blue);
+    let key2 = images.key_of(&req, second.natural);
+    assert_ne!(key1, key2);
+    assert!(images.memory().contains(&key2));
+    assert!(!images.memory().contains(&key1));
+}
+
+#[test]
+fn unchanged_unbundled_file_hits_l4_without_l3_or_redecoding() {
+    let dir = TempDir::new("unchanged-l4");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("photo.png");
+    let png_bytes = crate::image::rgba_png(2, 2, &[42; 2 * 2 * 4]);
+    write_file_at(
+        &path,
+        &png_bytes,
+        UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+    );
+
+    let loader = own_loader();
+    loader.set_encoded_limit(0);
+    let budget = Budget::new(64 << 20);
+    let decodes = Arc::new(AtomicUsize::new(0));
+    let count = decodes.clone();
+    let images = Images::new(&budget, move |bytes: &ImageData, target: &Target| {
+        count.fetch_add(1, Ordering::Relaxed);
+        let natural = target.natural.ok_or("no size")?;
+        Ok((bytes.len(), natural, 64))
+    })
+    .on(loader);
+    let req = Request {
+        location: Location::File(path),
+        context: Context::default(),
+        declared: None,
+        want: Want::natural(1.0),
+        frames: Frames::All,
+        priority: Priority::Visible,
+        progress: None,
+    };
+
+    let (tx, rx) = mpsc::channel();
+    images
+        .load(req.clone(), Box::new(move |r| tx.send(r).unwrap()))
+        .detach();
+    let (first, lease) = next(&rx).unwrap();
+    assert_eq!(first.value, png_bytes.len());
+    assert_eq!(decodes.load(Ordering::Relaxed), 1);
+    assert!(lock(&loader.encoded).entries.is_empty());
+    drop(lease);
+
+    // Still unbundled, so `cached` leaves the metadata check to the read
+    // thread, where L4 answers before reading bytes or running the decoder.
+    assert!(images.cached(&req).is_none());
+    let (tx, rx) = mpsc::channel();
+    images
+        .load(req, Box::new(move |r| tx.send(r).unwrap()))
+        .detach();
+    let (second, _lease) = next(&rx).unwrap();
+    assert_eq!(second.value, png_bytes.len());
+    assert_eq!(decodes.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn bundled_files_hit_cached_synchronously_without_read_threads() {
+    let dir = TempDir::new("bundled-cached");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("icon.png");
+    let first = crate::image::rgba_png(2, 2, &[1; 2 * 2 * 4]);
+    let second = crate::image::rgba_png(2, 2, &[2; 2 * 2 * 4]);
+    std::fs::write(&path, &first).unwrap();
+
+    let context = Context {
+        asset_base: Some(AssetBase::Directory(dir.0.clone())),
+        ..Context::default()
+    };
+    let location = context.resolve("asset:/icon.png").unwrap();
+
+    // Seed a fresh loader's L3 and decode once into `images`: no read thread
+    // ever starts for a bundled file already in memory.
+    let loader = own_loader();
+    loader.keep_encoded(&location.key(), &ImageData::new(first.clone()));
+    let budget = Budget::new(64 << 20);
+    let decodes = Arc::new(AtomicUsize::new(0));
+    let count = decodes.clone();
+    let images = Images::new(&budget, move |bytes: &ImageData, target: &Target| {
+        count.fetch_add(1, Ordering::Relaxed);
+        let natural = target.natural.ok_or("no size")?;
+        Ok((bytes.to_vec(), natural, 64))
+    })
+    .on(loader);
+    let req = Request {
+        location,
+        context,
+        declared: None,
+        want: Want::natural(1.0),
+        frames: Frames::All,
+        priority: Priority::Visible,
+        progress: None,
+    };
+
+    let (tx, rx) = mpsc::channel();
+    images
+        .load(req.clone(), Box::new(move |r| tx.send(r).unwrap()))
+        .detach();
+    let (decoded, lease) = next(&rx).unwrap();
+    assert_eq!(decoded.value, first);
+    assert_eq!(decodes.load(Ordering::Relaxed), 1);
+    assert!(loader.reads_started.get().is_none());
+    drop(lease);
+
+    // Even if the file on disk is overwritten, a bundled asset hits `cached`
+    // and `load` synchronously on the caller's thread with no disk stat or
+    // read thread.
+    std::fs::write(&path, &second).unwrap();
+    let (cached, _lease) = images.cached(&req).expect("bundled asset stays cached");
+    assert_eq!(cached.value, first);
+
+    let (tx, rx) = mpsc::channel();
+    images
+        .load(req, Box::new(move |r| tx.send(r).unwrap()))
+        .detach();
+    assert_eq!(rx.try_recv().unwrap().unwrap().0.value, first);
+    assert_eq!(decodes.load(Ordering::Relaxed), 1);
+    assert!(loader.reads_started.get().is_none());
+}

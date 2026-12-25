@@ -483,7 +483,7 @@ fn svg_drawing(
                 lease.replace(crate::image::Lease::none());
                 return;
             };
-            if let Some((drawing, held)) = crate::svg::drawings::now(&location) {
+            if let Some((drawing, held)) = crate::svg::drawings::now(&location, &context) {
                 shown.set(Some(drawing));
                 lease.replace(held);
                 return;

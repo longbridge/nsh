@@ -17,14 +17,14 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
 
 use super::{
     Budget, ImageData, Lease, MemoryCache, Natural,
-    loader::{Context, Loader, Location, Priority, Progress, Ticket, loader},
+    loader::{Context, Loader, Location, Priority, Progress, ReadHandler, Stale, Ticket, loader},
     memory::{bucket, wanted},
 };
 use crate::{
@@ -213,12 +213,21 @@ impl<V> Clone for Images<V> {
 }
 
 struct Shared<V> {
+    memory: MemoryCache<Key, Decoded<V>>,
     decoder: Box<Decoder<V>>,
     /// Decodes running, by key: who waits for them.
     pending: Mutex<HashMap<Key, Pending<V>>>,
     /// Natural sizes and the number of decoded entries that keep them.
     naturals: Arc<Mutex<HashMap<String, (Natural, usize)>>>,
     waiters: AtomicU64,
+}
+
+impl<V: Clone + Send + Sync + 'static> Stale for Shared<V> {
+    fn stale(&self, source: &str) {
+        if lock(&self.naturals).contains_key(source) {
+            self.memory.retire_where(|key| key.source == source);
+        }
+    }
 }
 
 struct Pending<V> {
@@ -234,8 +243,71 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct Stage {
     cancelled: bool,
+    finished: bool,
     read: Option<Ticket>,
     decode: Option<Key>,
+}
+
+struct ImageRead<V> {
+    images: Images<V>,
+    request: Request,
+    id: u64,
+    stage: Arc<Mutex<Stage>>,
+    done: Option<Done<V>>,
+}
+
+impl<V: Clone + Send + Sync + 'static> ReadHandler for ImageRead<V> {
+    fn has_cached_check(&self) -> bool {
+        true
+    }
+
+    fn cached(&mut self, source_key: &str) -> Option<Box<dyn FnOnce() + Send>> {
+        if lock(&self.stage).cancelled {
+            self.done.take();
+            return Some(Box::new(|| {}));
+        }
+        let natural = self.images.natural(source_key)?;
+        let (key, _) = self.images.key(&self.request, source_key, Some(natural));
+        let hit = self.images.memory.get(&key)?;
+        let done = self.done.take()?;
+        let stage = self.stage.clone();
+        Some(Box::new(move || {
+            let read = {
+                let mut s = lock(&stage);
+                if s.cancelled {
+                    return;
+                }
+                s.finished = true;
+                s.read.take()
+            };
+            drop(read);
+            done(Ok(hit));
+        }))
+    }
+
+    fn finish(mut self: Box<Self>, source_key: String, bytes: Result<ImageData, String>) {
+        let Some(done) = self.done.take() else {
+            return;
+        };
+        match bytes {
+            Ok(bytes) => {
+                self.images
+                    .decode(&self.request, source_key, bytes, self.id, &self.stage, done);
+            }
+            Err(error) => {
+                let read = {
+                    let mut s = lock(&self.stage);
+                    if s.cancelled {
+                        return;
+                    }
+                    s.finished = true;
+                    s.read.take()
+                };
+                drop(read);
+                done(Err(error));
+            }
+        }
+    }
 }
 
 impl<V: Clone + Send + Sync + 'static> Images<V> {
@@ -274,21 +346,26 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             }
             on_evict(&d.value);
         });
+        let shared = Arc::new(Shared {
+            memory: memory.clone(),
+            decoder: Box::new(decoder),
+            pending: Mutex::default(),
+            naturals,
+            waiters: AtomicU64::new(0),
+        });
+        let loader = loader();
+        loader.watch_stale(Arc::downgrade(&shared) as Weak<dyn Stale>);
         Images {
-            loader: loader(),
+            loader,
             memory,
-            shared: Arc::new(Shared {
-                decoder: Box::new(decoder),
-                pending: Mutex::default(),
-                naturals,
-                waiters: AtomicU64::new(0),
-            }),
+            shared,
         }
     }
 
     /// These images, loaded by `loader` (tests: a loader of their own).
     #[cfg(test)]
     pub(crate) fn on(mut self, loader: &'static Loader) -> Self {
+        loader.watch_stale(Arc::downgrade(&self.shared) as Weak<dyn Stale>);
         self.loader = loader;
         self
     }
@@ -328,11 +405,21 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
     /// The key `request`'s image, of natural size `natural`, is kept under
     /// (to count what it costs elsewhere: [`MemoryCache::add_cost`]).
     pub fn key_of(&self, request: &Request, natural: Natural) -> Key {
-        self.key(request, &request.location.key(), Some(natural)).0
+        let source = match &request.location {
+            Location::File(path) if !request.context.bundled(path) => self
+                .loader
+                .file_key(path)
+                .unwrap_or_else(|| request.location.key()),
+            location => location.key(),
+        };
+        self.key(request, &source, Some(natural)).0
     }
 
     /// The decoded image `request` asks for, when it is in memory.
     pub fn cached(&self, request: &Request) -> Option<(Decoded<V>, Lease)> {
+        if request.context.unbundled_file(&request.location) {
+            return None;
+        }
         let source = request.location.key();
         let natural = self.natural(&source)?;
         self.memory
@@ -349,25 +436,27 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         }
         let id = self.shared.waiters.fetch_add(1, Ordering::Relaxed) + 1;
         let stage = Arc::new(Mutex::new(Stage::default()));
-        let images = self.clone();
-        let decode_stage = stage.clone();
-        let source = request.location.key();
+        let location = request.location.clone();
+        let context = request.context.clone();
         let priority = request.priority;
-        let read_request = request.clone();
-        let read = self.loader.read(
-            request.location,
-            &request.context,
+        let progress = request.progress.clone();
+        let read = self.loader.read_keyed(
+            location,
+            &context,
             priority,
-            request.progress,
-            Box::new(move |bytes| match bytes {
-                Ok(bytes) => images.decode(&read_request, source, bytes, id, &decode_stage, done),
-                Err(error) => done(Err(error)),
+            progress,
+            Box::new(ImageRead {
+                images: self.clone(),
+                request,
+                id,
+                stage: stage.clone(),
+                done: Some(done),
             }),
         );
         let reprioritize = read.reprioritize.clone();
         {
             let mut s = lock(&stage);
-            if s.decode.is_none() {
+            if !s.cancelled && !s.finished && s.decode.is_none() {
                 s.read = Some(read);
             }
         }
@@ -402,6 +491,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             let read = s.read.take();
             let mut pending = lock(&self.shared.pending);
             if let Some(hit) = self.memory.get(&key) {
+                s.finished = true;
                 (read, Some((done, hit)))
             } else {
                 s.decode = Some(key.clone());
