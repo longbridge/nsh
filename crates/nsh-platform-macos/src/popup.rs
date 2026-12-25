@@ -680,6 +680,15 @@ pub(crate) fn is_host_of(root: &NshView, view: &NSView) -> bool {
     })
 }
 
+/// The overlay whose panel's host is `view`.
+pub(crate) fn overlay_in(view: &NSView) -> Option<NshView> {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .find(|p| std::ptr::eq::<NSView>(&**p.host, view))
+            .map(|p| p.view.clone())
+    })
+}
+
 /// The window an overlay's panel `window` belongs to, else `window`
 /// itself: the window whose group of panels holds its keyboard focus.
 pub(crate) fn key_window(window: Retained<NSWindow>) -> Retained<NSWindow> {
