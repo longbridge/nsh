@@ -243,7 +243,7 @@ fn work_area(root: &NshView) -> Option<Bounds<Points>> {
 /// the screen's edge, so a tooltip of a button over the Dock stays next to
 /// the button. Above the menu bar too, they reach the screen's top, less
 /// what the camera housing takes (`safe`, the screen's safe area).
-fn overlay_area(
+pub(crate) fn overlay_area(
     frame: NSRect,
     visible: NSRect,
     safe: NSEdgeInsets,

@@ -33,7 +33,8 @@ colored with the theme's tokens; the app restyles each part over it.
   `RichEditor`'s Markdown format uses too), so a reply of thousands of nested quotes or lists cannot run the stack
   out. Both read through `mdast_parse.rs`: markdown-rs ends a block left open in a list item (fenced code, math, an
   HTML comment) one line late and panics when a list of another kind starts there, so the text is split before that
-  line and read in parts. A text it still panics on is shown as its source by `TextView` and an error of
+  line and read in parts. Front matter that nothing closes, which makes markdown-rs lose or panic on the lists and
+  quotes after it, is read as Markdown. A text it still panics on is shown as its source by `TextView` and an error of
   `RichEditor`'s `setContent` (on the web a panic ends the app). Streaming repair removes trailing marker runs (`a * * *`) in a loop for the same reason.
 - **Blocks are rows of an `Each`, keyed by position and kind** (`BlockKey`, avoiding heap allocations for built-in blocks). A streamed reply grows at its
   end: the blocks before it parse to equal values and keep their nodes, the block being written keeps its row (same

@@ -36,10 +36,15 @@ mod animation;
 #[path = "../../src/browser/handles.rs"]
 mod handles;
 
+#[path = "../../src/encode/transform.rs"]
+mod transform;
+
 /// What `animation.rs` writes through (`src/encode.rs` needs the browser):
 /// the `["a", view, prop, value]` items it makes, in order.
 mod encode {
-    use nsh_core::{Color, Transform};
+    use nsh_core::Color;
+
+    pub(crate) use crate::transform::{css_transform, inline_transform};
 
     /// The `["a", ...]` items, then the `["w", ...]` hand-offs as the
     /// browser batch would write them.
@@ -92,10 +97,6 @@ mod encode {
 
     pub(crate) fn css_color(c: Color) -> String {
         format!("#{:08x}", c.0)
-    }
-
-    pub(crate) fn css_transform(_: &Transform, value: impl Fn(usize) -> Option<f32>) -> String {
-        format!("{:?}", value(0))
     }
 }
 

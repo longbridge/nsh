@@ -503,6 +503,186 @@ fn if_makes_the_branch_it_flips_to_in_place_and_drops_the_other() {
     assert_eq!(CLEANED.with(Cell::get), 1, "the branch's cleanup ran");
 }
 
+/// What the first row of a page has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum First {
+    Plain,
+    Ref,
+    Alert,
+    Focus,
+    /// A plain row; the page after animates the layout once it rendered.
+    Animated,
+}
+
+thread_local! {
+    static PAGE_ROWS: Cell<usize> = const { Cell::new(0) };
+    static PAGE_FIRST: Cell<First> = const { Cell::new(First::Plain) };
+}
+
+/// Two pages, the first of `PAGE_ROWS` rows.
+#[component]
+fn Pages() -> impl IntoElement {
+    let second = signal(false);
+    view()
+        .on_press(move |_: &()| second.update(|v| *v = !*v))
+        .child(
+            when(second, || {
+                if PAGE_FIRST.get() == First::Animated {
+                    crate::element::after_render(|| {
+                        crate::element::animate_layout(crate::LayoutAnimation {
+                            create: None,
+                            update: None,
+                            delete: Some(crate::LayoutTransition::new(
+                                crate::LayoutCurve::EaseOut,
+                                150.0,
+                            )),
+                        });
+                    });
+                }
+                view().child(text("second"))
+            })
+            .otherwise(|| {
+                let row = element_ref();
+                view().child(each(
+                    || (0..PAGE_ROWS.get()).collect::<Vec<_>>(),
+                    |i: &usize| *i,
+                    move |i, _| {
+                        let el = view().child(text(move || format!("row {}", i.get())));
+                        match PAGE_FIRST.get() {
+                            _ if i.get_untracked() > 0 => el,
+                            First::Plain | First::Animated => el,
+                            First::Ref => el.element_ref(&row),
+                            First::Alert => el.role(crate::AccessibilityRole::Alert),
+                            First::Focus => el.focusable(true).on_blur(|_: &_| {}),
+                        }
+                    },
+                ))
+            }),
+        )
+}
+
+/// Flips the pages and returns the counts of `Remove` and `Delete` items of
+/// the commit, and whether it left a page to release.
+fn flip_page(c: &mut Core<FakeEngine>, host: NodeId) -> (usize, usize, bool) {
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    let batch = c.commit().unwrap();
+    let (removed, deleted) = gone(&batch);
+    (removed, deleted, c.has_parted_pages())
+}
+
+fn gone(batch: &MountBatch) -> (usize, usize) {
+    let count = |f: fn(&MountItem) -> bool| batch.items.iter().filter(|i| f(i)).count();
+    (
+        count(|i| matches!(i, MountItem::Remove { .. })),
+        count(|i| matches!(i, MountItem::Delete { .. })),
+    )
+}
+
+fn mount_pages(rows: usize, first: First, parting: bool) -> (Core<FakeEngine>, NodeId) {
+    PAGE_ROWS.set(rows);
+    PAGE_FIRST.set(first);
+    let mut c = core();
+    c.set_page_parting(parting);
+    c.mount_root(&Root::of::<Pages>());
+    let host = root_host(&c.commit().unwrap());
+    (c, host)
+}
+
+#[test]
+fn a_large_page_replaced_is_released_by_the_commit_after() {
+    let (mut c, host) = mount_pages(100, First::Plain, true);
+    let nodes = c.nodes.len();
+    // The page's view becomes the next page's; its 100 rows of a view and
+    // a text leave it.
+    assert_eq!(flip_page(&mut c, host), (100, 0, true));
+    let batch = c.commit().expect("the release");
+    assert_eq!(gone(&batch), (0, 200));
+    assert_eq!(batch.items.len(), 200, "nothing else changes");
+    assert!(!c.has_parted_pages());
+    assert!(c.commit().is_none(), "nothing is left to do");
+    assert!(c.components.regions.len() <= 2, "its regions went");
+    let second = c.nodes.len();
+    // There and back again: nothing is kept of either page.
+    for _ in 0..3 {
+        flip_page(&mut c, host);
+        c.commit();
+        assert_eq!(c.nodes.len(), nodes);
+        flip_page(&mut c, host);
+        c.commit();
+    }
+    // Flipped back by the commit that releases it: a new page all the same.
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    c.commit();
+    c.component_event(host, EventKind::Press, &EventPayload::None);
+    c.commit();
+    assert!(c.has_parted_pages());
+    c.commit();
+    assert_eq!(c.nodes.len(), second);
+}
+
+#[test]
+fn what_can_be_told_apart_from_a_plain_page_is_released_at_once() {
+    // Small, not asked for, or one something may still look at.
+    for (rows, first, parting) in [
+        (10, First::Plain, true),
+        (100, First::Plain, false),
+        (100, First::Ref, true),
+        (100, First::Alert, true),
+        (100, First::Focus, true),
+        (100, First::Animated, true),
+    ] {
+        let (mut c, host) = mount_pages(rows, first, parting);
+        if first == First::Focus {
+            let row = c
+                .nodes
+                .iter()
+                .find(|n| n.1.events.contains(EventKind::Blur));
+            let row = row.expect("the row that hears a blur").1.id;
+            c.set_states(row, crate::tailwind::state::FOCUSED);
+            c.commit();
+        }
+        let (removed, deleted, left) = flip_page(&mut c, host);
+        assert_eq!((deleted, left), (2 * rows, false), "{rows} {first:?}");
+        // The animation comes once the page was parted with.
+        let parted = if first == First::Animated { rows } else { 0 };
+        assert_eq!(removed, parted, "{rows} {first:?}");
+    }
+}
+
+/// A focusable view and a large page beside it, which leave together.
+#[component]
+fn FocusBesidePage() -> impl IntoElement {
+    let on = signal(true);
+    view()
+        .on_press(move |_: &()| on.set(false))
+        .child(when(on, || view().focusable(true).on_blur(|_: &_| {})))
+        .child(when(on, || {
+            view().children((0..100).map(|i| view().child(text(format!("row {i}")))))
+        }))
+}
+
+#[test]
+fn a_large_page_leaves_after_the_view_with_the_focus() {
+    let mut c = core();
+    c.set_page_parting(true);
+    c.mount_root(&Root::of::<FocusBesidePage>());
+    let host = root_host(&c.commit().unwrap());
+    let focused = c
+        .nodes
+        .iter()
+        .find(|n| n.1.events.contains(EventKind::Blur));
+    let focused = focused.expect("the view that hears a blur").1.id;
+    c.set_states(focused, crate::tailwind::state::FOCUSED);
+    c.commit();
+    // The focused view is freed first: the page is asked about a focus
+    // whose node is gone.
+    let (_, deleted, left) = flip_page(&mut c, host);
+    assert_eq!((deleted, left), (1, true));
+    let batch = c.commit().expect("the release");
+    assert_eq!(gone(&batch), (0, 201));
+    assert!(c.focus.is_none());
+}
+
 /// Flips its branch there and back in one listener: each branch is a
 /// component with a prop.
 #[derive(Default)]
@@ -6757,6 +6937,112 @@ fn jss_shortcuts_bound_before_any_view_stay_beside_the_views() {
     assert!(c.component_event(host, EventKind::Press, &EventPayload::None));
     assert_eq!(tables(&c.commit().unwrap()), [vec![1]]);
     assert!(listening(&c));
+}
+
+/// Escape bound three times; the newest only passes it on.
+#[component]
+fn PassesOn() -> impl IntoElement {
+    use crate::keymap::When;
+    let ran = signal(String::new());
+    let always = || KeyOptions {
+        when: When::Always,
+        ..Default::default()
+    };
+    on_key_with("escape", always(), move |_| ran.update(|r| r.push('a')));
+    on_key("escape", move |_| ran.update(|r| r.push('b')));
+    let own = Rc::new(std::cell::RefCell::new(
+        None::<crate::element::KeyBindingHandle>,
+    ));
+    let handle = crate::element::on_key_with_handle("escape", always(), {
+        let own = own.clone();
+        move |_| {
+            if let Some(handle) = own.borrow().as_ref() {
+                handle.pass_on();
+            }
+        }
+    });
+    *own.borrow_mut() = Some(handle);
+    view()
+        .child(text(move || format!("ran {}", ran.get())))
+        .child(input())
+}
+
+/// The newest binding of the table, and the input.
+fn passing_binding_and_input(batch: &MountBatch) -> (u32, NodeId) {
+    let binding = batch.items.iter().rev().find_map(|i| match i {
+        MountItem::Keymap(k) => k.bindings().last().map(|b| b.id),
+        _ => None,
+    });
+    let input = batch.items.iter().find_map(|i| match i {
+        MountItem::Create {
+            id,
+            kind: crate::ViewKind::Input,
+        } => Some(*id),
+        _ => None,
+    });
+    (binding.expect("a table"), input.expect("an input"))
+}
+
+fn key_commands(c: &mut Core<FakeEngine>) -> Vec<f64> {
+    let mut events = Vec::new();
+    c.take_events(&mut events);
+    events
+        .iter()
+        .filter_map(|e| match e {
+            crate::element::JsEvent::Event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(crate::PayloadValue::Number(id)),
+            ) => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_passed_on_key_runs_the_binding_below() {
+    let mut c = core();
+    c.mount_root(&Root::new::<PassesOn>(|| ()));
+    let (passing, input) = passing_binding_and_input(&c.commit().unwrap());
+    assert!(fire_binding(&mut c, passing));
+    assert_eq!(texts(&c.commit().unwrap()), ["ran b"]);
+    // A focused input skips the binding that is not `When::Always`.
+    c.set_states(input, crate::tailwind::state::FOCUSED);
+    c.commit();
+    assert!(fire_binding(&mut c, passing));
+    assert_eq!(texts(&c.commit().unwrap()), ["ran ba"]);
+    assert!(key_commands(&mut c).is_empty());
+}
+
+#[component]
+fn PassesOnOnly() -> impl IntoElement {
+    let own = Rc::new(std::cell::RefCell::new(
+        None::<crate::element::KeyBindingHandle>,
+    ));
+    let handle = crate::element::on_key_with_handle("escape", KeyOptions::default(), {
+        let own = own.clone();
+        move |_| {
+            if let Some(handle) = own.borrow().as_ref() {
+                handle.pass_on();
+            }
+        }
+    });
+    *own.borrow_mut() = Some(handle);
+    view().child(input())
+}
+
+#[test]
+fn a_passed_on_key_reaches_js_or_nothing() {
+    for bound in [true, false] {
+        let mut c = core();
+        apply(&mut c, vec![app_escape(bound)]);
+        c.mount_root(&Root::new::<PassesOnOnly>(|| ()));
+        let (passing, _) = passing_binding_and_input(&c.commit().unwrap());
+        assert!(fire_binding(&mut c, passing));
+        c.commit();
+        let expected: &[f64] = if bound { &[1.0] } else { &[] };
+        assert_eq!(key_commands(&mut c), expected);
+    }
 }
 
 /// A pressable box with the pointing hand.

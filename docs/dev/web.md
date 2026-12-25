@@ -719,6 +719,9 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   After a batch every bound value goes out, so what it inserted (again) gets its values; on a frame, a gesture or a
   scroll only the values that changed since they last went (`UiAnimation::outputs`), so values that hold still cost a
   frame nothing however many views hold them.
+  A motion binds both depth rotations even when it only slides. The inline value skips zero turns around X
+  and Y so a flat view can give up its compositor layer at rest. The compositor's keyframes keep the full
+  transform list so a rotation through zero has matching steps on both sides.
   A motion handed to the compositor covers the inline values, so whatever changes what it shows (an animation
   replacing it on the same value, a value or an offset set) has to take it back in the same batch.
 - **Without frames** (a hidden tab, and often an iframe out of view: browsers run no `requestAnimationFrame` there),
@@ -815,6 +818,9 @@ break's newline: a run's `after`) stand between the spans as text nodes (`Player
 what search engines and screen readers get; beside absolutely placed spans that whitespace collapses and shows nothing.
 A text a line limit cut (`numberOfLines`, `line-clamp-*`, `truncate`) keeps the drawn runs in its `textContent` but is
 named by all of its words: the `t` op then carries its visible text (`WebLayout::spoken_label`) as `op_t`'s label.
+Inline views stand among the runs in the DOM where they are in the text (`Player.placeInline`, as a batch ends), so
+screen readers read them in their place, and their words are part of the text's name. A copy still leaves them out or
+takes their `copyText` (`copyOrder`).
 A run whose line is taller or shorter than its font (a line height the text sets, a taller run beside it: `Run::line_height`)
 gets a `line-height` of its line and moves up by the half-leading the DOM adds (`Player.placeRun`, measured per font
 and height on the metrics probe, `lineBaseline`, as the browser snaps it), so its baseline stays where layout put it
@@ -1199,7 +1205,9 @@ browsers' touches into what phones report:
   the app's first, in a new session, so this load's later entries count as earlier ones), come as `open` with the
   entry's address; an app that shows nothing for a forward goes back where it
   was (`syncHistory`). A back the app refused (`popOnBack={false}`, `onBackPress`) sends nothing: the entries come
-  again, and when no page went the top one gets the address it showed (`shownUrl`). `page` events are checked as
+  again, and when no page went the top one gets the address it showed (`shownUrl`). A page or dialog that is only asked
+  (`backRefused`) and is still there after its answer gets them in the `popstate` itself, so a pop the app makes a task
+  later goes back over them. `page` events are checked as
   `http(s)` URLs (`check_page_url`) instead of against the app's schemes, and every address the app sets by
   `check_address` (length, no whitespace), where it calls.
 - **Address moves the app did not make** (`UrlScheme.on("change")`): each entry's state also has its place among this
@@ -1377,6 +1385,14 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   macOS backends' alerts (up to three buttons in a row, the last regular one the default), otherwise as iOS's alert
   and action sheet, an alert's `input` an `<input>` above its buttons; their keys and focus are under Input. Only clicks pressed inside the dialog count: a tap's
   compatibility click, which lands after the press that opened it, must not dismiss it.
+- **Canvas icons** (`stillCanvas` in `nsh.js`) can keep a compositor layer each in Chromium. A small vector
+  drawing at rest for half a second gives its place to a decoded PNG and releases its backing store. The
+  player checks the time between pictures because `toBlob` can read pixels back from the GPU before
+  returning. When readback is cheap, a count still limits the pictures started per frame. The player
+  reads each PNG asynchronously as a data URL. A redraw or removal invalidates a pending picture. The
+  next draw, including after zoom, puts the canvas back at the current resolution. Drawings with animated
+  slots, text or images keep their canvas, as do those whose size is fractional in points or pixels (an
+  image can sample their edges differently).
 - **Offscreen canvases** (`renderCanvas`, `docs/dev/canvas.md`): a size over the browser's canvas limit (iOS WebKit's
   is 16777216 pixels in all; the probe of `offscreenCanvas` finds any browser's) answers `CANVAS_IMAGE.TOO_LARGE`,
   which the app gets as `ERR_NSH_QUOTA_EXCEEDED`; the sizes that failed are remembered, so a size at least as large
