@@ -1780,7 +1780,7 @@ impl nsh_base::rich_editor::state::PluginSpec for TakesEscape {
     }
 }
 
-/// An editor in an app that binds Escape.
+/// An editor in an app that binds Escape, Control+S and Control+B.
 #[component]
 fn EscapePage(props: HarnessProps) -> impl IntoElement {
     let ran = signal(0);
@@ -1792,6 +1792,17 @@ fn EscapePage(props: HarnessProps) -> impl IntoElement {
         },
         move |_| ran.update(|n| *n += 1),
     );
+    let shortcuts = signal(String::new());
+    for (keystroke, name) in [("ctrl+s", 's'), ("ctrl+shift+p", 'p'), ("ctrl+b", 'b')] {
+        on_key_with(
+            keystroke,
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                ..Default::default()
+            },
+            move |_| shortcuts.update(|s| s.push(name)),
+        );
+    }
     let session = props.session.clone().expect("a session");
     let read = session.clone();
     let range = move || {
@@ -1811,6 +1822,7 @@ fn EscapePage(props: HarnessProps) -> impl IntoElement {
         )
         .child(text(move || shown.get()))
         .child(text(move || format!("Ran {}", ran.get())))
+        .child(text(move || format!("Shortcuts {}.", shortcuts.get())))
         .child(text("Ready"))
 }
 
@@ -1859,4 +1871,18 @@ fn escape_the_editor_has_no_use_for_reaches_the_apps_binding() {
     keys(&mut app, &["escape", "ctrl+a"]);
     see(&mut app, "Sel 0-5");
     see(&mut app, "Ran 0");
+}
+
+#[test]
+fn shortcuts_the_editor_has_no_use_for_reach_the_apps_bindings() {
+    let mut app = start_escape_page(false);
+    keys(&mut app, &["ctrl+s"]);
+    see(&mut app, "Shortcuts s.");
+    // With a selection too, which stays.
+    keys(&mut app, &["ctrl+a", "ctrl+shift+p"]);
+    see(&mut app, "Shortcuts sp.");
+    see(&mut app, "Sel 0-5");
+    // Bold is the editor's.
+    keys(&mut app, &["ctrl+b", "ctrl+s"]);
+    see(&mut app, "Shortcuts sps.");
 }
