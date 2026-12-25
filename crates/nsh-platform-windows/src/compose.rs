@@ -624,6 +624,11 @@ impl Composition {
         self.release_count.get()
     }
 
+    #[cfg(test)]
+    pub(crate) fn order_len_for_test(&self) -> usize {
+        self.order.borrow().len()
+    }
+
     /// Returns `(has_target, swap_alloc_id)` for overlay `layer` `index`.
     #[cfg(test)]
     pub(crate) fn layer_state_for_test(&self, index: usize) -> Option<(bool, Option<u64>)> {

@@ -475,6 +475,11 @@ impl Mounter {
                             let mut props = (**props).clone();
                             props.accessibility = Default::default();
                             props.test_id = None;
+                            props.selection_margins = Default::default();
+                            props != Default::default()
+                        } else if props.selection_margins != Default::default() {
+                            let mut props = (**props).clone();
+                            props.selection_margins = Default::default();
                             props != Default::default()
                         } else {
                             **props != Default::default()
@@ -1066,6 +1071,7 @@ impl Mounter {
                     .unwrap_or(crate::view::ViewState::default_props());
                 if old.selectable_view != props.selectable_view
                     || old.selection_document != props.selection_document
+                    || old.selection_margins != props.selection_margins
                 {
                     self.selection_dirty.set(true);
                 }

@@ -435,6 +435,32 @@ A normal permission such as `ACCESS_WIFI_STATE` is granted when the app is insta
 (`ACCESS_FINE_LOCATION`, say) is only declared: the app's own code still asks the user for it. `nsh run --target android`
 declares the same extra permissions as the packaged app.
 
+### Hardware features
+
+Google Play takes some permissions for a need of the hardware behind them: an app that declares `CAMERA` is offered only
+to devices with a camera that focuses by itself, unless its manifest says both are optional. `android.features` declares what the app
+uses (`<uses-feature>`), by its full name:
+
+```json
+{
+  "android": {
+    "permissions": ["CAMERA"],
+    "features": [
+      { "name": "android.hardware.camera", "required": false },
+      { "name": "android.hardware.camera.autofocus", "required": false },
+      "android.hardware.nfc"
+    ]
+  }
+}
+```
+
+A string, or an object without `required`, is a feature the app requires: Google Play offers the app only to devices
+that have it. With `"required": false` the app is offered to devices without it as well, and its code asks whether
+the feature is there. Android's documentation lists the
+[features each permission stands for](https://developer.android.com/guide/topics/manifest/uses-feature-element#permissions).
+The app's crates and Java libraries declare theirs too: a feature is required when one of them requires it, and the
+app's own entry in `nsh.json` settles it either way.
+
 ### Java code
 
 Rust reaches most Android APIs through JNI, but some take a class the app defines (a listener, a callback, a
