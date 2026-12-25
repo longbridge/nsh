@@ -370,6 +370,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     private static final int R_PICTURE = 0x7f0e7f05;
     /** Counts the recordings, of every backdrop: the last one that left a box out ({@link Box#outOfReach}). */
     private static int recordings;
+    /** The views that have a picture. */
+    private static final java.util.Set<View> KEPT = java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
     /** A box is being drawn into the picture kept of it: those in it are drawn as they are. */
     private static boolean keeping;
 
@@ -416,7 +418,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
                 keeping = false;
                 kept.picture.endRecording();
             }
-            child.setTag(R_PICTURE, child.getTag(R_PICTURE) == null ? null : kept);
+            if (child.getTag(R_PICTURE) != null) KEPT.add(child);
         }
         int save = canvas.save();
         canvas.translate(left, top);
@@ -427,7 +429,20 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
 
     /** Something in {@code child} changed, or it left its box: its picture goes. */
     static void forget(View child) {
-        if (child.getTag(R_PICTURE) != null) child.setTag(R_PICTURE, null);
+        if (child.getTag(R_PICTURE) == null) return;
+        child.setTag(R_PICTURE, null);
+        KEPT.remove(child);
+    }
+
+    /** Whether any view has a picture, which a change in it has to reach. */
+    static boolean keepsAny() {
+        return !KEPT.isEmpty();
+    }
+
+    /** Lets go of every picture, and of the bitmaps they draw ({@link Caches}). */
+    static void clearCaches() {
+        for (View v : KEPT) v.setTag(R_PICTURE, null);
+        KEPT.clear();
     }
 
     /**
@@ -476,7 +491,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      */
     private boolean needsRenderNodes(java.util.List<View> chain, int from) {
         boolean placed = true;
-        for (View v : chain) placed &= v.getMatrix().isIdentity();
+        for (View v : chain) placed &= placesAsLaidOut(v);
         for (int depth = from; depth + 1 < chain.size(); depth++) {
             ViewGroup group = (ViewGroup) chain.get(depth);
             View next = chain.get(depth + 1);
@@ -494,6 +509,11 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
 
     private final int[] groupAt = new int[2];
 
+    /** Whether what is in {@code v} shows where it is laid out: no transform, skew or shared element's scale moves it. */
+    private static boolean placesAsLaidOut(View v) {
+        return Skew.matrix(v).isIdentity() && !(v instanceof Box && ((Box) v).scalesChildren());
+    }
+
     /**
      * Whether drawing `v` in software (into a picture) would leave out what it
      * shows: a WebView or a video (drawn by the RenderThread or a surface), and
@@ -507,7 +527,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * does it look into a box out of reach that the picture leaves out
      * ({@link #drawKept}): of a list's rows, those under the blur are few.
      * {@code v} is at {@code x}, {@code y} in the root, when {@code placed}:
-     * nothing around it is scaled, turned or moved by a transform.
+     * everything around it shows where it is laid out ({@link #placesAsLaidOut}).
      */
     private boolean softwareCannotDraw(View v, int x, int y, boolean placed) {
         if (placed && v instanceof Box) {
@@ -531,7 +551,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         if (Ripple.animatingIn(v) && overlapsRecorded(v)) return true;
         if (v instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) v;
-            placed = placed && v.getMatrix().isIdentity();
+            placed = placed && placesAsLaidOut(v);
             for (int i = 0; i < group.getChildCount(); i++) {
                 View child = group.getChildAt(i);
                 if (child.getVisibility() == View.VISIBLE && softwareCannotDraw(child, x + child.getLeft() - group.getScrollX(),

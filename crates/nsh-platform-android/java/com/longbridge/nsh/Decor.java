@@ -1753,7 +1753,9 @@ final class Decor extends Drawable {
             away = Math.cos(rx) * Math.cos(ry) < 0;
         }
         int visibility = away ? View.INVISIBLE : View.VISIBLE;
-        if (view.getVisibility() != visibility) view.setVisibility(visibility);
+        if (view.getVisibility() == visibility) return;
+        view.setVisibility(visibility);
+        if (view.getParent() instanceof View) Box.changedEmpty((View) view.getParent());
     }
 
     private Path outlineProviderPath;

@@ -468,7 +468,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         f.width = w;
         f.height = h;
         v.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
-        v.layout(f.left, f.top, f.right, f.bottom);
+        layOut(v, f);
     }
 
     @Override
@@ -514,8 +514,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 child.layout(-m, -m, r - l + m, b - t + m);
                 continue;
             }
-            Frame f = frame(child);
-            child.layout(f.left, f.top, f.right, f.bottom);
+            layOut(child, frame(child));
         }
         // A layout under it may have put drawing in a piece a child was left out of, reporting nothing on the way
         // (an empty box, or views not in a window yet, invalidate nothing): its pieces record anew.
@@ -895,6 +894,23 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             spilling--;
         }
         clipChildren();
+    }
+
+    /**
+     * {@code v} moved, or a view in it was hidden or shown: an empty view (a 0 × 0 box of views placed outside it)
+     * invalidates nothing itself, so the pictures kept of the boxes around it ({@link Backdrop#drawKept}) are told
+     * here. A view added to it or taken out of it reports itself.
+     */
+    static void changedEmpty(View v) {
+        if (v.getWidth() > 0 && v.getHeight() > 0 || !(v.getParent() instanceof Box)) return;
+        if (BACKDROPS && Backdrop.keepsAny()) ((Box) v.getParent()).onDescendantInvalidated(v, v);
+    }
+
+    /** Lays {@code v} out, telling the boxes around it when it is empty and moved. */
+    private static void layOut(View v, Frame f) {
+        boolean moved = v.getLeft() != f.left || v.getTop() != f.top;
+        v.layout(f.left, f.top, f.right, f.bottom);
+        if (moved) changedEmpty(v);
     }
 
     /** Counts every child again ({@link #recheck}): what they report can miss changes made out of a window. */
@@ -1341,6 +1357,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private Box scaling() {
         Box owner = contentWrapper && getParent() instanceof Box ? (Box) getParent() : this;
         return owner.followScale ? owner : null;
+    }
+
+    /** Whether a shared element's move scales its children. */
+    boolean scalesChildren() {
+        return followScale;
     }
 
     /** Applies clipping after a style change. */

@@ -63,6 +63,35 @@ test("cards that changed out of the blur's reach show as they are once they scro
   await shows(app, RED);
 });
 
+test("what an empty box in a card holds shows in the blur as it changes", async () => {
+  const GRAY = [128, 128, 128];
+  const app = await open("./BackdropContent.tsx");
+  await shows(app, RED);
+  // An empty view does not report a child hidden in it, nor its own move.
+  await app.press("id:hold");
+  await shows(app, GRAY);
+  await app.press("id:hold");
+  await shows(app, RED);
+  await app.press("id:hold");
+  for (const id of ["id:hide", "id:aside"]) {
+    await shows(app, GRAY);
+    await app.press(id);
+    await shows(app, RED);
+    await app.press(id);
+  }
+  await shows(app, GRAY);
+});
+
+test("a box shown away from its layout, skewed or in a shared element's move, shows in a blur over it", async () => {
+  const app = await open("./BackdropContent.tsx");
+  await app.press("id:skew");
+  await shows(app, BLUE, "tilt");
+  await app.press("id:small");
+  await shows(app, [255, 255, 255], "half");
+  await app.press("id:grow");
+  await shows(app, BLUE, "half");
+});
+
 test("a shadow past its card shows in a blur that the card is not under", async () => {
   const app = await open("./BackdropContent.tsx");
   await shows(app, [255, 0, 255], "edge");
