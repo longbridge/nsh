@@ -12,7 +12,8 @@
   view is laid out larger than it was decoded for (a thumbnail that opens, a Markdown image whose box grows once its size
   is known) decodes again (iOS `Mounter::queue_sharper_image`, Android `Mounter.sharpenImage`): the one shown stays until
   then, and the app gets no load events for it. On Android an animated image is a new drawable and plays from its first
-  frame again, and one the decoder's budgets keep smaller than asked for (a long SVG) is not asked for again. Android's
+  frame again, and one the decoder's budgets keep smaller than asked for (a long SVG) is not asked for again. Its
+  decode threads have a stack of 8 MB (`Images.DECODE_STACK`), for an SVG as deeply nested as `nsh_core::svg` reads. Android's
   reusable bitmaps are entries of the process
   image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
   its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,

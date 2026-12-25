@@ -188,9 +188,15 @@ final class Images {
     /** The only {@code content:} URIs an image source reads: MediaStore items, as the core grants them. */
     private static final String MEDIA_STORE = "content://media/";
 
+    /**
+     * The stack of a {@link #POOL} thread. Reading and drawing an SVG recurses once per level, and one 1024 levels deep
+     * is still read ({@code MAX_DEPTH} in {@code nsh_core::svg}): a chain of patterns that long takes 4 to 6 MB in a
+     * release build, and a thread has 1 MB by default. Only the pages a decode touches take memory.
+     */
+    private static final long DECODE_STACK = 8 << 20;
     /** Decodes, and reads of bytes the engine holds ({@code data:} URIs, blobs): work that never waits on I/O. */
     private static final ExecutorService POOL = Executors.newFixedThreadPool(4, r -> {
-        Thread t = new Thread(r, "nsh-images");
+        Thread t = new Thread(null, r, "nsh-images", DECODE_STACK);
         t.setDaemon(true);
         return t;
     });
