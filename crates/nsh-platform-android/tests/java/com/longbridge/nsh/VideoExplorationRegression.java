@@ -8,14 +8,21 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.FrameLayout;
+import android.widget.MediaController;
+import android.widget.SeekBar;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Native instrumentation: while a screen reader explores by touch, a video without a label has its controls up from the
- * start and keeps them; without one they hide as after a touch.
+ * start and keeps them; without one they hide as after a touch. A playing video's bar speaks only as its user moves it.
  */
 public final class VideoExplorationRegression extends Instrumentation {
     /** Longer than the controls show after a touch. */
@@ -58,6 +65,7 @@ public final class VideoExplorationRegression extends Instrumentation {
             explore(h, true);
             check(shown(h.before), "a screen reader that starts again has them up");
             check(!shown(h.after), "a removed video still listens");
+            saysOnlyTheUsersMoves(h);
             result.putString("stream", "VideoExplorationRegression: PASS\n");
         } catch (Throwable error) {
             result.putString("stream", "VideoExplorationRegression: FAIL " + android.util.Log.getStackTraceString(error));
@@ -66,6 +74,64 @@ public final class VideoExplorationRegression extends Instrumentation {
             if (host != null) onMain(host::finish);
         }
         finish(status, result);
+    }
+
+    /** The seek bar and the time move with a playing video: a service hears of the seek bar only when its user moves it. */
+    private void saysOnlyTheUsersMoves(HostActivity host) {
+        List<String> said = Collections.synchronizedList(new ArrayList<>());
+        getUiAutomation().setOnAccessibilityEventListener(event -> {
+            int type = event.getEventType(), change = event.getContentChangeTypes();
+            // What TalkBack speaks of a view it is on: the state's change (64), the text's, and before API 30 a selection.
+            if (type == AccessibilityEvent.TYPE_VIEW_SELECTED || (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                    && (change & (64 | AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT)) != 0)) {
+                said.add(event.getClassName() + " " + type + " " + change);
+            }
+        });
+        Clock clock = new Clock();
+        VideoControls[] controls = {null};
+        onMain(() -> {
+            controls[0] = new VideoControls(host, clock);
+            FrameLayout.LayoutParams at = new FrameLayout.LayoutParams(-1, -2);
+            at.topMargin = 1200;
+            host.root.addView(controls[0], at);
+        });
+        SystemClock.sleep(1000);
+        said.clear();
+        SystemClock.sleep(2500);
+        check(said.isEmpty(), "a playing video speaks: " + said);
+        onMain(() -> seekBar(controls[0]).performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null));
+        SystemClock.sleep(600);
+        check(clock.sought > 0, "a service moves the seek bar");
+        check(!said.isEmpty(), "a service's move of the seek bar is silent");
+        getUiAutomation().setOnAccessibilityEventListener(null);
+    }
+
+    private static SeekBar seekBar(ViewGroup in) {
+        for (int i = 0; i < in.getChildCount(); i++) {
+            View child = in.getChildAt(i);
+            if (child instanceof SeekBar) return (SeekBar) child;
+            SeekBar found = child instanceof ViewGroup ? seekBar((ViewGroup) child) : null;
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    /** A player of a ten second video that plays from now on. */
+    private static final class Clock implements MediaController.MediaPlayerControl {
+        private final long start = SystemClock.uptimeMillis();
+        volatile int sought;
+
+        @Override public int getCurrentPosition() { return sought + (int) (SystemClock.uptimeMillis() - start) % 10000; }
+        @Override public int getDuration() { return 20000; }
+        @Override public boolean isPlaying() { return true; }
+        @Override public void seekTo(int position) { sought = position; }
+        @Override public void start() {}
+        @Override public void pause() {}
+        @Override public int getBufferPercentage() { return 0; }
+        @Override public boolean canPause() { return true; }
+        @Override public boolean canSeekBackward() { return true; }
+        @Override public boolean canSeekForward() { return true; }
+        @Override public int getAudioSessionId() { return 0; }
     }
 
     /** Touch exploration on or off, for this run alone. */
