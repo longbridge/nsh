@@ -725,7 +725,8 @@ pub(crate) fn locate(
 }
 
 /// The Windows development host built with ts-lite in place of QuickJS
-/// (`nsh run --vm tsl`): `NSH_TSL_HOST` when set, else built from this
+/// (`nsh run --vm tsl`): `NSH_TSL_HOST` when set, the app's workspace's
+/// `windows-host-tsl` for an app with crates of its own, else built from this
 /// checkout (`nsh-windows-host --no-default-features --features tsl`, the
 /// CLI's profile) and copied beside the QuickJS one as
 /// `nsh-windows-host-tsl.exe`, which the next build of either replaces.
@@ -733,6 +734,10 @@ pub(crate) fn locate(
 pub(crate) fn ts_lite_host() -> anyhow::Result<PathBuf> {
     if let Some(path) = env::var_os("NSH_TSL_HOST") {
         return Ok(PathBuf::from(path));
+    }
+    // An app with crates of its own: its workspace's host on ts-lite.
+    if let Some(app) = crate::rust_app::current() {
+        return app.ts_lite_host();
     }
     let Some(build) = cli_build() else {
         bail!(

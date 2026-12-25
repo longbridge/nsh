@@ -245,8 +245,8 @@ pub(crate) fn run_ts_lite(
     if target != Target::Windows {
         bail!("--vm tsl needs --target windows (the only host built with ts-lite yet)");
     }
-    if crate::rust_app::current().is_some() {
-        bail!("--vm tsl runs apps without crates of their own (\"rust\", \"dependencies\") yet");
+    if crate::rust_app::is_root(entry) {
+        bail!("--vm tsl runs TSX apps (this one's root is Rust: nsh.json \"root\")");
     }
     if flags.limits.is_some() || flags.sign.is_some() || flags.points_per_cell.is_some() {
         bail!("--vm tsl takes none of --limits, --sign, --points-per-cell");

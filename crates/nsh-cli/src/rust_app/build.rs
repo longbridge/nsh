@@ -346,6 +346,23 @@ impl RustApp {
         self.host(platform, runner, triple)
     }
 
+    /// The Windows development host on ts-lite with the app's crates
+    /// (`nsh run --vm tsl`): the workspace's `windows-host-tsl`.
+    pub(crate) fn ts_lite_host(&self) -> anyhow::Result<PathBuf> {
+        let triple = crate::runtime::build_target(Platform::Windows, None, None)?;
+        let package = self.bin(super::workspace::TS_LITE_HOST);
+        let release = RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed) && !self.shared;
+        self.build_profiled(
+            &self.workspace,
+            &package,
+            triple,
+            release,
+            None,
+            &[],
+            "the Windows host with ts-lite",
+        )
+    }
+
     /// The development host `nsh test --target` runs the app in: a Rust
     /// app's too, built with its root (its runners have no dev server
     /// client), which it runs when the test session says so.
