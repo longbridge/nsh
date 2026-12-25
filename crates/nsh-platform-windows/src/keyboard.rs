@@ -1079,11 +1079,27 @@ pub(crate) fn holds_shortcut(event: &KeyEvent) -> bool {
     (m.ctrl || m.alt || m.meta) && !alt_graph(event)
 }
 
-/// Whether `event` types its character from the layout's AltGr level, as
-/// the DOM's `getModifierState("AltGraph")` reports: Windows sends AltGr
-/// as Left Control plus Right Alt, without the Windows key, and the
-/// key translates to a character with those modifiers held. A
-/// Ctrl+Alt shortcut (left Alt, or a key with no AltGr character) is not.
+/// Pure decision helper for [`alt_graph`]: AltGr applies when Control+Alt
+/// without Meta is held with Right Alt (`VK_RMENU`) down and `ToUnicodeEx`
+/// translates the key to either a printed character or a dead key.
+/// Evaluates `translate` lazily so Left Alt chords never invoke `ToUnicodeEx`.
+fn is_alt_graph_translation(
+    modifiers: crate::input::Modifiers,
+    rmenu_down: bool,
+    translate: impl FnOnce() -> Translation,
+) -> bool {
+    modifiers.ctrl
+        && modifiers.alt
+        && !modifiers.meta
+        && rmenu_down
+        && matches!(translate(), Translation::Char(_) | Translation::Dead)
+}
+
+/// Whether `event` types its character or dead key from the layout's AltGr
+/// level, as the DOM's `getModifierState("AltGraph")` reports: Windows sends
+/// AltGr as Left Control plus Right Alt, without the Windows key, and the
+/// key translates to a character or dead key with those modifiers held. A
+/// Ctrl+Alt shortcut (left Alt, or a key with no AltGr output) is not.
 pub(crate) fn alt_graph(event: &KeyEvent) -> bool {
     let m = event.modifiers;
     if !(m.ctrl && m.alt && !m.meta) {
@@ -1091,7 +1107,7 @@ pub(crate) fn alt_graph(event: &KeyEvent) -> bool {
     }
     let state = actual_state();
     // VK_RMENU: the high bit is set while the key is down.
-    state[0xA5] & 0x80 != 0 && translated(event, &state).is_some()
+    is_alt_graph_translation(m, state[0xA5] & 0x80 != 0, || translation(event, &state))
 }
 
 /// What `ToUnicodeEx` produced for a key without changing the thread's
@@ -1136,6 +1152,7 @@ fn translation(event: &KeyEvent, state: &[u8; 256]) -> Translation {
 /// `event`'s key translated with `state` (`ToUnicodeEx` with
 /// [`NO_STATE_CHANGE`]): the first character, when the source writes one
 /// and it is printable; `None` for dead keys and non-character keys.
+#[cfg(test)]
 fn translated(event: &KeyEvent, state: &[u8; 256]) -> Option<char> {
     match translation(event, state) {
         Translation::Char(c) => Some(c),
@@ -2578,7 +2595,10 @@ mod tests {
         state[0xA5] = 0x80; // Right Alt
         set(&state);
         let right = crate::keymap::keystroke(&event).unwrap();
-        let types_text = translated(&event, &state).is_some();
+        let types_text = matches!(
+            translation(&event, &state),
+            Translation::Char(_) | Translation::Dead
+        );
         state[0xA5] = 0;
         state[0xA4] = 0x80; // Left Alt
         set(&state);
@@ -4839,5 +4859,31 @@ mod tests {
 
         // SAFETY: destroying the test window.
         unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    #[test]
+    fn alt_graph_recognizes_printable_and_dead_key_translations() {
+        let altgr = crate::input::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(is_alt_graph_translation(altgr, true, || Translation::Char(
+            '['
+        )));
+        assert!(is_alt_graph_translation(altgr, true, || Translation::Dead));
+        assert!(!is_alt_graph_translation(altgr, true, || Translation::None));
+        // Left Alt (rmenu_down = false) or Meta held must short-circuit without translating.
+        assert!(!is_alt_graph_translation(altgr, false, || {
+            panic!("Left Alt must not invoke translation")
+        }));
+        assert!(!is_alt_graph_translation(
+            crate::input::Modifiers {
+                meta: true,
+                ..altgr
+            },
+            true,
+            || panic!("Ctrl+Alt+Meta must not invoke translation"),
+        ));
     }
 }
