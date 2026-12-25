@@ -513,3 +513,98 @@ test('an input\'s selectionColor is its selection\'s background', { skip: !chrom
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
+
+test('an attachment-only formula block copies alone and between paragraphs', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-selection-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8">
+    <style>
+      body { margin:0; font:16px/20px sans-serif; }
+      .nsh-root, .nsh-root div, .nsh-root canvas { position:absolute; }
+      .nsh-run { position:absolute; white-space:pre; }
+      .nsh-area, .nsh-area * { user-select:text; -webkit-user-select:text; }
+    </style>
+    <div id="app" class="nsh-root nsh-desktop" style="left:0;top:0;width:300px;height:200px"></div>
+    <script type="module">
+      import { Player } from '${module}';
+      const check = (ok, message) => { if (!ok) throw Error(message); };
+      try {
+        const events = [];
+        const p = new Player(document.querySelector('#app'), { history: false });
+        p.size = [300, 200];
+        p.wasm = new Proxy({}, { get: () => () => -1 });
+        p.call = (f) => f(p.wasm);
+        p.event = (id, name, payload) => events.push({ id, name, payload });
+        Object.assign(p.root, { _id: 1, _kind: 'root', _events: new Set(), _animation: {} });
+        p.views.set(1, p.root);
+        p.apply([
+          ['c', 2, 'view'], ['c', 3, 'view'], ['c', 4, 'view'], ['c', 5, 'view'], ['c', 6, 'view'], ['c', 7, 'view'], ['c', 8, 'view'],
+          ['i', 1, 2, null], ['f', 2, 0, 0, 300, 200],
+          ['vp', 2, { pointerEvents: 'auto', hitSlop: [0, 0, 0, 0], role: 'none', selectableView: true }],
+          ['e', 2, ['onSelectionChange']],
+          ['i', 2, 3, null], ['f', 3, 0, 0, 300, 20],
+          ['t', 3, 0, 0, 300, 20, [[0, 0, 'First paragraph.', 0, 0, null]], [''], true, null, '#000'],
+          ['i', 2, 4, null], ['f', 4, 0, 40, 300, 48],
+          ['i', 4, 5, null], ['f', 5, 100, 4, 100, 40],
+          ['i', 5, 6, null], ['f', 6, 0, 0, 100, 40],
+          ['i', 6, 7, null], ['f', 7, 0, 0, 100, 40],
+          ['t', 5, 0, 0, 100, 40, [], [''], true, null, '#000', [], [], [[0, '$$\\nx^2 + 1\\n$$', 0, 0]]],
+          ['i', 2, 8, null], ['f', 8, 0, 110, 300, 20],
+          ['t', 8, 0, 0, 300, 20, [[0, 0, 'Second paragraph.', 0, 0, null]], [''], true, null, '#000'],
+        ]);
+        const canvas = document.createElement('canvas');
+        canvas.width = 100; canvas.height = 40;
+        canvas.style.cssText = 'left:0;top:0;width:100px;height:40px';
+        p.view(7).append(canvas);
+
+        const copy = () => {
+          let out = null;
+          p.copyText({ target: p.view(2), preventDefault() {}, clipboardData: { setData: (_, s) => { out = s; } } });
+          return out;
+        };
+        const sel = getSelection();
+
+        // 1. Drag across the centered formula block margins (formula alone).
+        p.textDrag = { from: [10, 64], to: [290, 64] };
+        sel.collapse(p.view(4), 0);
+        check(p.mendTextSelection(), 'formula block margin drag was not mended');
+        check(p.selectedText() === '$$\\nx^2 + 1\\n$$', 'formula alone selectedText: ' + JSON.stringify(p.selectedText()));
+        check(copy() === '$$\\nx^2 + 1\\n$$', 'formula alone copyText: ' + JSON.stringify(copy()));
+        p.areaSelectionChanged();
+        const aloneEv = events.at(-1);
+        check(aloneEv?.payload.text === '$$\\nx^2 + 1\\n$$', 'formula alone event text: ' + JSON.stringify(aloneEv));
+        check(aloneEv?.payload.bounds?.size?.width === 100 && aloneEv?.payload.bounds?.size?.height === 40, 'formula alone bounds: ' + JSON.stringify(aloneEv?.payload.bounds));
+        check(aloneEv?.payload.start === 'First paragraph.\\n\\n'.length, 'formula alone start: ' + aloneEv?.payload.start);
+
+        // 1b. Drag starting on the center of canvas left past the formula.
+        check(document.elementFromPoint(150, 64) === canvas, 'center hit was not canvas');
+        sel.collapse(canvas, 0);
+        p.textDrag = { from: [150, 64], to: [10, 64] };
+        check(p.mendTextSelection(), 'center-on-canvas drag was not mended');
+        check(p.selectedText() === '$$\\nx^2 + 1\\n$$', 'center drag selectedText: ' + JSON.stringify(p.selectedText()));
+        check(copy() === '$$\\nx^2 + 1\\n$$', 'center drag copyText: ' + JSON.stringify(copy()));
+
+        // 2. Drag from Paragraph 1 to Paragraph 2 across the formula block.
+        const r1 = p.view(3).querySelector('.nsh-run').firstChild;
+        const r2 = p.view(8).querySelector('.nsh-run').firstChild;
+        sel.setBaseAndExtent(r1, 0, r2, 'Second paragraph.'.length);
+        const want = 'First paragraph.\\n\\n$$\\nx^2 + 1\\n$$\\n\\nSecond paragraph.';
+        check(p.selectedText() === want, 'across selectedText: ' + JSON.stringify(p.selectedText()));
+        check(copy() === want, 'across copyText: ' + JSON.stringify(copy()));
+
+        // 3. Select all inside the selectable view.
+        sel.selectAllChildren(p.view(2));
+        check(copy() === want, 'selectAll copyText: ' + JSON.stringify(copy()));
+
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});

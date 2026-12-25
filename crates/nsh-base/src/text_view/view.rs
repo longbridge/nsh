@@ -1277,7 +1277,7 @@ impl Cx {
                 // Typeset, centered, scrolling sideways when wider than
                 // the view. In a text, as the one thing in its line, so a
                 // selection takes it in as it does an inline formula
-                // (#2121).
+                // (#2121), and a copy gives its source.
                 None if let Some(formula) = self.formula(tex, true) => self
                     .part(
                         scroll()
@@ -1296,6 +1296,7 @@ impl Cx {
                                                 .flex_row()
                                                 .align_middle()
                                                 .label(tex.clone())
+                                                .copy_text(format!("$$\n{tex}\n$$"))
                                                 .child(formula),
                                         ),
                                     ),

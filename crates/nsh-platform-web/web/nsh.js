@@ -1602,6 +1602,65 @@ function copiesAround(copies, run, before, start, end) {
   return out;
 }
 
+/** Element children of an attachment-only text `el` excluding synthetic
+ * runs, backgrounds and border/inset overlays. */
+function copyOnlyChildren(el) {
+  const out = [];
+  for (const child of el?.children ?? []) {
+    const cls = child.classList;
+    if (cls?.contains("nsh-run") || cls?.contains("nsh-run-bg") || cls?.contains("nsh-inset") || cls?.contains("nsh-border")) {
+      continue;
+    }
+    out.push(child);
+  }
+  return out;
+}
+
+/** Deepest non-overlay element inside an attachment wrapper (e.g. a
+ * formula block's `<canvas>`). */
+function copyOnlyLeaf(el) {
+  let cur = el;
+  while (cur) {
+    let next = null;
+    for (const child of cur.children ?? []) {
+      const cls = child.classList;
+      if (cls?.contains("nsh-inset") || cls?.contains("nsh-border")) continue;
+      next = child;
+      break;
+    }
+    if (!next) break;
+    cur = next;
+  }
+  return cur;
+}
+
+/** The attachment index span `[from, to)` of an attachment-only text `el`
+ * covered by `range`, or `null` when `range` does not cover it. */
+function copyOnlySpan(el, range) {
+  if (!el || !range.intersectsNode(el)) return null;
+  if (typeof range.compareBoundaryPoints !== "function") return [0, Infinity];
+  const children = copyOnlyChildren(el);
+  if (!children.length) return [0, Infinity];
+  let from = Infinity;
+  let to = -1;
+  for (let i = 0; i < children.length; i++) {
+    const child = children[i];
+    const leaf = copyOnlyLeaf(child);
+    if (!range.intersectsNode(leaf)) continue;
+    const sub = document.createRange();
+    if (leaf.parentNode) sub.selectNode(leaf);
+    else sub.selectNodeContents(child);
+    // Range.START_TO_START (0), Range.END_TO_END (2).
+    if (range.compareBoundaryPoints(0, sub) > 0) sub.setStart(range.startContainer, range.startOffset);
+    if (range.compareBoundaryPoints(2, sub) < 0) sub.setEnd(range.endContainer, range.endOffset);
+    if (!sub.collapsed) {
+      from = Math.min(from, i);
+      to = i + 1 === children.length ? Infinity : i + 1;
+    }
+  }
+  return from <= to ? [from, to] : null;
+}
+
 /** The offset in a run of a boundary (`container`, `offset`) inside it. */
 function runOffset(run, container, offset) {
   const range = document.createRange();
@@ -5084,6 +5143,16 @@ class Player {
       if (el._animation.color) span.style.color = el._animation.color;
       frag.append(span);
     });
+    if (!runs.length && el._copyTexts) {
+      // Placeholder run so `.nsh-run` selection walks visit attachment-only
+      // selectable texts (such as display formula blocks) in DOM order.
+      const span = document.createElement("span");
+      span.className = "nsh-run";
+      span._start = 0;
+      span._run = 0;
+      span._copyOnly = true;
+      frag.append(span);
+    }
     el._relinking = true;
     try {
       for (const span of [...el.querySelectorAll(":scope > .nsh-run, :scope > .nsh-run-bg")]) span.remove();
@@ -7401,7 +7470,7 @@ class Player {
           cx.restore();
         }
       } else if (child.classList.contains("nsh-run")) {
-        this.paintRun(cx, child, cs, x, y, w);
+        if (child.textContent) this.paintRun(cx, child, cs, x, y, w);
       }
       // A view that clips its content (a scroll view among them) clips it here too.
       if (cs.clips) {
@@ -14890,6 +14959,8 @@ class Player {
       if (commonEl) {
         const single = commonEl.closest?.(".nsh-run");
         if (single && scope.contains(single)) return [single];
+        const host = commonEl.closest?.(".nsh-selectable, .nsh-autoselect");
+        if (host && host !== commonEl && scope.contains(host)) return host.querySelectorAll(":scope > .nsh-run");
         return commonEl.querySelectorAll(".nsh-run");
       }
     }
@@ -14963,6 +15034,15 @@ class Player {
     const covered = new Map();
     const candidates = stopAt ? scope.querySelectorAll(".nsh-run") : this._runsForRange(scope, range);
     for (const run of candidates) {
+      if (run._copyOnly) {
+        const span = stopAt ? [0, Infinity] : copyOnlySpan(run.parentNode, range);
+        if (span && ctx.isSelectable(run)) {
+          reached.push([run, "", 0, 0]);
+          covered.set(run.parentNode, span);
+        }
+        if (stopAt && run === stopAt) break;
+        continue;
+      }
       const hit = stopAt ? true : range.intersectsNode(run);
       if (hit && ctx.isSelectable(run)) {
         // A link's characters are in a span inside the run.
@@ -15007,6 +15087,20 @@ class Player {
     const visibleRuns = [];
     for (const [run, text, from, to] of reached) {
       const span = covered.get(run.parentNode);
+      if (run._copyOnly) {
+        if (!this._isRunHidden(run, ctx.ancestorHidden)) {
+          if (this._isFirstRun(run)) {
+            const area = ctx.areaOf(run.parentNode);
+            const marker = this._markerFor(run.parentNode, area, ctx);
+            if (marker) write(run, marker + " ");
+          }
+          visibleRuns.push(run);
+          const copies = (before) => span ? copiesAround(run.parentNode._copyTexts, run._run, before, span[0], span[1]) : "";
+          write(run, copies(true));
+          write(run, copies(false));
+        }
+        continue;
+      }
       // A text taken from its start gets its list marker before it.
       if (from === 0 && from < to && this._isFirstRun(run)) {
         const area = ctx.areaOf(run.parentNode);
@@ -15096,11 +15190,14 @@ class Player {
     let right = -Infinity;
     let bottom = -Infinity;
     for (const run of runs) {
-      const part = document.createRange();
-      part.selectNodeContents(run);
-      if (run.contains(range.startContainer)) part.setStart(range.startContainer, range.startOffset);
-      if (run.contains(range.endContainer)) part.setEnd(range.endContainer, range.endOffset);
-      for (const r of part.getClientRects()) {
+      const rects = run._copyOnly ? [ctx.rect(run.parentNode)] : (() => {
+        const part = document.createRange();
+        part.selectNodeContents(run);
+        if (run.contains(range.startContainer)) part.setStart(range.startContainer, range.startOffset);
+        if (run.contains(range.endContainer)) part.setEnd(range.endContainer, range.endOffset);
+        return part.getClientRects();
+      })();
+      for (const r of rects) {
         // The empty box at a line's end where the selection only reaches its break.
         if (r.width <= 0 || r.height <= 0) continue;
         left = Math.min(left, r.left);
@@ -16001,6 +16098,17 @@ class Player {
   selectParagraph(target) {
     const run = target?.closest?.(".nsh-run");
     if (!run || !this.selectableText(run) || run.closest(".nsh-noselect")) return false;
+    if (run._copyOnly) {
+      const children = copyOnlyChildren(run.parentNode);
+      if (!children.length) return false;
+      const first = copyOnlyLeaf(children[0]);
+      const last = copyOnlyLeaf(children[children.length - 1]);
+      if (!first.parentNode || !last.parentNode) return false;
+      const from = Array.prototype.indexOf.call(first.parentNode.childNodes, first);
+      const to = Array.prototype.indexOf.call(last.parentNode.childNodes, last) + 1;
+      getSelection()?.setBaseAndExtent(first.parentNode, from, last.parentNode, to);
+      return true;
+    }
     const [first, last] = paragraphRuns(run);
     const start = runEdge(first, false);
     const end = runEdge(last, true);
@@ -16037,14 +16145,58 @@ class Player {
    * line selected back to the text's start. The selection is set only
    * when an end moves, so the `selectionchange` it makes mends nothing
    * and sets nothing again. True when it was set. */
+  _copyOnlyCaretAt(el, x, y) {
+    const children = copyOnlyChildren(el);
+    if (!children.length) return null;
+    let best = null;
+    let bestDist = Infinity;
+    for (const child of children) {
+      const box = child.getBoundingClientRect();
+      const dx = x < box.left ? box.left - x : x > box.right ? x - box.right : 0;
+      const dy = y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0;
+      const d = dy * 1e6 + dx;
+      if (d < bestDist) {
+        bestDist = d;
+        best = [child, box];
+      }
+    }
+    const [child, box] = best;
+    const leaf = copyOnlyLeaf(child);
+    const parent = leaf.parentNode;
+    if (!parent) return null;
+    const idx = Array.prototype.indexOf.call(parent.childNodes, leaf);
+    if (idx < 0) return null;
+    const rtl = getComputedStyle(el).direction === "rtl";
+    const after = (x >= (box.left + box.right) / 2) !== rtl;
+    return [parent, after ? idx + 1 : idx];
+  }
+
   mendTextSelection() {
     const drag = this.textDrag;
     const sel = getSelection();
     if (!drag || !sel?.rangeCount) return false;
     const mend = ([x, y]) => {
       const el = document.elementFromPoint(x, y);
-      if (!el || !this.root.contains(el) || !el.querySelector(":scope > .nsh-run") || !this.selectableText(el)) return null;
-      return textCaretAt(el, x, y);
+      if (!el || !this.root.contains(el)) return null;
+      const own = this.selectableText(el);
+      if (own?.querySelector(":scope > .nsh-run")?._copyOnly) {
+        return this._copyOnlyCaretAt(own, x, y);
+      }
+      if (el.querySelector(":scope > .nsh-run") && own) {
+        return textCaretAt(el, x, y);
+      }
+      // A centered attachment-only text row (e.g. a formula block):
+      // dragging from its horizontal margins hits the centering view.
+      if (this.areaOf(el) && this.areaGap(el)) {
+        const onRow = [...el.querySelectorAll(".nsh-run")].filter((r) => {
+          const box = r.parentNode.getBoundingClientRect();
+          return y >= box.top && y <= box.bottom;
+        });
+        if (onRow.length === 1 && onRow[0]._copyOnly && this.selectableText(onRow[0])) {
+          return this._copyOnlyCaretAt(onRow[0].parentNode, x, y);
+        }
+      }
+      return null;
     };
     const anchor = mend(drag.from);
     const focus = mend(drag.to);

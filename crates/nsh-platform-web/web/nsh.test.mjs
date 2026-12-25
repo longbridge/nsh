@@ -8899,6 +8899,71 @@ test("a copy gives attachments' copy texts where the layout put them among the r
   assert.equal(player.selectedText(root, reaching(0, 2)), "Area is  here,\n next");
 });
 
+test("a copy keeps an attachment-only text's copy text alone and between paragraphs", (t) => {
+  const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  globalThis.getComputedStyle = () => ({ visibility: "visible" });
+  const { player } = fakePlayer();
+  const makeText = (top, copyTexts = null) => ({
+    _copyTexts: copyTexts,
+    getBoundingClientRect: () => ({ top, bottom: top + 20 }),
+    style: {},
+    classList: { contains: () => false },
+  });
+  const p1 = makeText(0);
+  const formula = makeText(30, [[0, "$$\nx^2 + 1\n$$", 0, 0]]);
+  const p2 = makeText(60);
+  const r1 = { _run: 0, _start: 0, textContent: "First.", parentNode: p1, contains: (n) => n === r1, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  const rm = { _run: 0, _start: 0, _copyOnly: true, textContent: "", parentNode: formula, contains: (n) => n === rm, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  const r2 = { _run: 0, _start: 0, textContent: "Second.", parentNode: p2, contains: (n) => n === r2, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  const runs = [r1, rm, r2];
+  const area = {
+    contains: (n) => n === area || runs.includes(n) || [p1, formula, p2].includes(n),
+    querySelectorAll: () => runs,
+    childNodes: [p1, formula, p2],
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 300, height: 100 }),
+    offsetWidth: 300,
+    offsetHeight: 100,
+  };
+  p1.parentNode = area;
+  formula.parentNode = area;
+  p2.parentNode = area;
+  player.root = area;
+  player.selectableText = () => true;
+  player.areaOf = () => area;
+  const order = [p1, r1, formula, rm, p2, r2];
+  const pos = (n, o) => (n === area ? (o === 0 ? -1 : Infinity) : order.indexOf(n) * 1000 + o);
+  class Range {
+    setStart(n, o) { [this.startContainer, this.startOffset] = [n, o]; }
+    setEnd(n, o) { [this.endContainer, this.endOffset] = [n, o]; }
+    intersectsNode(n) {
+      const i = order.indexOf(n) * 1000;
+      const len = n.textContent?.length ?? 0;
+      return i <= pos(this.endContainer, this.endOffset) && i + len >= pos(this.startContainer, this.startOffset);
+    }
+    toString() { return "x".repeat(this.endOffset); }
+  }
+  globalThis.document = { createRange: () => new Range() };
+  const rangeOf = (sc, so, ec, eo) => {
+    const r = new Range();
+    r.setStart(sc, so);
+    r.setEnd(ec, eo);
+    return r;
+  };
+  // Formula block selected alone.
+  const alone = rangeOf(formula, 0, formula, 0);
+  assert.equal(player.selectedText(area, alone), "$$\nx^2 + 1\n$$");
+  // Formula block between two paragraphs (blank lines preserved).
+  const across = rangeOf(r1, 0, r2, 7);
+  assert.equal(player.selectedText(area, across), "First.\n\n$$\nx^2 + 1\n$$\n\nSecond.");
+  // `selectionStart` for the second paragraph counts the formula block copy.
+  const toSecond = rangeOf(r2, 0, r2, 7);
+  globalThis.getSelection = () => ({ rangeCount: 1, getRangeAt: () => toSecond });
+  assert.equal(player.selectionStart(area), "First.\n\n$$\nx^2 + 1\n$$\n\n".length);
+});
+
 test("a selection's start counts the copy before it, with the break before its text", (t) => {
   const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
   t.after(() => {
