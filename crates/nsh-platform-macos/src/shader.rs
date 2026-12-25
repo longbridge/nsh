@@ -1691,8 +1691,8 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// Screen shaders mounted before their window opened still cover the
-/// surface root. Move them onto the new window root in `pictured` order.
+/// Screen shaders mounted before their window opened still cover the root
+/// it was under. Move them onto the new window root in `pictured` order.
 pub(crate) fn window_opened(surface: &Rc<Surface>, root: &NshView) {
     let Some(parent) = root.ns().layer() else {
         return;
@@ -1723,8 +1723,12 @@ pub(crate) fn window_opened(surface: &Rc<Surface>, root: &NshView) {
         moved = true;
     }
     if moved {
+        // A window declared inside another one was a dialog over it: the
+        // layers may come from any root.
         sync_mask(surface, &surface.root);
-        sync_mask(surface, root);
+        for root in crate::window::roots(surface) {
+            sync_mask(surface, &root);
+        }
         root_resized(surface, root);
     }
 }

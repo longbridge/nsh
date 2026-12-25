@@ -9,7 +9,9 @@
 //! - closing a `<Window>` with a `ScreenEffect` without masking the main window
 //!   or the host root;
 //! - triggering a first-frame `ScreenTransition` and restoring live content
-//!   after it ends.
+//!   after it ends;
+//! - opening a `<Window>` with a `ScreenEffect` from inside another one, which
+//!   stays unmasked.
 
 use std::{
     sync::atomic::{AtomicBool, Ordering::SeqCst},
@@ -50,6 +52,8 @@ const TITLE_C: &str = "NSH screen effect stacked";
 const TITLE_D_MAIN: &str = "NSH screen effect close main";
 const TITLE_D_CHILD: &str = "NSH screen effect close child";
 const TITLE_E: &str = "NSH screen transition first frame";
+const TITLE_F_OUTER: &str = "NSH screen effect nested outer";
+const TITLE_F_INNER: &str = "NSH screen effect nested inner";
 
 static OPEN_SECOND: AtomicBool = AtomicBool::new(false);
 static SHOW_CHILD: AtomicBool = AtomicBool::new(true);
@@ -122,6 +126,15 @@ fn outputs(view: &NSView) -> Vec<Retained<CALayer>> {
     unsafe { view.layer().and_then(|l| l.sublayers()) }
         .map(|subs| subs.iter().filter(|l| l.zPosition() >= 1.0e6).collect())
         .unwrap_or_default()
+}
+
+/// Whether the `gpu-ready` shader under `root` has shown its first frame.
+fn gpu_ready(root: &NSView) -> bool {
+    find_view(root, "gpu-ready").is_some_and(|v| {
+        // SAFETY: main thread owns the layer tree.
+        unsafe { v.layer().and_then(|l| l.sublayers()) }
+            .is_some_and(|subs| subs.iter().any(|l| unsafe { l.contents() }.is_some()))
+    })
 }
 
 fn masked(view: &NSView) -> bool {
@@ -601,12 +614,7 @@ fn check_first_frame_screen_transition(mtm: MainThreadMarker, app: &NSApplicatio
 
     // Wait for GPU device open (marker shader presented its first frame).
     until("GPU device must be ready for window e", || {
-        let ready = find_view(&wroot, "gpu-ready").is_some_and(|v| {
-            // SAFETY: main thread owns the layer tree.
-            unsafe { v.layer().and_then(|l| l.sublayers()) }
-                .is_some_and(|subs| subs.iter().any(|l| unsafe { l.contents() }.is_some()))
-        });
-        ready.then_some(())
+        gpu_ready(&wroot).then_some(())
     });
 
     assert!(
@@ -668,6 +676,99 @@ fn check_first_frame_screen_transition(mtm: MainThreadMarker, app: &NSApplicatio
     pump(50);
 }
 
+// --- (f) A <Window> with a ScreenEffect declared inside an open <Window> ---
+
+#[component]
+fn NestedApp() -> impl IntoElement {
+    let open = signal(false);
+    set_interval(Duration::from_millis(10), move || {
+        let want = OPEN_SECOND.load(SeqCst);
+        if open.get_untracked() != want {
+            open.set(want);
+        }
+    });
+    desktop::window()
+        .id("nested-outer")
+        .title(TITLE_F_OUTER)
+        .default_size(size(px(320.0), px(240.0)))
+        .content(move || {
+            view()
+                .flex_1()
+                .bg(rgb(0x8030c0))
+                // Its first frame shows that the GPU device is open.
+                .child(
+                    shader()
+                        .test_id("gpu-ready")
+                        .source(Shader::compile(FILL_MARKER).unwrap())
+                        .w(px(4.0))
+                        .h(px(4.0)),
+                )
+                .child(when(
+                    move || open.get(),
+                    || {
+                        desktop::window()
+                            .id("nested-inner")
+                            .title(TITLE_F_INNER)
+                            .default_size(size(px(300.0), px(200.0)))
+                            .content(|| {
+                                view().flex_1().bg(rgb(0x20b040)).child(
+                                    screen_effect().source(Shader::compile(IDENTITY).unwrap()),
+                                )
+                            })
+                    },
+                ))
+        })
+}
+
+fn check_nested_window(mtm: MainThreadMarker, app: &NSApplication) {
+    OPEN_SECOND.store(false, SeqCst);
+    let (host, surface) = make_host(mtm, "NSH screen effect host f", (320, 240));
+    surface.load(platform::App::Rust(platform::Root::of::<NestedApp>()));
+
+    let outer = until("outer window f must appear", || {
+        find_window(app, TITLE_F_OUTER)
+    });
+    let oroot = window_root(&outer);
+    until("GPU device must be ready for window f", || {
+        gpu_ready(&oroot).then_some(())
+    });
+
+    OPEN_SECOND.store(true, SeqCst);
+    let inner = until("inner window f must appear", || {
+        find_window(app, TITLE_F_INNER)
+    });
+    let iroot = window_root(&inner);
+    let inner_rgba = until("inner window f must render its ScreenEffect", || {
+        if outputs(&iroot).len() != 1 || !masked(&iroot) {
+            return None;
+        }
+        let rgba = sample_rgba(&iroot, 0.5, 0.5);
+        is_green(rgba).then_some(rgba)
+    });
+
+    // The inner window's view was a dialog over the outer one until it opened.
+    assert!(
+        outputs(&oroot).is_empty(),
+        "outer window must not keep the inner window's output layer"
+    );
+    assert!(
+        !masked(&oroot),
+        "outer window must not stay masked after the inner window opens"
+    );
+    let outer_rgba = sample_rgba(&oroot, 0.5, 0.5);
+    assert!(
+        is_purple(outer_rgba),
+        "outer window must keep its color, got {outer_rgba:?}"
+    );
+    println!(
+        "window_screen_effect [f]: nested window ok, outer={outer_rgba:?}, inner={inner_rgba:?}"
+    );
+
+    surface.stop();
+    host.close();
+    pump(50);
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -678,4 +779,5 @@ pub(super) fn run() {
     check_stacked_effects(mtm, &app);
     check_close_window_leaves_main_visible(mtm, &app);
     check_first_frame_screen_transition(mtm, &app);
+    check_nested_window(mtm, &app);
 }

@@ -1988,7 +1988,7 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     if crate::file_drop::accepting(surface) {
         crate::file_drop::register(view.ns());
     }
-    // Screen shaders of its first render were mounted on the hidden surface root.
+    // Screen shaders of its first render were mounted on the root it was under.
     crate::shader::window_opened(surface, view);
     resized(surface, view);
     crate::fps::attach_for_surface(surface);
