@@ -4900,36 +4900,55 @@ mod tests {
         const TEXTS: u32 = 600;
         let number = StyleValue::Number;
         let paragraph = "Shares held in this account are valued at the last traded price";
-        for (name, words, style) in [
+        let breaks = "Shares held\nin this account\nare valued at the last traded price";
+        for (name, words, min, style) in [
             (
                 "one line, fits",
                 "",
+                0.5,
                 vec![("width", number(200.0)), ("numberOfLines", number(1.0))],
             ),
             (
                 "one line, shrinks",
                 "",
+                0.5,
                 vec![("width", number(70.0)), ("numberOfLines", number(1.0))],
             ),
             (
                 "one line, at the minimum",
                 "",
+                0.5,
                 vec![("width", number(20.0)), ("numberOfLines", number(1.0))],
             ),
             (
                 "two lines, at the minimum",
                 paragraph,
+                0.5,
                 vec![("width", number(160.0)), ("numberOfLines", number(2.0))],
             ),
             (
                 "two lines, shrinks",
                 paragraph,
+                0.5,
                 vec![("width", number(260.0)), ("numberOfLines", number(2.0))],
             ),
             (
                 "box, shrinks",
                 paragraph,
+                0.5,
                 vec![("width", number(160.0)), ("height", number(40.0))],
+            ),
+            (
+                "box, at the minimum",
+                paragraph,
+                0.8,
+                vec![("width", number(160.0)), ("height", number(30.0))],
+            ),
+            (
+                "line breaks, at the minimum",
+                breaks,
+                0.5,
+                vec![("width", number(100.0)), ("numberOfLines", number(3.0))],
             ),
         ] {
             let mut times = Vec::new();
@@ -4962,7 +4981,7 @@ mod tests {
                         },
                         Op::SetProp {
                             id,
-                            prop: Prop::MinimumFontScale(0.5),
+                            prop: Prop::MinimumFontScale(min),
                         },
                         Op::CreateText {
                             id: leaf,

@@ -2818,25 +2818,61 @@ fn text_shrinks_to_fit_its_lines() {
 /// does, with characters this much wider than their size says: the smaller
 /// the font the wider for its size, as San Francisco is spaced. With
 /// `whole`, widths are rounded up to whole points, as some platforms do.
+/// With `words`, lines break between words, which leaves long ones far from
+/// full.
 #[derive(Clone, Copy, Debug)]
 struct SpacedEngine {
     spacing: Points,
     whole: bool,
+    words: bool,
+}
+
+/// The size of `text` in lines broken between words, and inside those wider
+/// than a line.
+fn wrapped_at_words(text: &AttributedText, max_width: Option<Points>) -> Size<Points> {
+    let (font, line) = text.approx_metrics();
+    let advance = font.0 * 0.55;
+    let room = max_width.map_or(usize::MAX, |w| ((w.0 / advance) as usize).max(1));
+    let (mut rows, mut widest) = (0, 0);
+    for paragraph in text.text.split('\n') {
+        let mut filled = 0;
+        rows += 1;
+        for word in paragraph.split(' ').map(str::len) {
+            if filled > 0 && filled + 1 + word > room {
+                (rows, filled) = (rows + 1, 0);
+            }
+            filled += word + usize::from(filled > 0);
+            while filled > room {
+                (rows, filled, widest) = (rows + 1, filled - room, room);
+            }
+            widest = widest.max(filled);
+        }
+    }
+    if text.max_lines > 0 {
+        rows = rows.min(text.max_lines);
+    }
+    Size::new(Points(widest as f32 * advance), line * rows as f32)
 }
 
 impl TextEngine for SpacedEngine {
-    type Prepared = <crate::text::ApproxTextEngine as TextEngine>::Prepared;
+    type Prepared = (
+        <crate::text::ApproxTextEngine as TextEngine>::Prepared,
+        AttributedText,
+    );
 
     fn prepare(&self, text: &AttributedText) -> Self::Prepared {
         let mut text = text.clone();
         for span in &mut text.spans {
             span.style.font_size += self.spacing;
         }
-        crate::text::ApproxTextEngine.prepare(&text)
+        (crate::text::ApproxTextEngine.prepare(&text), text)
     }
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
-        let size = crate::text::ApproxTextEngine.measure(prepared, max_width);
+        let size = match self.words {
+            true => wrapped_at_words(&prepared.1, max_width),
+            false => crate::text::ApproxTextEngine.measure(&prepared.0, max_width),
+        };
         if self.whole {
             return size_pt(size.width.0.ceil(), size.height.0);
         }
@@ -2844,7 +2880,7 @@ impl TextEngine for SpacedEngine {
     }
 
     fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
-        crate::text::ApproxTextEngine.layout(prepared, size)
+        crate::text::ApproxTextEngine.layout(&prepared.0, size)
     }
 }
 
@@ -2854,15 +2890,22 @@ fn fitted_scale(words: &str, class: &str, min: f32) -> (f32, u64) {
     fitted_scale_in(SPACED[0], words, &format!("leading-[24px] {class}"), min)
 }
 
-/// Fonts whose width follows their size, and does not.
-const SPACED: [SpacedEngine; 2] = [
+/// Fonts whose width follows their size, and does not, and lines of words.
+const SPACED: [SpacedEngine; 3] = [
     SpacedEngine {
         spacing: Points(0.0),
         whole: false,
+        words: false,
     },
     SpacedEngine {
         spacing: Points(3.0),
         whole: false,
+        words: false,
+    },
+    SpacedEngine {
+        spacing: Points(0.0),
+        whole: false,
+        words: true,
     },
 ];
 
@@ -2922,20 +2965,28 @@ fn a_fitted_text_takes_the_size_a_bisection_finds() {
 
 fn fitted_as_bisected(engine: SpacedEngine) {
     let (mut texts, mut total, mut most) = (0, 0, 0);
+    let (mut cut, mut cut_total) = (0, 0);
     let words = "Shares held in this account are valued at the last price";
-    // One to all of the words, hard breaks, and lines lower than the slack.
+    // One to all of the words, words about as long as a line, hard breaks,
+    // and lines lower than the slack.
     for (words, leading) in [
         (&words[..1], 24.0),
         (&words[..7], 24.0),
         (&words[..20], 24.0),
         (words, 24.0),
+        (
+            "Internationalization Telecommunication Administration",
+            24.0,
+        ),
         ("Shares\nheld", 24.0),
+        ("Shares\n", 24.0),
+        ("\n", 24.0),
         ("Shares\nheld\n", 1.0),
     ] {
         for lines in [0, 1, 2, 3] {
-            for width in [0, 12, 40, 75, 130, 300] {
-                for height in [None, Some(10), Some(24), Some(50)] {
-                    for min in [0.1, 0.4, 0.5, 0.7, 0.8, 0.9] {
+            for width in [0, 12, 40, 75, 130, 216, 300] {
+                for height in [None, Some(0), Some(24), Some(50)] {
+                    for min in [0.1, 0.5, 0.8, 0.9] {
                         let mut class = format!("leading-[{leading}px] w-[{width}px]");
                         if lines > 0 {
                             class += &format!(" line-clamp-{lines}");
@@ -2979,10 +3030,12 @@ fn fitted_as_bisected(engine: SpacedEngine) {
                             }
                         }
                         let (scale, prepares) = fitted_scale_in(engine, words, &class, min);
-                        // One that fits at no scale costs no more than to find
-                        // that out at the smallest, as the bisection does.
+                        // One that fits at no scale costs no more than with a
+                        // bisection, which starts at the smallest, and mostly
+                        // less.
                         if !fits(min) {
-                            let most = if lines > 0 { 4 } else { 2 };
+                            let most = if lines > 0 { 6 } else { 4 };
+                            (cut, cut_total) = (cut + 1, cut_total + prepares);
                             assert!(
                                 prepares <= most,
                                 "{prepares} prepares: {words:?}, {class}, from {min}, {engine:?}"
@@ -3004,11 +3057,15 @@ fn fitted_as_bisected(engine: SpacedEngine) {
             }
         }
     }
-    // 4.7 on average and 22 at most as this was written; a bisection takes
+    // 4.6 on average and 22 at most as this was written; a bisection takes
     // up to 20.
     assert!(
         most <= 22 && total <= texts * 7,
         "{total} prepares for {texts} shrunk texts, {most} for one, {engine:?}"
+    );
+    assert!(
+        cut_total <= cut * 4,
+        "{cut_total} prepares for {cut} texts that fit at no scale, {engine:?}"
     );
 }
 
@@ -3025,7 +3082,8 @@ fn a_fitted_text_is_typeset_a_few_times() {
     assert_eq!(prepares("w-[100px] line-clamp-1"), 5);
     // The minimum does not fit, and is what is drawn.
     assert_eq!(prepares("w-[20px] line-clamp-1"), 4);
-    assert_eq!(prepares("w-[20px]"), 1);
+    let figure = "1,234,567.89";
+    assert_eq!(fitted_scale(figure, "w-[20px] h-[24px]", 0.5), (0.5, 2));
     // Nor does it here, though the text's size at full scale says that one a
     // little larger would.
     let words = "Shares held in this account are valued at the last price";

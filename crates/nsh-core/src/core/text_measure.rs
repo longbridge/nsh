@@ -571,8 +571,9 @@ pub(super) fn text_lines<M: TextEngine>(
 const FIT_STEPS: u32 = 128;
 
 /// A text estimated to fit only below this step is tried at the smallest
-/// scale first. A choice: with CoreText and a minimum of 0.5, the texts that
-/// fit somewhere were estimated up to 22 steps too large.
+/// scale first. A choice, by counting typesettings with CoreText: a lower one
+/// tries more texts that fit at no scale at their estimate, a higher one more
+/// texts that shrink at the smallest, both for nothing.
 const NEAR_SMALLEST: u32 = 24;
 
 /// The scale at `step` of the [`FIT_STEPS`] from `min` up to the full size
@@ -609,10 +610,13 @@ const FIT_SLACK: Points = Points(0.5);
 /// size). Lines that wrap tell less, and their heights are rounded, so
 /// others look around the last scale, further each time.
 ///
-/// A text that fits at no scale is to cost no more than `min`, which alone
-/// tells: `min` goes first where that is likely, by the whole lines there is
-/// room for ([`whole_lines_scale`]), and with hard line breaks, as the size
-/// of the text does not tell how its paragraphs wrap.
+/// Only `min` tells that a text fits at no scale. It goes first where that is
+/// likely, by the whole lines there is room for ([`whole_lines_scale`]), and
+/// with hard line breaks, as the size of the text does not tell how its
+/// paragraphs wrap. Any other text that wraps is tried at `min` once its
+/// estimate does not fit: long words leave lines emptier than estimated. So
+/// one that fits at no scale is not typeset more often than a bisection,
+/// which starts at `min`, typesets it.
 pub(super) fn fitted<M: TextEngine>(
     engine: &M,
     cache: &mut MeasureCache<M::Prepared>,
@@ -687,8 +691,10 @@ pub(super) fn fitted<M: TextEngine>(
     let line = engine.measure(&all, None);
     let one_line = text.no_wrap || text.max_lines == 1;
     // A text on one line, in a box as tall as it: its width alone decides.
-    let by_width =
-        text.max_lines == 1 && breaks == 0 && in_box(Size::new(Points::ZERO, line.height));
+    // One with a line break, a trailing one too, is taller than its limit.
+    let by_width = text.max_lines == 1
+        && line.height <= limit + FIT_SLACK
+        && in_box(Size::new(Points::ZERO, line.height));
 
     // The steps not known to fit or not to, and the largest that fits.
     let mut open = 0..FIT_STEPS;
@@ -702,7 +708,7 @@ pub(super) fn fitted<M: TextEngine>(
     if breaks > 0 {
         step = whole;
     }
-    // The estimate comes after the smallest then.
+    // The step to go on from when the smallest, tried before it, fits.
     let mut estimate = None;
     if step > 0 && (breaks > 0 || whole < NEAR_SMALLEST) {
         // A text on one line goes by its widths instead.
@@ -761,7 +767,10 @@ pub(super) fn fitted<M: TextEngine>(
             let next = match (fits, &best) {
                 (true, _) => open.start + half.min(stride - 1),
                 (false, Some(_)) => open.start + half,
-                (false, None) => open.end.saturating_sub(stride),
+                (false, None) => {
+                    estimate = open.end.checked_sub(stride);
+                    0
+                }
             };
             stride *= 2;
             next
@@ -803,12 +812,7 @@ fn fitting_scale(line: Size<Points>, room: Size<Points>, max_lines: u32, one_lin
 /// `room` rather than by its area, which has room for parts of lines too.
 /// `breaks` of the lines go to its other paragraphs, and the rest to the
 /// longest, whose width `line` has.
-fn whole_lines_scale(
-    line: Size<Points>,
-    room: Size<Points>,
-    max_lines: u32,
-    breaks: usize,
-) -> f32 {
+fn whole_lines_scale(line: Size<Points>, room: Size<Points>, max_lines: u32, breaks: usize) -> f32 {
     let breaks = breaks as f32;
     let (width, height) = (
         room.width.0 / line.width.0,
