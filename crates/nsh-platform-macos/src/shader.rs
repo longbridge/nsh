@@ -2019,6 +2019,10 @@ fn frame(surface: &Rc<Surface>) {
             .as_ref()
             .is_some_and(|s| is_screen(s.role));
         let hidden = !deleted && !screen && !view.shown();
+        if !deleted && screen && awaits_container(surface, &view) {
+            kept.push(view);
+            continue;
+        }
         if !deleted && !hidden {
             take_pictures(surface, &view, renderer, now);
         }
@@ -2040,6 +2044,23 @@ fn frame(surface: &Rc<Surface>) {
     let mut views = shaders.views.borrow_mut();
     kept.append(&mut views);
     *views = kept;
+}
+
+/// Whether screen shader `view` is due a picture of a root whose new
+/// container AppKit has not put in its layer yet, as it does when it next
+/// displays the window: the picture would be empty, and stay so. A window
+/// that is not on screen may not display, and is not waited for.
+fn awaits_container(surface: &Surface, view: &NshView) -> bool {
+    let role = match view.state().shader.as_ref() {
+        Some(s) if s.stale => s.role,
+        _ => return false,
+    };
+    let host = host(surface, view, role);
+    host.ns().window().is_some_and(|w| w.isVisible())
+        && host
+            .container_view()
+            .and_then(|c| c.layer())
+            .is_some_and(|l| l.superlayer().is_none())
 }
 
 /// Renders and collects `view`'s frame, showing one that came back;

@@ -11,7 +11,7 @@
 //! - triggering a first-frame `ScreenTransition` and restoring live content
 //!   after it ends;
 //! - opening a `<Window>` with a `ScreenEffect` from inside another one, which
-//!   stays unmasked.
+//!   stays unmasked, also while an effect of its own keeps frames running.
 
 use std::{
     sync::atomic::{AtomicBool, Ordering::SeqCst},
@@ -35,6 +35,8 @@ use objc2_core_graphics::{
 use objc2_quartz_core::CALayer;
 
 const IDENTITY: &str = "fn shade(uv: vec2f) -> vec4f { return sample_content(uv); }";
+const ANIMATED: &str =
+    "fn shade(uv: vec2f) -> vec4f { return sample_content(uv) + vec4f(nsh.time * 0.0); }";
 const FILL_MARKER: &str = "fn shade(uv: vec2f) -> vec4f { return vec4f(0.1, 0.2, 0.3, 1.0); }";
 const STACK_BOTTOM: &str = "fn shade(uv: vec2f) -> vec4f { let c = sample_content(uv); return vec4f(0.0, c.r, 0.0, 1.0); }";
 const STACK_TOP: &str = "fn shade(uv: vec2f) -> vec4f {
@@ -58,6 +60,7 @@ const TITLE_F_INNER: &str = "NSH screen effect nested inner";
 static OPEN_SECOND: AtomicBool = AtomicBool::new(false);
 static SHOW_CHILD: AtomicBool = AtomicBool::new(true);
 static TRANSITION_STEP: AtomicBool = AtomicBool::new(false);
+static OUTER_ANIMATES: AtomicBool = AtomicBool::new(false);
 
 fn pump(ms: u64) {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
@@ -676,7 +679,7 @@ fn check_first_frame_screen_transition(mtm: MainThreadMarker, app: &NSApplicatio
     pump(50);
 }
 
-// --- (f) A <Window> with a ScreenEffect declared inside an open <Window> ---
+// --- (f, g) A <Window> with a ScreenEffect declared inside an open <Window> ---
 
 #[component]
 fn NestedApp() -> impl IntoElement {
@@ -703,6 +706,11 @@ fn NestedApp() -> impl IntoElement {
                         .w(px(4.0))
                         .h(px(4.0)),
                 )
+                // Keeps frames running while the inner window opens.
+                .child(when(
+                    || OUTER_ANIMATES.load(SeqCst),
+                    || screen_effect().source(Shader::compile(ANIMATED).unwrap()),
+                ))
                 .child(when(
                     move || open.get(),
                     || {
@@ -720,7 +728,8 @@ fn NestedApp() -> impl IntoElement {
         })
 }
 
-fn check_nested_window(mtm: MainThreadMarker, app: &NSApplication) {
+fn check_nested_window(mtm: MainThreadMarker, app: &NSApplication, animates: bool) {
+    OUTER_ANIMATES.store(animates, SeqCst);
     OPEN_SECOND.store(false, SeqCst);
     let (host, surface) = make_host(mtm, "NSH screen effect host f", (320, 240));
     surface.load(platform::App::Rust(platform::Root::of::<NestedApp>()));
@@ -732,6 +741,12 @@ fn check_nested_window(mtm: MainThreadMarker, app: &NSApplication) {
     until("GPU device must be ready for window f", || {
         gpu_ready(&oroot).then_some(())
     });
+
+    if animates {
+        until("outer window must render its animated ScreenEffect", || {
+            (masked(&oroot) && is_purple(sample_rgba(&oroot, 0.5, 0.5))).then_some(())
+        });
+    }
 
     OPEN_SECOND.store(true, SeqCst);
     let inner = until("inner window f must appear", || {
@@ -747,21 +762,24 @@ fn check_nested_window(mtm: MainThreadMarker, app: &NSApplication) {
     });
 
     // The inner window's view was a dialog over the outer one until it opened.
-    assert!(
-        outputs(&oroot).is_empty(),
-        "outer window must not keep the inner window's output layer"
+    assert_eq!(
+        outputs(&oroot).len(),
+        usize::from(animates),
+        "outer window must have only its own output layer"
     );
-    assert!(
-        !masked(&oroot),
-        "outer window must not stay masked after the inner window opens"
+    assert_eq!(
+        masked(&oroot),
+        animates,
+        "outer window must be masked by its own effect alone"
     );
     let outer_rgba = sample_rgba(&oroot, 0.5, 0.5);
     assert!(
         is_purple(outer_rgba),
         "outer window must keep its color, got {outer_rgba:?}"
     );
+    let case = if animates { 'g' } else { 'f' };
     println!(
-        "window_screen_effect [f]: nested window ok, outer={outer_rgba:?}, inner={inner_rgba:?}"
+        "window_screen_effect [{case}]: nested window ok, outer={outer_rgba:?}, inner={inner_rgba:?}"
     );
 
     surface.stop();
@@ -779,5 +797,6 @@ pub(super) fn run() {
     check_stacked_effects(mtm, &app);
     check_close_window_leaves_main_visible(mtm, &app);
     check_first_frame_screen_transition(mtm, &app);
-    check_nested_window(mtm, &app);
+    check_nested_window(mtm, &app, false);
+    check_nested_window(mtm, &app, true);
 }
