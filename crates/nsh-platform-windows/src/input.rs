@@ -2352,6 +2352,106 @@ pub(crate) fn takes_pointer(root: &NshView, x: f32, y: f32) -> bool {
     pick(root, x, y, true).is_some_and(|hit| hit.item.is_some() || hit.view.id() != root.id())
 }
 
+/// Whether `(x, y)` (root coordinates) is covered for `own`: what the
+/// hit lands on paints after `own` (later siblings and their subtrees,
+/// dialogs above it, a hosted item of an ancestor drawn over it),
+/// rather than `own` itself, its subtree, an ancestor's own paint
+/// (below it), or content painted before it. An embedded surface's
+/// window over that view then lets the pointer pass to its host window
+/// ([`window::handle`](crate::window)).
+pub(crate) fn is_covered(root: &NshView, own: &NshView, x: f32, y: f32) -> bool {
+    let Some(hit) = pick(root, x, y, true) else {
+        return false;
+    };
+    // In `own`'s subtree: only another hosted item of `own` itself
+    // paints over the component.
+    let mut view = Some(hit.view.clone());
+    let mut in_subtree = false;
+    while let Some(v) = view {
+        if v.id() == own.id() {
+            in_subtree = true;
+            break;
+        }
+        view = v.parent_view();
+    }
+    if in_subtree {
+        return hit.view.id() == own.id() && hit.item.is_some();
+    }
+    // A hosted item of an ancestor paints after all its descendants.
+    if hit.item.is_some() {
+        let mut view = own.parent_view();
+        while let Some(v) = view {
+            if v.id() == hit.view.id() {
+                return true;
+            }
+            view = v.parent_view();
+        }
+    }
+    paint_after(root, &hit.view, own)
+}
+
+/// Whether `a` paints after `b` in `root`'s tree (children in order):
+/// the sibling paths' first differing index decides, a descendant
+/// paints after its ancestor. `false` when either view is not under
+/// `root`. Paths are built on the stack; trees deeper than the stack
+/// buffer take the allocating path at the bottom.
+fn paint_after(root: &NshView, a: &NshView, b: &NshView) -> bool {
+    const MAX_DEPTH: usize = 64;
+    fn path(view: &NshView, root: &NshView) -> Option<([usize; MAX_DEPTH], usize)> {
+        let mut buf = [0usize; MAX_DEPTH];
+        let mut len = 0;
+        let mut current = view.clone();
+        while current.id() != root.id() {
+            let parent = current.parent_view()?;
+            let at = parent
+                .with_children(|kids| kids.iter().position(|kid| kid.id() == current.id()))?;
+            if len >= MAX_DEPTH {
+                return None;
+            }
+            buf[len] = at;
+            len += 1;
+            current = parent;
+        }
+        Some((buf, len))
+    }
+    fn path_slow(view: &NshView, root: &NshView) -> Option<Vec<usize>> {
+        let mut index = Vec::new();
+        let mut current = view.clone();
+        while current.id() != root.id() {
+            let parent = current.parent_view()?;
+            let at = parent
+                .with_children(|kids| kids.iter().position(|kid| kid.id() == current.id()))?;
+            index.push(at);
+            current = parent;
+        }
+        index.reverse();
+        Some(index)
+    }
+    match (path(a, root), path(b, root)) {
+        (Some((pa, la)), Some((pb, lb))) => {
+            // Paths are leaf-first: compare from the root end.
+            for depth in 0..la.min(lb) {
+                let (x, y) = (pa[la - 1 - depth], pb[lb - 1 - depth]);
+                if x != y {
+                    return x > y;
+                }
+            }
+            la > lb
+        }
+        _ => match (path_slow(a, root), path_slow(b, root)) {
+            (Some(pa), Some(pb)) => {
+                for (x, y) in pa.iter().zip(&pb) {
+                    if x != y {
+                        return x > y;
+                    }
+                }
+                pa.len() > pb.len()
+            }
+            _ => false,
+        },
+    }
+}
+
 /// The innermost view at `(x, y)` (root coordinates); hosted items are
 /// looked at only with `items`.
 fn pick(root: &NshView, x: f32, y: f32, items: bool) -> Option<Hit> {
@@ -4792,6 +4892,42 @@ fn check_touchpad(surface: &Rc<Surface>, ms: f64) {
 
 #[cfg(test)]
 mod tests {
+    /// A hosted item that takes the pointer everywhere in its rect.
+    struct Taker;
+    impl Hosted for Taker {
+        fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+        fn hit(&self, _x: f32, _y: f32, _size: (f32, f32)) -> bool {
+            true
+        }
+    }
+
+    /// Coverage follows paint order: a sibling painted before the panel
+    /// does not cover it, one painted after does, a hosted item of an
+    /// ancestor paints over it, and the panel's own subtree never does.
+    #[test]
+    fn cover_follows_paint_order() {
+        use crate::geom::rect;
+
+        let root = NshView::new(ROOT_ID, ViewKind::View);
+        root.state_mut().frame = rect(0.0, 0.0, 300.0, 300.0);
+        view(&root, 2, ViewKind::View, rect(10.0, 10.0, 100.0, 100.0));
+        let panel = view(&root, 3, ViewKind::Native, rect(50.0, 50.0, 100.0, 100.0));
+        view(&panel, 4, ViewKind::View, rect(0.0, 0.0, 40.0, 40.0));
+        view(&root, 5, ViewKind::View, rect(100.0, 100.0, 100.0, 100.0));
+
+        assert!(!is_covered(&root, &panel, 20.0, 20.0), "painted before");
+        assert!(!is_covered(&root, &panel, 70.0, 70.0), "inside the panel");
+        assert!(!is_covered(&root, &panel, 120.0, 60.0), "panel alone");
+        assert!(is_covered(&root, &panel, 140.0, 140.0), "painted after");
+
+        let root = NshView::new(ROOT_ID, ViewKind::View);
+        root.state_mut().frame = rect(0.0, 0.0, 300.0, 300.0);
+        let panel = view(&root, 3, ViewKind::Native, rect(10.0, 10.0, 100.0, 100.0));
+        let taker: Rc<dyn Hosted> = Rc::new(Taker);
+        root.set_native(&taker, rect(10.0, 10.0, 100.0, 100.0));
+        assert!(is_covered(&root, &panel, 20.0, 20.0), "ancestor's item");
+    }
+
     #[test]
     fn a_cancelled_pan_reports_cancellation_with_its_final_values() {
         let payload = pan_event(

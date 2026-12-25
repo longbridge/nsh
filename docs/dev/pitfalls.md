@@ -1526,7 +1526,8 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Child windows cover everything a window draws** (the "airspace" limit): web views are WebView2 composition
   controllers in the window's DirectComposition tree for this reason (`compose.rs`); native components that bring an
   `HWND` of their own still cover NSH content (one that brings a composition visual instead,
-  `NativeComponent::visual`, is stacked in order). Offscreen drawings of the window have no web views or composed
+  `NativeComponent::visual`, is stacked in order; an embedded `AppView` returned from `window()` likewise stacks in the
+  host's composition while its window keeps input, passing the pointer to the host where host content covers it). Offscreen drawings of the window have no web views or composed
   components: the test agent's screenshots capture them (`PrintWindow` with `PW_RENDERFULLCONTENT`). A window has one
   composition target below its child windows and one above them; a `Windows.UI.Composition` brush (the host backdrop
   of `windows={{ backdrop }}`) needs a target of its own, so NSH's tree moves above the child windows while one
