@@ -27,9 +27,11 @@
 //! [`MAX_LAYER_PIXELS`] at once by a conservative estimate made before
 //! drawing (`layers.rs`). The text limit applies before usvg lays the text
 //! out, which it does while parsing; the system font database is scanned only
-//! when a document lays out text. A panic in the parser or the renderer is an
-//! [`Error`] too: the backends call these functions where an unwinding panic
-//! would abort the process (GCD blocks, JNI functions).
+//! when a document lays out text, and the installed fonts are searched for a
+//! character the text's font lacks a few times in a process (`fonts.rs`). A
+//! panic in the parser or the renderer is an [`Error`] too: the backends call
+//! these functions where an unwinding panic would abort the process (GCD
+//! blocks, JNI functions).
 //!
 //! Sizes are in points: a CSS pixel of the SVG (its root `width` / `height`,
 //! else its `viewBox`) is one point. Icons and logos carry a `viewBox`; one
@@ -53,6 +55,7 @@ use crate::geometry::{DevicePixels, Points, Size};
 mod drawing;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod drawings;
+mod fonts;
 mod layers;
 mod sniff;
 #[cfg(test)]
@@ -290,9 +293,9 @@ const TEXT_FAMILIES: &[&str] = &[
     "Times New Roman",
 ];
 
-/// [`SYSTEM_FONTS`] as usvg takes them, indexed once.
-static FONTS: std::sync::LazyLock<usvg::FontdbResolver> =
-    std::sync::LazyLock::new(|| usvg::FontdbResolver::new(|| SYSTEM_FONTS.clone()));
+/// [`SYSTEM_FONTS`] as usvg takes them, for every document.
+static FONTS: std::sync::LazyLock<fonts::Fonts> =
+    std::sync::LazyLock::new(|| fonts::Fonts::new(|| SYSTEM_FONTS.clone()));
 
 /// The safe resolvers: `<image>` `href`s that are not inline raster `data:`
 /// never load (and the default options name no resources directory). A canvas

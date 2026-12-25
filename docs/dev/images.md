@@ -366,3 +366,7 @@
   (shared patterns count each time they are drawn) is refused with an `svg::Error`. A panic in usvg or resvg is an
   `svg::Error` too (`catch_unwind`): the decoders run in GCD blocks and JNI functions, where an unwinding panic aborts.
   Android's decode threads also catch `OutOfMemoryError`, so a load that runs out of memory fails instead of hanging.
+  For a character the text's font lacks, usvg reads the character map of every installed face, for each piece of text
+  again. `svg/fonts.rs` picks the same face and remembers for the process what the faces have: the first searches
+  (as many as go through the faces four times), then an index of every face's characters (about 100 KB). When usvg is
+  upgraded, compare it with `text/fontdb.rs` there.
