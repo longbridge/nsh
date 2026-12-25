@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use super::{
     buffer::{Buffer, Change},
-    data::{EditorEdit, EditorRange},
+    data::{EditorEdit, EditorPosition, EditorRange},
 };
 
 /// The changes made since the app last knew the text.
@@ -42,6 +42,7 @@ impl EditLog {
     /// `buffer`, last in the text first; from now on the app knows it.
     pub(crate) fn take(&mut self, buffer: &Buffer) -> Vec<EditorEdit> {
         let old = &self.known;
+        let mut positions = Positions::new(old);
         let hunks = merge(&self.changes);
         let mut edits: Vec<EditorEdit> = Vec::with_capacity(hunks.len());
         for (was, now) in hunks.into_iter().rev() {
@@ -56,16 +57,67 @@ impl EditLog {
                 Some(last) if new == *last.text => last.text.clone(),
                 _ => new.to_string().into(),
             };
-            let start = old.position(was.start);
-            let end = match was.is_empty() {
-                true => start,
-                false => old.position(was.end),
-            };
+            let end = positions.at(was.end);
+            let start = positions.at(was.start);
             edits.push(EditorEdit::new(EditorRange::new(start, end), text));
         }
         self.reset(buffer);
         edits
     }
+}
+
+/// The positions of offsets of `text` asked for last first: each is found
+/// from the one before it, so only the first in a chunk of the rope takes a
+/// lookup from the rope's root.
+struct Positions<'a> {
+    text: &'a Buffer,
+    chunk: &'a str,
+    /// Where `chunk` starts in the text.
+    start: usize,
+    /// The last offset asked for, in `chunk`, and its position.
+    last: usize,
+    position: EditorPosition,
+}
+
+impl<'a> Positions<'a> {
+    fn new(text: &'a Buffer) -> Self {
+        Positions {
+            text,
+            chunk: "",
+            start: usize::MAX,
+            last: 0,
+            position: EditorPosition::new(0, 0),
+        }
+    }
+
+    /// The position of `offset`, a char boundary not after the last one.
+    fn at(&mut self, offset: usize) -> EditorPosition {
+        if offset < self.start {
+            (self.chunk, self.start, ..) = self.text.rope().chunk_at_byte(offset);
+            self.position = self.text.position(offset);
+            self.last = offset - self.start;
+            return self.position;
+        }
+        let (before, rest) = self.chunk.split_at(offset - self.start);
+        let between = &rest[..self.last - before.len()];
+        let breaks = between.bytes().filter(|&byte| byte == b'\n').count();
+        self.position = if breaks == 0 {
+            let EditorPosition { line, column } = self.position;
+            EditorPosition::new(line, column - utf16_len(between))
+        } else if let Some(at) = before.rfind('\n') {
+            let line = self.position.line - breaks as u32;
+            EditorPosition::new(line, utf16_len(&before[at + 1..]))
+        } else {
+            // The line starts in an earlier chunk.
+            self.text.position(offset)
+        };
+        self.last = before.len();
+        self.position
+    }
+}
+
+fn utf16_len(text: &str) -> u32 {
+    text.encode_utf16().count() as u32
 }
 
 /// A replaced range, placed by the distance to the one before it, so what
@@ -305,6 +357,30 @@ mod tests {
                 assert!(pair[1].range.end < pair[0].range.start, "{pair:?}");
             }
             assert_eq!(apply(&old, &edits), buffer.text());
+        }
+    }
+
+    /// Positions found one from another are those the buffer finds, across
+    /// the chunks of its rope: short lines, one longer than a chunk, and
+    /// chars other text tools break lines at.
+    #[test]
+    fn positions_match_the_buffers() {
+        let long = "名 = 😀, ".repeat(2_000);
+        let mut text = "let 名 = \"😀\";\n\nplain ascii\n".repeat(400);
+        text += &long;
+        let others = text.clone() + &"a\u{2028}b\u{0C}é\n".repeat(400);
+        for text in [text.as_str(), &others, "one\ntwo", "\n", ""] {
+            let buffer = Buffer::new(text);
+            for step in [1, 3, 700, 5_000] {
+                let mut positions = Positions::new(&buffer);
+                for offset in (0..=text.len()).rev().step_by(step) {
+                    if text.is_char_boundary(offset) {
+                        let position = positions.at(offset);
+                        assert_eq!(position, buffer.position(offset), "at {offset}");
+                        assert_eq!(position, positions.at(offset));
+                    }
+                }
+            }
         }
     }
 

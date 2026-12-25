@@ -287,12 +287,6 @@ impl Buffer {
 
     /// The UTF-16 position (the JS API's, LSP's) of `offset`.
     pub(crate) fn position(&self, offset: usize) -> EditorPosition {
-        // As many UTF-16 units as bytes: ASCII only, every byte a column.
-        if self.rope.len_utf16_cu() == self.len() {
-            let offset = offset.min(self.len());
-            let line = self.line_of(offset);
-            return EditorPosition::new(saturate(line), saturate(offset - self.line_start(line)));
-        }
         let offset = self.clip(offset);
         let line = self.line_of(offset);
         let column = self.utf16_at(offset) - self.utf16_at(self.line_start(line));
