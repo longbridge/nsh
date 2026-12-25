@@ -60,8 +60,8 @@ final class A11y extends View.AccessibilityDelegate {
     String valueText;
     boolean hidden;
     int liveRegion;
-    /** It is on an input's field ({@link #element}), whose class and value are its own: an EditText's and its text. */
-    private boolean field;
+    /** The input's field it is on ({@link #element}), whose class and text are its own, or null. */
+    private EditText field;
     String[] actionNames = new String[0];
     String[] actionLabels = new String[0];
     /** The view's pending range selection before API 30, carried from the delegate this one replaces. */
@@ -87,7 +87,7 @@ final class A11y extends View.AccessibilityDelegate {
     /** Applies the view-level settings (the rest happens per query). */
     void apply(View view) {
         View v = element(view);
-        field = v != view;
+        field = v != view ? (EditText) v : null;
         if (view instanceof InputBox) leaveOther((InputBox) view, v);
         v.setAccessibilityDelegate(this);
         if (hidden) {
@@ -100,7 +100,7 @@ final class A11y extends View.AccessibilityDelegate {
             v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
         }
         if (Build.VERSION.SDK_INT >= 28) v.setScreenReaderFocusable(accessible == 1);
-        v.setContentDescription(field ? null : label);
+        v.setContentDescription(field != null ? null : label);
         v.setAccessibilityLiveRegion(liveRegion == 2 ? View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
                 : liveRegion == 1 ? View.ACCESSIBILITY_LIVE_REGION_POLITE : View.ACCESSIBILITY_LIVE_REGION_NONE);
         if (Build.VERSION.SDK_INT >= 28) v.setAccessibilityHeading(role == ROLE_HEADER);
@@ -140,12 +140,14 @@ final class A11y extends View.AccessibilityDelegate {
         boolean rangeChanged = range && rangeBefore && (Float.compare(min, before.min) != 0
                 || Float.compare(max, before.max) != 0 || Float.compare(now, before.now) != 0);
         boolean nodeChanged = range != rangeBefore || role != before.role || !Objects.equals(hint, before.hint)
-                || (field && !Objects.equals(label, before.label)) || !Objects.equals(testId, before.testId)
+                || (field != null && !Objects.equals(label, before.label)) || !Objects.equals(testId, before.testId)
                 || !Arrays.equals(actionNames, before.actionNames)
                 || !Arrays.equals(actionLabels, before.actionLabels);
+        String value = shownValueText();
+        // The value before a key typed in a field was the text in it too, which is another by now: nothing to say.
+        String valueBefore = field != null && value == null ? null : before.shownValueText();
         // The state descriptions differ only if one of these does (the role picks on / off).
-        boolean described = state != before.state || role != before.role
-                || !Objects.equals(shownValueText(), before.shownValueText());
+        boolean described = state != before.state || role != before.role || !Objects.equals(value, valueBefore);
         // Most updates change nothing of this: leave them without allocating.
         if (!described && !rangeChanged && !nodeChanged) return;
         if (!v.isShown()) return;
@@ -153,8 +155,8 @@ final class A11y extends View.AccessibilityDelegate {
         boolean clicked = focused && mounter.accessibilityClicked != null
                 && SystemClock.uptimeMillis() - mounter.accessibilityClickedAt <= A11yChanges.CLICK_MS
                 && within(v, mounter.accessibilityClicked);
-        int event = A11yChanges.event(before.state, state, described ? before.stateDescription() : null,
-                described ? stateDescription() : null, rangeChanged, nodeChanged, focused, clicked,
+        int event = A11yChanges.event(before.state, state, described ? before.stateDescription(valueBefore) : null,
+                described ? stateDescription(value) : null, rangeChanged, nodeChanged, focused, clicked,
                 Build.VERSION.SDK_INT);
         switch (event) {
             case A11yChanges.CLICKED:
@@ -264,7 +266,7 @@ final class A11y extends View.AccessibilityDelegate {
         if (description != null && Build.VERSION.SDK_INT >= 30) {
             info.getExtras().putCharSequence("AccessibilityNodeInfo.roleDescription", description);
         }
-        if (field) describeField((EditText) host, info);
+        if (field != null) describeField(field, info);
         else if (hint != null && Build.VERSION.SDK_INT >= 26) info.setHintText(hint);
         if (testId != null) info.setViewIdResourceName(testId);
         if ((state & 1) != 0) info.setEnabled(false);
@@ -336,8 +338,10 @@ final class A11y extends View.AccessibilityDelegate {
             return true;
         }
         if (action == AccessibilityNodeInfo.ACTION_CLICK && has("activate")) {
-            clickedBy(host);
             report("activate");
+            // A field takes the focus and the keyboard with it, as from a tap, and sends its own click event.
+            if (field != null) return super.performAccessibilityAction(host, action, args);
+            clickedBy(host);
             return true;
         }
         if (action == AccessibilityNodeInfo.ACTION_CLICK && pressListener(host, Native.PRESS)) {
@@ -376,7 +380,7 @@ final class A11y extends View.AccessibilityDelegate {
      * (a combobox's) is still its field, the text field services read, not a button around it.
      */
     private boolean pressListener(View host, int kind) {
-        return !field && !(host instanceof InputBox) && mounter.wants(id, kind);
+        return field == null && !(host instanceof InputBox) && mounter.wants(id, kind);
     }
 
     /**
@@ -390,24 +394,30 @@ final class A11y extends View.AccessibilityDelegate {
 
     /** The widget class the node and its events report: a toggle button's, or its role's. */
     private String className() {
-        if (field) return null;
+        if (field != null) return null;
         if ((state & 256) != 0) return "android.widget.ToggleButton";
         return role < CLASS_NAMES.length ? CLASS_NAMES[role] : null;
     }
 
     /** Whether the value is a numeric range the node exposes (a value's text is said instead). */
     private boolean hasRange() {
-        return !field && hasValue && valueText == null && !Float.isNaN(now) && !Float.isNaN(min) && !Float.isNaN(max);
+        return field == null && hasValue && valueText == null && !Float.isNaN(now) && !Float.isNaN(min) && !Float.isNaN(max);
     }
 
+    /** The value's text, for a field only where it is not the text in it: what a combobox has chosen beside its query. */
     private String shownValueText() {
-        return hasValue && !field ? valueText : null;
+        if (!hasValue || (field != null && valueText != null && TextUtils.equals(valueText, field.getText()))) return null;
+        return valueText;
     }
 
     /** What the node says of its state: mixed, expanded, current, the value's text, invalid, and the checked word with them. */
     private String stateDescription() {
+        return stateDescription(shownValueText());
+    }
+
+    private String stateDescription(String value) {
         // In the language the app's text shows in, as the rest the service reads.
-        return A11yChanges.stateDescription(state, shownValueText(), (state & 256) != 0 || role == ROLE_SWITCH,
+        return A11yChanges.stateDescription(state, value, (state & 256) != 0 || role == ROLE_SWITCH,
                 mounter.textLocale);
     }
 
@@ -425,7 +435,7 @@ final class A11y extends View.AccessibilityDelegate {
     void labelChanged(View view) {
         View v = element(view);
         AccessibilityManager manager = mounter.host.accessibility();
-        if (field && !hidden && v.isShown() && manager != null && manager.isEnabled()) refresh(v);
+        if (field != null && !hidden && v.isShown() && manager != null && manager.isEnabled()) refresh(v);
     }
 
     /** Has services read {@code v}'s node again, saying nothing. */

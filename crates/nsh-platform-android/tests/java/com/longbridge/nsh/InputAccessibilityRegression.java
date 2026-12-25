@@ -5,6 +5,9 @@ import android.app.Instrumentation;
 import android.content.Intent;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
@@ -40,6 +43,8 @@ public final class InputAccessibilityRegression extends Instrumentation {
                 keepsTheFieldsKind(host);
                 hides(host);
                 leavesAnEditorsInput(host);
+                exploresThePadding(host);
+                activates(host);
             });
             result.putString("stream", "InputAccessibilityRegression: PASS\n");
         } catch (Throwable error) {
@@ -104,7 +109,11 @@ public final class InputAccessibilityRegression extends Instrumentation {
         check("android.widget.EditText", field.getClassName(), "a combobox's class");
         check("App", String.valueOf(field.getText()), "a combobox's text");
         check(true, field.getActionList().contains(AccessibilityAction.ACTION_EXPAND), "a combobox expands");
-        if (Build.VERSION.SDK_INT >= 30) check("collapsed", field.getStateDescription(), "a combobox's state");
+        if (Build.VERSION.SDK_INT < 30) return;
+        check("collapsed, Apple", field.getStateDescription(), "what a combobox has chosen beside its query");
+        input.edit.setText("Apple");
+        field = input.edit.createAccessibilityNodeInfo();
+        check("collapsed", field.getStateDescription(), "a value that is the field's text");
     }
 
     private static void hides(HostActivity host) {
@@ -135,6 +144,49 @@ public final class InputAccessibilityRegression extends Instrumentation {
         AccessibilityNodeInfo field = input.edit.createAccessibilityNodeInfo();
         check(null, field.getHintText(), "an editor's hidden field has a name");
         if (Build.VERSION.SDK_INT >= 30) check(null, field.getStateDescription(), "an editor's hidden field has a state");
+    }
+
+    /** A finger on the padding finds the field, a mouse does not. */
+    private static void exploresThePadding(HostActivity host) {
+        InputBox input = input(host);
+        new A11y(host.surface.mounter(), 1000).apply(input);
+        input.setPadding(36, 36, 36, 36);
+        input.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(120, View.MeasureSpec.EXACTLY));
+        input.layout(0, 0, 400, 120);
+        check(true, input.edit.getLeft() > 5 && input.edit.getTop() > 5, "the box has a padding");
+        hover(input, MotionEvent.ACTION_HOVER_ENTER, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER);
+        check(true, input.edit.isHovered(), "a finger on the padding finds the field");
+        hover(input, MotionEvent.ACTION_HOVER_EXIT, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER);
+        check(false, input.edit.isHovered(), "the finger left the field");
+        hover(input, MotionEvent.ACTION_HOVER_ENTER, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE);
+        check(false, input.edit.isHovered(), "a mouse on the padding hovers the field");
+        hover(input, MotionEvent.ACTION_HOVER_EXIT, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE);
+    }
+
+    private static void hover(InputBox input, int action, int source, int tool) {
+        MotionEvent.PointerProperties pointer = new MotionEvent.PointerProperties();
+        pointer.toolType = tool;
+        MotionEvent.PointerCoords at = new MotionEvent.PointerCoords();
+        at.x = at.y = 5;
+        long now = SystemClock.uptimeMillis();
+        MotionEvent e = MotionEvent.obtain(now, now, action, 1, new MotionEvent.PointerProperties[] {pointer},
+                new MotionEvent.PointerCoords[] {at}, 0, 0, 1, 1, 0, 0, source, 0);
+        input.dispatchGenericMotionEvent(e);
+        e.recycle();
+    }
+
+    /** A service's click on a field with the app's own action focuses it too, as a tap does. */
+    private static void activates(HostActivity host) {
+        InputBox input = input(host);
+        A11y a = new A11y(host.surface.mounter(), 1000);
+        a.actionNames = new String[] {"activate"};
+        a.actionLabels = new String[] {null};
+        a.apply(input);
+        host.root.requestFocus();
+        check(false, input.edit.isFocused(), "the field has the focus already");
+        input.edit.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null);
+        check(true, input.edit.isFocused(), "a click focuses a field with an action");
     }
 
     private static InputBox input(HostActivity host) {
