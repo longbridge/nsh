@@ -305,12 +305,12 @@ class Checks:
             return print("skip Next while an effect opens: there is one effect")
         page = self.open("/effects", viewport={"width": 390, "height": 844})
         self.press(".effect-tile")
-        page.wait_for_timeout(1200)
+        self.stands("an effect opens on a phone", f"/effects/{self.ids[0]}")
         self.travel(-1)
-        page.wait_for_timeout(1200)
-        covered = page.evaluate("""async (id) => {
+        self.stands("  Back to the wall", "/effects")
+        # All in one step: a slow machine is through with the way by the next frame.
+        covered = page.evaluate("""(id) => {
           document.querySelector(`#main > .effects .effect-tile[data-effect="${id}"]`).click();
-          await new Promise(requestAnimationFrame);
           const moving = document.getAnimations().filter((animation) => animation.effect.target?.closest?.('#main > .effect'));
           const link = document.querySelector('#main > .effect .effect__bar a[rel=next]');
           const { x, y, width, height } = link.getBoundingClientRect();
