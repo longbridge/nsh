@@ -265,6 +265,8 @@ platform（`sdkmanager "platforms;android-36"`）。不通过 Google Play 分发
 目标 API 36 对 NSH 应用的影响：在宽度至少 600 dp 的屏幕上（平板、展开的折叠屏），Android 会忽略 `screenOrientation`，让应用以任意方向
 铺满窗口（见[屏幕方向](#屏幕方向)）。返回手势和返回键本来就以 Android 13 的返回回调交给应用，应用也已经按 API 35 的要求 edge-to-edge 绘制。
 
+目标低于 API 33 的应用以返回键的形式收到返回手势，没有预测性返回动画。
+
 ### 最低 API 级别
 
 Android 包运行在 API 26（Android 8）及以上，这是 NSH 运行时支持的级别。应用的 [Java 库](#java-代码)需要更新的 Android 时，用
@@ -363,6 +365,25 @@ Android 自己的权限（`android.permission.<NAME>`），带点的名字按原
 
 每一项可以是权限名称字符串，也可以是带 `name` 和可选 `<uses-permission>` 属性的对象：`maxSdkVersion`（`android:maxSdkVersion`，正整数 API 级别）与 `usesPermissionFlags`（`android:usesPermissionFlags`，例如 `"neverForLocation"`；NSH 校验标志位语法，打包时由 `aapt2` 对照目标 Android SDK 校验具体标志名）。`nsh.json` 里显式声明的权限优先于 crate 和 AAR 库（并可裁决它们之间的 `usesPermissionFlags` 冲突）；NSH 自身内置功能所需的权限（`INTERNET`、`ACCESS_NETWORK_STATE`，以及启用时的 `POST_NOTIFICATIONS`、`RECORD_AUDIO` 和 `CAMERA`）始终保持无条件声明。`ACCESS_WIFI_STATE` 这样的普通权限在安装应用时授予。运行时权限（例如 `ACCESS_FINE_LOCATION`）只是被声明：仍需应用自己的代码向用户
 申请。`nsh run --target android` 也会声明这些额外权限。
+
+### 硬件特性
+
+Google Play 会把一些权限视为对相应硬件的要求：声明了 `CAMERA` 的应用只提供给有相机且支持自动对焦的设备，除非 manifest 说明这两项都是可选的。`android.features` 用完整名称声明应用用到的特性（`<uses-feature>`）：
+
+```json
+{
+  "android": {
+    "permissions": ["CAMERA"],
+    "features": [
+      { "name": "android.hardware.camera", "required": false },
+      { "name": "android.hardware.camera.autofocus", "required": false },
+      "android.hardware.nfc"
+    ]
+  }
+}
+```
+
+字符串，或没有写 `required` 的对象，表示应用必需的特性：Google Play 只把应用提供给具备它的设备。写了 `"required": false` 时，没有该特性的设备也能获得应用，由应用的代码判断特性是否存在。各权限对应哪些特性见 Android 文档的[列表](https://developer.android.com/guide/topics/manifest/uses-feature-element#permissions)。应用的 crate 和 Java 库也会声明自己的特性：其中任何一个要求某个特性，它就是必需的；应用在 `nsh.json` 里写的条目则有最终决定权，必需或可选都由它定。
 
 ### Java 代码
 

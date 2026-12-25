@@ -56,6 +56,8 @@ final class A11y extends View.AccessibilityDelegate {
     String label, hint, testId;
     int role;
     int state;
+    /** The {@code disabled} prop; {@link #state}'s bit is also set by an {@code accessibilityState} alone. */
+    boolean disabled;
     boolean hasValue;
     float min = Float.NaN, max = Float.NaN, now = Float.NaN;
     String valueText;
@@ -147,7 +149,12 @@ final class A11y extends View.AccessibilityDelegate {
                 || !Arrays.equals(actionLabels, before.actionLabels);
         String value = shownValueText();
         // The value before a key typed in a field was the text in it too, which is another by now: nothing to say.
-        String valueBefore = field != null && value == null ? null : before.shownValueText();
+        String valueBefore = field != null && hasValue && value == null ? null : before.shownValueText();
+        if (stepped(before)) {
+            if (v.isShown()) v.announceForAccessibility(valueText);
+            // Said: until the field has its text too, it would be a state of the node.
+            valueBefore = value;
+        }
         // The state descriptions differ only if one of these does (the role picks on / off).
         boolean described = state != before.state || role != before.role || !Objects.equals(value, valueBefore);
         // Most updates change nothing of this: leave them without allocating.
@@ -194,7 +201,7 @@ final class A11y extends View.AccessibilityDelegate {
      * Sends a content change of {@code types}, a plain int: API 30's state description type is
      * sent on every level, as androidx sends it.
      */
-    private static void sendContentChange(View v, int types) {
+    static void sendContentChange(View v, int types) {
         AccessibilityEvent e = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
         e.setContentChangeTypes(types);
         v.sendAccessibilityEventUnchecked(e);
@@ -362,10 +369,12 @@ final class A11y extends View.AccessibilityDelegate {
             }
         }
         if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD && has("increment")) {
+            stepping();
             report("increment");
             return true;
         }
         if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD && has("decrement")) {
+            stepping();
             report("decrement");
             return true;
         }
@@ -392,6 +401,25 @@ final class A11y extends View.AccessibilityDelegate {
     private void clickedBy(View host) {
         mounter.accessibilityClicked = host;
         mounter.accessibilityClickedAt = SystemClock.uptimeMillis();
+    }
+
+    /** Notes a service's step of a field's value ({@link #stepped}). */
+    private void stepping() {
+        if (field == null) return;
+        mounter.accessibilityStepped = id;
+        mounter.accessibilitySteppedAt = SystemClock.uptimeMillis();
+    }
+
+    /**
+     * Whether a service's step changed the value of this field, whose text it is: no state of the node changes with
+     * it, and a text the app sets, unlike one typed, sends no event a service speaks, so the new value has to be said.
+     * Once a step.
+     */
+    private boolean stepped(A11y before) {
+        if (field == null || mounter.accessibilityStepped != id || !hasValue || valueText == null
+                || valueText.equals(before.valueText)) return false;
+        mounter.accessibilityStepped = 0;
+        return SystemClock.uptimeMillis() - mounter.accessibilitySteppedAt <= A11yChanges.CLICK_MS;
     }
 
     /** The widget class the node and its events report: a toggle button's, or its role's. */
@@ -448,7 +476,7 @@ final class A11y extends View.AccessibilityDelegate {
         }
     }
 
-    private boolean has(String name) {
+    boolean has(String name) {
         for (String n : actionNames) {
             if (n.equals(name)) return true;
         }

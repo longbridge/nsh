@@ -4902,6 +4902,68 @@ pub(crate) fn copies_around(surface: &Surface, window: NodeId) -> bool {
         .is_some_and(|input| copy_is_elsewhere(surface, &input))
 }
 
+/// Clears a surrounding text selection in the focused field's own window scope
+/// when its document selection (`accessibility.value.text_selection`) changes
+/// to a new non-empty range (the editor selection is now newer than any
+/// selection outside it). Unchanged non-empty selections are left alone so
+/// selecting outside an already-selected editor still copies the outside text
+/// (nsh#6663).
+pub(crate) fn props_changed(
+    surface: &Surface,
+    view: &NshView,
+    old: &nsh_core::ViewProps,
+    props: &nsh_core::ViewProps,
+) {
+    let old_value = old.accessibility.value.as_ref();
+    let new_value = props.accessibility.value.as_ref();
+    let old_selection = old_value.and_then(|value| value.text_selection);
+    let new_selection = new_value.and_then(|value| value.text_selection);
+    let old_text = old_value.and_then(|value| value.text.as_deref());
+    let new_text = new_value.and_then(|value| value.text.as_deref());
+    if new_selection == old_selection
+        || new_text != old_text
+        || !new_selection.is_some_and(|(start, end)| start != end)
+        || !focused(surface).is_some_and(|field| field == *view)
+    {
+        return;
+    }
+    let window = crate::app_window::window_of(surface, view);
+    let clear_in_scope = || {
+        if !crate::navigation::in_input_scope(surface, view)
+            || !input_of(view).is_some_and(|input| {
+                let (start, end) = input.selection();
+                start == end
+            })
+        {
+            return;
+        }
+        if crate::text::has_selection(surface) {
+            crate::text::clear_selected();
+        }
+        if crate::selectable_view::has_selection(surface) {
+            crate::selectable_view::clear();
+        }
+    };
+    if window == nsh_core::ROOT_ID {
+        struct MainRoot<'a> {
+            surface: &'a Surface,
+            outer: Option<NshView>,
+        }
+        impl Drop for MainRoot<'_> {
+            fn drop(&mut self) {
+                *self.surface.input_root.borrow_mut() = self.outer.take();
+            }
+        }
+        let _main = MainRoot {
+            surface,
+            outer: surface.input_root.replace(None),
+        };
+        clear_in_scope();
+    } else if let Some(_window) = crate::app_window::enter(surface, window) {
+        clear_in_scope();
+    }
+}
+
 /// A key for the focused field; true when handled.
 pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if !event.down {
@@ -4998,11 +5060,13 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             // `selectable_view::key`: a chat's composer keeps the focus
             // while the messages above it are selected. What the field
             // selects itself still copies first.
-            0x43 if !m.shift && copy_is_elsewhere(surface, &input) => false,
-            _ if vk == VK_INSERT.0 && !m.shift && copy_is_elsewhere(surface, &input) => false,
+            0x43 if !m.shift && !m.meta && copy_is_elsewhere(surface, &input) => false,
+            _ if vk == VK_INSERT.0 && !m.shift && !m.meta && copy_is_elsewhere(surface, &input) => {
+                false
+            }
             // Select all: plain selection without rich text's trailing
-            // paragraph mark (never forward Ctrl+Shift+A).
-            0x41 if !m.shift => {
+            // paragraph mark (never forward Ctrl+Shift+A or Ctrl+Win+A).
+            0x41 if !m.shift && !m.meta => {
                 input.select_all();
                 process(surface, &view, &input);
                 true
@@ -5010,13 +5074,13 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             // Copy and cut go through our own Win32 clipboard helpers rather
             // than RichEdit's OLE WM_COPY/WM_CUT path, which can raise an
             // uncaught C++ exception inside msftedit.dll on windowless hosts.
-            // Also guard `!m.shift` so Ctrl+Shift+C/X never hit RichEdit's
-            // formatting shortcuts.
-            0x43 if !m.shift => {
+            // Also guard `!m.shift && !m.meta` so Ctrl+Shift+C and Ctrl+Win+C
+            // never trigger copy or RichEdit's formatting shortcuts.
+            0x43 if !m.shift && !m.meta => {
                 copy(surface, &view, &input);
                 true
             }
-            _ if vk == VK_INSERT.0 && !m.shift => {
+            _ if vk == VK_INSERT.0 && !m.shift && !m.meta => {
                 copy(surface, &view, &input);
                 true
             }
@@ -11326,7 +11390,10 @@ mod tests {
         };
 
         for multiline in [false, true] {
-            let surface = Surface::new(Default::default());
+            // A real window: without one, RichEdit drops the undo step of East Asian
+            // text inserted in a later clock tick than a preceding Backspace.
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface().clone();
             surface.record_events();
             let view = NshView::new(14, nsh_core::ViewKind::Input);
             create(&surface, &view);
@@ -11463,5 +11530,68 @@ mod tests {
 
             destroyed(&surface);
         }
+    }
+
+    #[test]
+    fn copy_and_select_all_require_exact_modifiers_through_full_key_dispatch() {
+        let with_mods = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            time: None,
+            translated: false,
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_meta = Modifiers {
+            ctrl: true,
+            meta: true,
+            ..Default::default()
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+
+        let surface = Surface::new(Default::default());
+        let field = NshView::new(14, nsh_core::ViewKind::Input);
+        create(&surface, &field);
+        field.insert_before(&surface.root, None);
+        let input = input_of(&field).expect("input");
+        set_focus(&surface, Some(&field));
+        value(&field, "hello", 0);
+        input.send(EM_SETSEL, 1, 3);
+        assert_eq!(input.selection(), (1, 3));
+
+        // Focused input with its own selection: extra Shift/Meta/Alt modifiers must pass through.
+        for (vk, mods) in [
+            (0x41, ctrl_shift),
+            (0x41, ctrl_meta),
+            (0x43, ctrl_shift),
+            (0x43, ctrl_meta),
+            (0x43, ctrl_alt),
+            (VK_INSERT.0, ctrl_shift),
+            (VK_INSERT.0, ctrl_meta),
+        ] {
+            assert!(!crate::input::key(&surface, with_mods(vk, mods)));
+            assert_eq!(input.selection(), (1, 3));
+        }
+        // Exact Ctrl+A selects all in the focused field through full dispatch.
+        assert!(crate::input::key(&surface, with_mods(0x41, ctrl)));
+        assert_eq!(input.selection(), (0, 5));
+
+        destroyed(&surface);
     }
 }
