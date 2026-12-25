@@ -325,6 +325,13 @@ fn task_lists() {
 }
 
 #[test]
+fn hidden_code_annotations_are_omitted() {
+    let html = "<pre><span hidden>01</span>a<br hidden><span style='display:none'>x</span>\
+                <br><code>b<span aria-hidden='true'>!</span></code></pre>";
+    assert_eq!(Parser::new().html(html).plain_text(), "a\nb");
+}
+
+#[test]
 fn pre_keeps_text() {
     assert_eq!(
         doc(

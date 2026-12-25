@@ -1179,6 +1179,7 @@ fn text_content(node: &Handle) -> String {
         for child in node.children.borrow().iter() {
             match &child.data {
                 NodeData::Text { contents } => out.push_str(&contents.borrow()),
+                NodeData::Element { .. } if is_hidden(child) => {}
                 NodeData::Element { name, .. } if &*name.local == "br" => out.push('\n'),
                 NodeData::Element { name, .. } if DROPPED.contains(&&*name.local) => {}
                 NodeData::Element { .. } => walk(child, out, depth + 1),
