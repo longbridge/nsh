@@ -767,3 +767,319 @@ test('a mouse drag beside a short second line does not flicker and cleans up on 
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+// Holding a drag beside a short line near a scroll container's edge must keep
+// extending the selection as the container autoscrolls or scrolls under the
+// stationary pointer, keep the original anchor intact once line 1 scrolls out
+// of view, and drop `.nsh-mending` cleanly when a wider run scrolls under the
+// pointer. Also verifies that binary-search `textCaretAt` matches a full scan
+// across long mixed-height and non-monotonic (multi-column) run layouts.
+test('a drag held beside a short line keeps extending selection while scrolling and exits mending over runs', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-selection-scroll-'));
+  const profile = join(dir, 'profile');
+  const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+  const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, textCaretAt };').toString('base64');
+  const pageUrl = pathToFileURL(join(dir, 'index.html')).href;
+  await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8">
+  <style>
+    body { margin:0; font:16px/26px sans-serif; }
+    #app { position:relative; width:820px; height:500px; }
+  </style>
+  <div id="app"></div>
+  <script type="module">
+    import { Player, textCaretAt } from '${module}';
+    const p = new Player(document.querySelector('#app'), { history: false });
+    p.size = [820, 500];
+    p.wasm = new Proxy({}, { get: () => () => -1 });
+    p.call = (f) => f(p.wasm);
+    p.event = () => {};
+    window.selLens = [];
+    document.addEventListener('selectionchange', () => {
+      window.selLens.push((p.selectedText() ?? '').length);
+    });
+    p.installInput();
+    Object.assign(p.root, { _id: 1, _kind: 'root', _events: new Set(), _animation: {} });
+    p.views.set(1, p.root);
+    p.apply([
+      ['c', 2, 'scroll'], ['c', 4, 'view'],
+      ['i', 1, 2, null], ['i', 2, 4, null],
+      ['f', 2, 20, 20, 700, 400],
+      ['f', 4, 0, 0, 680, 2600],
+      ['vp', 2, { pointerEvents: 'auto', hitSlop: [0, 0, 0, 0], role: 'none', selectableView: true }],
+    ]);
+    const scroller = p.view(2);
+    scroller.style.overflowY = 'auto';
+    const textEl = p.view(4);
+    textEl.classList.add('nsh-selectable');
+    let start = 0;
+    const runs = [];
+    for (let i = 0; i < 100; i++) {
+      const run = document.createElement('span');
+      run.className = 'nsh-run';
+      run.style.cssText = 'left:0;top:' + (i * 26) + 'px;line-height:26px;font-size:16px';
+      // Line 0 is medium, line 30 is wide enough to sit directly under the
+      // stationary pointer x when scrolled into view, others are short tails.
+      const s = i === 30
+        ? ('Line 30 ' + 'wide content segment '.repeat(3))
+        : ('Line ' + String(i).padStart(2, '0') + ' short tail');
+      run.textContent = s;
+      run._start = start;
+      run._run = i;
+      run._after = '\\n';
+      start += s.length + 1;
+      textEl.append(run, '\\n');
+      runs.push(run);
+    }
+    window.player = p;
+    window.scroller = scroller;
+    window.textEl = textEl;
+    window.runs = runs;
+    window.textCaretAt = textCaretAt;
+    window.ready = true;
+  </script>`);
+
+  const proc = spawn(chromium, [
+    '--headless', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
+    '--no-first-run', '--no-default-browser-check', '--window-size=900,600',
+    '--remote-debugging-port=0', '--user-data-dir=' + profile, pageUrl,
+  ], { stdio: 'ignore' });
+  const exit = new Promise((resolve) => proc.once('exit', resolve));
+  let ws;
+  try {
+    const portFile = join(profile, 'DevToolsActivePort');
+    for (let i = 0; i < 200 && !existsSync(portFile); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(existsSync(portFile), 'DevToolsActivePort was not created');
+    const port = readFileSync(portFile, 'utf8').split('\n')[0];
+    let target;
+    for (let i = 0; i < 100 && !target; i++) {
+      const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+      target = targets.find((t) => t.type === 'page' && t.url === pageUrl);
+      if (!target) await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(target, 'test page target not found');
+    ws = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+    let next = 0;
+    const waiting = new Map();
+    ws.onmessage = (m) => {
+      const d = JSON.parse(m.data);
+      if (d.id && waiting.has(d.id)) {
+        const { resolve, reject } = waiting.get(d.id);
+        waiting.delete(d.id);
+        if (d.error) reject(Error(d.error.message));
+        else resolve(d.result);
+      }
+    };
+    const send = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = ++next;
+      waiting.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    const evaluate = async (expression) => {
+      const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+      if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? 'evaluate failed');
+      return r.result.value;
+    };
+
+    await send('Runtime.enable');
+    await send('Page.enable');
+    await send('Page.bringToFront');
+    for (let i = 0; i < 100 && !(await evaluate('window.ready === true')); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    const boxes = await evaluate(`(() => {
+      const box = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom }; };
+      return { sb: box(scroller), r0: box(runs[0]), r14: box(runs[14]) };
+    })()`);
+
+    const startX = Math.round(boxes.r0.left + 4);
+    const startY = Math.round((boxes.r0.top + boxes.r0.bottom) / 2);
+    const blankX = Math.round(boxes.r14.right + 120);
+    const nearBottomY = Math.round(boxes.sb.bottom - 12);
+
+    // 1. Drag from line 0 to blank space beside a short line near the bottom
+    // edge of the 400px scroll container and hold pointer still.
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: startX, y: startY, button: 'left', buttons: 1, clickCount: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: blankX, y: nearBottomY, button: 'left', buttons: 1 });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const snap = () => evaluate(`(() => {
+      const t = player.selectedText() ?? '';
+      const lines = t ? t.split('\\n') : [];
+      return {
+        scrollTop: scroller.scrollTop,
+        len: t.length,
+        mending: textEl.classList.contains('nsh-mending'),
+        firstLine: lines[0] ?? '',
+        lastLine: lines.at(-1) ?? '',
+        lens: selLens.slice(),
+      };
+    })()`);
+
+    const initial = await snap();
+    assert.equal(initial.mending, true, 'pointer over blank should enter mending');
+    assert.ok(initial.len > 0 && initial.firstLine === 'Line 00 short tail', 'initial selection should start on line 0: ' + JSON.stringify(initial));
+
+    const scrollTo = (top) => evaluate(`new Promise((resolve) => {
+      if (Math.abs(scroller.scrollTop - ${top}) < 1) { resolve(); return; }
+      scroller.addEventListener('scroll', () => setTimeout(resolve, 0), { once: true });
+      scroller.scrollTop = ${top};
+    })`);
+
+    // Wait for browser autoscroll to advance past at least 2 lines while the
+    // pointer stays completely stationary (no mousemove events).
+    await evaluate(`new Promise((resolve) => {
+      const startTop = scroller.scrollTop;
+      const timer = setTimeout(resolve, 600);
+      const onScroll = () => {
+        if (scroller.scrollTop >= startTop + 52) {
+          clearTimeout(timer);
+          scroller.removeEventListener('scroll', onScroll);
+          setTimeout(resolve, 0);
+        }
+      };
+      scroller.addEventListener('scroll', onScroll);
+    })`);
+    const afterAuto = await snap();
+    assert.ok(afterAuto.scrollTop > initial.scrollTop + 26, 'expected browser autoscroll to move scrollTop: ' + JSON.stringify({ initial, afterAuto }));
+    assert.ok(afterAuto.len > initial.len, 'selection froze during browser autoscroll: ' + JSON.stringify({ initial, afterAuto }));
+    assert.equal(afterAuto.firstLine, 'Line 00 short tail', 'anchor drifted during autoscroll: ' + JSON.stringify(afterAuto));
+
+    // Continue scrolling programmatically (simulating wheel/held-pointer scroll)
+    // and verify monotonic growth with no snap-back flicker.
+    await evaluate('selLens.length = 0');
+    const stepLens = [];
+    for (const top of [200, 300, 360]) {
+      await scrollTo(top);
+      const cur = await snap();
+      stepLens.push(cur.len);
+      assert.equal(cur.firstLine, 'Line 00 short tail', 'anchor drifted after scrolling line 0 out of view: ' + JSON.stringify(cur));
+      assert.equal(cur.mending, true, 'mending should stay active over short lines');
+    }
+    assert.ok(stepLens[0] > initial.len && stepLens[1] > stepLens[0] && stepLens[2] > stepLens[1],
+      'selection did not keep growing while scrolling: ' + JSON.stringify({ initial: initial.len, stepLens }));
+    const scrollLog = await evaluate('selLens.slice()');
+    for (let i = 1; i < scrollLog.length; i++) {
+      assert.ok(scrollLog[i] >= scrollLog[i - 1], 'selection flickered backward while scrolling: ' + JSON.stringify(scrollLog));
+    }
+
+    // 2. Scroll the wide run (line 30, top = 30 * 26 = 780) directly under the
+    // stationary pointer (pointer offset from scroller top = nearBottomY - sb.top = 388):
+    // scrollTop = 780 + 13 - 388 = 405 places line 30's midline at nearBottomY.
+    const wideScrollTop = Math.round(30 * 26 + 13 - (nearBottomY - boxes.sb.top));
+    await scrollTo(wideScrollTop);
+    const overWide = await snap();
+    assert.equal(overWide.mending, false, 'mending should turn off when a run scrolls under the stationary pointer: ' + JSON.stringify(overWide));
+    assert.ok(overWide.lastLine.startsWith('Line 30 '), 'selection should advance onto line 30 run: ' + JSON.stringify(overWide));
+    assert.equal(overWide.firstLine, 'Line 00 short tail');
+
+    // Scrolling further past line 30 back onto short lines re-engages mending
+    // and keeps extending smoothly.
+    await scrollTo(wideScrollTop + 130);
+    const pastWide = await snap();
+    assert.equal(pastWide.mending, true, 'mending should re-engage over short lines past line 30');
+    assert.ok(pastWide.len > overWide.len, 'selection should continue growing past line 30: ' + JSON.stringify({ overWide, pastWide }));
+    assert.equal(pastWide.firstLine, 'Line 00 short tail');
+
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: blankX, y: nearBottomY, button: 'left', buttons: 0, clickCount: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(
+      await evaluate('({ drag: player.textDrag, mending: player._mendingText, scroll: player._textDragScroll })'),
+      { drag: null, mending: null, scroll: null },
+    );
+
+    // 3. Drag starting in blank space beside line 0, then scrolled far down:
+    // the cached anchor must remain at the end of line 0, never drifting to
+    // whatever line later occupies the initial viewport coordinates.
+    await evaluate('scroller.scrollTop = 0; getSelection().removeAllRanges();');
+    await new Promise((r) => setTimeout(r, 20));
+    const blankStartX = Math.round(boxes.r0.right + 100);
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: blankStartX, y: startY, button: 'left', buttons: 1, clickCount: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: blankX, y: nearBottomY, button: 'left', buttons: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    await scrollTo(500);
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: blankX, y: nearBottomY, button: 'left', buttons: 0, clickCount: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    const blankStartSel = await evaluate('player.selectedText() ?? ""');
+    assert.ok(blankStartSel.startsWith('Line 01 short tail'), 'blank-start anchor drifted after scrolling: ' + JSON.stringify(blankStartSel.slice(0, 80)));
+
+    // 4. Verify binary-search `textCaretAt` matches a brute-force linear scan
+    // on a >64-run text with mixed heights, touching edges, gaps, and a
+    // non-monotonic two-column layout fallback.
+    const eq = await evaluate(`(() => {
+      const bruteCaret = (el, x, y) => {
+        const rs = [...el.querySelectorAll(':scope > .nsh-run')].filter((r) => r.textContent);
+        const boxes = rs.map((r) => [r, r.getBoundingClientRect()]);
+        const away = (b) => (y < b.top ? b.top - y : y > b.bottom ? y - b.bottom : 0);
+        const better = (b, best) => {
+          const db = away(b[1]), d = away(best[1]);
+          if (db !== d) return db < d;
+          return d === 0 && y >= best[1].bottom && y < b[1].bottom;
+        };
+        const [, near] = boxes.reduce((best, b) => (better(b, best) ? b : best));
+        const logical = boxes.filter(([, b]) => b.top < near.bottom && near.top < b.bottom);
+        const line = [...logical].sort((a, b) => a[1].left - b[1].left);
+        if (x <= line[0][1].left) return [logical[0][0].firstChild, 0];
+        if (x >= line[line.length - 1][1].right) {
+          const last = logical[logical.length - 1][0].firstChild;
+          return [last, last.data.length];
+        }
+        return null;
+      };
+      // 4a. Monotonic 100-line scrollable text: test above top, touching edges,
+      // mid-lines, and below bottom.
+      scroller.scrollTop = 0;
+      const r0 = runs[0].getBoundingClientRect();
+      const r50 = runs[50].getBoundingClientRect();
+      const r99 = runs[99].getBoundingClientRect();
+      const probes = [
+        [r0.right + 100, r0.top - 50],
+        [r0.left - 10, r0.top + 10],
+        [r0.right + 100, r0.bottom],
+        [r50.right + 100, r50.top],
+        [r50.right + 100, r50.top + 13],
+        [r50.right + 100, r50.bottom],
+        [r99.right + 100, r99.bottom + 50],
+      ];
+      for (const [px, py] of probes) {
+        const got = textCaretAt(textEl, px, py);
+        const want = bruteCaret(textEl, px, py);
+        if (!got || !want || got[0] !== want[0] || got[1] !== want[1]) {
+          return 'mismatch on monotonic probe ' + px + ',' + py;
+        }
+      }
+      // 4b. Non-monotonic 80-run two-column layout (>64 children): must fall
+      // back to full scan and match brute-force result.
+      const cols = document.createElement('div');
+      cols.className = 'nsh-selectable';
+      cols.style.cssText = 'position:absolute;left:0;top:0;width:600px;height:1200px;';
+      for (let i = 0; i < 80; i++) {
+        const r = document.createElement('span');
+        r.className = 'nsh-run';
+        const col = i < 40 ? 0 : 1;
+        const row = i % 40;
+        r.style.cssText = 'left:' + (col * 250) + 'px;top:' + (row * 26) + 'px;line-height:26px;';
+        r.textContent = 'C' + col + 'R' + row;
+        cols.append(r);
+      }
+      document.body.append(cols);
+      const cbox = cols.children[15].getBoundingClientRect();
+      const gotCol = textCaretAt(cols, 580, (cbox.top + cbox.bottom) / 2);
+      const wantCol = bruteCaret(cols, 580, (cbox.top + cbox.bottom) / 2);
+      cols.remove();
+      if (!gotCol || !wantCol || gotCol[0] !== wantCol[0] || gotCol[1] !== wantCol[1]) {
+        return 'mismatch on non-monotonic two-column layout';
+      }
+      return 'ok';
+    })()`);
+    assert.equal(eq, 'ok');
+  } finally {
+    ws?.close();
+    proc.kill('SIGKILL');
+    await exit;
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

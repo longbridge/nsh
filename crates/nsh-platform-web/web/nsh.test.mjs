@@ -13137,14 +13137,21 @@ test("textDrag and its temporary mending class clear on pointerup, pointercancel
   const savedDocument = globalThis.document;
   const savedGetSelection = globalThis.getSelection;
   const winListeners = new Map();
-  const addWin = (type, fn) => {
+  const addWin = (type, fn, opts) => {
     const list = winListeners.get(type) ?? [];
-    list.push(fn);
+    list.push([fn, Boolean(typeof opts === "boolean" ? opts : opts?.capture)]);
     winListeners.set(type, list);
   };
-  const emitWin = (type, event = {}) => {
-    for (const fn of winListeners.get(type) ?? []) fn(event);
+  const removeWin = (type, fn, opts) => {
+    const capture = Boolean(typeof opts === "boolean" ? opts : opts?.capture);
+    const list = winListeners.get(type);
+    if (!list) return;
+    winListeners.set(type, list.filter(([f, c]) => !(f === fn && c === capture)));
   };
+  const emitWin = (type, event = {}) => {
+    for (const [fn] of [...(winListeners.get(type) ?? [])]) fn(event);
+  };
+  const scrollListeners = () => (winListeners.get("scroll") ?? []).filter(([, c]) => c).length;
   const makeNode = (classes = [], parent = null) => {
     const set = new Set(classes);
     const listeners = [];
@@ -13179,13 +13186,30 @@ test("textDrag and its temporary mending class clear on pointerup, pointercancel
   textEl.querySelector = (sel) => (sel === ":scope > .nsh-run" ? runEl : null);
 
   let hitEl = textEl;
-  globalThis.window = { addEventListener: addWin, removeEventListener: () => {} };
+  let efpCalls = 0;
+  let caretHit = null;
+  let lastSelection = null;
+  globalThis.window = { addEventListener: addWin, removeEventListener: removeWin };
   globalThis.document = {
     addEventListener: () => {},
     createElement: (tag) => fakeElement(tag),
-    elementFromPoint: () => hitEl,
+    elementFromPoint: () => { efpCalls++; return hitEl; },
+    caretPositionFromPoint: () => caretHit,
   };
-  globalThis.getSelection = () => ({ rangeCount: 1 });
+  const sel = {
+    rangeCount: 1,
+    anchorNode: runEl,
+    anchorOffset: 0,
+    focusNode: runEl,
+    focusOffset: 0,
+    setBaseAndExtent(a, ao, f, fo) {
+      this.anchorNode = a; this.anchorOffset = ao;
+      this.focusNode = f; this.focusOffset = fo;
+      lastSelection = [a, ao, f, fo];
+    },
+  };
+  globalThis.getSelection = () => sel;
+  runEl.contains = (n) => n === runEl;
   try {
     const { player } = fakePlayer();
     player.root = root;
@@ -13209,7 +13233,8 @@ test("textDrag and its temporary mending class clear on pointerup, pointercancel
         type: "pointerdown", pointerType: "mouse", button: 0, buttons: 1,
         clientX: 10, clientY: 10, target: runEl,
       });
-      assert.deepEqual(player.textDrag, { from: [10, 10], to: [10, 10] });
+      assert.deepEqual(player.textDrag, { from: [10, 10], to: [10, 10], anchor: null });
+      assert.equal(scrollListeners(), 1, "active drag attaches capture scroll listener");
     };
 
     // Pressing on an input field does not start a text drag.
@@ -13218,19 +13243,33 @@ test("textDrag and its temporary mending class clear on pointerup, pointercancel
       clientX: 5, clientY: 5, target: fieldEl,
     });
     assert.equal(player.textDrag, null);
+    assert.equal(scrollListeners(), 0);
 
-    // Moving over blank text background sets .nsh-mending and mends once;
+    // Moving over blank text background sets .nsh-mending and mends once,
+    // reusing e.target without calling elementFromPoint when e.target is a DOM node;
     // moving back onto a run removes .nsh-mending.
     startDrag();
+    efpCalls = 0;
     hitEl = textEl;
-    emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 300, clientY: 40 });
+    emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 300, clientY: 40, target: textEl });
+    assert.equal(efpCalls, 0, "mousemove with DOM target skips elementFromPoint");
     assert.equal(textEl.classList.contains("nsh-mending"), true);
     assert.equal(player._mendingText, textEl);
     assert.equal(mends, 1);
+
+    // A scroll while pointer stays over blank space mends again; a scroll that
+    // brings a run under the stationary pointer clears .nsh-mending.
+    hitEl = textEl;
+    emitWin("scroll", {});
+    assert.equal(mends, 2);
+    assert.equal(textEl.classList.contains("nsh-mending"), true);
     hitEl = runEl;
-    emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 100, clientY: 40 });
+    caretHit = { offsetNode: runEl, offset: 4 };
+    runEl.getBoundingClientRect = () => ({ left: 0, top: 20, right: 200, bottom: 46 });
+    emitWin("scroll", {});
     assert.equal(textEl.classList.contains("nsh-mending"), false);
     assert.equal(player._mendingText, null);
+    assert.deepEqual(lastSelection, [runEl, 0, runEl, 4], "exiting mending over a run advances focus to it");
 
     // Non-mouse pointercancel does not cancel an active mouse textDrag.
     hitEl = textEl;
@@ -13239,16 +13278,18 @@ test("textDrag and its temporary mending class clear on pointerup, pointercancel
     emitWin("pointercancel", { type: "pointercancel", pointerType: "touch" });
     assert.notEqual(player.textDrag, null);
     assert.equal(textEl.classList.contains("nsh-mending"), true);
+    assert.equal(scrollListeners(), 1);
 
-    // Mouse pointercancel clears textDrag and .nsh-mending without mending.
+    // Mouse pointercancel clears textDrag, .nsh-mending and the scroll listener without mending.
     const beforeCancelMends = mends;
     emitWin("pointercancel", { type: "pointercancel", pointerType: "mouse" });
     assert.equal(player.textDrag, null);
     assert.equal(player._mendingText, null);
     assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(scrollListeners(), 0);
     assert.equal(mends, beforeCancelMends);
 
-    // Window blur clears textDrag and .nsh-mending.
+    // Window blur clears textDrag, .nsh-mending and the scroll listener.
     startDrag();
     hitEl = textEl;
     emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 330, clientY: 40 });
@@ -13257,6 +13298,7 @@ test("textDrag and its temporary mending class clear on pointerup, pointercancel
     assert.equal(player.textDrag, null);
     assert.equal(player._mendingText, null);
     assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(scrollListeners(), 0);
 
     // A move with the primary button no longer held (missed pointerup) clears textDrag.
     startDrag();
@@ -13266,8 +13308,9 @@ test("textDrag and its temporary mending class clear on pointerup, pointercancel
     emitWin("pointermove", { type: "pointermove", pointerType: "mouse", buttons: 0, clientX: 350, clientY: 40 });
     assert.equal(player.textDrag, null);
     assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(scrollListeners(), 0);
 
-    // Reset clears any in-flight textDrag and .nsh-mending.
+    // Reset clears any in-flight textDrag, .nsh-mending and the scroll listener.
     startDrag();
     hitEl = textEl;
     emitWin("mousemove", { type: "mousemove", buttons: 1, clientX: 360, clientY: 40 });
@@ -13276,6 +13319,7 @@ test("textDrag and its temporary mending class clear on pointerup, pointercancel
     assert.equal(player.textDrag, null);
     assert.equal(player._mendingText, null);
     assert.equal(textEl.classList.contains("nsh-mending"), false);
+    assert.equal(scrollListeners(), 0);
   } finally {
     if (savedWindow === undefined) delete globalThis.window;
     else globalThis.window = savedWindow;
@@ -13283,5 +13327,62 @@ test("textDrag and its temporary mending class clear on pointerup, pointercancel
     else globalThis.document = savedDocument;
     if (savedGetSelection === undefined) delete globalThis.getSelection;
     else globalThis.getSelection = savedGetSelection;
+  }
+});
+
+test("dragAnchor caches the initial caret, honors Shift-click, and invalidates on detached or shortened DOM", () => {
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+  let efpCalls = 0;
+  globalThis.document = { elementFromPoint: () => { efpCalls++; return null; } };
+  try {
+    const { player } = fakePlayer();
+    const textNode = { nodeType: 3, data: "hello world", isConnected: true };
+    const root = { contains: (n) => n === textNode };
+    player.root = root;
+
+    // A cached live text node is returned without re-querying elementFromPoint.
+    const drag = { from: [10, 10], to: [20, 20], anchor: [textNode, 5] };
+    assert.deepEqual(player.dragAnchor(drag), [textNode, 5]);
+    assert.equal(efpCalls, 0);
+
+    // Shortening the text node past the cached offset invalidates the cache.
+    textNode.data = "hi";
+    assert.equal(player.dragAnchor(drag), null);
+    assert.equal(drag.anchor, null);
+
+    // Detaching the node (e.g. replaceRuns during a drag) invalidates the cache.
+    textNode.data = "hello world";
+    textNode.isConnected = false;
+    const drag2 = { from: [10, 10], to: [20, 20], anchor: [textNode, 5] };
+    assert.equal(player.dragAnchor(drag2), null);
+    assert.equal(drag2.anchor, null);
+
+    // A node removed from this player's root also invalidates the cache.
+    textNode.isConnected = true;
+    player.root = { contains: () => false };
+    const drag3 = { from: [10, 10], to: [20, 20], anchor: [textNode, 5] };
+    assert.equal(player.dragAnchor(drag3), null);
+    assert.equal(drag3.anchor, null);
+
+    // Shift+pointerdown in blank space leaves anchor null so existing selection anchor stays intact.
+    const blankEl = {
+      closest: (s) => (s.includes(".nsh-selectable") ? blankEl : null),
+      querySelector: (s) => (s === ":scope > .nsh-run" ? {} : null),
+    };
+    player.root = { contains: (n) => n === blankEl };
+    player.editable = () => true;
+    player.textDragPointer({
+      type: "pointerdown", pointerType: "mouse", button: 0, buttons: 1, shiftKey: true,
+      clientX: 300, clientY: 20, target: blankEl,
+    });
+    assert.equal(player.textDrag.anchor, null);
+    player.clearTextDrag();
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
   }
 });
