@@ -27,9 +27,9 @@ use nsh_core::{
     platform::{Network, NetworkKind},
 };
 use nsh_engine::{
-    App, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine, EngineConfig, EngineControl,
-    Environment, HourCycle, Idiom, Languages, Lifecycle, Locale, LocaleSettings, MountSink, Policy,
-    Root, TimeZone,
+    App, AppError, AppErrorKind, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine,
+    EngineConfig, EngineControl, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
+    LocaleSettings, MountSink, Policy, Root, TimeZone,
 };
 
 use crate::{
@@ -359,7 +359,20 @@ impl Host {
                 *self.answers.lock().expect("answers") = Some(engine.control());
                 *self.engine.lock().expect("engine") = Some(engine);
             }
-            Err(err) => log::error!("failed to start the engine: {err}"),
+            Err(err) => {
+                let message = format!("failed to start the engine: {err}");
+                log::error!("{message}");
+                with_env(|env| {
+                    let message = env.new_string(&message)?;
+                    env.call_method(
+                        self.view.as_obj(),
+                        "engineFailed",
+                        "(Ljava/lang/String;)V",
+                        &[JValue::Object(&message)],
+                    )
+                    .map(drop)
+                });
+            }
         }
     }
 
@@ -392,16 +405,24 @@ impl Host {
         });
     }
 
-    pub(crate) fn report_error(&self, message: &str) {
+    fn report(&self, error: &AppError) {
         with_env(|env| {
-            let message = env.new_string(message)?;
+            let message = env.new_string(&error.message)?;
+            let stack = match &error.stack {
+                Some(stack) => JObject::from(env.new_string(stack)?),
+                None => JObject::null(),
+            };
             // SAFETY: matches the signature checked in `java::init`.
             unsafe {
                 env.call_method_unchecked(
                     self.view.as_obj(),
                     java().view_report_error,
                     ReturnType::Primitive(Primitive::Void),
-                    &[JValue::Object(&message).as_jni()],
+                    &[
+                        JValue::Int(app_error_kind(error)).as_jni(),
+                        JValue::Object(&message).as_jni(),
+                        JValue::Object(&stack).as_jni(),
+                    ],
                 )
             }
             .map(|_| ())
@@ -468,6 +489,22 @@ struct InlineSources {
     pixels: rustc_hash::FxHashSet<Arc<str>>,
 }
 
+/// The images `item` shows.
+fn image_sources(item: &MountItem) -> impl Iterator<Item = &nsh_core::ImageSource> {
+    use nsh_core::{Command, notifications::NotificationCommand};
+    let (first, second) = match item {
+        MountItem::Image {
+            source, options, ..
+        } => (source.as_ref(), options.placeholder.as_ref()),
+        MountItem::Command {
+            command: Command::Notification(NotificationCommand::Show { notification, .. }),
+            ..
+        } => (notification.icon.as_ref(), None),
+        _ => (None, None),
+    };
+    first.into_iter().chain(second)
+}
+
 /// Makes the bytes of the in-memory images `batch` shows (`data:` URIs,
 /// blobs, pixel buffers) reachable by their URI for `Images.java`, and
 /// forgets those no view's source holds any more: returns the pixel buffers
@@ -475,13 +512,7 @@ struct InlineSources {
 fn register_inline_images(host: &Host, batch: &MountBatch) -> Vec<Arc<str>> {
     let mut inline = None;
     for item in &batch.items {
-        let MountItem::Image {
-            source, options, ..
-        } = item
-        else {
-            continue;
-        };
-        for source in source.iter().chain(&options.placeholder) {
+        for source in image_sources(item) {
             let Some(data) = &source.data else { continue };
             let inline =
                 inline.get_or_insert_with(|| host.inline_images.lock().expect("inline images"));
@@ -633,16 +664,38 @@ impl MountSink for Sink {
         }
     }
 
-    fn report_error(&self, message: &str) {
+    fn report(&self, error: &AppError) {
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.0.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
-            model.error(message);
+            model.error(error.to_string());
         }
         #[cfg(feature = "dev")]
         if let Some(dev) = self.0.dev.lock().ok().as_ref().and_then(|d| d.as_ref()) {
-            dev.show_error(&self.0, "Uncaught error", message);
+            dev.show_error(&self.0, "Uncaught error", &error.to_string());
         }
-        self.0.report_error(message);
+        self.0.report(error);
+    }
+}
+
+/// `NshAppError.java`'s `LOAD`, `UNCAUGHT`, `STOPPED`, `HOT_UPDATE` and
+/// `ASSET`.
+const APP_ERROR_LOAD: jint = 0;
+const APP_ERROR_UNCAUGHT: jint = 1;
+const APP_ERROR_STOPPED: jint = 2;
+const APP_ERROR_HOT_UPDATE: jint = 3;
+const APP_ERROR_ASSET: jint = 4;
+
+/// The `APP_ERROR_*` of `error`. A kind the engine has and Java does not is
+/// the one that says the same of whether the app goes on.
+fn app_error_kind(error: &AppError) -> jint {
+    match error.kind {
+        AppErrorKind::Load => APP_ERROR_LOAD,
+        AppErrorKind::Uncaught => APP_ERROR_UNCAUGHT,
+        AppErrorKind::Stopped => APP_ERROR_STOPPED,
+        AppErrorKind::HotUpdate => APP_ERROR_HOT_UPDATE,
+        AppErrorKind::Asset => APP_ERROR_ASSET,
+        _ if error.is_fatal() => APP_ERROR_STOPPED,
+        _ => APP_ERROR_UNCAUGHT,
     }
 }
 
@@ -697,7 +750,7 @@ fn init_tls_verifier(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
             Ok(context) => context,
             Err(err) => {
                 let _ = env.exception_clear();
-                log::error!("nsh: no Context for the TLS verifier: {err}");
+                crate::logger::early_error!("nsh: no Context for the TLS verifier: {err}");
                 return;
             }
         };
@@ -717,9 +770,11 @@ fn init_tls_verifier(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
             jni_verifier::Outcome::Ok(()) => {}
             jni_verifier::Outcome::Err(err) => {
                 let _ = env.exception_clear();
-                log::error!("nsh: TLS verifier setup failed: {err}");
+                crate::logger::early_error!("nsh: TLS verifier setup failed: {err}");
             }
-            jni_verifier::Outcome::Panic(_) => log::error!("nsh: TLS verifier setup panicked"),
+            jni_verifier::Outcome::Panic(_) => {
+                crate::logger::early_error!("nsh: TLS verifier setup panicked")
+            }
         }
     });
 }
@@ -744,6 +799,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_create(
     crate::context::init(&mut env, &view);
     #[cfg(feature = "websocket")]
     init_tls_verifier(&mut env, &view);
+    crate::init_logger();
     let Ok(view) = env.new_global_ref(view) else {
         return 0;
     };
@@ -4099,6 +4155,27 @@ fn with_app_json(bundle: Bundle, json: &str) -> Bundle {
         );
     }
     bundle.with_links(links)
+}
+
+#[cfg(test)]
+mod app_error_tests {
+    use super::*;
+
+    /// Every kind crosses as the value `NshAppError.java` gives it.
+    #[test]
+    fn app_error_kinds_cross_as_java_reads_them() {
+        let java = include_str!("../java/com/longbridge/nsh/NshAppError.java");
+        let value = |kind| app_error_kind(&AppError::new(kind, "x"));
+        let line = format!(
+            "static final int LOAD = {}, UNCAUGHT = {}, STOPPED = {}, HOT_UPDATE = {}, ASSET = {};",
+            value(AppErrorKind::Load),
+            value(AppErrorKind::Uncaught),
+            value(AppErrorKind::Stopped),
+            value(AppErrorKind::HotUpdate),
+            value(AppErrorKind::Asset),
+        );
+        assert!(java.contains(&line), "NshAppError.java has no `{line}`");
+    }
 }
 
 #[cfg(test)]

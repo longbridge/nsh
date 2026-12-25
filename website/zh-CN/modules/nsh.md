@@ -2269,6 +2269,69 @@ import ding from "./sounds/message.caf";
 await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you there?", sound: ding });
 ```
 
+`icon` 在文字旁显示一张图片，例如发送者的照片，让用户一眼看出通知来自谁、关于什么。可以传导入的图片、文件路径、`blob:` 或 `data:` URL，也可以传网络地址；网络图片与 `Image` 一样需要 [`network`](../docs/sandbox-and-capabilities.md#network) 能力。Rust 把同样的值传给 `Notification::icon`。
+
+```tsx
+await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you coming?", icon: room.avatar });
+```
+
+| 平台 | 图片的位置 |
+| --- | --- |
+| macOS、iOS | 文字旁的缩略图，展开通知后变大；应用图标不变 |
+| Android | 大图标 |
+| Windows | 文字前的方图 |
+| Linux | 由桌面决定：有的用它代替应用图标，有的不显示 |
+| Web | Chrome、Edge、Firefox 显示在文字旁，Safari 不显示 |
+
+通知会等图片加载完再显示，所以网络图片会让它晚一点出现；要立即显示，请传应用已有的文件或 `blob:` URL。图片加载失败时，通知照常显示，只是没有图片。图片按原样显示，需要圆形头像时请传圆形图片。
+
+`actions` 给通知加上按钮，每个按钮有应用自己识别用的 `id` 和显示的 `label`。用户点击的按钮由 `press` 的 `action` 报告。点击按钮会把应用切到前台，并移除这条通知；与点击通知本身一样，应用已退出时会启动它，Linux 除外。
+
+```tsx
+await Notifications.show({
+  id: "chat:42",
+  title: "Ada",
+  body: "Are you coming?",
+  actions: [
+    { id: "reply", label: "Reply" },
+    { id: "mute", label: "Mute" },
+  ],
+});
+
+Notifications.on("press", ({ id, action }) => {
+  if (action === "reply") openReply(id);
+  else if (action === "mute") mute(id);
+  else openChat(id);
+});
+```
+
+```rust
+use nsh_core::{notifications::Notification, prelude::*};
+
+let notification = Notification::new("chat:42", "Ada", "Are you coming?")
+    .action("reply", "Reply")
+    .action("mute", "Mute");
+show_notification(notification).await;
+
+let press = next_notification_press().await;
+match press.action.as_deref() {
+    Some("reply") => open_reply(&press.id),
+    Some("mute") => mute(&press.id),
+    _ => open_chat(&press.id),
+}
+```
+
+| 平台 | 按钮 |
+| --- | --- |
+| macOS | 显示在通知上；有多个时收进通知的菜单 |
+| iOS | 用户展开通知后显示 |
+| Android | 显示在文字下方，最多三个 |
+| Windows | 显示在文字下方，最多五个 |
+| Linux | 桌面的通知守护进程支持时显示（它的 `actions` 能力） |
+| Web | 不显示：浏览器只为 service worker 发出的通知显示按钮 |
+
+重要的按钮放在前面。没有按钮的平台上通知照常显示，所以点击通知本身也应该能走到按钮对应的内容。
+
 ### Notifications.closeAll
 
 `closeAll()` 移除应用显示的全部通知，包括已显示的和等待显示的。在用户退出登录时调用，让通知里的内容随账号一起清掉。Apple 平台、Windows 和 Android 的系统通知中心会跨运行保留通知，`closeAll()` 在这些平台上移除 NSH 显示的通知，包括应用上一次运行留下的，嵌入方自己的通知保留。Linux 和 Web 上它移除当前运行的应用显示的通知。
@@ -2282,9 +2345,13 @@ async function signOut() {
 
 ### Notifications.on
 
-`press` 报告用户点击的通知的 `id`。点击可能启动应用：事件会等到第一个监听器注册后送达，所以请在应用启动时监听，并把点击后要打开的内容放在 `id` 里。Android 上，嵌入方的 Activity 要在 `onCreate` 和 `onNewIntent` 里把 Intent 传给 `NshView.handleNotificationIntent`；推送 SDK 等其他代码显示的通知的点击交给 Rust 代码用 `nsh::notifications::set_foreign_handler` 设置的处理者（见 [Android](../docs/android.md#来自其他代码的通知)），不会触发 `press`。Apple 平台上，已设置通知中心 delegate 的嵌入方保留自己的 delegate，点击也由它接收；否则远程通知和其他原生代码安排的通知交给 Rust 代码用 `nsh_platform_apple::notifications::set_foreign_handler` 设置的处理者（见 [iOS](../docs/ios.md#来自其他代码的通知)），不会触发 `press`。Linux 上点击只传给运行中的应用：应用退出后留下的通知点击后没有反应。
+`press` 报告用户点击的通知的 `id`，以及点击的按钮 `action`；点击通知本身时 `action` 为 `null`。点击可能启动应用：事件会等到第一个监听器注册后送达，所以请在应用启动时监听，并把点击后要打开的内容放在 `id` 里。Android 上，嵌入方的 Activity 要在 `onCreate` 和 `onNewIntent` 里把 Intent 传给 `NshView.handleNotificationIntent`；推送 SDK 等其他代码显示的通知的点击交给 Rust 代码用 `nsh::notifications::set_foreign_handler` 设置的处理者（见 [Android](../docs/android.md#来自其他代码的通知)），不会触发 `press`。Apple 平台上，已设置通知中心 delegate 的嵌入方保留自己的 delegate，点击也由它接收；否则远程通知和其他原生代码安排的通知交给 Rust 代码用 `nsh_platform_apple::notifications::set_foreign_handler` 设置的处理者（见 [iOS](../docs/ios.md#来自其他代码的通知)），不会触发 `press`。Linux 上点击只传给运行中的应用：应用退出后留下的通知点击后没有反应。
 
-在 Windows 上，点击通知会将可聚焦的应用窗口切到前台，优先选择未最小化的窗口，仅在没有可见的未最小化窗口时恢复已最小化的窗口。隐藏的窗口保持隐藏，即使没有可激活的窗口，应用仍会收到 `press` 事件。
+在 Windows 上，点击通知会将可聚焦的应用窗口切到前台，优先选择未最小化的窗口，仅在没有可见的未最小化窗口时恢复已最小化的窗口。隐藏的窗口保持隐藏，即使没有可激活的窗口，应用仍会收到 `press` 事件，随后显示的窗口会切到前台，例如点击启动应用时的第一个窗口。
+
+在 Linux 上，点击会在 `press` 之前触发独立应用的 [`Application.on("reopen")`](./nsh-desktop.md#application) 监听器：在里面聚焦应用的窗口，与再次启动应用时一样。没有监听器时，不会有窗口切到前台。
+
+Android 上，嵌入方的 Activity 只在 `savedInstanceState` 为 `null` 时才在 `onCreate` 里传 Intent：重建的 Activity 带着已经报告过的点击的 Intent，再传一次应用就会收到两次。
 
 ### Notifications.permission
 
@@ -2453,6 +2520,7 @@ Rust 应用生成的代码把这些链接交给它的根组件（`Root::links`�
 嵌入 NSH 的应用自己拥有 scheme，把 URL 交给视图：`AppView.open_url`（Linux、iOS）、`NshAppView.openURL`（Swift）、
 `NshView.openUrl` 或 `NshView.handleUrlSchemeIntent`（Android）。Universal Link 以 activity 的形式到达嵌入应用的
 `scene(_:continue:)`：把它的 `webpageURL` 也交给 `NshAppView.openURL`，它会按应用声明的链接检查。
+Android 上，Activity 在 `onNewIntent` 里交出 Intent，在 `onCreate` 里只在 `savedInstanceState` 为 `null` 时交：重建的 Activity 带着之前打开过的链接的 Intent。
 
 ### UrlScheme.url
 
@@ -2618,7 +2686,7 @@ type AudioErrorCode =
 
 ### Sound.load
 
-从导入的音频文件（`import click from "./sounds/click.wav"`：导入得到文件的 `asset:/` URL，文件随应用发布）、`file:` URL、`data:` URI、应用 `network` capability 授权的 `http(s)` URL，或者 Android 上的 MediaStore 条目（`content://media/…`，由 `mediaLibrary` 授权）加载音效，也可以直接给音频文件的字节（应用生成或下载的 `Uint8Array`；Rust 里还可以是嵌进程序的字节，`load_sound(include_bytes!("tick.wav"))`），并解码进内存。字节的格式（WAV、AAC、MP3 等）从字节本身读出。引擎已加载过的源会共享，相同的字节也一样：两个组件加载同一个点击音只解码一次。音效在 `dispose()` 时释放，或在加载它的一方离开时（组件卸载）释放。单个音效编码后最大 8 MB、时长最长 5 秒，一个应用同时最多持有 64 个音效、共 16 MB 解码后音频；超出时 `load` 以 `code` 为 `"ERR_NSH_QUOTA_EXCEEDED"` 拒绝。更长的音频交给 `AudioPlayer`。
+从导入的音频文件（`import click from "./sounds/click.wav"`：导入得到文件的 `asset:/` URL，文件随应用发布）、`file:` URL、`data:` URI、`blob:` URL、应用 `network` capability 授权的 `http(s)` URL，或者 Android 上的 MediaStore 条目（`content://media/…`，由 `mediaLibrary` 授权）加载音效，也可以直接给音频文件的字节（应用生成或下载的 `Uint8Array`；Rust 里还可以是嵌进程序的字节，`load_sound(include_bytes!("tick.wav"))`），并解码进内存。字节的格式（WAV、AAC、MP3 等）从字节本身读出。引擎已加载过的源会共享，相同的字节也一样：两个组件加载同一个点击音只解码一次。音效在 `dispose()` 时释放，或在加载它的一方离开时（组件卸载）释放。单个音效编码后最大 8 MB、时长最长 5 秒，一个应用同时最多持有 64 个音效、共 16 MB 解码后音频；超出时 `load` 以 `code` 为 `"ERR_NSH_QUOTA_EXCEEDED"` 拒绝。更长的音频交给 `AudioPlayer`。
 
 ### Sound.play
 
@@ -2637,7 +2705,7 @@ function Key(props: { label: string }) {
 
 ### AudioPlayer
 
-播放器在 `play()` 或 `preload()` 之前什么都不加载。它的 `state` 和 `currentTime` 跟随平台的报告：知道时长后来一次 `load`（直播流为 `Infinity`），播放期间以及跳转之后约每秒四次 `progress`，等待数据时 `buffer`，播到结尾时 `end`（循环的播放器则从头再播）。`play()` 在开始播放后 resolve，出错时按 `error` 报告的原因 reject。播放器在 `dispose()` 时停止，或在创建它的一方离开时停止：播放期间请一直持有它。
+播放器接受打包资源、`file:` URL、`data:` URI、`blob:` URL（从 `load` 起即可撤销）以及 `network` 授权的 `http(s)` URL。它在 `play()` 或 `preload()` 之前什么都不加载。它的 `state` 和 `currentTime` 跟随平台的报告：知道时长后来一次 `load`（直播流为 `Infinity`），播放期间以及跳转之后约每秒四次 `progress`，等待数据时 `buffer`，播到结尾时 `end`（循环的播放器则从头再播）。`play()` 在开始播放后 resolve，出错时按 `error` 报告的原因 reject。播放器在 `dispose()` 时停止，或在创建它的一方离开时停止：播放期间请一直持有它。
 
 ```tsx
 import { AudioPlayer, signal } from "nsh";

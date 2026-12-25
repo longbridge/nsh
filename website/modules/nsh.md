@@ -2364,6 +2364,77 @@ import ding from "./sounds/message.caf";
 await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you there?", sound: ding });
 ```
 
+`icon` shows an image beside the text, such as the sender's photo, so the user sees who or what a notification is
+about: an imported image, a file path, a `blob:` or `data:` URL, or one from the network, which the app needs the
+[`network`](../docs/sandbox-and-capabilities.md#network) capability for as an `Image` does. Rust passes the same to
+`Notification::icon`.
+
+```tsx
+await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you coming?", icon: room.avatar });
+```
+
+| Platform | Where the icon shows |
+| --- | --- |
+| macOS, iOS | A thumbnail beside the text, larger once the user expands the notification. The app's icon stays |
+| Android | The large icon |
+| Windows | A square before the text |
+| Linux | Up to the desktop: some show it in place of the app's icon, some show none |
+| Web | Beside the text in Chrome, Edge and Firefox. Safari shows none |
+
+The notification waits for its icon, so one from the network shows it later: pass a file or a `blob:` URL the app has
+already to show it at once. When the icon does not load, the notification shows without it. The image shows as it is;
+for a round portrait, pass a round one.
+
+`actions` adds buttons to the notification, each with the `id` the app knows it by and the `label` it says. `press`
+reports the one pressed as its `action`. Pressing a button brings the app to the front and removes the
+notification. As with a press of the notification itself, it starts an app that has ended, except on Linux.
+
+```tsx
+await Notifications.show({
+  id: "chat:42",
+  title: "Ada",
+  body: "Are you coming?",
+  actions: [
+    { id: "reply", label: "Reply" },
+    { id: "mute", label: "Mute" },
+  ],
+});
+
+Notifications.on("press", ({ id, action }) => {
+  if (action === "reply") openReply(id);
+  else if (action === "mute") mute(id);
+  else openChat(id);
+});
+```
+
+```rust
+use nsh_core::{notifications::Notification, prelude::*};
+
+let notification = Notification::new("chat:42", "Ada", "Are you coming?")
+    .action("reply", "Reply")
+    .action("mute", "Mute");
+show_notification(notification).await;
+
+let press = next_notification_press().await;
+match press.action.as_deref() {
+    Some("reply") => open_reply(&press.id),
+    Some("mute") => mute(&press.id),
+    _ => open_chat(&press.id),
+}
+```
+
+| Platform | Buttons |
+| --- | --- |
+| macOS | On the notification, or in its menu when there are several |
+| iOS | Once the user expands the notification |
+| Android | Up to three, under the text |
+| Windows | Up to five, under the text |
+| Linux | Where the desktop's notification daemon shows them (its `actions` capability) |
+| Web | None: browsers show them only for a service worker's notifications |
+
+Put the important ones first. The notification shows either way, so let pressing the notification itself lead to what
+the buttons do.
+
 ### Notifications.closeAll
 
 `closeAll()` removes every notification the app showed, shown or waiting to show. Call it when the user signs out, so
@@ -2380,7 +2451,8 @@ async function signOut() {
 
 ### Notifications.on
 
-`press` reports the `id` of the notification the user pressed. A press can start the app: it waits for the first
+`press` reports the `id` of the notification the user pressed, and the `action` of the button they pressed on it, `null`
+for the notification itself. A press can start the app: it waits for the first
 listener, so listen when the app starts, and keep what the press opens in the `id`. On Android an embedding app's
 activity passes its intents to `NshView.handleNotificationIntent`, in `onCreate` and `onNewIntent`; presses of the
 notifications other code showed (a push service's SDK's) go to the handler Rust code sets with
@@ -2393,7 +2465,12 @@ notifications and those other native code scheduled go to the handler Rust code 
 only the running app: one left on screen after the app exits does nothing.
 
 On Windows, pressing a notification brings a focusable app window to the foreground, preferring an unminimized window and restoring a minimized one if none is open on screen.
-Hidden windows stay hidden, and the app still receives `press` when there is no window to activate.
+Hidden windows stay hidden, and the app still receives `press` when there is no window to activate: the window it then shows, as an app the press started does, comes to the front.
+
+On Linux, a press runs the standalone app's [`Application.on("reopen")`](./nsh-desktop.md#application) listeners before `press`: focus the app's window there, as for a second launch. Without a listener, no window comes to the front.
+
+On Android, an embedding app's activity passes its intent in `onCreate` only when `savedInstanceState` is `null`: an
+activity made again has the intent of a press reported before, and the app would get it twice.
 
 ### Notifications.permission
 
@@ -2589,6 +2666,8 @@ An app that embeds NSH owns its schemes and hands a URL to its view: `AppView.op
 (Swift), `NshView.openUrl` or `NshView.handleUrlSchemeIntent` (Android). A Universal Link reaches the embedding app's
 `scene(_:continue:)` as an activity: hand its `webpageURL` to `NshAppView.openURL` too, which checks it against the
 links the app claims.
+On Android, the activity hands over its intent in `onNewIntent`, and in `onCreate` only when `savedInstanceState` is
+`null`: an activity made again has the intent of a link opened before.
 
 ### UrlScheme.url
 
@@ -2780,7 +2859,7 @@ type AudioErrorCode =
 ### Sound.load
 
 Loads a sound from an imported audio file (`import click from "./sounds/click.wav"`: the import is the file's
-`asset:/` URL, and the file ships with the app), a `file:` URL, a `data:` URI, an `http(s)` URL
+`asset:/` URL, and the file ships with the app), a `file:` URL, a `data:` URI, a `blob:` URL, an `http(s)` URL
 the app's `network` capability grants or, on Android, a MediaStore item (`content://media/…`, granted by
 `mediaLibrary`), or from a sound file's bytes (a `Uint8Array` the app made or downloaded; in
 Rust also bytes it embeds, `load_sound(include_bytes!("tick.wav"))`), and decodes it into memory. The bytes' format
@@ -2809,7 +2888,8 @@ function Key(props: { label: string }) {
 
 ### AudioPlayer
 
-A player loads nothing until `play()` or `preload()`. Its `state` and `currentTime` follow the platform's reports:
+A player takes an asset, a `file:` URL, a `data:` URI, a `blob:` URL (it can be revoked from `load` on) or an
+`http(s)` URL `network` grants. It loads nothing until `play()` or `preload()`. Its `state` and `currentTime` follow the platform's reports:
 `load` comes once it knows its duration (`Infinity` for a live stream), `progress` about four times a second while it
 plays and after a seek, `buffer` when it waits for data, `end` when it played to its end (a player that loops starts
 again instead). `play()` resolves once it plays and rejects as `error` reports a failure. A player stops with

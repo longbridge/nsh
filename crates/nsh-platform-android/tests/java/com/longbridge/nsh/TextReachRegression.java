@@ -8,12 +8,17 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.View;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import java.io.File;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -28,6 +33,7 @@ import java.util.function.BooleanSupplier;
  *
  * In an app run by its engine (tests/text-reach/App.tsx), a {@code MenuButton} that needs no view for
  * itself is a stop, its content is not read a second time, and what is beside it stays in the tree.
+ * A text that changes tells services, once each time in a live region.
  */
 public final class TextReachRegression extends Instrumentation {
     private static final int TEXT = 9301, BUTTON = 9302, MODAL = 9303, MODAL_TEXT = 9304;
@@ -108,7 +114,9 @@ public final class TextReachRegression extends Instrumentation {
             for (String content : new String[] {"By name", "Unread only"}) {
                 require(node(automation, content) == null, "a menu button's content is read beside it: " + content);
             }
-            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text, menu buttons)\n");
+            tellsOfChanges(automation);
+            reusesRowsQuietly(automation);
+            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text, menu buttons, changes)\n");
         } catch (Throwable error) {
             result.putString("stream", "TextReachRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -117,6 +125,66 @@ public final class TextReachRegression extends Instrumentation {
             if (host != null) onMain(host::finish);
         }
         finish(status, result);
+    }
+
+    /** A text that changes says so: a live region by an event of its own, and a node read again has the new text. */
+    private static void tellsOfChanges(UiAutomation automation) throws Exception {
+        List<String> live = liveTexts(automation);
+        find(automation, "Saved 0");
+        find(automation, "Sent 0");
+        for (int i = 1; i <= 2; i++) {
+            require(find(automation, "Save").performAction(AccessibilityNodeInfo.ACTION_CLICK), "Save took no click");
+            find(automation, "Saved " + i);
+            find(automation, "Sent " + i);
+        }
+        SystemClock.sleep(300);
+        automation.setOnAccessibilityEventListener(null);
+        require(live.equals(Arrays.asList("Saved 1", "Saved 2")), "the live region's changes are sent as " + live);
+    }
+
+    /** A list's row that shows another item is no change of its live text; the item's own change is. */
+    private static void reusesRowsQuietly(UiAutomation automation) throws Exception {
+        List<String> live = liveTexts(automation);
+        find(automation, "Row 0 read 0");
+        // The label is on the list's box; the scroll view in it takes the scrolls.
+        AccessibilityNodeInfo rows = find(automation, "Rows");
+        while (!rows.isScrollable()) {
+            require(rows.getChildCount() > 0, "the list has nothing to scroll");
+            rows = rows.getChild(0);
+        }
+        for (int i = 0; i < 12; i++) {
+            require(rows.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD), "the list took no scroll");
+            SystemClock.sleep(400);
+        }
+        require(node(automation, "Row 0 read 0") == null, "the list did not scroll");
+        String scrolled = "scrolling " + live;
+        live.clear();
+        for (String to : new String[] {"Jump", "Back", "Jump"}) {
+            require(find(automation, to).performAction(AccessibilityNodeInfo.ACTION_CLICK), to + " took no click");
+            find(automation, to.equals("Jump") ? "Row 300 read 0" : "Row 0 read 0");
+            SystemClock.sleep(300);
+        }
+        String jumped = "jumping " + live;
+        require(scrolled.endsWith("[]") && jumped.endsWith("[]"), "rows shown again speak: " + scrolled + ", " + jumped);
+        require(find(automation, "Read").performAction(AccessibilityNodeInfo.ACTION_CLICK), "Read took no click");
+        find(automation, "Row 300 read 1");
+        SystemClock.sleep(300);
+        automation.setOnAccessibilityEventListener(null);
+        require(live.contains("Row 300 read 1") && live.contains("In 300 read 1"), "a row's own change is sent as " + live);
+    }
+
+    /** The texts of the changes live regions send from now on, a view's of what is in it. */
+    private static List<String> liveTexts(UiAutomation automation) {
+        List<String> live = Collections.synchronizedList(new ArrayList<>());
+        automation.setOnAccessibilityEventListener(event -> {
+            AccessibilityNodeInfo source = event.getSource();
+            if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && source != null
+                    && source.getLiveRegion() == View.ACCESSIBILITY_LIVE_REGION_POLITE) {
+                boolean view = source.getText() == null && source.getChildCount() > 0;
+                live.add(String.valueOf((view ? source.getChild(0) : source).getText()));
+            }
+        });
+        return live;
     }
 
     /** The app's bundle, out of the APK. */

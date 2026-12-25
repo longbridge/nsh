@@ -655,8 +655,16 @@ fn main() {
             }
         })
         .detach();
+        let alone = std::env::args().any(|a| a == "--alone");
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
+            // Keeps the sidebar, toolbar, and split panes (or the single
+            // `--alone` ticket) from clipping at narrow window sizes.
+            window_min_size: Some(if alone {
+                size(px(360.), px(480.))
+            } else {
+                size(px(1160.), px(600.))
+            }),
             titlebar: Some(TitlebarOptions {
                 title: Some("NSH + GPUI Kit".into()),
                 ..Default::default()
@@ -669,7 +677,7 @@ fn main() {
         };
         // GPUI opens the window as the task runs: the app activates once
         // it is open.
-        let opening = if std::env::args().any(|a| a == "--alone") {
+        let opening = if alone {
             // One surface filling a window with no host widgets: Tab wraps
             // around its stops, as in a standalone app.
             let opening = cx.open_window(options, move |window, cx| {

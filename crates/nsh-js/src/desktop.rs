@@ -1828,8 +1828,7 @@ export type MenuItem =
        * menu bar show their titles alone, and so do GPUI's native menus on
        * macOS. GTK's menus show no icon beside a label: GTK draws a menu
        * item's icon only when it has no text. A terminal shows no images.
-       * Android's own selection menu shows none either;
-       * some manufacturers' versions show them in its overflow.
+       * Android's selection menu shows them in its overflow.
        * For an SF Symbol name in iOS header menus and macOS menus, use
        * `symbol` instead. */
       icon?: ImageAsset | string;

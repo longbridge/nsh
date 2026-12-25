@@ -137,6 +137,8 @@ final class ScrollBox extends FrameLayout implements Node {
     String hostKey;
     /** It was deleted, or its app stopped. */
     boolean unmounted;
+    /** Deleted, and only its removal animation still shows it: touches go to the views below. */
+    boolean retired;
     /** Hear every offset and content size change. */
     final java.util.List<NshScrollListener> hostListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     /** A transparent navigation header following this scroll view (`headerBackgroundOnScroll`). */
@@ -185,6 +187,28 @@ final class ScrollBox extends FrameLayout implements Node {
             int h = Math.max(contentHeight, MeasureSpec.getSize(heightSpec));
             super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
         }
+    }
+
+    /** The native scroll view. */
+    ViewGroup scroller() {
+        return scroller;
+    }
+
+    /** The table's rows this view scrolls, drawn in a box under it ({@link Box#rowsLayer}), or null. */
+    private Box rowsUnder() {
+        if (horizontal || !(getParent() instanceof ViewGroup)) return null;
+        ViewGroup parent = (ViewGroup) getParent();
+        for (int i = parent.indexOfChild(this) - 1; i >= 0; i--) {
+            View v = parent.getChildAt(i);
+            if (v instanceof Box && ((Box) v).rowsScroll() == this && v.getVisibility() == VISIBLE) return (Box) v;
+        }
+        return null;
+    }
+
+    /** A finger that explores for a screen reader reads the rows under this view, which take no touch themselves. */
+    @Override
+    protected boolean dispatchHoverEvent(MotionEvent e) {
+        return !(Box.explores(e) && rowsUnder() != null) && super.dispatchHoverEvent(e);
     }
 
     ScrollBox(Context context, Mounter mounter, int id) {
@@ -770,6 +794,18 @@ final class ScrollBox extends FrameLayout implements Node {
             glide = new Glide(context);
         }
 
+        boolean scrollsRows() {
+            return rowsUnder() != null;
+        }
+
+        /** The rows it scrolls, drawn under it, come before its own children (none that is read, in a table). */
+        @Override
+        public void addChildrenForAccessibility(java.util.ArrayList<View> out) {
+            Box rows = rowsUnder();
+            if (rows != null) out.add(rows);
+            super.addChildrenForAccessibility(out);
+        }
+
         @Override
         public void requestDisallowInterceptTouchEvent(boolean disallow) {
             childClaimed = disallow;
@@ -968,6 +1004,20 @@ final class ScrollBox extends FrameLayout implements Node {
         HScroll(Context context) {
             super(context);
             glide = new Glide(context);
+        }
+
+        /**
+         * One that scrolls the columns of rows drawn beside it ({@link #rowsUnder}) holds nothing to read: no stop,
+         * though services still scroll it.
+         */
+        @Override
+        public void onInitializeAccessibilityNodeInfo(android.view.accessibility.AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(info);
+            for (ViewParent p = getParent(); p != null; p = p.getParent()) {
+                if (!(p instanceof VScroll)) continue;
+                if (((VScroll) p).scrollsRows()) info.setFocusable(false);
+                return;
+            }
         }
 
         @Override
@@ -2240,6 +2290,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
+        if (retired) return false;
         int action = e.getActionMasked();
         // Where its clip path cuts it away, the touch goes to the views below.
         if (action == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) return false;

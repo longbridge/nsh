@@ -3306,6 +3306,10 @@ pub(crate) fn is_descendant(view: &NSView, ancestor: &NSView) -> bool {
         if let Some(ours) = NshView::from_ns(&v) {
             return ours.is_within(ancestor);
         }
+        // An input's pad raised above the overlay (`set_raised`).
+        if let Some(overlay) = crate::popup::overlay_in(&v) {
+            return overlay.is_within(ancestor);
+        }
         at = superview(&v);
     }
     false
@@ -6275,6 +6279,11 @@ impl NshView {
             let container = self.raised_container(&anchor);
             if superview(&anchor).as_deref() != Some(&*container) {
                 view.removeFromSuperview();
+                continue;
+            }
+            // Its overlay went to another window (`crate::popup`): placing
+            // its input moves the pad there, which keeps the focus in it.
+            if superview(&view).is_some() && view.window() != container.window() {
                 continue;
             }
             let subviews = container.subviews();

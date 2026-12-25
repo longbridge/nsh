@@ -190,7 +190,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom, () => {});
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), takePumps: () => { const asked = pumps; pumps = 0; return asked; }, hasPendingOps: () => wasm.nsh_browser_test_has_pending_ops() !== 0, edit: (id, text) => values.with([text], ([text]) => wasm.nsh_browser_test_edit(id, text)), typed: host => wasm.nsh_browser_test_typed(host), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, get valueCalls() { return valueCalls; }, resetValueCalls() { valueCalls = 0; }, takeOps: () => values.result(wasm.nsh_browser_test_take_ops()), takePumps: () => { const asked = pumps; pumps = 0; return asked; }, hasPendingOps: () => wasm.nsh_browser_test_has_pending_ops() !== 0, edit: (id, text) => values.with([text], ([text]) => wasm.nsh_browser_test_edit(id, text)), typed: host => wasm.nsh_browser_test_typed(host), mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), runPosted: () => wasm.nsh_browser_test_run_posted(), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), live: () => live, modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -215,6 +215,18 @@ test("browser closures run on the shared Wasm reactive scheduler", { skip: !path
   assert.deepEqual(seen, [6, "disposed"]);
   close();
   assert.throws(() => count(), /disposed/);
+});
+
+test("what a posted call throws goes to its reply only", { skip: !path }, async () => {
+  const f = await fixture();
+  const Box = f.modules().exports.get("test/browser").CallbackBox;
+  const count = f.api.signal(1);
+  let asked = 0;
+  Box.ask(() => { asked++; throw new Error("no answer"); });
+  f.runPosted();
+  assert.equal(asked, 1);
+  assert.equal(count(), 1, "the next read does not throw it");
+  f.close();
 });
 
 test("contexts and untracked reads keep their owner across callbacks", { skip: !path }, async () => {
@@ -949,6 +961,40 @@ test("a keyed row a filter leaves at another index lives in one cell", () => {
   assert.deepEqual(removed, [cells[3]]);
   const live = items.filter((_, slot) => !removed.includes(cells[slot]));
   assert.equal(live.filter(item => item().id === "r3").length, 1);
+});
+
+test("an Each in a cell the shrinking list lets go while the Each runs ends with it", { skip: !path }, async () => {
+  const { createLists } = await import("./list.js");
+  const { api, invoke, values, dom, close, live } = await fixture();
+  const lists = createLists(invoke, values, api, dom, live, () => {});
+  const all = Array.from({ length: 8 }, (_, id) => ({ id, tags: [`${id}a`, `${id}b`] }));
+  const even = api.signal(false), made = [], gone = [];
+  let node, dispose;
+  api.root(stop => {
+    dispose = stop;
+    const rows = api.computed(() => even() ? all.filter(row => row.id % 2 === 0) : all);
+    // Read before the row, so the change runs the `<Each>` first; the row it reads next brings the list
+    // up to date, which lets the cell of row 6 go: the row is at index 3 now.
+    const shown = api.computed(() => rows().length > 4 ? 2 : 1);
+    node = lists.render({ get each() { return rows(); }, keyExtractor: row => row.id,
+      children: row => dom.rt.each(() => { const count = shown(); return row().tags.slice(0, count); }, tag => {
+        const text = tag();
+        made.push(text);
+        api.cleanup(() => gone.push(text));
+        return dom.rt.text(text);
+      }) });
+  });
+  const id = values.nodeIds.get(node);
+  lists.bind(id, [[0, 6], [1, 7]]);
+  assert.deepEqual(made, ["6a", "6b", "7a", "7b"]);
+  even.set(true);
+  assert.deepEqual(gone.toSorted(), ["6a", "6b", "7b"]);
+  // The list goes on: the rows left take cells.
+  lists.bind(id, [[2, 2], [3, 3]]);
+  assert.deepEqual(made.slice(4), ["4a", "6a"]);
+  dispose();
+  assert.deepEqual(gone.toSorted(), made.toSorted());
+  close();
 });
 
 test("list cells keep their items when items are inserted before them", { skip: !path }, async () => {

@@ -914,6 +914,21 @@ Rust nshm 也可以导出 TSX：在 `Cargo.toml` 旁放一个带同样 `"exports
 
 nshm 在自己的 `nsh.json` 的 `"dependencies"` 中列出需要的 nshm，写法与应用相同：来自 crates.io 或 Git，版本要求尽量宽到它能工作的范围，这样应用和它用到的其他 nshm 才能协调出同一个版本。已发布的 nshm 不能依赖本地目录，也不能写 `"targets"`：链接到哪些 target 由应用决定（[使用 nshm](#使用-nshm)）。某个包从哪里来由应用自己的条目决定：应用可以从 fork 或本地目录取它的 nshm 所依赖的 nshm，而这些 nshm 的版本要求依然有效。
 
+如果 nshm 的 Rust 代码用到另一个 nshm 的 crate（例如基于相机 nshm 的扫码 nshm），除了照常在 `Cargo.toml` 里依赖它，还要在旁边的 `nsh.json` 里列出它，来源和版本要求与 `Cargo.toml` 一致：
+
+```json
+{
+  "exports": {},
+  "dependencies": { "acme-camera": "^1" }
+}
+```
+
+这样，只安装扫码 nshm 的应用会同时链接两者，相机的 `#[native_module]` 和 `#[native_components]` 入口也会运行。在没有自己 crate 的应用里，只写 Cargo 依赖做不到这一点：相机的代码会编译进去，但它的原生组件没有注册，显示为空白。
+
+- **保留 `"exports"`，空对象也行。** `Cargo.toml` 旁的 `nsh.json` 只有写了 `"exports"` 或 `"platform"`，`nsh` 才把它当作 nshm 自己的配置。否则它会被当作应用的配置（例如 nshm 的演示应用），其中的 `"dependencies"` 会被忽略。
+- **列出的 Rust nshm 要在 crate 根有 `#[native_module]`。** 不向 TSX 导出内容时，函数体留空即可。
+- **发布 crate 时带上 `nsh.json`。** 如果 `Cargo.toml` 写了 `include`，把这个文件加进去。
+
 ### 构建脚本
 
 当应用的 crate 或它使用的 nshm 要求的 NSH 版本与正在构建它的 `nsh` 不同时，nsh 会以*重定向*（retarget）方式构建它：在构建自己的工作区中生成一份清单副本，源代码、构建脚本和 features 都不变，只把 NSH 依赖换成当前版本。此时 Cargo 交给构建脚本的 `CARGO_MANIFEST_DIR` 是这个生成的文件夹，而不是 crate 自己的文件夹，Cargo 也没有任何设置可以改变这一点。按 crate 相对路径读取文件的构建脚本（`Cargo.toml` 旁的文件、用于读取版本的工作区根清单）可以从生成的清单旁的 `nsh-source-dir` 文件中找到自己的文件夹：其中是 UTF-8 编码的绝对路径。只有重定向构建才有这个文件，因此脚本应回退到 `CARGO_MANIFEST_DIR`：

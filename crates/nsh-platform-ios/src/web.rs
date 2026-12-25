@@ -22,7 +22,9 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool},
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL};
+use objc2_foundation::{
+    NSObject, NSObjectProtocol, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
+};
 use objc2_ui_kit::{UIView, UIViewAutoresizing};
 use rustc_hash::FxHashSet;
 
@@ -384,7 +386,7 @@ impl WebHandler {
         // SAFETY: NSError's documented domain and code, as on macOS.
         let (domain, code): (Retained<NSString>, isize) =
             unsafe { (msg_send![error, domain], msg_send![error, code]) };
-        if downloading && domain.to_string() == "WebKitErrorDomain" && code == 102 {
+        if ignore_navigation_error(&domain, code, downloading) {
             return;
         }
         // SAFETY: `localizedDescription` of an NSError.
@@ -401,6 +403,14 @@ fn navigation_key(navigation: &AnyObject) -> usize {
 }
 
 /// `{ url, title, loading, canGoBack, canGoForward }` of a WKWebView.
+/// Whether a WebKit navigation error is a benign cancellation or download
+/// handoff that should not surface as `onError`.
+fn ignore_navigation_error(domain: &NSString, code: isize, downloading: bool) -> bool {
+    // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+    (code == NSURLErrorCancelled && domain.isEqualToString(unsafe { NSURLErrorDomain }))
+        || (downloading && code == 102 && domain.isEqualToString(ns_string!("WebKitErrorDomain")))
+}
+
 fn navigation_state(web: &AnyObject, loading: bool) -> EventPayload {
     // SAFETY: WKWebView getters.
     let (url, title, back, forward) = unsafe {
@@ -757,6 +767,14 @@ impl WebHost {
     /// core while it listens for either download event.
     pub(crate) fn set_events(&self, events: EventMask) {
         self.handler.set_events(events);
+    }
+
+    /// Pauses what the page plays; it still shows.
+    pub(crate) fn silence(&self) {
+        let Some(web) = &self.web else { return };
+        let done: Option<&block2::Block<dyn Fn()>> = None;
+        // SAFETY: WKWebView's documented API (iOS 15); the handler is nullable.
+        let _: () = unsafe { msg_send![web, pauseAllMediaPlaybackWithCompletionHandler: done] };
     }
 
     /// Carries out a web view request the core asked this view for.

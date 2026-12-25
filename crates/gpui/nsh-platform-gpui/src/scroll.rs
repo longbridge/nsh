@@ -232,7 +232,7 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
     let value = |n| anim.as_ref().map_or(0.0, |a| a.value(n));
     let origin = s.origin();
     for c in &s.sticky {
-        let extra = c.offset.map_or(0.0, &value);
+        let extra = c.offset.map_or(0.0, value);
         let mut shift = c.shift(origin, s.horizontal, Points(extra));
         if c.pinned {
             shift.x += bar_shift.x;
@@ -774,6 +774,12 @@ fn draw_spinner(
 /// ends with [`wheel_end`]).
 pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
     shared::wheel_begin(&Host::new(surface, view));
+}
+
+/// Fingers came to rest on the touchpad: a glide of `view` stops where it
+/// is. Whether it glided.
+pub(crate) fn catch(surface: &Rc<Surface>, view: &NshView) -> bool {
+    shared::catch(&Host::new(surface, view))
 }
 
 /// Scrolls `view` by `(dx, dy)` points (positive toward the end). Without

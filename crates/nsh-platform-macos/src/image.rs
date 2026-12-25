@@ -442,9 +442,9 @@ impl SurfaceColorSpace {
     }
 }
 
-/// A single-frame 8-bit premultiplied `'BGRA'` image backed by a single
-/// non-volatile `IOSurface`. Core Animation hands the surface directly to
-/// WindowServer without allocating a second display copy.
+/// An 8-bit premultiplied `'BGRA'` frame backed by a single non-volatile
+/// `IOSurface`. Core Animation hands the surface directly to WindowServer
+/// without allocating a second display copy.
 #[derive(Clone)]
 struct SurfacePicture {
     surface: CFRetained<IOSurfaceRef>,
@@ -532,22 +532,82 @@ impl SurfacePicture {
     }
 }
 
-/// Pixel storage backing a [`Picture`].
+/// The pixels of one frame of a [`Picture`].
 #[derive(Clone)]
-enum PictureBacking {
-    /// Static 8-bit sRGB / Display P3 image backed by a single `IOSurface`.
+enum Frame {
+    /// 8-bit sRGB / Display P3 pixels in an `IOSurface`.
     Surface(SurfacePicture),
-    /// One or more `CGImage` frames (animated images, HDR / >8 bpc,
-    /// non-sRGB/P3 color spaces, zero-copy opaque RGBA, filtered variants, or
-    /// allocation fallback).
-    Images(Arc<[CFRetained<CGImage>]>),
+    /// A `CGImage` (HDR / >8 bpc, non-sRGB/P3 color spaces, zero-copy opaque
+    /// RGBA, filtered variants, or allocation fallback).
+    Image(CFRetained<CGImage>),
 }
 
-/// A decoded image: its backing pixels (one frame unless animated) and its own
-/// size.
+// SAFETY: `CGImage` is immutable and documented as thread-safe; `IOSurface` is
+// written only while exclusively owned during construction and is immutable
+// thereafter, safe to share across threads and processes (WindowServer).
+unsafe impl Send for Frame {}
+// SAFETY: as above: nothing in a frame changes once made.
+unsafe impl Sync for Frame {}
+
+impl Frame {
+    /// A decoded `image` in a surface when its format allows one.
+    fn new(image: CFRetained<CGImage>) -> Self {
+        match surface_from_cg_image(&image) {
+            Some(surface) => Self::Surface(surface),
+            None => Self::Image(image),
+        }
+    }
+
+    fn width(&self) -> usize {
+        match self {
+            Self::Surface(s) => s.width(),
+            Self::Image(image) => CGImage::width(Some(image)),
+        }
+    }
+
+    fn height(&self) -> usize {
+        match self {
+            Self::Surface(s) => s.height(),
+            Self::Image(image) => CGImage::height(Some(image)),
+        }
+    }
+
+    /// The `CALayer.contents` object that shows it.
+    fn contents_object(&self) -> Retained<AnyObject> {
+        match self {
+            Self::Surface(s) => crate::decor::surface_object(&s.surface),
+            Self::Image(image) => crate::decor::image_object(image),
+        }
+    }
+
+    /// Its `CGImage`: a cheap clone when it is one, or materialized on
+    /// demand from the `IOSurface`.
+    fn cg_image(&self) -> Option<CFRetained<CGImage>> {
+        match self {
+            Self::Surface(s) => s.to_cg_image(),
+            Self::Image(image) => Some(image.clone()),
+        }
+    }
+
+    /// Conservative backing storage: 1× page-rounded store for an `IOSurface`
+    /// (composited directly by WindowServer) vs 2× for a `CGImage` (decoded
+    /// pixels plus Core Animation's display copy).
+    fn cost(&self, page: usize) -> usize {
+        match self {
+            Self::Surface(s) => s.cost(),
+            Self::Image(image) => backing_cost(
+                CGImage::bytes_per_row(Some(image)),
+                CGImage::height(Some(image)),
+                page,
+            ),
+        }
+    }
+}
+
+/// A decoded image: its frames (one unless animated) and its own size.
 #[derive(Clone)]
 pub(crate) struct Picture {
-    backing: PictureBacking,
+    frames: Arc<[Frame]>,
     /// When each frame starts, as a fraction of `duration`, and 1 at the
     /// end (a discrete keyframe animation's times).
     pub(crate) key_times: Arc<[f64]>,
@@ -560,17 +620,10 @@ pub(crate) struct Picture {
     natural: Natural,
 }
 
-// SAFETY: `CGImage` is immutable and documented as thread-safe; `IOSurface` is
-// written only while exclusively owned during construction and is immutable
-// thereafter, safe to share across threads and processes (WindowServer).
-unsafe impl Send for Picture {}
-// SAFETY: as above: nothing in a picture changes once made.
-unsafe impl Sync for Picture {}
-
 impl Picture {
-    fn from_surface(surface: SurfacePicture, natural: Natural) -> Self {
+    fn still(frame: Frame, natural: Natural) -> Self {
         Self {
-            backing: PictureBacking::Surface(surface),
+            frames: Arc::new([frame]),
             key_times: Arc::new([0.0, 1.0]),
             duration: 0.0,
             plays: 1,
@@ -578,114 +631,55 @@ impl Picture {
         }
     }
 
-    fn from_images(
-        frames: Arc<[CFRetained<CGImage>]>,
-        key_times: Arc<[f64]>,
-        duration: f64,
-        plays: u32,
-        natural: Natural,
-    ) -> Self {
-        Self {
-            backing: PictureBacking::Images(frames),
-            key_times,
-            duration,
-            plays,
-            natural,
-        }
-    }
-
     /// The decoded width in pixels (of the first frame).
     pub(crate) fn pixel_width(&self) -> usize {
-        match &self.backing {
-            PictureBacking::Surface(s) => s.width(),
-            PictureBacking::Images(frames) => CGImage::width(Some(&frames[0])),
-        }
+        self.frames[0].width()
     }
 
     /// The decoded longest side in pixels (of the first frame).
     fn pixel_longest(&self) -> u32 {
-        match &self.backing {
-            PictureBacking::Surface(s) => s.width().max(s.height()) as u32,
-            PictureBacking::Images(frames) => {
-                let first = Some(&*frames[0]);
-                CGImage::width(first).max(CGImage::height(first)) as u32
-            }
-        }
+        let first = &self.frames[0];
+        first.width().max(first.height()) as u32
     }
 
-    /// The `CALayer.contents` object for the first frame (`IOSurface` for
-    /// surface-backed static images, `CGImage` otherwise).
+    /// The `CALayer.contents` object for the first frame (`IOSurface` for a
+    /// surface-backed one, `CGImage` otherwise).
     pub(crate) fn contents_object(&self) -> Retained<AnyObject> {
-        match &self.backing {
-            PictureBacking::Surface(s) => crate::decor::surface_object(&s.surface),
-            PictureBacking::Images(frames) => crate::decor::image_object(&frames[0]),
-        }
+        self.frames[0].contents_object()
     }
 
     /// The `CALayer.contents` objects for every frame of an animation, or
     /// `None` for single-frame pictures.
     pub(crate) fn animation_objects(&self) -> Option<Vec<Retained<AnyObject>>> {
-        match &self.backing {
-            PictureBacking::Images(frames) if frames.len() > 1 => Some(
-                frames
-                    .iter()
-                    .map(|f| crate::decor::image_object(f))
-                    .collect(),
-            ),
-            _ => None,
-        }
+        (self.frames.len() > 1).then(|| self.frames.iter().map(Frame::contents_object).collect())
     }
 
-    /// A `CGImage` for the first frame: cheap clone when already
-    /// `CGImage`-backed, or materialized on demand from the `IOSurface`.
+    /// A `CGImage` for the first frame ([`Frame::cg_image`]).
     pub(crate) fn cg_image(&self) -> Option<CFRetained<CGImage>> {
-        match &self.backing {
-            PictureBacking::Surface(s) => s.to_cg_image(),
-            PictureBacking::Images(frames) => Some(frames[0].clone()),
-        }
+        self.frames[0].cg_image()
     }
 
     #[cfg(test)]
     fn is_surface(&self) -> bool {
-        matches!(self.backing, PictureBacking::Surface(_))
+        self.frames.iter().all(|f| matches!(f, Frame::Surface(_)))
     }
 
     fn frame_count(&self) -> usize {
-        match &self.backing {
-            PictureBacking::Surface(_) => 1,
-            PictureBacking::Images(frames) => frames.len(),
-        }
+        self.frames.len()
     }
 
     #[cfg(test)]
     fn same_backing(&self, other: &Self) -> bool {
-        match (&self.backing, &other.backing) {
-            (PictureBacking::Surface(a), PictureBacking::Surface(b)) => {
-                std::ptr::eq(&*a.surface, &*b.surface)
-            }
-            (PictureBacking::Images(a), PictureBacking::Images(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
+        Arc::ptr_eq(&self.frames, &other.frames)
     }
 
-    /// Conservative backing storage: 1× page-rounded store for an `IOSurface`
-    /// (composited directly by WindowServer) vs 2× per `CGImage` frame
-    /// (decoded pixels plus Core Animation's display copy).
+    /// The backing storage of every frame ([`Frame::cost`]).
     fn cost(&self) -> usize {
         let page = page_size();
-        match &self.backing {
-            PictureBacking::Surface(s) => s.cost(),
-            PictureBacking::Images(frames) => frames
-                .iter()
-                .map(|f| {
-                    backing_cost(
-                        CGImage::bytes_per_row(Some(f)),
-                        CGImage::height(Some(f)),
-                        page,
-                    )
-                })
-                .fold(0, usize::saturating_add),
-        }
+        self.frames
+            .iter()
+            .map(|f| f.cost(page))
+            .fold(0, usize::saturating_add)
     }
 }
 
@@ -1029,37 +1023,19 @@ impl Look {
 
     /// `picture` with this look (any thread).
     fn apply(&self, picture: &Picture) -> Picture {
-        match &picture.backing {
-            PictureBacking::Surface(surface) => {
-                let Some(image) = surface.to_cg_image() else {
-                    return picture.clone();
+        let frames = picture
+            .frames
+            .iter()
+            .map(|frame| {
+                let Some(image) = frame.cg_image() else {
+                    return frame.clone();
                 };
-                let filtered =
-                    crate::blur::filtered(&image, self.blur, self.matrix).unwrap_or(image);
-                Picture::from_images(
-                    Arc::new([filtered]),
-                    picture.key_times.clone(),
-                    picture.duration,
-                    picture.plays,
-                    picture.natural,
-                )
-            }
-            PictureBacking::Images(frames) => {
-                let frames: Vec<CFRetained<CGImage>> = frames
-                    .iter()
-                    .map(|f| {
-                        crate::blur::filtered(f, self.blur, self.matrix)
-                            .unwrap_or_else(|| f.clone())
-                    })
-                    .collect();
-                Picture::from_images(
-                    frames.into(),
-                    picture.key_times.clone(),
-                    picture.duration,
-                    picture.plays,
-                    picture.natural,
-                )
-            }
+                Frame::Image(crate::blur::filtered(&image, self.blur, self.matrix).unwrap_or(image))
+            })
+            .collect();
+        Picture {
+            frames,
+            ..picture.clone()
         }
     }
 }
@@ -1376,7 +1352,8 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
             let Some(image) = source.thumbnail_at_index(i, Some(options)) else {
                 break;
             };
-            frames.push(image);
+            // One at a time, so an animation never holds its frames twice.
+            frames.push(Frame::new(image));
             delays.push(if count > 1 {
                 image_source::frame_delay(&source, i)
             } else {
@@ -1387,17 +1364,9 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
             return Err("cannot decode the image".into());
         };
         let natural = match (width, height) {
-            (0, _) | (_, 0) => Natural::Pixels(
-                CGImage::width(Some(first)) as u32,
-                CGImage::height(Some(first)) as u32,
-            ),
+            (0, _) | (_, 0) => Natural::Pixels(first.width() as u32, first.height() as u32),
             (w, h) => Natural::Pixels(w, h),
         };
-        if frames.len() == 1
-            && let Some(surface) = surface_from_cg_image(first)
-        {
-            return Ok(Picture::from_surface(surface, natural));
-        }
         let total: u32 = delays.iter().sum();
         let mut key_times = Vec::with_capacity(frames.len() + 1);
         let mut at = 0;
@@ -1411,13 +1380,13 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         } else {
             1
         };
-        Ok(Picture::from_images(
-            frames.into(),
-            key_times.into(),
-            total as f64 / 100.0,
+        Ok(Picture {
+            frames: frames.into(),
+            key_times: key_times.into(),
+            duration: total as f64 / 100.0,
             plays,
             natural,
-        ))
+        })
     }
 }
 
@@ -1430,25 +1399,13 @@ fn from_rgba(data: &ImageData) -> Result<Picture, String> {
     let natural = Natural::Pixels(width, height);
     if rgba::is_opaque(pixels) {
         let image = rgba::opaque_image(data).ok_or("cannot make a CGImage")?;
-        return Ok(Picture::from_images(
-            Arc::new([image]),
-            Arc::new([0.0, 1.0]),
-            0.0,
-            1,
-            natural,
-        ));
+        return Ok(Picture::still(Frame::Image(image), natural));
     }
     if let Some(surface) = rgba_surface(width as usize, height as usize, pixels, true) {
-        return Ok(Picture::from_surface(surface, natural));
+        return Ok(Picture::still(Frame::Surface(surface), natural));
     }
     let image = rgba::premultiplied_image(width, height, pixels).ok_or("cannot make a CGImage")?;
-    Ok(Picture::from_images(
-        Arc::new([image]),
-        Arc::new([0.0, 1.0]),
-        0.0,
-        1,
-        natural,
-    ))
+    Ok(Picture::still(Frame::Image(image), natural))
 }
 
 /// Draws an SVG, its longest side `longest` pixels; any thread.
@@ -1461,16 +1418,10 @@ fn decode_svg(bytes: &[u8], longest: u32) -> Result<Picture, String> {
         &raster.pixels,
         false,
     ) {
-        return Ok(Picture::from_surface(surface, natural));
+        return Ok(Picture::still(Frame::Surface(surface), natural));
     }
     let image = rgba_image(&raster).ok_or("cannot make a CGImage")?;
-    Ok(Picture::from_images(
-        Arc::new([image]),
-        Arc::new([0.0, 1.0]),
-        0.0,
-        1,
-        natural,
-    ))
+    Ok(Picture::still(Frame::Image(image), natural))
 }
 
 /// The size `onLoad` and `Image.getSize` report: pixels, or an SVG's whole
@@ -1630,6 +1581,28 @@ pub(crate) fn load_icon(
         None,
         Box::new(done),
     )
+}
+
+/// Loads a notification's icon, at most `longest` pixels on its longer side,
+/// off the main thread; `done` runs on the main thread with its (first)
+/// frame, before this returns when it is in memory.
+pub(crate) fn load_notification_icon(
+    surface: &Surface,
+    source: &ImageSource,
+    longest: u32,
+    done: impl FnOnce(Result<CFRetained<CGImage>, String>) + 'static,
+) {
+    let side = nsh_core::geometry::Points(longest as f32);
+    let want = Want {
+        size: size(side, side),
+        scale: 1.0,
+        mode: ResizeMode::Contain,
+    };
+    let done = move |icon: Result<MenuIcon, String>| done(icon.map(|i| i.image));
+    // The notification waits for it, not a view: the load runs to its end.
+    if let Some(load) = load_icon(surface, source, want, done) {
+        load.detach();
+    }
 }
 
 /// The first frame of `picture`, loaded from `uri`; an SVG is rasterized
@@ -2133,10 +2106,10 @@ fn zoomed_want(image: &ImageState, want: Want, unzoomed: f32, density: f32) -> W
         Natural::Vector(size) => (size.width.0, size.height.0),
     };
     let ratio = f64::from(w.min(h) / w.max(h).max(f32::MIN_POSITIVE));
-    let pixel = match &picture.backing {
-        PictureBacking::Surface(_) => 4.0,
+    let pixel = match &picture.frames[0] {
+        Frame::Surface(_) => 4.0,
         // Up to 16 bits a channel, and Core Animation's copy.
-        PictureBacking::Images(_) => 16.0,
+        Frame::Image(_) => 16.0,
     };
     let bytes = |want: Want| {
         let longest = want.longest(picture.natural, density, source.size);
@@ -2696,22 +2669,15 @@ mod tests {
         assert!(picture.is_surface());
         assert_eq!(picture.cost(), page_size());
         let cg = picture.cg_image().unwrap();
-        let cg_picture = Picture::from_images(
-            Arc::new([cg.clone()]),
-            Arc::new([0.0, 1.0]),
-            0.0,
-            1,
-            picture.natural,
-        );
+        let cg_picture = Picture::still(Frame::Image(cg.clone()), picture.natural);
         assert!(!cg_picture.is_surface());
         assert!(cg_picture.cost() >= page_size() * 2);
-        let animated = Picture::from_images(
-            vec![cg; 3].into(),
-            Arc::new([0.0, 0.33, 0.66, 1.0]),
-            0.3,
-            1,
-            picture.natural,
-        );
+        let animated = Picture {
+            frames: vec![Frame::Image(cg); 3].into(),
+            key_times: Arc::new([0.0, 0.33, 0.66, 1.0]),
+            duration: 0.3,
+            ..picture.clone()
+        };
         assert_eq!(animated.cost(), cg_picture.cost() * 3);
     }
 
@@ -3296,7 +3262,7 @@ mod tests {
         assert_eq!(picture.cost(), page_size(), "1x surface cost, not 2x");
 
         // Verify kIOSurfaceColorSpace tag on the underlying IOSurface.
-        let PictureBacking::Surface(ref s) = picture.backing else {
+        let Frame::Surface(ref s) = picture.frames[0] else {
             panic!("expected surface backing");
         };
         assert_eq!(s.color_space, SurfaceColorSpace::Srgb);
@@ -3342,7 +3308,7 @@ mod tests {
         assert!(picture.is_surface());
         assert_eq!(picture.cost(), page_size());
 
-        let PictureBacking::Surface(ref s) = picture.backing else {
+        let Frame::Surface(ref s) = picture.frames[0] else {
             panic!("expected surface backing");
         };
         assert_eq!(s.color_space, SurfaceColorSpace::DisplayP3);
@@ -3416,16 +3382,34 @@ mod tests {
     }
 
     #[test]
-    fn animated_gif_falls_back_to_cg_image() {
+    fn animated_gif_frames_use_iosurfaces() {
+        use objc2_quartz_core::CALayer;
+
         let gif = animated_gif_two_frames();
         let picture = decoded(&gif, 0).unwrap();
-        assert!(
-            !picture.is_surface(),
-            "animated GIF must keep CGImage frames"
-        );
         assert_eq!(picture.frame_count(), 2);
-        assert_eq!(picture.animation_objects().unwrap().len(), 2);
-        assert!(picture.cost() >= page_size() * 4);
+        assert!(picture.is_surface(), "every frame in its own surface");
+        assert_eq!(picture.cost(), page_size() * 2, "one store per frame");
+
+        // Each frame's surface shows the pixels ImageIO decodes for it.
+        let data = CFData::from_bytes(&gif);
+        // SAFETY: valid data and frame indexes.
+        let source = unsafe { CGImageSource::with_data(&data, None) }.unwrap();
+        let objects = picture.animation_objects().unwrap();
+        assert_eq!(objects.len(), 2);
+        let mut shown = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            // SAFETY: as above.
+            let image = unsafe { source.image_at_index(i, None) }.unwrap();
+            let layer = CALayer::new();
+            layer.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0)));
+            // SAFETY: an IOSurface is a valid CALayer.contents object.
+            unsafe { layer.setContents(Some(object)) };
+            let pixels = render_layer(&layer, 1, 1);
+            assert_eq!(pixels, rgba(&image).2, "frame {i}");
+            shown.push(pixels);
+        }
+        assert_ne!(shown[0], shown[1]);
     }
 
     #[test]

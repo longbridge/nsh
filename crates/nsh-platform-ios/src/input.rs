@@ -99,9 +99,17 @@ pub(crate) struct InputIvars {
     /// The whole text is selected when the input takes the focus
     /// (`selectTextOnFocus`).
     select_on_focus: Cell<bool>,
+    /// The focus the input has selects its text (`began_editing`): `false`
+    /// until it did, `None` without `selectTextOnFocus` and once a press
+    /// passed on to the input came after it ([`Input::place_caret`]).
+    focus_selected: Cell<Option<bool>>,
     /// `autoFocus` was asked for while the view had no window, where UIKit
     /// answers `false` to `becomeFirstResponder`: taken once it is in one.
     focus_when_shown: Cell<bool>,
+    /// The input is `disabled` ([`refuses_focus`]).
+    disabled: Cell<bool>,
+    /// The core is giving the input the focus ([`take_asked_focus`]).
+    focus_asked: Cell<bool>,
     /// The text area's focus as last reported ([`Area::set_focus`]).
     /// UIKit calls the delegate's did-begin / did-end-editing only for an
     /// editable text view, so a read-only one reports its own focus; with
@@ -121,6 +129,9 @@ pub(crate) struct InputIvars {
     /// What a sink ([`is_sink`]) stands for to accessibility clients: its
     /// editor's text, selection and selection's rects ([`SinkText`]).
     sink_text: RefCell<Option<SinkText>>,
+    /// What VoiceOver's hint is made of when it is read ([`hint`]): the
+    /// description, the hint and `invalid` alone.
+    help: RefCell<nsh_core::Accessibility>,
 }
 
 /// A change of a text area's width that its text is not laid out for yet,
@@ -173,12 +184,16 @@ impl Default for InputIvars {
             edit_menu: RefCell::new(None),
             edit_interaction: RefCell::new(None),
             select_on_focus: Cell::new(false),
+            focus_selected: Cell::new(None),
             focus_when_shown: Cell::new(false),
+            disabled: Cell::new(false),
+            focus_asked: Cell::new(false),
             focus_reported: Cell::new(false),
             editable_changing: Cell::new(false),
             resize: Cell::new(None),
             resizing: Cell::new(0),
             sink_text: RefCell::new(None),
+            help: RefCell::default(),
         }
     }
 }
@@ -220,6 +235,13 @@ define_class!(
         fn shown_caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
+        }
+
+        /// What is read after the name and the value ([`hint`]).
+        #[unsafe(method_id(accessibilityHint))]
+        fn accessibility_hint(&self) -> Option<Retained<NSString>> {
+            // SAFETY: calling the superclass implementation.
+            hint(self.ivars()).or_else(|| unsafe { msg_send![super(self), accessibilityHint] })
         }
 
         /// A sink's value is its editor's text ([`SinkText`]).
@@ -432,13 +454,24 @@ define_class!(
             }
         }
 
-        /// UIKit's focus engine passes over an input inside a `disabled`
-        /// view, as Tab does ([`crate::keyboard::in_disabled_subtree`]).
+        /// A tap on a disabled input moves no focus ([`refuses_focus`]).
+        #[unsafe(method(canBecomeFirstResponder))]
+        fn can_become_first_responder(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let native: bool = unsafe { msg_send![super(self), canBecomeFirstResponder] };
+            native && !refuses_focus(self.as_ref())
+        }
+
+        /// UIKit's focus engine passes over a disabled input and one inside
+        /// a `disabled` view, as Tab does ([`refuses_focus`],
+        /// [`crate::keyboard::in_disabled_subtree`]).
         #[unsafe(method(canBecomeFocused))]
         fn can_become_focused(&self) -> bool {
             // SAFETY: calling the superclass implementation.
             let native: bool = unsafe { msg_send![super(self), canBecomeFocused] };
-            native && !crate::keyboard::in_disabled_subtree(self.as_ref())
+            native
+                && !refuses_focus(self.as_ref())
+                && !crate::keyboard::in_disabled_subtree(self.as_ref())
         }
 
         #[unsafe(method(didMoveToWindow))]
@@ -894,6 +927,13 @@ define_class!(
             unsafe { msg_send![super(self), caretRectForPosition: position] }
         }
 
+        /// What is read after the name and the value ([`hint`]).
+        #[unsafe(method_id(accessibilityHint))]
+        fn accessibility_hint(&self) -> Option<Retained<NSString>> {
+            // SAFETY: calling the superclass implementation.
+            hint(self.ivars()).or_else(|| unsafe { msg_send![super(self), accessibilityHint] })
+        }
+
         /// A sink's value is its editor's text ([`SinkText`]).
         #[unsafe(method_id(accessibilityValue))]
         fn sink_accessibility_value(&self) -> Option<Retained<NSString>> {
@@ -1194,13 +1234,24 @@ define_class!(
             }
         }
 
-        /// UIKit's focus engine passes over an input inside a `disabled`
-        /// view, as Tab does ([`crate::keyboard::in_disabled_subtree`]).
+        /// A tap on a disabled input moves no focus ([`refuses_focus`]).
+        #[unsafe(method(canBecomeFirstResponder))]
+        fn can_become_first_responder(&self) -> bool {
+            // SAFETY: calling the superclass implementation.
+            let native: bool = unsafe { msg_send![super(self), canBecomeFirstResponder] };
+            native && !refuses_focus(self.as_ref())
+        }
+
+        /// UIKit's focus engine passes over a disabled input and one inside
+        /// a `disabled` view, as Tab does ([`refuses_focus`],
+        /// [`crate::keyboard::in_disabled_subtree`]).
         #[unsafe(method(canBecomeFocused))]
         fn can_become_focused(&self) -> bool {
             // SAFETY: calling the superclass implementation.
             let native: bool = unsafe { msg_send![super(self), canBecomeFocused] };
-            native && !crate::keyboard::in_disabled_subtree(self.as_ref())
+            native
+                && !refuses_focus(self.as_ref())
+                && !crate::keyboard::in_disabled_subtree(self.as_ref())
         }
 
         /// A read-only text area can take the focus (its text is still
@@ -1501,11 +1552,61 @@ fn clipped_paste(view: &UIView, range: NSRange, text: Retained<NSString>) -> Ret
     }
 }
 
+/// What VoiceOver reads after an input's name and value: that it is invalid,
+/// its description and its hint. The value stays what the user typed, so the
+/// state is said here, in the language the app's text shows in by then.
+fn hint(ivars: &InputIvars) -> Option<Retained<NSString>> {
+    let help = ivars.help.borrow();
+    let words = ivars
+        .target
+        .borrow()
+        .load()
+        .map_or(crate::state_words::DEFAULT, |target| target.state_words());
+    help.help_text(help.state.invalid.then_some(words.invalid))
+        .as_deref()
+        .map(NSString::from_str)
+}
+
 /// The ivars of input view `view` (a field or a text area).
 fn ivars_of(view: &UIView) -> Option<&InputIvars> {
     view.downcast_ref::<Field>()
         .map(|f| f.ivars())
         .or_else(|| view.downcast_ref::<Area>().map(|a| a.ivars()))
+}
+
+/// Whether input view `view` refuses the focus a tap or a key would give it:
+/// its input is disabled, or a view around it is. The core blurs one that
+/// has the focus as it turns disabled, but UIKit would still give it to one
+/// tapped later: the app would hear a focus and a blur, and an [`Area`]'s
+/// caret would move.
+fn refuses_focus(view: &UIView) -> bool {
+    let Some(ivars) = ivars_of(view) else {
+        return false;
+    };
+    if ivars.focus_asked.get() {
+        return false;
+    }
+    let mut around = view.superview();
+    while let Some(v) = around {
+        if v.downcast_ref::<crate::native_view::NshView>()
+            .is_some_and(|v| v.disabled())
+        {
+            return true;
+        }
+        around = v.superview();
+    }
+    ivars.disabled.get()
+}
+
+/// Gives `view` the focus the core asks for (`focus()`, `autoFocus`). The
+/// core asks for none on an input that is disabled as the update ends; in
+/// the middle of its batch the view around it may not be enabled yet
+/// ([`refuses_focus`]).
+pub(crate) fn take_asked_focus(view: &UIView) {
+    let Some(ivars) = ivars_of(view) else { return };
+    ivars.focus_asked.set(true);
+    view.becomeFirstResponder();
+    ivars.focus_asked.set(false);
 }
 
 /// Takes the focus `autoFocus` asks for. UIKit answers `false` to
@@ -1518,7 +1619,7 @@ fn auto_focus_now(view: &UIView) {
     let Some(ivars) = ivars_of(view) else { return };
     if view.window().is_some() {
         ivars.focus_when_shown.set(false);
-        view.becomeFirstResponder();
+        take_asked_focus(view);
     } else {
         ivars.focus_when_shown.set(true);
     }
@@ -1530,7 +1631,7 @@ fn take_owed_focus(view: &UIView) {
     let Some(ivars) = ivars_of(view) else { return };
     if ivars.focus_when_shown.get() && view.window().is_some() {
         ivars.focus_when_shown.set(false);
-        view.becomeFirstResponder();
+        take_asked_focus(view);
     }
 }
 
@@ -2127,6 +2228,17 @@ pub(crate) fn selection(view: &UIView) -> Option<(u32, u32)> {
     }
 }
 
+/// Whether an input view's text is selected, all of it.
+fn selects_all(view: &UIView) -> bool {
+    // SAFETY: UITextField and UITextView adopt UITextInput.
+    let length: isize = unsafe {
+        let begin: Retained<AnyObject> = msg_send![view, beginningOfDocument];
+        let end: Retained<AnyObject> = msg_send![view, endOfDocument];
+        msg_send![view, offsetFromPosition: &*begin, toPosition: &*end]
+    };
+    length > 0 && selection(view) == Some((0, length as u32))
+}
+
 /// The caret at the end of the selection of an input view, in the input's
 /// coordinates (its container), drawn or not.
 pub(crate) fn caret(view: &UIView) -> Option<Bounds<Points>> {
@@ -2185,7 +2297,14 @@ pub(crate) fn text_view_focused(target: &EventTarget, view: &UITextView, focused
 /// drag, a Shift-click) is the user's and stays.
 pub(crate) fn began_editing(view: &UIView) {
     // Not when the focus is only taken back after a change of `readOnly`.
-    if !ivars_of(view).is_some_and(|i| i.select_on_focus.get() && !i.editable_changing.get()) {
+    let Some(ivars) = ivars_of(view) else { return };
+    if ivars.editable_changing.get() {
+        return;
+    }
+    ivars
+        .focus_selected
+        .set(ivars.select_on_focus.get().then_some(false));
+    if !ivars.select_on_focus.get() {
         return;
     }
     let began = selection(view);
@@ -2196,8 +2315,10 @@ pub(crate) fn began_editing(view: &UIView) {
         let Some(view) = weak.into_inner(mtm).load() else {
             return;
         };
+        let Some(ivars) = ivars_of(&view) else { return };
+        let asked = ivars.focus_selected.take();
         // Blurred meanwhile, or the prop was turned off.
-        if !view.isFirstResponder() || !ivars_of(&view).is_some_and(|i| i.select_on_focus.get()) {
+        if !view.isFirstResponder() || !ivars.select_on_focus.get() {
             return;
         }
         let now = selection(&view);
@@ -2206,6 +2327,7 @@ pub(crate) fn began_editing(view: &UIView) {
         }
         // Reported as any other selection change, by the delegate.
         set_selection(&view, 0, u32::MAX);
+        ivars.focus_selected.set(asked.map(|_| true));
     });
 }
 
@@ -2555,7 +2677,48 @@ impl Input {
 
     /// Selects `start..end` of the text.
     pub(crate) fn select(&self, start: u32, end: u32) {
-        set_selection(self.editor_view(), start, end);
+        // A queued replacement can race the start of composition. Moving the
+        // caret would disturb the IME even though insert_text rejects the edit.
+        let view = self.editor_view();
+        if marked_text(view).is_none() {
+            set_selection(view, start, end);
+        }
+    }
+
+    /// Puts the caret where a tap at `at` (the input's coordinates) would
+    /// (`Command::SetSelectionAt`, after the focus a press passed on to the
+    /// input gave it): nothing while it is not edited, nor over the text
+    /// that focus selects (`selectTextOnFocus`), as a tap's.
+    pub(crate) fn place_caret(&self, at: nsh_core::geometry::Point<Points>) {
+        let view = self.editor_view();
+        if !view.isFirstResponder() {
+            return;
+        }
+        // Selected on a later turn ([`began_editing`]), or already: taking
+        // the focus can run that turn.
+        match ivars_of(view).and_then(|i| i.focus_selected.take()) {
+            Some(false) => return,
+            Some(true) if selects_all(view) => return,
+            _ => {}
+        }
+        let point = CGPoint::new(at.x.0.into(), at.y.0.into());
+        let point = view.convertPoint_fromView(point, Some(&self.container));
+        // SAFETY: UITextField and UITextView adopt UITextInput.
+        unsafe {
+            let position: Option<Retained<AnyObject>> =
+                msg_send![view, closestPositionToPoint: point];
+            let Some(position) = position else { return };
+            let caret: Option<Retained<AnyObject>> =
+                msg_send![view, textRangeFromPosition: &*position, toPosition: &*position];
+            let _: () = msg_send![view, setSelectedTextRange: caret.as_deref()];
+        }
+    }
+
+    /// Whether the input is `disabled` ([`refuses_focus`]).
+    pub(crate) fn set_disabled(&self, disabled: bool) {
+        if let Some(ivars) = ivars_of(self.editor_view()) {
+            ivars.disabled.set(disabled);
+        }
     }
 
     /// Applies a configuration; switching `multiline` swaps the editor.
@@ -2578,6 +2741,10 @@ impl Input {
             // What a sink stands for to accessibility clients, which can
             // arrive (with the view's props) before this configuration.
             let sink_text = ivars_of(self.editor_view()).and_then(|i| i.sink_text.take());
+            let help = ivars_of(self.editor_view())
+                .map(|i| i.help.take())
+                .unwrap_or_default();
+            let disabled = ivars_of(self.editor_view()).is_some_and(|i| i.disabled.get());
             self.editor_view().removeFromSuperview();
             self.editor = if config.multiline {
                 Editor::Area {
@@ -2597,6 +2764,8 @@ impl Input {
                 .setAccessibilityIdentifier(identifier.as_deref());
             if let Some(ivars) = ivars_of(self.editor_view()) {
                 ivars.sink_text.replace(sink_text);
+                ivars.help.replace(help);
+                ivars.disabled.set(disabled);
             }
             self.set_text(&text);
             self.set_content(self.content);
@@ -3646,6 +3815,20 @@ fn sink_frame(ivars: &InputIvars) -> Option<CGRect> {
 }
 
 impl Input {
+    /// What the input's hint is made of ([`hint`]), from its accessibility
+    /// properties.
+    pub(crate) fn set_accessibility_help(&self, from: &nsh_core::Accessibility) {
+        if let Some(ivars) = ivars_of(self.editor_view()) {
+            let mut help = nsh_core::Accessibility {
+                description: from.description.clone(),
+                hint: from.hint.clone(),
+                ..Default::default()
+            };
+            help.state.invalid = from.state.invalid;
+            ivars.help.replace(help);
+        }
+    }
+
     /// What the sink stands for to accessibility clients, from the input's
     /// accessibility value ([`SinkText`]); `None` for any other input.
     pub(crate) fn set_accessibility_value(

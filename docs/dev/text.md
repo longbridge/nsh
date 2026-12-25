@@ -126,6 +126,14 @@
   or for flush-left text any width from its widest line to the one measured, and tall enough) takes those lines
   instead of typesetting them again (`Measured::fits`), so a measure and the layout after it, `first_baseline`'s
   too, break the lines once. A text cut by `numberOfLines` is measured by CoreText alone and typeset again.
+- Under a fixed `lineHeight` CoreText places a baseline a whole number of points below its line's top. Laying a text out
+  on macOS and iOS then moves all its lines together to the device pixel a browser has them on
+  (`core_text::strut_baseline`, CSS's half-leading as Blink rounds it: the ascent and descent to device pixels, the half
+  above them down to one, the font's line gap left out, which CoreText adds below the line), so 12/16 text of the system
+  font stands at 12.5 on a 2x screen, not at 13. The lines' boxes stay, and with them the carets and selections. An
+  attachment that would stick out of its line, or that grows it, keeps the whole text where CoreText placed it. The
+  engine reads the screen's scale from the `DeviceScale` it shares with its surface, which sets it before it tells the
+  core of a new pixel ratio; the core then prepares every text again (`Core::pixel_ratio_changed`).
 - A text its line limit cuts shows all of itself in a hint while the pointer rests on it (`core/cut_text.rs`), as
   AppKit's expansion tooltips do, with no API: whether a text is cut is the framework's to know, not the app's to work
   out. A text that can be cut hears `MouseEnter` / `MouseLeave` (one bit of its mounted events, no `Touch`); the pointer
@@ -284,8 +292,9 @@
   app's items alone to their popup, GTK builds the popover from `app_menu` alone, iOS 16's `menu_with` uses the app's
   items alone (groups between separators are inline sections; iOS 15 shows no menu when `contextMenu` is set), and
   Android's `SelectableView.onCreateActionMode` adds only the app's items (`encode.rs` `context_menu`, a count of `-1`
-  when unset; an empty menu hides the toolbar without clearing the selection), with their icons (`loadIcons`: AOSP's
-  toolbar shows no app's icon; ColorOS's shows every item's in the overflow and leaves a gap for an item without one).
+  when unset; an empty menu hides the toolbar without clearing the selection), with their icons (`loadIcons`: the
+  toolbar shows them in its overflow, for items of the group `android.R.id.textAssist` alone, so an item with an icon
+  is in that group; ColorOS's leaves a gap for an item without one).
   The web shows the browser's menu alone: the browser's renderer drops the prop.
 - **Color changes**: a text whose spans change only their colors (text, decoration and background) or which of them
   are hidden keeps its typesetting, measurements and layout where the platform draws colors from the text it mounts
