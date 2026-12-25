@@ -2628,6 +2628,17 @@ fn canvas_arguments_may_draw_on_their_context() {
         offsets.shadowOffsetY = 1;
         if (!kept.deref()) throw new Error("the recording uses a freed value");
 
+        let dash;
+        const lines = new OffscreenCanvas(9, 9).getContext("2d");
+        const found = { configurable: true, get() { dash = this; } };
+        Object.defineProperty(Array.prototype, "__av", found);
+        lines.setLineDash([1, 2, 3]);
+        delete Array.prototype.__av;
+        const read = { get() { dash = null; lines.setLineDash([]); return 1; } };
+        Object.defineProperty(dash, 0, read);
+        const pattern = String(lines.getLineDash());
+        if (pattern !== "1,2,3,1,2,3") throw new Error(pattern);
+
         const canvas = new OffscreenCanvas(10, 10);
         const cx = canvas.getContext("2d");
         cx.fillRect({ get __av() { cx.strokeRect(5, 6, 7, 8); return 42; } }, 2, 3, 4);

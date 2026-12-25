@@ -1031,7 +1031,11 @@ native!(
     get_line_dash,
     |cx, this, _a| {
         let kept = recording(cx, this).and_then(|r| r.state.get("lineDash"));
+        // SAFETY: a dup, freed below: reading the array may run JS that sets
+        // the dash, which frees the state's.
+        let kept = kept.map(|v| unsafe { qjs::JS_DupValue(cx, v) });
         let mut d = kept.map(|v| numbers(cx, v)).unwrap_or_default();
+        free_values(cx, kept);
         if d.len() % 2 == 1 {
             d.extend_from_within(..);
         }
