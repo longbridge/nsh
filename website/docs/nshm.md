@@ -1103,6 +1103,21 @@ A Rust nshm can export TSX as well, by the same `"exports"` in an `nsh.json` bes
 
 An nshm lists the nshm it needs in its `nsh.json` `"dependencies"`, in the app's form: from crates.io or Git, with a version requirement as wide as it works with, so that apps and the other nshm they use can agree on one version. A published nshm cannot depend on a directory, nor name `"targets"`: the app chooses where what it links goes ([Using an nshm](#using-an-nshm)). The app's own entry for a package decides where it comes from: an app can take an nshm its nshm depend on from a fork or a local directory while their version requirements still apply.
 
+An nshm's Rust can use another nshm's crate: a barcode scanner built on a camera nshm, for example. The scanner depends on the camera in its `Cargo.toml` as usual. It also lists the camera in an `nsh.json` beside that `Cargo.toml`, from the same source and with the same version requirement:
+
+```json
+{
+  "exports": {},
+  "dependencies": { "acme-camera": "^1" }
+}
+```
+
+An app that installs only the scanner then links both, and the camera's `#[native_module]` and `#[native_components]` entries run too. In an app with no crate of its own, the Cargo dependency alone is not enough. It builds in the camera's code but does not register its native components, so they stay empty.
+
+- **Keep `"exports"`, even empty.** Beside a `Cargo.toml`, `nsh` reads `nsh.json` as the nshm's own only when it has `"exports"` or `"platform"`. Any other `nsh.json` there counts as an app's, such as a demo of the nshm, and its `"dependencies"` are ignored.
+- **The Rust nshm you list needs a `#[native_module]` at its crate's root.** Leave the function empty when it exports nothing to TSX.
+- **Publish the `nsh.json` with the crate.** If `Cargo.toml` has an `include` list, add the file to it.
+
 ### Build scripts
 
 When an app's crate, or an nshm it uses, asks for another NSH version than the `nsh` building it, nsh builds it

@@ -65,11 +65,12 @@ use nsh_core::{
     ViewKind,
     desktop::{ResizeEdge, WindowControl},
     element::PropEnum,
-    geometry::{Points, point},
+    geometry::{Point, Points, point},
     input::{
-        self, AuxClickTracker, Candidate, ContextMenuTarget, Gate, Grab, GrabOptions, HitArea,
-        Link, PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, TapCounter, VelocityTracker,
-        WheelLatch, WheelStep, ZOOM_IDLE, has_press, laid_out, latch_holds, transforms,
+        self, AuxClickTracker, Candidate, ContextMenuTarget, CrossScroll, Gate, Grab, GrabOptions,
+        HitArea, Link, PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, TapCounter,
+        VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE, has_press, laid_out, latch_holds,
+        transforms,
     },
     tailwind::state::{HOVERED, PRESSED},
 };
@@ -252,6 +253,8 @@ struct Pointer {
 /// A touchpad scroll gesture.
 struct Wheel {
     view: NshView,
+    /// Its other axis.
+    cross: CrossScroll<NshView>,
     /// Accumulated deltas, for the velocity.
     total: (f32, f32),
     velocity: VelocityTracker,
@@ -1162,9 +1165,14 @@ fn wheel_event(
                 |v| v.state().events.contains(EventKind::Wheel),
                 |v| v.kind() == ViewKind::Scroll,
             )?;
+            // As the scroll views take it: Shift turns notches horizontal.
+            let horizontal = match step {
+                WheelStep::Discrete { horizontal, .. } => horizontal,
+                _ => dx.abs() > dy.abs(),
+            };
             let along = input::wheel_along(
                 view.state().props.pan_activation,
-                dx.abs() > dy.abs(),
+                horizontal,
                 state.contains(gdk::ModifierType::CONTROL_MASK),
             );
             Some((view, takes && along && !native_scrolls))
@@ -3601,6 +3609,19 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
     };
     if let Some(w) = wheel {
         crate::scroll::cancel_input(surface, &w.view);
+        // One that stays shown ends its scroll as when the fingers lift.
+        match w.cross.joined() {
+            Some(across) if inside(across) => crate::scroll::cancel_input(surface, across),
+            Some(across) => crate::scroll::wheel_end(surface, across, 0.0, 0.0),
+            None => {}
+        }
+    }
+    let across = {
+        let mut wheel = input.wheel.borrow_mut();
+        wheel.as_mut().and_then(|w| w.cross.leave(inside))
+    };
+    if let Some(across) = across {
+        crate::scroll::cancel_input(surface, &across);
     }
     if input
         .latch
@@ -3992,6 +4013,31 @@ fn scroll_target(surface: &Surface, x: f32, y: f32, dx: f32, dy: f32) -> Option<
     )
 }
 
+/// Where a touchpad scroll beginning at `(x, y)` by `(dx, dy)` goes: the
+/// view [`scroll_target`] picks, and those that take its other axis.
+fn touchpad_target(
+    surface: &Surface,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+) -> Option<(NshView, CrossScroll<NshView>)> {
+    let hit = pick(&event_root(surface), x, y)?;
+    if hit.native.as_ref().is_some_and(scrolls_itself) {
+        return None;
+    }
+    let (views, delta) = (chain(&hit.view), point(Points(dx), Points(dy)));
+    let axis = |v: &NshView| v.state().scroll.as_ref().map(|s| s.horizontal);
+    let takes = |v: &NshView| takes_delta(v, delta);
+    let target = input::scroll_target(views.clone(), delta.x, delta.y, axis, takes);
+    input::touchpad_target(views, target, delta, axis, takes_delta, pans_freely)
+}
+
+/// Whether scroll view `view` can move by `delta`.
+fn takes_delta(view: &NshView, delta: Point<Points>) -> bool {
+    view.kind() == ViewKind::Scroll && crate::scroll::can_scroll(view, delta.x.0, delta.y.0)
+}
+
 /// Points one wheel notch scrolls a view `extent` points long, as
 /// GtkScrolledWindow does.
 fn notch(extent: f32) -> f32 {
@@ -4066,34 +4112,46 @@ fn wheel_input(
                 _ => None,
             };
             if let Some(held) = held {
-                let target = scroll_target(surface, x, y, dx, dy);
-                if target.as_ref() == Some(&held) {
-                    *input.wheel.borrow_mut() = Some(new_wheel(held, time));
-                } else {
-                    input.wheel.borrow_mut().take();
-                    crate::scroll::wheel_end(surface, &held, 0.0, 0.0);
+                match touchpad_target(surface, x, y, dx, dy) {
+                    Some((view, cross)) if view == held => {
+                        *input.wheel.borrow_mut() = Some(new_wheel(held, cross, time));
+                    }
+                    _ => {
+                        input.wheel.borrow_mut().take();
+                        crate::scroll::wheel_end(surface, &held, 0.0, 0.0);
+                    }
                 }
             }
             if input.wheel.borrow().is_none() {
-                let Some(view) = scroll_target(surface, x, y, dx, dy) else {
+                let Some((view, cross)) = touchpad_target(surface, x, y, dx, dy) else {
                     return false;
                 };
-                *input.wheel.borrow_mut() = Some(new_wheel(view.clone(), time));
+                *input.wheel.borrow_mut() = Some(new_wheel(view.clone(), cross, time));
                 crate::scroll::wheel_begin(surface, &view);
             }
-            let view = {
+            let (view, step) = {
                 let mut wheel = input.wheel.borrow_mut();
                 let Some(w) = wheel.as_mut() else {
                     return false;
                 };
-                w.total.0 += dx;
-                w.total.1 += dy;
+                let step = w.cross.step(point(Points(dx), Points(dy)), takes_delta);
+                let across = step.across.as_ref().map_or(Point::default(), |(_, by)| *by);
+                w.total.0 += step.own.x.0 + across.x.0;
+                w.total.1 += step.own.y.0 + across.y.0;
                 w.velocity
                     .add(time, point(Points(w.total.0), Points(w.total.1)));
                 w.moved = time;
-                w.view.clone()
+                (w.view.clone(), step)
             };
-            crate::scroll::wheel(surface, &view, dx, dy);
+            if step.own != Point::default() {
+                crate::scroll::wheel(surface, &view, step.own.x.0, step.own.y.0);
+            }
+            if let Some((across, by)) = step.across {
+                if step.joins {
+                    crate::scroll::wheel_begin(surface, &across);
+                }
+                crate::scroll::wheel(surface, &across, by.x.0, by.y.0);
+            }
             true
         }
         WheelInput::Stop => {
@@ -4101,7 +4159,11 @@ fn wheel_input(
                 return false;
             };
             let (vx, vy) = release_velocity(&w.velocity, w.moved, time);
-            crate::scroll::wheel_end(surface, &w.view, vx, vy);
+            let (own, by) = w.cross.split(point(Points(vx), Points(vy)));
+            crate::scroll::wheel_end(surface, &w.view, own.x.0, own.y.0);
+            if let Some(across) = w.cross.joined() {
+                crate::scroll::wheel_end(surface, across, by.x.0, by.y.0);
+            }
             true
         }
     }
@@ -4122,11 +4184,12 @@ fn release_velocity(velocity: &VelocityTracker, moved: f64, time: f64) -> (f32, 
     velocity.velocity()
 }
 
-fn new_wheel(view: NshView, time: f64) -> Wheel {
+fn new_wheel(view: NshView, cross: CrossScroll<NshView>, time: f64) -> Wheel {
     let mut velocity = VelocityTracker::default();
     velocity.add(time, point(Points(0.0), Points(0.0)));
     Wheel {
         view,
+        cross,
         total: (0.0, 0.0),
         velocity,
         moved: time,
@@ -4134,8 +4197,18 @@ fn new_wheel(view: NshView, time: f64) -> Wheel {
     }
 }
 
-/// Fingers resting on the touchpad stop a glide; lifting them without
-/// scrolling ends that.
+/// Whether a touchpad scroll can move `view` together with one across it.
+fn pans_freely(view: &NshView) -> bool {
+    view.kind() == ViewKind::Scroll
+        && view
+            .state()
+            .scroll
+            .as_ref()
+            .is_some_and(|s| s.behavior.pans_freely())
+}
+
+/// Fingers resting on the touchpad stop the glides under them, both of a
+/// diagonal scroll; lifting them without scrolling ends that.
 fn touchpad_hold(surface: &Rc<Surface>, phase: gdk::TouchpadGesturePhase, x: f32, y: f32) -> bool {
     let input = &surface.input;
     if phase == gdk::TouchpadGesturePhase::Begin {
@@ -4145,13 +4218,18 @@ fn touchpad_hold(surface: &Rc<Surface>, phase: gdk::TouchpadGesturePhase, x: f32
         let Some(hit) = pick(&event_root(surface), x, y) else {
             return false;
         };
-        let scroll = chain(&hit.view)
+        let mut scrolls = chain(&hit.view)
             .into_iter()
-            .find(|v| v.kind() == ViewKind::Scroll);
-        let Some(view) = scroll else {
+            .filter(|v| v.kind() == ViewKind::Scroll);
+        let Some(view) = scrolls.next() else {
             return false;
         };
-        let mut wheel = new_wheel(view.clone(), 0.0);
+        // The innermost is held; those around it (a table's rows around its
+        // columns) may glide too.
+        for around in scrolls.filter(pans_freely) {
+            crate::scroll::catch(surface, &around);
+        }
+        let mut wheel = new_wheel(view.clone(), CrossScroll::default(), 0.0);
         wheel.held = true;
         *input.wheel.borrow_mut() = Some(wheel);
         crate::scroll::wheel_begin(surface, &view);
@@ -4567,6 +4645,60 @@ mod tests {
                 assert_eq!(v.state().states & HOVERED, 0);
             }
             assert_ne!(outer.state().states & HOVERED, 0);
+        });
+    }
+
+    #[test]
+    fn resting_fingers_stop_both_glides_of_a_diagonal_scroll() {
+        use nsh_core::{MountItem, geometry::size};
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            for rests in [false, true] {
+                // Columns that scroll across rows that do.
+                let surface = surface();
+                for (id, parent, height) in [(2, ROOT_ID, 400.0), (4, 2, 9000.0)] {
+                    apply(
+                        &surface,
+                        &[
+                            MountItem::Create {
+                                id,
+                                kind: ViewKind::Scroll,
+                            },
+                            MountItem::Insert {
+                                parent,
+                                child: id,
+                                before: None,
+                            },
+                            MountItem::Frame {
+                                id,
+                                frame: frame(0.0, 0.0, 300.0, height),
+                            },
+                            MountItem::ScrollContent {
+                                id,
+                                size: size(Points(9000.0), Points(9000.0)),
+                            },
+                        ],
+                    );
+                }
+                let (rows, columns) = (view(&surface, 2), view(&surface, 4));
+                columns.state_mut().scroll.as_mut().unwrap().horizontal = true;
+                let input = |dx: f32, dy: f32, time: f64, step: WheelInput| {
+                    wheel_input(&surface, 100.0, 100.0, dx, dy, time, step)
+                };
+                for i in 0..10 {
+                    let time = 1000.0 + 10.0 * f64::from(i);
+                    assert!(input(10.0, 12.0, time, WheelInput::Touchpad));
+                }
+                assert!(input(0.0, 0.0, 1092.0, WheelInput::Stop));
+                if rests {
+                    let begin = gdk::TouchpadGesturePhase::Begin;
+                    assert!(touchpad_hold(&surface, begin, 100.0, 100.0));
+                }
+                let glides = [&rows, &columns].map(|v| crate::scroll::catch(&surface, v));
+                assert_eq!(glides, [!rests; 2]);
+            }
         });
     }
 

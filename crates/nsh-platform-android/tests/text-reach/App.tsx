@@ -1,9 +1,14 @@
-import { mount, Text, View } from "nsh";
+import { List, type ListRef, mount, signal, Text, View } from "nsh";
 import { MenuButton } from "nsh/base";
 
 const items = [{ id: "share", label: "Share" }];
 
-/** Menu buttons that need no view of their own, beside each other and a text. */
+const saved = signal(0);
+const read = signal(0);
+const rows = Array.from({ length: 500 }, (_, i) => i);
+let list!: ListRef;
+
+/** Menu buttons that need no view of their own, beside each other and a text; and texts that change, some of them in a list. */
 mount(() => (
   <View style={{ flex: 1, padding: 80, gap: 16 }}>
     <MenuButton accessibilityLabel="Sort" items={items}>
@@ -15,5 +20,21 @@ mount(() => (
       </View>
     </MenuButton>
     <Text>Beside the menus</Text>
+    <Text onPress={() => saved.set(saved() + 1)}>Save</Text>
+    <Text accessibilityLiveRegion="polite">{`Saved ${saved()}`}</Text>
+    <Text>{`Sent ${saved()}`}</Text>
+    <Text onPress={() => read.set(read() + 1)}>Read</Text>
+    <Text onPress={() => list.scrollToIndex({ index: 300, animated: false })}>Jump</Text>
+    <Text onPress={() => list.scrollToIndex({ index: 0, animated: false })}>Back</Text>
+    <List ref={list} each={rows} estimatedItemSize={40} accessibilityLabel="Rows" style={{ height: 200 }}>
+      {(row) => (
+        <View style={{ height: 40 }}>
+          <Text accessibilityLiveRegion="polite">{`Row ${row()} read ${read()}`}</Text>
+          <View accessibilityLiveRegion="polite">
+            <Text>{`In ${row()} read ${read()}`}</Text>
+          </View>
+        </View>
+      )}
+    </List>
   </View>
 ));

@@ -510,14 +510,18 @@ pub(crate) fn set_bounds(hwnd: HWND, frame: &WindowFrame) {
 }
 
 /// Restores a visible `hwnd` out of full screen, maximized, or minimized mode
-/// into normal mode (including a minimized window with `WPF_RESTORETOMAXIMIZED`).
+/// into normal mode without activating it (including a minimized window with
+/// `WPF_RESTORETOMAXIMIZED`, which needs a second non-activating restore after
+/// leaving minimized state).
 fn restore_normal(hwnd: HWND) {
     window::set_full_screen(hwnd, false);
     // SAFETY: plain calls on a live window.
     unsafe {
         if zoomed(hwnd) || IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if zoomed(hwnd) {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
         }
     }
 }
@@ -1265,5 +1269,71 @@ mod tests {
             SetThreadDpiAwarenessContext(previous);
         }
         refresh();
+    }
+
+    #[test]
+    fn restore_normal_restores_maximized_and_minimized_from_maximized_without_activating() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
+
+        let surface = Surface::new(Default::default());
+        let other = window::create(
+            &surface,
+            "NSH restore_normal active",
+            (240, 180),
+            None,
+            false,
+        )
+        .unwrap();
+        let hwnd =
+            window::create(&surface, "NSH restore_normal test", (320, 240), None, false).unwrap();
+        // SAFETY: plain Win32 window state transitions on this test's own windows.
+        unsafe {
+            let _ = ShowWindow(other, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            assert!(zoomed(hwnd));
+            let _ = SetActiveWindow(other);
+            let active_before = GetActiveWindow();
+            assert_eq!(
+                active_before, other,
+                "control window must be active before restoring maximized window"
+            );
+            restore_normal(hwnd);
+            assert!(!zoomed(hwnd), "maximized window must return to normal");
+            assert!(!IsIconic(hwnd).as_bool());
+            assert_eq!(
+                GetActiveWindow(),
+                active_before,
+                "restoring maximized window must not steal active window"
+            );
+
+            // Minimize from maximized (sets WPF_RESTORETOMAXIMIZED).
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            assert!(IsIconic(hwnd).as_bool());
+            let _ = SetActiveWindow(other);
+            let active_before = GetActiveWindow();
+            assert_eq!(
+                active_before, other,
+                "control window must be active before restoring minimized window"
+            );
+            restore_normal(hwnd);
+            assert!(
+                !IsIconic(hwnd).as_bool(),
+                "minimized window must leave minimized state"
+            );
+            assert!(
+                !zoomed(hwnd),
+                "minimized-from-maximized window must also leave maximized state"
+            );
+            assert_eq!(
+                GetActiveWindow(),
+                active_before,
+                "restoring minimized-from-maximized window must not steal active window"
+            );
+
+            let _ = DestroyWindow(hwnd);
+            let _ = DestroyWindow(other);
+        }
     }
 }

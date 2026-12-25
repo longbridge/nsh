@@ -31,6 +31,7 @@ use crate::{
         virtual_list::{self, RowFn, SeparatorFn, VirtualListEl},
     },
     geometry::Points,
+    keymap::{KeyFocus, KeyMatch},
     list_diff::{ListDiff, longest_increasing},
     tailwind::ClassList,
 };
@@ -9120,7 +9121,11 @@ impl<M: TextEngine> Core<M> {
                 answer.borrow_mut().deliver(available);
                 return;
             }
-            AudioAction::Open { mut command, sink } => {
+            AudioAction::Open {
+                mut command,
+                sink,
+                blob,
+            } => {
                 debug_assert!(matches!(
                     command,
                     AudioCommand::Load { .. }
@@ -9174,6 +9179,13 @@ impl<M: TextEngine> Core<M> {
                     return;
                 }
                 self.components.audio.insert(command.id(), sink.clone());
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.open_from_file(&command, blob, &sink) {
+                    return;
+                }
+                // The browser fetches its own URLs.
+                #[cfg(target_arch = "wasm32")]
+                drop(blob);
                 (command, sink)
             }
             AudioAction::Command(command) => {
@@ -9190,17 +9202,94 @@ impl<M: TextEngine> Core<M> {
                 if command.ends() {
                     sink.close();
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.hold_audio(&command) {
+                    return;
+                }
                 (command, sink)
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let ended = command.ends().then(|| command.id());
+        self.send_audio(command, &sink);
+        // After the close left: its file goes.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = ended {
+            self.release_audio(id);
+        }
+    }
+
+    pub(super) fn send_audio(
+        &mut self,
+        command: crate::audio::AudioCommand,
+        sink: &crate::audio::AudioSink,
+    ) {
         match self.audio.clone() {
-            Some(backend) => backend.command(command, &sink),
+            Some(backend) => backend.command(command, sink),
             None => {
                 let _ = self.apply_op(Op::Command {
                     id: crate::ROOT_ID,
                     command: Command::Audio(command),
                 });
             }
+        }
+    }
+
+    /// Runs the handler of a view's binding, with the text typed or else the
+    /// keystroke as written.
+    fn run_view_key(&mut self, binding: u32, typed: Option<String>) {
+        let found = self.components.executor.keys.borrow().handler(binding);
+        // A binding removed since the platform matched it.
+        if let Some((text, handler)) = found {
+            let text = typed.map_or(text, Rc::from);
+            let result = caught(|| handler(&text));
+            self.apply_actions();
+            if let Err(message) = result {
+                log::error!(target: "js", "a keyboard shortcut failed: {message}");
+            }
+        }
+    }
+
+    /// The key that fired `binding` goes on to the bindings below it, as if
+    /// that one were not there.
+    fn pass_key(&mut self, binding: u32) {
+        let _entered = self.components.runtime.enter();
+        let keymap = self.keymap();
+        let Some(keystroke) = keymap
+            .bindings()
+            .iter()
+            .find(|b| b.id == binding)
+            .map(|b| b.keystroke)
+        else {
+            return;
+        };
+        let focus = self
+            .focus
+            .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id));
+        let window = focus.map_or(crate::ROOT_ID, |(key, _)| self.key_window(key));
+        let focus = KeyFocus {
+            editing: focus.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
+            ..KeyFocus::default()
+        };
+        let mut below = binding;
+        loop {
+            let found = keymap.find_below(below, window, keystroke, focus, false);
+            let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
+                return;
+            };
+            if id < crate::element::keys::FIRST_ID {
+                self.events.push(JsEvent::Event(
+                    crate::ROOT_ID,
+                    EventKind::KeyCommand,
+                    EventPayload::Value(crate::PayloadValue::Number(f64::from(id))),
+                ));
+            } else {
+                self.run_view_key(id, None);
+            }
+            if matches!(found, KeyMatch::Fire(_)) {
+                return;
+            }
+            below = id;
         }
     }
 
@@ -9220,6 +9309,7 @@ impl<M: TextEngine> Core<M> {
             }
             Action::FocusBack { to, from, past } => self.focus_back = Some((to, from, past)),
             Action::FocusOrigin { to } => self.note_focus_origin(to),
+            Action::PassKey { binding } => self.pass_key(binding),
             Action::Dialog(mut dialog, answer) => {
                 dialog.id = self.components.next_dialog;
                 self.components.next_dialog += 1;
@@ -9289,6 +9379,8 @@ impl<M: TextEngine> Core<M> {
             Action::MainThread(task) => self.components.main_thread.push(task),
             #[cfg(not(target_arch = "wasm32"))]
             Action::VideoWritten(written) => self.video_written(written),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::AudioWritten(written) => self.audio_written(written),
             Action::BuiltInScrollbars(source, theme) => {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))
             }
@@ -10352,16 +10444,7 @@ impl<M: TextEngine> Core<M> {
                     }
                     return true;
                 }
-                let found = self.components.executor.keys.borrow().handler(binding);
-                // A binding removed since the platform matched it.
-                if let Some((text, handler)) = found {
-                    let text = typed.map_or(text, Rc::from);
-                    let result = caught(|| handler(&text));
-                    self.apply_actions();
-                    if let Err(message) = result {
-                        log::error!(target: "js", "a keyboard shortcut failed: {message}");
-                    }
-                }
+                self.run_view_key(binding, typed);
                 true
             }
             // A view's menu item runs here; JS's go to JS. A context menu
