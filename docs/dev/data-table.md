@@ -41,17 +41,22 @@ The table is a body, a hit layer over it and a header (`view.rs`), from the bott
   `sticky`). The cells a scroll needs come with the next commit, which moves the body with them;
 - the *hit layer* over it is a vertical scroll view of a horizontal one of an empty box of the content's size (no
   shorter than the viewport, so the columns scroll from below the last row, and from the body of a table with no rows; over what the app put in the `empty` slot, which lies above the layer, a wheel
-  moves the columns from the slot's box, and over what it put in `loadingView` the rows and the columns). The
-  platforms scroll it as they scroll any scroll view (inertia, scroll bars, wheel, touch), and its box takes presses,
+  moves the columns from the slot's box, and over what it put in `loadingView` the rows and the columns; along rows that all show, it is the page's). The
+  platforms scroll it as they scroll any scroll view (inertia, scroll bars, wheel, touch; diagonal touchpad scrolls
+  move both, and what the table cannot take scrolls the page around it), and its box takes presses,
   hovers and the context menu. It draws nothing but its scroll bars (the platform's indicator, or the built-in
   `Scrollbar` of the app's theme, both the scroll view's own), which lie over the rows' backgrounds this way: with
-  the body above, a striped, hovered or selected row would cover the bar;
+  the body above, a striped, hovered or selected row would cover the bar.
+  On Android the body is a row group and the box no element, so that TalkBack reads the rows as the scroll view's
+  content (`rows_read_in_scroll`; [pitfalls](pitfalls.md));
 - the *header* above them is interactive: group labels, titles, resize handles and the drop line of a column being moved.
 
 A press on a cell `renderCell` draws is passed on into it first (`Dt::press_with`): the cell's view, registered by
 row and column (`CustomCells`), gets `ElementRef::press_at` with the press, and the core presses the innermost view of
 the app's there that hears presses, with the commit's layout (`Core::press_target`). Only when none takes it does the
 press select and report `onRowPress`. That view gets `onPress`, not press states: the pointer stays on the hit layer.
+An input there takes the focus and the caret instead (`Command::FocusInPlace`, then `Command::SetSelectionAt`): the
+platform puts the caret where a press on the uncovered input would (the GPUI backend leaves it where the focus put it).
 The pointer moving over the body is passed on the same way (`Dt::hover_at`): the cell under it gets
 `ElementRef::hover_at`, and the core hovers the app's views there with the last layout (`Core::pass_hovers`), so their
 `hover:` classes apply and they hear `onMouseEnter`, `onMouseMove` and `onMouseLeave`; the cell it left, or the hit
@@ -90,6 +95,8 @@ and offsets the table scrolls to (`scrollToRow`, revealing the selection) land o
 way on the horizontal axis. On touch devices drags move the content one to one. Web desktop wheels and keys also
 follow a local anchor, so a small input is independent of the table's size. Explicit web desktop drags span the
 full content from the point where they start; releasing the drag restores local following without moving the rows.
+Native desktop wheels would move a scaled table several times as far as the fingers, so there, and only there, the
+table takes the wheel itself (`Dt::pan_by_wheel`); the page around such a table does not scroll from over it.
 At rest the invisible hit layer recenters to where its scrollbar represents the content, keeping one-to-one scroll
 room near the top and bottom edges so a reverse gesture does not accelerate into the end. On the desktops dragging
 the bar reaches the whole content.
@@ -123,9 +130,12 @@ shows: the base plus its share of the room the columns leave free (`grow`, `Colu
 they fill the room exactly. `Dt::sync_room` gives it the room (the viewport less the row header and a terminal's bar)
 whenever that changes; a layout with no area (`display: none` around the table) changes neither, so a hidden table
 keeps its rows and shows them again as they were. A width set by a drag, `setColumnWidth` or `fitColumn` settles the column: it keeps that width
-and no longer grows. `autoFit` (`Dt::auto_fit`, run when the columns or the rows change) measures as `fitColumn` does
-and sets the base without settling or reporting, once per column; `Columns::updated` carries the bases, the settled
-and the fitted columns over by key, as it does the widths the user dragged.
+and no longer grows. `autoFit` measures as `fitColumn` does and sets the base without settling or reporting, once
+per column. `Columns::updated` carries the bases, the settled and the fitted columns over by key.
+Changes to the columns, data, data start or row count try the full sample for each pending column. If it has no
+text, `Dt::report` checks only rows entering the view on scroll. The first text in those rows triggers a fit of
+the full sample, so a short value at the far edge of the sample cannot set the width as it scrolls into range.
+Settled columns never auto-fit.
 Native cells and column fits fold runs of mandatory line breaks (`TextLineBreak::is_mandatory`) into spaces.
 `copy`, `dump` and `renderCell` read the original text.
 
@@ -138,7 +148,8 @@ keeps `columns` in sync with that event: passing the previous input sequence aga
 
 The header window lists definition indexes, not column identities. A retained index can point at a different
 key. Its title and controls are rebuilt when the key, title, alignment, sortability or resize setting changes,
-not for width changes alone.
+not for width changes alone. The texts of native cells follow `Dt::columns_rev`, which moves when the sequence of
+keys changes: hovers, selections and width drags read no text again, nor do widths the app writes back.
 
 ## Hidden columns
 

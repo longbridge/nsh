@@ -1223,6 +1223,37 @@ mod streaming {
         }
     }
 
+    #[cfg(feature = "math")]
+    fn formula_reply() -> String {
+        let mut text = String::new();
+        for i in 0..6 {
+            text.push_str(&format!(
+                "Section {i} derives $E = mc^2$, $x = \\frac{{-b \\pm \\sqrt{{b^2 - 4ac}}}}{{2a}}$, $\\int_0^\\infty e^{{-x^2}}\\,dx = \\frac{{\\sqrt{{\\pi}}}}{{2}}$, $\\lim_{{n \\to \\infty}} \\left(1 + \\frac{{1}}{{n}}\\right)^n = e$, $\\sum_{{n=1}}^{{\\infty}} \\frac{{1}}{{n^2}} = \\frac{{\\pi^2}}{{6}}$, $\\begin{{pmatrix}} 1 & 2 \\\\ 3 & 4 \\end{{pmatrix}}$, $\\mathbb{{R}}^n \\to \\mathcal{{L}}$, and $f(x) = \\begin{{cases}} x^2 & x \\geq 0 \\\\ -x & \\text{{otherwise}} \\end{{cases}}$ in one open paragraph before moving on.\n\n> Quoted check {i}: $E = mc^2$, $\\int_0^\\infty e^{{-x^2}}\\,dx = \\frac{{\\sqrt{{\\pi}}}}{{2}}$, $\\sum_{{n=1}}^{{\\infty}} \\frac{{1}}{{n^2}} = \\frac{{\\pi^2}}{{6}}$, and $x = \\frac{{-b \\pm \\sqrt{{b^2 - 4ac}}}}{{2a}}$ streamed across multiple chunks.\n\n$$\n\\sum_{{n=1}}^{{\\infty}} \\frac{{1}}{{n^2}} = \\frac{{\\pi^2}}{{6}}\n$$\n\n",
+            ));
+        }
+        text
+    }
+
+    /// `cargo test --release -p nsh-base --features math --test base
+    /// bench_text_view_formula_streaming -- --ignored --nocapture --test-threads=1`.
+    #[cfg(feature = "math")]
+    #[test]
+    #[ignore]
+    fn bench_text_view_formula_streaming() {
+        let source = formula_reply();
+        let (times, items) = stream(&source);
+        let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
+        let total: f64 = times.iter().map(ms).sum();
+        let last = &times[times.len().saturating_sub(10)..];
+        let last: f64 = last.iter().map(ms).sum::<f64>() / last.len() as f64;
+        println!(
+            "formula stream ({} B, {} updates): {total:.1} ms total | {last:.3} ms last-10 avg | {} items",
+            source.len(),
+            times.len(),
+            items.iter().sum::<usize>()
+        );
+    }
+
     /// The 400-row table and 400-item list of [`bench_text_view_streaming`]
     /// with each update split: p50/p95, updates over a 120 Hz frame
     /// (8.3 ms), and the commit phases (`Core::take_commit_phases`) summed
@@ -4265,5 +4296,279 @@ fn streaming_ordered_list_widens_indent_when_crossing_ten_items() {
     assert!(
         (alpha_after - juliet).abs() <= 0.5,
         "all items stay aligned after streaming past 9: {alpha_after} vs {juliet}"
+    );
+}
+
+#[cfg(feature = "math")]
+#[test]
+fn formulas_scale_with_their_surrounding_text_and_part_styles() {
+    fn formula_size(app: &mut Headless, selector: &str) -> Size<Points> {
+        app.screen().layout(selector).unwrap().unwrap().bounds.size
+    }
+
+    fn assert_ratio(actual: Size<Points>, base: Size<Points>, ratio: f32, context: &str) {
+        // Layout rounds each frame to whole points independently, so the
+        // rounded measurement can differ from `base * ratio` by up to
+        // `0.5 + 0.5 * ratio` points on each axis.
+        let tol = 0.5 + 0.5 * ratio + 0.05;
+        let dw = (actual.width.0 - base.width.0 * ratio).abs();
+        let dh = (actual.height.0 - base.height.0 * ratio).abs();
+        assert!(
+            dw <= tol && dh <= tol,
+            "{context}: expected ratio {ratio:.3} ({}x{}), got {actual:?} vs {base:?} (diff {dw:.2}, {dh:.2}, tol {tol:.2})",
+            base.width.0 * ratio,
+            base.height.0 * ratio,
+        );
+    }
+
+    #[component]
+    fn SurroundingText() -> impl IntoElement {
+        let md = concat!(
+            "Body $x^2 + y^2 = z^2$\n\n",
+            "# Heading $x^2 + y^2 = z^2$\n\n",
+            "| Head $x^2 + y^2 = z^2$ |\n| --- |\n| Cell $x^2 + y^2 = z^2$ |\n\n",
+            "Note[^1] <small>$x^2 + y^2 = z^2$</small> <sup>$x^2 + y^2 = z^2$</sup>\n\n",
+            "[^1]: Footnote $x^2 + y^2 = z^2$",
+        );
+        view().w(px(600.0)).child(text_view().markdown(md))
+    }
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        SurroundingText,
+    >()))
+    .unwrap();
+    let sel = |i| format!("label:x^2 + y^2 = z^2 >> nth={i}");
+    app.wait_for(&sel(6)).unwrap();
+    let body = formula_size(&mut app, &sel(0));
+    let heading = formula_size(&mut app, &sel(1));
+    let table_head = formula_size(&mut app, &sel(2));
+    let table_cell = formula_size(&mut app, &sel(3));
+    let small = formula_size(&mut app, &sel(4));
+    let sup = formula_size(&mut app, &sel(5));
+    let footnote = formula_size(&mut app, &sel(6));
+    assert_ratio(heading, body, 27.0 / 15.0, "h1");
+    assert_ratio(table_head, body, 13.0 / 15.0, "table header");
+    assert_ratio(table_cell, body, 14.0 / 15.0, "table cell");
+    assert_ratio(small, body, 13.0 / 15.0, "small");
+    assert_ratio(sup, body, 12.0 / 15.0, "sup");
+    assert_ratio(footnote, body, 13.0 / 15.0, "footnote");
+
+    #[component]
+    fn DisplayOverrides() -> impl IntoElement {
+        provide_context(
+            TextViewParts::new().part(TextViewPart::MathBlock, |s| s.text_size(px(22.5))),
+        );
+        let classes = TextViewClasses {
+            math_block: Some("text-[30px]".into()),
+            ..Default::default()
+        };
+        let styles = TextViewStyles {
+            math_block: Some(
+                Style::default()
+                    .with(
+                        StyleKey::FontSize,
+                        StyleKey::FontSize.number_value(36.0).unwrap(),
+                    )
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let root_size = signal(15.0_f32);
+        let inline_classes = TextViewClasses {
+            math: Some("text-[24px]".into()),
+            ..Default::default()
+        };
+        view()
+            .w(px(600.0))
+            .child(
+                view()
+                    .test_id("double-root")
+                    .on_press(move || root_size.set(30.0))
+                    .child(text(move || {
+                        if root_size.get() > 20.0 {
+                            "doubled"
+                        } else {
+                            "double"
+                        }
+                    })),
+            )
+            .child(text_view().markdown("$$\nx^2 + y^2 = z^2\n$$"))
+            .child(
+                text_view()
+                    .markdown("$$\nx^2 + y^2 = z^2\n$$")
+                    .classes(classes.clone()),
+            )
+            .child(
+                text_view()
+                    .markdown("$$\nx^2 + y^2 = z^2\n$$")
+                    .classes(classes)
+                    .styles(styles),
+            )
+            .child(
+                text_view()
+                    .markdown("Inline $x^2 + y^2 = z^2$")
+                    .classes(inline_classes),
+            )
+            .child(
+                text_view()
+                    .text_size(move || px(root_size.get()))
+                    .markdown("Live $x^2 + y^2 = z^2$"),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DisplayOverrides,
+    >()))
+    .unwrap();
+    app.wait_for(&sel(4)).unwrap();
+    let typed_part = formula_size(&mut app, &sel(0));
+    let class_override = formula_size(&mut app, &sel(1));
+    let style_override = formula_size(&mut app, &sel(2));
+    let inline_class_override = formula_size(&mut app, &sel(3));
+    let live_before = formula_size(&mut app, &sel(4));
+    assert_ratio(class_override, typed_part, 30.0 / 22.5, "mathBlock class");
+    assert_ratio(style_override, typed_part, 36.0 / 22.5, "mathBlock style");
+    assert_ratio(inline_class_override, body, 24.0 / 15.0, "math class");
+    assert_ratio(live_before, body, 1.0, "live inline before");
+
+    app.press("id:double-root").unwrap();
+    app.wait_for("doubled").unwrap();
+    let live_after = formula_size(&mut app, &sel(4));
+    assert_ratio(live_after, live_before, 2.0, "live inline after");
+
+    #[component]
+    fn DisplayDefault() -> impl IntoElement {
+        view()
+            .w(px(600.0))
+            .child(text_view().markdown("$$\nx^2 + y^2 = z^2\n$$"))
+            .child(
+                text_view()
+                    .text_size(px(30.0))
+                    .markdown("$$\nx^2 + y^2 = z^2\n$$"),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DisplayDefault,
+    >()))
+    .unwrap();
+    app.wait_for(&sel(1)).unwrap();
+    let display_default = formula_size(&mut app, &sel(0));
+    let display_scaled = formula_size(&mut app, &sel(1));
+    assert_ratio(
+        display_scaled,
+        display_default,
+        2.0,
+        "display scales with root",
+    );
+    assert_ratio(
+        typed_part,
+        display_default,
+        22.5 / 16.5,
+        "display default is 1.1x body",
+    );
+}
+
+#[cfg(feature = "math")]
+#[test]
+fn styled_math_part_boxes_do_not_stretch_or_distort_formulas() {
+    #[component]
+    fn StyledMathBoxes() -> impl IntoElement {
+        let classes = |math: &'static str| TextViewClasses {
+            math: Some(math.into()),
+            ..Default::default()
+        };
+        view()
+            .w(px(600.0))
+            .child(text_view().markdown("Base $x$"))
+            .child(text_view().markdown("Fixed $x$").classes(classes("h-10")))
+            .child(
+                text_view()
+                    .markdown("Min $x$")
+                    .classes(classes("min-h-10 px-2")),
+            )
+            .child(
+                text_view()
+                    .markdown("Col $x$")
+                    .classes(classes("flex-col w-20")),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        StyledMathBoxes,
+    >()))
+    .unwrap();
+    let sel = |i| format!("label:x >> nth={i}");
+    app.wait_for(&sel(3)).unwrap();
+
+    let nodes = app.screen().layout_nodes();
+    let part_and_canvas = |i: usize| {
+        let part_id = app.screen().id(&sel(i)).unwrap();
+        let part = nodes.iter().find(|n| n.id == part_id).unwrap();
+        let canvas = nodes
+            .iter()
+            .find(|n| n.parent == part_id && n.kind == nsh_core::ViewKind::Canvas)
+            .unwrap();
+        (part, canvas)
+    };
+
+    let (_, base_canvas) = part_and_canvas(0);
+    let base_size = base_canvas.bounds.size;
+    // Taffy rounds each view's edges to whole points independently, so a
+    // centered box can differ in width or height by up to 1 pt.
+    let assert_close = |a: Points, b: Points, context: &str| {
+        assert!(
+            (a.0 - b.0).abs() <= 1.0,
+            "{context}: expected ~{b:?}, got {a:?}"
+        );
+    };
+    let assert_close_size = |actual: Size<Points>, expected: Size<Points>, context: &str| {
+        assert_close(actual.width, expected.width, context);
+        assert_close(actual.height, expected.height, context);
+    };
+
+    let (fixed_part, fixed_canvas) = part_and_canvas(1);
+    assert_eq!(fixed_part.bounds.size.height, px(40.0));
+    assert_close(
+        fixed_part.bounds.size.width,
+        base_size.width,
+        "h-10 part width",
+    );
+    assert_close_size(fixed_canvas.bounds.size, base_size, "h-10 canvas");
+    let fixed_top = fixed_canvas.bounds.origin.y.0 - fixed_part.bounds.origin.y.0;
+    assert!(
+        (fixed_top - (40.0 - base_size.height.0) * 0.5).abs() <= 1.0,
+        "h-10 canvas not centered vertically: {fixed_top} vs {}",
+        (40.0 - base_size.height.0) * 0.5
+    );
+
+    let (min_part, min_canvas) = part_and_canvas(2);
+    assert_eq!(min_part.bounds.size.height, px(40.0));
+    assert_close(
+        min_part.bounds.size.width,
+        px(base_size.width.0 + 16.0),
+        "min-h-10 px-2 part width",
+    );
+    assert_close_size(min_canvas.bounds.size, base_size, "min-h-10 px-2 canvas");
+    let min_top = min_canvas.bounds.origin.y.0 - min_part.bounds.origin.y.0;
+    assert!(
+        (min_top - (40.0 - base_size.height.0) * 0.5).abs() <= 1.0,
+        "min-h-10 px-2 canvas not centered vertically: {min_top} vs {}",
+        (40.0 - base_size.height.0) * 0.5
+    );
+
+    let (col_part, col_canvas) = part_and_canvas(3);
+    assert_eq!(col_part.bounds.size.width, px(80.0));
+    assert_close(
+        col_part.bounds.size.height,
+        base_size.height,
+        "flex-col w-20 part height",
+    );
+    assert_close_size(col_canvas.bounds.size, base_size, "flex-col w-20 canvas");
+    let col_left = col_canvas.bounds.origin.x.0 - col_part.bounds.origin.x.0;
+    assert!(
+        (col_left - (80.0 - base_size.width.0) * 0.5).abs() <= 1.0,
+        "flex-col w-20 canvas not centered horizontally: {col_left} vs {}",
+        (80.0 - base_size.width.0) * 0.5
     );
 }

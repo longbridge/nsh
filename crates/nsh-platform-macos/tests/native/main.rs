@@ -36,6 +36,8 @@ mod deleted_scroll;
 mod deleted_tracking;
 #[cfg(target_os = "macos")]
 mod disabled_region_tab;
+#[cfg(all(target_os = "macos", feature = "js"))]
+mod dock_reopen;
 #[cfg(target_os = "macos")]
 mod download_redirect;
 #[cfg(target_os = "macos")]
@@ -148,6 +150,8 @@ mod popup_menu_dispatch;
 mod presenting;
 #[cfg(target_os = "macos")]
 mod press_momentum;
+#[cfg(all(target_os = "macos", feature = "updater"))]
+mod quit_answer;
 #[cfg(target_os = "macos")]
 mod quit_requests;
 #[cfg(target_os = "macos")]
@@ -286,6 +290,12 @@ fn main() {
                 app_appearance::run_case();
             } else if std::env::var_os("NSH_APP_APPEARANCE_CHECK_ONLY").is_some() {
                 app_appearance::run();
+            } else if std::env::var_os("NSH_QUIT_ANSWER_CASE").is_some() {
+                #[cfg(feature = "updater")]
+                quit_answer::run_case();
+            } else if std::env::var_os("NSH_QUIT_ANSWER_CHECK_ONLY").is_some() {
+                #[cfg(feature = "updater")]
+                quit_answer::run();
             } else if std::env::var_os("NSH_QUIT_CHECK_CASE").is_some() {
                 quit_requests::run_case();
             } else if std::env::var_os("NSH_QUIT_CHECK_ONLY").is_some() {
@@ -296,6 +306,12 @@ fn main() {
             } else if std::env::var_os("NSH_IMPLICIT_QUIT_CHECK_ONLY").is_some() {
                 #[cfg(feature = "js")]
                 implicit_quit::run();
+            } else if std::env::var_os("NSH_DOCK_REOPEN_CASE").is_some() {
+                #[cfg(feature = "js")]
+                dock_reopen::run_case();
+            } else if std::env::var_os("NSH_DOCK_REOPEN_CHECK_ONLY").is_some() {
+                #[cfg(feature = "js")]
+                dock_reopen::run();
             } else if std::env::var_os("NSH_RELOAD_PROMPT_CASE").is_some() {
                 #[cfg(feature = "dev")]
                 reload_prompt::run_case();
@@ -578,10 +594,14 @@ fn main() {
             } else if std::env::var_os("NSH_WINDOW_CAPTURE_CHECK_ONLY").is_some() {
                 window_capture::run();
             } else {
+                #[cfg(feature = "updater")]
+                quit_answer::run();
                 quit_requests::run();
                 app_appearance::run();
                 #[cfg(feature = "js")]
                 implicit_quit::run();
+                #[cfg(feature = "js")]
+                dock_reopen::run();
                 window_press::run();
                 window_hover::run();
                 title_bar::run();

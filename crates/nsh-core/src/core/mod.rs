@@ -1,4 +1,6 @@
 mod apply;
+#[cfg(not(target_arch = "wasm32"))]
+mod audio_source;
 mod canvas_render;
 mod classes;
 mod commit;
@@ -15,6 +17,7 @@ mod fonts;
 mod frames;
 mod held;
 mod helpers;
+mod hot_focus;
 mod input;
 mod layout;
 mod layout_cache;
@@ -44,6 +47,8 @@ mod shared_layout;
 mod slots;
 mod sticky;
 mod style;
+#[cfg(not(target_arch = "wasm32"))]
+mod temp_media;
 mod terminal_layout;
 #[cfg(test)]
 mod tests;
@@ -52,11 +57,18 @@ mod text_measure;
 mod touch;
 mod tree;
 mod ui_scale;
+#[cfg(not(target_arch = "wasm32"))]
+mod video_source;
 mod viewport;
 mod views;
 mod watch;
 mod web_evaluation;
 mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use audio_source::AudioWritten;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use video_source::VideoWritten;
+
 use self::{helpers::*, text_measure::*};
 
 /// The most network image checks [`Core`] remembers for its canvases; past
@@ -503,6 +515,9 @@ struct ScrollState {
     /// `issued` (moved by the `ScrollBy`s after it), until a report shows
     /// it applied: `reveal` starts from there.
     target: Option<(u32, (f32, f32))>,
+    /// Where the last `ScrollTo` lands, kept for a view that listens to
+    /// `onScrollEnd` ([`Core::scroll_landed`]).
+    landing: Option<Box<parent_viewport::Landing>>,
     /// The lists virtualized against this scroll view (`viewport="parent"`;
     /// empty for nearly every scroll view).
     dependents: Vec<Key>,
@@ -546,6 +561,7 @@ impl Default for ScrollState {
             step: (0.0, 0.0),
             issued: 0,
             target: None,
+            landing: None,
             dependents: Vec::new(),
             pending: Vec::new(),
             asked: None,
@@ -643,6 +659,10 @@ struct InputState {
     /// `watch_scroll`): its platform reports its scrolling as for a
     /// built-in bar ([`Core::sync_watched_inputs`]).
     watched: bool,
+    /// Its selection is reported to the core whether or not the app listens
+    /// (`hot_focus.rs`), and the last one it reported (UTF-16 units).
+    reports_selection: bool,
+    selection: Option<(u32, u32)>,
     /// How far the platform scrolled its text, while it has a built-in
     /// bar or a watch ([`Core::set_input_scroll`]).
     scroll: Option<InputScroll>,
@@ -818,6 +838,10 @@ impl Positional {
     const SPACING: Self = Self(8);
     /// It is styled with the margin its parent's `space-*` gives it.
     const SPACED: Self = Self(16);
+    /// Detached from an `@container` subtree (`Core::detach`): its classes
+    /// and those under it are resolved again on the next insert
+    /// (`Core::container_moved`), not on detach.
+    const LEFT_CONTAINER: Self = Self(32);
 
     fn has(self, flag: Self) -> bool {
         self.0 & flag.0 != 0
@@ -1046,6 +1070,9 @@ struct Rare {
     animated: Vec<(AnimationProp, crate::animation::NodeId)>,
     /// What a canvas draws.
     drawing: Option<Arc<crate::canvas::Drawing>>,
+    /// Reference font size a fitted [`Self::drawing`]'s natural size scales
+    /// from ([`Prop::CanvasFontSize`]).
+    canvas_font_size: Option<Points>,
     /// A shader's program, uniforms and layer.
     shader: Option<Box<ShaderNode>>,
     /// The `data-*` attributes it shows as a part of a component
@@ -1163,6 +1190,7 @@ impl Default for Rare {
             data: Box::default(),
             paint: None,
             drawing: None,
+            canvas_font_size: None,
             shader: None,
             insets: None,
             env: None,
@@ -1202,6 +1230,11 @@ impl Node {
     /// It is styled with the margin its parent's `space-*` gives it.
     fn spaced(&self) -> bool {
         self.positional.has(Positional::SPACED)
+    }
+
+    /// Detached from an `@container` subtree (`Core::detach`).
+    fn left_container(&self) -> bool {
+        self.positional.has(Positional::LEFT_CONTAINER)
     }
 
     /// Its rare parts, the defaults while it has set none.
@@ -1300,6 +1333,9 @@ impl Node {
         // A text that can be cut only hears the pointer.
         if self.overlay_watched & !overlay::watch::CUT != 0 || self.drag_source {
             events.set(EventKind::Touch, true);
+        }
+        if self.input.as_ref().is_some_and(|i| i.reports_selection) {
+            events.set(EventKind::SelectionChange, true);
         }
         // The core raises a drag's events itself (`drag.rs`).
         for e in drag::DRAG_EVENTS {
@@ -1438,7 +1474,8 @@ impl Node {
         if props.pointer_events == crate::props::PointerEvents::Auto {
             props.pointer_events = self.class_pointer;
         }
-        if self.states & crate::tailwind::state::DISABLED != 0 {
+        props.disabled = self.states & crate::tailwind::state::DISABLED != 0;
+        if props.disabled {
             props.accessibility.state.disabled = true;
         }
         if self.spare || self.hidden_in_text || self.left_behind {
@@ -2199,6 +2236,9 @@ pub struct Core<M: TextEngine> {
     /// The `@container` views, with the content width their descendants'
     /// `@md:` classes were last resolved at (`Core::sync_containers`).
     containers: Vec<classes::Container>,
+    /// Detached nodes with `Node::left_container` set, so apps without
+    /// containers skip the container check on insert and detach.
+    left_containers: usize,
     /// The scroll views such lists asked to scroll in this commit.
     outer_asked: Vec<Key>,
     /// The scroll views pinned to an edge (`edge_pin.rs`).
@@ -2232,6 +2272,12 @@ pub struct Core<M: TextEngine> {
     /// ([`crate::canvas::ViewPaint::Fit`]) to send once this round's
     /// layout gave them their size ([`Core::send_fitted`]).
     fitted_pending: Vec<Key>,
+    /// Font-sized canvases ([`Prop::CanvasFontSize`]) whose resolved font
+    /// size or enclosing text multiplier may have changed since the last
+    /// commit round ([`Core::sync_font_sized_canvases`]).
+    font_sized_pending: Vec<Key>,
+    /// Live canvases with [`Rare::canvas_font_size`] set.
+    font_sized_readers: usize,
     /// Scroll views and lists that show a built-in bar.
     decorated: Vec<Key>,
     /// Sticky views came, went or moved: their ranges are worked out
@@ -2377,6 +2423,12 @@ pub struct Core<M: TextEngine> {
     /// ([`crate::element::ElementRef::focus_back_origin`]): one per
     /// trigger, its latest opening.
     focus_origins: Vec<(NodeId, Option<(Key, NodeId)>)>,
+    /// The app takes hot updates: its inputs report their selections
+    /// (`hot_focus.rs`).
+    hot_updates: bool,
+    /// The input that had the focus as this turn's hot update started, until
+    /// the one made in its place takes it (`hot_focus.rs`).
+    hot_focus: Option<Box<hot_focus::HotFocus>>,
     /// The trigger a popup a pointer opened gave the focus back to, off
     /// macOS and iOS, until the focus is reported: the pointer's focus,
     /// however the popup closed (`focus_by_pointer`).
@@ -2442,6 +2494,10 @@ pub struct Core<M: TextEngine> {
     /// between them, is one change of `focus-within`, not a leave and a
     /// new enter.
     blur_held: bool,
+    /// A view was disabled, or the focus or a view around it moved, since
+    /// the last commit round: the focus may be on a disabled input
+    /// (`focus::blur_disabled_input`).
+    disabled_focus: bool,
     /// The view the core blurred as it left the window, until it takes the
     /// focus again (`classes::blur_detached_focus`).
     blur_told: Option<NodeId>,
@@ -2660,11 +2716,22 @@ pub struct Core<M: TextEngine> {
     overlay_state: overlay::Overlays,
     /// Drag sources, drop destinations and the drag going on (`drag.rs`).
     drag: drag::DragState,
+    /// The files of the videos given a `blob:` URL or a `data:` URI.
+    #[cfg(not(target_arch = "wasm32"))]
+    videos: video_source::Videos,
+    /// The `AudioPlayer`s given a `blob:` URL or a `data:` URI.
+    #[cfg(not(target_arch = "wasm32"))]
+    audio_players: audio_source::Players,
+    /// Where both write their files, made at the first write.
+    #[cfg(not(target_arch = "wasm32"))]
+    temp_session: Option<std::sync::Arc<temp_media::Session>>,
 }
 
 impl<M: TextEngine + 'static> Core<M> {
     /// Creates a core whose root view (id [`ROOT_ID`]) fills `viewport`.
     pub fn new(text_engine: M, viewport: Size<Points>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        temp_media::sweep_at_start();
         let mut core = Self::with_engine(text_engine, viewport);
         core.geometry_engine = Some(core.text_engine.clone());
         // Components that run once measure text with it.

@@ -90,7 +90,7 @@
     mark.style.cssText = `translate:${left}px ${top}px;width:${x - left}px;height:${tall}px`;
     knobs[0].style.translate = `${left - 5}px ${top - 8}px`;
     knobs[1].style.translate = `${x - 4}px ${top + tall - 1}px`;
-    const place = Math.max(14, Math.min(note.clientWidth - wide - 14, x - wide / 2)), middle = place + wide / 2 - x;
+    const place = Math.max(6, Math.min(note.clientWidth - wide - 6, x - wide / 2)), middle = place + wide / 2 - x;
     loupe.style.translate = `${place}px ${top - loupe.offsetHeight - 10}px`;
     glyphs.style.cssText = `transform:translate(${(line.offsetLeft - x) * ZOOM - middle}px,-50%) scale(${ZOOM})`;
     loupe.querySelector("i").style.marginLeft = `${-middle}px`;
@@ -104,7 +104,7 @@
   }
   function open() {
     const middle = (at[0] + at.at(-1)) / 2, room = note.clientWidth - menu.offsetWidth;
-    menu.style.translate = `${Math.max(14, Math.min(room - 14, middle - menu.offsetWidth / 2))}px ${line.offsetTop - menu.offsetHeight - 9}px`;
+    menu.style.translate = `${Math.max(8, Math.min(room - 8, middle - menu.offsetWidth / 2))}px ${line.offsetTop - menu.offsetHeight - 9}px`;
     menu.classList.remove("off"); loupe.classList.add("off");
   }
   const drag = (first, last, ms) => new Promise((done) => {
@@ -132,6 +132,13 @@
   // The components. Continue fills the progress and ends in the toast.
   const parts = document.querySelector(".f-parts"), part = (name) => parts.querySelector(`.p-${name}`), go = part("button"), meter = part("progress"), toast = part("toast"), tip = part("tip"), says = tip.querySelector("em"), slide = parts.querySelector("[type=range]");
   const pop = async () => { toast.classList.add("off"); await wait(260); toast.classList.remove("off"); };
+  // the looks the same parts can wear
+  const styles = [...document.querySelectorAll("#f-looks button")];
+  styles.forEach((button, i) => { button.onclick = () => {
+    styles.forEach((other) => { other.ariaPressed = String(other === button); });
+    button.parentNode.style.setProperty("--at", i);
+    parts.dataset.look = button.dataset.lookName;
+  }; });
   // The bar is on a spring that is pulled on in steps, as [when, how far]; a new run ends the one before it.
   let full = 64, turn = 0, still = 0;
   function show(speed) {
@@ -538,6 +545,8 @@ void main(){
     const scale = Math.min(devicePixelRatio, 2);
     canvas.width = Math.round(entry.contentRect.width * scale); canvas.height = Math.round(entry.contentRect.height * scale);
     gl.viewport(0, 0, canvas.width, canvas.height); print();
+    // setting the size wiped the canvas: draw before this frame is shown, or the word flashes
+    cancelAnimationFrame(frame); draw();
   }).observe(canvas);
   document.fonts.load("700 100px 'Figtree Variable'").then(print);
   new IntersectionObserver(([entry]) => { seen = entry.isIntersecting; if (seen) wake(); }).observe(canvas);

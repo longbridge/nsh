@@ -1316,9 +1316,10 @@ pub fn on_quit_request(f: impl Fn() + 'static) {
 }
 
 /// Runs `f` each time the OS asks the app to show itself (TS:
-/// `Application.on("reopen", …)`): a macOS Dock or Finder reopen, or a
-/// later launch on Windows and Linux. The app opens or focuses the window
-/// it wants; nothing shows implicitly. Removed with the current owner.
+/// `Application.on("reopen", …)`): a macOS Dock or Finder reopen, a later
+/// launch on Windows and Linux, or a notification press on Linux. The app
+/// opens or focuses the window it wants; nothing shows implicitly. Removed
+/// with the current owner.
 pub fn on_reopen(f: impl Fn() + 'static) {
     let owner = Owner::current();
     let listener: super::quit::ReopenListener = Rc::new(move || owner.run(&f));
@@ -1580,9 +1581,8 @@ impl MenuItem {
     /// the color of the menu's text; a bitmap keeps its colors. It loads
     /// off the main thread and shows once it has (one that fails to load
     /// leaves the item without an icon, with a warning). GTK's menus show
-    /// no icons beside labels, and a terminal shows no images. Android's own
-    /// selection menu shows none either; some
-    /// manufacturers' versions show them in its overflow. For an SF Symbol
+    /// no icons beside labels, and a terminal shows no images. Android's
+    /// selection menu shows them in its overflow. For an SF Symbol
     /// name for iOS header menus, use [`Self::symbol`] instead.
     pub fn icon(mut self, src: impl Into<ImageSrc>) -> Self {
         self.icon = Some(src.into());

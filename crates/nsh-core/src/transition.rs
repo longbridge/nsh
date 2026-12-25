@@ -25,6 +25,12 @@
 //! typesets it again. iOS, whose other transitions are Core Animation's,
 //! steps the same [`TextColor`] on a display link of its own.
 //!
+//! A view that takes the place of one on its way (a shared element sent
+//! back, `MountItem::FrameFrom`) goes on with that one's move: the backend
+//! takes it from the old view's [`Live`] ([`CarriedFrames`]) and gives it to
+//! the new one's ([`Live::resume_frame`]), which the next move takes over
+//! from as if it were its own.
+//!
 //! A shared element's move (`MountItem::FrameContent`) also says how the
 //! view's children follow the frame while it moves: clipped to it
 //! ([`Live::clips_content`]), and maybe scaled to it
@@ -40,10 +46,12 @@
 
 use std::sync::Arc;
 
+use rustc_hash::FxHashMap;
+
 use crate::{
-    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, Gradient,
-    KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, Points,
-    SharedResize, Transform, TransformKind, Transition, TransitionProps, ViewStyle,
+    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, FrameCarry,
+    Gradient, KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, NodeId,
+    Points, SharedResize, Transform, TransformKind, Transition, TransitionProps, ViewStyle,
     animation::first_frame_stall,
     element::spring_carry,
     geometry::{Percentage, Point, Radians, Size, deg},
@@ -298,6 +306,19 @@ impl Live {
             from,
             to,
             timing,
+            content: None,
+        });
+    }
+
+    /// The view goes on with the move `carried` of another, whose place it
+    /// takes at `start` (where it would be had that move ended): it shows
+    /// [`CarriedFrame::shown`] and moves on to `start`, or to where
+    /// [`Live::move_frame`] sends it next, at the speeds it has.
+    pub fn resume_frame(&mut self, carried: CarriedFrame, start: Bounds<Points>) {
+        self.frame = Some(FrameTrack {
+            from: beside(start, carried.from),
+            to: start,
+            timing: carried.timing,
             content: None,
         });
     }
@@ -887,16 +908,13 @@ fn spring(damping: f32, x: f32) -> f32 {
 }
 
 /// [`spring`]'s damping ratio and its natural angular frequency (radians
-/// per duration), so that its envelope falls to 1/1000 by the end.
+/// per duration), so that it settles by the end.
 fn fitted_spring(damping: f32) -> (f32, f32) {
-    const SETTLE: f32 = 6.907_755; // ln(1000)
     let zeta = damping.clamp(0.05, 1.0);
-    if zeta > 0.999 {
-        // Critically damped: (1 + w x) e^(-w x) reaches 1/1000 at w = 9.23.
-        (1.0, 9.233)
-    } else {
-        (zeta, SETTLE / zeta)
-    }
+    let zeta = if zeta > 0.999 { 1.0 } else { zeta };
+    // At 1 radian per second, as many radians as it takes seconds.
+    let unit = crate::element::Spring::from_stiffness(1.0).damping_ratio(zeta);
+    (zeta, unit.settle_ms() / 1000.0)
 }
 
 /// When a change runs and how it eases.
@@ -1072,6 +1090,111 @@ struct FrameTrack {
     /// A shared element's move: how its content follows the frame, and
     /// the size it is laid out at ([`Live::follow_content`]).
     content: Option<(SharedResize, Size<Points>)>,
+}
+
+/// The frame move of a view on its way, for the view that takes its place
+/// ([`Live::resume_frame`]).
+pub struct CarriedFrame {
+    /// Where it started and where it shows, from where it goes (`x`, `y`,
+    /// width, height).
+    from: [f32; 4],
+    shown: [f32; 4],
+    timing: Timing,
+}
+
+impl CarriedFrame {
+    /// Where the view shows, taking the other's place at `start`.
+    pub fn shown(&self, start: Bounds<Points>) -> Bounds<Points> {
+        beside(start, self.shown)
+    }
+}
+
+/// The frame moves the batch being applied hands on
+/// (`MountItem::FrameFrom`), by the view that goes on with each.
+#[derive(Default)]
+pub struct CarriedFrames(FxHashMap<NodeId, CarriedFrame>);
+
+impl CarriedFrames {
+    /// View `id` goes on with the move of the view that shows at `shown` and
+    /// animates as `live` says, its numbers carried over as `by` says.
+    /// Nothing when that one does not move.
+    pub fn carry(
+        &mut self,
+        id: NodeId,
+        by: FrameCarry,
+        shown: Bounds<Points>,
+        live: Option<&Live>,
+    ) {
+        let Some(track) = live.and_then(|live| live.frame.as_ref()) else {
+            return;
+        };
+        let mut timing = track.timing.clone();
+        let mut speeds = [0.0; 4];
+        for &((_, i), speed) in &timing.speeds {
+            if let Some(s) = speeds.get_mut(usize::from(i)) {
+                *s = speed;
+            }
+        }
+        if !timing.speeds.is_empty() {
+            timing.speeds = (0u16..)
+                .zip(by.carry(speeds))
+                .map(|(i, s)| ((0, i), s))
+                .collect();
+        }
+        let shown = by.carry(apart(shown, track.to));
+        if let Some(first) = self.0.get_mut(&id) {
+            for (sum, off) in first.shown.iter_mut().zip(shown) {
+                *sum += off;
+            }
+            return;
+        }
+        let from = by.carry(apart(track.from, track.to));
+        self.0.insert(
+            id,
+            CarriedFrame {
+                from,
+                shown,
+                timing,
+            },
+        );
+    }
+
+    /// The move view `id` goes on with, for its next frame.
+    pub fn take(&mut self, id: NodeId) -> Option<CarriedFrame> {
+        if self.0.is_empty() {
+            return None;
+        }
+        self.0.remove(&id)
+    }
+
+    /// The batch is applied.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// How far `a` is from `b`: `x`, `y`, width, height.
+fn apart(a: Bounds<Points>, b: Bounds<Points>) -> [f32; 4] {
+    [
+        a.origin.x.0 - b.origin.x.0,
+        a.origin.y.0 - b.origin.y.0,
+        a.size.width.0 - b.size.width.0,
+        a.size.height.0 - b.size.height.0,
+    ]
+}
+
+/// The frame `by` ([`apart`]) from `frame`.
+fn beside(frame: Bounds<Points>, by: [f32; 4]) -> Bounds<Points> {
+    Bounds {
+        origin: Point {
+            x: Points(frame.origin.x.0 + by[0]),
+            y: Points(frame.origin.y.0 + by[1]),
+        },
+        size: Size {
+            width: Points((frame.size.width.0 + by[2]).max(0.0)),
+            height: Points((frame.size.height.0 + by[3]).max(0.0)),
+        },
+    }
 }
 
 struct StyleTrack {
@@ -1623,7 +1746,7 @@ fn mix_rect(a: Bounds<Points>, b: Bounds<Points>, mix: &mut Mix) -> Bounds<Point
 }
 
 #[cfg(test)]
-mod motion_tests;
+pub(crate) mod motion_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1966,6 +2089,65 @@ mod tests {
             let earlier =
                 (0..100).any(|i| (spring.progress(settle * 0.7 + i as f32) - 1.0).abs() > 1e-3);
             assert!(earlier, "{spring:?} settled long before {settle} ms");
+        }
+    }
+
+    /// How far a move along `curve` is from its target just before it ends:
+    /// what it jumps on its last step.
+    fn last_step(curve: LayoutCurve) -> f32 {
+        let transition = LayoutTransition::new(curve, 300.0);
+        let mut t = Timing::layout(&transition);
+        t.at(0.0);
+        let (value, done) = t.at(f64::from(transition.run_ms()) - 0.01).unwrap();
+        assert!(!done, "{curve:?}");
+        (value - 1.0).abs()
+    }
+
+    #[test]
+    fn a_spring_comes_to_rest_without_a_jump() {
+        // The default spring (its damping ratio is 0.997), which jumped 0.75%.
+        let jump = last_step(LayoutCurve::Spring(Spring::default()));
+        assert!(jump < 1.05e-3, "{jump}");
+        // Whatever the damping: 0.05 to 3.
+        for i in 5..300 {
+            let damping_ratio = i as f32 / 100.0;
+            let spring = Spring::from_stiffness(170.0).damping_ratio(damping_ratio);
+            let jump = last_step(LayoutCurve::Spring(spring));
+            assert!(jump < 2e-3, "{damping_ratio}: {jump}");
+            let jump = last_step(LayoutCurve::FittedSpring { damping_ratio });
+            assert!(jump < 2e-3, "{damping_ratio}, fitted: {jump}");
+        }
+        // Close to 1, where the overshoot is too small to see: a thousandth.
+        for i in 950..1000 {
+            let damping_ratio = i as f32 / 1000.0;
+            let spring = Spring::from_stiffness(170.0).damping_ratio(damping_ratio);
+            let jump = last_step(LayoutCurve::Spring(spring));
+            assert!(jump < 1.05e-3, "{damping_ratio}: {jump}");
+        }
+    }
+
+    #[test]
+    fn a_spring_does_not_outlast_its_motion() {
+        // Damping ratio, and the settling time at a natural frequency of 1 rad/s.
+        for (damping_ratio, seconds) in [
+            // ln(1000) / ζ, with the overshoot in it.
+            (0.3, 23.026),
+            (0.6, 11.513),
+            (0.85, 8.127),
+            (0.9, 7.675),
+            // When it comes within a thousandth, past which it overshoots by less.
+            (0.95, 7.613),
+            (0.97, 8.308),
+            (0.99, 8.942),
+            (0.997, 9.147),
+            (1.0, 9.233),
+            // The slow root.
+            (1.1, 11.591),
+            (2.0, 26.058),
+        ] {
+            let spring = Spring::from_stiffness(1.0).damping_ratio(damping_ratio);
+            let off = spring.settle_ms() / 1000.0 / seconds;
+            assert!((0.995..1.02).contains(&off), "{damping_ratio}: {off}");
         }
     }
 

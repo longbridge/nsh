@@ -3666,7 +3666,7 @@ impl Headless {
     /// of the view `selector` names, turning by `dx`/`dy` points (positive:
     /// content moves up / left, as DOM's `deltaY`/`deltaX`). A pointer
     /// there reaches the innermost view at that place (a dialog over the
-    /// window first, as the screen model hit-tests a pointer): on Linux
+    /// window first, as the screen model hit-tests a pointer): on Linux and Android
     /// the nearest enabled view around it that listens hears the wheel
     /// (`onWheel`), and, when no scroll view is nearer than it nor is it
     /// one, it takes the wheel — nothing scrolls. A listener that only
@@ -3674,7 +3674,8 @@ impl Headless {
     /// the platform's own rule picks move — along the wheel's axis (a
     /// vertical wheel over a horizontal carousel scrolls the page around
     /// it), with room left that way (an inner one passing it on at its
-    /// edge). A view that hosts native content scrolls itself: no scroll
+    /// edge); a diagonal one also moves the scroll view across that one. A
+    /// view that hosts native content scrolls itself: no scroll
     /// view around it moves. Where nothing takes it, nothing moves.
     pub fn wheel(&mut self, selector: &str, delta: Point<Points>) -> Result<(), String> {
         let parsed = Selector::parse(selector)?;
@@ -3705,13 +3706,12 @@ impl Headless {
         };
         let hit = self.screen.hit_pointer_at(page, named);
         // The platforms whose views hear the wheel (`onWheel`: macOS,
-        // Windows, Linux and the web) give the nearest enabled listener
-        // around the pointer the event; the phones and tablets have no
-        // wheel.
+        // Windows, Linux, Android and the web) give the nearest enabled
+        // listener around the pointer the event.
         let mut took = false;
         if matches!(
             self.environment.os,
-            Os::MacOs | Os::Windows | Os::Linux | Os::Web
+            Os::MacOs | Os::Windows | Os::Linux | Os::Android | Os::Web
         ) && let Some((listener, takes)) = self.screen.wheel_listener(hit, delta, self.held.ctrl)
         {
             let local = self.screen.local_point(listener, page).unwrap_or_default();
@@ -3732,27 +3732,33 @@ impl Headless {
         }
         // Where nothing listens and no scroll view a wheel by this delta
         // moves is around the pointer, nothing moves.
-        let Some(scroll) = self.screen.wheel_scroll(hit, delta) else {
+        let scrolls = self.screen.wheel_scrolls(hit, delta);
+        if scrolls.is_empty() {
             return self.done();
-        };
+        }
+        for (scroll, delta) in scrolls {
+            self.wheel_by(scroll, delta);
+        }
+        self.display_frame();
+        self.done()
+    }
+
+    /// Moves `scroll` by a wheel's `delta`, within its content.
+    fn wheel_by(&mut self, scroll: NodeId, delta: Point<Points>) {
         let horizontal = self.screen.scroll(scroll).is_some_and(|s| s.horizontal);
         // A horizontal view moves by a horizontal wheel, or by a vertical
         // one where nothing around it scrolls vertically, as the core's
         // choice ([`nsh_core::input::scroll_target`]) has it.
-        let distance = if horizontal {
-            if delta.x.0 != 0.0 {
-                delta.x.0
-            } else {
-                delta.y.0
-            }
+        let distance = if horizontal && delta.x.0 != 0.0 {
+            delta.x
         } else {
-            delta.y.0
+            delta.y
         };
         let start = self
             .screen
             .scroll(scroll)
             .map_or(Points::ZERO, |s| if horizontal { s.x } else { s.y });
-        let target = (start + Points(distance)).clamp(Points::ZERO, self.screen.scroll_end(scroll));
+        let target = (start + distance).clamp(Points::ZERO, self.screen.scroll_end(scroll));
         if let Some(state) = self.screen.scroll_mut(scroll) {
             if horizontal {
                 state.x = target;
@@ -3764,8 +3770,6 @@ impl Headless {
             self.animator
                 .scrolled(scroll, point(x, y), &mut self.screen);
         }
-        self.display_frame();
-        self.done()
     }
 }
 
@@ -8922,7 +8926,17 @@ mod tests {
 
     #[test]
     fn the_wheel_reaches_a_listener_and_otherwise_scrolls_the_scroll_view() {
-        let mut app = start_linux(crate::windowed_root::<Wheeled>());
+        check_wheel(start_linux(crate::windowed_root::<Wheeled>()));
+    }
+
+    #[test]
+    fn android_wheel_reaches_a_listener_and_otherwise_scrolls() {
+        let mut config = EngineConfig::new(crate::windowed_root::<Wheeled>());
+        config.environment.os = nsh_core::platform::Os::Android;
+        check_wheel(Headless::start(config).unwrap());
+    }
+
+    fn check_wheel(mut app: Headless) {
         app.first_render().unwrap();
         let Pick::One(rows) = app
             .screen()
@@ -9644,6 +9658,29 @@ mod tests {
         app.wheel("id:short", point(px(0.0), px(30.0))).unwrap();
         assert_eq!(app.screen().scroll(inner).unwrap().y, px(20.0));
         assert_eq!(app.screen().scroll(page).unwrap().y, px(60.0));
+    }
+
+    #[test]
+    fn a_diagonal_wheel_scrolls_a_view_along_each_axis() {
+        let mut app = start_linux(crate::windowed_root::<WheelAxes>());
+        app.first_render().unwrap();
+        let at = |app: &Headless, s: &str| match app.screen().view(&Selector::parse(s).unwrap()) {
+            Pick::One(id) => {
+                let scroll = app.screen().scroll(id).unwrap();
+                (scroll.x, scroll.y)
+            }
+            _ => panic!("{s} is shown"),
+        };
+        // One that drifts sideways moves the page only.
+        app.wheel("id:slide", point(px(5.0), px(12.0))).unwrap();
+        assert_eq!(at(&app, "id:strip").0, Points::ZERO);
+        assert_eq!(at(&app, "id:page").1, px(12.0));
+        app.wheel("id:slide", point(px(8.0), px(3.0))).unwrap();
+        assert_eq!(at(&app, "id:strip").0, px(8.0));
+        assert_eq!(at(&app, "id:page").1, px(12.0));
+        app.wheel("id:slide", point(px(-6.0), px(-12.0))).unwrap();
+        assert_eq!(at(&app, "id:strip").0, px(2.0));
+        assert_eq!(at(&app, "id:page").1, Points::ZERO);
     }
 
     #[component]

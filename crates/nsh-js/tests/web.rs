@@ -2453,3 +2453,20 @@ fn number_format_parses_empty_and_whitespace_strings_as_zero() {
         r#"{"zeros":["0","0","0","0","0"],"currency":["$0.00","$0.00"],"parts":[{"type":"integer","value":"0"}],"bomNumber":"42.5","nans":["NaN","NaN","NaN","NaN","NaN","NaN","NaN"]}"#
     );
 }
+
+/// A long string put together with `+` or a template (a rope to the engine)
+/// is read digit by digit, as any other decimal string.
+#[test]
+fn number_format_reads_a_long_string_put_together() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const plain = new Intl.NumberFormat("en-US", { useGrouping: false });
+        const zeros = "0".repeat(600);
+        const flat = ["1", zeros].join("");
+        globalThis.out = [`1${zeros}`, "1" + zeros, flat].map((s) => plain.format(s) === flat);
+        "#,
+    );
+    assert_eq!(out, "[true,true,true]");
+}
