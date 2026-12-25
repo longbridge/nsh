@@ -1551,14 +1551,24 @@ fn prepare_options(
                 strut_font.leading(),
             )
         };
+        // The font's line gap is no part of the fixed height: CoreText adds
+        // it below the line. Only the room an attachment gets
+        // (`attachment_metrics`) counts it.
+        let gap = if text.attachments.is_empty() {
+            0.0
+        } else {
+            leading
+        };
         // CoreText reports fixed-height line ascents in whole
         // points; quantize the strut the same way so a line of only
         // smaller spans lands exactly on a root-font line's baseline.
-        let up = (ascent + (lh - (ascent + descent + leading)) / 2.0).round();
+        let up = (ascent + (lh - (ascent + descent + gap)) / 2.0).round();
         // An attachment or a raised run that needs the room the lines would
-        // move into keeps them all where CoreText puts them.
+        // move into keeps them all where CoreText puts them, as does an
+        // attachment beside a line gap.
         let moved = strut_baseline(ascent, descent, lh, engine.scale.get());
-        let fits = max_line_height <= lh + 1e-4
+        let fits = gap == 0.0
+            && max_line_height <= lh + 1e-4
             && text
                 .attachments
                 .iter()
@@ -7236,6 +7246,10 @@ mod first_baseline {
             (14.0, 20.0, [15.0, 15.0, 15.0 + third]),
             (18.0, 28.0, [20.0, 20.5, 20.0 + 2.0 * third]),
             (20.0, 28.0, [21.0, 21.5, 21.0 + third]),
+            // The font's own line height, rounded, which CoreText places in
+            // another way.
+            (12.0, 15.0, [12.0, 12.0, 12.0]),
+            (14.0, 17.0, [14.0, 13.5, 13.0 + 2.0 * third]),
         ] {
             let root = ResolvedTextStyle {
                 font_size: Points(size),
@@ -7300,6 +7314,65 @@ mod first_baseline {
                                 "{what}: line {i} has {bounds:?}"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A font's line gap has no part in it, as in a browser: CoreText adds the
+    /// gap below the line. Hiragino Sans has half an em of it.
+    #[test]
+    fn a_line_gap_does_not_move_a_fixed_line_height() {
+        // The baselines Chromium 159 gives these fonts at 1x, 2x and 3x.
+        let third = 1.0 / 3.0;
+        for (family, size, line_height, browser) in [
+            (
+                "Hiragino Sans",
+                12.0,
+                16.0,
+                [13.0, 12.5, 12.0 + 2.0 * third],
+            ),
+            ("Hiragino Sans", 14.0, 20.0, [15.0, 15.5, 15.0 + third]),
+            ("Hiragino Sans", 16.0, 24.0, [18.0, 18.0, 18.0]),
+            ("Arial", 10.5, 14.0, [11.0, 10.5, 10.0 + 2.0 * third]),
+            ("Arial", 14.0, 20.0, [15.0, 14.5, 14.0 + 2.0 * third]),
+        ] {
+            let root = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new(family)),
+                font_size: Points(size),
+                line_height: Points(line_height),
+                ..Default::default()
+            };
+            let small = ResolvedTextStyle {
+                font_size: Points(size - 2.0),
+                ..root
+            };
+            for (scale, browser) in [1.0, 2.0, 3.0].into_iter().zip(browser) {
+                let engine = CoreTextEngine::on_screen(DeviceScale::new(scale));
+                for (content, style, max_lines) in [
+                    ("Hxg", root, 0),
+                    ("code", small, 0),
+                    ("two lines of text, wrapped", root, 0),
+                    ("cut with an ellipsis at the end", root, 1),
+                ] {
+                    let mut text = AttributedText {
+                        paragraph_strut: Some(root),
+                        max_lines,
+                        ..Default::default()
+                    };
+                    text.push(content, style);
+                    let prepared = engine.prepare(&text);
+                    let width = Points(size * 7.0);
+                    let layout = engine.layout(&prepared, engine.measure(&prepared, Some(width)));
+                    let first = engine.first_baseline(&prepared, width).expect("a line").0;
+                    let line = &engine.lines(&layout)[0];
+                    for baseline in [first, line.y.0 + line.ascender.0] {
+                        assert!(
+                            (baseline - browser).abs() < 0.01,
+                            "{content:?} {family} {size}/{line_height} at {scale}x: {baseline}, \
+                             not {browser}"
+                        );
                     }
                 }
             }
