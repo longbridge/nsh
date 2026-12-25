@@ -46,6 +46,7 @@ final class A11y extends View.AccessibilityDelegate {
     private static final int ROLE_ADJUSTABLE = 8;
     private static final int ROLE_HEADER = 9;
     private static final int ROLE_SWITCH = 22;
+    static final int ROLE_ROW_GROUP = 33;
     /** Ids of custom actions (outside the framework's action ids). */
     private static final int CUSTOM_ACTION_BASE = 0x3f000000;
 
@@ -94,7 +95,8 @@ final class A11y extends View.AccessibilityDelegate {
             v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         } else if (accessible == 0) {
             v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        } else if (accessible == 1 || label != null) {
+        } else if (accessible == 1 || label != null || (v instanceof Box && ((Box) v).rowsLayer)) {
+            // The rows' layer too: its scroll view lists it as a child (VScroll).
             v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         } else {
             v.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);

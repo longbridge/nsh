@@ -2732,6 +2732,7 @@ final class Mounter {
         if (v instanceof Box) {
             Box box = (Box) v;
             box.pointerEvents = pointerEvents;
+            box.rowsLayer = pointerEvents == 1 && a.role == A11y.ROLE_ROW_GROUP;
             box.sheetScrollHandoff = sheetScrollHandoff;
         }
         if (v instanceof InputBox) ((InputBox) v).pointerEvents = pointerEvents;

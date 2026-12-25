@@ -899,6 +899,15 @@ Things that were found the hard way. Read the section of the area you change bef
   second enter. `ViewGroup` counts itself hovered whenever no child takes the hover, even while `box-none` ignores it,
   and when a child takes it sends the box a last move before the exit, so the move that would bring the listener in is
   held until the box's dispatch ends, and dropped if the exit follows. `tests/hover-routing/run.py` checks native and listener state on a device or emulator.
+- **Android, a table's rows and TalkBack**: `DataTable` draws its rows in a box that takes no pointer, under the scroll
+  view that takes the presses (`docs/dev/data-table.md` "Layers"). TalkBack scrolls a scroll view to its end before it
+  goes on to what is beside it, so it reached the last rows only, and its touch exploration, which is hovers, stopped at
+  the box over them, a button without a name. The body is therefore a `rowgroup` there, and `Box.rowsLayer` (a row
+  group with `pointerEvents` none) makes its rows the content of the vertical scroll view beside it for services
+  (`getParentForAccessibility` and `addChildrenForAccessibility`, which must agree) and lets a finger's hovers through
+  to them; a mouse's go to the layer that takes the presses, as before. Any other inert box stays closed to both.
+  `tests/table-rows/run.py` checks it on a device or emulator. `adb shell input` does not reach touch exploration on
+  Android 17: a virtual touch screen (`adb shell uinput -`) does.
 - **Android, touches on overlapping siblings**: `ViewGroup` offers a DOWN to every child under it, top to bottom, until
   one takes it, so a press on a box that takes none itself (a sheet panel's text or padding) reached a pressable
   sibling under it (the dialog's backdrop, which closed the sheet, #3866). UIKit's hit test stops at the topmost view.
