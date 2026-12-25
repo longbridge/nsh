@@ -260,7 +260,8 @@ and after it), or a shader's frame showed there; one with the pixels of the last
 What pictures cost on the main thread is in [macos.md](macos.md) "Shader pictures". `renderInContext:` draws no video or
 web page, nor backdrop blur or glass. Every picture is drawn through
 `nsh_platform_apple::layer_picture`, which leaves out the layers that would erase the rest of it (tinted glass has
-one). The pictures of views AppKit has just shown again (navigation hides the screens
+one) and shadows cast by a `shadowPath` alone, which it would blur but not draw (iOS's `boxShadow`; macOS's have a
+path of their own and are drawn). The pictures of views AppKit has just shown again (navigation hides the screens
 under the top one) wait for the next display frame: until AppKit displays the window their layers are out of the tree,
 where they draw y up.
 
@@ -275,7 +276,8 @@ when a view in it changes; one already due takes no `isDescendantOfView` look at
 pictures its children (or its running frame) as its `from` when it starts and takes `to` again as its children change.
 Each picture draws into a bitmap context it keeps (`Canvas`), made again only when its size changes.
 `renderInContext:` draws no video or web page, nor backdrop blur or glass; as on macOS, `layer_picture` leaves out the
-layers that would erase the rest of the picture. A shader view
+layers that would erase the rest of the picture and the `boxShadow` layers, which it takes time to blur but does not
+draw. A shader view
 outside any window keeps its pictures due and takes them once a page shows again or the surface moves to a window
 (`Shaders::revisit`). The app usually releases a page or a dialog it removes in the same batch: the mounter keeps the
 page's shader and animation and the picture of what showed from the removal on (`Mounter::remove_hosted`), and a

@@ -1525,6 +1525,8 @@ public class NshView extends FrameLayout {
 
     /** The back key's press went to the app (its release does too). */
     private boolean backKeyDown;
+    /** The down time of the last press, and of the last one {@link #forgetBackKey} ended. */
+    private long backKeyTime, forgottenBackKey;
 
     /**
      * The back key, as the window dispatches it without an
@@ -1545,16 +1547,43 @@ public class NshView extends FrameLayout {
         if (e.getAction() == android.view.KeyEvent.ACTION_DOWN) {
             if (e.getRepeatCount() == 0) {
                 backKeyDown = !exiting && handle != 0 && isShown() && mounter.wantsBack();
+                backKeyTime = e.getDownTime();
             } else if (backKeyDown) {
                 keys.backKey(e);
             }
             return backKeyDown;
         }
-        if (e.getAction() != android.view.KeyEvent.ACTION_UP || !backKeyDown) return false;
+        if (e.getAction() != android.view.KeyEvent.ACTION_UP) return false;
+        // `forgetBackKey`'s own, whatever press is down by now.
+        if (e.isCanceled() && e.getDownTime() == forgottenBackKey) return true;
+        if (!backKeyDown) return false;
         backKeyDown = false;
+        // First: going back may take this view off its window.
+        forgetBackKey(e);
         keys.backKey(e);
         if (!e.isCanceled()) handleBack();
         return true;
+    }
+
+    /**
+     * Ends a back gesture's press in the window, which would otherwise hand
+     * the next one to this view alone, wanted or not. From Android 13 the
+     * window makes the gesture's down and up itself, at once
+     * ({@code ViewRootImpl.sendBackKeyEvent}): the up comes in, and clears
+     * who took the down, while the down still waits for the input method, so
+     * this view is noted after that. A second, cancelled up clears it.
+     */
+    private void forgetBackKey(android.view.KeyEvent up) {
+        // Only the window's own up is a system key with a down time of its own.
+        if (Build.VERSION.SDK_INT < 33 || up.getDeviceId() != android.view.KeyCharacterMap.VIRTUAL_KEYBOARD
+                || (up.getFlags() & android.view.KeyEvent.FLAG_VIRTUAL_HARD_KEY) == 0
+                || up.getDownTime() != up.getEventTime()) {
+            return;
+        }
+        forgottenBackKey = backKeyTime;
+        new android.view.inputmethod.BaseInputConnection(this, false).sendKeyEvent(new android.view.KeyEvent(
+                backKeyTime, up.getEventTime(), android.view.KeyEvent.ACTION_UP, up.getKeyCode(), 0, up.getMetaState(),
+                up.getDeviceId(), up.getScanCode(), up.getFlags() | android.view.KeyEvent.FLAG_CANCELED, up.getSource()));
     }
 
     /** Whether the app wants back presses (registers the callback). */

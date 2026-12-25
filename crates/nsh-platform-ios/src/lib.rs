@@ -107,6 +107,8 @@ mod system_context_menu;
 mod system_menu_button;
 mod system_tab_bar;
 mod target;
+#[cfg(test)]
+mod test_tree;
 mod text;
 mod text_access;
 mod text_selection;

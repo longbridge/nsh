@@ -1871,6 +1871,28 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::CanvasFontSize(base) => {
+                if node.kind == Kind::Canvas {
+                    let next = (base.0.is_finite() && base.0 > 0.0).then_some(base);
+                    let was = node.rare().canvas_font_size;
+                    if was != next {
+                        node.set_rare(next, |r| &mut r.canvas_font_size);
+                        if next.is_some() && was.is_none() {
+                            self.font_sized_readers += 1;
+                        } else if next.is_none() && was.is_some() {
+                            self.font_sized_readers -= 1;
+                        }
+                        if next.is_some() {
+                            self.font_sized_pending.push(key);
+                        }
+                        if let Some(drawing) = self.nodes[key as usize].rare().drawing.clone()
+                            && self.sync_canvas_natural_size(key, &drawing)
+                        {
+                            flags |= dirty::CANVAS;
+                        }
+                    }
+                }
+            }
             Prop::PinchValue(value) => {
                 if let Some(value) = value {
                     self.reach.drive(value);

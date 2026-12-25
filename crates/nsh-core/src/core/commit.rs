@@ -131,6 +131,9 @@ impl<M: TextEngine> Core<M> {
             self.send_zoom_sources();
         }
         self.ready_focused();
+        if std::mem::take(&mut self.disabled_focus) {
+            self.blur_disabled_input();
+        }
         self.split_scoped_frames();
         self.mark_shader_inputs();
         if !self.transition_starts.is_empty() {
@@ -289,6 +292,9 @@ impl<M: TextEngine> Core<M> {
         // Platforms animate the frames, insertions and removals that follow
         // in the batch; ops may already have queued some.
         self.sync_env();
+        if !self.font_sized_pending.is_empty() {
+            self.sync_font_sized_canvases();
+        }
         if let Some(animation) = self.layout_animation.take() {
             self.note_list_motion(animation);
             self.mount.insert(0, MountItem::LayoutAnimation(animation));
@@ -466,8 +472,9 @@ impl<M: TextEngine> Core<M> {
                 .map(|i| self.focus_origins.swap_remove(i).1);
             let from = from.and_then(|from| self.key(from).ok());
             let moved_out = |to: NodeId| {
-                self.key(to)
-                    .is_ok_and(|key| from.is_none_or(|from| !self.is_ancestor(from, key)))
+                self.key(to).is_ok_and(|key| {
+                    from.is_none_or(|from| !self.is_ancestor(from, key)) && !self.refuses_focus(key)
+                })
             };
             let moved = self.commands.iter().any(|(to, c)| {
                 matches!(c, Command::Focus | Command::FocusInPlace) && moved_out(*to)
