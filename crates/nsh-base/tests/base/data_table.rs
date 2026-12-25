@@ -3812,3 +3812,62 @@ fn a_selection_the_app_clears_is_cleared_and_can_be_made_again() {
     app.press("text:Ask").unwrap();
     app.wait_for("Table Some(1) reports 2").unwrap();
 }
+
+/// A table that loads 20 rows more each time it asks: `loads:` counts the
+/// asks. "Filter" gives it 20 other rows; "Last" says there are no more, and
+/// "More" that there are again.
+#[component]
+fn LoadsMore() -> impl IntoElement {
+    let rows = signal(20usize);
+    let more = signal(true);
+    let loads = signal(0);
+    let button = |label: &'static str, press: fn(Signal<usize>, Signal<bool>)| {
+        view()
+            .on_press(move || press(rows, more))
+            .child(text(label))
+    };
+    view()
+        .flex_1()
+        .child(text(move || {
+            format!("loads:{} rows:{}", loads.get(), rows.get())
+        }))
+        .child(button("Filter", |rows, _| rows.set(20)))
+        .child(button("Last", |_, more| more.set(false)))
+        .child(button("More", |_, more| more.set(true)))
+        .child(
+            data_table()
+                .h(px(120.0))
+                .columns(vec![column("n")])
+                .data(move || {
+                    DataTableRows::new(rows.get()).numbers("n", (0..rows.get()).map(|n| n as f64))
+                })
+                .has_more(move || more.get())
+                .load_more_threshold(18u32)
+                .on_load_more(move || {
+                    loads.update(|n| *n += 1);
+                    if loads.get_untracked() == 1 {
+                        rows.update(|n| *n += 20);
+                    }
+                }),
+        )
+}
+
+#[test]
+fn other_rows_as_many_as_it_loaded_at_load_more_again() {
+    let mut app = start::<LoadsMore>();
+    app.wait_for("text:loads:1 rows:40").unwrap();
+    app.press("text:Filter").unwrap();
+    app.wait_for("text:loads:2 rows:20").unwrap();
+}
+
+#[test]
+fn more_rows_after_the_last_load_again() {
+    let mut app = start::<LoadsMore>();
+    app.wait_for("text:loads:1 rows:40").unwrap();
+    app.press("text:Filter").unwrap();
+    app.wait_for("text:loads:2 rows:20").unwrap();
+    app.press("text:Last").unwrap();
+    app.settle();
+    app.press("text:More").unwrap();
+    app.wait_for("text:loads:3 rows:20").unwrap();
+}
