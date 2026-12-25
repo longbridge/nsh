@@ -236,10 +236,13 @@ pub trait NativeComponent {
     /// [`crate::Placement::size`], `clip` and `radii` are in physical pixels
     /// already; a component that needs the window's points-to-pixels scale
     /// (for logical drawing metrics or [`Pointer`] positions) can take it as
-    /// a prop from `currentWindow().state()?.scaleFactor` (or
-    /// `current_window().state()` in Rust), or read [`crate::element_bounds`]
-    /// on the main thread. A window that closes while the component lives
-    /// does not call it with `None`; the component drops with its view.
+    /// a prop from `currentWindow().state()?.scaleFactor ?? pixelRatio()`
+    /// (in Rust: `current_window().state()` falling back to `pixel_ratio()`,
+    /// since `state()` is `None` in an embedded view), or read
+    /// [`crate::element_bounds`] inside a function passed to
+    /// `run_on_main_thread` using the element's `ref` node passed in by the
+    /// app. A window that closes while the component lives does not call it
+    /// with `None`; the component drops with its view.
     fn placed(&mut self, at: Option<crate::Placement>) {
         let _ = at;
     }
