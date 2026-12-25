@@ -265,6 +265,8 @@ platform（`sdkmanager "platforms;android-36"`）。不通过 Google Play 分发
 目标 API 36 对 NSH 应用的影响：在宽度至少 600 dp 的屏幕上（平板、展开的折叠屏），Android 会忽略 `screenOrientation`，让应用以任意方向
 铺满窗口（见[屏幕方向](#屏幕方向)）。返回手势和返回键本来就以 Android 13 的返回回调交给应用，应用也已经按 API 35 的要求 edge-to-edge 绘制。
 
+目标低于 API 33 的应用以返回键的形式收到返回手势，没有预测性返回动画。
+
 ### 最低 API 级别
 
 Android 包运行在 API 26（Android 8）及以上，这是 NSH 运行时支持的级别。应用的 [Java 库](#java-代码)需要更新的 Android 时，用
