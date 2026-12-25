@@ -139,9 +139,21 @@ impl ContentMatch {
     /// so that they match (and, with `to_end`, end the content validly);
     /// none when no generatable nodes do it.
     pub fn fill_before(&self, after: &Fragment, to_end: bool, start: usize) -> Option<Fragment> {
+        self.fill_before_in(after, to_end, start, &mut Vec::new())
+    }
+
+    /// [`Self::fill_before`] inside the empty nodes of the types `filling`:
+    /// one of those again would need itself without end.
+    pub(crate) fn fill_before_in(
+        &self,
+        after: &Fragment,
+        to_end: bool,
+        start: usize,
+        filling: &mut Vec<usize>,
+    ) -> Option<Fragment> {
         let mut seen = vec![self.state];
         let mut types = Vec::new();
-        if let Some(filled) = self.filled(after, to_end, start, &types) {
+        if let Some(filled) = self.filled(after, to_end, start, &types, filling) {
             return Some(filled);
         }
         // Depth first over the states, each with its next edge: on a stack
@@ -160,7 +172,7 @@ impl ContentMatch {
             }
             seen.push(next);
             types.push(t);
-            if let Some(filled) = self.at(next).filled(after, to_end, start, &types) {
+            if let Some(filled) = self.at(next).filled(after, to_end, start, &types, filling) {
                 return Some(filled);
             }
             path.push((next, 0));
@@ -175,13 +187,23 @@ impl ContentMatch {
         to_end: bool,
         start: usize,
         types: &[usize],
+        filling: &mut Vec<usize>,
     ) -> Option<Fragment> {
         if let Some(finished) = self.match_fragment(after, start, after.child_count())
             && (!to_end || finished.valid_end())
         {
             let nodes: Option<Vec<_>> = types
                 .iter()
-                .map(|&t| self.ty(t).create_and_fill(None, Fragment::empty(), vec![]))
+                .map(|&t| {
+                    if filling.contains(&t) {
+                        return None;
+                    }
+                    filling.push(t);
+                    let empty = Fragment::empty();
+                    let node = self.ty(t).create_and_fill_in(None, empty, vec![], filling);
+                    filling.pop();
+                    node
+                })
                 .collect();
             return nodes.map(Fragment::from);
         }
@@ -858,6 +880,27 @@ mod tests {
         assert_eq!(filled("paragraph++ hr"), "<paragraph, paragraph, hr>");
         assert_eq!(filled("paragraph* hr"), "<hr>");
         assert_eq!(filled("paragraph+ hr"), "<paragraph, hr>");
+    }
+
+    #[test]
+    fn a_type_that_needs_itself_is_not_filled() {
+        let filled = |a: &str| {
+            let schema = SchemaSpec::from_json(&json!({
+                "nodes": [
+                    ["doc", {"content": "a"}],
+                    ["a", {"content": a}],
+                    ["b", {}],
+                    ["text", {}]
+                ]
+            }))
+            .unwrap();
+            schema
+                .top_node_type()
+                .create_and_fill(None, Fragment::empty(), vec![])
+                .map(|doc| doc.to_string())
+        };
+        assert_eq!(filled("a"), None);
+        assert_eq!(filled("a | b").as_deref(), Some("doc(a(b))"));
     }
 
     #[test]
