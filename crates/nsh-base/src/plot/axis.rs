@@ -180,7 +180,9 @@ pub struct PlotAxisProps {
     /// of the tick's value and index. Without one, the category of a band
     /// on a band scale of categories (its `domain`, or its cells'), else
     /// d3's default: the value with the decimals the step between ticks
-    /// needs, thousands grouped (`1,500`, `0.25`, `−2`).
+    /// needs, thousands grouped (`1,500`, `0.25`, `−2`). For explicit ticks
+    /// on a linear scale, add decimals only to distinguish different
+    /// values, up to six places.
     pub format: Prop<Option<TickFormat>>,
     /// The Tailwind classes of its labels, the `label` part: a text per
     /// tick, centered on it along the edge (along the x scale's edge the
@@ -832,15 +834,10 @@ impl ScaleTicks {
                     }
                     None => linear_ticks(lo, hi, count).into(),
                 };
-                let precision = if explicit {
-                    values
-                        .iter()
-                        .map(|&v| precision(v, v, 0.0))
-                        .max()
-                        .unwrap_or_default()
-                } else {
-                    precision(lo, hi, count)
-                };
+                let mut precision = precision(lo, hi, count);
+                if explicit {
+                    precision = explicit_precision(&values, precision);
+                }
                 TickValues { values, precision }
             }
             ScaleTicks::Rows { places, rows } => {
@@ -975,6 +972,29 @@ fn precision(lo: f64, hi: f64, count: f64) -> usize {
     }
 }
 
+/// Keep the axis precision unless two distinct values round to the same
+/// label. Only neighbours in value order can collide. Leave the caller's
+/// order intact for drawing and for the index passed to a formatter.
+fn explicit_precision(values: &[f64], base: usize) -> usize {
+    let mut sorted;
+    let values = if values.is_sorted() {
+        values
+    } else {
+        sorted = values.to_vec();
+        sorted.sort_unstable_by(f64::total_cmp);
+        &sorted
+    };
+    for digits in base..6 {
+        let scale = 10f64.powi(digits as i32);
+        if values.windows(2).all(|pair| {
+            pair[0] == pair[1] || (pair[0] * scale).round() != (pair[1] * scale).round()
+        }) {
+            return digits;
+        }
+    }
+    6
+}
+
 /// The decimals a tick `step` apart needs, up to six (0.25: two).
 fn step_precision(step: f64) -> usize {
     (0..6)
@@ -1070,12 +1090,36 @@ mod tests {
     }
 
     #[test]
+    fn computed_ticks_keep_the_axis_precision_when_labels_are_distinct() {
+        let labels = |hi, values: &[f64]| {
+            let ticks = ScaleTicks::Linear([0.0, hi], None).ticks(None, Some(values));
+            ticks
+                .values
+                .iter()
+                .map(|&v| default_text(v, ticks.precision))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(100., &[0., 100. / 3., 200. / 3., 100.]),
+            ["0", "33", "67", "100"]
+        );
+        assert_eq!(labels(1., &[1. / 3., 2. / 3.]), ["0.3", "0.7"]);
+        assert_eq!(labels(48731.27, &[48731.27 / 4.]), ["12,183"]);
+        assert_eq!(
+            labels(100., &[0.25, 50., 0.4, 0.25]),
+            ["0.3", "50.0", "0.4", "0.3"]
+        );
+    }
+
+    #[test]
     fn explicit_fractional_ticks_have_distinct_labels() {
-        let ticks =
-            ScaleTicks::Linear([0.0, 100.0], None).ticks(None, Some(&[0.25, 0.4, 50.0, 101.125]));
-        assert_eq!(ticks.values.len(), 3);
+        let ticks = ScaleTicks::Linear([0.0, 100.0], None)
+            .ticks(None, Some(&[0.25, 0.4, 0.26, 50.0, 101.125]));
+        assert_eq!(ticks.values.len(), 4);
         assert_eq!(default_text(ticks.values[0], ticks.precision), "0.25");
         assert_eq!(default_text(ticks.values[1], ticks.precision), "0.40");
+        assert_eq!(default_text(ticks.values[2], ticks.precision), "0.26");
+        assert_eq!(explicit_precision(&[0., 0.0000001], 0), 6);
     }
 
     /// d3's default text: the step's decimals, thousands grouped, a minus
