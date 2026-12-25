@@ -2510,6 +2510,8 @@ pub(crate) fn is_key(window: &NSWindow) -> bool {
 /// and both it and the one that was report their state, as AppKit's key
 /// changes do; the one that was hears that it lost the keyboard.
 pub(crate) fn became_key(surface: &Surface, window: &NSWindow) {
+    // An overlay's panel holds the keyboard for its window.
+    let window = &*crate::popup::key_window(objc2::Message::retain(window));
     if !in_background(surface.mtm) || !window.canBecomeKeyWindow() {
         return;
     }
