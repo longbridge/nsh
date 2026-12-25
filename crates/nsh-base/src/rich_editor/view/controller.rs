@@ -30,7 +30,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
     RichEditorScrollOptions, RichEditorSelection, RichEditorUnreadFile,
-    geometry::{DOC, Geometry, Hit, SelectionKey, Shifts, slot_id},
+    geometry::{DOC, Geometry, Hit, SelectionKey, Shifts, VisualStart, VisualStep, slot_id},
     geometry_handle::{LocalGeometry, attach_geometry},
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
@@ -406,6 +406,17 @@ fn sink_holds_context() -> bool {
 /// and the candidates open where its text ends.
 fn sink_context_limit() -> usize {
     if os() == Os::MacOs { 8 } else { SINK_CONTEXT }
+}
+
+/// What Left or Right does in right-to-left text ([`Rv::visual_move`]).
+enum VisualMove {
+    /// Out of the textblock: one step in the stored order from the caret
+    /// `from`, at the end the move leaves it by.
+    Step { from: Selection, dir: i32 },
+    /// To this position of the textblock.
+    To(usize),
+    /// Onto a chip, which selects it.
+    Select(Selection),
 }
 
 #[derive(Clone, Copy)]
@@ -2438,10 +2449,27 @@ impl Rv {
         let state = self.session.state();
         let doc = state.doc().clone();
         let sel = state.selection().clone();
+        let anchor = sel.anchor();
         let vertical = matches!(m.unit, Unit::Line | Unit::Page);
         if !vertical {
             self.goal_x.set(None);
         }
+        let (sel, m) = match self.visual_move(&doc, &sel, m) {
+            None => (sel, m),
+            Some(VisualMove::Step { from, dir }) => (from, Move { dir, ..m }),
+            Some(VisualMove::Select(next)) => return self.set_selection(next, true),
+            Some(VisualMove::To(pos)) => {
+                let (Ok(a), Ok(p)) = (doc.resolve(anchor), doc.resolve(pos)) else {
+                    return;
+                };
+                let next = if m.extend {
+                    TextSelection::between(&a, &p, Some(m.dir))
+                } else {
+                    TextSelection::new(p.clone(), p).into()
+                };
+                return self.set_selection(next, true);
+            }
+        };
         if !m.extend
             && matches!(m.unit, Unit::Char | Unit::Line)
             && let Some(gap) = self.gap_step(&doc, &sel, m)
@@ -2540,7 +2568,6 @@ impl Rv {
             return;
         };
         let next = if m.extend {
-            let anchor = sel.anchor();
             match (doc.resolve(anchor), doc.resolve(pos)) {
                 (Ok(a), Ok(h)) => TextSelection::between(&a, &h, Some(m.dir)),
                 _ => return,
@@ -2557,6 +2584,66 @@ impl Rv {
             }
         };
         self.set_selection(next, true);
+    }
+
+    /// Left or Right on Linux in a textblock with right-to-left text: the
+    /// caret goes the way the key points on screen, as in `GtkTextView`.
+    /// The text views of the other platforms go through the text in its
+    /// stored order there, as every platform's do in other text (`None`).
+    fn visual_move(&self, doc: &Node, sel: &Selection, m: Move) -> Option<VisualMove> {
+        if m.unit != Unit::Char || os() != Os::Linux {
+            return None;
+        }
+        let head = sel.resolved_head();
+        let geo = self.geo.borrow();
+        if !head.parent().inline_content() || !geo.moves_on_screen(head.pos) {
+            return None;
+        }
+        let right = m.dir > 0;
+        let caret = |pos: usize| -> Option<Selection> {
+            let p = doc.resolve(pos).ok()?;
+            Some(TextSelection::new(p.clone(), p).into())
+        };
+        let visual = if sel.as_node().is_some() && !m.extend {
+            VisualStart::Chip(sel.from())
+        } else if sel.as_text().is_some() && (m.extend || sel.empty()) {
+            VisualStart::Caret(head.pos, sel.affinity())
+        } else {
+            // Without Shift a range collapses to its start or end, as in
+            // `GtkTextView`.
+            return None;
+        };
+        let start = head.start(head.depth);
+        let stops: Vec<usize> = boundaries(&inline_text(head.parent()))
+            .into_iter()
+            .map(|b| start + b)
+            .collect();
+        // What Left and Right select on their way, as `inline_node_beside`
+        // does in the stored order.
+        let mut chips = Vec::new();
+        if !m.extend {
+            let mut at = start;
+            for node in head.parent().content().iter() {
+                if !node.is_text()
+                    && node.is_atom()
+                    && NodeSelection::is_selectable(node)
+                    && self.node_view(node.ty().name()).is_some()
+                {
+                    chips.push(at);
+                }
+                at += node.node_size();
+            }
+        }
+        let step_from = |pos: usize, dir| {
+            let from = caret(pos)?;
+            Some(VisualMove::Step { from, dir })
+        };
+        match geo.visual_step(visual, right, &stops, &chips)? {
+            VisualStep::Out { forward: true } => step_from(head.end(head.depth), 1),
+            VisualStep::Out { forward: false } => step_from(start, -1),
+            VisualStep::Chip(at) => Some(VisualMove::Select(NodeSelection::create(doc, at))),
+            VisualStep::To(pos) => Some(VisualMove::To(pos)),
+        }
     }
 
     /// prosemirror-gapcursor's arrow handler: from the edge of a textblock

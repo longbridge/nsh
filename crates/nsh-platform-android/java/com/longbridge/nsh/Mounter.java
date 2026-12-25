@@ -825,6 +825,7 @@ final class Mounter {
                     if (v == null || a == null) break;
                     a.label = label;
                     a.apply(v);
+                    a.labelChanged(v);
                     break;
                 }
                 case SCREEN_CONFIG: screenConfig(b, objects); break;
@@ -2731,6 +2732,7 @@ final class Mounter {
         if (v instanceof Box) {
             Box box = (Box) v;
             box.pointerEvents = pointerEvents;
+            box.rowsLayer = pointerEvents == 1 && a.role == A11y.ROLE_ROW_GROUP;
             box.sheetScrollHandoff = sheetScrollHandoff;
         }
         if (v instanceof InputBox) ((InputBox) v).pointerEvents = pointerEvents;
@@ -4529,7 +4531,9 @@ final class Mounter {
             }
             case 18: {
                 if (v != null) {
-                    v.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);
+                    A11y a = a11y.get(id);
+                    (a != null ? a.element(v) : v).performAccessibilityAction(
+                            android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);
                 }
                 break;
             }
@@ -5060,19 +5064,15 @@ final class Mounter {
     private final java.util.ArrayList<View> disabledNow = new java.util.ArrayList<>();
 
     /**
-     * A view that was disabled does not keep the keyboard focus, nor does a field or a view in it: what the user types
-     * next would still go there. At the end of the batch, where a field the batch focused has the focus already and
-     * the keyboard stays up for it.
+     * A view that was disabled does not keep the keyboard focus, nor does a web view or a view in it: what the user
+     * types next would still go there. At the end of the batch, where a field the batch focused has the focus already
+     * and the keyboard stays up for it. Not an input: the core blurs those, and leaves the blur out when another input
+     * takes the focus, which one mounted with `autoFocus` does only after the batch.
      */
     private void releaseDisabledFocus() {
         for (View v : disabledNow) {
             View f = v.findFocus();
-            if (f == null) continue;
-            InputBox input = inputOf(f);
-            if (input != null) {
-                input.blur();
-                continue;
-            }
+            if (f == null || inputOf(f) != null) continue;
             // A web view's page may have the keyboard.
             if (f.onCheckIsTextEditor()) {
                 InputMethodManager imm = (InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);

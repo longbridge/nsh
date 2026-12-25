@@ -44,11 +44,11 @@ export function Tape(props: { market: Market; stock: Stock }) {
     return { buys, sells, blocks };
   });
   return (
-    <Block title="Time & sales" note={`blocks ≥ ${compact(BLOCK)}`}>
+    <Block title="Time & sales" note={`blocks from ${compact(BLOCK)}`}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", columnGap: 16, rowGap: terminal ? 0 : 6 }}>
         <Legend color={colors.up} label="At ask" value={compact(stats().buys)} />
         <Legend color={colors.down} label="At bid" value={compact(stats().sells)} />
-        <Legend color={colors.accent} label="Blocks" value={`${stats().blocks}`} />
+        <Legend color={colors.info} label="Blocks" value={`${stats().blocks}`} />
       </View>
       <If when={terminal}>
         <TerminalTape stock={props.stock} trades={shown()} />
@@ -75,7 +75,7 @@ export function Tape(props: { market: Market; stock: Stock }) {
               const block = t.size >= BLOCK;
               const color = t.side > 0 ? colors.up : colors.down;
               if (block) {
-                cx.fillStyle = tints.accent;
+                cx.fillStyle = tints.info;
                 cx.beginPath();
                 cx.roundRect(0, i * ROW + 2, width, ROW - 4, 8);
                 cx.fill();
@@ -99,7 +99,7 @@ export function Tape(props: { market: Market; stock: Stock }) {
               cx.fillText(price(t.price, props.stock), 96, y);
               cx.textAlign = "right";
               cx.font = block ? "600 14px system-ui" : "14px system-ui";
-              cx.fillStyle = block ? colors.accent : colors.text;
+              cx.fillStyle = block ? colors.info : colors.text;
               cx.fillText(compact(t.size), width - 8, y);
               if (block) {
                 cx.font = "600 10px system-ui";
@@ -134,9 +134,9 @@ function TerminalTape(props: { stock: Stock; trades: Trade[] }) {
               <Text style={{ width: 8 * TERMINAL_COLUMN, fontSize: 12, color: colors.faint, fontVariant: ["tabular-nums"] }}>{time(trade().t)}</Text>
               <Text style={{ flex: 1, fontSize: 14, color: trade().side > 0 ? colors.up : colors.down, fontVariant: ["tabular-nums"] }}>{price(trade().price, props.stock)}</Text>
               <If when={block}>
-                <Text style={{ fontSize: 10, fontWeight: "600", color: colors.accent }}>Block</Text>
+                <Text style={{ fontSize: 10, fontWeight: "600", color: colors.info }}>Block</Text>
               </If>
-              <Text style={[size, { fontWeight: block ? "600" : "400", color: block ? colors.accent : colors.text }]}>{compact(trade().size)}</Text>
+              <Text style={[size, { fontWeight: block ? "600" : "400", color: block ? colors.info : colors.text }]}>{compact(trade().size)}</Text>
             </View>
           );
         }}
@@ -180,7 +180,7 @@ export function Flow(props: { market: Market }) {
   const net = () => flow().buy.reduce((s, v) => s + v, 0) - flow().sell.reduce((s, v) => s + v, 0);
   const big = () => flow().buy[2] + flow().buy[3] - flow().sell[2] - flow().sell[3];
   return (
-    <Block title="Trade flow" note="sold ← · → bought">
+    <Block title="Trade flow" note="sold and bought, by order size">
       <Text style={{ fontSize: 22, fontWeight: "600", color: colors.text, fontVariant: ["tabular-nums"] }}>
         {net() >= 0 ? "+" : ""}
         {compact(net())}
