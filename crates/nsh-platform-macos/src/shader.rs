@@ -1691,6 +1691,44 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
+/// Screen shaders mounted before their window opened still cover the
+/// surface root. Move them onto the new window root in `pictured` order.
+pub(crate) fn window_opened(surface: &Rc<Surface>, root: &NshView) {
+    let Some(parent) = root.ns().layer() else {
+        return;
+    };
+    let views = surface.shaders.pictured.borrow().clone();
+    let mut moved = false;
+    for view in views {
+        let layer = {
+            let state = view.state();
+            let Some(shader) = state.shader.as_ref() else {
+                continue;
+            };
+            if !is_screen(shader.role) || !view.is_within(root.ns()) {
+                continue;
+            }
+            shader.layer.clone()
+        };
+        // Skip unattached layers (disabled shader) and layers already on `root`.
+        if layer.superlayer().is_none_or(|s| same(&s, &parent)) {
+            continue;
+        }
+        root.ensure_container();
+        crate::surface::quiet(|| {
+            layer.removeFromSuperlayer();
+            layer.setZPosition(OVER);
+            parent.addSublayer(&layer);
+        });
+        moved = true;
+    }
+    if moved {
+        sync_mask(surface, &surface.root);
+        sync_mask(surface, root);
+        root_resized(surface, root);
+    }
+}
+
 /// A window root's size changed: screen shaders hosted on `root` follow it.
 pub(crate) fn root_resized(surface: &Rc<Surface>, root: &NshView) {
     let views: Vec<NshView> = surface
