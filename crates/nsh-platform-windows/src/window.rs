@@ -1886,6 +1886,10 @@ fn handle(
             }
         }
         WM_DPICHANGED => {
+            // Refresh cached display scales before `SetWindowPos` emits
+            // synchronous `WM_WINDOWPOSCHANGED` bounds reports, without
+            // reporting the pre-resize rectangle at the new scale first.
+            crate::window_state::refresh_displays(surface);
             // In full screen it keeps covering its monitor.
             if !is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
@@ -1906,7 +1910,8 @@ fn handle(
             sync_size(surface, hwnd);
             crate::chrome::dpi_changed(surface, hwnd);
             crate::tray::refresh(hwnd);
-            crate::window_state::displays_changed(surface);
+            // Re-sync main window state after the resize and chrome DPI update.
+            crate::window_state::report_main(surface);
         }
         WM_MOUSEMOVE => {
             if from_touch() {
@@ -2067,7 +2072,15 @@ fn handle(
                     dy,
                     precise,
                     modifiers: modifiers(),
-                    time: surface.clock(),
+                    // Notches are timed by their messages: those posted
+                    // while the thread was busy arrive together.
+                    time: if precise {
+                        surface.clock()
+                    } else {
+                        // SAFETY: a plain query.
+                        let posted = unsafe { GetMessageTime() } as u32;
+                        surface.event_time(Some(posted)) / 1000.0
+                    },
                 },
             );
             return Some(LRESULT(0));

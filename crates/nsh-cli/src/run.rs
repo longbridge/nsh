@@ -1344,6 +1344,7 @@ fn android_host_manifest(
 ) -> anyhow::Result<crate::package::AndroidConfig> {
     let mut android = app.cloned().unwrap_or_default();
     android.permissions = android.permissions()?;
+    android.features = android.features()?;
     meta.apply_android(&mut android)?;
     Ok(android)
 }
@@ -1371,6 +1372,9 @@ fn android_host_version(
     if !android.permissions.is_empty() {
         let permissions: Vec<String> = android.permissions.iter().map(|p| p.stamp()).collect();
         version.push_str(&format!("\npermissions {permissions:?}"));
+    }
+    if !android.features.is_empty() {
+        version.push_str(&format!("\nfeatures {:?}", android.features));
     }
     // When libraries are present, app vs crate provenance changes how AAR
     // `<uses-permission>` entries merge (app wins; crates widen/clash).
@@ -1548,6 +1552,7 @@ pub(crate) fn install_android_host(
                 manifest_placeholders: placeholders,
                 permissions: &manifest.permissions,
                 permission_owners: Some(&manifest.crate_permission_owners),
+                features: &manifest.features,
                 queries: &manifest.queries,
                 application: &manifest.application,
                 schemes,
@@ -2112,8 +2117,8 @@ fn remove_tree_no_symlinks(path: &Path) -> anyhow::Result<()> {
 /// The development host's `Info.plist` (`info`) as the app's (`config`), so
 /// the simulator shows and keeps the host as the app: its id
 /// ([`dev_host_id`]), its name ([`dev_host_name`]) and its iOS icon
-/// (`nsh.json` `icon`) with its alternates (`ios.alternateIcons`), which
-/// `actool` compiles into `app` as it does into a package, again only when the icon changed (`dir` keeps what it was
+/// (`nsh.json` `icon`), which `actool` compiles into `app` as it does into
+/// a package, again only when the icon changed (`dir` keeps what it was
 /// compiled from and the keys it gave). Returns the `Info.plist` and
 /// whether the icon in `app` changed, which the host's signature seals.
 fn as_the_app(
@@ -2161,7 +2166,7 @@ fn as_the_app(
             .get("DTPlatformName")
             .and_then(plist::Value::as_string)
             .unwrap_or("iphonesimulator");
-        match ios_host_icon(icon, &config.ios.alternate_icons, app, dir, sdk, &minimum) {
+        match ios_host_icon(icon, app, dir, sdk, &minimum) {
             Ok((keys, changed)) => {
                 dict.extend(keys);
                 icon_changed = changed;
@@ -2181,13 +2186,12 @@ fn as_the_app(
     Ok((String::from_utf8(out)?, icon_changed))
 }
 
-/// Compiles `icon` and its `alternates` into the development host `app` (`Assets.car` and the
+/// Compiles `icon` into the development host `app` (`Assets.car` and the
 /// icon files `actool` writes beside it) for iOS `minimum`, unless `dir`
-/// records that it already did for these very images, and returns the
+/// records that it already did for this very image, and returns the
 /// `Info.plist` keys naming it and whether it compiled anew.
 fn ios_host_icon(
     icon: &Path,
-    alternates: &std::collections::BTreeMap<String, PathBuf>,
     app: &Path,
     dir: &Path,
     sdk: &str,
@@ -2195,28 +2199,18 @@ fn ios_host_icon(
 ) -> anyhow::Result<(plist::Dictionary, bool)> {
     let stamp = dir.join("icon.stamp");
     let keys_file = dir.join("icon.plist");
-    let sha256 = |icon: &Path, key: &str| {
-        if crate::package::is_composer_icon(icon) {
-            // Edits to a layer need not touch icon.json.
-            use sha2::Digest as _;
-            let mut hash = sha2::Sha256::new();
-            crate::rust_app::hash_dir(&mut hash, icon)
-                .map(|()| crate::hex(&hash.finalize()))
-                .map_err(anyhow::Error::from)
-        } else {
-            crate::android::file_sha256(icon)
-        }
-        .with_context(|| format!("read {} (nsh.json {key})", icon.display()))
+    let sha256 = if crate::package::is_composer_icon(icon) {
+        // Edits to a layer need not touch icon.json.
+        use sha2::Digest as _;
+        let mut hash = sha2::Sha256::new();
+        crate::rust_app::hash_dir(&mut hash, icon)
+            .with_context(|| format!("read {} (nsh.json icon)", icon.display()))?;
+        crate::hex(&hash.finalize())
+    } else {
+        crate::android::file_sha256(icon)
+            .with_context(|| format!("read {} (nsh.json icon)", icon.display()))?
     };
-    let mut key = format!(
-        "{}\n{}\n{sdk}\n{minimum}",
-        icon.display(),
-        sha256(icon, "icon")?
-    );
-    for (name, path) in alternates {
-        let sha256 = sha256(path, "ios.alternateIcons")?;
-        key += &format!("\n{name}\n{}\n{sha256}", path.display());
-    }
+    let key = format!("{}\n{sha256}\n{sdk}\n{minimum}", icon.display());
     if fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str())
         && app.join("Assets.car").exists()
         && let Some(keys) = plist::Value::from_file(&keys_file)
@@ -2226,7 +2220,7 @@ fn ios_host_icon(
         return Ok((keys, false));
     }
     let step = ui::Step::start("compiling the app's icon into the development host");
-    let keys = crate::package::compile_host_icon(icon, alternates, app, sdk, minimum)?;
+    let keys = crate::package::compile_host_icon(icon, app, sdk, minimum)?;
     step.finish();
     plist::Value::Dictionary(keys.clone()).to_file_xml(&keys_file)?;
     fs::write(&stamp, key)?;
@@ -4199,7 +4193,17 @@ mod tests {
         assert_ne!(permissions, queries);
         app.application
             .push(r#"<receiver android:name=".Widget"/>"#.into());
-        assert_ne!(queries, stamp(&app));
+        let application = stamp(&app);
+        assert_ne!(queries, application);
+        app.features.push(crate::package::AndroidFeature {
+            name: "android.hardware.camera".into(),
+            required: true,
+            owner: None,
+        });
+        let features = stamp(&app);
+        assert_ne!(application, features);
+        app.features[0].required = false;
+        assert_ne!(features, stamp(&app));
         let merged = super::android_host_manifest(Some(&app), &meta).unwrap();
         assert_eq!(
             merged.permissions,

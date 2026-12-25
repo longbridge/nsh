@@ -72,6 +72,7 @@ use nsh_core::{
         VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE, has_press, laid_out, latch_holds,
         transforms,
     },
+    scroll::wheel_glide::Notches,
     tailwind::state::{HOVERED, PRESSED},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1250,7 +1251,7 @@ fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
         let menu = menu.clone();
         glib::idle_add_local_once(move || menu.unparent());
     });
-    crate::key_focus::popup_menu(&popover);
+    crate::key_focus::popup_menu(surface, &popover);
     true
 }
 
@@ -1369,7 +1370,7 @@ pub(crate) fn open_edit_menu(
     bounds: nsh_core::Bounds<Points>,
     actions: &[nsh_core::EditAction],
 ) {
-    close_edit_menu();
+    close_edit_menu(surface);
     let items = input_edit_menu_items(actions);
     if items.is_empty() {
         return;
@@ -1430,7 +1431,7 @@ pub(crate) fn open_edit_menu(
         glib::idle_add_local_once(move || menu.unparent());
     });
     INPUT_EDIT_MENU.with(|m| *m.borrow_mut() = Some(popover.clone()));
-    crate::key_focus::popup_menu(&popover);
+    crate::key_focus::popup_menu(surface, &popover);
 }
 
 /// Whether `focus` (a window's focus widget) is in the edit menu an input
@@ -1445,9 +1446,9 @@ pub(crate) fn in_edit_menu(focus: &gtk::Widget) -> bool {
 }
 
 /// Closes the edit menu an input opened (`Command::CloseEditMenu`).
-pub(crate) fn close_edit_menu() {
+pub(crate) fn close_edit_menu(surface: &Surface) {
     if let Some(menu) = INPUT_EDIT_MENU.with(|m| m.borrow_mut().take()) {
-        menu.popdown();
+        crate::popup::close_menu(surface, menu.upcast_ref());
     }
 }
 
@@ -4079,7 +4080,7 @@ fn wheel_input(
             *input.latch.borrow_mut() = Some((view.clone(), horizontal, time));
             let (dx, dy) = if notches {
                 // A notch is a line, GtkScrolledWindow's length for the
-                // view; a `smoothWheel` view glides it, and
+                // view; a `smoothWheel` or `wheelMomentum` view glides it, and
                 // `wheelLineHeight` sets its own.
                 let line = {
                     let s = view.state();
@@ -4088,8 +4089,9 @@ fn wheel_input(
                         Points(notch(s.frame.size.height.0)),
                     )
                 };
-                match crate::scroll::wheel_notch(surface, &view, dx * line.x.0, dy * line.y.0, line)
-                {
+                let turned = Notches::new(dx.abs().max(dy.abs()), time);
+                let (dx, dy) = (dx * line.x.0, dy * line.y.0);
+                match crate::scroll::wheel_notch(surface, &view, dx, dy, line, turned) {
                     Some(d) => d,
                     None => return true,
                 }
