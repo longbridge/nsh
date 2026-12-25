@@ -319,7 +319,7 @@ fn the_font_scale_and_the_ui_scale_multiply() {
     let mut c = approx();
     at_ratio(&mut c, 2.0, 1.25);
     c.set_ui_scale(1.25);
-    c.set_font_scale(2.0);
+    c.set_font_scaling(crate::platform::FontScaling::linear(2.0));
     apply(&mut c, scene());
     let batch = c.commit().unwrap();
     assert_eq!(font_size(&batch, 4), Some(14.0 * 2.0 * 1.25));

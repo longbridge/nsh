@@ -3796,7 +3796,7 @@ impl<M: TextEngine + 'static> Driver<M> {
         core.set_audio(config.audio.clone());
         core.set_window_backend(config.windows.clone());
         core.set_login_item(config.login_item.clone());
-        core.set_font_scaling(app_env.font_scaling());
+        core.set_font_scaling(font_scaling(&app_env));
         core.set_class_environment(class_environment(&app_env));
         core.set_header_heights(config.header_heights.0, config.header_heights.1);
         if let Some(source) = sink.header_heights_source() {
@@ -6495,6 +6495,14 @@ fn drawn_shaders(env: &mut Environment, unavailable: bool) {
     env.shaders &= env.cell.is_none() && !unavailable && !shader::no_gpu();
 }
 
+/// How the environment's text size grows text of each size.
+fn font_scaling(env: &Environment) -> nsh_core::platform::FontScaling {
+    nsh_core::platform::FontScaling {
+        scale: env.font_scale,
+        curve: env.font_curve,
+    }
+}
+
 /// What class variants read from the environment.
 fn class_environment(env: &Environment) -> nsh_core::tailwind::ClassEnvironment {
     nsh_core::tailwind::ClassEnvironment {
@@ -6614,7 +6622,7 @@ fn apply_environment<M: TextEngine>(
     // The app's points: the platform's divided by the UI scale.
     let env = env.at_ui_scale();
     let scaled = set_ui_scale(state, env.ui_scale);
-    state.core.set_font_scaling(env.font_scaling());
+    state.core.set_font_scaling(font_scaling(&env));
     state.core.set_class_environment(class_environment(&env));
     state.core.set_safe_area(insets(&env));
     let window = env.window;

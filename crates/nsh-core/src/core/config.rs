@@ -399,13 +399,9 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Sets the user's preferred text size (1.0 is the default): text that
-    /// allows font scaling is laid out again.
-    pub fn set_font_scale(&mut self, scale: f32) {
-        self.set_font_scaling(crate::platform::FontScaling::linear(scale));
-    }
-
-    /// [`Self::set_font_scale`] with how much text of each size grows.
+    /// Sets the user's preferred text size, and how much text of each size
+    /// grows for it: text that allows font scaling is laid out again.
+    #[doc(hidden)]
     pub fn set_font_scaling(&mut self, mut scaling: crate::platform::FontScaling) {
         if !(scaling.scale.is_finite() && scaling.scale > 0.0) {
             scaling = crate::platform::FontScaling::NONE;

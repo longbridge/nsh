@@ -1487,7 +1487,7 @@ fn font_scale_scales_text_that_allows_it() {
         ],
     );
     c.commit().unwrap();
-    c.set_font_scale(2.0);
+    c.set_font_scaling(crate::platform::FontScaling::linear(2.0));
     let batch = c.commit().unwrap();
     let size = |id| {
         batch.items.iter().find_map(|i| match i {

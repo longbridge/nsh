@@ -800,23 +800,25 @@ impl FontCurve {
         (grows && drawn[0] > Points::ZERO && last.0.is_finite()).then_some(Self(drawn))
     }
 
-    /// `size` through the line from `from` to `to`, at the same places.
+    /// `size` through the line from `from` to `to`, at the same places. A
+    /// size that is not a number stays one, as it does without a curve.
     fn map(from: &[Points], to: &[Points], size: Points) -> Points {
         let last = from.len() - 1;
-        if size <= from[0] {
-            return size * (to[0].0 / from[0].0);
-        }
         if size >= from[last] {
             return size * (to[last].0 / from[last].0);
         }
         let next = from.partition_point(|&at| at <= size);
+        if next == 0 {
+            return size * (to[0].0 / from[0].0);
+        }
         let along = (size - from[next - 1]).0 / (from[next] - from[next - 1]).0;
         to[next - 1] + (to[next] - to[next - 1]) * along
     }
 }
 
 /// How the user's text size grows text: [`Environment::font_scale`] with its
-/// [`Environment::font_curve`].
+/// [`Environment::font_curve`], for NSH's own crates.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FontScaling {
     /// The scale of text no curve is given for.
@@ -850,12 +852,14 @@ impl FontScaling {
         }
     }
 
-    /// How many times its size text of `size` is drawn at.
+    /// How many times its size text of `size` is drawn at: `scale` for a
+    /// size no text has.
     pub fn multiplier(&self, size: Points) -> f32 {
-        if self.curve.is_none() || size.0.is_nan() || size.0 <= 0.0 {
-            return self.scale;
+        if self.curve.is_some() && size.0.is_finite() && size > Points::ZERO {
+            self.drawn(size).0 / size.0
+        } else {
+            self.scale
         }
-        self.drawn(size).0 / size.0
     }
 }
 
@@ -874,14 +878,6 @@ pub fn clamp_ui_scale(scale: f32) -> f32 {
 }
 
 impl Environment {
-    /// How [`Self::font_scale`] grows text of each size.
-    pub fn font_scaling(&self) -> FontScaling {
-        FontScaling {
-            scale: self.font_scale,
-            curve: self.font_curve,
-        }
-    }
-
     /// This environment as the app sees it at its [`Self::ui_scale`]: its
     /// lengths (the window, safe area, reserved regions, title bar and
     /// keyboard) in the app's points, the platform's divided by the
@@ -2594,6 +2590,23 @@ mod tests {
     }
 
     #[test]
+    fn a_font_curve_takes_any_size() {
+        let scaling = FontScaling {
+            scale: 2.0,
+            curve: FontCurve::new(TWICE),
+        };
+        assert!(scaling.drawn(Points(f32::NAN)).0.is_nan());
+        assert!(scaling.undrawn(Points(f32::NAN)).0.is_nan());
+        for size in [f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(scaling.drawn(Points(size)), Points(size));
+            assert_eq!(scaling.undrawn(Points(size)), Points(size));
+        }
+        for size in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -4.0, 0.0] {
+            assert_eq!(scaling.multiplier(Points(size)), 2.0, "{size}");
+        }
+    }
+
+    #[test]
     fn sizes_that_do_not_grow_are_no_font_curve() {
         assert_eq!(FontCurve::new([Points(0.0); 9]), None);
         for (at, drawn) in [(0, -1.0), (3, 24.0), (8, f32::INFINITY), (4, f32::NAN)] {
@@ -2617,7 +2630,7 @@ mod tests {
             ..HostEnvironment::default()
         }
         .apply(&mut env);
-        assert_eq!(env.font_scaling(), FontScaling::linear(1.3));
+        assert_eq!((env.font_scale, env.font_curve), (1.3, None));
     }
 
     #[test]

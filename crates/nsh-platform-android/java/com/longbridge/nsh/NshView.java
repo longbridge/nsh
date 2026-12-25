@@ -1285,12 +1285,12 @@ public class NshView extends FrameLayout {
 
     /**
      * {@code values} and the size the system draws text of each of {@link #CURVE_SIZES} at: from Android 14 on, a large
-     * font size setting grows large text less than small text. 0 without {@code system}, for the embedding app's own
-     * text size, and before Android 14: every text grows as much.
+     * font size setting grows large text less than small text. 0 where every text grows as much: at the default setting,
+     * without {@code system}, for the embedding app's own text size, and before Android 14.
      */
     private float[] withFontCurve(float[] values, boolean system) {
         float[] all = java.util.Arrays.copyOf(values, values.length + CURVE_SIZES.length);
-        if (!system || Build.VERSION.SDK_INT < 34) return all;
+        if (!system || Build.VERSION.SDK_INT < 34 || getResources().getConfiguration().fontScale == 1) return all;
         android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
         for (int i = 0; i < CURVE_SIZES.length; i++) {
             all[values.length + i] = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, CURVE_SIZES[i], metrics)

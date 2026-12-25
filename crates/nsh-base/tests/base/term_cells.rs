@@ -11,7 +11,10 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{TerminalEmulator, TerminalEmulatorFactory, TerminalEvent, VtEmulator, terminal};
+use nsh_base::{
+    TerminalEmulator, TerminalEmulatorFactory, TerminalEvent, VtEmulator, diff_view,
+    editor::editor, terminal,
+};
 use nsh_core::{Color, MountItem, Size, ViewKind, element::measure_text, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -253,4 +256,51 @@ fn cells_cursor_and_rows_follow_the_users_text_size() {
     })
     .unwrap();
     assert_eq!(row_y(&app, "beta") - row_y(&app, "alpha"), 30.0);
+}
+
+/// A `fontSize` that is not a number (`Number(undefined)`) shows the text of
+/// the components that measure in the size drawn, under a curve as without.
+#[test]
+fn a_font_size_that_is_not_a_number_still_shows_the_text() {
+    #[component]
+    fn Sizeless() -> impl IntoElement {
+        provide_context(TerminalEmulatorFactory::new(|size, scrollback| {
+            let mut vt = VtEmulator::new(size, scrollback);
+            vt.feed(b"shell");
+            Box::new(vt)
+        }));
+        let size = px(f32::NAN);
+        let part = || view().w(px(400.0)).h(px(200.0));
+        view()
+            .child(part().child(editor().default_value("code").font_size(size).size_full()))
+            .child(
+                part().child(
+                    diff_view()
+                        .old_value("before")
+                        .new_value("after")
+                        .font_size(size)
+                        .size_full(),
+                ),
+            )
+            .child(part().child(terminal().font_size(size).flex_1()))
+    }
+
+    for curve in [
+        None,
+        nsh_core::platform::FontCurve::new(
+            [16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(px),
+        ),
+    ] {
+        let mut config = EngineConfig {
+            viewport: Size::new(px(400.0), px(700.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root::<Sizeless>())
+        };
+        config.environment.font_scale = 2.0;
+        config.environment.font_curve = curve;
+        let mut app = Headless::start(config).expect("the engine starts");
+        for text in ["code", "after", "shell"] {
+            app.wait_for(&format!("text:{text}"))
+                .unwrap_or_else(|e| panic!("{text}, curve {}: {e}", curve.is_some()));
+        }
+    }
 }
