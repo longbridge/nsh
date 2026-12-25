@@ -194,7 +194,7 @@ final class A11y extends View.AccessibilityDelegate {
      * Sends a content change of {@code types}, a plain int: API 30's state description type is
      * sent on every level, as androidx sends it.
      */
-    private static void sendContentChange(View v, int types) {
+    static void sendContentChange(View v, int types) {
         AccessibilityEvent e = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
         e.setContentChangeTypes(types);
         v.sendAccessibilityEventUnchecked(e);
