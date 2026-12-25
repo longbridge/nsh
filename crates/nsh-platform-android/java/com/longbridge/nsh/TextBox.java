@@ -4,10 +4,14 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.text.Layout;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ClickableSpan;
 import android.view.View;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
+import java.util.ArrayList;
 
 /**
  * Draws a StaticLayout made on the engine thread: no text layout here. A
@@ -322,7 +326,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
     @Override
     public boolean performClick() {
         super.performClick();
-        if (press != null) press.click();
+        int link = mounter.wants(id, Native.PRESS) ? -1 : onlyLink();
+        if (link >= 0) pressLink(link);
+        else if (press != null) press.click();
         return true;
     }
 
@@ -331,13 +337,89 @@ final class TextBox extends android.view.ViewGroup implements Node {
     public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
         super.onInitializeAccessibilityNodeInfo(info);
         if (layout != null && getContentDescription() == null) {
-            // Hidden runs are not read.
-            CharSequence text = layout.getText();
-            info.setText(TextLayouts.shown(text, 0, text.length()));
+            info.setText(spoken());
+        }
+        // Several links are opened from the text's spans, not by a click on the whole of it, unless the app takes one.
+        if (isClickable() && hasLinks() && !mounter.wants(id, Native.PRESS) && onlyLink() < 0
+                && (a11y == null || !a11y.has("activate"))) {
+            info.setClickable(false);
+            info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
         }
         if (info.getClassName() == null || info.getClassName().equals(View.class.getName())) {
             info.setClassName("android.widget.TextView");
         }
+    }
+
+    /**
+     * The text as a screen reader takes it: without its hidden runs, and with its links as {@link ClickableSpan}s, which
+     * TalkBack goes through one by one (its Links reading control) and opens.
+     */
+    private CharSequence spoken() {
+        CharSequence text = layout.getText();
+        String shown = TextLayouts.shown(text, 0, text.length());
+        if (!hasLinks()) return shown;
+        SpannableString spoken = new SpannableString(shown);
+        for (int i = 0; i < linkEvents.length; i++) {
+            if (!pressable(i)) continue;
+            int start = TextLayouts.shown(text, 0, links[i * 3]).length();
+            int end = TextLayouts.shown(text, 0, links[i * 3 + 1]).length();
+            if (start < end) spoken.setSpan(spokenLink(linkNode(i)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        return spoken;
+    }
+
+    /** The {@link Link}s a screen reader got, for as long as the text has them. */
+    private ArrayList<Link> spokenLinks;
+
+    private Link spokenLink(int node) {
+        if (spokenLinks == null) spokenLinks = new ArrayList<>();
+        for (Link link : spokenLinks) if (link.node == node) return link;
+        Link link = new Link(node);
+        spokenLinks.add(link);
+        return link;
+    }
+
+    /**
+     * A link of the text for a screen reader. The system finds the one to open in a new node of the text by the id each
+     * {@link ClickableSpan} object is made with, so a link keeps its object. It goes by its node, as the text may have
+     * others by the time it is opened.
+     */
+    private final class Link extends ClickableSpan {
+        private final int node;
+
+        Link(int node) {
+            this.node = node;
+        }
+
+        @Override
+        public void onClick(View view) {
+            for (int i = 0; i < linkEvents.length; i++) {
+                if (linkNode(i) == node && pressable(i)) {
+                    pressLink(i);
+                    return;
+                }
+            }
+        }
+    }
+
+    /** Whether link {@code link} listens to presses (one may only listen to long presses, or show a hint). */
+    private boolean pressable(int link) {
+        return (linkEvents[link] & (1L << Native.PRESS)) != 0;
+    }
+
+    private void pressLink(int link) {
+        mounter.event(linkNode(link), Native.PRESS);
+    }
+
+    /** The text's link when it has one alone, which a click on the text opens; else -1. */
+    private int onlyLink() {
+        int only = -1;
+        for (int i = 0; i < linkEvents.length; i++) {
+            if (!pressable(i)) continue;
+            if (only >= 0) return -1;
+            only = i;
+        }
+        return only;
     }
 
     /** What attachments copy as: their offsets (ascending) and texts. */
@@ -356,6 +438,12 @@ final class TextBox extends android.view.ViewGroup implements Node {
     void setLinks(int[] links, long[] events) {
         this.links = links;
         this.linkEvents = events;
+        if (spokenLinks != null) spokenLinks.removeIf(link -> !hasLink(link.node));
+    }
+
+    private boolean hasLink(int node) {
+        for (int i = 0; i < linkEvents.length; i++) if (linkNode(i) == node) return true;
+        return false;
     }
 
     boolean hasLinks() {
