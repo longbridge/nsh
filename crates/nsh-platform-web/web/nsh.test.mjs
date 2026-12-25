@@ -8964,6 +8964,85 @@ test("a copy keeps an attachment-only text's copy text alone and between paragra
   assert.equal(player.selectionStart(area), "First.\n\n$$\nx^2 + 1\n$$\n\n".length);
 });
 
+test("copyOnlySpan maps multi-line attachment slots to real UTF-16 offsets", (t) => {
+  const saved = ["getComputedStyle", "document"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  globalThis.getComputedStyle = () => ({ visibility: "visible" });
+  const { player } = fakePlayer();
+  const makeChild = (i) => ({ id: i, children: [], classList: { contains: () => false } });
+  const c0 = makeChild(0), c1 = makeChild(1), c2 = makeChild(2);
+  const el = {
+    _copyTexts: [[0, "one", 0, 0, 0], [2, "two", 0, 0, 1], [4, "three", 0, 0, 2]],
+    children: [c0, c1, c2],
+    getBoundingClientRect: () => ({ top: 0, bottom: 60 }),
+    querySelectorAll: () => [rm],
+    contains: (n) => n === el || n === rm || slots.includes(n),
+    style: {},
+    classList: { contains: () => false },
+  };
+  const rm = { _run: 0, _start: 0, _copyOnly: true, textContent: "", parentNode: el, contains: (n) => n === rm, style: {}, classList: { contains: (c) => c === "nsh-run" } };
+  c0.parentNode = el; c1.parentNode = el; c2.parentNode = el;
+  el.children.push(rm);
+  player.root = el;
+  player.selectableText = () => el;
+  player.areaOf = () => el;
+  const slots = [c0, c1, c2];
+  const makeRange = (start, end) => ({
+    startContainer: slots[start], startOffset: 0,
+    endContainer: slots[end], endOffset: 1,
+    intersectsNode: (n) => n === el || (slots.indexOf(n) >= start && slots.indexOf(n) <= end),
+    compareBoundaryPoints(how, other) {
+      if (how === 0) return start - other.start;
+      return end - other.end;
+    },
+  });
+  globalThis.document = {
+    createRange: () => ({
+      start: 0, end: 0, collapsed: false,
+      selectNode(n) { const i = slots.indexOf(n); this.start = i; this.end = i; this.collapsed = false; },
+      setStart(n) { this.start = slots.indexOf(n); this.collapsed = this.start > this.end; },
+      setEnd(n) { this.end = slots.indexOf(n); this.collapsed = this.start > this.end; },
+    }),
+  };
+  assert.equal(player.selectedText(el, makeRange(0, 1)), "onetwo");
+  assert.equal(player.selectedText(el, makeRange(1, 2)), "twothree");
+  // When slot 1 has no copyText, explicit 5-tuple slot indexes still map accurately.
+  el._copyTexts = [[0, "one", 0, 0, 0], [4, "three", 0, 0, 2]];
+  assert.equal(player.selectedText(el, makeRange(0, 1)), "one");
+  assert.equal(player.selectedText(el, makeRange(1, 2)), "three");
+});
+
+test("mendTextSelection does not scan or measure all runs in a large area gap", (t) => {
+  const saved = ["document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  let rectCalls = 0;
+  let queryCalls = 0;
+  const area = {
+    children: [],
+    classList: { contains: (c) => c === "nsh-area" },
+    contains: (n) => n === area,
+    querySelector: () => null,
+    querySelectorAll: () => { queryCalls++; throw new Error("must not scan .nsh-area"); },
+    getBoundingClientRect: () => { rectCalls++; return { left: 0, top: 0, right: 300, bottom: 30000 }; },
+    closest: (sel) => (sel === ".nsh-area" ? area : null),
+  };
+  const { player } = fakePlayer();
+  player.root = area;
+  player.areaOf = () => area;
+  player.areaGap = () => true;
+  player.selectableText = () => null;
+  player.textDrag = { from: [10, 500], to: [200, 520], synthetic: false };
+  globalThis.document = { elementFromPoint: () => area };
+  globalThis.getSelection = () => ({ rangeCount: 1, anchorNode: null, anchorOffset: 0, focusNode: null, focusOffset: 0 });
+  assert.equal(player.mendTextSelection(), false);
+  assert.equal(queryCalls, 0);
+  assert.equal(rectCalls, 0);
+});
+
 test("a selection's start counts the copy before it, with the break before its text", (t) => {
   const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
   t.after(() => {

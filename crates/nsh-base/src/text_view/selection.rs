@@ -85,13 +85,70 @@ pub(crate) fn selected(
     debug_assert_eq!(masked.len(), plain.len());
     // A copy has the list items' markers, which the document's text has not.
     let unmarked = without_list_markers(text);
-    let items = (!atoms.is_empty()).then(|| build_items(&plain, &atoms));
+    let has_inline = atoms.iter().any(|(kind, _)| *kind == Atom::InlineMath);
+    let has_block = atoms.iter().any(|(kind, _)| *kind == Atom::BlockMath);
+    let has_math = has_inline || has_block;
+    let has_both_math = has_inline && has_block;
+    let plain_hay = shown(&plain);
     let find = |text: &str| {
-        let range = match &items {
-            None => locate(&plain, &shown(&plain), text, reported.start),
-            Some(items) => locate_items(&plain, items, text, reported.start),
-        };
-        range.map(|(from, to)| widen(&masked, text, from, to))
+        locate(&plain, &plain_hay, text, reported.start)
+            .or_else(|| {
+                has_math.then(|| {
+                    locate(
+                        &plain,
+                        &hay_for(&plain, &atoms, Some(1), Some(2), false),
+                        text,
+                        reported.start,
+                    )
+                })?
+            })
+            .or_else(|| {
+                (!atoms.is_empty())
+                    .then(|| locate(&plain, &shown(&masked), text, reported.start))?
+            })
+            .or_else(|| {
+                has_math
+                    .then(|| {
+                        locate(
+                            &plain,
+                            &hay_for_typeset(&plain, &atoms)?,
+                            text,
+                            reported.start,
+                        )
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                has_both_math.then(|| {
+                    locate(
+                        &plain,
+                        &hay_for(&plain, &atoms, Some(1), None, false),
+                        text,
+                        reported.start,
+                    )
+                })?
+            })
+            .or_else(|| {
+                has_both_math.then(|| {
+                    locate(
+                        &plain,
+                        &hay_for(&plain, &atoms, Some(1), Some(0), false),
+                        text,
+                        reported.start,
+                    )
+                })?
+            })
+            .or_else(|| {
+                has_both_math.then(|| {
+                    locate(
+                        &plain,
+                        &hay_for(&plain, &atoms, Some(0), Some(2), false),
+                        text,
+                        reported.start,
+                    )
+                })?
+            })
+            .map(|(from, to)| widen(&masked, text, from, to))
     };
     // The text as copied first: a paragraph of the document may itself
     // start with what reads as a marker (`2. place`, #3284).
@@ -314,261 +371,118 @@ fn atom_spans(doc: &Document, plain: &str) -> (String, Vec<(Atom, std::ops::Rang
 /// A character of `plain` as a copy may give it, with the byte range it
 /// covers in `plain`. Synthetic formula delimiters (`$`) use a zero-width
 /// range at the formula's start or end so both ends stay on UTF-8
-/// character boundaries of `plain`.
+/// character boundaries of `plain`. `delim` marks block `$$` halves so a
+/// single-`$` inline query never matches inside a `$$…$$` block delimiter:
+/// `0` for normal text or inline `$`, `1` for the first `$` of a block
+/// `$$`, and `2` for the second `$` of a block `$$`.
 #[derive(Clone, Copy)]
 struct Hay {
     start: usize,
     end: usize,
     ch: char,
+    delim: u8,
 }
 
-/// An element of `plain` as the mixed-atom matcher walks it.
-enum Item {
-    Char(Hay),
-    Atom {
-        kind: Atom,
-        start: usize,
-        end: usize,
-        inner: Vec<Hay>,
-    },
-}
-
-/// Splits `plain` into non-whitespace characters and atom items using the
-/// exact byte ranges returned by [`atom_spans`].
-fn build_items(plain: &str, spans: &[(Atom, std::ops::Range<usize>)]) -> Vec<Item> {
-    let mut items = Vec::with_capacity(plain.len() + spans.len());
+/// Builds a linear search sequence for `plain` from `spans`, asking
+/// `wrap_of(kind, atom_text)` how each atom is represented: `None` omits it,
+/// `Some(0)` emits its plain text without delimiters, `Some(1)` wraps it in
+/// `$…$`, and `Some(2)` wraps it in block `$$…$$` (marked with `delim`
+/// `1`/`2`).
+fn hay_for_with(
+    plain: &str,
+    spans: &[(Atom, std::ops::Range<usize>)],
+    mut wrap_of: impl FnMut(Atom, &str) -> Option<usize>,
+) -> Vec<Hay> {
+    let push_slice = |out: &mut Vec<Hay>, start: usize, end: usize| {
+        for (rel, ch) in plain[start..end].char_indices() {
+            if !ch.is_whitespace() {
+                let at = start + rel;
+                out.push(Hay {
+                    start: at,
+                    end: at + ch.len_utf8(),
+                    ch,
+                    delim: 0,
+                });
+            }
+        }
+    };
+    let push_delims = |out: &mut Vec<Hay>, at: usize, count: usize| match count {
+        1 => out.push(Hay {
+            start: at,
+            end: at,
+            ch: '$',
+            delim: 0,
+        }),
+        2 => {
+            out.push(Hay {
+                start: at,
+                end: at,
+                ch: '$',
+                delim: 1,
+            });
+            out.push(Hay {
+                start: at,
+                end: at,
+                ch: '$',
+                delim: 2,
+            });
+        }
+        _ => {}
+    };
+    let mut out = Vec::with_capacity(plain.len() + spans.len() * 4);
     let mut cursor = 0;
     for (kind, range) in spans {
-        for (rel, ch) in plain[cursor..range.start].char_indices() {
-            if !ch.is_whitespace() {
-                let start = cursor + rel;
-                items.push(Item::Char(Hay {
-                    start,
-                    end: start + ch.len_utf8(),
-                    ch,
-                }));
+        push_slice(&mut out, cursor, range.start);
+        if let Some(count) = wrap_of(*kind, &plain[range.start..range.end]) {
+            if count > 0 && !range.is_empty() {
+                push_delims(&mut out, range.start, count);
+                push_slice(&mut out, range.start, range.end);
+                push_delims(&mut out, range.end, count);
+            } else if count == 0 {
+                push_slice(&mut out, range.start, range.end);
             }
         }
-        let inner = plain[range.start..range.end]
-            .char_indices()
-            .filter(|(_, ch)| !ch.is_whitespace())
-            .map(|(rel, ch)| {
-                let start = range.start + rel;
-                Hay {
-                    start,
-                    end: start + ch.len_utf8(),
-                    ch,
-                }
-            })
-            .collect();
-        items.push(Item::Atom {
-            kind: *kind,
-            start: range.start,
-            end: range.end,
-            inner,
-        });
         cursor = range.end;
     }
-    for (rel, ch) in plain[cursor..].char_indices() {
-        if !ch.is_whitespace() {
-            let start = cursor + rel;
-            items.push(Item::Char(Hay {
-                start,
-                end: start + ch.len_utf8(),
-                ch,
-            }));
-        }
-    }
-    items
+    push_slice(&mut out, cursor, plain.len());
+    out
 }
 
-/// Finds `text` in `items`, allowing each atom to appear in any form a copy
-/// may produce (`$tex$` / `tex` for inline formulas, `$$\ntex\n$$` / `$tex$` /
-/// `tex` for formula blocks, `alt` / omitted for images), then retrying with
-/// formulas allowed to be omitted too (for `renderMath` views without
-/// `copyText`), including mixed combinations in one selection.
-fn locate_items(
+/// Builds a linear search sequence for `plain` from `spans`:
+/// - `inline_math` / `block_math`: `None` omits the formula, `Some(0)` emits
+///   its plain TeX without delimiters, `Some(1)` wraps it in `$…$`, and
+///   `Some(2)` wraps it in block `$$…$$` (marked with `delim` `1`/`2`).
+/// - `images`: whether image `alt` text is included or omitted.
+fn hay_for(
     plain: &str,
-    items: &[Item],
-    text: &str,
-    start: Option<u32>,
-) -> Option<(usize, usize)> {
-    let needle: Vec<char> = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '\u{FFFC}')
-        .collect();
-    if needle.is_empty() {
-        return None;
-    }
-    locate_items_with(plain, items, &needle, start, false)
-        .or_else(|| locate_items_with(plain, items, &needle, start, true))
+    spans: &[(Atom, std::ops::Range<usize>)],
+    inline_math: Option<usize>,
+    block_math: Option<usize>,
+    images: bool,
+) -> Vec<Hay> {
+    hay_for_with(plain, spans, |kind, _| match kind {
+        Atom::Image => images.then_some(0),
+        Atom::InlineMath => inline_math,
+        Atom::BlockMath => block_math,
+    })
 }
 
-fn locate_items_with(
-    plain: &str,
-    items: &[Item],
-    needle: &[char],
-    start: Option<u32>,
-    allow_omit_math: bool,
-) -> Option<(usize, usize)> {
-    let want = start.unwrap_or(0) as usize;
-    let utf16_at = if want > 0 {
-        let mut table = vec![0usize; plain.len() + 1];
-        let mut units = 0usize;
-        for (at, ch) in plain.char_indices() {
-            table[at] = units;
-            units += ch.len_utf16();
-        }
-        table[plain.len()] = units;
-        Some(table)
-    } else {
-        None
-    };
-    let dist = |from: usize| match &utf16_at {
-        Some(table) => table[from].abs_diff(want),
-        None => from,
-    };
-    let better = |a: usize, b: usize| if (dist(a), a) <= (dist(b), b) { a } else { b };
-    let merge = |a: &[(usize, usize)], b: &[(usize, usize)], out: &mut Vec<(usize, usize)>| {
-        out.clear();
-        let (mut i, mut j) = (0, 0);
-        while i < a.len() && j < b.len() {
-            match a[i].0.cmp(&b[j].0) {
-                std::cmp::Ordering::Less => {
-                    out.push(a[i]);
-                    i += 1;
-                }
-                std::cmp::Ordering::Greater => {
-                    out.push(b[j]);
-                    j += 1;
-                }
-                std::cmp::Ordering::Equal => {
-                    out.push((a[i].0, better(a[i].1, b[j].1)));
-                    i += 1;
-                    j += 1;
-                }
-            }
-        }
-        out.extend_from_slice(&a[i..]);
-        out.extend_from_slice(&b[j..]);
-    };
-    let mut best: Option<(usize, usize, usize)> = None;
-    let mut record = |from: usize, to: usize| {
-        // Synthetic delimiters alone cover no document text.
-        if from == to {
-            return;
-        }
-        let d = dist(from);
-        if best.is_none_or(|(bd, bf, _)| (d, from) < (bd, bf)) {
-            best = Some((d, from, to));
-        }
-    };
-    let step_hay = |cur: &[(usize, usize)],
-                    next: &mut Vec<(usize, usize)>,
-                    h: Hay,
-                    record: &mut dyn FnMut(usize, usize)| {
-        next.clear();
-        if needle[0] == h.ch {
-            if needle.len() == 1 {
-                record(h.start, h.end);
-            } else {
-                next.push((1, h.start));
-            }
-        }
-        for &(len, from) in cur {
-            if needle[len] == h.ch {
-                if len + 1 == needle.len() {
-                    record(from, h.end);
-                } else {
-                    next.push((len + 1, from));
-                }
-            }
-        }
-    };
-    let step_seq = |initial: &[(usize, usize)],
-                    open: usize,
-                    inner: &[Hay],
-                    close: usize,
-                    start: usize,
-                    end: usize,
-                    record: &mut dyn FnMut(usize, usize)| {
-        let mut cur = initial.to_vec();
-        let mut next = Vec::new();
-        for _ in 0..open {
-            step_hay(
-                &cur,
-                &mut next,
-                Hay {
-                    start,
-                    end: start,
-                    ch: '$',
-                },
-                record,
-            );
-            std::mem::swap(&mut cur, &mut next);
-        }
-        for &h in inner {
-            step_hay(&cur, &mut next, h, record);
-            std::mem::swap(&mut cur, &mut next);
-        }
-        for _ in 0..close {
-            step_hay(
-                &cur,
-                &mut next,
-                Hay {
-                    start: end,
-                    end,
-                    ch: '$',
-                },
-                record,
-            );
-            std::mem::swap(&mut cur, &mut next);
-        }
-        cur
-    };
-
-    let mut active: Vec<(usize, usize)> = Vec::new();
-    let mut next: Vec<(usize, usize)> = Vec::new();
-    let mut combined: Vec<(usize, usize)> = Vec::new();
-    for item in items {
-        match item {
-            Item::Char(h) => {
-                step_hay(&active, &mut next, *h, &mut record);
-                std::mem::swap(&mut active, &mut next);
-            }
-            Item::Atom {
-                kind,
-                start,
-                end,
-                inner,
-            } => {
-                let mut branch = step_seq(&active, 0, inner, 0, *start, *end, &mut record);
-                match kind {
-                    Atom::InlineMath => {
-                        let sourced = step_seq(&active, 1, inner, 1, *start, *end, &mut record);
-                        merge(&branch, &sourced, &mut combined);
-                        std::mem::swap(&mut branch, &mut combined);
-                    }
-                    Atom::BlockMath => {
-                        let sourced1 = step_seq(&active, 1, inner, 1, *start, *end, &mut record);
-                        merge(&branch, &sourced1, &mut combined);
-                        std::mem::swap(&mut branch, &mut combined);
-                        let sourced2 = step_seq(&active, 2, inner, 2, *start, *end, &mut record);
-                        merge(&branch, &sourced2, &mut combined);
-                        std::mem::swap(&mut branch, &mut combined);
-                    }
-                    Atom::Image => {}
-                }
-                if *kind == Atom::Image || allow_omit_math {
-                    merge(&active, &branch, &mut combined);
-                    std::mem::swap(&mut active, &mut combined);
-                } else {
-                    active = branch;
-                }
-            }
-        }
-    }
-    best.map(|(_, from, to)| (from, to))
+/// Builds a linear search sequence using the cached built-in formula
+/// typesetter so a selection mixing typeset (`$`/`$$`) and un-typesettable
+/// (plain TeX) formulas of the same kind matches in one KMP pass.
+fn hay_for_typeset(plain: &str, spans: &[(Atom, std::ops::Range<usize>)]) -> Option<Vec<Hay>> {
+    super::formula::can_typeset("", false)?;
+    Some(hay_for_with(plain, spans, |kind, tex| match kind {
+        Atom::Image => None,
+        Atom::InlineMath => Some(usize::from(
+            super::formula::can_typeset(tex, false) == Some(true),
+        )),
+        Atom::BlockMath => Some(if super::formula::can_typeset(tex, true) == Some(true) {
+            2
+        } else {
+            0
+        }),
+    }))
 }
 
 /// The characters of `text` (the document's plain text) that a copy is
@@ -580,6 +494,7 @@ fn shown(text: &str) -> Vec<Hay> {
             start: at,
             end: at + ch.len_utf8(),
             ch,
+            delim: 0,
         })
         .collect()
 }
@@ -650,8 +565,14 @@ fn locate(plain: &str, hay: &[Hay], text: &str, start: Option<u32>) -> Option<(u
             continue;
         }
         matched = prefix[matched - 1];
-        let from = hay[i + 1 - needle.len()].start;
+        let first = i + 1 - needle.len();
+        let from = hay[first].start;
         let to = h.end;
+        // Reject half-split block `$$` delimiters so inline `$tex$` never
+        // matches inside a `$$…$$` block.
+        if hay[first].delim == 2 || h.delim == 1 {
+            continue;
+        }
         // A synthetic delimiter alone covers no document text.
         if from == to {
             continue;
@@ -2002,8 +1923,8 @@ mod tests {
         let locate_doc = |d: &Document, needle: &str, start: Option<u32>| {
             let plain = d.plain_text();
             let (_, atoms) = atom_spans(d, &plain);
-            let items = build_items(&plain, &atoms);
-            locate_items(&plain, &items, needle, start)
+            let hay = hay_for(&plain, &atoms, Some(1), Some(2), false);
+            locate(&plain, &hay, needle, start)
         };
 
         // Inline formulas ending with 2-, 3-, and 4-byte UTF-8 characters
@@ -2336,9 +2257,8 @@ mod tests {
             "$$\nx^2\n$$"
         );
         let (_, atoms) = atom_spans(&d, &plain_before);
-        let items = build_items(&plain_before, &atoms);
-        let found_second =
-            locate_items(&plain_before, &items, "$$\nx^2\n$$", Some(near_second)).unwrap();
+        let hay = hay_for(&plain_before, &atoms, Some(1), Some(2), false);
+        let found_second = locate(&plain_before, &hay, "$$\nx^2\n$$", Some(near_second)).unwrap();
         assert!(second_start > 0);
         assert_eq!(
             found_second,
@@ -2347,5 +2267,170 @@ mod tests {
                 plain_before.rfind("x^2").unwrap() + 3
             )
         );
+    }
+
+    #[test]
+    fn repeated_word_after_image_alt_is_kept() {
+        // Paragraph with image alt repeating the word that follows it.
+        let md = "Links: ![Rust](r.png) Rust, ![GitHub](g.png) GitHub";
+        let copied = "Links:  Rust,  GitHub";
+        assert_eq!(sel(md, copied, TextSelectionFormat::Markdown), md);
+        assert_eq!(
+            sel(md, copied, TextSelectionFormat::Html),
+            "<p>Links: <img src=\"r.png\" alt=\"Rust\"> Rust, <img src=\"g.png\" alt=\"GitHub\"> GitHub</p>"
+        );
+
+        // Same case inside a table cell.
+        let table = "| Col |\n| --- |\n| Links: ![Rust](r.png) Rust, ![GitHub](g.png) GitHub |";
+        assert_eq!(
+            sel(
+                table,
+                "Col\nLinks:  Rust,  GitHub",
+                TextSelectionFormat::Markdown
+            ),
+            table
+        );
+        assert!(
+            sel(table, "Links:  Rust,  GitHub", TextSelectionFormat::Html)
+                .contains("<img src=\"g.png\" alt=\"GitHub\"> GitHub"),
+        );
+
+        // Same case when the document also contains a formula.
+        let with_formula = "Intro $x^2$\n\nLinks: ![Rust](r.png) Rust, ![GitHub](g.png) GitHub";
+        let copied_with_formula = "Intro $x^2$\nLinks:  Rust,  GitHub";
+        assert_eq!(
+            sel(
+                with_formula,
+                copied_with_formula,
+                TextSelectionFormat::Markdown
+            ),
+            with_formula
+        );
+        assert!(
+            sel(with_formula, copied_with_formula, TextSelectionFormat::Html)
+                .contains("<img src=\"g.png\" alt=\"GitHub\"> GitHub"),
+        );
+    }
+
+    #[test]
+    fn single_dollar_inline_query_never_matches_display_block() {
+        let md = "$$\nx\n$$\n\n$$\ny\n$$\n\nInline $x$ end";
+        let d = doc(md);
+        let plain = d.plain_text();
+        let (_, atoms) = atom_spans(&d, &plain);
+        let hay = hay_for(&plain, &atoms, Some(1), Some(2), false);
+        let inline_pos = plain.rfind('x').unwrap();
+        // Even with reported.start pointing at the start (closer to `$$x$$`),
+        // `$x$` must not match the display block.
+        assert_eq!(
+            locate(&plain, &hay, "$x$", Some(0)),
+            Some((inline_pos, inline_pos + 1))
+        );
+        assert_eq!(
+            selected(
+                &d,
+                &Source::Markdown(md.into()),
+                &Reported {
+                    text: "$x$".into(),
+                    start: Some(0),
+                },
+                TextSelectionFormat::Markdown,
+            ),
+            "$x$"
+        );
+        assert_eq!(
+            selected(
+                &d,
+                &Source::Markdown(md.into()),
+                &Reported {
+                    text: "$x$".into(),
+                    start: Some(0),
+                },
+                TextSelectionFormat::Html,
+            ),
+            "<p><span class=\"math\">$x$</span></p>"
+        );
+        // Same check when the inline formula appears before the blocks.
+        let before = "Inline $x$ start\n\n$$\nx\n$$\n\n$$\ny\n$$";
+        let d_before = doc(before);
+        let plain_before = d_before.plain_text();
+        let near_block = plain_before.rfind('x').unwrap() as u32;
+        assert_eq!(
+            selected(
+                &d_before,
+                &Source::Markdown(before.into()),
+                &Reported {
+                    text: "$x$".into(),
+                    start: Some(near_block),
+                },
+                TextSelectionFormat::Html,
+            ),
+            "<p><span class=\"math\">$x$</span></p>"
+        );
+        // Explicit `$$x$$` still matches the block.
+        assert_eq!(
+            selected(
+                &d,
+                &Source::Markdown(md.into()),
+                &Reported {
+                    text: "$$\nx\n$$".into(),
+                    start: Some(0),
+                },
+                TextSelectionFormat::Html,
+            ),
+            "<div class=\"math\">$$x$$</div>"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_selected_repetitive_with_atoms() {
+        let make_table = |rows: usize| {
+            let mut md = String::from(
+                "Intro $x^2$\n\n| c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7 |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n",
+            );
+            for _ in 0..rows {
+                md.push_str("| 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |\n");
+            }
+            md
+        };
+        for rows in [1_000, 4_000] {
+            let md = make_table(rows);
+            let d = doc(&md);
+            let near_end = d.plain_text().encode_utf16().count().saturating_sub(200) as u32;
+            let copied = "0\t0\t0\t0\t0\t0\t0\t0\n".repeat(4);
+            let start = std::time::Instant::now();
+            let out = selected(
+                &d,
+                &Source::Markdown(md),
+                &Reported {
+                    text: copied,
+                    start: Some(near_end),
+                },
+                TextSelectionFormat::Markdown,
+            );
+            let elapsed = start.elapsed();
+            assert!(out.contains("| 0 |"));
+            eprintln!("bench 1 formula + {rows}x8 zeros table: {elapsed:?}");
+        }
+
+        let code = "=".repeat(40_000);
+        let md = format!("![logo](l.png)\n\n```\n{code}\n```");
+        let d = doc(&md);
+        let near_end = d.plain_text().encode_utf16().count().saturating_sub(600) as u32;
+        let copied = "=".repeat(500);
+        let start = std::time::Instant::now();
+        let out = selected(
+            &d,
+            &Source::Markdown(md),
+            &Reported {
+                text: copied.clone(),
+                start: Some(near_end),
+            },
+            TextSelectionFormat::Markdown,
+        );
+        let elapsed = start.elapsed();
+        assert!(out.contains(&copied));
+        eprintln!("bench 1 image + 40,000 '=' code block: {elapsed:?}");
     }
 }

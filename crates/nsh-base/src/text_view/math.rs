@@ -465,6 +465,11 @@ pub(super) fn formula(tex: &str, display: bool) -> Option<AnyElement> {
     Some(render(typeset(tex, display)?.as_ref(), display))
 }
 
+/// Whether `tex` can be typeset (cached in the LRU display-list cache).
+pub(super) fn can_typeset(tex: &str, display: bool) -> bool {
+    typeset(tex, display).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

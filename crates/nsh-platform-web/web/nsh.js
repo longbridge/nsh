@@ -1634,15 +1634,15 @@ function copyOnlyLeaf(el) {
   return cur;
 }
 
-/** The attachment index span `[from, to)` of an attachment-only text `el`
+/** The UTF-16 offset span `[from, to)` of an attachment-only text `el`
  * covered by `range`, or `null` when `range` does not cover it. */
 function copyOnlySpan(el, range) {
   if (!el || !range.intersectsNode(el)) return null;
   if (typeof range.compareBoundaryPoints !== "function") return [0, Infinity];
   const children = copyOnlyChildren(el);
   if (!children.length) return [0, Infinity];
-  let from = Infinity;
-  let to = -1;
+  let firstSlot = Infinity;
+  let endSlot = -1;
   for (let i = 0; i < children.length; i++) {
     const child = children[i];
     const leaf = copyOnlyLeaf(child);
@@ -1654,11 +1654,24 @@ function copyOnlySpan(el, range) {
     if (range.compareBoundaryPoints(0, sub) > 0) sub.setStart(range.startContainer, range.startOffset);
     if (range.compareBoundaryPoints(2, sub) < 0) sub.setEnd(range.endContainer, range.endOffset);
     if (!sub.collapsed) {
-      from = Math.min(from, i);
-      to = i + 1 === children.length ? Infinity : i + 1;
+      firstSlot = Math.min(firstSlot, i);
+      endSlot = i + 1;
     }
   }
-  return from <= to ? [from, to] : null;
+  if (firstSlot >= endSlot) return null;
+  if (firstSlot === 0 && endSlot >= children.length) return [0, Infinity];
+  const copies = el._copyTexts ?? [];
+  let from = Infinity;
+  let to = -1;
+  for (let k = 0; k < copies.length; k++) {
+    const entry = copies[k];
+    const slot = entry.length > 4 ? entry[4] : (copies.length === children.length ? k : entry[0]);
+    if (slot >= firstSlot && slot < endSlot) {
+      from = Math.min(from, entry[0]);
+      to = Math.max(to, entry[0] + 1);
+    }
+  }
+  return from < to ? [from, to] : null;
 }
 
 /** The offset in a run of a boundary (`container`, `offset`) inside it. */
@@ -14959,9 +14972,14 @@ class Player {
       if (commonEl) {
         const single = commonEl.closest?.(".nsh-run");
         if (single && scope.contains(single)) return [single];
-        const host = commonEl.closest?.(".nsh-selectable, .nsh-autoselect");
-        if (host && host !== commonEl && scope.contains(host)) return host.querySelectorAll(":scope > .nsh-run");
-        return commonEl.querySelectorAll(".nsh-run");
+        const inside = commonEl.querySelectorAll(".nsh-run");
+        if (inside.length) return inside;
+        const host = this.selectableText(commonEl);
+        if (host && scope.contains(host)) {
+          const run = host.querySelector(":scope > .nsh-run");
+          if (run?._copyOnly) return [run];
+        }
+        return inside;
       }
     }
     return scope.querySelectorAll(".nsh-run");
@@ -15227,7 +15245,8 @@ class Player {
     const ctx = this._selectionContext(area);
     const runs = [];
     for (const run of this._runsForRange(area, range)) {
-      if (!range.intersectsNode(run) || !ctx.isSelectable(run)) continue;
+      const hit = run._copyOnly ? !!copyOnlySpan(run.parentNode, range) : range.intersectsNode(run);
+      if (!hit || !ctx.isSelectable(run)) continue;
       if (this._isRunHidden(run, ctx.ancestorHidden)) continue;
       runs.push(run);
     }
@@ -16096,7 +16115,11 @@ class Player {
    * an absolutely placed run, a block of its own). False when `target` is
    * no selectable text's. */
   selectParagraph(target) {
-    const run = target?.closest?.(".nsh-run");
+    let run = target?.closest?.(".nsh-run");
+    if (!run) {
+      const candidate = this.selectableText(target)?.querySelector(":scope > .nsh-run");
+      if (candidate?._copyOnly) run = candidate;
+    }
     if (!run || !this.selectableText(run) || run.closest(".nsh-noselect")) return false;
     if (run._copyOnly) {
       const children = copyOnlyChildren(run.parentNode);
@@ -16125,16 +16148,56 @@ class Player {
     if (e.pointerType !== "mouse") return;
     if (e.type === "pointerdown") {
       this.textDrag = e.button === 0 && this.editable(e.target)
-        ? { from: [e.clientX, e.clientY], to: [e.clientX, e.clientY] }
+        ? { from: [e.clientX, e.clientY], to: [e.clientX, e.clientY], synthetic: false }
         : null;
       return;
     }
     if (!this.textDrag) return;
     this.textDrag.to = [e.clientX, e.clientY];
+    if (e.type === "pointermove") {
+      if (this.textDrag.synthetic || !getSelection()?.rangeCount) {
+        if (this.mendTextSelection()) this.areaSelectionChanged();
+      }
+      return;
+    }
     if (e.type === "pointerup") {
-      this.mendTextSelection();
+      if (this.mendTextSelection()) this.areaSelectionChanged();
       this.textDrag = null;
     }
+  }
+
+  /** Finds a single attachment-only selectable text wrapped by a small
+   * centering row (e.g. a formula block's `scroll().horizontal()` ->
+   * centering `view()`), in O(1) without scanning `.nsh-area`. */
+  _copyOnlyTextInRow(el, y) {
+    if (!el || el.classList?.contains("nsh-area") || !this.areaOf(el) || !this.areaGap(el)) {
+      return null;
+    }
+    const soleChild = (node) => {
+      let found = null;
+      for (const child of node?.children ?? []) {
+        const cls = child.classList;
+        if (cls?.contains("nsh-inset") || cls?.contains("nsh-border") || cls?.contains("nsh-track")) {
+          continue;
+        }
+        if (found) return null;
+        found = child;
+      }
+      return found;
+    };
+    let cur = el;
+    for (let depth = 0; depth < 2; depth++) {
+      const single = soleChild(cur);
+      if (!single) return null;
+      const run = single.querySelector?.(":scope > .nsh-run");
+      if (run?._copyOnly) {
+        if (!this.selectableText(run)) return null;
+        const box = single.getBoundingClientRect();
+        return y >= box.top - 8 && y <= box.bottom + 8 ? single : null;
+      }
+      cur = single;
+    }
+    return null;
   }
 
   /** While a mouse drag selects text: an end of the selection whose point
@@ -16145,7 +16208,7 @@ class Player {
    * line selected back to the text's start. The selection is set only
    * when an end moves, so the `selectionchange` it makes mends nothing
    * and sets nothing again. True when it was set. */
-  _copyOnlyCaretAt(el, x, y) {
+  _copyOnlyCaretAt(el, x, y, otherX = x, otherY = y) {
     const children = copyOnlyChildren(el);
     if (!children.length) return null;
     let best = null;
@@ -16167,43 +16230,63 @@ class Player {
     const idx = Array.prototype.indexOf.call(parent.childNodes, leaf);
     if (idx < 0) return null;
     const rtl = getComputedStyle(el).direction === "rtl";
-    const after = (x >= (box.left + box.right) / 2) !== rtl;
+    let after;
+    if (x < box.left || x > box.right) {
+      after = (x > box.right) !== rtl;
+    } else if (otherY < box.top) {
+      after = true;
+    } else if (otherY > box.bottom) {
+      after = false;
+    } else if (Math.abs(otherX - x) < 4) {
+      after = (Math.min(x, otherX) >= (box.left + box.right) / 2) !== rtl;
+    } else {
+      after = (x > otherX) !== rtl;
+    }
     return [parent, after ? idx + 1 : idx];
   }
 
   mendTextSelection() {
     const drag = this.textDrag;
     const sel = getSelection();
-    if (!drag || !sel?.rangeCount) return false;
-    const mend = ([x, y]) => {
+    if (!drag || !sel) return false;
+    if (!sel.rangeCount && drag.from[0] === drag.to[0] && drag.from[1] === drag.to[1]) {
+      return false;
+    }
+    const mend = ([x, y], [ox, oy], resolveRuns) => {
       const el = document.elementFromPoint(x, y);
       if (!el || !this.root.contains(el)) return null;
       const own = this.selectableText(el);
       if (own?.querySelector(":scope > .nsh-run")?._copyOnly) {
-        return this._copyOnlyCaretAt(own, x, y);
+        return { caret: this._copyOnlyCaretAt(own, x, y, ox, oy), copyOnly: true };
       }
-      if (el.querySelector(":scope > .nsh-run") && own) {
-        return textCaretAt(el, x, y);
+      if (own && (resolveRuns || el.querySelector(":scope > .nsh-run"))) {
+        const caret = textCaretAt(own, x, y);
+        return caret ? { caret, copyOnly: false } : null;
       }
       // A centered attachment-only text row (e.g. a formula block):
       // dragging from its horizontal margins hits the centering view.
-      if (this.areaOf(el) && this.areaGap(el)) {
-        const onRow = [...el.querySelectorAll(".nsh-run")].filter((r) => {
-          const box = r.parentNode.getBoundingClientRect();
-          return y >= box.top && y <= box.bottom;
-        });
-        if (onRow.length === 1 && onRow[0]._copyOnly && this.selectableText(onRow[0])) {
-          return this._copyOnlyCaretAt(onRow[0].parentNode, x, y);
-        }
+      const rowText = this._copyOnlyTextInRow(el, y);
+      if (rowText) {
+        return { caret: this._copyOnlyCaretAt(rowText, x, y, ox, oy), copyOnly: true };
       }
       return null;
     };
-    const anchor = mend(drag.from);
-    const focus = mend(drag.to);
-    const [a, ao] = anchor ?? [sel.anchorNode, sel.anchorOffset];
-    const [f, fo] = focus ?? [sel.focusNode, sel.focusOffset];
-    if (a === sel.anchorNode && ao === sel.anchorOffset && f === sel.focusNode && fo === sel.focusOffset) return false;
-    sel.setBaseAndExtent(a, ao, f, fo);
+    let fromHit = mend(drag.from, drag.to, !sel.rangeCount || drag.synthetic);
+    if (fromHit?.copyOnly) drag.synthetic = true;
+    const toHit = mend(drag.to, drag.from, !sel.rangeCount || drag.synthetic);
+    if (toHit?.copyOnly) drag.synthetic = true;
+    if (!sel.rangeCount && !fromHit && drag.synthetic) {
+      fromHit = mend(drag.from, drag.to, true);
+    }
+    const anchor = fromHit?.caret ?? (sel.rangeCount ? [sel.anchorNode, sel.anchorOffset] : null);
+    const focus = toHit?.caret ?? (sel.rangeCount ? [sel.focusNode, sel.focusOffset] : null);
+    if (!anchor?.[0] || !focus?.[0]) return false;
+    if (!sel.rangeCount && anchor[0] === focus[0] && anchor[1] === focus[1]) return false;
+    if (sel.rangeCount && anchor[0] === sel.anchorNode && anchor[1] === sel.anchorOffset
+        && focus[0] === sel.focusNode && focus[1] === sel.focusOffset) {
+      return false;
+    }
+    sel.setBaseAndExtent(anchor[0], anchor[1], focus[0], focus[1]);
     return true;
   }
 

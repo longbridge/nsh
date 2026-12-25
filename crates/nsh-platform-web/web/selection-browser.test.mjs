@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -566,9 +567,11 @@ test('an attachment-only formula block copies alone and between paragraphs', { s
         };
         const sel = getSelection();
 
-        // 1. Drag across the centered formula block margins (formula alone).
-        p.textDrag = { from: [10, 64], to: [290, 64] };
-        sel.collapse(p.view(4), 0);
+        // 1. Drag across the centered formula block margins (formula alone)
+        // starting with no browser selection range (rangeCount === 0).
+        sel.removeAllRanges();
+        check(sel.rangeCount === 0, 'expected empty selection before margin drag');
+        p.textDrag = { from: [10, 64], to: [290, 64], synthetic: false };
         check(p.mendTextSelection(), 'formula block margin drag was not mended');
         check(p.selectedText() === '$$\\nx^2 + 1\\n$$', 'formula alone selectedText: ' + JSON.stringify(p.selectedText()));
         check(copy() === '$$\\nx^2 + 1\\n$$', 'formula alone copyText: ' + JSON.stringify(copy()));
@@ -578,10 +581,12 @@ test('an attachment-only formula block copies alone and between paragraphs', { s
         check(aloneEv?.payload.bounds?.size?.width === 100 && aloneEv?.payload.bounds?.size?.height === 40, 'formula alone bounds: ' + JSON.stringify(aloneEv?.payload.bounds));
         check(aloneEv?.payload.start === 'First paragraph.\\n\\n'.length, 'formula alone start: ' + aloneEv?.payload.start);
 
-        // 1b. Drag starting on the center of canvas left past the formula.
+        // 1b. Drag starting on the center of canvas left past the formula,
+        // again with rangeCount === 0 as Chrome leaves it on a press on canvas.
         check(document.elementFromPoint(150, 64) === canvas, 'center hit was not canvas');
-        sel.collapse(canvas, 0);
-        p.textDrag = { from: [150, 64], to: [10, 64] };
+        sel.removeAllRanges();
+        check(sel.rangeCount === 0, 'expected empty selection before canvas drag');
+        p.textDrag = { from: [150, 64], to: [10, 64], synthetic: false };
         check(p.mendTextSelection(), 'center-on-canvas drag was not mended');
         check(p.selectedText() === '$$\\nx^2 + 1\\n$$', 'center drag selectedText: ' + JSON.stringify(p.selectedText()));
         check(copy() === '$$\\nx^2 + 1\\n$$', 'center drag copyText: ' + JSON.stringify(copy()));
@@ -598,6 +603,269 @@ test('an attachment-only formula block copies alone and between paragraphs', { s
         sel.selectAllChildren(p.view(2));
         check(copy() === want, 'selectAll copyText: ' + JSON.stringify(copy()));
 
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+async function devToolsPort(proc, profile, timeout = 20000) {
+  let failed;
+  proc.once('error', (e) => { failed = e.message; });
+  proc.once('exit', (code, signal) => { failed = `exited with ${signal ?? code} as it started`; });
+  const file = join(profile, 'DevToolsActivePort');
+  for (const end = Date.now() + timeout; ;) {
+    const lines = existsSync(file) ? readFileSync(file, 'utf8').split('\n') : [];
+    if (lines.length > 1 && lines[0]) return lines[0];
+    if (failed) throw Error(`${chromium} ${failed}`);
+    if (Date.now() > end) throw Error(`${chromium} did not start in ${timeout / 1000} s`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+test('real mouse drags on and beside a formula canvas select and copy in Chromium', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-selection-cdp-'));
+  const profile = join(dir, 'profile');
+  let proc;
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8">
+    <style>
+      body { margin:0; font:16px/20px sans-serif; }
+      .nsh-root, .nsh-root div, .nsh-root canvas { position:absolute; }
+      .nsh-run { position:absolute; white-space:pre; }
+      .nsh-area, .nsh-area * { user-select:text; -webkit-user-select:text; }
+    </style>
+    <div id="app" class="nsh-root nsh-desktop" style="left:0;top:0;width:300px;height:200px"></div>
+    <script type="module">
+      import { Player } from '${module}';
+      const events = [];
+      const p = new Player(document.querySelector('#app'), { history: false });
+      p.size = [300, 200];
+      p.wasm = new Proxy({}, { get: () => () => -1 });
+      p.call = (f) => f(p.wasm);
+      p.event = (id, name, payload) => events.push({ id, name, payload });
+      p.installInput();
+      Object.assign(p.root, { _id: 1, _kind: 'root', _events: new Set(), _animation: {} });
+      p.views.set(1, p.root);
+      p.apply([
+        ['c', 2, 'view'], ['c', 3, 'view'], ['c', 4, 'scroll'], ['c', 5, 'view'], ['c', 6, 'view'], ['c', 7, 'view'], ['c', 8, 'view'], ['c', 9, 'view'],
+        ['i', 1, 2, null], ['f', 2, 0, 0, 300, 200],
+        ['vp', 2, { pointerEvents: 'auto', hitSlop: [0, 0, 0, 0], role: 'none', selectableView: true }],
+        ['e', 2, ['onSelectionChange']],
+        ['i', 2, 3, null], ['f', 3, 0, 0, 300, 20],
+        ['t', 3, 0, 0, 300, 20, [[0, 0, 'First paragraph.', 0, 0, null]], [''], true, null, '#000'],
+        ['i', 2, 4, null], ['f', 4, 0, 40, 300, 48],
+        ['i', 4, 5, null], ['f', 5, 0, 0, 300, 48],
+        ['i', 5, 6, null], ['f', 6, 100, 4, 100, 40],
+        ['i', 6, 7, null], ['f', 7, 0, 0, 100, 40],
+        ['i', 7, 8, null], ['f', 8, 0, 0, 100, 40],
+        ['t', 6, 0, 0, 100, 40, [], [''], true, null, '#000', [], [], [[0, '$$\\nx^2 + 1\\n$$', 0, 0, 0]]],
+        ['i', 2, 9, null], ['f', 9, 0, 110, 300, 20],
+        ['t', 9, 0, 0, 300, 20, [[0, 0, 'Second paragraph.', 0, 0, null]], [''], true, null, '#000'],
+      ]);
+      const canvas = document.createElement('canvas');
+      canvas.width = 100; canvas.height = 40;
+      canvas.style.cssText = 'left:0;top:0;width:100px;height:40px';
+      p.view(8).append(canvas);
+      window.__test = {
+        p,
+        events,
+        reset() { getSelection()?.removeAllRanges(); events.length = 0; p.areaSelectionChanged(); events.length = 0; },
+        state() {
+          const sel = getSelection();
+          return {
+            rangeCount: sel?.rangeCount ?? 0,
+            selected: p.selectedText(),
+            last: events.filter((e) => e.name === 'onSelectionChange').at(-1)?.payload ?? null,
+          };
+        },
+      };
+    </script>`);
+    proc = spawn(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--window-size=400,300',
+      '--remote-debugging-port=0', '--user-data-dir=' + profile, pathToFileURL(join(dir, 'index.html')).href],
+      { stdio: 'ignore' });
+    const port = await devToolsPort(proc, profile);
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    const ws = new WebSocket(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
+    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+    let next = 0;
+    const waiting = new Map();
+    ws.onmessage = (m) => {
+      const d = JSON.parse(m.data);
+      if (d.id && waiting.has(d.id)) { waiting.get(d.id)(d); waiting.delete(d.id); }
+    };
+    const send = (method, params = {}) => new Promise((r) => {
+      const id = ++next;
+      waiting.set(id, r);
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    await send('Runtime.enable');
+    const evalJs = async (expression) => {
+      const r = await send('Runtime.evaluate', { expression, returnByValue: true });
+      if (r.result.exceptionDetails) throw Error(r.result.exceptionDetails.exception?.description ?? 'evaluate');
+      return r.result.result.value;
+    };
+    for (let i = 0; i < 50; i++) {
+      if (await evalJs('Boolean(window.__test)')) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const drag = async (from, to) => {
+      await evalJs('window.__test.reset()');
+      await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: from[0], y: from[1], button: 'none', buttons: 0 });
+      await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: from[0], y: from[1], button: 'left', buttons: 1, clickCount: 1 });
+      const steps = 8;
+      for (let i = 1; i <= steps; i++) {
+        const x = from[0] + ((to[0] - from[0]) * i) / steps;
+        const y = from[1] + ((to[1] - from[1]) * i) / steps;
+        await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'left', buttons: 1 });
+      }
+      await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: to[0], y: to[1], button: 'left', buttons: 0, clickCount: 1 });
+      await new Promise((r) => setTimeout(r, 50));
+      return evalJs('window.__test.state()');
+    };
+
+    const formula = '$$\nx^2 + 1\n$$';
+
+    // 1. Real drag starting directly on the formula canvas to its left margin.
+    const onCanvas = await drag([150, 64], [10, 64]);
+    assert.equal(onCanvas.rangeCount, 1, JSON.stringify(onCanvas));
+    assert.equal(onCanvas.selected, formula, JSON.stringify(onCanvas));
+    assert.equal(onCanvas.last?.text, formula, JSON.stringify(onCanvas));
+    assert.equal(onCanvas.last?.dragging, false, JSON.stringify(onCanvas));
+
+    // 2. Real drag across the formula from left margin to right margin.
+    const margins = await drag([10, 64], [290, 64]);
+    assert.equal(margins.rangeCount, 1, JSON.stringify(margins));
+    assert.equal(margins.selected, formula, JSON.stringify(margins));
+    assert.equal(margins.last?.text, formula, JSON.stringify(margins));
+
+    // 3. Real drag from the formula canvas up into the first paragraph.
+    const up = await drag([150, 64], [0, 10]);
+    assert.equal(up.selected, 'First paragraph.\n\n' + formula, JSON.stringify(up));
+
+    // 4. Real drag from the formula canvas down into the second paragraph.
+    const down = await drag([150, 64], [200, 120]);
+    assert.equal(down.selected, formula + '\n\nSecond paragraph.', JSON.stringify(down));
+
+    // 5. Single click on the canvas selects nothing.
+    await evalJs('window.__test.reset()');
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 150, y: 64, button: 'none', buttons: 0 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: 150, y: 64, button: 'left', buttons: 1, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 150, y: 64, button: 'left', buttons: 0, clickCount: 1 });
+    await new Promise((r) => setTimeout(r, 50));
+    const click = await evalJs('window.__test.state()');
+    assert.equal(click.selected, null, JSON.stringify(click));
+
+    ws.close();
+  } finally {
+    proc?.kill();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});
+
+test('two texts inside an inline view of an outer text still copy', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-selection-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8">
+    <style>
+      body { margin:0; font:16px/20px sans-serif; }
+      .nsh-root, .nsh-root div { position:absolute; }
+      .nsh-run { position:absolute; white-space:pre; }
+      .nsh-area, .nsh-area * { user-select:text; -webkit-user-select:text; }
+    </style>
+    <div id="app" class="nsh-root nsh-desktop" style="left:0;top:0;width:300px;height:200px"></div>
+    <script type="module">
+      import { Player } from '${module}';
+      const check = (ok, message) => { if (!ok) throw Error(message); };
+      try {
+        const p = new Player(document.querySelector('#app'), { history: false });
+        p.size = [300, 200];
+        p.wasm = new Proxy({}, { get: () => () => -1 });
+        p.call = (f) => f(p.wasm);
+        p.event = () => {};
+        Object.assign(p.root, { _id: 1, _kind: 'root', _events: new Set(), _animation: {} });
+        p.views.set(1, p.root);
+        p.apply([
+          ['c', 2, 'view'], ['c', 3, 'view'], ['c', 4, 'view'], ['c', 5, 'view'],
+          ['i', 1, 2, null], ['f', 2, 0, 0, 300, 200],
+          ['t', 2, 0, 0, 300, 200, [[0, 0, 'outer', 0, 0, null]], [''], true, null, '#000'],
+          ['i', 2, 3, null], ['f', 3, 0, 30, 200, 80],
+          ['i', 3, 4, null], ['f', 4, 0, 0, 200, 20],
+          ['t', 4, 0, 0, 200, 20, [[0, 0, 'nested one', 0, 0, null]], [''], true, null, '#000'],
+          ['i', 3, 5, null], ['f', 5, 0, 40, 200, 20],
+          ['t', 5, 0, 0, 200, 20, [[0, 0, 'nested two', 0, 0, null]], [''], true, null, '#000'],
+        ]);
+        const sel = getSelection();
+        const n1 = p.view(4).querySelector('.nsh-run').firstChild;
+        const n2 = p.view(5).querySelector('.nsh-run').firstChild;
+        sel.setBaseAndExtent(n1, 0, n2, 'nested two'.length);
+        // Make the inline view inside an area so block gaps join with a blank line.
+        p.view(2).classList.add('nsh-area');
+        const got = p.selectedText();
+        check(got === 'nested one\\n\\nnested two', 'got ' + JSON.stringify(got));
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('three attachments on separate lines copy the exact two selected in Chromium', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-selection-browser-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8">
+    <style>
+      body { margin:0; font:16px/20px sans-serif; }
+      .nsh-root, .nsh-root div { position:absolute; }
+      .nsh-run { position:absolute; white-space:pre; }
+      .nsh-area, .nsh-area * { user-select:text; -webkit-user-select:text; }
+    </style>
+    <div id="app" class="nsh-root nsh-desktop" style="left:0;top:0;width:300px;height:200px"></div>
+    <script type="module">
+      import { Player } from '${module}';
+      const check = (ok, message) => { if (!ok) throw Error(message); };
+      try {
+        const p = new Player(document.querySelector('#app'), { history: false });
+        p.size = [300, 200];
+        p.wasm = new Proxy({}, { get: () => () => -1 });
+        p.call = (f) => f(p.wasm);
+        p.event = () => {};
+        Object.assign(p.root, { _id: 1, _kind: 'root', _events: new Set(), _animation: {} });
+        p.views.set(1, p.root);
+        p.apply([
+          ['c', 2, 'view'], ['c', 3, 'view'], ['c', 4, 'view'], ['c', 5, 'view'], ['c', 6, 'view'],
+          ['i', 1, 2, null], ['f', 2, 0, 0, 300, 200],
+          ['vp', 2, { pointerEvents: 'auto', hitSlop: [0, 0, 0, 0], role: 'none', selectableView: true }],
+          ['i', 2, 3, null], ['f', 3, 0, 0, 100, 120],
+          ['i', 3, 4, null], ['f', 4, 0, 0, 100, 20],
+          ['i', 3, 5, null], ['f', 5, 0, 30, 100, 20],
+          ['i', 3, 6, null], ['f', 6, 0, 60, 100, 20],
+          ['t', 3, 0, 0, 100, 120, [], [''], true, null, '#000', [], [], [[0, 'one', 0, 0, 0], [2, 'two', 0, 0, 1], [4, 'three', 0, 0, 2]]],
+        ]);
+        const sel = getSelection();
+        const r = document.createRange();
+        r.setStartBefore(p.view(4));
+        r.setEndAfter(p.view(5));
+        sel.removeAllRanges();
+        sel.addRange(r);
+        const got = p.selectedText();
+        check(got === 'onetwo', 'got ' + JSON.stringify(got));
         document.body.dataset.result = 'passed';
       } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
     </script>`);
