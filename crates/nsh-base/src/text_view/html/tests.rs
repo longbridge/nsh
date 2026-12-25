@@ -22,6 +22,45 @@ fn cell(text: &str) -> TableCell {
 }
 
 #[test]
+fn later_inline_declarations_win_at_equal_priority() {
+    let html = "<p style='display:none;display:block'>one</p>\
+                <p style='display:block; DISPLAY: none'>two</p>\
+                <p style='display:none !important; display:block'>three</p>\
+                <p style='display:none!important; display:block !IMPORTANT'>four</p>";
+    assert_eq!(doc(html), [p(vec![t("one")]), p(vec![t("four")])]);
+}
+
+#[test]
+fn unsupported_inline_styles_keep_the_usable_fallback() {
+    let html = concat!(
+        "<p><span style='color:#ff0000;color:color(display-p3 1 0 0)'>red</span>",
+        "<img src='x' style='width:100px;width:calc(100% - 1px);height:40px;height:var(--h)!important'></p>"
+    );
+    assert_eq!(
+        doc(html),
+        [p(vec![
+            Inline::TextStyle {
+                content: vec![t("red")],
+                color: Some("#ff0000".into()),
+            },
+            sized("x", pt(100.0), pt(40.0)),
+        ])]
+    );
+    let html = concat!(
+        "<p style='text-align:center;text-align:-webkit-center'>center</p>",
+        "<p style='display:none;display:bogus'>hidden</p>",
+        "<p style='display:block!important;display:none'>shown</p>"
+    );
+    assert_eq!(
+        aligns(&doc(html)),
+        [
+            ("center".into(), ColumnAlign::Center),
+            ("shown".into(), ColumnAlign::None)
+        ]
+    );
+}
+
+#[test]
 fn paragraphs_and_containers() {
     assert_eq!(
         doc("<p>One</p><p>Two</p>"),

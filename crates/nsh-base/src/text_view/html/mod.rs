@@ -1118,17 +1118,71 @@ fn has_class(node: &Handle, class: &str) -> bool {
 fn is_hidden(node: &Handle) -> bool {
     attr(node, "hidden").is_some()
         || attr(node, "aria-hidden").is_some_and(|v| v.trim() == "true")
-        || style(node, "display").is_some_and(|v| v.eq_ignore_ascii_case("none"))
+        || style(node, "display", display_none).unwrap_or(false)
 }
 
-/// The value of property `property` in `node`'s `style` attribute.
-fn style(node: &Handle, property: &str) -> Option<String> {
-    attr(node, "style")?.split(';').find_map(|decl| {
-        let (key, value) = decl.split_once(':')?;
-        key.trim()
-            .eq_ignore_ascii_case(property)
-            .then(|| value.trim().to_owned())
-    })
+/// An unknown display value must not undo an earlier `display: none`.
+fn display_none(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "none" => Some(true),
+        "block"
+        | "inline"
+        | "inline-block"
+        | "contents"
+        | "list-item"
+        | "flow"
+        | "flow-root"
+        | "flex"
+        | "inline-flex"
+        | "grid"
+        | "inline-grid"
+        | "table"
+        | "inline-table"
+        | "table-row-group"
+        | "table-header-group"
+        | "table-footer-group"
+        | "table-row"
+        | "table-cell"
+        | "table-column-group"
+        | "table-column"
+        | "table-caption"
+        | "ruby"
+        | "ruby-base"
+        | "ruby-text"
+        | "ruby-base-container"
+        | "ruby-text-container"
+        | "inherit"
+        | "initial"
+        | "unset"
+        | "revert"
+        | "revert-layer" => Some(false),
+        _ => None,
+    }
+}
+
+/// The last declaration the reader understands at the highest priority.
+/// Pages often put a fallback first, e.g. an RGB color before a Display P3 one.
+fn style<T>(node: &Handle, property: &str, parse: impl Fn(&str) -> Option<T>) -> Option<T> {
+    let style = attr(node, "style")?;
+    let mut last = None;
+    for decl in style.rsplit(';') {
+        let Some((key, value)) = decl.split_once(':') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case(property) {
+            continue;
+        }
+        if let Some((value, priority)) = value.rsplit_once('!')
+            && priority.trim().eq_ignore_ascii_case("important")
+        {
+            if let Some(value) = parse(value.trim()) {
+                return Some(value);
+            }
+        } else if last.is_none() {
+            last = parse(value.trim());
+        }
+    }
+    last
 }
 
 fn is_blank_text(node: &Handle) -> bool {
@@ -1246,7 +1300,7 @@ fn image_size(node: &Handle) -> (Option<ImageLength>, Option<ImageLength>) {
         attr(node, name)
             .as_deref()
             .and_then(ImageLength::parse)
-            .or_else(|| style(node, name).as_deref().and_then(ImageLength::parse))
+            .or_else(|| style(node, name, ImageLength::parse))
     };
     (length("width"), length("height"))
 }
@@ -1276,7 +1330,7 @@ fn mark_color(node: &Handle) -> Option<String> {
     attr(node, "color")
         .as_deref()
         .and_then(named)
-        .or_else(|| style(node, "background-color").as_deref().and_then(css))
+        .or_else(|| style(node, "background-color", css))
 }
 
 /// The color the text of `<span>` or `<font>` `node` asks for, as a CSS
@@ -1289,7 +1343,7 @@ fn text_color(node: &Handle) -> Option<String> {
         let color = value.parse::<nsh_core::color::Hsla>().ok()?;
         (color.a > 0.0).then(|| value.to_owned())
     };
-    style(node, "color").as_deref().and_then(css).or_else(|| {
+    style(node, "color", css).or_else(|| {
         (element_name(node) == Some("font"))
             .then(|| attr(node, "color"))
             .flatten()
@@ -1301,18 +1355,17 @@ fn text_color(node: &Handle) -> Option<String> {
 /// The alignment an element asks for (`align`, or `text-align` in its
 /// style): a table cell's, a block's.
 fn element_align(node: &Handle) -> ColumnAlign {
-    let value = attr(node, "align").or_else(|| style(node, "text-align"));
-    match value
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("left" | "start") => ColumnAlign::Left,
-        Some("center") => ColumnAlign::Center,
-        Some("right" | "end") => ColumnAlign::Right,
-        _ => ColumnAlign::None,
+    let parse = |value: &str| match value.trim().to_ascii_lowercase().as_str() {
+        "left" | "start" => Some(ColumnAlign::Left),
+        "center" => Some(ColumnAlign::Center),
+        "right" | "end" => Some(ColumnAlign::Right),
+        _ => None,
+    };
+    match attr(node, "align") {
+        Some(value) => parse(&value),
+        None => style(node, "text-align", parse),
     }
+    .unwrap_or_default()
 }
 
 /// The checkbox of task item `li`: an `<input type=checkbox>` before its
