@@ -71,9 +71,9 @@ public final class ScrollStretchBackdropRegression extends Instrumentation {
             List<Integer> held = edges();
             double blurred = contrast();
             int[] moved = band();
-            boolean holding = host.scroll.stretching();
+            boolean holding = stretching();
             touch(down, MotionEvent.ACTION_UP, x, y + 30 * step);
-            for (int i = 0; i < 120 && host.scroll.stretching(); i++) frame();
+            for (int i = 0; i < 120 && stretching(); i++) frame();
             afterFrame();
             int[] after = band();
             double stretch = pitch(held) / pitch(rest) - 1;
@@ -87,7 +87,7 @@ public final class ScrollStretchBackdropRegression extends Instrumentation {
             require(shift > 4 * host.density, "the edge must move with the stretch: " + shift);
             require(Math.abs(shift - follows) < shift / 3.0, "the blur must show the rows stretched: its edge moved "
                     + follows + " px, the one beside it " + shift + " px");
-            require(holding && !host.scroll.stretching(), "the stretch must be known until it is over: " + holding);
+            require(holding && !stretching(), "the stretch must be known until it is over: " + holding);
             require(Math.abs(after[0] - still[0]) <= 1 && Math.abs(after[1] - still[1]) <= 1,
                     "both edges must go back once let go: " + after[0] + ", " + after[1]);
             result.putString("stream", "ScrollStretchBackdropRegression: PASS (held stretch " + percent
@@ -100,6 +100,13 @@ public final class ScrollStretchBackdropRegression extends Instrumentation {
             if (host != null) onMain(host::finish);
         }
         finish(status, result);
+    }
+
+    /** Read between frames: the scroller finds out anew each time it draws. */
+    private boolean stretching() {
+        boolean[] is = new boolean[1];
+        onMain(() -> is[0] = host.scroll.stretching());
+        return is[0];
     }
 
     /** The mean distance between the edges of the rows (px). */
