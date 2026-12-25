@@ -342,7 +342,18 @@ const CANVAS_IMAGE = { FAILED: 0, OK: 1, TOO_LARGE: 2 };
 // `stillCanvas`). Bound the readback at high zoom and pixel ratios too.
 const ICON_SIZE = 32;
 const ICON_PIXELS = (ICON_SIZE * 4) ** 2;
-const ICON_REST_MS = 200;
+const ICON_REST_MS = 500;
+const ICON_BATCH = 32;
+
+/** A data URL without the synchronous registration of a blob URL. */
+function blobDataURL(blob) {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reader.onabort = () => resolve(null);
+    reader.readAsDataURL(blob);
+  });
+}
 
 /** An offscreen render over the browser's canvas size limit
  * (`CANVAS_IMAGE.TOO_LARGE`). */
@@ -3430,8 +3441,10 @@ class Player {
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
     clearTimeout(this.timer);
-    for (const timer of this.canvasStills?.values() ?? []) clearTimeout(timer);
-    this.canvasStills?.clear();
+    this.drawQueue?.clear();
+    clearTimeout(this.canvasStills?.timer);
+    if (this.canvasStills?.frame != null) cancelAnimationFrame(this.canvasStills.frame);
+    this.canvasStills = null;
     // Shaders that wait for the same callback still draw in it. The motions
     // that do are of this app's views, whose ids the next one uses again.
     this.frame = false;
@@ -9431,15 +9444,45 @@ class Player {
       if (img && !this.paintable(img)) canvas._tainted = true;
       return img;
     });
+    // A canvas and an image can round a fractional edge differently.
     if (w > 0 && h > 0 && w <= ICON_SIZE && h <= ICON_SIZE && pw * ph <= ICON_PIXELS &&
-        !el._slots.length && !canvas._tainted && el._ops.length) this.stillCanvas(el);
+        Number.isInteger(w) && Number.isInteger(h) && w * ratio === pw && h * ratio === ph &&
+        !el._slots.length && !canvas._tainted && el._ops.length && canvas.isConnected) this.queueStill(el);
   }
 
   cancelStill(el) {
-    const timer = this.canvasStills?.get(el);
-    if (timer == null) return;
-    clearTimeout(timer);
-    this.canvasStills.delete(el);
+    this.canvasStills?.queue.delete(el);
+    if (el._settling) el._settling = null;
+  }
+
+  /**
+   * A redraw removes the old entry before adding the new one, so the
+   * earliest deadline comes first. Share one timer and spread the work
+   * of a long list over frames, even when all its icons rest at once.
+   */
+  queueStill(el) {
+    const pending = (this.canvasStills ??= { queue: new Map() });
+    pending.queue.set(el, performance.now() + ICON_REST_MS);
+    if (pending.timer != null || pending.frame != null) return;
+    const frame = () => {
+      pending.timer = null;
+      pending.frame = requestAnimationFrame(run);
+    };
+    const run = () => {
+      pending.frame = null;
+      const now = performance.now();
+      let count = 0;
+      for (const [icon, due] of pending.queue) {
+        if (due > now) {
+          pending.timer = setTimeout(frame, Math.ceil(due - now));
+          return;
+        }
+        if (count++ === ICON_BATCH) return frame();
+        pending.queue.delete(icon);
+        this.stillCanvas(icon);
+      }
+    };
+    pending.timer = setTimeout(frame, ICON_REST_MS);
   }
 
   /**
@@ -9447,38 +9490,34 @@ class Player {
    * drawn just once. Let a decoded picture take its place until the next
    * draw. Keep the canvas on screen throughout encoding and decoding.
    */
-  stillCanvas(el) {
+  async stillCanvas(el) {
+    // Only vector drawings. A font or image may still be loading.
+    if (el._ops.some(([op]) => op === "drawImage" || op === "fillText" || op === "strokeText")) return;
     const canvas = el._canvas;
-    const pending = (this.canvasStills ??= new Map());
-    const current = () => pending.get(el) === timer && !this.drawQueue?.has(el) &&
-      canvas.parentNode === el && canvas.isConnected && !el._slots.length;
-    const timer = setTimeout(async () => {
-      let url;
-      try {
-        // Only vector drawings. A font or image may still be loading.
-        if (!current() || el._ops.some(([op]) =>
-          op === "drawImage" || op === "fillText" || op === "strokeText")) return;
-        const blob = await new Promise((resolve) => canvas.toBlob(resolve));
-        if (!blob || !current()) return;
-        const still = document.createElement("img");
-        still.className = "nsh-fill nsh-canvas-still";
-        still.alt = "";
-        still.draggable = false;
-        url = URL.createObjectURL(blob);
-        still.src = url;
-        await still.decode();
-        if (!current()) return;
-        canvas.replaceWith(still);
-        el._still = still;
-        canvas.width = 0; // Release the backing store. The next draw sets its size again.
-      } catch {
-        // Encoding failed or the page disallows blob images. Keep the drawing.
-      } finally {
-        if (url) URL.revokeObjectURL(url);
-        if (pending.get(el) === timer) pending.delete(el);
-      }
-    }, ICON_REST_MS);
-    pending.set(el, timer);
+    const pending = this.canvasStills;
+    const still = (el._settling = document.createElement("img"));
+    const current = () => this.canvasStills === pending && el._settling === still &&
+      !this.drawQueue?.has(el) && canvas.parentNode === el && canvas.isConnected && !el._slots.length;
+    try {
+      if (!current()) return;
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+      if (!blob || !current()) return;
+      const uri = await blobDataURL(blob);
+      if (!uri || !current()) return;
+      still.className = "nsh-fill nsh-canvas-still";
+      still.alt = "";
+      still.draggable = false;
+      still.src = uri;
+      await still.decode();
+      if (!current()) return;
+      canvas.replaceWith(still);
+      el._still = still;
+      canvas.width = 0; // Release the backing store. The next draw sets its size again.
+    } catch {
+      // Encoding failed or the page disallows data images. Keep the drawing.
+    } finally {
+      if (el._settling === still) el._settling = null;
+    }
   }
 
   /**
@@ -13202,12 +13241,7 @@ class Player {
       // Denied, or no clipboard access (an insecure context).
     }
     if (!blob || hasOnly) return answer({ has: !!blob });
-    const uri = await new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => resolve(null);
-      reader.readAsDataURL(blob);
-    });
+    const uri = await blobDataURL(blob);
     if (!uri) return answer({ has: true });
     const img = new Image();
     img.onload = () => answer({ has: true, uri, width: img.naturalWidth, height: img.naturalHeight });
