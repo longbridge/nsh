@@ -388,7 +388,9 @@ pub(crate) struct State {
     /// copies of the document.
     pub(crate) unechoed: std::collections::VecDeque<(usize, u64)>,
     /// The app has passed a reported text back as `value` (it is
-    /// controlled): only then is a `value` in `unechoed` read as an echo.
+    /// controlled): until then, `unechoed` matches only its oldest pending
+    /// report (`front`), so a non-echoing app can still set an earlier
+    /// text.
     pub(crate) echoes: bool,
     /// `reported` is a text `onChange` reported (not the app's `value`)
     /// that the app has not passed back yet.
