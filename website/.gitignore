@@ -5,9 +5,6 @@ bun.lock
 bun.lockb
 # The WebAssembly player and demo bundles (`bun run play`).
 public/play/
-# The Effects pages' stills and loops (README "Effects").
-public/effects/
-__pycache__/
 # Releases' builds and players (`bun run build:versions`).
 .versions/
 # Machine translations, taken at publish time (`src/lib/locales.ts`).

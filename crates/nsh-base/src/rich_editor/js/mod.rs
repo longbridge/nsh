@@ -48,7 +48,7 @@ use self::{
 };
 use super::{
     commands::CommandRegistry,
-    extensions::{ExtensionManager, history, starter},
+    extensions::{ExtensionManager, clear_document::replace_document, history, starter},
     formats::{DocFormat, MarkdownFormat, MarkdownNames, PlainTextFormat, doc_to_html},
     model::{Node, Schema, SchemaSpec},
     state::{EditorState, EditorStateConfig, PluginKey, Selection, Transaction, TransactionOrigin},
@@ -929,8 +929,7 @@ impl RichEditorSession {
         let doc = doc_of(&schema, &content, format)?;
         let state = session.state();
         let mut tr = state.tr();
-        tr.replace_with(0, state.doc().content().size(), doc.content().clone())
-            .map_err(|e| e.to_string())?;
+        replace_document(&mut tr, &doc).map_err(|e| e.to_string())?;
         tr.set_selection(Selection::at_start(tr.doc()));
         tr.set_origin(TransactionOrigin::Api);
         let _guard = CallGuard::enter();
@@ -967,7 +966,8 @@ impl RichEditorSession {
     /// paste steps (links, character limits). What a `handlePaste` calls
     /// with HTML it cleaned up; the plugins' `transformPasted` and
     /// `handlePaste` are not asked again. Whether it pasted: HTML that
-    /// parses to nothing, or HTML into a code block, pastes nothing.
+    /// parses to nothing, or HTML into a code block, pastes nothing, nor
+    /// does a call from inside a plugin's transaction hook.
     #[allow(non_snake_case)]
     pub(crate) fn pasteHTML(&self, html: String) -> bool {
         let _guard = CallGuard::enter();
@@ -977,7 +977,8 @@ impl RichEditorSession {
     /// Pastes `text` at the selection as a paste of plain text would go in
     /// (ProseMirror's `pasteText`): a paragraph per line, through the
     /// editor's own paste steps; the plugins' `transformPasted` and
-    /// `handlePaste` are not asked again. Whether it pasted.
+    /// `handlePaste` are not asked again. Whether it pasted: a call from
+    /// inside a plugin's transaction hook does not.
     pub(crate) fn paste_text(&self, text: String) -> bool {
         let _guard = CallGuard::enter();
         self.session.paste_text(&text)

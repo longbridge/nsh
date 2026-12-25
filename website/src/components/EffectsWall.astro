@@ -1,106 +1,64 @@
 ---
-// The Effects wall: one row of filters (all, the showpieces, each category
-// that has effects), then the tiles in columns (`lib/masonry.ts`). The page is laid out when it is built; the script only
-// filters. `?category=` and `?technique=` open it filtered.
-import EffectTile from './EffectTile.astro';
+// The Effects wall: the page's head, then the tiles in a mosaic
+// (`lib/mosaic.ts`), laid out when the page is built.
 import Button from './ui/Button.astro';
-import ToggleGroup from './ui/ToggleGroup.astro';
-import ToggleGroupItem from './ui/ToggleGroupItem.astro';
-import { CATEGORIES, SHOWPIECES, TECHNIQUES, TILE_WIDTH, slugOf, type Effect } from '../lib/effects';
-import { styleText, wallStyles } from '../lib/masonry';
+import EffectsPages from './EffectsPages.astro';
+import EffectTile from './EffectTile.astro';
+import { hasEffectsPlayer, RUNTIME, type Effect } from '../lib/effects';
+import { mosaic } from '../lib/mosaic';
+import { EFFECTS_URL, type Lang } from '../lib/site';
 
 export interface Props {
   effects: Effect[];
+  lang?: Lang;
 }
 
-const { effects } = Astro.props;
-const layout = wallStyles(effects.map((effect) => effect.height / TILE_WIDTH));
-const filters = [
-  ...(effects.some((effect) => effect.use === 'showpiece') ? [SHOWPIECES] : []),
-  ...CATEGORIES.filter((category) => effects.some((effect) => effect.category === category)),
-];
-const techniques = JSON.stringify(Object.fromEntries(TECHNIQUES.map((name) => [slugOf(name), name])));
+const { effects, lang = 'en' } = Astro.props;
+const submitUrl = `${EFFECTS_URL}/blob/main/CONTRIBUTING.md#adding-one`;
+const tiles = mosaic(effects.length);
 ---
 
-<div class="effects" data-effects lang="en">
-  <h1 class="sr-only">Effects</h1>
-  <div class="effects__bar">
-    <ToggleGroup type="multiple" size="sm" spacing={1} aria-label="Category">
-      <ToggleGroupItem type="multiple" on data-filter="">All</ToggleGroupItem>
-      {filters.map((name) => <ToggleGroupItem type="multiple" data-filter={slugOf(name)}>{name}</ToggleGroupItem>)}
-    </ToggleGroup>
-    <Button variant="secondary" size="sm" hidden data-technique data-names={techniques}>
-      <span></span>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12" /></svg>
-    </Button>
-    <p class="sr-only" role="status" data-status></p>
+<EffectsPages />
+<div class="effects" lang="en" data-runtime={hasEffectsPlayer() ? JSON.stringify(RUNTIME) : undefined}>
+  <div class="effects__head page-head">
+    <h1>Effects</h1>
+    <p class="page-head__lead" lang={lang}>{lang === 'zh-CN' ? '卡片、玻璃与文字的动效，点开即可试用并查看源代码。' : 'Cards, glass and type in motion. Open one to try it and read its source.'}</p>
+    <div class="effects__actions">
+      <Button href={submitUrl} size="sm" target="_blank" rel="noopener noreferrer">Submit an effect</Button>
+    </div>
   </div>
   <div class="effects__columns">
-    <div class="effects__wall" data-wall style={styleText(layout.wall)}>
-      {effects.map((effect, i) => <EffectTile effect={effect} eager={i < 4} style={styleText(layout.tiles[i])} />)}
+    <div class="effects__wall">
+      {effects.map((effect, i) => <EffectTile effect={effect} eager={i < 2} data-tile={tiles[i]} />)}
     </div>
   </div>
 </div>
-<!-- An address with a filter: the tiles stay unseen until the script below has placed them. -->
-<script is:inline>
-  if (/[?&](category|technique)=/.test(location.search)) document.querySelector('[data-effects]').dataset.pending = '';
-</script>
-<!-- Only the script filters. -->
-<noscript><style>.effects__bar { display: none !important; }</style></noscript>
-<script>
-  import { initWall } from '../lib/effects-client';
-  for (const root of document.querySelectorAll<HTMLElement>('[data-effects]')) initWall(root);
-</script>
 
 <style is:global>
   .effects {
     width: min(100% - 3rem, var(--layout-max-width));
-    /* The footer stays below the first screen, however few tiles a filter leaves. */
-    min-height: calc(100vh - var(--nav-height));
     margin-inline: auto;
-    padding-block: 1.25rem 5rem;
+    padding-block: 3rem 5rem;
   }
-  .effects__bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 1rem; }
-  .effects__bar [data-slot="toggle-group-item"] { padding-inline: 0.85rem; }
-  .effects__bar [hidden] { display: none; }
+  .effects__head { margin-bottom: 2.5rem; }
+  .effects__head p { margin: 1rem 0 0; }
+  .effects__actions { margin-top: 1.25rem; }
 
   .effects__columns { container-type: inline-size; }
-  .effects__wall {
-    --gap: 8px;
-    --n: 1;
-    --column: calc((100cqw - (var(--n) - 1) * var(--gap)) / var(--n));
-    position: relative;
-    height: var(--height-1);
+  .effects__wall { display: grid; gap: 1.25rem; }
+  /* Every tile in the shape its picture has. */
+  .effects__wall > .effect-tile { --picture: 847 / 494; }
+  .effects__wall > [data-tile="tall"] { --picture: 413 / 494; }
+  /* The big tile gives the row its height and the tall one fills it, so
+     pictures and names end on the same lines. */
+  @container (min-width: 568px) {
+    .effects__wall { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .effects__wall > [data-tile="big"] { grid-column: span 2; }
+    .effects__wall > [data-tile="tall"] { --picture: auto; }
+    .effects__wall > [data-tile="full"] { --picture: 1280 / 494; grid-column: 1 / -1; }
   }
-  .effects__wall > .effect-tile {
-    --x: var(--x-1);
-    position: absolute;
-    top: var(--y-1);
-    left: calc(var(--x) * (var(--column) + var(--gap)));
-    width: var(--column);
-    height: calc(var(--ratio) * var(--column));
-  }
-  @container (min-width: 520px) {
-    .effects__wall { --n: 2; height: var(--height-2); }
-    .effects__wall > .effect-tile { --x: var(--x-2); top: var(--y-2); }
-  }
-  @container (min-width: 760px) {
-    .effects__wall { --n: 3; height: var(--height-3); }
-    .effects__wall > .effect-tile { --x: var(--x-3); top: var(--y-3); }
-  }
-  @container (min-width: 1080px) {
-    .effects__wall { --n: 4; height: var(--height-4); }
-    .effects__wall > .effect-tile { --x: var(--x-4); top: var(--y-4); }
-  }
-  .effects[data-pending] :is(.effects__bar, .effects__wall) { visibility: hidden; }
 
   @media (max-width: 640px) {
-    .effects { width: calc(100% - 2rem); padding-top: 0.75rem; }
-    /* Touch targets of 44px. */
-    .effects__bar [data-slot] { min-height: 2.75rem; }
-    /* More filters than fit scroll sideways, to the screen's edges. */
-    .effects__bar [data-slot="toggle-group"] { flex-wrap: nowrap; max-width: 100vw; margin-inline: -1rem; padding-inline: 1rem; overflow-x: auto; scrollbar-width: none; }
-    .effects__bar [data-slot="toggle-group-item"] { flex-shrink: 0; }
-    .effects__bar [data-slot="toggle-group-item"] { padding-inline: 0.6rem; }
+    .effects { width: calc(100% - 2rem); }
   }
 </style>

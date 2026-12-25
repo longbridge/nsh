@@ -16,6 +16,8 @@ Use a scroll view for content of a known, moderate size: a settings page, a form
 
 A scroll view is the viewport; its children are the content. The viewport needs a size from its parent (usually `flex: 1`, `.flex_1()`), and the content is laid out at the viewport's width (vertical) or height (horizontal) and as long as it needs to be.
 
+A `transform` on the content does not change how far it scrolls. A chart laid out at full size and scaled down to fit still scrolls over its full size, and one scaled up cannot be scrolled to its end (on the web it can). To scroll over what shows, scale the view from its top left corner (`transformOrigin: "top left"`, `.origin_top_left()`) and put it in a box of the size it shows at, with [`overflow: "hidden"`](./styling.md#borders-and-corners) (`.overflow_hidden()`).
+
 On native desktops, Home and End jump directly to the top or bottom of a vertical document when the destination is more than three viewports away. Shorter moves animate when motion is enabled.
 
 ```tsx tabs
@@ -99,7 +101,7 @@ scroll().horizontal().scrollbar(false).child(
 
 Right to left (see [Device and environment](./device-and-environment.md#right-to-left)), a horizontal scroll view starts at its right end and keeps its distance from it.
 
-Fingers drag scroll views. On the desktop (macOS, Windows, Linux) and in the browser, the mouse scrolls as in desktop apps: with its wheel (Shift + wheel scrolls horizontally), the touchpad, the keyboard and the scroll indicator, which shows while the mouse moves over the view (on macOS only where the system's scrollers are the legacy ones: with overlay scrollers, which a trackpad or *Show scroll bars: When scrolling* gives, it shows while the view scrolls, as in AppKit) and drags as a scroll bar; mouse drags go to the app's pans, responders and text selection. Touchscreens on desktops drag scroll views as fingers do. `scrollbar={false}` hides the indicator on either axis: a mouse without a horizontal wheel moves a horizontal view with Shift + wheel, with the wheel where nothing around it scrolls vertically, and with the keyboard.
+Fingers drag scroll views. On the desktop (macOS, Windows, Linux) and in the browser, the mouse scrolls as in desktop apps: with its wheel (Shift + wheel scrolls horizontally), the touchpad, the keyboard and the scroll indicator, which shows while the mouse moves over the view (on macOS only where the system's scrollers are the legacy ones: with overlay scrollers, which a trackpad or *Show scroll bars: When scrolling* gives, it shows while the view scrolls, as in AppKit) and drags as a scroll bar; mouse drags go to the app's pans, responders and text selection. Touchscreens on desktops drag scroll views as fingers do. A diagonal touchpad scroll over a horizontal scroll view inside a vertical one moves both, and where a view is at its end, the next scroll moves the one around it. `scrollbar={false}` hides the indicator on either axis: a mouse without a horizontal wheel moves a horizontal view with Shift + wheel, with the wheel where nothing around it scrolls vertically, and with the keyboard.
 
 ### Behavior props
 
@@ -260,7 +262,7 @@ Lists take the same snapping props, which makes them the better choice for a lon
 | `onScrollDragEnd` | `.on_scroll_drag_end(..)` | `{ offset }` | The user lifted the finger. |
 | `onMomentumStart` | `.on_momentum_start(..)` | `{ offset }` | The glide after a fling started. |
 | `onMomentumEnd` | `.on_momentum_end(..)` | `{ offset }` | The glide ended (also when a new drag catches it). |
-| `onScrollEnd` | `.on_scroll_end(..)` | `{ offset }` | Scrolling came to rest: after the glide, or at the end of a drag without one. `scrollTo` and `scrollToEnd` end with it too, animated or not, when the offset changed (not on iOS, where UIKit reports no end for them). |
+| `onScrollEnd` | `.on_scroll_end(..)` | `{ offset }` | Scrolling came to rest: after the glide, or at the end of a drag without one. `scrollTo` and `scrollToEnd` end with it too, animated or not, when the offset changed (on iOS only the animated ones). |
 
 `ScrollEvent` carries the offset (`offset`, a `Point`; the same in Rust), the content's size, zoomed (`contentSize`, a `Size`; `content_size`), the viewport (`size`) and `zoomScale` (`zoom_scale`). The other events carry the offset: `{ offset }` with a `Point` in TSX, a `Point<Points>` in Rust.
 

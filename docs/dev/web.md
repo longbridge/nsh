@@ -173,7 +173,7 @@ animation, press events and editor input. Its report does not claim exhaustive A
 `nsh-playground.wasm` (feature `compiler`, built in `target/web-playground` so the two builds keep their caches;
 huacnlee/cargo ignores the directory, keeps both builds apart itself and writes the file to `target/`),
 compiles each demo with `nsh build --release` into the ES module `website/public/play/demos/<name>.js` (generated,
-ignored by git), and publishes `examples/gallery` with `nsh package --target web` into `play/gallery/` (the website's
+ignored by git), the Effects pages' effects among them (`fx-<id>.js`, `website/README.md` "Effects"), and publishes `examples/gallery` with `nsh package --target web` into `play/gallery/` (the website's
 Gallery page frames it; packaging builds `nsh-browser.wasm`: `--target wasm32-unknown-unknown --profile web`, the release
 profile optimized for size). Check the crate with `cargo clippy -p nsh-platform-web --target wasm32-unknown-unknown`: off
 WebAssembly it is empty. `.cargo/config.toml` gives wasm32 an 8 MiB stack (deep component trees) and selects getrandom's custom entropy backend. The CLI passes that backend flag to generated Rust-app builds as well, retaining existing compiler flags.
@@ -751,8 +751,10 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   views created in the batch appear (opacity from 0 to their own, or a scale added to their transform), removed and
   deleted ones disappear and are detached at the end (each keeps the `create` or `delete` transition active when it
   was created or removed across multi-`op_la` batches such as `sharedBounds`; a view inside one that disappears goes
-  with it; one inserted again comes back at once). Springs are CSS `linear()` easings sampled from the Linux backend's curve
-  (`spring_easing`). Navigation's views (stacks, pages, dialogs, header items) are left out.
+  with it; one inserted again comes back at once). Springs are CSS `linear()` easings sampled from
+  `Spring::progress` over the time it settles in (`spring_easing` fits one into a duration); a spring that interrupts
+  one goes on at its speed (`op_f`, and for style transitions `noteSprings`). Navigation's views (stacks, pages,
+  dialogs, header items) are left out.
 - **Restacking and reparenting** (`placeChild`): connected views moving within the same root (such as `zIndex` /
   `sharedElement` restacks or `sharedBounds` reparenting) use atomic `moveBefore` when available so iframes do not
   reload and focus, scroll offsets, and animations remain intact; without `moveBefore`, a same-parent restack preserves

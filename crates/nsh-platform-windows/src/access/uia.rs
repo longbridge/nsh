@@ -222,7 +222,8 @@ fn surface_of(key: u64) -> Result<Rc<Surface>> {
 impl Target {
     /// Refuses what a client asks of a disabled element, or of one a modal
     /// covers: a client may still hold such an element, though the tree no
-    /// longer has it.
+    /// longer has it. [`target`] already refused one a drawn alert or action
+    /// sheet covers.
     fn accepts_actions(&self) -> Result<()> {
         if self.view.state().props.accessibility.state.disabled {
             return Err(not_enabled());
@@ -904,7 +905,7 @@ pub(super) fn live_region_changed(surface: &Rc<Surface>, view: &NshView) {
 enum FocusTarget {
     Element(u64, NodeId),
     TextSpan(u64, NodeId, SpanId),
-    SystemDialog(u64, u64, Option<usize>),
+    SystemDialog(u64, u64, Option<crate::system::DialogFocus>),
 }
 
 thread_local! {
@@ -944,9 +945,58 @@ pub(super) fn span_focus_changed(surface: &Rc<Surface>, view: &NshView, span: Sp
 pub(super) fn system_dialog_focus_changed(
     surface: &Rc<Surface>,
     serial: u64,
-    button: Option<usize>,
+    focus: Option<crate::system::DialogFocus>,
 ) {
-    schedule_focus(FocusTarget::SystemDialog(surface.key(), serial, button));
+    schedule_focus(FocusTarget::SystemDialog(surface.key(), serial, focus));
+}
+
+/// The text, selection, or required-button enabled state of an active drawn
+/// dialog's input changed.
+pub(super) fn system_dialog_input_changed(
+    surface: &Rc<Surface>,
+    serial: u64,
+    value: Option<&str>,
+    selection_changed: bool,
+    enabled_changes: &[(usize, bool)],
+) {
+    let key = surface.key();
+    if value.is_some() || selection_changed {
+        let p: IRawElementProviderSimple = SystemDialogPart {
+            key,
+            serial,
+            part: DialogPart::Input,
+        }
+        .into();
+        if let Some(value) = value {
+            property_changed(&p, UIA_ValueValuePropertyId, Var::empty(), Var::str(value));
+            // SAFETY: plain call.
+            let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_Text_TextChangedEventId) };
+        }
+        if selection_changed {
+            // SAFETY: plain call.
+            let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_Text_TextSelectionChangedEventId) };
+        }
+    }
+    for &(index, enabled) in enabled_changes {
+        let p: IRawElementProviderSimple = SystemDialogPart {
+            key,
+            serial,
+            part: DialogPart::Button(index),
+        }
+        .into();
+        property_changed(
+            &p,
+            UIA_IsEnabledPropertyId,
+            Var::bool(!enabled),
+            Var::bool(enabled),
+        );
+        property_changed(
+            &p,
+            UIA_IsKeyboardFocusablePropertyId,
+            Var::bool(!enabled),
+            Var::bool(enabled),
+        );
+    }
 }
 
 unsafe extern "system" fn raise_focus_changed(_: HWND, _: u32, id: usize, _: u32) {
@@ -976,20 +1026,30 @@ fn raise_focus_target(focus: FocusTarget) {
             }
             TextSpan { key, owner, span }.into()
         }
-        FocusTarget::SystemDialog(key, serial, button) => {
+        FocusTarget::SystemDialog(key, serial, focus) => {
             let Ok(surface) = surface_of(key) else {
                 return;
             };
             let Some(dialog) = crate::system::dialog_access(&surface, serial) else {
                 return;
             };
-            match button {
-                Some(index) if index < dialog.labels.len() => SystemDialogPart {
-                    key,
-                    serial,
-                    part: DialogPart::Button(index),
+            match focus {
+                Some(crate::system::DialogFocus::Input) if dialog.input.is_some() => {
+                    SystemDialogPart {
+                        key,
+                        serial,
+                        part: DialogPart::Input,
+                    }
+                    .into()
                 }
-                .into(),
+                Some(crate::system::DialogFocus::Button(index)) if index < dialog.labels.len() => {
+                    SystemDialogPart {
+                        key,
+                        serial,
+                        part: DialogPart::Button(index),
+                    }
+                    .into()
+                }
                 _ => SystemDialog { key, serial }.into(),
             }
         }
@@ -1397,7 +1457,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             return if t.view.state().kind == ViewKind::Input {
                 Ok(text::Text {
                     key: self.key,
-                    id: self.id,
+                    source: text::Source::View(self.id),
                 }
                 .into())
             } else {
@@ -2548,16 +2608,20 @@ impl IInvokeProvider_Impl for Prompt_Impl {
 enum DialogPart {
     Title,
     Message,
+    Input,
     Button(usize),
 }
 
 fn dialog_children(dialog: &crate::system::DialogAccess) -> Vec<DialogPart> {
-    let mut children = Vec::with_capacity(dialog.order.len() + 2);
+    let mut children = Vec::with_capacity(dialog.order.len() + 3);
     if dialog.title.as_deref().is_some_and(|t| !t.is_empty()) {
         children.push(DialogPart::Title);
     }
     if dialog.message.as_deref().is_some_and(|m| !m.is_empty()) {
         children.push(DialogPart::Message);
+    }
+    if dialog.input.is_some() {
+        children.push(DialogPart::Input);
     }
     for &index in &dialog.order {
         if index < dialog.labels.len() {
@@ -2589,12 +2653,20 @@ fn system_dialog_focus(
 ) -> Option<IRawElementProviderFragment> {
     let dialog = crate::system::active_dialog(surface, window)?;
     Some(match dialog.focus {
-        Some(index) if index < dialog.labels.len() => SystemDialogPart {
+        Some(crate::system::DialogFocus::Input) if dialog.input.is_some() => SystemDialogPart {
             key,
             serial: dialog.serial,
-            part: DialogPart::Button(index),
+            part: DialogPart::Input,
         }
         .into(),
+        Some(crate::system::DialogFocus::Button(index)) if index < dialog.labels.len() => {
+            SystemDialogPart {
+                key,
+                serial: dialog.serial,
+                part: DialogPart::Button(index),
+            }
+            .into()
+        }
         _ => SystemDialog {
             key,
             serial: dialog.serial,
@@ -2616,6 +2688,21 @@ fn system_dialog_hit(
     px: f32,
     py: f32,
 ) -> Option<IRawElementProviderFragment> {
+    if dialog
+        .input
+        .as_ref()
+        .and_then(|i| i.rect.as_ref())
+        .is_some_and(|r| contains_point(r, px, py))
+    {
+        return Some(
+            SystemDialogPart {
+                key,
+                serial: dialog.serial,
+                part: DialogPart::Input,
+            }
+            .into(),
+        );
+    }
     if let Some(index) = dialog
         .buttons
         .iter()
@@ -2715,8 +2802,18 @@ fn dialog_part_rect(
     match part {
         DialogPart::Title => dialog.title_rect,
         DialogPart::Message => dialog.message_rect,
+        DialogPart::Input => dialog.input.as_ref().and_then(|i| i.rect),
         DialogPart::Button(i) => dialog.buttons.get(i).copied(),
     }
+}
+
+fn dialog_input_provider(key: u64, serial: u64) -> IRawElementProviderSimple {
+    SystemDialogPart {
+        key,
+        serial,
+        part: DialogPart::Input,
+    }
+    .into()
 }
 
 fn make_runtime_id_array(id: &[i32]) -> Result<*mut SAFEARRAY> {
@@ -2782,10 +2879,14 @@ impl IRawElementProviderSimple_Impl for SystemDialog_Impl {
             UIA_IsEnabledPropertyId
             | UIA_IsControlElementPropertyId
             | UIA_IsContentElementPropertyId => Var::bool(true),
-            UIA_IsKeyboardFocusablePropertyId => Var::bool(d.labels.is_empty()),
-            UIA_HasKeyboardFocusPropertyId => {
-                Var::bool(d.focus.is_none_or(|i| i >= d.labels.len()))
+            UIA_IsKeyboardFocusablePropertyId => {
+                Var::bool(d.input.is_none() && d.enabled.iter().all(|&e| !e))
             }
+            UIA_HasKeyboardFocusPropertyId => Var::bool(match d.focus {
+                Some(crate::system::DialogFocus::Input) => d.input.is_none(),
+                Some(crate::system::DialogFocus::Button(i)) => i >= d.labels.len(),
+                None => true,
+            }),
             UIA_IsOffscreenPropertyId => Var::bool(cards_union(&d.cards).is_none()),
             UIA_FrameworkIdPropertyId | UIA_ProviderDescriptionPropertyId => Var::str("nsh"),
             _ => Var::empty(),
@@ -2856,8 +2957,21 @@ impl IRawElementProviderFragment_Impl for SystemDialog_Impl {
 
     fn SetFocus(&self) -> Result<()> {
         let (surface, d) = self.active()?;
-        if let Some(index) = d.focus.or_else(|| d.order.first().copied()) {
-            let _ = crate::system::focus_dialog_button(&surface, self.serial, index);
+        match d.focus {
+            Some(crate::system::DialogFocus::Input) if d.input.is_some() => {
+                let _ = crate::system::focus_dialog_input(&surface, self.serial);
+            }
+            Some(crate::system::DialogFocus::Button(index)) if d.button_enabled(index) => {
+                let _ = crate::system::focus_dialog_button(&surface, self.serial, index);
+            }
+            _ if d.input.is_some() => {
+                let _ = crate::system::focus_dialog_input(&surface, self.serial);
+            }
+            _ => {
+                if let Some(index) = d.order.iter().copied().find(|&i| d.button_enabled(i)) {
+                    let _ = crate::system::focus_dialog_button(&surface, self.serial, index);
+                }
+            }
         }
         Ok(())
     }
@@ -2872,11 +2986,13 @@ impl IRawElementProviderFragment_Impl for SystemDialog_Impl {
     }
 }
 
-/// One child part (title text, message text, or button) of a [`SystemDialog`].
+/// One child part (title text, message text, input field, or button) of a
+/// [`SystemDialog`].
 #[implement(
     IRawElementProviderSimple,
     IRawElementProviderFragment,
-    IInvokeProvider
+    IInvokeProvider,
+    IValueProvider
 )]
 struct SystemDialogPart {
     key: u64,
@@ -2892,6 +3008,7 @@ impl SystemDialogPart_Impl {
         let exists = match self.part {
             DialogPart::Title => dialog.title.as_deref().is_some_and(|t| !t.is_empty()),
             DialogPart::Message => dialog.message.as_deref().is_some_and(|m| !m.is_empty()),
+            DialogPart::Input => dialog.input.is_some(),
             DialogPart::Button(i) => i < dialog.labels.len(),
         };
         if !exists {
@@ -2908,10 +3025,16 @@ impl IRawElementProviderSimple_Impl for SystemDialogPart_Impl {
 
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
         self.active()?;
-        if pattern == UIA_InvokePatternId && matches!(self.part, DialogPart::Button(_)) {
-            return Ok(self.to_object().to_interface());
+        match (self.part, pattern) {
+            (DialogPart::Button(_), UIA_InvokePatternId) => Ok(self.to_object().to_interface()),
+            (DialogPart::Input, UIA_ValuePatternId) => Ok(self.to_object().to_interface()),
+            (DialogPart::Input, UIA_TextPatternId) => Ok(text::Text {
+                key: self.key,
+                source: text::Source::DialogInput(self.serial),
+            }
+            .into()),
+            _ => none(),
         }
-        none()
     }
 
     fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> Result<VARIANT> {
@@ -2919,21 +3042,33 @@ impl IRawElementProviderSimple_Impl for SystemDialogPart_Impl {
         Ok(match property {
             UIA_ControlTypePropertyId => Var::i32(match self.part {
                 DialogPart::Button(_) => UIA_ButtonControlTypeId.0,
+                DialogPart::Input => UIA_EditControlTypeId.0,
                 DialogPart::Title | DialogPart::Message => UIA_TextControlTypeId.0,
             }),
             UIA_NamePropertyId => match self.part {
                 DialogPart::Title => Var::opt_str(d.title.as_deref()),
                 DialogPart::Message => Var::opt_str(d.message.as_deref()),
+                DialogPart::Input => Var::opt_str(d.input.as_ref().and_then(|i| i.name.as_deref())),
                 DialogPart::Button(i) => Var::opt_str(d.labels.get(i).map(String::as_str)),
             },
-            UIA_IsEnabledPropertyId
-            | UIA_IsControlElementPropertyId
-            | UIA_IsContentElementPropertyId => Var::bool(true),
-            UIA_IsKeyboardFocusablePropertyId => {
-                Var::bool(matches!(self.part, DialogPart::Button(_)))
-            }
-            UIA_HasKeyboardFocusPropertyId => {
-                Var::bool(matches!(self.part, DialogPart::Button(i) if d.focus == Some(i)))
+            UIA_IsEnabledPropertyId => Var::bool(match self.part {
+                DialogPart::Button(i) => d.button_enabled(i),
+                _ => true,
+            }),
+            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => Var::bool(true),
+            UIA_IsKeyboardFocusablePropertyId => Var::bool(match self.part {
+                DialogPart::Input => true,
+                DialogPart::Button(i) => d.button_enabled(i),
+                DialogPart::Title | DialogPart::Message => false,
+            }),
+            UIA_HasKeyboardFocusPropertyId => Var::bool(match self.part {
+                DialogPart::Input => d.focus == Some(crate::system::DialogFocus::Input),
+                DialogPart::Button(i) => d.focus == Some(crate::system::DialogFocus::Button(i)),
+                DialogPart::Title | DialogPart::Message => false,
+            }),
+            UIA_IsPasswordPropertyId if self.part == DialogPart::Input => Var::bool(false),
+            UIA_IsRequiredForFormPropertyId if self.part == DialogPart::Input => {
+                Var::bool(d.input.as_ref().is_some_and(|i| i.required))
             }
             UIA_IsOffscreenPropertyId => Var::bool(dialog_part_rect(&d, self.part).is_none()),
             UIA_FrameworkIdPropertyId | UIA_ProviderDescriptionPropertyId => Var::str("nsh"),
@@ -2985,7 +3120,8 @@ impl IRawElementProviderFragment_Impl for SystemDialogPart_Impl {
         let tag = match self.part {
             DialogPart::Title => 0,
             DialogPart::Message => 1,
-            DialogPart::Button(i) => 2 + i as i32,
+            DialogPart::Input => 2,
+            DialogPart::Button(i) => 3 + i as i32,
         };
         // Five parts: disjoint from views (2), dev prompt (3), and dialog (4).
         make_runtime_id_array(&[
@@ -3010,11 +3146,21 @@ impl IRawElementProviderFragment_Impl for SystemDialogPart_Impl {
     }
 
     fn SetFocus(&self) -> Result<()> {
-        let (surface, _) = self.active()?;
-        if let DialogPart::Button(index) = self.part {
-            let _ = crate::system::focus_dialog_button(&surface, self.serial, index);
+        let (surface, d) = self.active()?;
+        match self.part {
+            DialogPart::Input => {
+                let _ = crate::system::focus_dialog_input(&surface, self.serial);
+                Ok(())
+            }
+            DialogPart::Button(index) => {
+                if !d.button_enabled(index) {
+                    return Err(not_enabled());
+                }
+                let _ = crate::system::focus_dialog_button(&surface, self.serial, index);
+                Ok(())
+            }
+            DialogPart::Title | DialogPart::Message => Ok(()),
         }
-        Ok(())
     }
 
     fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
@@ -3029,10 +3175,13 @@ impl IRawElementProviderFragment_Impl for SystemDialogPart_Impl {
 
 impl IInvokeProvider_Impl for SystemDialogPart_Impl {
     fn Invoke(&self) -> Result<()> {
-        let (surface, _) = self.active()?;
+        let (surface, d) = self.active()?;
         let DialogPart::Button(index) = self.part else {
             return Err(not_supported());
         };
+        if !d.button_enabled(index) {
+            return Err(not_enabled());
+        }
         if !crate::system::invoke_dialog_button(&surface, self.serial, index) {
             return Err(not_available());
         }
@@ -3040,6 +3189,39 @@ impl IInvokeProvider_Impl for SystemDialogPart_Impl {
         // SAFETY: plain call.
         let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_Invoke_InvokedEventId) };
         Ok(())
+    }
+}
+
+impl IValueProvider_Impl for SystemDialogPart_Impl {
+    fn SetValue(&self, value: &PCWSTR) -> Result<()> {
+        let (surface, _) = self.active()?;
+        if self.part != DialogPart::Input {
+            return Err(not_supported());
+        }
+        // SAFETY: UIA passes a NUL-terminated string.
+        let text = unsafe { value.to_string() }.map_err(|_| not_supported())?;
+        if crate::system::set_dialog_input_value(&surface, self.serial, &text) {
+            Ok(())
+        } else {
+            Err(not_available())
+        }
+    }
+
+    fn Value(&self) -> Result<BSTR> {
+        let (_, d) = self.active()?;
+        if self.part != DialogPart::Input {
+            return Err(not_supported());
+        }
+        let input = d.input.as_ref().ok_or_else(not_available)?;
+        Ok(BSTR::from_wide(&input.utf16))
+    }
+
+    fn IsReadOnly(&self) -> Result<BOOL> {
+        self.active()?;
+        if self.part != DialogPart::Input {
+            return Err(not_supported());
+        }
+        Ok(BOOL(0))
     }
 }
 
@@ -4855,6 +5037,246 @@ mod tests {
     }
 
     #[test]
+    fn drawn_alert_dialog_with_input_exposes_edit_value_text_and_required_disabled_buttons() {
+        use nsh_core::{
+            AlertDialogRequest, Bounds, DialogButton, DialogButtonStyle, DialogInput, Point, Size,
+        };
+        use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetUBound};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        let mut env = surface.environment.get();
+        env.reduce_motion = true;
+        env.window = Size::new(Points(640.0), Points(480.0));
+        surface.environment.set(env);
+        surface.root.state_mut().frame = Bounds::new(
+            Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(640.0), Points(480.0)),
+        );
+
+        let req = AlertDialogRequest {
+            id: 9,
+            title: Some("Rename item".into()),
+            message: Some("Enter a new name.".into()),
+            buttons: vec![
+                DialogButton {
+                    text: "Cancel".into(),
+                    style: DialogButtonStyle::Cancel,
+                },
+                DialogButton {
+                    text: "Rename".into(),
+                    style: DialogButtonStyle::Default,
+                },
+            ],
+            cancelable: true,
+            sheet: false,
+            input: Some(DialogInput::new("").placeholder("Item name").required(true)),
+        };
+        crate::system::show_dialog(&surface, ROOT_ID, &req);
+
+        let root_frag: IRawElementProviderFragment = Root {
+            key: surface.key(),
+            window: ROOT_ID,
+        }
+        .into();
+        let root: IRawElementProviderFragmentRoot = root_frag.cast().unwrap();
+
+        let top = walk_children(&root_frag);
+        assert_eq!(top.len(), 1);
+        let dialog = &top[0];
+        let kids = walk_children(dialog);
+        // Title, Message, Input, Cancel, Rename.
+        assert_eq!(kids.len(), 5);
+        let input = &kids[2];
+        let cancel = &kids[3];
+        let rename = &kids[4];
+
+        assert_eq!(
+            read_prop(input, UIA_ControlTypePropertyId),
+            VarVal::I32(UIA_EditControlTypeId.0)
+        );
+        assert_eq!(
+            read_prop(input, UIA_NamePropertyId),
+            VarVal::Str("Item name".to_owned())
+        );
+        assert_eq!(
+            read_prop(input, UIA_IsRequiredForFormPropertyId),
+            VarVal::Bool(true)
+        );
+        assert_eq!(
+            read_prop(input, UIA_IsPasswordPropertyId),
+            VarVal::Bool(false)
+        );
+        assert_eq!(
+            read_prop(input, UIA_IsEnabledPropertyId),
+            VarVal::Bool(true)
+        );
+        assert_eq!(
+            read_prop(input, UIA_IsKeyboardFocusablePropertyId),
+            VarVal::Bool(true)
+        );
+        assert_eq!(
+            read_prop(input, UIA_HasKeyboardFocusPropertyId),
+            VarVal::Bool(true)
+        );
+
+        let input_rid = read_runtime_id(input);
+        let cancel_rid = read_runtime_id(cancel);
+        let rename_rid = read_runtime_id(rename);
+        assert_eq!(input_rid.len(), 5);
+        assert_ne!(input_rid, cancel_rid);
+        assert_ne!(input_rid, rename_rid);
+
+        // Initial UIA focus is the input field; hit-testing its center returns it.
+        // SAFETY: COM calls on live UIA providers.
+        unsafe {
+            let focused = root.GetFocus().expect("input focused");
+            assert_eq!(read_runtime_id(&focused), input_rid);
+
+            let input_rect = input.BoundingRectangle().unwrap();
+            assert!(input_rect.width > 0.0 && input_rect.height > 0.0);
+            let hit = root
+                .ElementProviderFromPoint(
+                    input_rect.left + input_rect.width / 2.0,
+                    input_rect.top + input_rect.height / 2.0,
+                )
+                .unwrap();
+            assert_eq!(read_runtime_id(&hit), input_rid);
+        }
+
+        // While required input is empty, Cancel is enabled and Rename is disabled.
+        assert_eq!(
+            read_prop(cancel, UIA_IsEnabledPropertyId),
+            VarVal::Bool(true)
+        );
+        assert_eq!(
+            read_prop(cancel, UIA_IsKeyboardFocusablePropertyId),
+            VarVal::Bool(true)
+        );
+        assert_eq!(
+            read_prop(rename, UIA_IsEnabledPropertyId),
+            VarVal::Bool(false)
+        );
+        assert_eq!(
+            read_prop(rename, UIA_IsKeyboardFocusablePropertyId),
+            VarVal::Bool(false)
+        );
+
+        let rename_simple: IRawElementProviderSimple = rename.cast().unwrap();
+        let input_simple: IRawElementProviderSimple = input.cast().unwrap();
+        // SAFETY: COM pattern and focus calls on live providers.
+        unsafe {
+            let focus_err = rename.SetFocus().unwrap_err();
+            assert_eq!(focus_err.code(), HRESULT(UIA_E_ELEMENTNOTENABLED as i32));
+            let rename_invoke: IInvokeProvider = rename_simple
+                .GetPatternProvider(UIA_InvokePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            let invoke_err = rename_invoke.Invoke().unwrap_err();
+            assert_eq!(invoke_err.code(), HRESULT(UIA_E_ELEMENTNOTENABLED as i32));
+            assert!(crate::system::dialog_shown(&surface));
+
+            // Value pattern sets text and enables Rename.
+            let value_pat: IValueProvider = input_simple
+                .GetPatternProvider(UIA_ValuePatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert!(!value_pat.IsReadOnly().unwrap().as_bool());
+            assert_eq!(value_pat.Value().unwrap().to_string(), "");
+            value_pat.SetValue(&BSTR::from("Quarterly Report")).unwrap();
+            assert_eq!(value_pat.Value().unwrap().to_string(), "Quarterly Report");
+
+            assert_eq!(
+                read_prop(rename, UIA_IsEnabledPropertyId),
+                VarVal::Bool(true)
+            );
+            assert_eq!(
+                read_prop(rename, UIA_IsKeyboardFocusablePropertyId),
+                VarVal::Bool(true)
+            );
+
+            // Text pattern reads document text, enclosing element, and updates selection.
+            let text_pat: ITextProvider = input_simple
+                .GetPatternProvider(UIA_TextPatternId)
+                .unwrap()
+                .cast()
+                .unwrap();
+            let doc = text_pat.DocumentRange().unwrap();
+            assert_eq!(doc.GetText(-1).unwrap().to_string(), "Quarterly Report");
+            let enclosing: IRawElementProviderFragment =
+                doc.GetEnclosingElement().unwrap().cast().unwrap();
+            assert_eq!(read_runtime_id(&enclosing), input_rid);
+
+            let sub = doc.Clone().unwrap();
+            sub.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, 10)
+                .unwrap();
+            assert_eq!(sub.GetText(-1).unwrap().to_string(), "Report");
+            sub.Select().unwrap();
+            let sel_arr = text_pat.GetSelection().unwrap();
+            assert!(!sel_arr.is_null());
+            assert_eq!(SafeArrayGetUBound(sel_arr, 1).unwrap(), 0);
+            let mut sel_unk: Option<IUnknown> = None;
+            SafeArrayGetElement(sel_arr, &0, (&raw mut sel_unk).cast()).unwrap();
+            let sel_range: ITextRangeProvider = sel_unk.unwrap().cast().unwrap();
+            assert_eq!(sel_range.GetText(-1).unwrap().to_string(), "Report");
+            let _ = SafeArrayDestroy(sel_arr);
+
+            // Clearing the required input while Rename has focus disables Rename
+            // and moves UIA focus back to the input.
+            rename.SetFocus().unwrap();
+            assert_eq!(
+                read_prop(rename, UIA_HasKeyboardFocusPropertyId),
+                VarVal::Bool(true)
+            );
+            value_pat.SetValue(&BSTR::from("")).unwrap();
+            assert_eq!(
+                read_prop(rename, UIA_IsEnabledPropertyId),
+                VarVal::Bool(false)
+            );
+            assert_eq!(read_runtime_id(&root.GetFocus().unwrap()), input_rid);
+
+            // Filling again and invoking Rename closes the dialog and invalidates providers.
+            value_pat.SetValue(&BSTR::from("Final Report")).unwrap();
+            rename_invoke.Invoke().unwrap();
+            let stale_input = input_simple
+                .GetPropertyValue(UIA_NamePropertyId)
+                .unwrap_err();
+            assert_eq!(
+                stale_input.code(),
+                HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+            );
+        }
+
+        // Without a placeholder, the input falls back to the dialog title as its Name.
+        crate::system::clear(&surface);
+        let fallback_req = AlertDialogRequest {
+            id: 10,
+            title: Some("New Folder".into()),
+            message: None,
+            buttons: vec![DialogButton {
+                text: "Create".into(),
+                style: DialogButtonStyle::Default,
+            }],
+            cancelable: true,
+            sheet: false,
+            input: Some(DialogInput::new("Untitled").select_all(true)),
+        };
+        crate::system::show_dialog(&surface, ROOT_ID, &fallback_req);
+        let dialog2 = &walk_children(&root_frag)[0];
+        let kids2 = walk_children(dialog2);
+        assert_eq!(
+            read_prop(&kids2[1], UIA_NamePropertyId),
+            VarVal::Str("New Folder".to_owned())
+        );
+
+        crate::system::clear(&surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    #[test]
     fn drawn_action_sheet_focus_order_and_stacked_dialogs_expose_topmost_only() {
         use nsh_core::{AlertDialogRequest, Bounds, DialogButton, DialogButtonStyle, Point, Size};
 
@@ -5830,8 +6252,161 @@ mod tests {
         set_focus(&link).unwrap();
         assert_eq!(focused(), is(&link));
 
+        // 4. So does one a drawn alert or action sheet covers; the dialog's
+        // own buttons take the focus and answer it.
+        for sheet in [false, true] {
+            crate::system::show_dialog(
+                &surface,
+                ROOT_ID,
+                &nsh_core::AlertDialogRequest {
+                    id: 7,
+                    title: Some("Delete draft?".into()),
+                    message: None,
+                    buttons: ["Cancel", "Delete"]
+                        .map(|text| nsh_core::DialogButton {
+                            text: text.into(),
+                            style: nsh_core::DialogButtonStyle::Default,
+                        })
+                        .into(),
+                    cancelable: true,
+                    sheet,
+                    input: None,
+                },
+            );
+            for at in [&link, &heading_at, &input_at, &button_at] {
+                assert_eq!(
+                    set_focus(at).unwrap_err().code(),
+                    HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+                );
+                assert_ne!(focused(), is(at));
+            }
+            for at in [&link, &button_at] {
+                let covered: IInvokeProvider = at.cast().unwrap();
+                // SAFETY: a COM call on a live provider of this thread.
+                assert_eq!(
+                    unsafe { covered.Invoke() }.unwrap_err().code(),
+                    HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+                );
+            }
+            let dialog = &walk_children(&root.cast().unwrap())[0];
+            let delete = walk_children(dialog)
+                .into_iter()
+                .find(|c| read_prop(c, UIA_NamePropertyId) == VarVal::Str("Delete".to_owned()))
+                .expect("the dialog's button");
+            set_focus(&delete).unwrap();
+            assert_eq!(focused(), is(&delete));
+            let answer: IInvokeProvider = delete.cast().unwrap();
+            // SAFETY: as above.
+            unsafe { answer.Invoke() }.unwrap();
+            set_focus(&heading_at).unwrap();
+            assert_eq!(focused(), is(&heading_at));
+            set_focus(&link).unwrap();
+        }
+
+        crate::system::clear(&surface);
         crate::access::clear_focus(&surface, ROOT_ID);
         crate::text_input::destroyed(&surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    /// A tree that keeps the keyboard marks its current row with
+    /// `AccessibilityFocus`. Giving the tree the focus it already has keeps
+    /// the mark, whose row the tree then stands for; an element outside the
+    /// tree, or a mark that shows no more, still gives way to the tree.
+    #[test]
+    fn focusing_the_control_that_has_the_keyboard_keeps_the_row_the_app_marked_in_it() {
+        use nsh_core::{Accessibility, AccessibilityRole as Role, MountItem, ViewProps};
+
+        use crate::access::{FocusedBy, focus};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for (id, parent, role, focusable) in [
+                (10, ROOT_ID, Role::List, Some(true)),
+                (11, 10, Role::Button, Some(false)),
+                (12, ROOT_ID, Role::Header, None),
+            ] {
+                let props = ViewProps {
+                    focusable,
+                    accessibility: Accessibility {
+                        role,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                for item in [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props),
+                    },
+                ] {
+                    m.apply(&surface, &item);
+                }
+            }
+        }
+        let [tree, row, heading] = [10, 11, 12].map(|id| surface.view(id).unwrap());
+        for (i, view) in [&tree, &row, &heading].into_iter().enumerate() {
+            view.state_mut().frame = crate::geom::rect(0.0, 40.0 * i as f32, 300.0, 32.0);
+        }
+        let focused = || match super::super::focused_item_in(&surface, ROOT_ID) {
+            Some(super::super::FocusedItem::View(v)) => Some(v.id()),
+            _ => None,
+        };
+        let focus_tree = || assert!(crate::keyboard::focus_control(&surface, &tree));
+
+        focus_tree();
+        focus(&surface, &row, FocusedBy::App);
+        assert_eq!(focused(), Some(tree.id()));
+        // Announcing the tree again would record it here (or nothing, without
+        // a client on the machine).
+        super::super::record_reported_focus(&surface, ROOT_ID, row.id());
+        focus_tree();
+        assert_eq!(
+            super::super::REPORTED_FOCUS.with_borrow(|r| r.get(&(surface.key(), ROOT_ID)).copied()),
+            Some(row.id())
+        );
+        assert_eq!(focused(), Some(tree.id()));
+        // The tree hid the mark behind itself; without the keyboard it shows.
+        crate::keyboard::blur(&surface, &tree);
+        assert_eq!(focused(), Some(row.id()));
+
+        // What a client focused, in the tree or outside it, gives way.
+        for (view, by) in [
+            (&row, FocusedBy::Client),
+            (&heading, FocusedBy::Client),
+            (&heading, FocusedBy::App),
+        ] {
+            focus_tree();
+            focus(&surface, view, by);
+            assert_eq!(focused(), Some(view.id()));
+            focus_tree();
+            assert_eq!(focused(), Some(tree.id()));
+            crate::keyboard::blur(&surface, &tree);
+            assert_eq!(focused(), None);
+        }
+
+        // So does an element hidden meanwhile, which must not take the focus
+        // from the tree when it shows again.
+        focus_tree();
+        focus(&surface, &heading, FocusedBy::Client);
+        heading.state_mut().style.hidden = true;
+        focus_tree();
+        heading.state_mut().style.hidden = false;
+        assert_eq!(focused(), Some(tree.id()));
+
+        crate::access::clear_focus(&surface, ROOT_ID);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
@@ -6262,6 +6837,109 @@ mod tests {
 
         crate::access::clear_focus(surface, ROOT_ID);
         crate::app_window::close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
+    }
+
+    /// A client hears of the row the app marks in the tree with the keyboard,
+    /// and of nothing after it: the end of that batch, or a later one, does not
+    /// announce the whole tree over the row.
+    #[test]
+    fn a_row_the_app_marks_is_the_last_focus_a_client_hears_of() {
+        use nsh_core::{Accessibility, AccessibilityRole as Role, MountItem, ViewProps};
+
+        use crate::access::{FocusedBy, focus};
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface().clone();
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for (id, parent, role, focusable) in [
+                (10, ROOT_ID, Role::Tree, Some(true)),
+                (11, 10, Role::TreeItem, Some(false)),
+                (12, 10, Role::TreeItem, Some(false)),
+                (13, ROOT_ID, Role::Header, None),
+            ] {
+                let props = ViewProps {
+                    focusable,
+                    accessibility: Accessibility {
+                        role,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                for item in [
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::ViewProps {
+                        id,
+                        props: Box::new(props),
+                    },
+                ] {
+                    m.apply(&surface, &item);
+                }
+            }
+        }
+        let [tree, row, other, heading] = [10, 11, 12, 13].map(|id| surface.view(id).unwrap());
+        for (i, view) in [&tree, &row, &other, &heading].into_iter().enumerate() {
+            view.state_mut().frame = crate::geom::rect(0.0, 40.0 * i as f32, 300.0, 32.0);
+        }
+        // Ends a batch, then takes the focus event the message loop would raise.
+        let heard = || {
+            for view in super::super::collect_active_descendant_focus_changes(&surface) {
+                super::focus_changed(&surface, &view);
+            }
+            match FOCUS_EVENT.take() {
+                Some(FocusTarget::Element(_, id)) => Some(id),
+                _ => None,
+            }
+        };
+        let name = |id| tree.state_mut().props.accessibility.active_descendant = id;
+
+        super::super::LISTENING.set(true);
+        assert!(crate::keyboard::focus_control(&surface, &tree));
+        assert_eq!(heard(), Some(tree.id()));
+        for marked in [&row, &other, &row] {
+            focus(&surface, marked, FocusedBy::App);
+            assert_eq!(heard(), Some(marked.id()));
+            assert_eq!(heard(), None);
+        }
+
+        // The tree's active descendant is still followed, before and after a
+        // mark.
+        name(Some(other.id()));
+        assert_eq!(heard(), Some(other.id()));
+        focus(&surface, &row, FocusedBy::App);
+        assert_eq!(heard(), Some(row.id()));
+        assert_eq!(heard(), None);
+        name(Some(row.id()));
+        assert_eq!(heard(), Some(row.id()));
+        name(None);
+        assert_eq!(heard(), Some(tree.id()));
+
+        // An element outside the tree, and what a client focuses, are the focus
+        // themselves.
+        for (view, by) in [
+            (&heading, FocusedBy::App),
+            (&heading, FocusedBy::Client),
+            (&row, FocusedBy::Client),
+        ] {
+            focus(&surface, view, by);
+            assert_eq!(heard(), Some(view.id()));
+            assert_eq!(heard(), None);
+            assert!(crate::keyboard::focus_control(&surface, &tree));
+            assert_eq!(heard(), Some(tree.id()));
+        }
+
+        super::super::LISTENING.set(false);
+        crate::access::clear_focus(&surface, ROOT_ID);
         // SAFETY: test app host window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }

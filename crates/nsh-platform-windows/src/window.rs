@@ -324,6 +324,23 @@ pub(crate) fn create(
         // SetWindowPos can synchronously paint through WM_SIZE. Composition
         // must exist before that first frame chooses its swap chain.
         *surface.base.borrow_mut() = Some(crate::compose::Composition::new(hwnd)?);
+        surface.own_composition.set(true);
+    }
+    if let Some(parent) = parent
+        && self::data(parent).is_some()
+    {
+        // A child of an NSH window on this thread (the thread `AppView::new`
+        // requires): its first frame is composition's too, because a swap
+        // chain made for the HWND itself cannot later show in the host
+        // window's composition. A plain Win32 parent's child keeps the
+        // HWND swap chain and opaque background.
+        match crate::compose::Composition::new(hwnd) {
+            Ok(c) => {
+                *surface.base.borrow_mut() = Some(c);
+                surface.own_composition.set(true);
+            }
+            Err(err) => log::warn!("window: no composition for a child window: {err}"),
+        }
     }
     if let Some(window) = self::data(hwnd) {
         if parent.is_some() {
@@ -751,7 +768,7 @@ pub(crate) fn show_as_it_is(hwnd: HWND) {
         let _ = UpdateWindow(hwnd);
     }
     crate::shell::shown(hwnd);
-    if activate && background {
+    if activate && (background || crate::notifications::take_front(std::time::Instant::now())) {
         set_foreground(hwnd);
     }
 }
@@ -967,6 +984,11 @@ fn sync_size(surface: &Rc<Surface>, hwnd: HWND) {
     if is_minimized(hwnd) {
         return;
     }
+    // An embedded surface lays out at its placement size, not its
+    // window's (the window is sized to the placement's bounds).
+    if surface.is_embedded() && hwnd == surface.hwnd() {
+        return;
+    }
     let mut rect = RECT::default();
     // SAFETY: plain call with a local out value.
     let _ = unsafe { GetClientRect(hwnd, &mut rect) };
@@ -1020,7 +1042,9 @@ pub(crate) fn wake_shader(hwnd: isize) {
 /// until the first present, nor past the last frame while a resize's is on
 /// its way.
 pub(crate) fn fill_background(surface: &Surface, hwnd: HWND) {
-    if !surface.transparent() {
+    // Shown in a host surface's composition, this window's redirection
+    // surface is its picture there: filling it would cover the panel.
+    if !surface.transparent() && !surface.is_embedded() {
         fill(hwnd, crate::system::window_background(surface));
     }
 }
@@ -1305,6 +1329,20 @@ fn data(hwnd: HWND) -> Option<Rc<WindowData>> {
         Rc::increment_strong_count(ptr);
         Some(Rc::from_raw(ptr))
     }
+}
+
+/// The surface of an embedded `AppView` behind `hwnd`: a child window
+/// of this thread's own class, showing no window of the app's own, and
+/// made composition-shown ([`Surface::own_composition`]) — a plain
+/// Win32 parent's `AppView` keeps its HWND swap chain and stays a plain
+/// child window. `None` for any other window (a top-level one, a window
+/// of the app's own, another app's) and off the window's creating UI
+/// thread, where [`data`] cannot answer.
+pub(crate) fn embedded_surface(hwnd: HWND) -> Option<Rc<Surface>> {
+    let data = data(hwnd)?;
+    (!data.top_level && data.window.is_none())
+        .then(|| data.surface.upgrade())?
+        .filter(|surface| surface.own_composition.get())
 }
 
 fn lo(l: isize) -> i32 {
@@ -1758,6 +1796,17 @@ fn handle(
         WM_NCCALCSIZE if data.top_level || data.window.is_some() => {
             return crate::chrome::nc_calc_size(hwnd, wparam, lparam);
         }
+        WM_NCHITTEST if surface.is_embedded() => {
+            // Shown in a host surface's composition: where the host
+            // draws over this surface's view, the pointer is the host's.
+            let at = POINT {
+                x: lo(lparam.0),
+                y: hi(lparam.0),
+            };
+            if surface.embedded_covered(at) {
+                return Some(LRESULT(HTTRANSPARENT as isize));
+            }
+        }
         WM_NCHITTEST if data.top_level || data.window.is_some() => {
             return crate::chrome::nc_hit_test(surface, hwnd, lparam);
         }
@@ -2064,7 +2113,9 @@ fn handle(
             } else {
                 String::from_utf16_lossy(&[unit])
             };
-            crate::text_input::char_input(surface, &text);
+            if !crate::system::char_input(surface, &text) {
+                crate::text_input::char_input(surface, &text);
+            }
             return Some(LRESULT(0));
         }
         WM_IME_SETCONTEXT
@@ -2073,6 +2124,9 @@ fn handle(
         | WM_IME_ENDCOMPOSITION
         | WM_IME_NOTIFY
         | WM_IME_REQUEST => {
+            if let Some(handled) = crate::system::ime(surface, hwnd, msg, wparam, lparam) {
+                return handled;
+            }
             return crate::text_input::ime(surface, hwnd, msg, wparam, lparam);
         }
         WM_SETFOCUS => {
@@ -2204,7 +2258,15 @@ fn window_api(
             // SAFETY: `lparam` is the system's proposed WINDOWPOS for this window.
             let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
             crate::chrome::fit_maximized_frame(hwnd, pos);
-            None
+            let id = data.window.filter(|_| shell.attrs().custom_caption())?;
+            // It holds the frame to the window's limits (`WM_GETMINMAXINFO`),
+            // which is the one to prepare.
+            // SAFETY: the default handling of this message.
+            let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            // SAFETY: as above; the call left the WINDOWPOS in place.
+            let pos = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+            crate::app_window::prepare_maximized(surface, id, pos);
+            Some(Some(result))
         }
         WM_SIZING => {
             let attrs = shell.attrs();

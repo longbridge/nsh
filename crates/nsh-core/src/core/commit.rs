@@ -98,6 +98,10 @@ impl<M: TextEngine> Core<M> {
         if !self.outer_asked.is_empty() {
             self.send_outer_scrolls();
         }
+        // Once the rounds made the views of a hot update.
+        if self.hot_focus.is_some() && self.keep_hot_focus() {
+            self.commit_round(&mut commit_anchors);
+        }
         // What mounted in the rounds listens already.
         let quit = self.sync_quit_requests();
         self.lap(Phase::Lists);
@@ -130,6 +134,9 @@ impl<M: TextEngine> Core<M> {
             self.send_zoom_sources();
         }
         self.ready_focused();
+        if std::mem::take(&mut self.disabled_focus) {
+            self.blur_disabled_input();
+        }
         self.split_scoped_frames();
         self.mark_shader_inputs();
         if !self.transition_starts.is_empty() {
@@ -304,6 +311,9 @@ impl<M: TextEngine> Core<M> {
         // Platforms animate the frames, insertions and removals that follow
         // in the batch; ops may already have queued some.
         self.sync_env();
+        if !self.font_sized_pending.is_empty() {
+            self.sync_font_sized_canvases();
+        }
         if let Some(animation) = self.layout_animation.take() {
             self.note_list_motion(animation);
             self.mount.insert(0, MountItem::LayoutAnimation(animation));
@@ -485,8 +495,9 @@ impl<M: TextEngine> Core<M> {
                 .map(|i| self.focus_origins.swap_remove(i).1);
             let from = from.and_then(|from| self.key(from).ok());
             let moved_out = |to: NodeId| {
-                self.key(to)
-                    .is_ok_and(|key| from.is_none_or(|from| !self.is_ancestor(from, key)))
+                self.key(to).is_ok_and(|key| {
+                    from.is_none_or(|from| !self.is_ancestor(from, key)) && !self.refuses_focus(key)
+                })
             };
             let moved = self.commands.iter().any(|(to, c)| {
                 matches!(c, Command::Focus | Command::FocusInPlace) && moved_out(*to)
@@ -605,6 +616,13 @@ impl<M: TextEngine> Core<M> {
                 if id == crate::ROOT_ID {
                     self.remember_app_menu(desktop);
                 }
+            }
+            if let Command::Notification(crate::notifications::NotificationCommand::Show {
+                notification,
+                ..
+            }) = &mut command
+            {
+                self.resolve_notification_icon(notification);
             }
             // Lists resolved theirs in `update_lists`; a scroll view can
             // still scroll to its end.
@@ -808,8 +826,12 @@ impl<M: TextEngine> Core<M> {
                         animated,
                     },
                 );
-                if let Some(scroll) = self.nodes[key as usize].scroll.as_mut() {
+                let node = &mut self.nodes[key as usize];
+                let ends = node.events.contains(EventKind::ScrollEnd);
+                if let Some(scroll) = node.scroll.as_mut() {
                     scroll.target = Some((scroll.issued, (x.0, y.0)));
+                    scroll.landing =
+                        ends.then(|| Box::new(parent_viewport::Landing::new(scroll.issued, to)));
                 }
             }
             self.mount.push(MountItem::Command { id, command });

@@ -1,23 +1,16 @@
-// The Effects pages' data: motion and visual effects, each a demo in
-// `demos/fx-<id>.tsx`. The order is the wall's and that of "Previous" and
-// "Next". An effect whose demo is not in this checkout is left out of the
-// pages (`builtEffects`), so an older version's build shows only what it has.
-import { existsSync, readdirSync, statSync } from 'node:fs';
-import { extname, join } from 'node:path';
-
-export const CATEGORIES = ['Input', 'Menus & search', 'Lists & sheets', 'Data', 'Cards'] as const;
-export type Category = (typeof CATEGORIES)[number];
-/** The wall's filter for `use: 'showpiece'`, beside the categories. */
-export const SHOWPIECES = 'Showpieces';
-
-export const TECHNIQUES = ['Drag', 'Spring', 'Shader', '3D', 'Text', 'Layout'] as const;
-export type Technique = (typeof TECHNIQUES)[number];
+// The Effects pages' data: the catalog of `longbridge/nsh-effects`, checked out
+// next to this repository (`../nsh-effects`) or at `EFFECTS_DIR`. Each effect is
+// a folder with its source, what its page says and its media; `order.json` is
+// the wall's order and that of "Previous" and "Next". The catalog checks its own
+// rules, and `cargo xtask web` builds its sources for the player as `fx-<id>`.
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { effectsRoot } from './demo.js';
+import { BASE, url } from './site';
+import { currentVersion, isLatestVersion } from './versions';
 
 /** How a page shows the running demo: filling the stage, or in a phone's frame. */
 export type StageKind = 'wide' | 'phone';
-
-/** What an effect is for: `showpiece` to be looked at, `product` a pattern an everyday app needs. */
-export type Use = 'showpiece' | 'product';
 
 /** One work an effect goes back to. */
 export interface Source {
@@ -37,1152 +30,220 @@ export const CREDITED = { inspired: 'Inspired by', own: 'Our own idea.' };
 
 export const sourcesOf = (credit: Credit): Source[] => (credit.kind === 'own' ? [] : [credit, ...(credit.also ?? [])]);
 
+/** A photograph an effect shows. */
+export interface Photo {
+  photographer: string;
+  /** Where the photographer published it. */
+  page: string;
+  licence: string;
+  /** The published set it is one of, which is then named in its place. */
+  set?: { name: string; page: string };
+}
+
 export type Platform = 'iOS' | 'Android' | 'macOS' | 'Windows' | 'Linux' | 'Web';
+
+/** The shapes of a stage an effect can have a picture of its opening for. */
+export type Shape = 'wide' | 'tall' | 'square' | 'short' | 'flat';
+
+/** The addresses `opensWith` gives, and the stills by the stage's shape. */
+export interface Opens {
+  stage: StageKind;
+  files: string[];
+  stills: Partial<Record<Shape, string>>;
+  squareTo?: number;
+}
 
 export interface Effect {
   /** The page's address: `/effects/<id>`. */
   id: string;
   name: string;
-  /** The demo's name: `demos/<demo>.tsx`. */
+  /** The name the player runs it under. */
   demo: string;
-  /** Its filter on the wall; a showpiece has `SHOWPIECES` for one instead. */
-  category?: Category;
-  use: Use;
   /** `phone` for an effect in the style of a phone app, `wide` for one of a website or desktop app. */
   stage: StageKind;
-  /** The tile's height on the wall for a width of `TILE_WIDTH`. */
-  height: number;
+  /** Up to how many times as wide as high a stage shows its square opening, when that is more than 1.2. */
+  squareTo?: number;
   /** What it does, in one line. */
   description: string;
   /** Where it is useful, in one line. */
   goodFor: string;
-  techniques: Technique[];
+  /** How it is made: `Drag`, `Shader`, … */
+  techniques: string[];
   /** Shown under the name; the demo's first lines say the same. */
   credit: Credit;
   /** Platforms the effect has been run and looked at on. */
   platforms: Platform[];
+  /** The first version it runs on, when it needs a newer one than its neighbors. */
+  since?: string;
+  /** Its files the site serves (`mediaHref`); a tile without them shows the name alone. */
+  media: { poster?: string; loop?: string; stage?: string } & Partial<Record<Exclude<Shape, 'wide'>, string>>;
+  /** Whose photographs its source shows. */
+  photos: Photo[];
+  /** It draws with shaders, which the web player does with WebGL 2. */
+  shaders: boolean;
 }
 
-/** The width `Effect.height` is given for. */
-export const TILE_WIDTH = 320;
+const json = (...path: string[]) => JSON.parse(readFileSync(join(...path), 'utf8'));
 
-export const EFFECTS: Effect[] = [
-  {
-    id: 'seat-picker',
-    name: 'Seat picker',
-    demo: 'fx-seat-picker',
-    category: 'Input',
-    use: 'product',
-    stage: 'phone',
-    height: 600,
-    description: 'A finger slides over the seats, and the stage above shows what each one sees.',
-    goodFor: 'Good for theatres, concerts, stadiums and anything sold by its view.',
-    techniques: ['Drag', 'Shader'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'photo-book',
-    name: 'Photo book',
-    demo: 'fx-photo-book',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 213,
-    description: 'A page is taken anywhere and bends after the finger, with the picture on its back coming along.',
-    goodFor: 'Good for photo books, magazines, menus and catalogs.',
-    techniques: ['Drag', 'Shader'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'stay-dates',
-    name: 'Dates of a stay',
-    demo: 'fx-stay-dates',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 330,
-    description: 'A stay is a ribbon laid over the calendar, pulled longer or shorter by its ends.',
-    goodFor: 'Good for cabins, hotels, rentals and venues.',
-    techniques: ['Drag', 'Shader'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'train-window',
-    name: 'Train window',
-    demo: 'fx-train-window',
-    use: 'showpiece',
-    stage: 'phone',
-    height: 680,
-    description: 'Slide along the line and the window shows the land there, from fields to the sea to the city at dusk.',
-    goodFor: 'Good for train, bus and ferry trips.',
-    techniques: ['Drag', 'Shader'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'day-plan',
-    name: 'Day on the map',
-    demo: 'fx-day-plan',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 250,
-    description: 'Carry a stop past the others and the whole day is worked out again, times and route, before it is let go.',
-    goodFor: 'Good for trips, deliveries and visits in a day.',
-    techniques: ['Drag', 'Layout'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'bedtime',
-    name: 'Bedtime',
-    demo: 'fx-bedtime',
-    use: 'showpiece',
-    stage: 'phone',
-    height: 560,
-    description: 'The night is laid over a landscape from evening to morning, and pulled longer or shorter by its ends.',
-    goodFor: 'Good for sleep, quiet hours and opening times.',
-    techniques: ['Drag', 'Shader'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'glass-contents',
-    name: 'Glass contents bar',
-    demo: 'fx-glass-contents',
-    category: 'Menus & search',
-    use: 'product',
-    stage: 'phone',
-    height: 560,
-    description: 'A bar of glass over a long read shows the chapter and the time left, and grows into the list of chapters.',
-    goodFor: 'Good for articles, books, documentation and long forms.',
-    techniques: ['Drag', 'Spring', 'Shader'],
-    credit: {
-      kind: 'inspired',
-      title: 'Liquid Glass tab bar with expanding status menu',
-      creator: 'rit3zh',
-      url: 'https://kitesmotion.com/a/liquid-glass-tab-bar-with-expanding-status-menu-930074',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'protective-film',
-    name: 'Protective film',
-    demo: 'fx-protective-film',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 240,
-    description: 'A new card arrives under a clear film that peels off from its corner, bending and catching the light.',
-    goodFor: 'Good for activating a card, unboxing and first-run screens.',
-    techniques: ['Drag', 'Spring', 'Shader'],
-    credit: {
-      kind: 'inspired',
-      title: 'Protective Film Button',
-      creator: 'ozkan',
-      url: 'https://memorabl.es/work/protective-film-button',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'voice-matrix',
-    name: 'Dot matrix voice',
-    demo: 'fx-voice-matrix',
-    category: 'Input',
-    use: 'product',
-    stage: 'wide',
-    height: 276,
-    description: 'One field of dots is the clock, the sound of a voice and the time that is left.',
-    goodFor: 'Good for timers, assistants and devices used without hands.',
-    techniques: ['Shader', 'Text'],
-    credit: {
-      kind: 'inspired',
-      title: 'Dot matrix voice assistant',
-      creator: 'Kelvin',
-      url: 'https://kitesmotion.com/a/dot-matrix-voice-assistant-009808',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'filter-sheet',
-    name: 'Filter sheet',
-    demo: 'fx-filter-sheet',
-    category: 'Menus & search',
-    use: 'product',
-    stage: 'phone',
-    height: 600,
-    description: 'A price is set on a ruler and a time on a dial, with the number of matches on every mark.',
-    goodFor: 'Good for bookings, rentals and shops with prices and times to choose from.',
-    techniques: ['Drag', 'Spring', 'Layout'],
-    credit: {
-      kind: 'inspired',
-      title: 'Filter sheet with a price ruler',
-      creator: 'prosku.a',
-      url: 'https://kitesmotion.com/a/filter-sheet-with-a-price-ruler-287966',
-      also: [
-        {
-          title: 'Time range picker with a clock hand',
-          creator: 'prosku.a',
-          url: 'https://kitesmotion.com/a/time-range-picker-with-a-clock-hand-729053',
-        },
-      ],
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'plant-care',
-    name: 'Plant care',
-    demo: 'fx-plant-care',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 208,
-    description: 'Hold a plant to water it: the dark soil sinks, the leaves rise and the next date moves on.',
-    goodFor: 'Good for care plans, refills and anything that runs low.',
-    techniques: ['Shader'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'weather-scrubber',
-    name: 'Weather scrubber',
-    demo: 'fx-weather-scrubber',
-    category: 'Data',
-    use: 'product',
-    stage: 'wide',
-    height: 240,
-    description: 'Drag along the day, and the sky, the light and the rain follow hour by hour.',
-    goodFor: 'Good for forecasts, tides, energy use and other values of a day.',
-    techniques: ['Drag', 'Shader'],
-    credit: {
-      kind: 'inspired',
-      title: 'Weather Scrubber',
-      creator: 'Praneeth Jonnala',
-      url: 'https://memorabl.es/work/weather-scrubber',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'name-it',
-    name: 'Name on the shop',
-    demo: 'fx-name-it',
-    category: 'Input',
-    use: 'product',
-    stage: 'wide',
-    height: 221,
-    description: 'A name is tried where it will be, in metal over the shop, printed on the bag and stamped on the tag.',
-    goodFor: 'Good for shop names, engravings and printed products.',
-    techniques: ['Text', 'Shader'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'tea-timer',
-    name: 'Tea timer',
-    demo: 'fx-tea-timer',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 340,
-    description: 'A pot of tea is its own timer: the water takes color until the leaves are lifted out.',
-    goodFor: 'Good for timers, brewing and anything that is ready by its look.',
-    techniques: ['Shader'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'scan-page',
-    name: 'Scan a page',
-    demo: 'fx-scan-page',
-    category: 'Input',
-    use: 'product',
-    stage: 'phone',
-    height: 590,
-    description: 'The corners of a crooked page are found and dragged into place, and the photo is pulled straight.',
-    goodFor: 'Good for receipts, documents, whiteboards and old photos.',
-    techniques: ['Drag', 'Shader'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'paint-wall',
-    name: 'Paint the wall',
-    demo: 'fx-paint-wall',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 228,
-    description: 'Two paints share a wall, seen in the light of any hour and by the lamp.',
-    goodFor: 'Good for paint, fabrics, floors and furniture.',
-    techniques: ['Drag', 'Shader'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'split-bill',
-    name: 'Split the bill',
-    demo: 'fx-split-bill',
-    category: 'Input',
-    use: 'product',
-    stage: 'phone',
-    height: 620,
-    description: 'Lines of a receipt are dragged to the people who had them, and the paper tears into one strip each.',
-    goodFor: 'Good for shared bills, trips and household costs.',
-    techniques: ['Drag', 'Spring'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'card-pack',
-    name: 'Card pack',
-    demo: 'fx-card-pack',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 240,
-    description: 'A foil pack is torn open along its top, and the cards inside are dealt one by one.',
-    goodFor: 'Good for collectibles, rewards and reveals.',
-    techniques: ['Drag', 'Spring', 'Shader', '3D'],
-    credit: {
-      kind: 'inspired',
-      title: 'Holo card pack you can tear open',
-      creator: 'YASH',
-      url: 'https://kitesmotion.com/a/holo-card-pack-you-can-tear-open-557870',
-      also: [
-        {
-          title: 'Card Pack',
-          creator: 'ReactHive',
-          url: 'https://21st.dev/@reacthive/components/card-pack',
-        },
-      ],
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'hold-to-delete',
-    name: 'Hold to delete',
-    demo: 'fx-hold-to-delete',
-    category: 'Lists & sheets',
-    use: 'product',
-    stage: 'wide',
-    height: 260,
-    description: 'While a button is held, everything that would be lost is crossed out one by one.',
-    goodFor: 'Good for deleting projects, accounts and shared folders.',
-    techniques: ['Spring', 'Text'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'meeting-zones',
-    name: 'Meeting across zones',
-    demo: 'fx-meeting-zones',
-    category: 'Data',
-    use: 'product',
-    stage: 'wide',
-    height: 270,
-    description: 'One hour is dragged across the days of four cities, and each says what it means there.',
-    goodFor: 'Good for calendars, calls and teams far apart.',
-    techniques: ['Drag', 'Shader'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'ticket-wallet',
-    name: 'Ticket wallet',
-    demo: 'fx-ticket-wallet',
-    category: 'Cards',
-    use: 'product',
-    stage: 'phone',
-    height: 560,
-    description: 'A frosted case lifts and shows the ticket inside when it is time to go in.',
-    goodFor: 'Good for tickets, passes and memberships.',
-    techniques: ['Drag', 'Spring', 'Shader', '3D'],
-    credit: {
-      kind: 'inspired',
-      title: 'Frosted album case with a spinning disc',
-      creator: '渣渣的赛博宇宙 (@leppppp1)',
-      url: 'https://kitesmotion.com/a/frosted-album-case-with-a-spinning-disc-122642',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'photo-shredder',
-    name: 'Paper shredder',
-    demo: 'fx-photo-shredder',
-    category: 'Lists & sheets',
-    use: 'product',
-    stage: 'wide',
-    height: 232,
-    description: 'Papers past their time are pushed into a slot, come out in strips and can still be pulled back.',
-    goodFor: 'Good for deleting files whose loss should be seen and can be undone.',
-    techniques: ['Drag', 'Spring', 'Shader'],
-    credit: {
-      kind: 'inspired',
-      title: 'Photo Shredder',
-      creator: 'Gabriel Obholz',
-      url: 'https://memorabl.es/work/photo-shredder',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'voice-input',
-    name: 'Dictated form',
-    demo: 'fx-voice-input',
-    category: 'Input',
-    use: 'product',
-    stage: 'wide',
-    height: 256,
-    description: 'Spoken words are written into the right field in wet ink, over a line that ripples with the voice.',
-    goodFor: 'Good for work orders, notes and forms filled in with busy hands.',
-    techniques: ['Shader', 'Text'],
-    credit: {
-      kind: 'inspired',
-      title: 'AI voice input with a living glow',
-      creator: 'Jakub Antalik',
-      url: 'https://kitesmotion.com/a/ai-voice-input-with-a-living-glow-502264',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'route-timeline',
-    name: 'Parcel journey',
-    demo: 'fx-route-timeline',
-    category: 'Lists & sheets',
-    use: 'product',
-    stage: 'phone',
-    height: 580,
-    description: 'Each leg of a parcel’s journey opens in place on the line that joins them.',
-    goodFor: 'Good for deliveries, trips and orders in progress.',
-    techniques: ['Layout', 'Spring'],
-    credit: {
-      kind: 'inspired',
-      title: 'Subway route timeline that expands each step',
-      creator: 'prosku.a',
-      url: 'https://kitesmotion.com/a/subway-route-timeline-that-expands-each-step-275001',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'transcript-cut',
-    name: 'Cut by the words',
-    demo: 'fx-transcript-cut',
-    category: 'Input',
-    use: 'product',
-    stage: 'wide',
-    height: 260,
-    description: 'Strike out words of a transcript, and the sound gets shorter by them.',
-    goodFor: 'Good for podcasts, interviews and voice messages.',
-    techniques: ['Drag', 'Text'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'photo-years',
-    name: 'Years of photos',
-    demo: 'fx-photo-years',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 240,
-    description: 'All photos lie on one map, and zooming only brings the eye closer, from four years to a single day.',
-    goodFor: 'Good for photo libraries, archives and large catalogs.',
-    techniques: ['Shader', 'Spring'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'image-press',
-    name: 'Press to fit',
-    demo: 'fx-image-press',
-    category: 'Input',
-    use: 'product',
-    stage: 'wide',
-    height: 280,
-    description: 'A picture too big to send is a thick block, pressed down by hand until it fits the slot.',
-    goodFor: 'Good for attachments and uploads with a size limit.',
-    techniques: ['Drag', 'Shader', '3D'],
-    credit: {
-      kind: 'inspired',
-      title: 'Image Compressor',
-      creator: 'Gabriel Obholz',
-      url: 'https://memorabl.es/work/image-compressor',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'drag-filter',
-    name: 'Drag to filter',
-    demo: 'fx-drag-filter',
-    category: 'Data',
-    use: 'product',
-    stage: 'wide',
-    height: 380,
-    description: 'Drag over part of a chart, and its dots fly out to show when those orders came in.',
-    goodFor: 'Good for reports in which one question leads to the next.',
-    techniques: ['Drag'],
-    credit: {
-      kind: 'inspired',
-      title: 'Drag to filter animation',
-      creator: 'zadriel',
-      url: 'https://www.inspora.design/posts/drag-to-filter-animation',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'swipe-cards',
-    name: 'Swipe through places',
-    demo: 'fx-swipe-cards',
-    category: 'Cards',
-    use: 'product',
-    stage: 'phone',
-    height: 560,
-    description: 'A card thrown aside goes to the back of its deck, and the one on top grows into its page.',
-    goodFor: 'Good for places, homes, recipes and other things chosen by their picture.',
-    techniques: ['Drag', 'Spring'],
-    credit: {
-      kind: 'inspired',
-      title: 'Swipeable card stack of collections',
-      creator: '60fps',
-      url: 'https://kitesmotion.com/a/swipeable-card-stack-of-collections-415995',
-      also: [
-        {
-          title: 'Card stack you swipe through and open',
-          creator: 'Duy Luong',
-          url: 'https://kitesmotion.com/a/card-stack-you-swipe-through-and-open-122306',
-        },
-      ],
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'paper-plane',
-    name: 'Paper plane',
-    demo: 'fx-paper-plane',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 280,
-    description: 'A letter folds itself into a paper plane and flies off when it is sent.',
-    goodFor: 'Good for messages, invitations and feedback that has been sent.',
-    techniques: ['Shader', '3D'],
-    credit: {
-      kind: 'inspired',
-      title: 'Email send that folds into a paper plane',
-      creator: 'Nils',
-      url: 'https://kitesmotion.com/a/email-send-that-folds-into-a-paper-plane-895486',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'notice-stack',
-    name: 'Notices in piles',
-    demo: 'fx-notice-stack',
-    category: 'Lists & sheets',
-    use: 'product',
-    stage: 'phone',
-    height: 680,
-    description: 'Notices lie in piles by sender, open like a hand of cards and are swiped away one by one or all at once.',
-    goodFor: 'Good for notifications, messages and reminders.',
-    techniques: ['Drag', 'Spring'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'seed-box',
-    name: 'Seed box',
-    demo: 'fx-seed-box',
-    use: 'showpiece',
-    stage: 'phone',
-    height: 640,
-    description: 'Flick through the seed packets in a tin, take one out and turn it over for its sowing calendar.',
-    goodFor: 'Good for collections that change with the season: recipes, plants, wines and cards.',
-    techniques: ['Drag', 'Spring', 'Shader', '3D'],
-    credit: {
-      kind: 'inspired',
-      title: 'Record crate you flip through',
-      creator: 'Mehdi · Motionary (@mehdi_made)',
-      url: 'https://kitesmotion.com/a/record-crate-you-flip-through-867777',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'coupon-apply',
-    name: 'Voucher tags',
-    demo: 'fx-coupon-apply',
-    category: 'Cards',
-    use: 'product',
-    stage: 'phone',
-    height: 600,
-    description: 'A voucher leaves its place among the tags, joins the total and takes its share off.',
-    goodFor: 'Good for checkouts with offers to choose from.',
-    techniques: ['Spring', 'Text'],
-    credit: {
-      kind: 'inspired',
-      title: 'Coupon that turns into dust',
-      creator: 'Mehran (@AetherMaker)',
-      url: 'https://kitesmotion.com/a/coupon-that-turns-into-dust-078451',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'drag-sidebar',
-    name: 'Sidebar by the edge',
-    demo: 'fx-drag-sidebar',
-    category: 'Lists & sheets',
-    use: 'product',
-    stage: 'wide',
-    height: 236,
-    description: 'Pull the edge of a list, and each row says as much as there is room for.',
-    goodFor: 'Good for messages, mail and files next to what is open.',
-    techniques: ['Drag', 'Layout'],
-    credit: {
-      kind: 'inspired',
-      title: 'Sidebar that collapses when you drag it',
-      creator: 'Sebastiano Guerriero',
-      url: 'https://kitesmotion.com/a/sidebar-that-collapses-when-you-drag-it-319896',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'suggested-edits',
-    name: 'Suggested edits',
-    demo: 'fx-suggested-edits',
-    category: 'Input',
-    use: 'product',
-    stage: 'wide',
-    height: 250,
-    description: 'Stroke over proposed changes to take them, or the other way to leave them out.',
-    goodFor: 'Good for documents and drafts that others have worked on.',
-    techniques: ['Drag', 'Text'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'peel-stickers',
-    name: 'Sticker page',
-    demo: 'fx-peel-stickers',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 312,
-    description: 'Stickers curl off their sheet, follow the finger and stay where they are put.',
-    goodFor: 'Good for journals, notes and chats.',
-    techniques: ['Drag', 'Spring', 'Shader'],
-    credit: {
-      kind: 'inspired',
-      title: 'Peel-able sticker collection',
-      creator: 'Mehran (@AetherMaker)',
-      url: 'https://kitesmotion.com/a/peel-able-sticker-collection-078235',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'zip-files',
-    name: 'Zip files',
-    demo: 'fx-zip-files',
-    category: 'Input',
-    use: 'product',
-    stage: 'wide',
-    height: 270,
-    description: 'Files stand in a pouch, and the zip that closes over them is the progress.',
-    goodFor: 'Good for sending, exporting and archiving several files.',
-    techniques: ['Drag', 'Shader'],
-    credit: {
-      kind: 'inspired',
-      title: 'zipping files',
-      creator: 'keshav',
-      url: 'https://www.inspora.design/posts/zipping-files',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'code-verify',
-    name: 'Code check',
-    demo: 'fx-code-verify',
-    category: 'Input',
-    use: 'product',
-    stage: 'phone',
-    height: 540,
-    description: 'A typed code is checked where it stands, wiped from the end when it is wrong and opened up when it is right.',
-    goodFor: 'Good for sign-in codes, deliveries and pairing a device.',
-    techniques: ['Text', 'Spring'],
-    credit: {
-      kind: 'inspired',
-      title: 'One-time code input from typo to verified',
-      creator: 'Yanis Lebzar',
-      url: 'https://kitesmotion.com/a/one-time-code-input-from-typo-to-verified-738364',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'sign-agreement',
-    name: 'Sign an agreement',
-    demo: 'fx-sign-agreement',
-    category: 'Input',
-    use: 'product',
-    stage: 'phone',
-    height: 600,
-    description: 'What is written on the pad appears on the signature line of the contract at the same moment.',
-    goodFor: 'Good for contracts, deliveries and consent forms.',
-    techniques: ['Drag', 'Spring'],
-    credit: {
-      kind: 'inspired',
-      title: 'Digital signature',
-      creator: 'keshav',
-      url: 'https://www.inspora.design/posts/digital-signature',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'crop-straighten',
-    name: 'Crop and straighten',
-    demo: 'fx-crop-straighten',
-    category: 'Input',
-    use: 'product',
-    stage: 'phone',
-    height: 580,
-    description: 'A dial levels the horizon, and the photo always fills the frame while it turns.',
-    goodFor: 'Good for photo editors, profile pictures and scanned pages.',
-    techniques: ['Drag', 'Shader'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'luggage',
-    name: 'Pack the case',
-    demo: 'fx-luggage',
-    use: 'showpiece',
-    stage: 'phone',
-    height: 690,
-    description: 'Every thing on the list has its own place in the case, and falls into it with a press or a drag.',
-    goodFor: 'Good for packing lists, kits and orders put together by hand.',
-    techniques: ['Drag', 'Spring'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'folder-drop',
-    name: 'Cabinet of folders',
-    demo: 'fx-folder-drop',
-    category: 'Lists & sheets',
-    use: 'product',
-    stage: 'wide',
-    height: 212,
-    description: 'Hold a paper over a folder and it opens in place, sheet by sheet, down to where the paper belongs.',
-    goodFor: 'Good for files, mail and bookmarks kept in nested folders.',
-    techniques: ['Drag', 'Layout'],
-    credit: {
-      kind: 'inspired',
-      title: 'Cascading folder menus',
-      creator: 'David Oti',
-      url: 'https://www.inspora.design/posts/cascading-folder-menus',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'toolbar-search',
-    name: 'Toolbar that finds',
-    demo: 'fx-toolbar-search',
-    category: 'Menus & search',
-    use: 'product',
-    stage: 'wide',
-    height: 220,
-    description: 'A small toolbar turns into a search field that steps through the matches in the page.',
-    goodFor: 'Good for contracts, manuals and long articles.',
-    techniques: ['Layout', 'Text'],
-    credit: {
-      kind: 'inspired',
-      title: 'AI toolbar that turns into search',
-      creator: 'Sebastiano Guerriero',
-      url: 'https://kitesmotion.com/a/ai-toolbar-that-turns-into-search-593687',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'rolling-numbers',
-    name: 'Rolling numbers',
-    demo: 'fx-rolling-numbers',
-    category: 'Data',
-    use: 'product',
-    stage: 'phone',
-    height: 640,
-    description: 'The total of a shopping bag rolls to its next amount, moving only the digits that change.',
-    goodFor: 'Good for totals, balances and prices that people change themselves.',
-    techniques: ['Spring', 'Text'],
-    credit: {
-      kind: 'inspired',
-      title: 'Number flow: digits that roll between values',
-      creator: 'Max Barvian',
-      url: 'https://kitesmotion.com/a/number-flow-digits-that-roll-between-values-797515',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'reminder-sheet',
-    name: 'Ask who is coming',
-    demo: 'fx-reminder-sheet',
-    category: 'Lists & sheets',
-    use: 'product',
-    stage: 'phone',
-    height: 600,
-    description: 'A button opens into a message to everyone who has not answered, and folds into a line that can still be taken back.',
-    goodFor: 'Good for teams, events and reminders sent to several people.',
-    techniques: ['Layout', 'Spring'],
-    credit: {
-      kind: 'inspired',
-      title: 'Overdue invoices sheet that sends reminders',
-      creator: 'Divan Raj',
-      url: 'https://kitesmotion.com/a/overdue-invoices-sheet-that-sends-reminders-466336',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'file-rows',
-    name: 'Receipts to folders',
-    demo: 'fx-file-rows',
-    category: 'Lists & sheets',
-    use: 'product',
-    stage: 'wide',
-    height: 240,
-    description: 'Picked rows gather under the pointer and are filed by dropping them on a category.',
-    goodFor: 'Good for expenses, mail, files and other things to sort.',
-    techniques: ['Drag', 'Layout'],
-    credit: {
-      kind: 'inspired',
-      title: 'Asset table that files rows into folders',
-      creator: 'Divan Raj',
-      url: 'https://kitesmotion.com/a/asset-table-that-files-rows-into-folders-303798',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'field-trace',
-    name: 'Source of each value',
-    demo: 'fx-field-trace',
-    category: 'Data',
-    use: 'product',
-    stage: 'wide',
-    height: 205,
-    description: 'A pencil line joins each value of a form to the words of the letter it was read from.',
-    goodFor: 'Good for reviewing what was read from mail, scans and invoices.',
-    techniques: ['Text'],
-    credit: {
-      kind: 'inspired',
-      title: 'Source map component',
-      creator: 'Flo',
-      url: 'https://www.inspora.design/posts/source-map-component',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'habit-week',
-    name: 'Habit week',
-    demo: 'fx-habit-week',
-    category: 'Lists & sheets',
-    use: 'product',
-    stage: 'phone',
-    height: 540,
-    description: 'Hold a day and it fills like ink; seven of them join into one band.',
-    goodFor: 'Good for habits, medicine, watering and training.',
-    techniques: ['Spring'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'tab-search',
-    name: 'Tab bar with search',
-    demo: 'fx-tab-search',
-    category: 'Menus & search',
-    use: 'product',
-    stage: 'phone',
-    height: 560,
-    description: 'The tab bar folds into a single button and leaves its place to the search field.',
-    goodFor: 'Good for phone apps with tabs that people search all day.',
-    techniques: ['Layout'],
-    credit: {
-      kind: 'inspired',
-      title: 'Music app tab bar that turns into search',
-      creator: 'xezrunner',
-      url: 'https://kitesmotion.com/a/music-app-tab-bar-that-turns-into-search-442808',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'agent-questions',
-    name: 'Fill in the request',
-    demo: 'fx-agent-questions',
-    category: 'Input',
-    use: 'product',
-    stage: 'wide',
-    height: 240,
-    description: 'An assistant asks for what is missing with the blanks of one sentence, and each answer steps into its place.',
-    goodFor: 'Good for assistants, bookings and support requests.',
-    techniques: ['Text', 'Layout'],
-    credit: {
-      kind: 'inspired',
-      title: 'Agent question cards above the chat box',
-      creator: 'Mikk Martin',
-      url: 'https://kitesmotion.com/a/agent-question-cards-above-the-chat-box-641568',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'label-maker',
-    name: 'Label maker',
-    demo: 'fx-label-maker',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 210,
-    description: 'A word is pressed into tape while it is typed, torn off and stuck where it belongs.',
-    goodFor: 'Good for tags, folders and names of things.',
-    techniques: ['Drag', 'Shader', 'Text'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'room-light',
-    name: 'Room light',
-    demo: 'fx-room-light',
-    use: 'showpiece',
-    stage: 'wide',
-    height: 240,
-    description: 'A lamp that is its own dimmer: pull the bead along the tube and the room lights up.',
-    goodFor: 'Good for lights, volume and other levels in a home app.',
-    techniques: ['Drag', 'Shader'],
-    credit: {
-      kind: 'inspired',
-      title: 'Glass Slider',
-      creator: 'Reijo Palmiste',
-      url: 'https://memorabl.es/work/glass-slider',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'filter-pill',
-    name: 'Filters in the result',
-    demo: 'fx-filter-pill',
-    category: 'Menus & search',
-    use: 'product',
-    stage: 'wide',
-    height: 300,
-    description: 'A chosen filter flies into the bar that counts the results, and every other one says how many it would leave.',
-    goodFor: 'Good for homes, courses, trips and shops with a few common filters.',
-    techniques: ['Layout', 'Text'],
-    credit: {
-      kind: 'inspired',
-      title: 'Filter chips that merge into a results pill',
-      creator: 'Albia',
-      url: 'https://kitesmotion.com/a/filter-chips-that-merge-into-a-results-pill-674397',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'incident-timeline',
-    name: 'Repair timeline',
-    demo: 'fx-incident-timeline',
-    category: 'Data',
-    use: 'product',
-    stage: 'wide',
-    height: 204,
-    description: 'An agent repairs a service step by step, and waits on the line for a yes or a no.',
-    goodFor: 'Good for incidents, deployments and long jobs run by an agent.',
-    techniques: ['Layout', 'Text'],
-    credit: {
-      kind: 'inspired',
-      title: 'Rollback timeline',
-      creator: 'Sasha (@builtbysasha)',
-      url: 'https://www.inspora.design/posts/rollback-timeline',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'recipe-steps',
-    name: 'Recipe step by step',
-    demo: 'fx-recipe-steps',
-    category: 'Lists & sheets',
-    use: 'product',
-    stage: 'phone',
-    height: 590,
-    description: 'One step fills the screen, and its amounts and picture follow the number of guests.',
-    goodFor: 'Good for recipes, manuals and exercises followed with busy hands.',
-    techniques: ['Drag', 'Text'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'card-detail',
-    name: 'Card to page',
-    demo: 'fx-card-detail',
-    category: 'Cards',
-    use: 'product',
-    stage: 'phone',
-    height: 580,
-    description: 'A card grows into its own page where it stands, and a pull down puts it back.',
-    goodFor: 'Good for routes, homes, events and products picked from a list.',
-    techniques: ['Drag', 'Spring', 'Layout'],
-    credit: {
-      kind: 'inspired',
-      title: 'Job card that expands into the vacancy',
-      creator: 'prosku.a',
-      url: 'https://kitesmotion.com/a/job-card-that-expands-into-the-vacancy-800892',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'mini-player',
-    name: 'Mini player',
-    demo: 'fx-mini-player',
-    category: 'Lists & sheets',
-    use: 'product',
-    stage: 'phone',
-    height: 600,
-    description: 'A small player grows into the full one, follows the finger both ways and can be caught on its way.',
-    goodFor: 'Good for music, podcasts and calls in progress.',
-    techniques: ['Drag', 'Spring', 'Shader'],
-    credit: {
-      kind: 'inspired',
-      title: 'Mini-player that expands like Apple Music',
-      creator: 'Nathan Schroeder',
-      url: 'https://kitesmotion.com/a/mini-player-that-expands-like-apple-music-281378',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'film-upload',
-    name: 'Contact sheet',
-    demo: 'fx-film-upload',
-    category: 'Input',
-    use: 'product',
-    stage: 'wide',
-    height: 236,
-    description: 'Photos come up on strips of film while they upload, and the ones to keep are marked right away.',
-    goodFor: 'Good for shared albums, photo pickers and uploads of many files.',
-    techniques: ['Shader', 'Drag'],
-    credit: {
-      kind: 'inspired',
-      title: 'Film Develop Upload',
-      creator: 'Yanis Lebzar',
-      url: 'https://memorabl.es/work/film-develop-upload',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'drag-to-release',
-    name: 'Drag to release',
-    demo: 'fx-drag-to-release',
-    category: 'Input',
-    use: 'product',
-    stage: 'phone',
-    height: 540,
-    description: 'A release goes live by dragging it from staging up into production; letting go early changes nothing.',
-    goodFor: 'Good for payments, releases and other steps that deserve a moment.',
-    techniques: ['Drag', 'Spring', 'Shader'],
-    credit: {
-      kind: 'inspired',
-      title: 'Lift to Pay',
-      creator: 'Charles Postiaux',
-      url: 'https://memorabl.es/work/lift-to-pay',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'done-tasks',
-    name: 'Done tasks sink',
-    demo: 'fx-done-tasks',
-    category: 'Lists & sheets',
-    use: 'product',
-    stage: 'phone',
-    height: 560,
-    description: 'A finished task waits until the hand is still, then sinks below the ones that are left.',
-    goodFor: 'Good for checklists of a shift, a trip or a day.',
-    techniques: ['Layout'],
-    credit: {
-      kind: 'inspired',
-      title: 'To-do list where done tasks sink to the bottom',
-      creator: 'Maksym Kunytsia',
-      url: 'https://kitesmotion.com/a/to-do-list-where-done-tasks-sink-to-the-bottom-200184',
-    },
-    platforms: ['Web'],
-  },
-  {
-    id: 'version-scrub',
-    name: 'Version scrubber',
-    demo: 'fx-version-scrub',
-    category: 'Data',
-    use: 'product',
-    stage: 'wide',
-    height: 240,
-    description: 'Drag along the history of a page, and its words change under the finger.',
-    goodFor: 'Good for documents, notes and content with a history.',
-    techniques: ['Drag', 'Text'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-  {
-    id: 'board-columns',
-    name: 'Orders on the board',
-    demo: 'fx-board-columns',
-    category: 'Lists & sheets',
-    use: 'product',
-    stage: 'wide',
-    height: 217,
-    description: 'A card swings in the hand while the others make room, and a full column says so before the drop.',
-    goodFor: 'Good for orders, tasks and repairs that move through steps.',
-    techniques: ['Drag', 'Spring', 'Layout'],
-    credit: { kind: 'own' },
-    platforms: ['Web'],
-  },
-];
+/** The photographs whose addresses `source` holds, a thumbnail's being its picture's. */
+function photosIn(source: string, photos: Record<string, { of: Photo[] }>): Photo[] {
+  const names = [...source.matchAll(/\/effects\/photos\/([\w-]+)\.webp/g)].map(([, name]) => name.replace(/-small$/, ''));
+  const all = names.flatMap((name) => photos[name]?.of ?? []);
+  return [...new Map(all.map((photo) => [photo.page, photo])).values()];
+}
 
-/** A category or technique in an address: `Menus & search` → `menus-search`. */
-export const slugOf = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+const text = (value: unknown) => typeof value === 'string' && value !== '';
+/** Leads out of the site, and to nothing that runs. */
+const link = (value: unknown) => typeof value === 'string' && /^https:\/\/[^\s/]/.test(value);
+const texts = (value: unknown) => Array.isArray(value) && value.length > 0 && value.every(text);
+/** What the pages read of an `effect.json`: without one of these they could not be built. */
+const NEEDED: Record<string, (value: any) => boolean> = {
+  name: text,
+  description: text,
+  goodFor: text,
+  techniques: texts,
+  platforms: texts,
+  stage: (value) => value === 'wide' || value === 'phone',
+  squareTo: (value) => value === undefined || (typeof value === 'number' && value > 1.2 && value <= 2),
+  since: (value) => value === undefined || (typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value)),
+  credit: (value) => value?.kind === 'own' || (value?.kind === 'inspired' && [value, ...(value.also ?? [])].every((source) => text(source?.title) && text(source.creator) && link(source.url))),
+};
 
-const ROOT = process.cwd();
+/** Folders under `/effects/` that are no effect's: the player and the photographs. */
+const TAKEN = ['play', 'photos'];
 
-/** The effects this checkout has the demo of. */
-export function builtEffects(root = ROOT): Effect[] {
-  return EFFECTS.filter((effect) => existsSync(join(root, 'demos', `${effect.demo}.tsx`)));
+/**
+ * Reads the catalog at `root` in its order. An effect that cannot be read, or whose `effect.json` lacks what its page
+ * needs, is named in the log and left out; without a readable order or list of photographs there are none. The catalog
+ * is a repository of its own: nothing in it stops the site's build.
+ */
+export function loadEffects(root: string): Effect[] {
+  let photos: Record<string, { of: Photo[] }>;
+  let order: string[];
+  try {
+    photos = json(root, 'photos/photos.json');
+    const ids: unknown = json(root, 'order.json');
+    if (!photos || typeof photos !== 'object') throw new Error('photos.json is not an object');
+    if (!Array.isArray(ids)) throw new Error('order.json is not a list');
+    order = [...new Set(ids)].filter((id) => typeof id === 'string' && /^[a-z0-9-]+$/.test(id));
+  } catch (error) {
+    console.warn(`[effects] no Effects pages: the catalog at ${root} cannot be read: ${(error as Error).message}`);
+    return [];
+  }
+  return order.flatMap((id) => {
+    if (TAKEN.includes(id)) {
+      console.warn(`[effects] left out ${id}: the site keeps other files at that address`);
+      return [];
+    }
+    const dir = join(root, 'effects', id);
+    const file = (name: string) => (existsSync(join(dir, name)) ? `effects/${id}/${name}` : undefined);
+    try {
+      const source = readFileSync(join(dir, 'App.tsx'), 'utf8');
+      const media = { poster: file('still.webp'), loop: file('loop.mp4'), stage: file('stage.webp'), tall: file('stage-tall.webp'), square: file('stage-square.webp'), short: file('stage-short.webp'), flat: file('stage-flat.webp') };
+      const about = json(dir, 'effect.json');
+      const wrong = Object.keys(NEEDED).filter((field) => !NEEDED[field](about[field]));
+      if (wrong.length > 0) throw new Error(`effect.json has no valid ${wrong.join(', ')}`);
+      const shown = photosIn(source, photos);
+      if (!shown.every((photo) => link(photo?.page) && (photo.set === undefined || (text(photo.set?.name) && link(photo.set.page))))) throw new Error('photos.json has no valid page for one of its photographs');
+      return [{ ...about, id, demo: `fx-${id}`, media, photos: shown, shaders: /\bShader/.test(source) }];
+    } catch (error) {
+      console.warn(`[effects] left out ${id}: ${(error as Error).message}`);
+      return [];
+    }
+  });
+}
+
+const read = () => {
+  const root = effectsRoot();
+  if (existsSync(join(root, 'order.json'))) return loadEffects(root);
+  return [];
+};
+let catalog: Effect[] | undefined;
+
+/**
+ * Every effect of the catalog; none without a checkout. `astro dev` reads them
+ * anew, so an edit shows on reload.
+ */
+export const allEffects = (): Effect[] => (import.meta.env?.DEV ? read() : (catalog ??= read()));
+
+/** The folder the player of the Effects pages is taken from: main's, whichever version the pages are of (`scripts/versions.js`). */
+const playerDir = () => process.env.EFFECTS_PLAYER_DIR ?? join(process.cwd(), 'public/play');
+export const hasEffectsPlayer = () => existsSync(join(playerDir(), 'index.html'));
+
+/** The effects their player has: one that did not build is not there. */
+export function builtEffects(play = playerDir(), all = allEffects()): Effect[] {
+  if (currentVersion !== 'main' && !isLatestVersion) return [];
+  // `astro dev` builds a demo when it is asked for.
+  const player = !import.meta.env?.DEV && existsSync(join(play, 'index.html'));
+  return all.filter(({ demo }) => !player || existsSync(join(play, 'demos', `${demo}.js`)));
+}
+
+/** An effect's source; null for one the catalog does not have. */
+export function effectSource(id: string): string | null {
+  const file = join(effectsRoot(), 'effects', id, 'App.tsx');
+  return existsSync(file) ? readFileSync(file, 'utf8').trimEnd() : null;
 }
 
 /**
- * The files of an effect's tile below `public/`, made by
- * `scripts/effects-media.py`: a still and a short silent loop that starts on
- * it. Without them the tile shows the name alone. `stage` is a phone effect's
- * whole screen, as its page's phone frame shows it. Every version of the site
- * reads them from the root (`mediaHref`).
+ * The files the site serves below `/effects/`: each effect's media and the
+ * photographs. Every effect's, also one the root's version is too old for:
+ * main's pages read them there.
  */
-export function effectMedia(id: string, root = ROOT): { poster?: string; loop?: string; stage?: string } {
-  const file = (path: string) => (existsSync(join(root, 'public', path)) ? path : undefined);
-  return { poster: file(`effects/${id}.webp`), loop: file(`effects/${id}.mp4`), stage: file(`effects/${id}-stage.webp`) };
+export function mediaFiles(): { id: string; file: string; path: string }[] {
+  const root = effectsRoot();
+  const files = allEffects().flatMap(({ id, media }) => Object.values(media).filter(Boolean).map((path) => ({ id, file: path!.split('/').pop()!, path: join(root, path!) })));
+  const photos = join(root, 'photos');
+  if (files.length === 0 || !existsSync(photos)) return files;
+  return [...files, ...readdirSync(photos).filter((file) => file.endsWith('.webp')).map((file) => ({ id: 'photos', file, path: join(photos, file) }))];
 }
 
 /** A media file's address. The site holds the files once, at its root, whatever the version's base. */
 export const mediaHref = (path: string) => `/${path}`;
 
-/** The files the pages of `effects` need that are not below `public/`: a published site has them all. */
-export function missingMedia(effects: Effect[], root = ROOT): string[] {
-  return effects.flatMap((effect) => {
-    const { poster, loop, stage } = effectMedia(effect.id, root);
-    return [
-      poster ? '' : `${effect.id}.webp`,
-      loop ? '' : `${effect.id}.mp4`,
-      stage || effect.stage !== 'phone' ? '' : `${effect.id}-stage.webp`,
-    ].filter(Boolean);
-  });
+/**
+ * Where the player of the Effects pages is: its lasting address, not the build's
+ * (`scripts/effects.js`), which the page asks for when it is open (`inBuild`).
+ * The site has it once, at its root when that has the pages.
+ */
+export const PLAYER = import.meta.env?.DEV ? `${BASE}play/` : `${import.meta.env?.PUBLIC_SITE_ROOT_EFFECTS ? '/' : BASE}effects/play/`;
+
+/** The address of the player with the demo of `effect` as its page shows it, dark as the effects are. */
+export const stagedPlayer = (effect: Effect) => `${PLAYER}index.html?${effect.stage === 'phone' ? 'idiom=phone&' : ''}theme=dark#${effect.demo}`;
+
+/** The stills that cover the demo of `effect`, by the shape of the stage: its own openings, or the tile's picture for all. */
+export function openings({ stage, media }: Effect): Partial<Record<Shape, string>> {
+  const { poster, tall, square, short, flat } = media;
+  const wide = media.stage ?? poster;
+  const all = media.stage && tall && stage !== 'phone' ? { wide, tall, square, short, flat } : { wide };
+  return Object.fromEntries(Object.entries(all).flatMap(([shape, path]) => (path ? [[shape, mediaHref(path)]] : [])));
 }
 
-/** The most bytes a still and a loop may take; `scripts/effects-media.py` picks its quality to stay within them. */
-export const MEDIA_BUDGET = { '.webp': 40_000, '.mp4': 400_000 };
+/** What the page of `effect` opens with, for the page before it: its stage, and what to load as the reader reaches for its tile. */
+export const opensWith = (effect: Effect): Opens => {
+  return {
+    stage: effect.stage,
+    files: [stagedPlayer(effect).split('#')[0], `${PLAYER}demos/${effect.demo}.js`],
+    stills: openings(effect),
+    squareTo: effect.squareTo,
+  };
+};
 
-/** The files below `public/effects/` that are over their budget, each with its size. */
-export function mediaOverBudget(root = ROOT): string[] {
-  const folder = join(root, 'public/effects');
-  if (!existsSync(folder)) return [];
-  return readdirSync(folder).flatMap((file) => {
-    const most = MEDIA_BUDGET[extname(file) as keyof typeof MEDIA_BUDGET];
-    const { size } = statSync(join(folder, file));
-    return most !== undefined && size > most ? [`${file}: ${size} bytes, at most ${most}`] : [];
-  });
+/** The player's runtime, the same for every effect. */
+export const RUNTIME = [`${PLAYER}nsh.js`, `${PLAYER}nsh.wasm`];
+
+/** The published sets some of the pictures are from, each once. */
+export const pictureSets = (photos: Photo[]) =>
+  [...new Map(photos.flatMap(({ set, photographer, licence }) => (set ? [[set.page, { ...set, by: photographer, licence }] as const] : []))).values()];
+
+/** Photographs by who took them, without the pictures of a set. */
+export function photographers(photos: Photo[]): { name: string; pages: string[] }[] {
+  const by = new Map<string, string[]>();
+  for (const { photographer, page, set } of photos) if (!set) by.set(photographer, [...(by.get(photographer) ?? []), page]);
+  return [...by].map(([name, pages]) => ({ name, pages }));
 }
 
-/** Up to `count` other effects, those of the same category and with the most techniques in common first. */
-export function relatedEffects(effect: Effect, all: Effect[], count = 3): Effect[] {
-  const score = (other: Effect) =>
-    (other.category === effect.category ? 10 : 0) + other.techniques.filter((t) => effect.techniques.includes(t)).length;
-  return all
-    .filter((other) => other.id !== effect.id)
-    .sort((a, b) => score(b) - score(a))
-    .slice(0, count);
+/** Up to `count` other effects: those that follow on the wall, from its start again after the last. */
+export function moreEffects(effect: Effect, all: Effect[], count = 3): Effect[] {
+  const at = all.findIndex((other) => other.id === effect.id);
+  return [...all.slice(at + 1), ...all.slice(0, at)].slice(0, count);
 }

@@ -2666,17 +2666,10 @@ impl ViewObj {
     }
 
     fn pointer(&self, event: &NSEvent) {
-        // Under `nsh test --target macos` the agent's mouse is the only
-        // one: the user's (and the enters and exits AppKit derives from
-        // where it really is) would change what a test hovers with where it
-        // happens to rest, and a locked screen sends none.
         #[cfg(feature = "dev")]
         {
             let surface = self.surface().or_else(|| self.ivars().upgrade_window());
-            if surface.is_some_and(|s| s.testing())
-                && scripted_type().is_none()
-                && !crate::synth::from_agent(event)
-            {
+            if surface.is_some_and(|s| not_the_tests(&s, event)) {
                 return;
             }
         }
@@ -3237,6 +3230,22 @@ pub(crate) fn compact_gone_leaves() {
     }
 }
 
+/// Whether mouse `event` is the user's while a test drives `surface`'s app.
+/// Under `nsh test --target macos` the agent's mouse is the only one: the
+/// user's (and the enters and exits AppKit derives from where it really is)
+/// would change what a test hovers with where it happens to rest, and a
+/// locked screen sends none.
+#[cfg(feature = "dev")]
+pub(crate) fn not_the_tests(surface: &Surface, event: &NSEvent) -> bool {
+    surface.testing() && scripted_type().is_none() && !crate::synth::from_agent(event)
+}
+
+/// No test drives an app without the development support.
+#[cfg(not(feature = "dev"))]
+pub(crate) fn not_the_tests(_: &Surface, _: &NSEvent) -> bool {
+    false
+}
+
 /// The type of the event the test agent hands its window now.
 pub(crate) fn scripted_type() -> Option<NSEventType> {
     SCRIPTED.with_borrow(|e| e.as_ref().map(|e| e.r#type()))
@@ -3270,6 +3279,10 @@ pub(crate) fn is_descendant(view: &NSView, ancestor: &NSView) -> bool {
     while let Some(v) = at {
         if let Some(ours) = NshView::from_ns(&v) {
             return ours.is_within(ancestor);
+        }
+        // An input's pad raised above the overlay (`set_raised`).
+        if let Some(overlay) = crate::popup::overlay_in(&v) {
+            return overlay.is_within(ancestor);
         }
         at = superview(&v);
     }
@@ -5402,7 +5415,7 @@ impl NshView {
 
     /// Whether this view (or its nearest non-leaf ancestor) is attached to a
     /// window.
-    fn in_window(&self) -> bool {
+    pub(crate) fn in_window(&self) -> bool {
         let mut at = self.clone();
         while at.is_leaf_layer() {
             let Some(parent) = at.parent_view() else {
@@ -6112,6 +6125,11 @@ impl NshView {
             let container = self.raised_container(&anchor);
             if superview(&anchor).as_deref() != Some(&*container) {
                 view.removeFromSuperview();
+                continue;
+            }
+            // Its overlay went to another window (`crate::popup`): placing
+            // its input moves the pad there, which keeps the focus in it.
+            if superview(&view).is_some() && view.window() != container.window() {
                 continue;
             }
             let subviews = container.subviews();

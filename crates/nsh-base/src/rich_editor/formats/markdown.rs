@@ -44,6 +44,7 @@ use serde_json::Value;
 
 use super::{DocFormat, DomParser, DomSerializer, FormatError, ParseOptions, block_image};
 use crate::{
+    mdast_parse::{html_end, to_mdast},
     mdast_tree::{Mdast, plain_text},
     rich_editor::{
         model::{Attrs, Fragment, Mark, Node, Schema},
@@ -266,9 +267,9 @@ const PART: usize = 16 * 1024;
 /// define any is parsed again as a whole.
 fn read_mdast(input: &str) -> Result<Vec<Mdast>, FormatError> {
     let parse = |text: &str| {
-        markdown::to_mdast(text, &markdown::ParseOptions::gfm())
+        to_mdast(text, markdown::ParseOptions::gfm())
             .map(Mdast)
-            .map_err(|e| FormatError::Markdown(e.to_string()))
+            .map_err(FormatError::Markdown)
     };
     let ends = part_ends(input, PART);
     if ends.len() > 1 {
@@ -418,38 +419,6 @@ fn item_body(line: &str) -> Option<&str> {
         _ => return None,
     };
     matches!(bytes.get(marker), Some(b' ' | b'\t')).then(|| &line[marker + 1..])
-}
-
-/// The text that ends an HTML block a blank line does not end, starting
-/// `line` (lower case), CommonMark's kinds 1 to 5.
-fn html_end(line: &str) -> Option<&'static str> {
-    for tag in ["script", "pre", "style", "textarea"] {
-        if let Some(after) = line[1..].strip_prefix(tag)
-            && after
-                .chars()
-                .next()
-                .is_none_or(|c| c == '>' || c.is_whitespace())
-        {
-            return Some(match tag {
-                "script" => "</script>",
-                "pre" => "</pre>",
-                "style" => "</style>",
-                _ => "</textarea>",
-            });
-        }
-    }
-    if line.starts_with("<!--") {
-        Some("-->")
-    } else if line.starts_with("<?") {
-        Some("?>")
-    } else if line.starts_with("<![cdata[") {
-        Some("]]>")
-    } else if line[1..].starts_with('!') && line[2..].starts_with(|c: char| c.is_ascii_alphabetic())
-    {
-        Some(">")
-    } else {
-        None
-    }
 }
 
 /// Reads mdast into the schema's nodes.

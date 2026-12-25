@@ -7286,7 +7286,9 @@ pub(crate) fn key(
     }) else {
         return false;
     };
-    let ctrl = event.modifiers.ctrl && !event.modifiers.alt;
+    let m = event.modifiers;
+    let ctrl = m.ctrl && !m.alt && !m.shift && !m.meta;
+    let plain = !m.ctrl && !m.alt && !m.shift && !m.meta;
     match event.vk {
         VK_C | VK_INSERT if ctrl => {
             if let Some(text) = selected_text(&view) {
@@ -7297,7 +7299,7 @@ pub(crate) fn key(
             let len = view.state().text.as_ref().map_or(0, |t| t.text.len_utf16());
             select(surface.key(), &view, Some((0, len)));
         }
-        VK_ESCAPE => select(surface.key(), &view, None),
+        VK_ESCAPE if plain => select(surface.key(), &view, None),
         _ => return false,
     }
     true
@@ -11961,13 +11963,102 @@ mod tests {
                 );
             }
 
-            // 4. In window 7, Ctrl+A expands and Escape clears as expected.
+            // 4. In window 7, modified shortcuts pass through while Ctrl+A and plain Escape work.
             select(surface.key(), &text_a, Some((0, 5)));
             {
                 let _win7 = crate::app_window::enter(surface, 7);
+                let with_mods = |vk: u16, modifiers: crate::input::Modifiers| crate::input::KeyEvent {
+                    vk,
+                    down: true,
+                    repeat: false,
+                    modifiers,
+                    scan: 0,
+                    extended: false,
+                    sys: false,
+                    translated: false,
+                    time: None,
+                };
+                let ctrl_shift = crate::input::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                };
+                let ctrl_alt = crate::input::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..Default::default()
+                };
+                let ctrl_meta = crate::input::Modifiers {
+                    ctrl: true,
+                    meta: true,
+                    ..Default::default()
+                };
+                let shift_only = crate::input::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                };
+                assert!(!key(surface, &with_mods(0x41, ctrl_shift))); // Ctrl+Shift+A
+                assert!(!key(surface, &with_mods(0x43, ctrl_shift))); // Ctrl+Shift+C
+                assert!(!key(surface, &with_mods(0x2D, ctrl_shift))); // Ctrl+Shift+Insert
+                assert!(!key(surface, &with_mods(0x41, ctrl_meta))); // Ctrl+Win+A
+                assert!(!key(surface, &with_mods(0x43, ctrl_meta))); // Ctrl+Win+C
+                assert!(!key(surface, &with_mods(0x43, ctrl_alt))); // Ctrl+Alt+C
+                assert!(!key(surface, &with_mods(0x1B, shift_only))); // Shift+Escape
+                assert!(!key(surface, &key_down(0x1B, true))); // Ctrl+Escape
+                assert_eq!(range(), Some((0, 5)));
+
                 assert!(key(surface, &key_down(0x41, true)));
                 assert_eq!(range(), Some((0, full_len)));
                 assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(range(), None);
+
+                // 5. Through full input::key dispatch: with a focused field (empty selection)
+                // and surrounding selected text, modified shortcuts pass through intact;
+                // after blurring the field, modified Escape/Copy/Select All also pass through
+                // while exact Ctrl+A and plain Escape still act.
+                let field = NshView::new(73, ViewKind::Input);
+                crate::text_input::create(surface, &field);
+                field.insert_before(&win7, None);
+                crate::text_input::focus(&field);
+                crate::text_input::value(&field, "draft", 0);
+                select(surface.key(), &text_a, Some((0, 5)));
+                assert!(crate::text_input::copies_around(surface, 7));
+                let ctrl_only = crate::input::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                };
+                for (vk, mods) in [
+                    (0x41, ctrl_shift),
+                    (0x41, ctrl_meta),
+                    (0x43, ctrl_shift),
+                    (0x43, ctrl_meta),
+                    (0x43, ctrl_alt),
+                    (0x2D, ctrl_shift),
+                    (0x2D, ctrl_meta),
+                    (0x1B, ctrl_only),
+                ] {
+                    assert!(!crate::input::key(surface, with_mods(vk, mods)));
+                    assert_eq!(range(), Some((0, 5)));
+                }
+                crate::text_input::blur(&field);
+                assert!(!crate::text_input::copies_around(surface, 7));
+                for (vk, mods) in [
+                    (0x41, ctrl_shift),
+                    (0x41, ctrl_meta),
+                    (0x43, ctrl_shift),
+                    (0x43, ctrl_meta),
+                    (0x43, ctrl_alt),
+                    (0x2D, ctrl_shift),
+                    (0x2D, ctrl_meta),
+                    (0x1B, shift_only),
+                    (0x1B, ctrl_only),
+                ] {
+                    assert!(!crate::input::key(surface, with_mods(vk, mods)));
+                    assert_eq!(range(), Some((0, 5)));
+                }
+                assert!(crate::input::key(surface, key_down(0x41, true)));
+                assert_eq!(range(), Some((0, full_len)));
+                assert!(crate::input::key(surface, key_down(0x1B, false)));
                 assert_eq!(range(), None);
             }
 

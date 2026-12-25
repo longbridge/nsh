@@ -640,7 +640,8 @@ final class Audio {
             if (mp == null || !prepared || closed) return;
             try {
                 if (atEnd) {
-                    mp.seekTo(0);
+                    // Without a duration it cannot seek, and starts over by itself.
+                    if (duration() >= 0) mp.seekTo(0);
                     atEnd = false;
                 }
                 wantsPlay = false;
@@ -703,7 +704,9 @@ final class Audio {
                 return;
             }
             int duration = duration();
-            int to = Math.max(0, duration >= 0 ? Math.min(ms, duration) : ms);
+            // A live stream has no duration: a seek is an error there, which ends it.
+            if (duration < 0) return;
+            int to = Math.max(0, Math.min(ms, duration));
             try {
                 mp.seekTo(to, MediaPlayer.SEEK_CLOSEST);
                 // A player that ended and is sought is not at its end.

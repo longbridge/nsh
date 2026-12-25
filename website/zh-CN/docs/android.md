@@ -31,7 +31,8 @@ nsh run App.tsx --target android       # TSX 应用
 `nsh run` 给出警告）。NSH 使用 `--device <serial>` 或 `ANDROID_SERIAL` 指定的那台，否则使用第一台；
 连着多台时会提示用的是哪一台。对 Rust 应用，`nsh` 用你的 crate 构建应用的 `libnsh.so`，
 安装 APK 并启动它；修改 crate 的 Rust 代码会重新构建并安装。对 TSX 应用，`nsh` 会安装一个开发宿主 APK（只在运行时变化时重新构建），并通过
-`adb reverse` 转发开发服务器的端口，因此通过 USB 即可工作，无需共享网络；你保存时应用会更新，日志显示在终端中。宿主以应用的包名
+`adb reverse` 转发开发服务器的端口，因此通过 USB 即可工作，无需共享网络。像 `apksim`（`droidsim`，通过 `adbd` 连接）这样的宿主进程运行时直接共用 `127.0.0.1`，不需要转发。
+你保存时应用会更新，日志显示在终端中。宿主以应用的包名
 （`nsh.json` 的 `id`）安装，启动器里显示应用的 `name` 和 Android `icon`；名称或图标变了会重新构建宿主
 （[开发宿主](./dev-server-and-debugging.md#nsh-run)）。
 
@@ -217,7 +218,8 @@ ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
 | 方法 | 说明 |
 |---|---|
 | `NshView(Context context)`、`NshView(Context context, boolean trace)` | 创建一个空视图。`trace` 会记录每次提交的耗时。 |
-| `setErrorListener(ErrorListener listener)` | 在 UI 线程上接收应用的致命错误（加载失败、未捕获的 JS 异常、VM 因触及限制而停止）。错误总会写入日志。 |
+| `setErrorListener(ErrorListener listener)` | 在 UI 线程上以文本接收应用的错误（加载失败、未捕获的 JS 异常、VM 因触及限制而停止）。错误总会写入日志。 |
+| `setAppErrorListener(AppErrorListener listener)` | 以 `NshAppError` 接收同样的错误，各部分分开给出：`kind`（`LOAD`、`UNCAUGHT`、`STOPPED`、`HOT_UPDATE`、`ASSET`）、`message`、`stack`（没有调用栈时为 `null`）和 `isFatal()`；应用没有启动或已被停止时 `isFatal()` 为 true。抛出未捕获异常的应用会继续运行。可以在监听器里加载另一个构建：`nsh.setAppErrorListener(error -> { if (error.isFatal()) showFallback(); })`。同时设置了 `setErrorListener` 时，两个都会被调用。 |
 | `setLimits(int memoryMb, int stackKb, int loadMs, int callMs, int maxNodes)` | 接下来加载的应用的 VM 限制；传 0 表示使用默认值。 |
 | `setGrantedCapabilities(String json)` | 接下来加载的应用最多能做什么，JSON 格式与 `nsh.json` 的 `capabilities` 相同；`null` 表示授予每个应用所声明的能力。授权无效时返回 `false`（并被忽略）。 |
 | `setLocale(Locale locale)` | 代替用户设置的语言和地区：`Intl`、`locale()` 和组件立即跟随，此后加载的应用也从它开始。`null` 跟随系统。 |
@@ -468,7 +470,7 @@ set_foreign_handler(Chats);
 所以 NSH 把带 extras、又没有别的含义的 intent 当作这样的点击：链接（`ACTION_VIEW`，交给 `onLink`）、分享和系统的其他 action
 都不算，从最近任务重新打开任务也不算。每个 intent 只交一次，用它重建的 activity 不会再报一次。处理者在 UI 线程运行，在其他线程调用
 `set_foreign_handler` 会 panic。处理者只有一个，所以由应用 crate 持有，再转给它使用的模块；之后的调用会替换它。嵌入 `NshView` 的应用
-在 `onCreate` 和 `onNewIntent` 里把 activity 的 intent 传给 `NshView.handleNotificationIntent`，这些点击也由它交出。
+在 `onCreate`（仅当 `savedInstanceState` 为 `null`）和 `onNewIntent` 里把 activity 的 intent 传给 `NshView.handleNotificationIntent`，这些点击也由它交出。
 
 ## 限制
 

@@ -799,7 +799,7 @@ fn children_picture<'a>(
             })
             .unwrap_or_default();
         over.iter().for_each(|l| l.setHidden(true));
-        layer.renderInContext(context);
+        nsh_platform_apple::layer_picture::render(&layer, context);
         over.iter().for_each(|l| l.setHidden(false));
         if let Some(c) = &container {
             // SAFETY: the container's own mask, cleared above, set back.
@@ -876,7 +876,7 @@ fn backdrop_picture<'a>(
         // After the drawing above, which places views' layers again.
         over.retain(|l| !l.isHidden());
         over.iter().for_each(|l| l.setHidden(true));
-        root.renderInContext(context);
+        nsh_platform_apple::layer_picture::render(root, context);
         over.iter().for_each(|l| l.setHidden(false));
     });
     over.clear();
@@ -1534,7 +1534,7 @@ fn shared_picture<'a>(
         // After the drawing above, which places views' layers again.
         hide.retain(|l| !l.isHidden());
         hide.iter().for_each(|l| l.setHidden(true));
-        root.renderInContext(context);
+        nsh_platform_apple::layer_picture::render(root, context);
         hide.iter().for_each(|l| l.setHidden(false));
     });
     hide.clear();
@@ -2354,7 +2354,7 @@ impl NavOverlay {
             let hidden = (upper.isHidden(), self.layer.isHidden());
             upper.setHidden(true);
             self.layer.setHidden(true);
-            host.renderInContext(context);
+            nsh_platform_apple::layer_picture::render(&host, context);
             upper.setHidden(hidden.0);
             self.layer.setHidden(hidden.1);
             if with_upper {
@@ -2369,7 +2369,7 @@ impl NavOverlay {
                         let rect = CGRect::new(CGPoint::new(0.0, 0.0), size);
                         CGContext::draw_image(Some(context), rect, Some(image));
                     }
-                    None => upper.renderInContext(context),
+                    None => nsh_platform_apple::layer_picture::render(&upper, context),
                 }
                 CGContext::restore_g_state(Some(context));
             }
@@ -2828,10 +2828,13 @@ mod tests {
             card.setShadowRadius(2.0);
             assert!(layer_behind(&card, &bar, 0.0), "a shadow without a path");
             card.setShadowPath(Some(&rect_path((0.0, 0.0, 100.0, 15.0))));
+            // Pictures hold no shadow of a layer that draws nothing itself.
+            assert!(!layer_behind(&card, &bar, 0.0), "nothing casts it");
+            let red = objc2_core_graphics::CGColor::new_srgb(1.0, 0.0, 0.0, 1.0);
+            card.setBackgroundColor(Some(&red));
+            assert!(layer_behind(&card, &bar, 0.0), "its shadow");
             card.setShadowRadius(0.5);
             assert!(!layer_behind(&card, &bar, 0.0), "a short shadow");
-            card.setShadowRadius(2.0);
-            assert!(layer_behind(&card, &bar, 0.0), "its shadow");
             let anchor = sublayer(Some(&page), (0.0, 0.0, 10.0, 10.0));
             let _overflowing = sublayer(Some(&anchor), (0.0, 75.0, 10.0, 10.0));
             assert!(layer_behind(&anchor, &bar, 0.0), "its child");
@@ -3272,6 +3275,30 @@ mod tests {
             .0
             .to_vec();
         assert_eq!(pixels[..4], [255, 0, 0, 255], "the frame is in the picture");
+    }
+
+    #[test]
+    fn a_layer_that_cuts_its_group_does_not_erase_the_backdrop() {
+        let taken = |root: &CALayer, bar: &CALayer| {
+            let size = nsh_core::Size::new(nsh_core::Points(100.0), nsh_core::Points(40.0));
+            let mut slot = None;
+            let canvas = Canvas::of(&mut slot, picture_size(size, 0.0, 2.0).unwrap()).unwrap();
+            let (pixels, ..) = backdrop_picture(canvas, root, bar, 0.0, &mut Vec::new()).unwrap();
+            pixels.to_vec()
+        };
+        let (root, bar, _) = page(0.0);
+        let plain = taken(&root, &bar);
+        assert!(plain.iter().any(|&b| b != 0), "something drawn");
+        // In every row, as the shape AppKit cuts the tint of Liquid Glass to.
+        let (root, bar, rows) = page(0.0);
+        for row in &rows {
+            let cut = CALayer::new();
+            cut.setFrame(row.bounds());
+            // SAFETY: Core Animation takes filter names (strings) here.
+            unsafe { cut.setCompositingFilter(Some(objc2_foundation::ns_string!("destIn"))) };
+            row.addSublayer(&cut);
+        }
+        assert!(taken(&root, &bar) == plain, "the same picture");
     }
 
     #[test]

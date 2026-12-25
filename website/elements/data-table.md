@@ -355,9 +355,10 @@ passing the same key sequence again does not reset the table.
 ## Filling the width
 
 Columns whose content the app does not know in advance (a query's results, a file's fields) take their width from it
-and from the table. A column with `autoFit` fits its widest text and title, as `fitColumn` does, once the table first
-holds rows with text in it; until then it has its `width`. It fits once per `key`: later data leaves the width as it is, so live
-rows do not move the columns, and a column of a new key fits when its rows come.
+and from the table. Like `fitColumn`, `autoFit` measures the rows in view and up to 500 rows on either side.
+If those rows have no text for the column, it keeps its `width`. When you scroll text into view or new data adds
+text to that range, the column fits its title and the widest text in the full range. It fits once per `key`:
+further scrolling and live updates leave that width alone. A column with a new key fits when its rows come.
 
 While the columns are narrower than the table, the width they leave free goes to the columns with a `grow`, in
 proportion to it, as CSS's `flex-grow`: on top of their width (or the width they fitted), each up to its `maxWidth`.

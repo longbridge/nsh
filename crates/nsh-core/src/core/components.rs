@@ -1241,14 +1241,16 @@ struct Notifications {
     next: u32,
     /// Permission requests waiting for the platform's answer.
     permissions: FxHashMap<u32, AnswerSlot<crate::notifications::NotificationPermission>>,
-    /// Notifications waiting for the platform's answer.
-    shows: FxHashMap<u32, AnswerSlot<bool>>,
+    /// Notifications waiting for the platform's answer, with the bytes of an
+    /// icon that is in memory: Android and the browser load it by its URI
+    /// ([`crate::image::InlineImages`]), which finds them while one is held.
+    shows: FxHashMap<u32, (AnswerSlot<bool>, Option<crate::ImageData>)>,
     /// The platform was told to report presses.
     listening: bool,
     /// Presses no listener took yet.
-    presses: std::collections::VecDeque<String>,
+    presses: std::collections::VecDeque<crate::notifications::NotificationPress>,
     /// The listener waiting for a press.
-    next_press: Option<AnswerSlot<String>>,
+    next_press: Option<AnswerSlot<crate::notifications::NotificationPress>>,
 }
 
 /// One registered [`crate::media_session::MediaSessionAction`] handler and its generation id.
@@ -8570,6 +8572,13 @@ impl<M: TextEngine> Core<M> {
         // handlers were registered on: only this dispatch can make one.
         let _target = matches!(kind, EventKind::DownloadPending | EventKind::Download)
             .then(|| crate::element::download_target(id, Rc::downgrade(&self.components.executor)));
+        // Only the core knows how far it moved a scroll on its way.
+        let _landed = match payload {
+            EventPayload::Scroll(offset) if kind == EventKind::ScrollEnd => Some(
+                crate::element::with_scroll_landed(self.scroll_landed(id, *offset)),
+            ),
+            _ => None,
+        };
         // A list that follows its end tracks the scroll lifecycle for
         // itself (`SCROLL_OWNERSHIP_EVENTS` are mounted for it): JS still
         // hears the event when it subscribed to it, but it is never the
@@ -8849,15 +8858,15 @@ impl<M: TextEngine> Core<M> {
     /// Applies what the app asks about notifications: granted and where
     /// the platform shows them, the platform answers with
     /// [`EventKind::Notification`]; otherwise the answer is given here.
-    fn notification_action(&mut self, action: crate::element::NotificationAction) {
+    fn notification_action(&mut self, action: crate::element::NotificationRequest) {
         use crate::{
-            element::NotificationAction,
+            element::NotificationRequest,
             notifications::{NotificationCommand, NotificationPermission},
         };
         let allowed = self.access.allows_notifications();
         let available = allowed && self.components.environment.notifications;
         let command = match action {
-            NotificationAction::Permission { ask, answer } => {
+            NotificationRequest::Permission { ask, answer } => {
                 if !available {
                     answer
                         .borrow_mut()
@@ -8870,7 +8879,7 @@ impl<M: TextEngine> Core<M> {
                 state.permissions.insert(id, answer);
                 NotificationCommand::Permission { id, ask }
             }
-            NotificationAction::Show {
+            NotificationRequest::Show {
                 notification,
                 answer,
             } => {
@@ -8881,28 +8890,29 @@ impl<M: TextEngine> Core<M> {
                 let state = &mut self.components.notifications;
                 let id = state.next;
                 state.next = id.wrapping_add(1);
-                state.shows.insert(id, answer);
+                let icon = notification.icon.as_ref().and_then(|i| i.data.clone());
+                state.shows.insert(id, (answer, icon));
                 NotificationCommand::Show { id, notification }
             }
-            NotificationAction::Close(id) => {
+            NotificationRequest::Close(id) => {
                 if !available {
                     return;
                 }
                 NotificationCommand::Close(id)
             }
-            NotificationAction::CloseAll => {
+            NotificationRequest::CloseAll => {
                 if !available {
                     return;
                 }
                 NotificationCommand::CloseAll
             }
-            NotificationAction::SetBadge(count) => {
+            NotificationRequest::SetBadge(count) => {
                 if !allowed {
                     return;
                 }
                 NotificationCommand::SetBadge(count)
             }
-            NotificationAction::NextPress(answer) => {
+            NotificationRequest::NextPress(answer) => {
                 let state = &mut self.components.notifications;
                 if let Some(pressed) = state.presses.pop_front() {
                     answer.borrow_mut().deliver(pressed);
@@ -9152,7 +9162,9 @@ impl<M: TextEngine> Core<M> {
 
     /// Answers what waits for the platform's [`EventKind::Notification`].
     fn notification_event(&mut self, payload: &EventPayload) {
-        use crate::notifications::{NotificationEvent as Field, NotificationPermission};
+        use crate::notifications::{
+            NotificationEvent as Field, NotificationPermission, NotificationPress,
+        };
         let EventPayload::Map(entries) = payload else {
             return;
         };
@@ -9171,14 +9183,21 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
                 (Field::SHOWN, crate::PayloadValue::Bool(shown)) => {
-                    if let Some(answer) = id.and_then(|id| state.shows.remove(&id)) {
+                    if let Some((answer, _)) = id.and_then(|id| state.shows.remove(&id)) {
                         answer.borrow_mut().deliver(*shown);
                     }
                 }
                 (Field::PRESSED, crate::PayloadValue::Str(pressed)) => {
+                    let action = entries.iter().find_map(|(k, v)| match v {
+                        crate::PayloadValue::Str(action) if *k == Field::ACTION => {
+                            Some(action.clone())
+                        }
+                        _ => None,
+                    });
+                    let press = NotificationPress::new(pressed.clone(), action);
                     match state.next_press.take() {
-                        Some(answer) => answer.borrow_mut().deliver(pressed.clone()),
-                        None => state.presses.push_back(pressed.clone()),
+                        Some(answer) => answer.borrow_mut().deliver(press),
+                        None => state.presses.push_back(press),
                     }
                 }
                 _ => {}
@@ -9203,7 +9222,11 @@ impl<M: TextEngine> Core<M> {
                 answer.borrow_mut().deliver(available);
                 return;
             }
-            AudioAction::Open { mut command, sink } => {
+            AudioAction::Open {
+                mut command,
+                sink,
+                blob,
+            } => {
                 debug_assert!(matches!(
                     command,
                     AudioCommand::Load { .. }
@@ -9257,6 +9280,13 @@ impl<M: TextEngine> Core<M> {
                     return;
                 }
                 self.components.audio.insert(command.id(), sink.clone());
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.open_from_file(&command, blob, &sink) {
+                    return;
+                }
+                // The browser fetches its own URLs.
+                #[cfg(target_arch = "wasm32")]
+                drop(blob);
                 (command, sink)
             }
             AudioAction::Command(command) => {
@@ -9273,11 +9303,30 @@ impl<M: TextEngine> Core<M> {
                 if command.ends() {
                     sink.close();
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.hold_audio(&command) {
+                    return;
+                }
                 (command, sink)
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let ended = command.ends().then(|| command.id());
+        self.send_audio(command, &sink);
+        // After the close left: its file goes.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = ended {
+            self.release_audio(id);
+        }
+    }
+
+    pub(super) fn send_audio(
+        &mut self,
+        command: crate::audio::AudioCommand,
+        sink: &crate::audio::AudioSink,
+    ) {
         match self.audio.clone() {
-            Some(backend) => backend.command(command, &sink),
+            Some(backend) => backend.command(command, sink),
             None => {
                 let _ = self.apply_op(Op::Command {
                     id: crate::ROOT_ID,
@@ -9370,6 +9419,10 @@ impl<M: TextEngine> Core<M> {
             Action::Locale(locale) => self.components.locale_request = Some(locale),
             Action::FontScale(scale) => self.components.font_scale_request = Some(scale),
             Action::MainThread(task) => self.components.main_thread.push(task),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::VideoWritten(written) => self.video_written(written),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::AudioWritten(written) => self.audio_written(written),
             Action::BuiltInScrollbars(source, theme) => {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))
             }

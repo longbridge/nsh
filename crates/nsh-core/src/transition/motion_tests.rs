@@ -36,7 +36,7 @@ enum Fault {
 }
 
 /// The samples of one motion, a display frame apart.
-struct Film(Vec<Sample>);
+pub(crate) struct Film(Vec<Sample>);
 
 /// Display frames are this many steps of [`STEP`] apart (120 Hz).
 const FRAME: usize = 8;
@@ -47,7 +47,7 @@ const STEP: f64 = 8.333_333 / FRAME as f64;
 impl Film {
     /// Steps `subject` until it finishes, aiming it at each target when its
     /// time (a frame) comes.
-    fn shoot(subject: &mut impl Subject, targets: &[(usize, f32)]) -> Film {
+    pub(crate) fn shoot(subject: &mut impl Subject, targets: &[(usize, f32)]) -> Film {
         let mut samples = Vec::new();
         let mut targets = targets.iter().copied().peekable();
         let (mut target, mut before) = (f32::NAN, subject.value());
@@ -63,7 +63,9 @@ impl Film {
                     .map(|(_, to)| {
                         target = to;
                         subject.aim(to);
-                        assert_eq!(subject.value(), value, "aiming it moved it");
+                        // Within the rounding of where another view is.
+                        let off = (subject.value() - value).abs();
+                        assert!(off < 1e-3, "aiming it moved it by {off}");
                     })
                     .is_some();
             let last = finished && !aimed && targets.peek().is_none();
@@ -135,7 +137,7 @@ impl Film {
     }
 
     #[track_caller]
-    fn check(&self, what: &str, turned_at: usize) {
+    pub(crate) fn check(&self, what: &str, turned_at: usize) {
         let faults = self.faults();
         assert!(
             faults.is_empty(),
@@ -146,7 +148,7 @@ impl Film {
 }
 
 /// Something one number of which animates.
-trait Subject {
+pub(crate) trait Subject {
     fn aim(&mut self, to: f32);
     /// One frame: true when nothing is left to animate.
     fn step(&mut self, now: f64) -> bool;
@@ -287,7 +289,7 @@ impl Subject for Guest {
 /// Critically damped.
 const SPRING: &str = "spring(400, 40, 1)";
 
-fn springs() -> [(&'static str, LayoutTransition); 4] {
+pub(crate) fn springs() -> [(&'static str, LayoutTransition); 4] {
     [
         (
             "critically damped",
