@@ -16192,13 +16192,15 @@ class Player {
       return;
     }
     drag.formula = null;
-    drag.anchor = undefined;
+    drag.anchor = null;
     drag.synthetic = false;
   }
 
-  /** Returns the cached starting caret for `drag`, latching `sel`'s anchor
-   * on first use when the press landed directly on a native text run. */
-  _dragAnchor(drag, sel) {
+  /** Returns the cached starting caret for `drag` when the drag started on a
+   * formula attachment or a text element's blank background. Returns `null`
+   * for native text starts so the browser's own selection anchor is used
+   * (preserving double-click drag-left and scrolling). */
+  _dragAnchor(drag) {
     if (!drag.started) this._initTextDragStart(drag, false);
     if (drag.formula) {
       const { el, child, relX } = drag.formula;
@@ -16208,10 +16210,6 @@ class Player {
       }
       const box = child.getBoundingClientRect();
       return this._copyOnlyCaretForChild(el, child, box, box.left + relX, drag.to[0], drag.to[1]);
-    }
-    if (drag.anchor === undefined) {
-      if (!sel?.rangeCount || !sel.anchorNode || !this.root.contains(sel.anchorNode)) return null;
-      drag.anchor = [sel.anchorNode, sel.anchorOffset];
     }
     if (!drag.anchor) return null;
     const [node, offset] = drag.anchor;
@@ -16237,14 +16235,16 @@ class Player {
           from: [e.clientX, e.clientY],
           to: [e.clientX, e.clientY],
           started: false,
+          moved: false,
           synthetic: false,
           lastFocus: null,
         };
         this._initTextDragStart(this.textDrag, e.shiftKey);
         if (typeof window !== "undefined" && window.addEventListener) {
           this._textDragScroll = () => {
-            if (!this.textDrag) return;
-            if (this.mendTextSelection(true)) this.areaSelectionChanged();
+            const d = this.textDrag;
+            if (!d || !d.moved) return;
+            if (this.mendTextSelection(d.synthetic)) this.areaSelectionChanged();
           };
           window.addEventListener("scroll", this._textDragScroll, { capture: true, passive: true });
         }
@@ -16257,14 +16257,17 @@ class Player {
       return;
     }
     this.textDrag.to = [e.clientX, e.clientY];
+    if (e.clientX !== this.textDrag.from[0] || e.clientY !== this.textDrag.from[1]) {
+      this.textDrag.moved = true;
+    }
     if (e.type === "pointermove") {
-      if (this.textDrag.synthetic || !getSelection()?.rangeCount) {
+      if (this.textDrag.moved && (this.textDrag.synthetic || !getSelection()?.rangeCount)) {
         if (this.mendTextSelection()) this.areaSelectionChanged();
       }
       return;
     }
     if (e.type === "pointerup") {
-      if (this.mendTextSelection()) this.areaSelectionChanged();
+      if (this.textDrag.moved && this.mendTextSelection()) this.areaSelectionChanged();
       this.clearTextDrag();
     }
   }
@@ -16359,11 +16362,11 @@ class Player {
   mendTextSelection(forceFocus = false) {
     const drag = this.textDrag;
     const sel = getSelection();
-    if (!drag || !sel) return false;
+    if (!drag || !sel || drag.moved === false) return false;
     if (!sel.rangeCount && drag.from[0] === drag.to[0] && drag.from[1] === drag.to[1]) {
       return false;
     }
-    const anchor = this._dragAnchor(drag, sel)
+    const anchor = this._dragAnchor(drag)
       ?? (sel.rangeCount ? [sel.anchorNode, sel.anchorOffset] : null);
     const copyOnlyFocus = (targetEl, tx, ty) => {
       if (drag.formula && drag.formula.el === targetEl && drag.formula.child?.isConnected) {

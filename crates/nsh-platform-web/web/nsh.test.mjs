@@ -9043,19 +9043,20 @@ test("mendTextSelection does not scan or measure all runs in a large area gap", 
   assert.equal(rectCalls, 0);
 });
 
-test("mendTextSelection latches drag anchor once and cleans up scroll listener", (t) => {
+test("mendTextSelection keeps native text anchor, ignores unmoved scrolls, and cleans up scroll listener", (t) => {
   const saved = ["document", "getSelection", "window"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
   t.after(() => {
     for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
   });
   let added = 0;
   let removed = 0;
+  let onScroll = null;
   globalThis.window = {
-    addEventListener: (type) => { if (type === "scroll") added++; },
-    removeEventListener: (type) => { if (type === "scroll") removed++; },
+    addEventListener: (type, fn) => { if (type === "scroll") { added++; onScroll = fn; } },
+    removeEventListener: (type) => { if (type === "scroll") { removed++; onScroll = null; } },
   };
-  const p1Text = { nodeType: 3, data: "Paragraph 1", isConnected: true };
-  const p2Text = { nodeType: 3, data: "Paragraph 2", isConnected: true };
+  const p1Text = { nodeType: 3, data: "alpha beta gamma", isConnected: true };
+  const p2Text = { nodeType: 3, data: "delta epsilon", isConnected: true };
   const p1 = {
     contains: (n) => n === p1 || n === p1Text,
     querySelector: () => null,
@@ -9069,8 +9070,10 @@ test("mendTextSelection latches drag anchor once and cleans up scroll listener",
     classList: { contains: () => false },
   };
   let atFrom = p1Text;
-  let selState = { rangeCount: 1, anchorNode: p1Text, anchorOffset: 0, focusNode: p1Text, focusOffset: 4 };
+  let selState = { rangeCount: 1, anchorNode: p1Text, anchorOffset: 11, focusNode: p1Text, focusOffset: 16 };
+  let setCalls = 0;
   selState.setBaseAndExtent = (a, ao, f, fo) => {
+    setCalls++;
     selState.anchorNode = a; selState.anchorOffset = ao;
     selState.focusNode = f; selState.focusOffset = fo;
   };
@@ -9086,20 +9089,25 @@ test("mendTextSelection latches drag anchor once and cleans up scroll listener",
   player.areaGap = () => false;
   player.areaSelectionChanged = () => {};
 
-  player.textDragPointer({ pointerType: "mouse", type: "pointerdown", button: 0, clientX: 10, clientY: 10, target: p1 });
+  // 1. Native text press stores no anchor and ignores scroll before moving.
+  player.textDragPointer({ pointerType: "mouse", type: "pointerdown", button: 0, clientX: 80, clientY: 10, target: p1Text });
   assert.equal(added, 1);
-  // First mend latches p1Text@0 even before scrolling replaces what is at drag.from.
-  player.mendTextSelection();
-  // Simulate scrolling Paragraph 2 into drag.from's viewport position.
-  atFrom = p2Text;
-  selState.anchorNode = p2Text;
-  selState.anchorOffset = 3;
-  player.textDrag.to = [10, 100];
-  player.mendTextSelection();
-  assert.equal(selState.anchorNode, p1Text);
-  assert.equal(selState.anchorOffset, 0);
+  assert.equal(player.textDrag.anchor, null);
+  onScroll?.();
+  assert.equal(setCalls, 0);
+  assert.equal(selState.anchorOffset, 11);
+  assert.equal(selState.focusOffset, 16);
 
-  player.textDragPointer({ pointerType: "mouse", type: "pointerup", button: 0, clientX: 10, clientY: 100, target: p2 });
+  // Browser moves anchor to the end of the double-clicked word (16) while
+  // dragging left; mendTextSelection keeps the browser's anchor.
+  selState.anchorOffset = 16;
+  selState.focusOffset = 0;
+  player.textDragPointer({ pointerType: "mouse", type: "pointermove", button: 0, buttons: 1, clientX: 10, clientY: 10, target: p1Text });
+  assert.equal(selState.anchorNode, p1Text);
+  assert.equal(selState.anchorOffset, 16);
+  assert.equal(selState.focusOffset, 0);
+
+  player.textDragPointer({ pointerType: "mouse", type: "pointerup", button: 0, clientX: 10, clientY: 10, target: p1Text });
   assert.equal(removed, 1);
   assert.equal(player.textDrag, null);
 });

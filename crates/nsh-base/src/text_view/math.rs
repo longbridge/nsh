@@ -42,7 +42,7 @@ const CACHE_SIZE: usize = 512;
 /// Maximum number of `(tex, display) -> bool` validity entries retained by
 /// [`CACHE`] so large documents with more than [`CACHE_SIZE`] formulas do not
 /// repeat typesetting during selection matching.
-const VALID_CACHE_SIZE: usize = 8192;
+const VALID_CACHE_SIZE: usize = 16384;
 
 /// Maximum TeX source length eligible for caching so oversized or malformed
 /// inputs cannot pin large strings in cache slots.
@@ -513,6 +513,11 @@ fn render(formula: &Formula, display: bool) -> AnyElement {
 /// `tex` typeset and drawn at the surrounding text's font size.
 pub(super) fn formula(tex: &str, display: bool) -> Option<AnyElement> {
     Some(render(typeset(tex, display)?.as_ref(), display))
+}
+
+/// Cached result of [`can_typeset`] without invoking RaTeX on a miss.
+pub(super) fn cached_can_typeset(tex: &str, display: bool) -> Option<bool> {
+    lock_cache().get_valid(tex, display)
 }
 
 /// Whether `tex` can be typeset (cached in [`CACHE`]'s validity and

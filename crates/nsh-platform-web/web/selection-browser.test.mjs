@@ -1078,3 +1078,200 @@ test('dragging across or from a formula keeps its start when the scroll view scr
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 });
+
+test('double-click drag left and unmoved press during scroll match browser behavior', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-selection-dblclick-cdp-'));
+  const profile = join(dir, 'profile');
+  let proc;
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8">
+    <style>
+      body { margin:0; font:16px/20px sans-serif; }
+      .nsh-root, .nsh-root div { position:absolute; }
+      .nsh-run { position:absolute; white-space:pre; }
+      .nsh-scroll { overflow:auto; }
+      .nsh-area, .nsh-area * { user-select:text; -webkit-user-select:text; }
+    </style>
+    <div id="app" class="nsh-root nsh-desktop" style="left:0;top:0;width:400px;height:300px"></div>
+    <script type="module">
+      import { Player } from '${module}';
+      const p = new Player(document.querySelector('#app'), { history: false });
+      p.size = [400, 300];
+      p.wasm = new Proxy({}, { get: () => () => -1 });
+      p.call = (f) => f(p.wasm);
+      p.event = () => {};
+      p.installInput();
+      Object.assign(p.root, { _id: 1, _kind: 'root', _events: new Set(), _animation: {} });
+      p.views.set(1, p.root);
+      const lines = [
+        'alpha beta gamma',
+        'echo foxtrot golf hotel india',
+        'Paragraph three filler text for scroll checks.',
+        'Paragraph four filler text for scroll checks.',
+        'Paragraph five filler text for scroll checks.',
+        'Paragraph six filler text for scroll checks.',
+        'Paragraph seven filler text for scroll checks.',
+        'Paragraph eight filler text for scroll checks.',
+        'Paragraph nine filler text for scroll checks.',
+        'Paragraph ten filler text for scroll checks.',
+        'Paragraph eleven filler text for scroll checks.',
+        'Paragraph twelve filler text for scroll checks.',
+      ];
+      const ops = [
+        ['c', 2, 'scroll'], ['i', 1, 2, null], ['f', 2, 0, 0, 400, 300],
+        ['c', 3, 'view'], ['i', 2, 3, null], ['f', 3, 0, 0, 400, lines.length * 36 + 100],
+        ['vp', 3, { pointerEvents: 'auto', hitSlop: [0, 0, 0, 0], role: 'none', selectableView: true }],
+      ];
+      lines.forEach((text, i) => {
+        const pid = 10 + i;
+        ops.push(['c', pid, 'view'], ['i', 3, pid, null], ['f', pid, 10, 10 + i * 36, 360, 20]);
+        ops.push(['t', pid, 0, 0, 360, 20, [[0, 0, text, 0, 0, null]], [''], true, null, '#000']);
+      });
+      p.apply(ops);
+      const scroller = p.view(2);
+      scroller.style.height = '300px';
+      scroller.style.width = '400px';
+      scroller.style.overflow = 'auto';
+      p.view(3).style.height = (lines.length * 36 + 100) + 'px';
+      window.__test = {
+        scroller,
+        wordCenter(lineIdx, word) {
+          const run = p.view(10 + lineIdx).querySelector('.nsh-run');
+          const node = run.firstChild;
+          const idx = node.data.indexOf(word);
+          const range = document.createRange();
+          range.setStart(node, idx);
+          range.setEnd(node, idx + word.length);
+          const r = range.getBoundingClientRect();
+          return { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2, left: r.left, right: r.right };
+        },
+        lineStart(lineIdx) {
+          const r = p.view(10 + lineIdx).querySelector('.nsh-run').getBoundingClientRect();
+          return { x: r.left + 1, y: (r.top + r.bottom) / 2 };
+        },
+        selectLines(a, b) {
+          const r1 = p.view(10 + a).querySelector('.nsh-run').firstChild;
+          const r2 = p.view(10 + b).querySelector('.nsh-run').firstChild;
+          getSelection()?.setBaseAndExtent(r1, 0, r2, r2.data.length);
+        },
+        reset() {
+          scroller.scrollTop = 0;
+          getSelection()?.removeAllRanges();
+          p.clearTextDrag();
+        },
+        selected() { return p.selectedText() ?? ''; },
+      };
+    </script>`);
+    proc = spawn(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--window-size=420,340',
+      '--remote-debugging-port=0', '--user-data-dir=' + profile, pathToFileURL(join(dir, 'index.html')).href],
+      { stdio: 'ignore' });
+    const port = await devToolsPort(proc, profile);
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    const ws = new WebSocket(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
+    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+    let next = 0;
+    const waiting = new Map();
+    ws.onmessage = (m) => {
+      const d = JSON.parse(m.data);
+      if (d.id && waiting.has(d.id)) { waiting.get(d.id)(d); waiting.delete(d.id); }
+    };
+    const send = (method, params = {}) => new Promise((r) => {
+      const id = ++next;
+      waiting.set(id, r);
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    await send('Runtime.enable');
+    const evalJs = async (expression) => {
+      const r = await send('Runtime.evaluate', { expression, returnByValue: true });
+      if (r.result.exceptionDetails) throw Error(r.result.exceptionDetails.exception?.description ?? 'evaluate');
+      return r.result.result.value;
+    };
+    for (let i = 0; i < 50; i++) {
+      if (await evalJs('Boolean(window.__test)')) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const waitTick = () => new Promise((r) => setTimeout(r, 40));
+
+    // 1. Double-click "gamma" and drag left: keeps "gamma".
+    await evalJs('window.__test.reset()');
+    const gamma = await evalJs('window.__test.wordCenter(0, "gamma")');
+    const start0 = await evalJs('window.__test.lineStart(0)');
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: gamma.x, y: gamma.y, button: 'none', buttons: 0 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: gamma.x, y: gamma.y, button: 'left', buttons: 1, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: gamma.x, y: gamma.y, button: 'left', buttons: 0, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: gamma.x, y: gamma.y, button: 'left', buttons: 1, clickCount: 2 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: start0.x, y: start0.y, button: 'left', buttons: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: start0.x, y: start0.y, button: 'left', buttons: 0, clickCount: 2 });
+    await waitTick();
+    assert.equal(await evalJs('window.__test.selected()'), 'alpha beta gamma');
+
+    // 2. Double-click "india" and drag left: keeps "india".
+    await evalJs('window.__test.reset()');
+    const india = await evalJs('window.__test.wordCenter(1, "india")');
+    const start1 = await evalJs('window.__test.lineStart(1)');
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: india.x, y: india.y, button: 'none', buttons: 0 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: india.x, y: india.y, button: 'left', buttons: 1, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: india.x, y: india.y, button: 'left', buttons: 0, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: india.x, y: india.y, button: 'left', buttons: 1, clickCount: 2 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: start1.x, y: start1.y, button: 'left', buttons: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: start1.x, y: start1.y, button: 'left', buttons: 0, clickCount: 2 });
+    await waitTick();
+    assert.equal(await evalJs('window.__test.selected()'), 'echo foxtrot golf hotel india');
+
+    // 3. Single press without moving while content scrolls 36 px selects nothing.
+    await evalJs('window.__test.reset()');
+    const p0 = await evalJs('window.__test.wordCenter(0, "beta")');
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p0.x, y: p0.y, button: 'none', buttons: 0 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: p0.x, y: p0.y, button: 'left', buttons: 1, clickCount: 1 });
+    await evalJs('window.__test.scroller.scrollTop = 36');
+    await waitTick();
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: p0.x, y: p0.y, button: 'left', buttons: 0, clickCount: 1 });
+    await waitTick();
+    assert.equal(await evalJs('window.__test.selected()'), '');
+
+    // 4. Double-click "gamma" without moving while content scrolls 72 px keeps "gamma".
+    await evalJs('window.__test.reset()');
+    const g2 = await evalJs('window.__test.wordCenter(0, "gamma")');
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: g2.x, y: g2.y, button: 'none', buttons: 0 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: g2.x, y: g2.y, button: 'left', buttons: 1, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: g2.x, y: g2.y, button: 'left', buttons: 0, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: g2.x, y: g2.y, button: 'left', buttons: 1, clickCount: 2 });
+    await evalJs('window.__test.scroller.scrollTop = 72');
+    await waitTick();
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: g2.x, y: g2.y, button: 'left', buttons: 0, clickCount: 2 });
+    await waitTick();
+    assert.equal(await evalJs('window.__test.selected()'), 'gamma');
+
+    // 5. With an existing multi-paragraph selection active, pressing inside it
+    // while content scrolls does not snap the end across paragraphs; releasing
+    // and dragging from a new word starts a fresh selection there.
+    await evalJs('window.__test.reset(); window.__test.selectLines(0, 2);');
+    await evalJs('window.__test.scroller.scrollTop = 36');
+    await waitTick();
+    const golf = await evalJs('window.__test.wordCenter(1, "golf")');
+    const hotel = await evalJs('window.__test.wordCenter(1, "hotel")');
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: golf.left, y: golf.y, button: 'none', buttons: 0 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: golf.left, y: golf.y, button: 'left', buttons: 1, clickCount: 1 });
+    await evalJs('window.__test.scroller.scrollTop = 72');
+    await waitTick();
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: golf.left, y: golf.y, button: 'left', buttons: 0, clickCount: 1 });
+    await waitTick();
+    assert.equal(await evalJs('window.__test.selected()'), '');
+    const golf2 = await evalJs('window.__test.wordCenter(1, "golf")');
+    const hotel2 = await evalJs('window.__test.wordCenter(1, "hotel")');
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: golf2.left, y: golf2.y, button: 'none', buttons: 0 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: golf2.left, y: golf2.y, button: 'left', buttons: 1, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: hotel2.right, y: hotel2.y, button: 'left', buttons: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: hotel2.right, y: hotel2.y, button: 'left', buttons: 0, clickCount: 1 });
+    await waitTick();
+    assert.equal(await evalJs('window.__test.selected()'), 'golf hotel');
+
+    ws.close();
+  } finally {
+    proc?.kill();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+});

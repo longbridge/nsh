@@ -487,7 +487,7 @@ fn hay_for_typeset(
     super::formula::can_typeset("", false)?;
     let mut needle = String::with_capacity(text.len());
     let mut ascii = 0u128;
-    let mut has_non_ascii = false;
+    let mut non_ascii: Option<std::collections::HashSet<char>> = None;
     for c in text
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '\u{FFFC}')
@@ -496,15 +496,44 @@ fn hay_for_typeset(
         if c.is_ascii() {
             ascii |= 1u128 << (c as u32);
         } else {
-            has_non_ascii = true;
+            non_ascii.get_or_insert_with(Default::default).insert(c);
         }
     }
+    let nb = needle.as_bytes();
+    let hash2 = |w: &[u8]| -> usize {
+        (((u32::from(w[0]) << 8) | u32::from(w[1])).wrapping_mul(0x9E37) & 16383) as usize
+    };
+    let mut pairs2 = [0u64; 256];
+    for w in nb.windows(2) {
+        let h = hash2(w);
+        pairs2[h >> 6] |= 1u64 << (h & 63);
+    }
+    let hash4 = |w: &[u8]| -> (usize, usize) {
+        let v = u32::from_ne_bytes([w[0], w[1], w[2], w[3]]);
+        (
+            (v.wrapping_mul(0x9E37_79B1) >> 16) as usize,
+            (v.wrapping_mul(0x85EB_CA6B) >> 16) as usize,
+        )
+    };
+    let windows4 = (nb.len() >= 4).then(|| {
+        let mut bits = vec![0u64; 1024];
+        for w in nb.windows(4) {
+            let (h1, h2) = hash4(w);
+            bits[h1 >> 6] |= 1u64 << (h1 & 63);
+            bits[h2 >> 6] |= 1u64 << (h2 & 63);
+        }
+        bits
+    });
     let in_text = |c: char| {
         if c.is_ascii() {
             (ascii & (1u128 << (c as u32))) != 0
         } else {
-            has_non_ascii && needle.contains(c)
+            non_ascii.as_ref().is_some_and(|set| set.contains(&c))
         }
+    };
+    let has_window4 = |bits: &[u64], w: &[u8]| {
+        let (h1, h2) = hash4(w);
+        (bits[h1 >> 6] & (1u64 << (h1 & 63))) != 0 && (bits[h2 >> 6] & (1u64 << (h2 & 63))) != 0
     };
     let mut compact = String::new();
     Some(hay_for_with(plain, spans, |kind, tex| match kind {
@@ -512,6 +541,9 @@ fn hay_for_typeset(
         Atom::InlineMath | Atom::BlockMath => {
             let is_block = kind == Atom::BlockMath;
             let default_wrap = if is_block { 2 } else { 1 };
+            if let Some(ok) = super::formula::cached_can_typeset(tex, is_block) {
+                return Some(if ok { default_wrap } else { 0 });
+            }
             let first = tex.chars().find(|c| !c.is_whitespace());
             let last = tex.chars().rev().find(|c| !c.is_whitespace());
             let first_hit = first.is_some_and(in_text);
@@ -521,20 +553,38 @@ fn hay_for_typeset(
             }
             compact.clear();
             compact.extend(tex.chars().filter(|c| !c.is_whitespace()));
-            let overlaps = needle.contains(compact.as_str())
+            let cb = compact.as_bytes();
+            let may_contain = if cb.len() > nb.len() {
+                false
+            } else if cb.len() == 1 {
+                first_hit
+            } else if cb.len() < 4 {
+                cb.windows(2).all(|w| {
+                    let h = hash2(w);
+                    (pairs2[h >> 6] & (1u64 << (h & 63))) != 0
+                })
+            } else if let Some(bits) = &windows4 {
+                let mid = (cb.len() / 2).saturating_sub(2).min(cb.len() - 4);
+                has_window4(bits, &cb[..4])
+                    && has_window4(bits, &cb[mid..mid + 4])
+                    && has_window4(bits, &cb[cb.len() - 4..])
+            } else {
+                false
+            };
+            let overlaps = may_contain
                 || (first_hit
                     && compact
                         .char_indices()
                         .skip(1)
                         .map(|(i, _)| i)
                         .chain(std::iter::once(compact.len()))
-                        .take_while(|&p| p <= needle.len())
+                        .take_while(|&p| p <= nb.len())
                         .any(|p| needle.ends_with(&compact[..p])))
                 || (last_hit
                     && compact
                         .char_indices()
                         .map(|(i, _)| i)
-                        .filter(|&s| compact.len() - s <= needle.len())
+                        .filter(|&s| compact.len() - s <= nb.len())
                         .any(|s| needle.starts_with(&compact[s..])));
             if !overlaps {
                 return Some(default_wrap);
@@ -2551,6 +2601,37 @@ mod tests {
                 elapsed < std::time::Duration::from_millis(25),
                 "4,000 formulas mixed tail hit run {run} took {elapsed:?}"
             );
+        }
+
+        // 8,000 formulas with a half-document selection (~40k+ bytes) containing
+        // `$` and `\unknowncmd`, forcing `hay_for_typeset` across all 8,000 formulas.
+        let mut md8 = String::with_capacity(128_000);
+        for i in 0..8_000 {
+            let _ = write!(md8, "$z_{{{i}}} + 1$ ");
+        }
+        md8.push_str("\n\n$$\n\\unknowncmd\n$$");
+        let d8 = doc(&md8);
+        let mut half = String::with_capacity(64_000);
+        for i in 4_000..8_000 {
+            let _ = write!(half, "$z_{{{i}}} + 1$ ");
+        }
+        half.push_str("absent_marker");
+        let plain8 = d8.plain_text();
+        let (_, atoms8) = atom_spans(&d8, &plain8);
+        for run in 1..=2 {
+            let start = std::time::Instant::now();
+            let hay8 = hay_for_typeset(&plain8, &atoms8, &half).unwrap();
+            let elapsed = start.elapsed();
+            assert!(!hay8.is_empty());
+            eprintln!(
+                "bench 8,000 formulas hay_for_typeset (half-doc selection) run {run}: {elapsed:?}"
+            );
+            if run == 2 {
+                assert!(
+                    elapsed < std::time::Duration::from_millis(15),
+                    "8,000 formulas hay_for_typeset run {run} took {elapsed:?}"
+                );
+            }
         }
     }
 }
