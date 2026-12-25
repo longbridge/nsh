@@ -1375,10 +1375,12 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   compatibility click, which lands after the press that opened it, must not dismiss it.
 - **Canvas icons** (`stillCanvas` in `nsh.js`) can keep a compositor layer each in Chromium. A small vector
   drawing at rest for half a second gives its place to a decoded PNG and releases its backing store. The
-  player starts a few pictures per frame and reads each PNG asynchronously as a data URL. A redraw or
-  removal invalidates a pending picture. The next draw, including after zoom, puts the canvas back at
-  the current resolution. Drawings with animated slots, text or images keep their canvas, as do those
-  whose size is fractional in points or pixels (an image can sample their edges differently).
+  player checks the time between pictures because `toBlob` can read pixels back from the GPU before
+  returning. When readback is cheap, a count still limits the pictures started per frame. The player
+  reads each PNG asynchronously as a data URL. A redraw or removal invalidates a pending picture. The
+  next draw, including after zoom, puts the canvas back at the current resolution. Drawings with animated
+  slots, text or images keep their canvas, as do those whose size is fractional in points or pixels (an
+  image can sample their edges differently).
 - **Offscreen canvases** (`renderCanvas`, `docs/dev/canvas.md`): a size over the browser's canvas limit (iOS WebKit's
   is 16777216 pixels in all; the probe of `offscreenCanvas` finds any browser's) answers `CANVAS_IMAGE.TOO_LARGE`,
   which the app gets as `ERR_NSH_QUOTA_EXCEEDED`; the sizes that failed are remembered, so a size at least as large

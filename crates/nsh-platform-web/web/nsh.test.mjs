@@ -6293,6 +6293,30 @@ test("canvas icons share a timer and start only a batch per frame", (t) => {
   });
 });
 
+test("a slow canvas readback leaves the remaining icons for another frame", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  panFrames(({ frame, pending }) => {
+    const { player } = fakePlayer();
+    const started = [];
+    player.stillCanvas = (icon) => {
+      started.push(icon.id);
+      now += icon.cost;
+    };
+    for (const [id, cost] of [2, 2, 9, 1].entries()) player.queueStill({ id, cost });
+    now = 500;
+    t.mock.timers.tick(500);
+    frame(now);
+    assert.deepEqual(started, [0, 1], "yield when the readbacks use up the frame budget");
+    frame(now);
+    assert.deepEqual(started, [0, 1, 2], "one expensive readback still makes progress");
+    frame(now);
+    assert.deepEqual(started, [0, 1, 2, 3]);
+    assert.equal(pending(), 0);
+  });
+});
+
 test("a canvas icon ignores a late read or decode and stays live on failure", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let now = 0;

@@ -338,12 +338,12 @@ const NAVIGATED = new Set(["stack", "screen", "modal", "header", "accessory"]);
  * `CanvasImageStatus`): the image's bytes, or a message why there are none. */
 const CANVAS_IMAGE = { FAILED: 0, OK: 1, TOO_LARGE: 2 };
 
-// Only icon-sized drawings at rest are worth a trip through PNG (see
-// `stillCanvas`). Bound the readback at high zoom and pixel ratios too.
+// Only small icons are worth a PNG (`stillCanvas`). Bound readback at high zoom and pixel ratios too.
 const ICON_SIZE = 32;
 const ICON_PIXELS = (ICON_SIZE * 4) ** 2;
 const ICON_REST_MS = 500;
 const ICON_BATCH = 32;
+const ICON_BUDGET_MS = 4;
 
 /** A data URL without the synchronous registration of a blob URL. */
 function blobDataURL(blob) {
@@ -9477,9 +9477,12 @@ class Player {
           pending.timer = setTimeout(frame, Math.ceil(due - now));
           return;
         }
-        if (count++ === ICON_BATCH) return frame();
+        // toBlob can read pixels back from the GPU before it returns.
+        // Always start one. Limit the count too when readback is cheap.
+        if (count > 0 && (count >= ICON_BATCH || performance.now() - now >= ICON_BUDGET_MS)) return frame();
         pending.queue.delete(icon);
         this.stillCanvas(icon);
+        count++;
       }
     };
     pending.timer = setTimeout(frame, ICON_REST_MS);
