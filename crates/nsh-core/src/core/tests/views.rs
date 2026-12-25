@@ -6930,6 +6930,112 @@ fn jss_shortcuts_bound_before_any_view_stay_beside_the_views() {
     assert!(listening(&c));
 }
 
+/// Escape bound three times; the newest only passes it on.
+#[component]
+fn PassesOn() -> impl IntoElement {
+    use crate::keymap::When;
+    let ran = signal(String::new());
+    let always = || KeyOptions {
+        when: When::Always,
+        ..Default::default()
+    };
+    on_key_with("escape", always(), move |_| ran.update(|r| r.push('a')));
+    on_key("escape", move |_| ran.update(|r| r.push('b')));
+    let own = Rc::new(std::cell::RefCell::new(
+        None::<crate::element::KeyBindingHandle>,
+    ));
+    let handle = crate::element::on_key_with_handle("escape", always(), {
+        let own = own.clone();
+        move |_| {
+            if let Some(handle) = own.borrow().as_ref() {
+                handle.pass_on();
+            }
+        }
+    });
+    *own.borrow_mut() = Some(handle);
+    view()
+        .child(text(move || format!("ran {}", ran.get())))
+        .child(input())
+}
+
+/// The newest binding of the table, and the input.
+fn passing_binding_and_input(batch: &MountBatch) -> (u32, NodeId) {
+    let binding = batch.items.iter().rev().find_map(|i| match i {
+        MountItem::Keymap(k) => k.bindings().last().map(|b| b.id),
+        _ => None,
+    });
+    let input = batch.items.iter().find_map(|i| match i {
+        MountItem::Create {
+            id,
+            kind: crate::ViewKind::Input,
+        } => Some(*id),
+        _ => None,
+    });
+    (binding.expect("a table"), input.expect("an input"))
+}
+
+fn key_commands(c: &mut Core<FakeEngine>) -> Vec<f64> {
+    let mut events = Vec::new();
+    c.take_events(&mut events);
+    events
+        .iter()
+        .filter_map(|e| match e {
+            crate::element::JsEvent::Event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(crate::PayloadValue::Number(id)),
+            ) => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_passed_on_key_runs_the_binding_below() {
+    let mut c = core();
+    c.mount_root(&Root::new::<PassesOn>(|| ()));
+    let (passing, input) = passing_binding_and_input(&c.commit().unwrap());
+    assert!(fire_binding(&mut c, passing));
+    assert_eq!(texts(&c.commit().unwrap()), ["ran b"]);
+    // A focused input skips the binding that is not `When::Always`.
+    c.set_states(input, crate::tailwind::state::FOCUSED);
+    c.commit();
+    assert!(fire_binding(&mut c, passing));
+    assert_eq!(texts(&c.commit().unwrap()), ["ran ba"]);
+    assert!(key_commands(&mut c).is_empty());
+}
+
+#[component]
+fn PassesOnOnly() -> impl IntoElement {
+    let own = Rc::new(std::cell::RefCell::new(
+        None::<crate::element::KeyBindingHandle>,
+    ));
+    let handle = crate::element::on_key_with_handle("escape", KeyOptions::default(), {
+        let own = own.clone();
+        move |_| {
+            if let Some(handle) = own.borrow().as_ref() {
+                handle.pass_on();
+            }
+        }
+    });
+    *own.borrow_mut() = Some(handle);
+    view().child(input())
+}
+
+#[test]
+fn a_passed_on_key_reaches_js_or_nothing() {
+    for bound in [true, false] {
+        let mut c = core();
+        apply(&mut c, vec![app_escape(bound)]);
+        c.mount_root(&Root::new::<PassesOnOnly>(|| ()));
+        let (passing, _) = passing_binding_and_input(&c.commit().unwrap());
+        assert!(fire_binding(&mut c, passing));
+        c.commit();
+        let expected: &[f64] = if bound { &[1.0] } else { &[] };
+        assert_eq!(key_commands(&mut c), expected);
+    }
+}
+
 /// A pressable box with the pointing hand.
 #[component]
 fn Pointing() -> impl IntoElement {
