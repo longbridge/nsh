@@ -5334,6 +5334,7 @@ dependencies = [
  "tokio-tungstenite",
  "unicode-linebreak",
  "unicode-properties",
+ "unicode-segmentation",
  "ureq",
  "url",
  "windows-sys 0.61.2",
