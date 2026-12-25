@@ -293,7 +293,7 @@ const TEXT_FAMILIES: &[&str] = &[
     "Times New Roman",
 ];
 
-/// [`SYSTEM_FONTS`] as usvg takes them, for every document.
+/// What is known of [`SYSTEM_FONTS`], for every document.
 static FONTS: std::sync::LazyLock<fonts::Fonts> =
     std::sync::LazyLock::new(|| fonts::Fonts::new(|| SYSTEM_FONTS.clone()));
 
@@ -305,8 +305,10 @@ static FONTS: std::sync::LazyLock<fonts::Fonts> =
 /// still resolve to nothing. A nested SVG would hide its own tree and images
 /// from [`layers`]' budget and from [`MAX_BYTES`], so it is refused rather
 /// than drawn unbounded.
-fn resolvers(with_text: bool) -> usvg::Resolvers<'static> {
-    let mut resolvers = usvg::Resolvers {
+///
+/// They have no fonts: [`parse`] adds those of its document.
+fn resolvers<'a>() -> usvg::Resolvers<'a> {
+    usvg::Resolvers {
         image_href: usvg::ImageHrefResolver {
             resolve_data: Box::new(|mime, data, _, _| match mime {
                 // Only the MIME the document declares: sniffing a
@@ -321,13 +323,7 @@ fn resolvers(with_text: bool) -> usvg::Resolvers<'static> {
             resolve_string: Box::new(|_, _, _| None),
         },
         ..usvg::Resolvers::default()
-    };
-    // Loading the system fonts maps every font file; a document with no text
-    // (an icon, a logo) must not pay that on its first parse.
-    if with_text {
-        resolvers.font = &*FONTS;
     }
-    resolvers
 }
 
 /// Parses an SVG (or gzip-compressed SVG), loading the system fonts only when
@@ -336,13 +332,20 @@ fn parse(bytes: &[u8]) -> Result<usvg::Tree, Error> {
     let text = text_of(bytes)?;
     let doc = xml(&text)?;
     let has_text = check_text(&doc)?;
-    parse_tree(doc, &text, &usvg::Options::default(), &resolvers(has_text))
+    let fonts = fonts::DocumentFonts::new(&FONTS);
+    let mut resolvers = resolvers();
+    // Loading the system fonts maps every font file; a document with no text
+    // (an icon, a logo) must not pay that on its first parse.
+    if has_text {
+        resolvers.font = &fonts;
+    }
+    parse_tree(doc, &text, &usvg::Options::default(), &resolvers)
 }
 
 /// Parses an SVG for a canvas drawing, which drops text, without loading the
 /// system fonts.
 pub(crate) fn parse_drawing(text: &str) -> Result<usvg::Tree, Error> {
-    parse_text(text, &usvg::Options::default(), &resolvers(false))
+    parse_text(text, &usvg::Options::default(), &resolvers())
 }
 
 /// The document's text, decompressed and validated: a `.svgz` is inflated.

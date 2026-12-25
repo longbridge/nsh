@@ -370,3 +370,9 @@
   again. `svg/fonts.rs` picks the same face and remembers for the process what the faces have: the first searches
   (as many as go through the faces four times), then an index of every face's characters (about 100 KB). When usvg is
   upgraded, compare it with `text/fontdb.rs` there.
+  usvg keeps the whole file of each face a document uses until the document is drawn. The faces of a collection, and
+  the documents in memory at once, share one copy of a file. Once a document holds 128 MB of files beside its largest
+  one (an emoji font may be more than that), the closest face it has stands in for one of another file, and another file
+  is read only for a character none of them has. For a cluster its fonts have only the first character of (a letter
+  with a mark, joined emoji), usvg tries every font with that character: up to 160 MB of files are read for that, and a
+  document may do it some fifty times. Then the rest of the cluster is left out.

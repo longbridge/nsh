@@ -7,15 +7,22 @@
 //! took 1.5 s, and a small file of characters no font has took several.
 //! [`Fonts`] picks the same face, but goes through the installed ones only a
 //! few times in a process, whatever the documents ask for.
+//!
+//! usvg also takes a copy of the whole file for each face a document uses. A
+//! 100 KB SVG that names every installed family held 1.6 GB this way.
+//! [`Fonts`] gives everyone the same copy of a file, and [`DocumentFonts`]
+//! stops a document from asking for ever more files, or trying ever more
+//! fonts.
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, OnceLock, PoisonError},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
 };
 
 use resvg::usvg::{
     Font, FontData, FontKey, FontResolver, FontdbResolver,
-    fontdb::{Database, FaceInfo, ID},
+    fontdb::{Database, FaceInfo, ID, Source, Stretch, Style, Weight},
 };
 use skrifa::{FontRef, charmap::Charmap};
 
@@ -24,16 +31,43 @@ use skrifa::{FontRef, charmap::Charmap};
 /// document with an emoji or an arrow in it should not pay.
 const SEARCHES: usize = 4;
 
+/// How many bytes of font files a document may hold beside its largest one,
+/// and still ask for another: seven weights of a Chinese font. The largest
+/// does not count, as one emoji may need a file of more than this.
+const MAX_BYTES: usize = 128 << 20;
+
+/// How many bytes it may hold to look for the rest of a cluster (a mark on a
+/// letter, an emoji joined to another) whose first character it can draw.
+/// usvg does not tell what is missing, so any of the fonts with that first
+/// character may be the one.
+const MAX_CLUSTER_BYTES: usize = 160 << 20;
+
+/// How many more fonts a document may try where [`USUAL_TRIES`] did not help.
+///
+/// usvg asks for the first character of a missing glyph's cluster. For a
+/// letter with a mark no font has, that is the letter, so it tries every font
+/// with the letter (600 here), again for each such text. This is enough for
+/// 50 of those texts, and takes about 0.6 s if they are short.
+const MAX_TRIES: usize = 1 << 15;
+
+/// The most fonts text with several scripts needs.
+const USUAL_TRIES: usize = 8;
+
 /// Selects fonts as [`FontdbResolver`] does, for every document of the
 /// process.
 pub(super) struct Fonts {
     load: fn() -> Arc<Database>,
-    /// Picks the face of a font description, and gives out the font files.
+    /// Picks the face of a font description.
     usvg: FontdbResolver,
     searches: Mutex<Searches>,
     /// Which characters each face has, once the searches are used up.
     coverage: OnceLock<Coverage>,
+    /// The font files some document holds. Nothing here keeps one in memory.
+    files: Mutex<HashMap<PathBuf, Arc<Mutex<Weak<FontFile>>>>>,
 }
+
+/// The bytes of a font file.
+type FontFile = Vec<u8>;
 
 /// The first fallbacks, looked for one at a time.
 #[derive(Default)]
@@ -53,7 +87,31 @@ impl Fonts {
             usvg: FontdbResolver::new(load),
             searches: Mutex::default(),
             coverage: OnceLock::new(),
+            files: Mutex::default(),
         }
+    }
+
+    /// The font file at `path`: the copy a document already holds, or a new
+    /// one. It is read rather than mapped, as a mapped file that is truncated
+    /// kills the process.
+    fn file(&self, path: &Path) -> Option<Arc<FontFile>> {
+        let file = lock(&self.files)
+            .entry(path.to_owned())
+            .or_default()
+            .clone();
+        // Held while reading: another thread that needs the file waits for it.
+        let mut file = lock(&file);
+        if let Some(data) = file.upgrade() {
+            return Some(data);
+        }
+        let data = Arc::new(std::fs::read(path).ok()?);
+        *file = Arc::downgrade(&data);
+        Some(data)
+    }
+
+    /// The faces' characters, read now if they are not known yet.
+    fn coverage(&self, db: &Database) -> &Coverage {
+        self.coverage.get_or_init(|| Coverage::new(db))
     }
 
     /// The faces' characters, or the fallback for `c` while it may still be
@@ -68,7 +126,7 @@ impl Fonts {
             return Ok(coverage);
         }
         // Held while searching: another thread most likely asks the same.
-        let mut searches = self.searches.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut searches = lock(&self.searches);
         if let Some(&(.., found)) = searches.known.iter().find(|k| k.0 == c && k.1 == used)
             && found.is_none_or(|key| {
                 face(db, key).is_some_and(|face| has_char(db, face.id, c) == Some(true))
@@ -92,19 +150,13 @@ impl Fonts {
             }
             return Err(found);
         }
-        let coverage = self.coverage.get_or_init(|| Coverage::new(db));
+        let coverage = self.coverage(db);
         searches.known = Vec::new();
         Ok(coverage)
     }
-}
 
-impl FontResolver for Fonts {
-    fn select_font(&self, font: &Font) -> Option<FontKey> {
-        self.usvg.select_font(font)
-    }
-
-    fn select_fallback(&self, c: char, _: &Font, used: &[FontKey]) -> Option<FontKey> {
-        let db = &*(self.load)();
+    /// The face usvg falls back to for `c`, which those in `used` lack.
+    fn fallback(&self, db: &Database, c: char, used: &[FontKey]) -> Option<FontKey> {
         match self.coverage_or_search(db, c, used) {
             // The file is read again: it may be another one, or gone.
             Ok(coverage) => candidates(db, used)
@@ -115,10 +167,196 @@ impl FontResolver for Fonts {
             Err(found) => found,
         }
     }
+}
+
+/// [`Fonts`] for one document, which holds the files its text is drawn with.
+///
+/// Once they take [`MAX_BYTES`], text is drawn with the faces of the files
+/// already there. Another one is read only for a character none of them has,
+/// or, up to [`MAX_CLUSTER_BYTES`], for a cluster none of them has whole.
+pub(super) struct DocumentFonts<'a> {
+    fonts: &'a Fonts,
+    max_bytes: usize,
+    max_cluster_bytes: usize,
+    max_tries: usize,
+    held: Mutex<Held>,
+}
+
+#[derive(Default)]
+struct Held {
+    files: HashMap<PathBuf, Arc<FontFile>>,
+    bytes: usize,
+    /// The bytes of the largest file.
+    largest: usize,
+    /// The faces given out, in order.
+    faces: Vec<HeldFace>,
+    /// The face last picked for a font description.
+    picked: Option<FontKey>,
+    /// The face each description would have, of those that have another
+    /// one's instead.
+    replaced: HashMap<Font, FontKey>,
+    /// The fonts tried after the usual ones.
+    tries: usize,
+}
+
+struct HeldFace {
+    key: FontKey,
+    file: FontData,
+    look: Look,
+    /// Whether a description asked for it. A fallback may be a font of emoji,
+    /// which has digits too.
+    picked: bool,
+}
+
+/// What makes one face look like another.
+type Look = (Style, Stretch, Weight);
+
+fn look(face: &FaceInfo) -> Look {
+    (face.style, face.stretch, face.weight)
+}
+
+impl HeldFace {
+    fn has(&self, c: char) -> bool {
+        // Looked up in the copy that is held: the file may be another one now.
+        charmap(self.file.as_bytes(), self.file.index).is_some_and(|m| m.map(c).is_some())
+    }
+}
+
+impl Held {
+    fn beside_largest(&self) -> usize {
+        self.bytes - self.largest
+    }
+
+    /// The face to use for one that would look like `look`.
+    fn stand_in(&self, (style, stretch, weight): Look) -> Option<FontKey> {
+        let picked = self.faces.iter().filter(|face| face.picked);
+        let closest = picked.min_by_key(|face| {
+            let (other_style, other_stretch, other_weight) = face.look;
+            (
+                other_style != style,
+                other_stretch != stretch,
+                other_weight.0.abs_diff(weight.0),
+            )
+        });
+        closest.map(|face| face.key)
+    }
+}
+
+impl<'a> DocumentFonts<'a> {
+    pub(super) fn new(fonts: &'a Fonts) -> Self {
+        Self {
+            fonts,
+            max_bytes: MAX_BYTES,
+            max_cluster_bytes: MAX_CLUSTER_BYTES,
+            max_tries: MAX_TRIES,
+            held: Mutex::default(),
+        }
+    }
+
+    /// Whether the document may use a face: its file is in memory, or there
+    /// is room for it.
+    fn may_load(&self, held: &Held, face: &FaceInfo) -> bool {
+        held.beside_largest() < self.max_bytes
+            || match &face.source {
+                Source::File(path) => held.files.contains_key(path),
+                _ => true,
+            }
+    }
+}
+
+impl FontResolver for DocumentFonts<'_> {
+    fn select_font(&self, font: &Font) -> Option<FontKey> {
+        let key = self.fonts.usvg.select_font(font)?;
+        let db = &*(self.fonts.load)();
+        let face = face(db, key)?;
+        let mut held = lock(&self.held);
+        if !self.may_load(&held, face)
+            && let Some(other) = held.stand_in(look(face))
+        {
+            held.replaced.insert(font.clone(), key);
+            return Some(other);
+        }
+        held.picked = Some(key);
+        if let Some(face) = held.faces.iter_mut().find(|face| face.key == key) {
+            face.picked = true;
+        }
+        Some(key)
+    }
+
+    fn select_fallback(&self, c: char, font: &Font, used: &[FontKey]) -> Option<FontKey> {
+        let mut held = lock(&self.held);
+        if used.len() > USUAL_TRIES {
+            held.tries += 1;
+            if held.tries > self.max_tries {
+                return None;
+            }
+        }
+        let db = &*(self.fonts.load)();
+        let key = match held.replaced.get(font) {
+            None => self.fonts.fallback(db, c, used)?,
+            // As if the face had been there: it comes first, and its style
+            // decides which others may follow.
+            Some(&wanted) => {
+                let id = face(db, wanted)?.id;
+                if !used.contains(&wanted) && has_char(db, id, c) == Some(true) {
+                    wanted
+                } else {
+                    self.fonts.fallback(db, c, &[&[wanted], used].concat())?
+                }
+            }
+        };
+        if self.may_load(&held, face(db, key)?) {
+            return Some(key);
+        }
+        let coverage = self.fonts.coverage(db);
+        let having = |tried| {
+            held.faces.iter().find(|face| {
+                used.contains(&face.key) == tried && coverage.may_have(face.key, c) && face.has(c)
+            })
+        };
+        match having(false) {
+            Some(face) => Some(face.key),
+            None if having(true).is_none() => Some(key),
+            // The text has `c`, so what follows it in its cluster is missing.
+            None => (held.beside_largest() < self.max_cluster_bytes).then_some(key),
+        }
+    }
 
     fn load(&self, key: FontKey) -> Option<FontData> {
-        self.usvg.load(key)
+        let db = &*(self.fonts.load)();
+        let face = face(db, key)?;
+        let mut held = lock(&self.held);
+        let data: Arc<dyn AsRef<[u8]> + Send + Sync> = match &face.source {
+            Source::File(path) => match held.files.get(path) {
+                Some(data) => data.clone(),
+                None => {
+                    let data = self.fonts.file(path)?;
+                    held.bytes += data.len();
+                    held.largest = held.largest.max(data.len());
+                    held.files.insert(path.clone(), data.clone());
+                    data
+                }
+            },
+            // In memory for good.
+            Source::Binary(data) | Source::SharedFile(_, data) => data.clone(),
+        };
+        let file = FontData {
+            data,
+            index: face.index,
+        };
+        let picked = held.picked == Some(key);
+        held.faces.push(HeldFace {
+            key,
+            file: file.clone(),
+            look: look(face),
+            picked,
+        });
+        Some(file)
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The faces usvg 0.51 tries after those in `used`, in its order
@@ -153,10 +391,11 @@ fn has_char(db: &Database, id: ID, c: char) -> Option<bool> {
 }
 
 fn with_charmap<T>(db: &Database, id: ID, f: impl FnOnce(&Charmap) -> T) -> Option<T> {
-    db.with_face_data(id, |data, index| {
-        let font = FontRef::from_index(data, index).ok()?;
-        Some(f(&Charmap::new(&font)))
-    })?
+    db.with_face_data(id, |data, index| Some(f(&charmap(data, index)?)))?
+}
+
+fn charmap(file: &[u8], index: u32) -> Option<Charmap<'_>> {
+    Some(Charmap::new(&FontRef::from_index(file, index).ok()?))
 }
 
 /// The characters each installed face has. Its size depends on the fonts
@@ -240,10 +479,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering::Relaxed},
     };
 
-    use resvg::usvg::{
-        self,
-        fontdb::{Language, Source, Stretch, Style, Weight},
-    };
+    use resvg::usvg::{self, fontdb::Language};
 
     use super::*;
 
@@ -287,8 +523,9 @@ mod tests {
         });
     }
 
-    /// A font description, which only usvg can make: a document's.
-    fn description() -> Font {
+    /// A font description, which only usvg can make: that of a text with
+    /// `attributes`.
+    fn description(attributes: &str) -> Font {
         struct Capture(Mutex<Option<Font>>);
         impl FontResolver for Capture {
             fn select_font(&self, font: &Font) -> Option<FontKey> {
@@ -307,8 +544,9 @@ mod tests {
             font: &capture,
             ..usvg::Resolvers::default()
         };
-        let doc = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>a</text></svg>"#;
-        usvg::Tree::from_str(doc, &usvg::Options::default(), &resolvers).unwrap();
+        let doc =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><text {attributes}>a</text></svg>"#);
+        usvg::Tree::from_str(&doc, &usvg::Options::default(), &resolvers).unwrap();
         let font = capture.0.lock().unwrap().take();
         font.expect("the text asks for a font")
     }
@@ -348,7 +586,7 @@ mod tests {
             }
             Arc::new(db)
         });
-        let font = &description();
+        let font = &description("");
         let fonts = Fonts::new(|| DB.clone());
         let usvg = FontdbResolver::new(|| DB.clone());
         let mut state = 11;
@@ -360,15 +598,11 @@ mod tests {
                 .map(|_| FontKey(u64::from(random(&mut state) % 80)))
                 .collect();
             let face = usvg.select_fallback(c, font, &used);
-            assert_eq!(
-                fonts.select_fallback(c, font, &used),
-                face,
-                "{c:?} after {used:?}"
-            );
+            assert_eq!(fonts.fallback(&DB, c, &used), face, "{c:?} after {used:?}");
             found += usize::from(face.is_some());
         }
         assert!((5_000..19_000).contains(&found), "{found} have a face");
-        assert_eq!(fonts.select_fallback('a', font, &[]), None);
+        assert_eq!(fonts.fallback(&DB, 'a', &[]), None);
     }
 
     #[test]
@@ -396,11 +630,10 @@ mod tests {
             }
             Arc::new(db)
         });
-        let font = &description();
         let fonts = Fonts::new(|| DB.clone());
         let reads = |c: char| {
             let before = READS.load(Relaxed);
-            let found = fonts.select_fallback(c, font, &[FontKey(0)]);
+            let found = fonts.fallback(&DB, c, &[FontKey(0)]);
             (found, READS.load(Relaxed) - before)
         };
         let last = '\u{4E31}';
@@ -443,11 +676,10 @@ mod tests {
             }
             Arc::new(db)
         });
-        let font = &description();
         // One that remembers a search, and one that knows all characters.
         let few = Fonts::new(|| DB.clone());
         let many = Fonts::new(|| DB.clone());
-        let find = |fonts: &Fonts, c| fonts.select_fallback(c, font, &[FontKey(0)]);
+        let find = |fonts: &Fonts, c| fonts.fallback(&DB, c, &[FontKey(0)]);
         assert_eq!(find(&few, '中'), Some(FontKey(1)));
         for c in ('\u{4E00}'..).take(20) {
             assert_eq!(find(&many, c), Some(FontKey(1)));
@@ -503,7 +735,7 @@ mod tests {
         let draw = |font: &dyn FontResolver| {
             let resolvers = usvg::Resolvers {
                 font,
-                ..super::super::resolvers(false)
+                ..super::super::resolvers()
             };
             let options = usvg::Options::default();
             let tree = super::super::parse_with(doc.as_bytes(), &options, &resolvers).unwrap();
@@ -513,6 +745,215 @@ mod tests {
         };
         let usvg = FontdbResolver::new(|| super::super::SYSTEM_FONTS.clone());
         let fonts = Fonts::new(|| super::super::SYSTEM_FONTS.clone());
-        assert!(draw(&fonts) == draw(&usvg), "the drawings differ");
+        assert!(
+            draw(&DocumentFonts {
+                max_bytes: usize::MAX,
+                ..DocumentFonts::new(&fonts)
+            }) == draw(&usvg),
+            "the drawings differ"
+        );
+    }
+
+    /// The files of `fonts` in memory, and their bytes.
+    fn in_memory(fonts: &Fonts) -> (usize, usize) {
+        let files = lock(&fonts.files);
+        let files = files.values().filter_map(|file| lock(file).upgrade());
+        files.fold((0, 0), |(n, bytes), file| (n + 1, bytes + file.len()))
+    }
+
+    #[test]
+    fn svg_safety_font_files_are_held_once_and_up_to_a_limit() {
+        const SIZE: usize = 1000;
+        const FILES: u32 = 20;
+        static DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+            std::env::temp_dir().join(format!("nsh-svg-font-files-{}", std::process::id()))
+        });
+        // Files of two faces: all have 'a', and each a character of its own.
+        static DB: LazyLock<Arc<Database>> = LazyLock::new(|| {
+            std::fs::create_dir_all(&*DIR).unwrap();
+            let mut db = Database::new();
+            db.set_serif_family("Test");
+            for i in 0..FILES {
+                let own = 0x4E00 + i;
+                let mut file = font_file(false, &[(0x61, 0x61), (own, own)]);
+                file.resize(SIZE, 0);
+                let path = DIR.join(format!("{i}.ttc"));
+                std::fs::write(&path, file).unwrap();
+                let (style, weight, stretch) = match i {
+                    12 => (Style::Normal, Weight::BOLD, Stretch::Normal),
+                    13 => (Style::Normal, Weight::BLACK, Stretch::Normal),
+                    15 => (Style::Italic, Weight::BOLD, Stretch::Condensed),
+                    16 => (Style::Italic, Weight::THIN, Stretch::Condensed),
+                    _ => (Style::Normal, Weight::NORMAL, Stretch::Normal),
+                };
+                for _ in 0..2 {
+                    add_face(&mut db, Source::File(path.clone()), style, weight, stretch);
+                }
+            }
+            Arc::new(db)
+        });
+        let fonts = Fonts::new(|| DB.clone());
+        let [normal, bold, black, italic, thin] = [
+            "",
+            r#"font-weight="700""#,
+            r#"font-weight="900""#,
+            r#"font-style="italic" font-weight="700" font-stretch="condensed""#,
+            r#"font-style="italic" font-weight="100" font-stretch="condensed""#,
+        ]
+        .map(description);
+        let document = || DocumentFonts {
+            max_bytes: 4 * SIZE,
+            max_cluster_bytes: 5 * SIZE,
+            max_tries: 5,
+            ..DocumentFonts::new(&fonts)
+        };
+        let pick = |doc: &DocumentFonts, font| doc.select_font(font).unwrap().0;
+        let fall_back = |doc: &DocumentFonts, c, font, used: &[u64]| {
+            let used: Vec<_> = used.iter().copied().map(FontKey).collect();
+            doc.select_fallback(c, font, &used).map(|key| key.0)
+        };
+        let load = |doc: &DocumentFonts, key| doc.load(FontKey(key)).unwrap();
+
+        // The faces of a file, and the documents of the process, share it.
+        let (one, other) = (document(), document());
+        let data = [load(&one, 0), load(&one, 1), load(&other, 0)].map(|font| font.data);
+        assert!(data.iter().all(|file| Arc::ptr_eq(file, &data[0])));
+        assert_eq!(in_memory(&fonts), (1, SIZE));
+        drop((one, other));
+        assert_eq!(in_memory(&fonts), (1, SIZE), "a tree still has it");
+        drop(data);
+        assert_eq!(in_memory(&fonts), (0, 0), "nothing keeps it");
+
+        // Four files beside the largest, two of them for descriptions.
+        let doc = document();
+        load(&doc, 2);
+        for (font, key) in [(&normal, 0), (&bold, 24)] {
+            assert_eq!(pick(&doc, font), key);
+            load(&doc, key);
+        }
+        load(&doc, 4);
+        assert_eq!(fall_back(&doc, 'a', &normal, &[0]), Some(1));
+        assert_eq!(fall_back(&doc, '\u{4E03}', &normal, &[0]), Some(6));
+        assert_eq!(pick(&doc, &black), 26);
+        load(&doc, 6);
+        assert_eq!(in_memory(&fonts), (5, 5 * SIZE));
+
+        // No room is left: the closest face of a description stands in.
+        assert_eq!(pick(&doc, &normal), 0);
+        assert_eq!(pick(&doc, &black), 24);
+        assert_eq!(pick(&doc, &thin), 0);
+        assert_eq!(pick(&doc, &italic), 24);
+        // The faces that are there come first for a character.
+        assert_eq!(fall_back(&doc, 'a', &normal, &[0]), Some(1));
+        let there: Vec<_> = (0..8).collect();
+        assert_eq!(fall_back(&doc, 'a', &normal, &there), Some(24));
+        assert_eq!(fall_back(&doc, '\u{4E02}', &normal, &[0]), Some(4));
+        // With all of them tried, it is not 'a' that is missing: one more file
+        // may be read for the rest of the cluster.
+        let mut there = [&there[..], &[24]].concat();
+        assert_eq!(fall_back(&doc, 'a', &normal, &there), Some(8));
+        // Another file is read for a character that none of them has: the
+        // file replaced, or one that may follow it but not the stand-in.
+        assert_eq!(fall_back(&doc, '\u{4E09}', &normal, &[0]), Some(18));
+        assert_eq!(fall_back(&doc, '\u{4E0F}', &italic, &[0]), Some(30));
+        assert_eq!(fall_back(&doc, '\u{4E10}', &italic, &[0]), Some(32));
+        assert_eq!(fall_back(&doc, '\u{4E10}', &normal, &[0]), None);
+        load(&doc, 18);
+        assert_eq!(fall_back(&doc, '\u{4E09}', &normal, &[0]), Some(18));
+        assert_eq!(in_memory(&fonts), (6, 6 * SIZE));
+        there.push(18);
+        assert_eq!(fall_back(&doc, 'a', &normal, &there), None);
+
+        // The tries after the usual ones are bounded: two were above.
+        let many: Vec<_> = (0..=USUAL_TRIES as u64).map(|i| 6 + i).collect();
+        for _ in 0..3 {
+            assert_eq!(fall_back(&doc, '\u{4E09}', &normal, &many), Some(18));
+        }
+        assert_eq!(fall_back(&doc, '\u{4E09}', &normal, &many), None);
+        assert_eq!(fall_back(&doc, '\u{4E09}', &normal, &many[1..]), Some(18));
+        // A face that came as a fallback stands in too, once it was asked for.
+        drop(doc);
+        let doc = document();
+        assert_eq!(pick(&doc, &normal), 0);
+        for key in [0, 24] {
+            load(&doc, key);
+        }
+        assert_eq!(pick(&doc, &bold), 24);
+        for key in [2, 4, 6] {
+            load(&doc, key);
+        }
+        assert_eq!(pick(&doc, &black), 24);
+
+        drop(doc);
+        assert_eq!(in_memory(&fonts), (0, 0));
+        std::fs::remove_dir_all(&*DIR).unwrap();
+    }
+
+    /// An emoji's file may be larger than all others together.
+    #[test]
+    fn svg_font_files_leave_room_beside_a_large_one() {
+        let fonts = Fonts::new(|| Arc::new(Database::new()));
+        let doc = DocumentFonts::new(&fonts);
+        let mut db = Database::new();
+        let file = Source::File("other.ttf".into());
+        add_face(
+            &mut db,
+            file,
+            Style::Normal,
+            Weight::NORMAL,
+            Stretch::Normal,
+        );
+        let other = db.faces().next().unwrap();
+        for (bytes, largest, room) in [
+            (190 << 20, 190 << 20, true),
+            (300 << 20, 190 << 20, true),
+            (320 << 20, 190 << 20, false),
+            (128 << 20, 20 << 20, true),
+            (148 << 20, 20 << 20, false),
+        ] {
+            let held = Held {
+                bytes,
+                largest,
+                ..Held::default()
+            };
+            assert_eq!(doc.may_load(&held, other), room, "{bytes} bytes");
+        }
+    }
+
+    /// On this machine's fonts: a document that names all of them.
+    #[test]
+    fn svg_safety_text_in_every_font_holds_a_bounded_number_of_bytes() {
+        let db = &super::super::SYSTEM_FONTS;
+        let mut doc =
+            String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9">"#);
+        let mut largest = 0;
+        for face in db.faces() {
+            if let Source::File(path) = &face.source {
+                largest = largest.max(std::fs::metadata(path).map_or(0, |file| file.len()));
+            }
+            let family = &face.families[0].0;
+            if !family.contains(['&', '<', '"', '\'', ',']) {
+                let weight = face.weight.0;
+                doc +=
+                    &format!(r#"<text font-family="'{family}'" font-weight="{weight}">a</text>"#);
+            }
+        }
+        doc += "</svg>";
+        let fonts = Fonts::new(|| super::super::SYSTEM_FONTS.clone());
+        let document = DocumentFonts::new(&fonts);
+        let resolvers = usvg::Resolvers {
+            font: &document,
+            ..super::super::resolvers()
+        };
+        super::super::parse_with(doc.as_bytes(), &usvg::Options::default(), &resolvers).unwrap();
+        // The document keeps what it loaded until it is dropped.
+        let (_, bytes) = in_memory(&fonts);
+        assert!(
+            bytes < MAX_CLUSTER_BYTES + 2 * largest as usize,
+            "{bytes} bytes"
+        );
+        drop(resolvers);
+        drop(document);
+        assert_eq!(in_memory(&fonts), (0, 0));
     }
 }
