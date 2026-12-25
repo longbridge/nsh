@@ -2867,6 +2867,9 @@ fn touch_or_pen(
         info.ButtonChangeType.0,
         barrel,
     )?;
+    if step.kind == PointerKind::Down {
+        crate::touch_keyboard::touched(surface);
+    }
     if let Some(sample) = sample {
         crate::input::set_pen_sample(pointer, Some(sample));
     }
