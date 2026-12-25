@@ -9,6 +9,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.text.format.DateUtils;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -43,7 +44,7 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
     private boolean dragging;
     /** The seek bar follows the player: nothing the user did. */
     private boolean following;
-    /** When a screen reader last moved the seek bar. */
+    /** When a screen reader or a key last moved the seek bar. */
     private long steppedAt = -STEPPED;
     /** What the play / pause button shows, so an update that changes nothing sets nothing. */
     private boolean playing;
@@ -82,6 +83,7 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
         seek.setProgressBackgroundTintList(white);
         seek.setOnSeekBarChangeListener(this);
         seek.setAccessibilityDelegate(quiet);
+        seek.setOnKeyListener(this::stepping);
         times.addView(seek, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
         duration = label(times);
         addView(times, new LayoutParams(LayoutParams.MATCH_PARENT, dp(32)));
@@ -234,6 +236,14 @@ final class VideoControls extends LinearLayout implements SeekBar.OnSeekBarChang
             super.sendAccessibilityEventUnchecked(host, event);
         }
     };
+
+    /** Notes an arrow key before the seek bar takes it: the bar sends its event before it calls its listener. */
+    private boolean stepping(View bar, int key, KeyEvent event) {
+        if (key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            steppedAt = SystemClock.uptimeMillis();
+        }
+        return false;
+    }
 
     /** The same for the time, whose text changes every second. */
     private static final AccessibilityDelegate QUIET_TEXT = new AccessibilityDelegate() {

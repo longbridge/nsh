@@ -7,6 +7,7 @@ import android.app.UiAutomation;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.accessibility.AccessibilityEvent;
@@ -103,6 +104,14 @@ public final class VideoExplorationRegression extends Instrumentation {
         SystemClock.sleep(600);
         check(clock.sought > 0, "a service moves the seek bar");
         check(!said.isEmpty(), "a service's move of the seek bar is silent");
+        SystemClock.sleep(1000);
+        said.clear();
+        clock.sought = 0;
+        onMain(() -> seekBar(controls[0]).dispatchKeyEvent(
+                new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT)));
+        SystemClock.sleep(600);
+        check(clock.sought > 0, "an arrow key moves the seek bar");
+        check(!said.isEmpty(), "an arrow key's move of the seek bar is silent");
         getUiAutomation().setOnAccessibilityEventListener(null);
     }
 
