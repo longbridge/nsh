@@ -1626,18 +1626,21 @@ function setTextColor(el, color) {
  * link (`role="link"`). Each link's elements are kept in its `parts`, in
  * text order: the first is its stop of Tab (`linkStops`).
  */
-function fillRun(run, text, parts, links) {
-  if (!parts) {
-    run.textContent = text;
+function fillRun(run, text, parts, links, join = 0) {
+  run._join = join || 0;
+  const lead = (join & 1) ? "\u200d" : "";
+  const tail = (join & 2) ? "\u200d" : "";
+  if (!parts?.length) {
+    run.textContent = lead + text + tail;
     return;
   }
   let at = 0;
   for (const [from, to, index] of parts) {
-    if (from > at) run.append(text.slice(at, from));
+    if (from > at) run.append((at === 0 ? lead : "") + text.slice(at, from));
     const link = links[index];
     const presses = PRESS_EVENTS.some((e) => link.events?.has(e));
     const el = document.createElement(presses && link.address ? "a" : "span");
-    el.textContent = text.slice(from, to);
+    el.textContent = (from === 0 ? lead : "") + text.slice(from, to) + (to === text.length ? tail : "");
     el._link = link;
     (link.parts ??= []).push(el);
     if (el.localName === "a") {
@@ -1655,7 +1658,7 @@ function fillRun(run, text, parts, links) {
     run.append(el);
     at = to;
   }
-  if (at < text.length) run.append(text.slice(at));
+  if (at < text.length) run.append(text.slice(at) + tail);
 }
 
 /** The text node and offset of character `offset` of a run. */
@@ -3156,12 +3159,15 @@ class Player {
         if (!el?.isConnected) return null;
         for (const run of el.querySelectorAll(":scope > .nsh-run")) {
           if (run._start == null) continue;
+          const lead = (run._join & 1) ? 1 : 0;
+          const tail = (run._join & 2) ? 1 : 0;
+          const len = run.textContent.length - lead - tail;
           const from = Math.max(query.start - run._start, 0);
-          const to = Math.min(query.end - run._start, run.textContent.length);
+          const to = Math.min(query.end - run._start, len);
           if (from >= to) continue;
           const range = document.createRange();
-          range.setStart(...runPoint(run, from));
-          range.setEnd(...runPoint(run, to));
+          range.setStart(...runPoint(run, lead + from));
+          range.setEnd(...runPoint(run, lead + to));
           const r = range.getBoundingClientRect();
           return [r.left, r.top, r.width, r.height];
         }
@@ -5432,14 +5438,16 @@ class Player {
       el.insertBefore(span, before ?? null);
       spans.push(span);
     }
-    runs.forEach(([x, y, text, style, start, , after, height, rtl, spread], i) => {
+    runs.forEach(([x, y, text, style, start, , after, height, rtl, spread, join], i) => {
       const span = spans[i];
       const name = this.styleClass(styles[style]);
       const className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       if (span.className !== className) span.className = className;
       span._styleClass = name || null;
       this.placeRun(span, name, cx + x, cy + y, height, spread);
-      if (span.firstChild.data !== text) span.firstChild.data = text;
+      span._join = join || 0;
+      const drawn = ((join & 1) ? "\u200d" : "") + text + ((join & 2) ? "\u200d" : "");
+      if (span.firstChild.data !== drawn) span.firstChild.data = drawn;
       span._start = start;
       span._run = i;
       if (after) span._after = after;
@@ -5495,13 +5503,13 @@ class Player {
     // of its `focus:` state, new characters): its new element takes it.
     const active = document.activeElement;
     const focused = active?._link && el.contains(active) ? active._link.node : null;
-    runs.forEach(([x, y, text, style, start, parts, after, height, rtl, spread], i) => {
+    runs.forEach(([x, y, text, style, start, parts, after, height, rtl, spread, join], i) => {
       const span = document.createElement("span");
       const name = this.styleClass(styles[style]);
       span.className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       span._styleClass = name || null;
       this.placeRun(span, name, cx + x, cy + y, height, spread);
-      fillRun(span, text, parts, spans);
+      fillRun(span, text, parts, spans, join);
       // Where its characters are in the text (UTF-16, as JS strings).
       span._start = start;
       // Which run it is (attachments' copy texts name it).
@@ -7965,6 +7973,8 @@ class Player {
     if (cs.spacing) cx.letterSpacing = `${cs.spacing}px`;
     // The spaces of a justified line, as wide as on the page.
     cx.wordSpacing = run.style.wordSpacing || "0px";
+    cx.direction = run.classList.contains("nsh-rtl") ? "rtl" : "ltr";
+    cx.textAlign = "left";
     const text = run.textContent;
     // Its baseline as the DOM lays it out, which canvas rounds otherwise (`fontMetrics`).
     let ascent = this.metricsCache?.get(cs.measured)?.[0];
@@ -15801,8 +15811,12 @@ class Player {
     let inline = null;
     for (const run of find ? scope.querySelectorAll(".nsh-run") : this._runsForRange(scope, range)) {
       if (!(find || range.intersectsNode(run)) || !ctx.isSelectable(run)) continue;
-      // A link's characters are in a span inside the run.
-      const chars = run.textContent;
+      // A link's characters are in a span inside the run; edge joiners
+      // (`_join`) shape cursive runs in the DOM without being copied.
+      const lead = (run._join & 1) ? 1 : 0;
+      const tail = (run._join & 2) ? 1 : 0;
+      const drawn = run.textContent;
+      const chars = lead || tail ? drawn.slice(lead, drawn.length - tail) : drawn;
       if (!chars) continue;
       if (run.parentNode !== text) {
         text = run.parentNode;
@@ -15816,8 +15830,9 @@ class Player {
         }
         inline = outer;
       }
-      const from = !find && run.contains(range.startContainer) ? runOffset(run, range.startContainer, range.startOffset) : 0;
-      const to = !find && run.contains(range.endContainer) ? runOffset(run, range.endContainer, range.endOffset) : chars.length;
+      const at = (node, offset) => Math.max(0, Math.min(chars.length, runOffset(run, node, offset) - lead));
+      const from = !find && run.contains(range.startContainer) ? at(range.startContainer, range.startOffset) : 0;
+      const to = !find && run.contains(range.endContainer) ? at(range.endContainer, range.endOffset) : chars.length;
       reached.push([run, chars, from, to]);
     }
     take(reached, inline);

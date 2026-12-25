@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, CLASSES };`)}`
+const { Player, SIDE_STALL_MS, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, CLASSES } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, SIDE_STALL_MS, keyCode, runtimeSheet, charLength, clipChars, webNetwork, webAccent, imageDensity, inlineUrl, cssFont, cssClass, measureBatch, fillRun, CLASSES };`)}`
 );
 
 test("the accent color is the browser's AccentColor in each appearance, none without one", () => {
@@ -13810,6 +13810,197 @@ test("the deadline query waits for the engine call it was reached from (#6653)",
   // Outside any call it still runs at once.
   player.keepDeadline();
   assert.deepEqual(log, ["apply", "applied", "deadline", "deadline"]);
+});
+
+test("cursive edge joiners wrap DOM runs and links while keeping aria-label and copied selections clean", (t) => {
+  const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  globalThis.document = runDocument("https://site.test/app/");
+  globalThis.document.createTextNode = (s) => ({ nodeType: 3, data: String(s) });
+
+  const { player } = fakePlayer();
+  player.siteBase = "https://site.test/app/";
+  player.styleClass = () => null;
+  player.lineBreaks = () => {};
+  player.installLinkHover = () => {};
+
+  // 1. `op_t` + `replaceRuns`: DOM text gets synthetic U+200D at joined edges,
+  // while `_textLabel` and `aria-label` stay free of synthetic joiners.
+  const attrs = new Map();
+  let frag = null;
+  const el = {
+    _id: 9,
+    _animation: {},
+    attrs,
+    style: {},
+    children: [],
+    childNodes: [],
+    classList: { toggle() {} },
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+    querySelectorAll: () => [],
+    insertBefore(f) {
+      frag = f;
+      el.children = f.childNodes;
+      el.childNodes = f.childNodes;
+    },
+  };
+  player.view = () => el;
+  // `[x, y, text, style, start, parts, after, height, rtl, spread, join]`
+  const joinedRuns = [
+    [80, 0, "ال", 0, 0, null, null, null, true, null, 2],
+    [0, 0, "قطار", 1, 2, null, null, null, true, null, 1],
+  ];
+  player.op_t(["t", 9, 0, 0, 104, 24, joinedRuns, [null, null], true, null]);
+  assert.equal(el._textLabel, "القطار");
+  assert.equal(attrs.get("aria-label"), "القطار");
+  assert.equal(frag.childNodes[0].textContent, "ال\u200d");
+  assert.equal(frag.childNodes[0]._join, 2);
+  assert.equal(frag.childNodes[1].textContent, "\u200dقطار");
+  assert.equal(frag.childNodes[1]._join, 1);
+
+  // 2. `updateRuns` updates synthetic joiners in place and clears them when unjoined.
+  const makeLiveSpan = (text, join) => {
+    const node = { nodeType: 3, data: ((join & 1) ? "\u200d" : "") + text + ((join & 2) ? "\u200d" : ""), nextSibling: null };
+    return {
+      className: "nsh-run nsh-rtl",
+      style: {},
+      firstChild: node,
+      nextSibling: null,
+      _join: join,
+      classList: { contains: (c) => c === "nsh-run" },
+      remove() {},
+    };
+  };
+  const spans = [makeLiveSpan("ال", 2), makeLiveSpan("قطار", 1)];
+  spans[0].nextSibling = spans[1];
+  const liveEl = {
+    _animation: {},
+    children: spans,
+    childNodes: spans,
+    querySelectorAll: () => spans,
+  };
+  assert.equal(
+    player.updateRuns(
+      liveEl,
+      0,
+      0,
+      [
+        [93, 0, "ا", 0, 0, null, null, null, true],
+        [0, 0, "لقطار", 1, 1, null, null, null, true],
+      ],
+      [null, null],
+      null,
+      null,
+    ),
+    true,
+  );
+  assert.equal(spans[0].firstChild.data, "ا");
+  assert.equal(spans[0]._join, 0);
+  assert.equal(spans[1].firstChild.data, "لقطار");
+  assert.equal(spans[1]._join, 0);
+
+  // 3. `fillRun` with inline links places synthetic U+200D at the outer edges of
+  // edge link elements while interpreting `[from, to]` in clean text coordinates.
+  const runEdgeLinks = globalThis.document.createElement("span");
+  fillRun(
+    runEdgeLinks,
+    "قطار",
+    [[0, 2, 0], [2, 4, 1]],
+    [
+      { node: 20, events: new Set(["onPress"]), address: "https://site.test/a" },
+      { node: 21, events: new Set(["onPress"]), address: null },
+    ],
+    3,
+  );
+  assert.equal(runEdgeLinks._join, 3);
+  assert.equal(runEdgeLinks.textContent, "\u200dقطار\u200d");
+  assert.equal(runEdgeLinks.childNodes[0].localName, "a");
+  assert.equal(runEdgeLinks.childNodes[0].textContent, "\u200dقط");
+  assert.equal(runEdgeLinks.childNodes[1].localName, "span");
+  assert.equal(runEdgeLinks.childNodes[1].textContent, "ار\u200d");
+
+  const runMidLink = globalThis.document.createElement("span");
+  fillRun(
+    runMidLink,
+    "قطار",
+    [[1, 3, 0]],
+    [{ node: 22, events: new Set(["onPress"]), address: "https://site.test/b" }],
+    3,
+  );
+  assert.equal(runMidLink.textContent, "\u200dقطار\u200d");
+  assert.equal(runMidLink.childNodes[0], "\u200dق");
+  assert.equal(runMidLink.childNodes[1].textContent, "طا");
+  assert.equal(runMidLink.childNodes[2], "ر\u200d");
+
+  // 4. `selectedText` and `selectionStart` strip synthetic leading/trailing U+200D,
+  // preserve user-authored emoji ZWJs (`👨‍👩‍👧‍👦`), and keep `_copyTexts` aligned.
+  globalThis.getComputedStyle = () => ({ visibility: "visible" });
+  const parent = {
+    _copyTexts: [[2, "[icon]", 0, 0]],
+    getBoundingClientRect: () => ({ top: 0, bottom: 24 }),
+  };
+  const copyRuns = [
+    { _run: 0, _start: 0, _join: 2, textContent: "ال\u200d", parentNode: parent },
+    { _run: 1, _start: 3, _join: 3, textContent: "\u200dق\u200d", parentNode: parent },
+    { _run: 2, _start: 4, _join: 1, _after: "\n", textContent: "\u200dطار 👨‍👩‍👧‍👦", parentNode: parent },
+  ];
+  for (const r of copyRuns) r.contains = (node) => node === r;
+  const area = {
+    contains: (node) => node === area || copyRuns.includes(node),
+    querySelectorAll: () => copyRuns,
+    childNodes: copyRuns,
+  };
+  player.root = area;
+  player.selectableText = () => true;
+  player.areaOf = () => area;
+
+  const pos = (node, off) => (node === area ? (off === 0 ? -1 : Infinity) : copyRuns.indexOf(node) * 1000 + off);
+  class Range {
+    setStart(node, offset) { [this.startContainer, this.startOffset] = [node, offset]; }
+    setEnd(node, offset) { [this.endContainer, this.endOffset] = [node, offset]; }
+    intersectsNode(run) {
+      const base = copyRuns.indexOf(run) * 1000;
+      return base <= pos(this.endContainer, this.endOffset)
+        && base + run.textContent.length >= pos(this.startContainer, this.startOffset);
+    }
+    toString() { return "x".repeat(this.endOffset); }
+  }
+  globalThis.document.createRange = () => new Range();
+  let selRange = new Range();
+  globalThis.getSelection = () => ({ rangeCount: 1, isCollapsed: false, anchorNode: copyRuns[0], getRangeAt: () => selRange });
+
+  // Full selection strips every synthetic joiner, keeps `[icon]` and keeps all 3 ZWJs in `👨‍👩‍👧‍👦`.
+  selRange.setStart(copyRuns[0], 0);
+  selRange.setEnd(copyRuns[2], copyRuns[2].textContent.length);
+  assert.equal(player.selectedText(area, selRange), "ال[icon]قطار 👨‍👩‍👧‍👦\n");
+  assert.equal(player.selectionStart(area), 0);
+
+  // Partial selection starting at `'ل'` (DOM offset 1 in run 0) and ending after `'ط'`
+  // (DOM offset 2 in run 2, after its leading synthetic U+200D).
+  parent._copyTexts = null;
+  selRange = new Range();
+  selRange.setStart(copyRuns[0], 1);
+  selRange.setEnd(copyRuns[2], 2);
+  assert.equal(player.selectedText(area, selRange), "لقط");
+  assert.equal(player.selectionStart(area), 1);
+
+  // Starting after the leading synthetic U+200D of run 2, it is not counted in the start.
+  selRange = new Range();
+  selRange.setStart(copyRuns[2], 2);
+  selRange.setEnd(copyRuns[2], 4);
+  assert.equal(player.selectedText(area, selRange), "ار");
+  assert.equal(player.selectionStart(area), 4);
+
+  // Ending right before a trailing synthetic U+200D still counts as the end of the run (`_after`).
+  copyRuns[0]._after = " ";
+  selRange = new Range();
+  selRange.setStart(copyRuns[0], 0);
+  selRange.setEnd(copyRuns[0], 2);
+  assert.equal(player.selectedText(area, selRange), "ال ");
 });
 
 test("textDrag and its temporary mending class clear on pointerup, pointercancel, blur, released move and reset", () => {

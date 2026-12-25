@@ -808,7 +808,11 @@ clamp shows holds the rest of its paragraph and is cut at the box for the ellips
 native backends cut it (`tests/text_engine`). An empty text is one line of its own style (font and line height), so it
 is as tall as the line that fills in.
 
-Each run is a span placed at its position. The characters a line broke at (the space a soft break ate, a hard
+Each run is a span placed at its position. Where a style boundary cuts between two cursive letters that join across it
+(Unicode Section 9.2, `src/text/joining.rs`), the run carries an edge mask (`Run::join`) and is measured and drawn with
+a synthetic U+200D on that side so its isolated span takes the joined glyph in Chromium (`aria-label`, caret and hit
+offsets, and copied selections read the clean text without it; Firefox/Gecko leaves runs consistently unjoined under
+`unicode-bidi: bidi-override` and fallback-font boundaries, and WebKit has not been verified). The characters a line broke at (the space a soft break ate, a hard
 break's newline: a run's `after`) stand between the spans as text nodes (`Player.lineBreaks`), so a text's
 `textContent` and its `aria-label` read as the text was written ("it now brings", never "it nowbrings"), which is
 what search engines and screen readers get; beside absolutely placed spans that whitespace collapses and shows nothing.
