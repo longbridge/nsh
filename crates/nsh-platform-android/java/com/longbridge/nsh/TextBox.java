@@ -477,27 +477,45 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /** Whether Tab stops at the link: some of its characters show, which {@code numberOfLines} can cut away. */
     boolean linkStop(int node) {
         int i = linkIndex(node);
-        return i >= 0 && linkStops[i] && linkBounds(node) != null;
+        return i >= 0 && linkStops[i] && linkShows(i);
+    }
+
+    /**
+     * Whether some of link {@code i}'s characters show. Tab asks this of every link in the window, so where nothing
+     * cuts the link's lines, the lines say so: its boxes take far longer.
+     */
+    private boolean linkShows(int i) {
+        int start = links[i * 3], end = links[i * 3 + 1];
+        if (layout == null || start >= end) return false;
+        int last = layout.getLineForOffset(end - 1);
+        boolean whole = layout.getLineBottom(last) <= shownHeight;
+        for (int line = last; whole && line >= 0; line--) {
+            whole = layout.getEllipsisCount(line) == 0;
+            if (layout.getLineStart(line) <= start) break;
+        }
+        return whole || linkBounds(linkNode(i)) != null;
     }
 
     /** The links Tab stops at (their nodes) in text order, one inside another after the one around it. */
     int[] linkStops() {
         int count = 0;
-        int[] nodes = new int[linkStops.length];
+        int[] stops = new int[linkStops.length];
         for (int i = 0; i < linkStops.length; i++) {
-            if (!linkStop(linkNode(i))) continue;
+            if (!linkStops[i] || !linkShows(i)) continue;
             int at = count++;
             // The core lists a link after those inside it.
             for (; at > 0; at--) {
-                int before = linkIndex(nodes[at - 1]);
+                int before = stops[at - 1];
                 int order = Integer.compare(links[before * 3], links[i * 3]);
                 if (order == 0) order = Integer.compare(links[i * 3 + 1], links[before * 3 + 1]);
                 if (order <= 0) break;
-                nodes[at] = nodes[at - 1];
+                stops[at] = before;
             }
-            nodes[at] = linkNode(i);
+            stops[at] = i;
         }
-        return java.util.Arrays.copyOf(nodes, count);
+        int[] nodes = new int[count];
+        for (int i = 0; i < count; i++) nodes[i] = linkNode(stops[i]);
+        return nodes;
     }
 
     /** The bounds (view pixels) of the link's characters that show, or null when none does. */
