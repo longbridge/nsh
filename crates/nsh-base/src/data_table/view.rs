@@ -419,6 +419,10 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
     let (press, hover, menu) = (dt.clone(), dt.clone(), dt.clone());
     let indicator_dt = dt.clone();
     let wheel = dt.clone();
+    let scaled = {
+        let dt = dt.clone();
+        move || is_desktop() && !dt.web_desktop && dt.scaled()
+    };
     let (leave, focus, blur) = (dt.clone(), dt.clone(), dt.clone());
     scroll()
         .element_ref(&dt.vscroll)
@@ -548,14 +552,20 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
                                     }
                                 })
                                 .on_mouse_leave(move |_: &MouseEvent| leave.hover_left())
-                                .when(is_desktop() && !dt.web_desktop, |v| {
-                                    v.on_wheel(move |e: &nsh_core::WheelEvent| {
-                                        wheel.pan_by_wheel(e)
-                                    })
-                                })
                                 .on_context_menu(move |e: &ContextMenuEvent| {
                                     menu.context_menu(e.position, e.page_position)
-                                }),
+                                })
+                                // The scroll views take the wheel, and pass it
+                                // on where the table cannot move. Those of a
+                                // desktop's scaled extent would take the
+                                // content several times as far as the fingers
+                                // (`axis.rs`): the table moves them there.
+                                .child(when(scaled, move || {
+                                    let wheel = wheel.clone();
+                                    view().absolute().inset_0().on_wheel(
+                                        move |e: &nsh_core::WheelEvent| wheel.pan_by_wheel(e),
+                                    )
+                                })),
                         ),
                 ),
         )
@@ -2554,10 +2564,16 @@ fn overlays(dt: Dt) -> impl IntoElement {
                     // which scrolls the columns.
                     .pointer_events(PointerEvents::BoxNone)
                     // What the app put in it lies over the hit layer, not
-                    // in it: a wheel there moves the columns from here.
+                    // in it: a wheel there moves the columns from here, and
+                    // one along the rows, of which there are none, is the
+                    // page's around the table.
+                    .pan_activation(columns_pan())
                     .on_wheel({
                         let dt = wheel_dt.clone();
                         move |e: &nsh_core::WheelEvent| {
+                            if !along_columns(e) {
+                                return;
+                            }
                             let g = untracked(|| dt.geo());
                             let delta = super::controller::wheel_points(e, px(g.row_height));
                             let max = (g.x.extent() - g.x.viewport).max(0.0) as f32;
@@ -2578,16 +2594,36 @@ fn overlays(dt: Dt) -> impl IntoElement {
         }))
         .child(when(loading, move || {
             let wheel = dt.clone();
+            // Decided once: made again, what the app put here would start over.
+            let rows = untracked(|| dt.rows_axis());
+            let rows_scroll = rows.total > rows.viewport;
             view()
                 .absolute()
                 .inset_0()
                 // As over the empty state: the rows around what the app put
                 // in it stay the hit layer's, and a wheel over that moves
-                // the table from here.
+                // the table from here, or the page around it where all the
+                // rows show.
                 .pointer_events(PointerEvents::BoxNone)
-                .on_wheel(move |e: &nsh_core::WheelEvent| wheel.pan_by_wheel(e))
+                .when(!rows_scroll, |v| v.pan_activation(columns_pan()))
+                .on_wheel(move |e: &nsh_core::WheelEvent| {
+                    if rows_scroll || along_columns(e) {
+                        wheel.pan_by_wheel(e);
+                    }
+                })
                 .child(props.loading_view.place(|slot| slot))
         }))
+}
+
+/// Whether wheel `e` moves mostly along the columns.
+fn along_columns(e: &nsh_core::WheelEvent) -> bool {
+    let delta = super::controller::wheel_points(e, px(1.0));
+    delta.x.0.abs() > delta.y.0.abs()
+}
+
+/// Takes wheels along the columns only ([`nsh_core::input::wheel_along`]).
+fn columns_pan() -> PanActivation {
+    PanActivation::horizontal(nsh_core::input::PAN_SLOP, nsh_core::input::PAN_SLOP)
 }
 
 /// `points` on the nearest device pixel, as layout rounds frames
