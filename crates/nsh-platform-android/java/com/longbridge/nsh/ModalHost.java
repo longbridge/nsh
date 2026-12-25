@@ -230,6 +230,7 @@ final class ModalHost {
             window.setWindowAnimations(0);
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            SystemUi.matchSecure(mounter.host, window);
             if (!WindowSetup.systemDrawsEdgeToEdge(Build.VERSION.SDK_INT, context.getApplicationInfo().targetSdkVersion)) {
                 LegacySystemBars.edgeToEdge(window);
             }

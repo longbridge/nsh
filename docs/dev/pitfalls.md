@@ -959,6 +959,10 @@ Things that were found the hard way. Read the section of the area you change bef
   activity's pre-draw, or code `post`ed to the container, land one frame late: the dialog draws once at rest first
   (#5263). Held looks listen on each held view's window (`Mounter.listenForHeld`), and `ModalHost` starts its entrance
   from a one-shot pre-draw on the container. `tests/modal-first-frame/run.py` checks both on a device or emulator.
+- **Android, a window over a secure one**: `FLAG_SECURE` is each window's own. A modal's dialog and an alert are windows
+  beside the activity's, so over a host that forbids screenshots they were in them. `SystemUi.matchSecure` gives them
+  the flag of the window the view is in, which may be a dialog of the host's. A menu's popup is a child of that window,
+  and the system leaves it out with its parent. `tests/dialog-secure/run.py` checks all three on a device or emulator.
 - **Android, a backdrop in a modal**: a modal's content is in a dialog window of its own, and a view's
   `getRootView()` is that window's root, which holds nothing of the app under it. A `backdropFilter` that records only
   its own window's tree blurs an empty, transparent backdrop there, and the app shows through sharp. `Backdrop` draws

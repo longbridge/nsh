@@ -9,9 +9,11 @@ import android.os.Build;
 import android.text.SpannableString;
 import android.text.style.ForegroundColorSpan;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 
 /** System UI driven from JS: the status bar, alerts and action sheets. */
 final class SystemUi {
@@ -23,6 +25,22 @@ final class SystemUi {
             context = ((ContextWrapper) context).getBaseContext();
         }
         return null;
+    }
+
+    /**
+     * Keeps {@code window}, about to show over {@code app}, out of screenshots, recordings and Recents where the
+     * window {@code app} is in is kept out of them ({@code FLAG_SECURE}): the flag is each window's own. That window
+     * is the activity's, or a dialog of the host's.
+     */
+    static void matchSecure(View app, Window window) {
+        ViewGroup.LayoutParams at = app.getRootView().getLayoutParams();
+        if (!(at instanceof WindowManager.LayoutParams)) {
+            // In no window yet: an activity made again shows its dialogs anew before its own window.
+            Activity activity = activity(app.getContext());
+            if (activity == null) return;
+            at = activity.getWindow().getAttributes();
+        }
+        window.setFlags(((WindowManager.LayoutParams) at).flags, WindowManager.LayoutParams.FLAG_SECURE);
     }
 
     /**
@@ -208,8 +226,11 @@ final class SystemUi {
             shown.getWindow().setSoftInputMode(
                     android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         }
-        // The alert takes the focus from the activity's window: the app keeps it (`lifecycle()`).
-        if (shown.getWindow() != null) AppFocus.watch(shown.getWindow().getDecorView());
+        if (shown.getWindow() != null) {
+            matchSecure(mounter.host, shown.getWindow());
+            // The alert takes the focus from the activity's window: the app keeps it (`lifecycle()`).
+            AppFocus.watch(shown.getWindow().getDecorView());
+        }
         shown.show();
         TestAgent.shownDialog = shown;
         mounter.dialogs.put(dialogId, shown);
