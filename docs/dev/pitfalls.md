@@ -161,7 +161,8 @@ Things that were found the hard way. Read the section of the area you change bef
 - **The platform's own clamp reaches the core late**: when a viewport grows (the keyboard goes away), the scroll view
   clamps the offset itself, over the frame's animation, and its reports arrive after commits that follow at once (a phone
   turned with the keyboard up). A relative `ScrollBy` from the offset before the clamp counts it twice, so a list that
-  follows its end takes itself for no further than the end it last anchored to (`ListState::clamp_to_anchored_end`).
+  follows its end, a bottom-aligned one too, takes itself for no further than the end it last anchored to
+  (`ListState::clamp_to_anchored_end`).
   It sends no scroll for the growth itself: that would jump ahead of the frame's animation.
 - **Scroll reports can predate the core's own scrolls**: each report carries how many `ScrollBy` / list `ScrollTo` the view
   has applied (`EngineControl::scroll(.., applied)`), and the core adds the ones still pending; otherwise a stale offset
@@ -622,6 +623,12 @@ Things that were found the hard way. Read the section of the area you change bef
   to the new one, so nothing keeps the old activity. Windows of the activity's own (modal dialogs, alerts, menus,
   date pickers) must leave the old activity before it is destroyed, or they leak with it (`WindowLeaked`); code that
   needs the `Activity` unwraps the context (`SystemUi.activity`), never tests `instanceof Activity`.
+- **Android, bold text** (Android 12+, `Configuration.fontWeightAdjustment`): only `TextView` follows it by itself, and it
+  adds to the weight of whatever typeface it is given. `TextLayouts.typeface` adds the same for NSH's own texts,
+  canvases and measuring; a `TextView` (an input's `EditText`, a tab's label) is given `plainTypeface` or `weighted`, or
+  it is made heavier twice. An input's paint then takes `typeface`: `TextView` thickens the glyphs of a registered font
+  where `TextLayouts` picks its heavier face, of another width than the engine measured.
+  `tests/bold-text/run.py` checks it on a device or emulator.
 - **Android, borders and paths on the render thread**: Skia draws a rectangle or a round rectangle (`drawRect`,
   `drawRoundRect`, a path made by `addRoundRect`) as an analytic op, but any other path (an outer-minus-inner ring, a
   continuous corner) as `TriangulatingPathOp`, antialiased through a path atlas that a page of them fills
@@ -952,10 +959,6 @@ Things that were found the hard way. Read the section of the area you change bef
   activity's pre-draw, or code `post`ed to the container, land one frame late: the dialog draws once at rest first
   (#5263). Held looks listen on each held view's window (`Mounter.listenForHeld`), and `ModalHost` starts its entrance
   from a one-shot pre-draw on the container. `tests/modal-first-frame/run.py` checks both on a device or emulator.
-- **Android, the bars over a dialog**: the system bars follow the window with the focus, so a modal's dialog window
-  brought back the ones a host had hidden. The dialog hides the navigation bar where the app's window does
-  (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`).
-  `tests/dialog-bars/run.py` checks both on a device or emulator.
 - **Android, a backdrop in a modal**: a modal's content is in a dialog window of its own, and a view's
   `getRootView()` is that window's root, which holds nothing of the app under it. A `backdropFilter` that records only
   its own window's tree blurs an empty, transparent backdrop there, and the app shows through sharp. `Backdrop` draws
@@ -964,6 +967,10 @@ Things that were found the hard way. Read the section of the area you change bef
   `Window.setBackgroundBlurRadius` is not used: it blurs the whole window rather than the view's shape, and the system
   turns cross-window blur off on some devices and in battery saver. `tests/dialog-backdrop/run.py` checks it on a
   device or emulator.
+- **Android, the bars over a dialog**: the system bars follow the window with the focus, so a modal's dialog window
+  brought back the ones a host had hidden. The dialog hides the navigation bar where the app's window does
+  (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`).
+  `tests/dialog-bars/run.py` checks both on a device or emulator.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive

@@ -558,18 +558,18 @@ adb reverse tcp:8790 tcp:8790
   `adjustResize`；若使用 `adjustPan`，系统会改为平移整个窗口。
 - **安全区域。** 视图只把与它重叠的系统栏和键盘部分作为 insets 上报，所以位于工具栏下方的 `NshView` 不会有顶部
   inset。如需全面屏（edge-to-edge）内容，请在系统栏后方绘制，并让应用使用 `env(safe-area-inset-*)` 内边距 / `safeAreaInsets()`（Rust 中是 `safe_area()`）。
+- **隐藏的系统栏。** 应用的弹窗或提示框打开时，宿主隐藏的状态栏和导航栏仍然隐藏。应用自己设置了
+  [`statusBar`](../modules/nsh-base.md#status-bar) 时，状态栏由应用决定。
 - **配置变更。** 旋转屏幕或切换主题时，Activity 被重建会销毁该视图，应用随之从头启动。若要让它保持运行，请声明由
   Activity 自行处理的配置变更；打包出的 NSH 应用使用的是：
 
   ```xml
   <activity android:name=".MainActivity"
-      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection"
       android:windowSoftInputMode="adjustResize" />
   ```
 
-  `NshView` 会自行适应新的尺寸、配色方案、字体缩放、显示密度和布局方向，应用状态保持不变。滚动位置会按逻辑坐标恢复，并限制在新的内容范围内；吸顶视图和已打开的模态窗口也会适应新的密度。
-- **隐藏的系统栏。** 应用的弹窗或提示框打开时，宿主隐藏的状态栏和导航栏仍然隐藏。应用自己设置了
-  [`statusBar`](../modules/nsh-base.md#status-bar) 时，状态栏由应用决定。
+  `NshView` 会自行适应新的尺寸、配色方案、字体缩放、粗体文字设置、显示密度和布局方向，应用状态保持不变。`fontWeightAdjustment`（粗体文字设置）需要 `compileSdk` 31 或更高，低于 31 时请去掉它。滚动位置会按逻辑坐标恢复，并限制在新的内容范围内；吸顶视图和已打开的模态窗口也会适应新的密度。
 - **生命周期。** 宿主 Activity 或 Fragment 销毁时调用 `destroy()`。
 
 ## 另请参阅

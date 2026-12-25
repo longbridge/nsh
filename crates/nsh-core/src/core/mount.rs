@@ -418,6 +418,7 @@ impl<M: TextEngine> Core<M> {
             || node.hidden_in_text
             || node.list.as_ref().is_some_and(|l| l.parent)
             || node.has_overlay_props()
+            || node.rare().selection_margins != (Points::ZERO, Points::ZERO)
         {
             flags |= dirty::VIEW_PROPS;
         }
