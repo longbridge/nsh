@@ -295,3 +295,4 @@ jobs:
           run examples/gallery/tests/environment.test.tsx --filter appearance
           # On the virtual display `nsh` starts itself.
           env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- ./target/debug/nsh test examples/counter --target linux --headless
+          env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- ./target/debug/nsh test examples/gallery/tests/popover-tab-order.test.tsx --target linux --headless
