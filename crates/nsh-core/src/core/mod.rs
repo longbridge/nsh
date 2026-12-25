@@ -1773,9 +1773,14 @@ struct LaidText {
 }
 
 impl<P> TextContext<P> {
+    #[cfg(test)]
     fn new(text: Arc<AttributedText>) -> Self {
+        Self::new_for(text, false)
+    }
+
+    fn new_for(text: Arc<AttributedText>, merge_paint_spans: bool) -> Self {
         Self {
-            layout_hash: text.layout_hash(),
+            layout_hash: text.layout_hash_for(merge_paint_spans),
             alignments: Default::default(),
             options: Default::default(),
             spacers: Vec::new(),

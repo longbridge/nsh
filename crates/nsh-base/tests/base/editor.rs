@@ -13,8 +13,8 @@ use std::{
 };
 
 use nsh_base::editor::{
-    Editor, EditorApi, EditorCommand, EditorEvent, EditorFoldRange, EditorPosition, EditorSearch,
-    EditorSearchResult, EditorSelection, editor,
+    Editor, EditorApi, EditorChange, EditorCommand, EditorEdit, EditorEvent, EditorFoldRange,
+    EditorPosition, EditorSearch, EditorSearchResult, EditorSelection, editor,
 };
 use nsh_core::{
     AccessibilityValue, MountItem, NodeId, PayloadValue, PointerEvents, Size,
@@ -109,8 +109,8 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 scrolls.update(|n| *n += 1);
             }
         })
-        .on_change(move |text: &SharedString| {
-            value.set(text.to_string());
+        .on_change(move |e: &EditorChange| {
+            value.set(e.value.to_string());
             changes.update(|n| *n += 1);
         })
         .on_selection_change(move |all: &Vec<EditorSelection>| selections.set(selections_text(all)))
@@ -728,9 +728,9 @@ fn LaggingParent() -> impl IntoElement {
             view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
                 editor()
                     .value(move || SharedString::from(value.get()))
-                    .on_change(move |text: &SharedString| {
-                        last.set(text.to_string());
-                        queue.update(|q| q.push_back(text.to_string()));
+                    .on_change(move |e: &EditorChange| {
+                        last.set(e.value.to_string());
+                        queue.update(|q| q.push_back(e.value.to_string()));
                     })
                     .size_full(),
             ),
@@ -838,7 +838,7 @@ fn NonEchoingDraftParent() -> impl IntoElement {
             view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
                 editor()
                     .value(move || SharedString::from(draft.get()))
-                    .on_change(move |text: &SharedString| last.set(text.to_string()))
+                    .on_change(move |e: &EditorChange| last.set(e.value.to_string()))
                     .component_ref(&ed)
                     .size_full(),
             ),
@@ -884,7 +884,7 @@ fn NonEchoingInitialDraftParent() -> impl IntoElement {
             view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
                 editor()
                     .value(move || SharedString::from(draft.get()))
-                    .on_change(move |text: &SharedString| last.set(text.to_string()))
+                    .on_change(move |e: &EditorChange| last.set(e.value.to_string()))
                     .component_ref(&ed)
                     .size_full(),
             ),
@@ -951,7 +951,7 @@ fn ResetAfterBurstParent() -> impl IntoElement {
             view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
                 editor()
                     .value(move || SharedString::from(value.get()))
-                    .on_change(move |text: &SharedString| last.set(text.to_string()))
+                    .on_change(move |e: &EditorChange| last.set(e.value.to_string()))
                     .component_ref(&ed)
                     .size_full(),
             ),
@@ -1461,8 +1461,8 @@ fn ReplaceHarness(props: ReplaceProps) -> impl IntoElement {
                     .default_value(props.text)
                     .read_only(read_only)
                     .search(move || search.get())
-                    .on_change(move |text: &SharedString| {
-                        value.set(text.to_string());
+                    .on_change(move |e: &EditorChange| {
+                        value.set(e.value.to_string());
                         changes.update(|n| *n += 1);
                     })
                     .on_selection_change(move |all: &Vec<EditorSelection>| {
@@ -2128,7 +2128,7 @@ fn auto_focus_focuses_the_caret_sink_on_mount() {
                     .auto_focus(true)
                     .default_value("")
                     .on_focus(move || focused.update(|n| *n += 1))
-                    .on_change(move |text: &SharedString| value.set(text.to_string()))
+                    .on_change(move |e: &EditorChange| value.set(e.value.to_string()))
                     .size_full(),
             )
             .child(text(move || format!("Focused {}", focused.get())))
@@ -2174,7 +2174,7 @@ fn auto_focus_cancelled_before_mount_does_not_focus() {
         let ed = editor()
             .auto_focus(move || auto.get())
             .default_value("")
-            .on_change(move |text: &SharedString| value.set(text.to_string()))
+            .on_change(move |e: &EditorChange| value.set(e.value.to_string()))
             .size_full();
         auto.set(false);
         view()
@@ -4448,7 +4448,7 @@ fn TypedThenView() -> impl IntoElement {
                     .component_ref(&ed)
                     .value(move || SharedString::from(value.get()))
                     .line_height(px(20.0))
-                    .on_change(move |text: &SharedString| last.set(text.to_string()))
+                    .on_change(move |e: &EditorChange| last.set(e.value.to_string()))
                     .size_full(),
             ),
         )
@@ -5297,7 +5297,7 @@ fn FoldReplaceHarness(props: FoldReplaceProps) -> impl IntoElement {
     let folds = signal(String::from("-"));
     let ed = component_ref::<Editor>();
     let mut el = editor()
-        .on_change(move |text: &SharedString| value.set(text.to_string()))
+        .on_change(move |e: &EditorChange| value.set(e.value.to_string()))
         .on_fold_change(move |all: &Vec<nsh_base::editor::EditorFoldRange>| {
             let text = all
                 .iter()
@@ -5402,14 +5402,14 @@ fn PasteHarness(props: PasteHarnessProps) -> impl IntoElement {
                 e.text, e.html, e.uris
             ));
         })
-        .on_change(move |text: &SharedString| {
+        .on_change(move |e: &EditorChange| {
             events.update(|log| {
                 if !log.is_empty() {
                     log.push(',');
                 }
                 log.push_str("change");
             });
-            value.set(text.to_string());
+            value.set(e.value.to_string());
         })
         .component_ref(&ed)
         .size_full();
@@ -5540,7 +5540,7 @@ fn FoldThenEdit() -> impl IntoElement {
                 .on_fold_change(move |folds: &Vec<EditorFoldRange>| {
                     reported.update(|events| events.push(fold_text(folds)));
                 })
-                .on_change(move |_: &SharedString| {
+                .on_change(move |_: &EditorChange| {
                     reported.update(|events| events.push("edit".into()));
                 }),
         )
@@ -5642,4 +5642,136 @@ fn offset_at_follows_an_ancestor_scroll_without_pointer_events() {
     app.scroll("id:scroll", px(60.0)).unwrap();
     app.press("id:query").unwrap();
     see(&mut app, "Api Some(30)");
+}
+
+/// `onChange`'s `edits` as text: `start-end "text"` each, in their order.
+fn edits_text(edits: &[EditorEdit]) -> String {
+    let at = |p: EditorPosition| format!("{}:{}", p.line, p.column);
+    edits
+        .iter()
+        .map(|e| {
+            let (start, end) = (at(e.range.start), at(e.range.end));
+            format!("{start}-{end} {:?}", e.text.as_ref())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Applies `edits` one after another to an ASCII `text`, as an app keeping
+/// its own copy does.
+fn apply_edits(text: &mut String, edits: &[EditorEdit]) {
+    for edit in edits {
+        let offset = |p: EditorPosition| {
+            let line: usize = text
+                .split_inclusive('\n')
+                .take(p.line as usize)
+                .map(str::len)
+                .sum();
+            line + p.column as usize
+        };
+        let range = offset(edit.range.start)..offset(edit.range.end);
+        text.replace_range(range, &edit.text);
+    }
+}
+
+/// An app that keeps its own copy of the text from `edits` alone, and sets
+/// `value` itself: every way to edit reports the separate edits, in the
+/// text before them.
+#[test]
+fn changes_report_their_separate_edits() {
+    const TEXT: &str = "foo one\nmiddle\nfoo two";
+
+    #[component]
+    fn Copying() -> impl IntoElement {
+        let value = signal(SharedString::from(TEXT));
+        let copy = signal(String::from(TEXT));
+        let edits = signal(String::from("-"));
+        let ed = component_ref::<Editor>();
+        let button = move |id: &str, f: fn(&EditorApi)| {
+            view()
+                .test_id(id)
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        f(&api);
+                    }
+                })
+        };
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                    editor()
+                        .value(move || value.get())
+                        .search(EditorSearch::new("foo"))
+                        .on_change(move |e: &EditorChange| {
+                            copy.update(|copy| {
+                                apply_edits(copy, &e.edits);
+                                assert_eq!(copy.as_str(), e.value.as_ref());
+                            });
+                            edits.set(edits_text(&e.edits));
+                            // Turned down: the app's text stays.
+                            if e.value.contains('!') {
+                                copy.set("reset".into());
+                                value.set("reset".into());
+                            }
+                        })
+                        .component_ref(&ed)
+                        .size_full(),
+                ),
+            )
+            .child(text(move || format!("Edits {}", edits.get())))
+            .child(
+                view()
+                    .flex_row()
+                    .child(button("carets", |api| {
+                        api.set_selections(vec![
+                            EditorSelection::caret(EditorPosition::new(0, 7)),
+                            EditorSelection::caret(EditorPosition::new(2, 7)),
+                        ]);
+                    }))
+                    .child(button("undo", |api| api.run(EditorCommand::Undo)))
+                    .child(button("redo", |api| api.run(EditorCommand::Redo)))
+                    .child(button("replace-all", |api| {
+                        api.replace_all("bar".into());
+                    }))
+                    .child(button("set", |api| {
+                        api.set_value("bar one\nmid\nbar two".into());
+                    })),
+            )
+    }
+
+    let mut app = start_component::<Copying>("Edits -");
+    // Every caret, and what was typed at them undone at once.
+    app.press("id:carets").unwrap();
+    app.type_text("id:editor", "a").unwrap();
+    see(&mut app, r#"Edits 2:7-2:7 "a", 0:7-0:7 "a""#);
+    app.type_text("id:editor", "b").unwrap();
+    see(&mut app, r#"Edits 2:8-2:8 "b", 0:8-0:8 "b""#);
+    app.press("id:undo").unwrap();
+    see(&mut app, r#"Edits 2:7-2:9 "", 0:7-0:9 """#);
+    app.press("id:redo").unwrap();
+    see(&mut app, r#"Edits 2:7-2:7 "ab", 0:7-0:7 "ab""#);
+    app.press("id:undo").unwrap();
+    see(&mut app, r#"Edits 2:7-2:9 "", 0:7-0:9 """#);
+    // Every match replaced, and the difference of a text set.
+    app.press("id:replace-all").unwrap();
+    see(&mut app, r#"Edits 2:0-2:3 "bar", 0:0-0:3 "bar""#);
+    app.press("id:set").unwrap();
+    see(&mut app, r#"Edits 1:3-1:6 """#);
+    // What an input method composes is no edit until it is committed.
+    app.press_at("text:mid", point(px(500.0), px(5.0))).unwrap();
+    app.compose("id:editor", "ni").unwrap();
+    see(&mut app, r#"Edits 1:3-1:6 """#);
+    app.press_at("text:bar two", point(px(1.0), px(5.0)))
+        .unwrap();
+    see(&mut app, r#"Edits 1:3-1:3 "ni""#);
+    // A `value` the app sets instead is not reported; the next edit is one
+    // of that text.
+    app.type_text("id:editor", "!").unwrap();
+    see(&mut app, r#"Edits 2:0-2:0 "!""#);
+    app.press_at("text:reset", point(px(500.0), px(5.0)))
+        .unwrap();
+    app.type_text("id:editor", "x").unwrap();
+    see(&mut app, r#"Edits 0:5-0:5 "x""#);
 }

@@ -11,7 +11,7 @@ let list!: ListRef;
 const opened = signal("nothing");
 const link = (name: string) => <Text onPress={() => opened.set(name)}>{name}</Text>;
 
-/** Menu buttons that need no view of their own, beside each other and a text; texts that change, some of them in a list; and links in texts. */
+/** Menu buttons that need no view of their own, beside each other and a text; texts that change, some of them in a list; and links and views in texts. */
 mount(() => (
   <View style={{ flex: 1, padding: 80, gap: 16 }}>
     <MenuButton accessibilityLabel="Sort" items={items}>
@@ -43,6 +43,9 @@ mount(() => (
       Read {link("the terms")} and {link("the policy")} first.
     </Text>
     <Text>See {link("the help")}.</Text>
+    <Text>
+      Paid <View><Text>{`${saved()} of 3`}</Text></View> times, see <View accessibilityLabel="pinned" style={{ width: 8, height: 8 }} /> {link("the bill")}.
+    </Text>
     <Text accessibilityActions={[{ name: "activate" }]} onAccessibilityAction={() => opened.set("both")}>
       Take {link("one")} or {link("two")}.
     </Text>

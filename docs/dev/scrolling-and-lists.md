@@ -53,6 +53,12 @@
   `ListState::reorder`): a row that stays keeps its cell, its content and its measured size wherever it moves, and so
   do the rows a moved row passes (a window of rows that slides, an item sorted to the top); only new keys need cells.
   The visible rows stay in place, anchored on the first of them, from that row, that kept its order.
+- **Rust row lifetimes**: before a cell's queued computations run, the reactive runtime settles its list's bound count
+  and keys. Removed cells are disposed before their computations start; retained cells read their updated
+  positions. Nested lists settle the outer list first, even when the inner list's own rows did not change.
+  This also applies to components built on Rust lists, such as `Tree`. The scheduler does not pre-settle
+  list structure on direct memo reads in a running handler or effect. A computation that itself changes the
+  list and then reads `Position::index()` may still dispose itself while running; this ordering covers queued work only.
 - **Input**: fingers (and pens) drag scroll views; on the desktop backends and the web the mouse never does (dragging
   the content is a touchscreen's way to scroll): it scrolls with the wheel, the touchpad, the keyboard and the
   indicator (a scroll bar), and its drags are the app's (pans, responders, text selection). On Linux, Windows and desktop Web, the indicator shows while scrolling or when the pointer reaches its draggable thumb;

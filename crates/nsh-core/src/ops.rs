@@ -3288,7 +3288,9 @@ pub enum Command {
     PushAppUrl(String),
     /// What the back button does when none of the app's listeners took
     /// it: the innermost stack pops (or asks, with `popOnBack` false); with
-    /// none, the app leaves on Android (on the root).
+    /// none, the app leaves on Android (on the root). On the root of a
+    /// window of the app's own, a desktop goes back in that window: an
+    /// Escape in its newest dialog that a view passed on and nothing took.
     Back,
     /// Reload a web view.
     Reload,

@@ -673,6 +673,10 @@ Things that were found the hard way. Read the section of the area you change bef
   on the UI thread (`Native.retain`) and gives it back after its last use (`Native.release`), so `destroy` never
   frees one it holds; a short call from any thread (`send`, a component's `emit` / `setSize`) reads and uses the
   handle under `NshView.hostLock`, which `destroy` holds while it clears the handle.
+- **Android, what the app shows in windows of its own**: a modal, an alert and a system menu are not in `NshView`'s tree,
+  so nothing takes them off with it, and once `destroy` cleared the handle nothing of the app can. `Mounter.closeModals`
+  does; a new kind of window goes there too, without an exit transition: the window it is over may go at once, and one
+  still on its way out then stays. `tests/destroyed-windows/run.py` checks alerts and menus on a device or emulator.
 - **Android, text**: `StaticLayout` ignores `maxLines` without an ellipsis: clip mode counts lines itself, and the view
   clips at the last line shown, reported and hit (`TextLayouts.shownLines`), not at its box, which may be taller;
   build layouts from `PrecomputedText` with the same break strategy / hyphenation / text direction as its params, or it
@@ -815,7 +819,15 @@ Things that were found the hard way. Read the section of the area you change bef
   (`Backdrop.needsRenderNodes`), and so does one whose content changes on frame after frame and takes over a
   millisecond to draw in software, and longer than the RenderThread would take to walk the views behind
   (`Backdrop.costly`): by time alone, a list of cards under several blurs went to the nodes too, and each backdrop
-  made the RenderThread walk its hundreds of views on every frame. A blurred view's display list holds its
+  made the RenderThread walk its hundreds of views on every frame. A page scrolling under a blur changes on every
+  frame though its cards only move, so a box of a card's size is drawn into a picture of its own once
+  (`Backdrop.drawKept`), and that picture into each recording, until an invalidation in the box reaches the box
+  around it (`Box.onDescendantInvalidated`); a box out of the blur's reach is neither drawn nor looked into (#8020).
+  A view of no size reports no invalidation, so a view hidden in an empty box, or the box moving, is told by hand
+  (`Box.changedEmpty`), and only boxes that show where they are laid out are left out (`Backdrop.placesAsLaidOut`:
+  a skew and a shared element's scale are not in `getMatrix()`).
+  Box shadows go into the picture as the cached bitmaps a hardware canvas gets (`Decor.cachedShadows`): the
+  RenderThread draws it, and blurred each shadow layer again on every frame. A blurred view's display list holds its
   backdrop node, so a backdrop that records it holds everything behind it a second time, and hwui's `prepareTree`
   walks a node once for every display list that draws it: the five stacked layers of a progressive blur (the
   gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling
@@ -959,6 +971,10 @@ Things that were found the hard way. Read the section of the area you change bef
   activity's pre-draw, or code `post`ed to the container, land one frame late: the dialog draws once at rest first
   (#5263). Held looks listen on each held view's window (`Mounter.listenForHeld`), and `ModalHost` starts its entrance
   from a one-shot pre-draw on the container. `tests/modal-first-frame/run.py` checks both on a device or emulator.
+- **Android, a window over a secure one**: `FLAG_SECURE` is each window's own. A modal's dialog and an alert are windows
+  beside the activity's, so over a host that forbids screenshots they were in them. `SystemUi.matchSecure` gives them
+  the flag of the window the view is in, which may be a dialog of the host's. A menu's popup is a child of that window,
+  and the system leaves it out with its parent. `tests/dialog-secure/run.py` checks all three on a device or emulator.
 - **Android, a backdrop in a modal**: a modal's content is in a dialog window of its own, and a view's
   `getRootView()` is that window's root, which holds nothing of the app under it. A `backdropFilter` that records only
   its own window's tree blurs an empty, transparent backdrop there, and the app shows through sharp. `Backdrop` draws
@@ -967,6 +983,10 @@ Things that were found the hard way. Read the section of the area you change bef
   `Window.setBackgroundBlurRadius` is not used: it blurs the whole window rather than the view's shape, and the system
   turns cross-window blur off on some devices and in battery saver. `tests/dialog-backdrop/run.py` checks it on a
   device or emulator.
+- **Android, the bars over a dialog**: the system bars follow the window with the focus, so a modal's dialog window
+  brought back the ones a host had hidden. The dialog hides the navigation bar where the app's window does
+  (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`).
+  `tests/dialog-bars/run.py` checks both on a device or emulator.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive

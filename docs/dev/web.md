@@ -814,6 +814,9 @@ break's newline: a run's `after`) stand between the spans as text nodes (`Player
 what search engines and screen readers get; beside absolutely placed spans that whitespace collapses and shows nothing.
 A text a line limit cut (`numberOfLines`, `line-clamp-*`, `truncate`) keeps the drawn runs in its `textContent` but is
 named by all of its words: the `t` op then carries its visible text (`WebLayout::spoken_label`) as `op_t`'s label.
+Inline views stand among the runs in the DOM where they are in the text (`Player.placeInline`, as a batch ends), so
+screen readers read them in their place, and their words are part of the text's name. A copy still leaves them out or
+takes their `copyText` (`copyOrder`).
 A run whose line is taller or shorter than its font (a line height the text sets, a taller run beside it: `Run::line_height`)
 gets a `line-height` of its line and moves up by the half-leading the DOM adds (`Player.placeRun`, measured per font
 and height on the metrics probe, `lineBaseline`, as the browser snaps it), so its baseline stays where layout put it
@@ -1378,6 +1381,14 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   macOS backends' alerts (up to three buttons in a row, the last regular one the default), otherwise as iOS's alert
   and action sheet, an alert's `input` an `<input>` above its buttons; their keys and focus are under Input. Only clicks pressed inside the dialog count: a tap's
   compatibility click, which lands after the press that opened it, must not dismiss it.
+- **Canvas icons** (`stillCanvas` in `nsh.js`) can keep a compositor layer each in Chromium. A small vector
+  drawing at rest for half a second gives its place to a decoded PNG and releases its backing store. The
+  player checks the time between pictures because `toBlob` can read pixels back from the GPU before
+  returning. When readback is cheap, a count still limits the pictures started per frame. The player
+  reads each PNG asynchronously as a data URL. A redraw or removal invalidates a pending picture. The
+  next draw, including after zoom, puts the canvas back at the current resolution. Drawings with animated
+  slots, text or images keep their canvas, as do those whose size is fractional in points or pixels (an
+  image can sample their edges differently).
 - **Offscreen canvases** (`renderCanvas`, `docs/dev/canvas.md`): a size over the browser's canvas limit (iOS WebKit's
   is 16777216 pixels in all; the probe of `offscreenCanvas` finds any browser's) answers `CANVAS_IMAGE.TOO_LARGE`,
   which the app gets as `ERR_NSH_QUOTA_EXCEEDED`; the sizes that failed are remembered, so a size at least as large

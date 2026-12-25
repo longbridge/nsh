@@ -415,9 +415,15 @@ pub(crate) struct Surface {
     pub(crate) environment: Cell<Environment>,
     /// The app's override for platform-drawn labels in this batch.
     app_font_scale: Cell<Option<f32>>,
-    /// The app's appearance (`nsh.json`, `setColorScheme`): the color
-    /// scheme is the system's resolved with it ([`crate::system`]).
+    /// The app's appearance (`nsh.json`, `setColorScheme`): what is drawn
+    /// follows it over the environment's color scheme, which stays the
+    /// system's ([`crate::system::dark`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    /// Whether the running app set `appearance` itself. Until then it is the
+    /// launch value (`AppOptions::appearance`, or what an app before it
+    /// left), which the engine does not know: it hears that one as the
+    /// system's.
+    pub(crate) appearance_set: Cell<bool>,
     /// The embedding app's light or dark mode
     /// ([`crate::AppView::set_appearance`]), which stands in for the
     /// system's (`None`: the system's).
@@ -656,6 +662,7 @@ impl Surface {
             environment: Cell::new(environment),
             app_font_scale: Cell::default(),
             appearance: Cell::default(),
+            appearance_set: Cell::new(false),
             host_dark: Cell::new(None),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
@@ -1123,7 +1130,13 @@ impl Surface {
             crate::window_state::report_main(self);
         }
         let displays = top_level.then(crate::window_state::displays);
-        let env = self.environment.get();
+        let mut env = self.environment.get();
+        // The app that ran may have left an appearance it forced, which is a
+        // launch value to the one that starts.
+        if self.appearance_set.replace(false) {
+            env.color_scheme = self.appearance.get().resolve(env.color_scheme);
+            self.environment.set(env);
+        }
         config.viewport = env.window;
         config.environment = env;
         // A test session's app: the test's storage, network and trace.

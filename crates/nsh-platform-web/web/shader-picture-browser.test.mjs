@@ -618,6 +618,34 @@ test("a transition of what an effect holds takes no pictures at rest", { skip: !
   assert.deepEqual(got, [0, 2]);
 });
 
+test("a canvas icon stays in a shader's picture at rest and redraws after zoom", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const scroll = add(root, [0, 0, 50, 50]);
+    scroll._behavior = { minZoom: 1, maxZoom: 3 };
+    const layer = scroll._layer = add(scroll, [0, 0, 50, 50]);
+    player.views = new Map();
+    player.op_c(['c', 1, 'canvas']);
+    const icon = player.view(1);
+    layer.append(icon);
+    icon.style.cssText = 'width:16px;height:16px;';
+    icon._frame = [0, 0, 16, 16];
+    icon._ops = [['=fillStyle', '#f00'], ['fillRect', 0, 0, 16, 16]];
+    player.draw(icon);
+    const color = () => pixel(picture(layer, 0), 5, 5);
+    const first = color();
+    while (!icon.querySelector('img')) await wait(20);
+    const still = color();
+    const released = !icon._canvas.width;
+    scroll._zoom = 2;
+    player.zoomEnded(scroll, 0, 0);
+    player.flushDraws();
+    const resolution = icon.querySelector('canvas').width / devicePixelRatio;
+    player.op_cv(['cv', 1, [['=fillStyle', '#00f'], ['fillRect', 0, 0, 16, 16]]]);
+    return [first, still, released, resolution, color()];
+  `);
+  assert.deepEqual(got, ['255,0,0,255', '255,0,0,255', true, 32, '0,0,255,255']);
+});
+
 test("a picture draws an image where its position puts it", { skip: !chromium }, async () => {
   const got = await inPage(`
     // Red, green, blue thirds; covering the box, a third of it shows.

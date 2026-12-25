@@ -15,8 +15,9 @@
 //! later covers them.
 //!
 //! The environment follows:
-//! - the color scheme: the app's appearance (`nsh.json` `"appearance"`,
-//!   `setColorScheme`; [`set_appearance`]) when it forces one, else the
+//! - the color scheme, whatever appearance the app forces over it
+//!   (`nsh.json` `"appearance"`, `setColorScheme`; [`set_appearance`]: the
+//!   core resolves it, and [`dark`] does for what this backend draws): the
 //!   window's appearance (GPUI's: the portal's `color-scheme` on Linux,
 //!   `AppsUseLightTheme` on Windows, the effective appearance on macOS),
 //!   live through `observe_window_appearance`. A window the surface owns
@@ -146,6 +147,21 @@ struct Watched {
     visible: bool,
 }
 
+impl Watched {
+    /// Whether the window's appearance is the system's while the app asks
+    /// for `appearance`: a window of the surface's own is given the app's
+    /// ([`window_prepaint`]) and shows it until that is cleared. Only macOS
+    /// acts on that: elsewhere the window goes on showing the system's.
+    fn shows_system(&self, appearance: Appearance) -> bool {
+        !cfg!(target_os = "macos")
+            || !self.owns_window
+            || (appearance == Appearance::System
+                && self
+                    .forced
+                    .is_none_or(|forced| forced == Appearance::System))
+    }
+}
+
 /// Runs `f` on the record of the surface with `key`, if it is watched.
 fn with_watched<R>(key: u64, f: impl FnOnce(&mut Watched) -> R) -> Option<R> {
     WATCHED.with(|w| w.borrow_mut().iter_mut().find(|w| w.key == key).map(f))
@@ -255,10 +271,12 @@ fn window_dark(window: &Window) -> bool {
     )
 }
 
-/// True when the surface draws in its dark appearance. The environment is
-/// kept current by this module, so drawing never asks the system.
+/// True when the surface draws in its dark appearance: the app's, else the
+/// system's. The environment is kept current by this module, so drawing
+/// never asks the system.
 pub(crate) fn dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == ColorScheme::Dark
+    let system = surface.environment.get().color_scheme;
+    surface.appearance.get().resolve(system) == ColorScheme::Dark
 }
 
 /// The color behind the app's views (the default theme's background).
@@ -333,7 +351,12 @@ pub(crate) fn own_window(surface: &Surface) {
 /// The window's appearance changed: the settings are read again.
 fn appearance_changed(surface: &Rc<Surface>, window: &Window) {
     let dark = window_dark(window);
-    with_watched(surface.key(), |w| w.system_dark = dark);
+    let appearance = surface.appearance.get();
+    with_watched(surface.key(), |w| {
+        if w.shows_system(appearance) {
+            w.system_dark = dark;
+        }
+    });
     update(surface);
     surface.invalidate();
 }
@@ -347,13 +370,12 @@ pub(crate) fn window_prepaint(surface: &Rc<Surface>, window: &mut Window, cx: &m
     let appearance = surface.appearance.get();
     let Some((changed, force)) = with_watched(surface.key(), |w| {
         w.window = Some(handle);
+        let changed =
+            w.shows_system(appearance) && std::mem::replace(&mut w.system_dark, dark) != dark;
         let force = (w.owns_window && w.forced != Some(appearance)).then(|| {
             w.forced = Some(appearance);
             appearance
         });
-        // A forced window's appearance is the app's, not the system's.
-        let follows = !w.owns_window || appearance == Appearance::System;
-        let changed = follows && std::mem::replace(&mut w.system_dark, dark) != dark;
         (changed, force)
     }) else {
         return;
@@ -379,7 +401,8 @@ pub(crate) fn environment_applied(surface: &Surface) {
 /// `MountItem::Appearance`: the app forces light or dark (or follows the
 /// system again).
 pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: Appearance) {
-    if surface.appearance.replace(appearance) != appearance {
+    let first = !surface.appearance_set.replace(true);
+    if surface.appearance.replace(appearance) != appearance || first {
         update(surface);
         surface.invalidate();
     }
@@ -408,7 +431,12 @@ fn update(surface: &Surface) {
     } else {
         ColorScheme::Light
     };
-    env.color_scheme = surface.appearance.get().resolve(system);
+    // The core resolves the appearance the app set over it.
+    env.color_scheme = if surface.appearance_set.get() {
+        system
+    } else {
+        surface.appearance.get().resolve(system)
+    };
     env.locale = settings.locale;
     env.locale_settings = settings.locale_settings;
     env.font_scale = settings.font_scale;
@@ -3056,6 +3084,46 @@ pub(crate) fn set_clipboard_text(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The engine hears the system's scheme, not the one the app forces,
+    /// and a window the app's appearance was given to is not the system's.
+    #[test]
+    fn the_environment_keeps_the_systems_scheme_under_the_apps() {
+        let surface = Surface::new(Environment::default());
+        surface.host_dark.set(Some(true));
+        let system = || surface.environment.get().color_scheme;
+        // Until the app sets one, the launch value stands in for it.
+        surface.appearance.set(Appearance::Light);
+        update(&surface);
+        assert_eq!(system(), ColorScheme::Light);
+        set_appearance(&surface, Appearance::Light);
+        assert_eq!(system(), ColorScheme::Dark);
+        assert!(!dark(&surface));
+        set_appearance(&surface, Appearance::System);
+        assert!(dark(&surface));
+
+        let mut watched = Watched {
+            key: surface.key(),
+            surface: Rc::downgrade(&surface),
+            system_dark: true,
+            window: None,
+            owns_window: false,
+            forced: None,
+            active: true,
+            visible: true,
+        };
+        assert!(watched.shows_system(Appearance::Light));
+        // Only macOS gives a window of the surface's own the appearance.
+        let given = cfg!(target_os = "macos");
+        watched.owns_window = true;
+        assert!(watched.shows_system(Appearance::System));
+        assert_eq!(watched.shows_system(Appearance::Light), !given);
+        // Still in light until the next draw clears it.
+        watched.forced = Some(Appearance::Light);
+        assert_eq!(watched.shows_system(Appearance::System), !given);
+        watched.forced = Some(Appearance::System);
+        assert!(watched.shows_system(Appearance::System));
+    }
 
     #[test]
     fn regional_preferences_follow_the_posix_locales() {

@@ -29,6 +29,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     rc::Rc,
 };
 
@@ -73,6 +74,149 @@ pub(crate) fn offer(view: &NshView) {
     }
 }
 
+/// Tab at a view that holds shown overlays with a place in the Tab order
+/// ([`nsh_core::ViewProps::tab_after`]): GTK sorts the overlays among their
+/// siblings by where they are on screen, away from what opened them, so the
+/// views under `root` are walked here instead, in screen order still but for
+/// each overlay right after the view it follows
+/// ([`core_input::tab_order`]). `None` leaves the traversal to GTK, else
+/// whether the focus moved: past the last stop or the first it does not, and
+/// GTK goes on from `root` (around the window).
+pub(crate) fn tab_through_overlays(root: &NshView, direction: gtk::DirectionType) -> Option<bool> {
+    let backward = match direction {
+        gtk::DirectionType::TabForward => false,
+        gtk::DirectionType::TabBackward => true,
+        _ => return None,
+    };
+    if !tabbing() || !holds_placed_overlay(root) {
+        return None;
+    }
+    // The views Tab passes by keep their place: an overlay may follow one (a
+    // popover whose trigger went disabled), and a selection in a disabled
+    // region has the focus there.
+    let mut passed = HashSet::new();
+    let mut order = core_input::tab_order(
+        root.clone(),
+        |view| {
+            if hosts_controls(view) {
+                return Vec::new();
+            }
+            let children = children_on_screen(view);
+            let within = passed.contains(view);
+            passed.extend(
+                children
+                    .iter()
+                    .filter(|c| within || !tab_enters(c))
+                    .cloned(),
+            );
+            children
+        },
+        NshView::id,
+        |view| view.state().props.tab_after,
+    );
+    if backward {
+        order.reverse();
+    }
+    // The view with the focus, or the one around the hosted widget with it.
+    let focus = root
+        .root()
+        .and_then(|window| window.focus())
+        .filter(|focus| focus == root.upcast_ref::<gtk::Widget>() || focus.is_ancestor(root));
+    let current = match focus {
+        Some(focus) => {
+            let at = std::iter::successors(Some(focus.clone()), |widget| widget.parent())
+                .filter_map(|widget| widget.downcast::<NshView>().ok())
+                .find_map(|view| order.iter().position(|v| *v == view))?;
+            // A widget NSH shows over its views (a menu, an alert) keeps
+            // Tab to itself.
+            if *order[at].upcast_ref::<gtk::Widget>() != focus && !hosts_controls(&order[at]) {
+                return None;
+            }
+            Some(at)
+        }
+        None => None,
+    };
+    // Its other controls first, for a view that hosts some.
+    let next = match current {
+        Some(at) if hosts_controls(&order[at]) => at,
+        Some(at) => {
+            offer(&order[at]);
+            at + 1
+        }
+        None => 0,
+    };
+    let moved = order[next..].iter().any(|view| {
+        if passed.contains(view) {
+            false
+        } else if hosts_controls(view) {
+            view.child_focus(direction)
+        } else {
+            offer(view);
+            let moved = view.is_focusable() && view.grab_focus();
+            offered(view);
+            moved
+        }
+    });
+    if let Some(at) = current {
+        offered(&order[at]);
+    }
+    Some(moved)
+}
+
+/// Whether a view right under `view` is an overlay with a place of its own
+/// in the Tab order that Tab may enter.
+fn holds_placed_overlay(view: &NshView) -> bool {
+    let mut child = view.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        if let Some(view) = widget.downcast_ref::<NshView>()
+            && view.state().props.tab_after.is_some()
+            && view.is_mapped()
+            && tab_enters(view)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether Tab goes on into the mapped `view`: GTK's own conditions, and ours.
+fn tab_enters(view: &NshView) -> bool {
+    view.is_sensitive() && view.can_focus() && !skips_subtree(view)
+}
+
+/// Whether `view` hosts GTK widgets with stops of their own, which GTK's
+/// traversal goes through.
+fn hosts_controls(view: &NshView) -> bool {
+    matches!(
+        view.kind(),
+        ViewKind::Input | ViewKind::Native | ViewKind::WebView | ViewKind::Video
+    )
+}
+
+/// The mapped views in `view`, sorted as GTK sorts a container's children
+/// for Tab: by the middle of each, down, then along the text.
+fn children_on_screen(view: &NshView) -> Vec<NshView> {
+    let mut children: Vec<(f32, f32, NshView)> = view
+        .child_views()
+        .into_iter()
+        .filter(|child| child.is_mapped())
+        .map(|child| {
+            let middle = child
+                .compute_bounds(view)
+                .map_or(graphene::Point::zero(), |bounds| bounds.center());
+            (middle.y(), middle.x(), child)
+        })
+        .collect();
+    let rtl = view.direction() == gtk::TextDirection::Rtl;
+    children.sort_by(|a, b| {
+        let along = a.1.total_cmp(&b.1);
+        a.0.total_cmp(&b.0)
+            .then(if rtl { along.reverse() } else { along })
+    });
+    children.into_iter().map(|(_, _, child)| child).collect()
+}
+
 /// Whether `view` has an area, or is on its way to one in a layout
 /// animation. `display: none` lays out each view it holds at no size and
 /// unmaps none of them.
@@ -88,11 +232,7 @@ fn has_area(view: &NshView) -> bool {
 /// (an input's field, a component's). Any other view at no size may hold
 /// views that overflow it, and [`offer`] judges a stop.
 pub(crate) fn traversal_skips(view: &NshView) -> bool {
-    skips_subtree(view)
-        || (matches!(
-            view.kind(),
-            ViewKind::Input | ViewKind::Native | ViewKind::WebView | ViewKind::Video
-        ) && !has_area(view))
+    skips_subtree(view) || (hosts_controls(view) && !has_area(view))
 }
 
 /// Whether GTK's focus traversal (Tab, Shift+Tab, the focus GTK hands out
@@ -2996,6 +3136,118 @@ mod tests {
             let entered = inside.is_focus();
             window.destroy();
             assert!(entered, "a visible panel's stop is a stop again");
+        });
+    }
+
+    /// A trigger (2) with a text (3), a stop below it (4) and a field (8),
+    /// then an overlay (5) with two stops (6, 7), at the end of the root view
+    /// and over the stop below the trigger, that follows the text.
+    fn open_popover(surface: &Rc<Surface>) {
+        let mut items = Vec::new();
+        for (id, parent, rect) in [
+            (2, ROOT_ID, frame(0.0, 0.0, 100.0, 30.0)),
+            (3, 2, frame(0.0, 5.0, 60.0, 20.0)),
+            (4, ROOT_ID, frame(0.0, 40.0, 100.0, 30.0)),
+            (8, ROOT_ID, frame(0.0, 80.0, 100.0, 30.0)),
+            (5, ROOT_ID, frame(0.0, 34.0, 120.0, 80.0)),
+            (6, 5, frame(0.0, 0.0, 100.0, 30.0)),
+            (7, 5, frame(0.0, 40.0, 100.0, 30.0)),
+        ] {
+            items.extend([
+                MountItem::Create {
+                    id,
+                    kind: if id == 8 {
+                        ViewKind::Input
+                    } else {
+                        ViewKind::View
+                    },
+                },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame { id, frame: rect },
+            ]);
+            if matches!(id, 2 | 4 | 6 | 7) {
+                let mut events = EventMask::default();
+                events.set(EventKind::Press, true);
+                items.push(MountItem::Events { id, events });
+            }
+        }
+        apply(surface, &items);
+        view(surface, 8).set_native(&gtk::Entry::new(), frame(0.0, 0.0, 100.0, 30.0));
+        props(surface, 5, |props| props.tab_after = Some(3));
+    }
+
+    /// The node Tab, or Shift+Tab, moves the focus to.
+    fn tab_to(window: &gtk::Window, direction: gtk::DirectionType) -> Option<NodeId> {
+        tab_with(|| window.child_focus(direction));
+        let focus = GtkWindowExt::focus(window)?;
+        let view = match focus.downcast::<NshView>() {
+            Ok(view) => view,
+            Err(widget) => widget
+                .ancestor(NshView::static_type())
+                .and_downcast::<NshView>()?,
+        };
+        Some(view.id())
+    }
+
+    #[test]
+    fn an_overlay_follows_its_trigger_in_the_tab_order() {
+        run(|| {
+            use gtk::DirectionType::{TabBackward, TabForward};
+            let surface = surface();
+            open_popover(&surface);
+            let window = show(&surface);
+            let last = view(&surface, 7);
+            assert!(wait_until(|| last.is_mapped()));
+            let forward: Vec<_> = (0..6).map(|_| tab_to(&window, TabForward)).collect();
+            let left = view(&surface, 6).is_focusable();
+            let backward: Vec<_> = (0..6).map(|_| tab_to(&window, TabBackward)).collect();
+            // Closed, it is no part of the order.
+            apply(
+                &surface,
+                &[MountItem::ViewStyle {
+                    id: 5,
+                    style: Box::new(ViewStyle {
+                        hidden: true,
+                        ..Default::default()
+                    }),
+                }],
+            );
+            let closed: Vec<_> = (0..3).map(|_| tab_to(&window, TabForward)).collect();
+            window.destroy();
+            assert_eq!(forward, [2, 6, 7, 4, 8, 2].map(Some));
+            assert!(!left, "a stop Tab left is unfocusable again");
+            assert_eq!(backward, [8, 4, 7, 6, 2, 8].map(Some));
+            assert_eq!(closed, [2, 4, 8].map(Some));
+        });
+    }
+
+    /// A trigger that went disabled under its open overlay is passed by, but
+    /// keeps its place, and so does the focus a selection has in it.
+    #[test]
+    fn an_overlay_follows_a_disabled_trigger() {
+        run(|| {
+            use gtk::DirectionType::{TabBackward, TabForward};
+            let surface = surface();
+            open_popover(&surface);
+            props(&surface, 2, |props| {
+                props.accessibility.state.disabled = true
+            });
+            let window = show(&surface);
+            let last = view(&surface, 7);
+            assert!(wait_until(|| last.is_mapped()));
+            let forward: Vec<_> = (0..5).map(|_| tab_to(&window, TabForward)).collect();
+            let from_trigger = [TabForward, TabBackward].map(|direction| {
+                view(&surface, 2).set_focusable(true);
+                assert!(view(&surface, 2).grab_focus());
+                tab_to(&window, direction)
+            });
+            window.destroy();
+            assert_eq!(forward, [6, 7, 4, 8, 6].map(Some));
+            assert_eq!(from_trigger, [6, 8].map(Some));
         });
     }
 

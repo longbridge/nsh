@@ -120,7 +120,8 @@ public final class TextReachRegression extends Instrumentation {
             tellsOfChanges(automation);
             reusesRowsQuietly(automation);
             opensLinks(automation);
-            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text, menu buttons, changes, links)\n");
+            readsInlineViews(automation);
+            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text, menu buttons, changes, links, inline views)\n");
         } catch (Throwable error) {
             result.putString("stream", "TextReachRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -213,6 +214,18 @@ public final class TextReachRegression extends Instrumentation {
         require(own.isClickable(), "a text's own activate action is not offered");
         require(own.performAction(AccessibilityNodeInfo.ACTION_CLICK), "the text with an action took no click");
         find(automation, "Opened both");
+    }
+
+    /** A text is read with the words of the views in it, as they are now, and its links are where they are after them. */
+    private static void readsInlineViews(UiAutomation automation) throws Exception {
+        AccessibilityNodeInfo node = find(automation, "Paid 2 of 3 times, see pinned the bill.");
+        require(node(automation, "2 of 3") != null, "the text's inline view is no element");
+        Spanned text = (Spanned) node.getText();
+        ClickableSpan link = text.getSpans(0, text.length(), ClickableSpan.class)[0];
+        String name = text.subSequence(text.getSpanStart(link), text.getSpanEnd(link)).toString();
+        require(name.equals("the bill"), "the link after the inline views is \"" + name + "\"");
+        require(find(automation, "Save").performAction(AccessibilityNodeInfo.ACTION_CLICK), "Save took no click");
+        find(automation, "Paid 3 of 3 times, see pinned the bill.");
     }
 
     /** The app's bundle, out of the APK. */

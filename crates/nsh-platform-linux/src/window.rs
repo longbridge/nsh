@@ -1223,7 +1223,7 @@ pub(crate) fn controls_scheme(controls: &gtk::WindowControls, dark: bool) {
 
 /// Whether the app's content is dark (its appearance).
 pub(crate) fn main_dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == nsh_core::platform::ColorScheme::Dark
+    crate::system::dark(surface)
 }
 
 /// The app's appearance changed: every window of its own follows.
@@ -3135,6 +3135,9 @@ mod tests {
                 menu.append(Some("Item"), None);
                 let popover = gtk::PopoverMenu::from_model(Some(&menu));
                 popover.set_parent(&surface.root);
+                // Not below the window, where a small screen has no room for
+                // it and GTK closes it.
+                popover.set_pointing_to(Some(&gdk::Rectangle::new(20, 20, 1, 1)));
                 crate::key_focus::observe_popovers(&surface, popover.upcast_ref());
                 popover.popup();
                 assert!(wait_until(|| popover.is_mapped() && popover.width() > 0));

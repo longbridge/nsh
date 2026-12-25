@@ -8,6 +8,8 @@ import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.ClickableSpan;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -358,21 +360,60 @@ final class TextBox extends android.view.ViewGroup implements Node {
     }
 
     /**
-     * The text as a screen reader takes it: without its hidden runs, and with its links as {@link ClickableSpan}s, which
+     * The text as a screen reader takes it: without its hidden runs, with the words of its inline views in their places
+     * (they are elements of their own beside it), and with its links as {@link ClickableSpan}s, which
      * TalkBack goes through one by one (its Links reading control) and opens.
      */
     private CharSequence spoken() {
         CharSequence text = layout.getText();
-        String shown = TextLayouts.shown(text, 0, text.length());
+        int[] at = inlineAt(text);
+        String[] words = new String[at.length];
+        for (int i = 0; i < at.length; i++) words[i] = words(getChildAt(i));
+        String shown = TextLayouts.copied(text, 0, text.length(), at, words);
         if (!hasLinks()) return shown;
         SpannableString spoken = new SpannableString(shown);
         for (int i = 0; i < linkEvents.length; i++) {
             if (!pressable(i)) continue;
-            int start = TextLayouts.shown(text, 0, links[i * 3]).length();
-            int end = TextLayouts.shown(text, 0, links[i * 3 + 1]).length();
+            int start = TextLayouts.copied(text, 0, links[i * 3], at, words).length();
+            int end = TextLayouts.copied(text, 0, links[i * 3 + 1], at, words).length();
             if (start < end) spoken.setSpan(spokenLink(linkNode(i)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         return spoken;
+    }
+
+    /** Where the inline views are in {@code text}, in their order: none when they are not all there. */
+    private int[] inlineAt(CharSequence text) {
+        int views = getChildCount();
+        if (views == 0 || !(text instanceof Spanned)) return TextLayouts.NO_COPIES;
+        Spanned spanned = (Spanned) text;
+        int[] at = new int[views];
+        int found = 0;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) != '\uFFFC') continue;
+            TextLayouts.Attachment[] here = spanned.getSpans(i, i + 1, TextLayouts.Attachment.class);
+            // One without a height is a span's padding.
+            if (here.length == 0 || here[0].height <= 0) continue;
+            if (found == views) return TextLayouts.NO_COPIES;
+            at[found++] = i;
+        }
+        return found == views ? at : TextLayouts.NO_COPIES;
+    }
+
+    /** What a screen reader says of {@code v} and the views in it. */
+    private static String words(View v) {
+        int important = v.getImportantForAccessibility();
+        if (v.getVisibility() != VISIBLE || important == IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) return "";
+        if (v.getContentDescription() != null) return v.getContentDescription().toString();
+        if (v instanceof TextBox) return ((TextBox) v).layout == null ? "" : ((TextBox) v).spoken().toString();
+        if (!(v instanceof ViewGroup)) return "";
+        StringBuilder all = new StringBuilder();
+        for (int i = 0; i < ((ViewGroup) v).getChildCount(); i++) {
+            String words = words(((ViewGroup) v).getChildAt(i));
+            if (words.isEmpty()) continue;
+            if (all.length() > 0) all.append(' ');
+            all.append(words);
+        }
+        return all.toString();
     }
 
     /** The {@link Link}s a screen reader got, for as long as the text has them. */
@@ -636,6 +677,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
         } else if (getParent() != null) {
             // The framework merges these, at most one every 100 ms.
             getParent().notifySubtreeAccessibilityStateChanged(this, this, AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT);
+        }
+        // A text around it is read with these words in it.
+        for (ViewParent at = getParent(); at instanceof View; at = at.getParent()) {
+            if (at instanceof TextBox) {
+                ((TextBox) at).reportText();
+                return;
+            }
         }
     }
 
