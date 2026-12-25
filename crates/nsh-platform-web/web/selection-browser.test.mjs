@@ -611,3 +611,72 @@ test('a text\'s inline views are read, and left out of a copy, where they are in
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
+
+// Where a selection starts is an offset in the copy of the whole view, which
+// lists the texts in a text's inline views after that text, not where they
+// are in the DOM.
+test('a selection by inline views starts where it is in the copy of the view', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-selection-start-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><style>body { margin:0; font:16px/20px sans-serif; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style = document.createElement('style'); style.textContent = KEYFRAMES; document.head.append(style);
+        const same = (got, want, what) => { if (got !== want) throw Error(what + ': ' + JSON.stringify(got) + ', not ' + JSON.stringify(want)); };
+        const player = Object.create(Player.prototype);
+        const root = document.createElement('div');
+        root.className = 'nsh-root'; root._id = 1; root._kind = 'view';
+        root.style.cssText = 'position:absolute;left:0;top:0;width:300px;height:200px;';
+        document.body.append(root);
+        player.root = root; player.views = new Map([[1, root]]);
+        player.changedStacks = new Set(); player.removals = []; player.appearing = []; player.disappearing = [];
+        for (const [id, kind] of [[2, 'view'], [3, 'text'], [4, 'view'], [5, 'text'], [6, 'text']]) {
+          const el = document.createElement('div');
+          el.className = 'nsh-v'; el._id = id; el._kind = kind; el._events = new Set(); el._animation = {};
+          player.views.set(id, el);
+        }
+        const plain = (id, says) => ['t', id, 0, 0, 0, 0, [[0, 0, says, 0, 0]], [], null, null];
+        const sentence = (copies) => ['t', 3, 0, 0, 0, 0, [[0, 0, 'Take the ', 0, 0], [90, 0, ' line north.', 0, 10]],
+          [], null, null, null, [], [], copies, ['Take the ', ' line north.'], [[60, 0, 0, 0]]];
+        player.apply([
+          ['vp', 2, { pointerEvents: 'auto', hitSlop: [0, 0, 0, 0], role: 'none', selectableView: true }],
+          ['i', 1, 2, null], ['f', 2, 0, 0, 300, 200], ['i', 2, 3, null], ['i', 2, 6, null],
+          ['i', 3, 4, null], ['i', 4, 5, null], plain(5, 'red'), sentence([]), plain(6, 'Next one'),
+          ['f', 3, 0, 0, 300, 20], ['f', 4, 60, 0, 30, 20], ['f', 5, 0, 0, 30, 20], ['f', 6, 0, 20, 300, 20],
+        ]);
+        const area = player.views.get(2);
+        const chars = (id, n = 0) => player.views.get(id).querySelectorAll(':scope > .nsh-run')[n].firstChild;
+        const [take, north, red, next] = [chars(3), chars(3, 1), chars(5), chars(6)];
+        const all = document.createRange(); all.selectNodeContents(area);
+        const copy = 'Take the  line north.\\tred\\nNext one';
+        same(player.selectedText(area, all), copy, 'the copy of the view');
+        const starts = (from, a, to, b, text, start) => {
+          getSelection().setBaseAndExtent(from, a, to, b);
+          same(player.selectedText(area), text, 'the copy');
+          same(player.selectionStart(area), start, 'the start of ' + JSON.stringify(text));
+        };
+        starts(red, 0, red, 2, 're', 22);
+        starts(red, 1, red, 3, 'ed', 23);
+        starts(north, 0, next, 8, ' line north.\\nNext one', 9);
+        starts(take, 5, north, 5, 'the  line', 5);
+        starts(take, 0, next, 8, copy, 0);
+        starts(red, 1, next, 4, ' line north.\\ted\\nNext', 9);
+        starts(next, 5, next, 8, 'one', 31);
+        // A copy text counts, and is the start when nothing comes before it.
+        player.apply([sentence([[9, '(red)', 0, 0]])]);
+        const again = chars(3), rest = chars(3, 1);
+        starts(rest, 1, rest, 5, 'line', 15);
+        starts(again, 9, rest, 5, '(red) line', 9);
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});

@@ -1625,7 +1625,7 @@ function viewWords(el) {
  * but its own runs stay together and the texts in those views come after
  * them, as the native platforms list them. A selection that ends in the
  * text's own runs passed over the views: they are left out (`copyText` says
- * what they copy as), unless it started in them.
+ * what they copy as), unless it started in them. No `range` takes them all.
  */
 function copyOrder(reached, range) {
   const out = [];
@@ -1635,7 +1635,7 @@ function copyOrder(reached, range) {
     if (at < 0) out.push(item);
     else out.splice(at, 0, item);
   }
-  const end = range.endContainer;
+  const end = range?.endContainer;
   const ended = (end?.nodeType === 1 ? end : end?.parentElement)?.closest(".nsh-run")?.parentNode;
   if (!ended?._inline) return out;
   return out.filter(([run]) => run.parentNode === ended || !ended.contains(run) || run.contains(range.startContainer));
@@ -15064,8 +15064,11 @@ class Player {
 
   /** Internal selection extraction returning both the copied text and the
    * visible reached runs so `areaSelectionChanged` can compute bounds and
-   * start offset without re-scanning the DOM. */
-  _selectedText(only, range, trim, ctx, stopAt = null) {
+   * start offset without re-scanning the DOM. `begin` is the first thing
+   * copied: which of a run's `parts` it is in, and how much of that part
+   * is copied. Given one (`find`) instead of a range, all of `only` is
+   * copied, and `start` is where that is in the copy. */
+  _selectedText(only, range, trim, ctx, find = null) {
     const scope = only ?? this.root;
     const rows = [];
     let last = null;
@@ -15074,15 +15077,22 @@ class Player {
     let found = false;
     const reached = [];
     const covered = new Map();
-    const candidates = stopAt ? scope.querySelectorAll(".nsh-run") : this._runsForRange(scope, range);
+    // Nothing after the run looked for comes before it in the copy, but in
+    // a text with inline views, whose copy has an order of its own.
+    let within = find?.run;
+    for (let el = within?.parentNode; el && el !== scope; el = el.parentNode) if (el._inline) within = el;
+    let passed = false;
+    const candidates = find ? scope.querySelectorAll(".nsh-run") : this._runsForRange(scope, range);
     for (const run of candidates) {
-      const hit = stopAt ? true : range.intersectsNode(run);
+      if (passed && !within.contains(run)) break;
+      if (run === find?.run) passed = true;
+      const hit = find ? true : range.intersectsNode(run);
       if (hit && ctx.isSelectable(run)) {
         // A link's characters are in a span inside the run.
         const text = run.textContent;
         if (text) {
-          const from = stopAt ? 0 : (run.contains(range.startContainer) ? runOffset(run, range.startContainer, range.startOffset) : 0);
-          const to = run.contains(range.endContainer) ? runOffset(run, range.endContainer, range.endOffset) : text.length;
+          const from = find ? 0 : (run.contains(range.startContainer) ? runOffset(run, range.startContainer, range.startOffset) : 0);
+          const to = !find && run.contains(range.endContainer) ? runOffset(run, range.endContainer, range.endOffset) : text.length;
           reached.push([run, text, from, to]);
           if (run._start != null && run.parentNode._copyTexts) {
             const span = covered.get(run.parentNode);
@@ -15091,11 +15101,13 @@ class Player {
           }
         }
       }
-      if (stopAt && run === stopAt) break;
     }
-    const write = (run, s) => {
+    let begin = null;
+    let place = null;
+    const write = (run, part, s, skipped = 0) => {
       if (!s) return;
       found = true;
+      begin ??= { run, part, length: s.length, skipped };
       const area = ctx.areaOf(run.parentNode);
       if (last !== run.parentNode) {
         const box = area ? ctx.rect(run.parentNode) : null;
@@ -15116,6 +15128,11 @@ class Player {
       }
       const cells = rows.at(-1).cells;
       cells[cells.length - 1] += s;
+      if (find?.run === run && find.part === part) {
+        // Characters are taken from an offset on, copy texts up to their end.
+        const at = part === "text" ? find.skipped : s.length - find.length;
+        place = { row: rows.length - 1, cell: cells.length - 1, at: cells.at(-1).length - s.length + at };
+      }
     };
     const visibleRuns = [];
     for (const [run, text, from, to] of reached.some(([run]) => run.parentNode._inline) ? copyOrder(reached, range) : reached) {
@@ -15124,40 +15141,40 @@ class Player {
       if (from === 0 && from < to && this._isFirstRun(run)) {
         const area = ctx.areaOf(run.parentNode);
         const marker = this._markerFor(run.parentNode, area, ctx);
-        if (marker) write(run, marker + " ");
+        if (marker) write(run, "marker", marker + " ");
       }
       const copies = (before) => span ? copiesAround(run.parentNode._copyTexts, run._run, before, span[0], span[1]) : "";
-      write(run, copies(true));
+      write(run, "before", copies(true));
       if (from < to) {
         found = true;
         // A hidden run (`visibility: hidden` on a span) keeps its place
         // but is not copied; the line's break after it still is.
         if (!this._isRunHidden(run, ctx.ancestorHidden)) {
           visibleRuns.push(run);
-          const part = text.slice(from, to);
-          write(run, ctx.areaOf(run.parentNode) ? part.replaceAll(ATTACHMENT, "") : part);
+          const copied = (s) => (ctx.areaOf(run.parentNode) ? s.replaceAll(ATTACHMENT, "") : s);
+          write(run, "text", copied(text.slice(from, to)), copied(text.slice(0, from)).length);
         }
       }
-      write(run, copies(false));
-      if (from < to && to === text.length && run._after) write(run, run._after);
+      write(run, "after", copies(false));
+      if (from < to && to === text.length && run._after) write(run, "break", run._after);
     }
     if (!found) return null;
     let out = "";
+    let start = 0;
     rows.forEach((row, n) => {
       if (n > 0) {
         const block = row.gap && row.cells.length === 1 && rows[n - 1].cells.length === 1;
         const breaks = block ? "\n\n" : "\n";
         while (!out.endsWith(breaks)) out += "\n";
       }
+      if (place?.row === n) start = out.length + place.at + row.cells.slice(0, place.cell).reduce((sum, cell) => sum + cell.length + 1, 0);
       out += row.cells.join("\t");
     });
     return {
       text: trim ? out.replace(/\s+$/, "") : out,
-      rawLength: out.length,
       visibleRuns,
-      firstRun: reached[0]?.[0] ?? null,
-      firstFrom: reached[0]?.[2] ?? 0,
-      lastRun: reached.at(-1)?.[0] ?? null,
+      begin,
+      start,
     };
   }
 
@@ -15176,21 +15193,15 @@ class Player {
   }
 
   /** Where the selection starts in the copy of all of `area` (UTF-16
-   * units): what maps it back to the document the area shows. The copy up
-   * to the selection's end less the selection's own: at the start of a
-   * text, the break a copy puts before that text comes before it, as on
-   * the native platforms (a copy only up to the start would leave it
-   * out). */
+   * units): what maps it back to the document the area shows. That is
+   * where the first thing it copies is in that copy, in the copy's own
+   * order: the DOM's differs in a text with inline views (`copyOrder`). At
+   * the start of a text it is after the break a copy puts before that
+   * text, as on the native platforms. */
   _selectionStart(area, range, selInfo, ctx) {
     if (!area.contains(range.startContainer)) return 0;
-    const own = selInfo ? selInfo.rawLength : (this._selectedText(area, range, false, ctx)?.rawLength ?? 0);
-    const stopAt = selInfo?.lastRun && area.contains(range.endContainer) ? selInfo.lastRun : null;
-    const upTo = document.createRange();
-    upTo.setStart(area, 0);
-    if (area.contains(range.endContainer)) upTo.setEnd(range.endContainer, range.endOffset);
-    else upTo.setEnd(area, area.childNodes.length);
-    const all = this._selectedText(area, upTo, false, ctx, stopAt)?.rawLength ?? 0;
-    return Math.max(0, all - own);
+    const { begin } = selInfo ?? this._selectedText(area, range, false, ctx) ?? {};
+    return begin ? this._selectedText(area, null, false, ctx, begin).start : 0;
   }
 
   selectionStart(area) {
