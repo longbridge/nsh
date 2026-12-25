@@ -548,9 +548,29 @@ fn place_across_dpi(hwnd: HWND, native: RECT, margins: Margins, flags: SET_WINDO
     }
 }
 
-/// The visible rectangle `hwnd` would take after `frame` (native pixels),
-/// without moving it: what [`set_bounds`] is about to apply.
-pub(crate) fn target_visible_rect(hwnd: HWND, frame: &WindowFrame) -> Option<RECT> {
+/// Pure target outer-rect calculation from a window's visible native rect and
+/// DWM margins within `screens`: returns `None` when `frame` moves the window
+/// onto a display of a different DPI scale.
+pub(crate) fn target_outer_rect_same_scale_in(
+    screens: &Screens,
+    current: &Screen,
+    visible: RECT,
+    margins: Margins,
+    frame: &WindowFrame,
+) -> Option<RECT> {
+    let bounds = moved(current.bounds(visible), frame);
+    let target = screens.logical_screen(bounds).unwrap_or(current);
+    if (target.scale - current.scale).abs() > 1e-4 {
+        return None;
+    }
+    Some(outset(target.native_bounds(bounds), margins))
+}
+
+/// The outer window rectangle `hwnd` would take after `frame` (native pixels,
+/// including invisible DWM frame margins) when `frame` keeps `hwnd` on its
+/// current DPI scale; returns `None` if `frame` moves `hwnd` to a display of a
+/// different scale so `prepare_growth` skips pre-rendering for cross-DPI moves.
+pub(crate) fn target_outer_rect_same_scale(hwnd: HWND, frame: &WindowFrame) -> Option<RECT> {
     if !top_level(hwnd) {
         return None;
     }
@@ -559,9 +579,7 @@ pub(crate) fn target_visible_rect(hwnd: HWND, frame: &WindowFrame) -> Option<REC
     let visible = inset(rect, margins);
     with_screens(|screens| {
         let current = screen_of(screens, hwnd, visible)?;
-        let bounds = moved(current.bounds(visible), frame);
-        let target = screens.logical_screen(bounds).unwrap_or(&current);
-        Some(target.native_bounds(bounds))
+        target_outer_rect_same_scale_in(screens, &current, visible, margins, frame)
     })
 }
 
