@@ -1691,6 +1691,48 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
+/// Screen shaders mounted before their window opened still cover the root
+/// it was under. Move them onto the new window root in `pictured` order.
+pub(crate) fn window_opened(surface: &Rc<Surface>, root: &NshView) {
+    let Some(parent) = root.ns().layer() else {
+        return;
+    };
+    let views = surface.shaders.pictured.borrow().clone();
+    let mut moved = false;
+    for view in views {
+        let layer = {
+            let state = view.state();
+            let Some(shader) = state.shader.as_ref() else {
+                continue;
+            };
+            if !is_screen(shader.role) || !view.is_within(root.ns()) {
+                continue;
+            }
+            shader.layer.clone()
+        };
+        // Skip unattached layers (disabled shader) and layers already on `root`.
+        if layer.superlayer().is_none_or(|s| same(&s, &parent)) {
+            continue;
+        }
+        root.ensure_container();
+        crate::surface::quiet(|| {
+            layer.removeFromSuperlayer();
+            layer.setZPosition(OVER);
+            parent.addSublayer(&layer);
+        });
+        moved = true;
+    }
+    if moved {
+        // A window declared inside another one was a dialog over it: the
+        // layers may come from any root.
+        sync_mask(surface, &surface.root);
+        for root in crate::window::roots(surface) {
+            sync_mask(surface, &root);
+        }
+        root_resized(surface, root);
+    }
+}
+
 /// A window root's size changed: screen shaders hosted on `root` follow it.
 pub(crate) fn root_resized(surface: &Rc<Surface>, root: &NshView) {
     let views: Vec<NshView> = surface
@@ -1977,6 +2019,10 @@ fn frame(surface: &Rc<Surface>) {
             .as_ref()
             .is_some_and(|s| is_screen(s.role));
         let hidden = !deleted && !screen && !view.shown();
+        if !deleted && screen && awaits_container(surface, &view) {
+            kept.push(view);
+            continue;
+        }
         if !deleted && !hidden {
             take_pictures(surface, &view, renderer, now);
         }
@@ -1998,6 +2044,23 @@ fn frame(surface: &Rc<Surface>) {
     let mut views = shaders.views.borrow_mut();
     kept.append(&mut views);
     *views = kept;
+}
+
+/// Whether screen shader `view` is due a picture of a root whose new
+/// container AppKit has not put in its layer yet, as it does when it next
+/// displays the window: the picture would be empty, and stay so. A window
+/// that is not on screen may not display, and is not waited for.
+fn awaits_container(surface: &Surface, view: &NshView) -> bool {
+    let role = match view.state().shader.as_ref() {
+        Some(s) if s.stale => s.role,
+        _ => return false,
+    };
+    let host = host(surface, view, role);
+    host.ns().window().is_some_and(|w| w.isVisible())
+        && host
+            .container_view()
+            .and_then(|c| c.layer())
+            .is_some_and(|l| l.superlayer().is_none())
 }
 
 /// Renders and collects `view`'s frame, showing one that came back;

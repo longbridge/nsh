@@ -66,6 +66,8 @@ NSH_TRAY_MENU_UPDATE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native
 NSH_INPUT_SMOOTHING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # What an app answers when the system or a script asks it to quit; shows no window (tests/native/quit_answer.rs):
 NSH_QUIT_ANSWER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# ScreenEffect and ScreenTransition mounted on a <Window>'s first frame move onto the window root (tests/native/window_screen_effect.rs):
+NSH_WINDOW_SCREEN_EFFECT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Mounting rows that are not virtualized, measured alone (tests/native/mount.rs):
 NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 ```

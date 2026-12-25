@@ -254,6 +254,8 @@ mod window_layout;
 mod window_mode_layout;
 #[cfg(target_os = "macos")]
 mod window_press;
+#[cfg(all(target_os = "macos", feature = "shader"))]
+mod window_screen_effect;
 #[cfg(target_os = "macos")]
 mod window_tab_layout;
 #[cfg(target_os = "macos")]
@@ -336,6 +338,9 @@ fn main() {
             } else if std::env::var_os("NSH_SHADER_CONTENT_CHECK_ONLY").is_some() {
                 #[cfg(feature = "shader")]
                 shader_content::run();
+            } else if std::env::var_os("NSH_WINDOW_SCREEN_EFFECT_CHECK_ONLY").is_some() {
+                #[cfg(feature = "shader")]
+                window_screen_effect::run();
             } else if mount::bench_only() {
                 mount::bench_alone();
             } else if std::env::var_os("NSH_LEAF_BENCH_ONLY").is_some() {
@@ -591,6 +596,8 @@ fn main() {
                 hover_cursor::run();
                 #[cfg(feature = "shader")]
                 shader_content::run();
+                #[cfg(feature = "shader")]
+                window_screen_effect::run();
                 #[cfg(feature = "shader")]
                 gpu_view::run();
                 canvas_bounds::run();
