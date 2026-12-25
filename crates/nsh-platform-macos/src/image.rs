@@ -1170,11 +1170,12 @@ impl Drop for Load {
     }
 }
 
-fn unbundled_check(request: &Request, key: &Key) -> Option<(Request, String)> {
-    request
-        .context
-        .is_unbundled_file(&request.location)
-        .then(|| (request.clone(), key.source.clone()))
+fn unbundled_check(request: Request, key: &Key) -> Option<(Request, String)> {
+    (matches!(
+        &request.location,
+        nsh_core::image::loader::Location::File(_)
+    ) && key.source != request.location.key())
+    .then(|| (request, key.source.clone()))
 }
 
 /// Loads `source` at `want` with `look` for `surface`; `done` runs on the
@@ -1197,8 +1198,10 @@ fn fetch(
     let (load, check) = fetch_inner(
         surface, source, want, frames, look, priority, progress, done,
     );
-    if let Some((request, current_source)) = check {
-        images().check_cached(&request, &current_source);
+    if let Some((request, current_source)) = check
+        && let Some(ticket) = images().revalidate(&request, &current_source, None)
+    {
+        ticket.detach();
     }
     load
 }
@@ -1265,7 +1268,7 @@ fn fetch_inner(
         };
         if let Some(hit) = hit {
             PROGRESS.with_borrow_mut(|p| p.remove(&listener));
-            let check = unbundled_check(&request, &key);
+            let check = unbundled_check(request, &key);
             done(Ok(hit));
             return (None, check);
         }
@@ -2092,59 +2095,8 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
             }
-        } else if let Some((request, current_source)) = check
-            && view
-                .state()
-                .image
-                .as_ref()
-                .is_some_and(|i| i.generation == generation)
-        {
-            let refresh_surface = surface.key();
-            let refresh = images().revalidate(
-                &request,
-                &current_source,
-                Box::new(move |result| {
-                    let Ok((decoded, key, lease)) = result else {
-                        return;
-                    };
-                    let apply = move |result: (Picture, DisplayLease)| {
-                        on_main_queue(move || {
-                            let Some(surface) = Surface::with_key(refresh_surface) else {
-                                return;
-                            };
-                            let view = surface.mounter.borrow().views.get(&id).cloned();
-                            if let Some(view) = view {
-                                refreshed(&view, generation, result);
-                            }
-                        });
-                    };
-                    if look.plain() {
-                        return apply((decoded.value, DisplayLease::from_lease(lease)));
-                    }
-                    let vkey = look.variant(key);
-                    if let Some((picture, vlease)) =
-                        variants().get(&VariantKey::Static(vkey.clone()))
-                    {
-                        return apply((picture, DisplayLease::from_lease(vlease)));
-                    }
-                    in_background(move || {
-                        let picture = look.apply(&decoded.value);
-                        drop(lease);
-                        let cost = picture.cost();
-                        let vlease = DisplayLease::from_lease(variants().insert(
-                            VariantKey::Static(vkey),
-                            picture.clone(),
-                            cost,
-                        ));
-                        apply((picture, vlease));
-                    });
-                }),
-            );
-            if let Some(i) = view.state_mut().image.as_mut()
-                && i.generation == generation
-            {
-                i.refresh = refresh;
-            }
+        } else if let Some((request, current_source)) = check {
+            start_refresh(surface, view, id, generation, look, request, current_source);
         }
     }
     // The placeholder, until the image shows.
@@ -2288,8 +2240,9 @@ fn resized(surface: &Surface, view: &NshView) {
     // AppKit's scale includes it.
     let zoom = crate::scroll::zoom_around(view);
     let unzoomed = (crate::view::backing_scale_of(view.ns()) / zoom) as f32;
-    let (generation, source) = {
+    let (id, generation, source) = {
         let mut guard = view.state_mut();
+        let id = guard.id;
         let Some(image) = guard.image.as_mut() else {
             return;
         };
@@ -2309,7 +2262,7 @@ fn resized(surface: &Surface, view: &NshView) {
         };
         image.asked = longest;
         image.refresh = None;
-        (generation, source)
+        (id, generation, source)
     };
     let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
     let done = move |result: Result<(Picture, DisplayLease), String>| {
@@ -2340,7 +2293,7 @@ fn resized(surface: &Surface, view: &NshView) {
             resume(&view);
         }
     };
-    let load = fetch(
+    let (load, check) = fetch_inner(
         surface,
         &source,
         want,
@@ -2350,11 +2303,77 @@ fn resized(surface: &Surface, view: &NshView) {
         None,
         Box::new(done),
     );
-    if let Some(load) = load
-        && let Some(i) = view.state_mut().image.as_mut()
+    if let Some(load) = load {
+        if let Some(i) = view.state_mut().image.as_mut()
+            && i.generation == generation
+        {
+            i.load = Some(load);
+        }
+    } else if let Some((request, current_source)) = check {
+        start_refresh(surface, view, id, generation, look, request, current_source);
+    }
+}
+
+fn start_refresh(
+    surface: &Surface,
+    view: &NshView,
+    id: NodeId,
+    generation: u64,
+    look: Look,
+    request: Request,
+    current_source: String,
+) {
+    if !view
+        .state()
+        .image
+        .as_ref()
+        .is_some_and(|i| i.generation == generation)
+    {
+        return;
+    }
+    let refresh_surface = surface.key();
+    let refresh = images().revalidate(
+        &request,
+        &current_source,
+        Some(Box::new(move |result| {
+            let Ok((decoded, key, lease)) = result else {
+                return;
+            };
+            let apply = move |result: (Picture, DisplayLease)| {
+                on_main_queue(move || {
+                    let Some(surface) = Surface::with_key(refresh_surface) else {
+                        return;
+                    };
+                    let view = surface.mounter.borrow().views.get(&id).cloned();
+                    if let Some(view) = view {
+                        refreshed(&view, generation, result);
+                    }
+                });
+            };
+            if look.plain() {
+                return apply((decoded.value, DisplayLease::from_lease(lease)));
+            }
+            let vkey = look.variant(key);
+            if let Some((picture, vlease)) = variants().get(&VariantKey::Static(vkey.clone())) {
+                return apply((picture, DisplayLease::from_lease(vlease)));
+            }
+            in_background(move || {
+                let picture = look.apply(&decoded.value);
+                drop(lease);
+                let cost = picture.cost();
+                let vlease = DisplayLease::from_lease(variants().insert(
+                    VariantKey::Static(vkey),
+                    picture.clone(),
+                    cost,
+                ));
+                apply((picture, vlease));
+            });
+        })),
+    );
+    if let Some(i) = view.state_mut().image.as_mut()
         && i.generation == generation
     {
-        i.load = Some(load);
+        i.refresh = refresh;
     }
 }
 

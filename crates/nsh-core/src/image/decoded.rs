@@ -457,25 +457,6 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
         self.cached_keyed(request).map(|(d, _, l)| (d, l))
     }
 
-    /// Queues a passive metadata check for an unbundled file against
-    /// `current_source` on the stat thread without decoding bytes or using a
-    /// download slot; if the file changed, stale L3 and L4 entries are retired
-    /// so the next load reads the new file.
-    pub fn check_cached(&self, request: &Request, current_source: &str) {
-        if let Location::File(path) = &request.location
-            && !request.context.bundled(path)
-        {
-            self.loader
-                .check_file(
-                    path.clone(),
-                    request.context.clone(),
-                    current_source.to_owned(),
-                    None,
-                )
-                .detach();
-        }
-    }
-
     /// Loads `request`'s image and calls `done` with it and the exact cache
     /// [`Key`] it was decoded under: here and now when it is in memory (also
     /// scheduling a background stat check for unbundled files without using a
@@ -483,7 +464,9 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
     /// waiting (and cancels the load when nobody else waits).
     pub fn load_keyed(&self, request: Request, done: KeyedDone<V>) -> Ticket {
         if let Some((decoded, key, lease)) = self.cached_keyed(&request) {
-            self.check_cached(&request, &key.source);
+            if let Some(check) = self.revalidate(&request, &key.source, None) {
+                check.detach();
+            }
             done(Ok((decoded, key, lease)));
             return Ticket::done();
         }
@@ -528,21 +511,31 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
     }
 
     /// Checks an unbundled file against `current_source` on a dedicated stat
-    /// thread (never taking a download slot). If the file changed, decodes the
-    /// new version and calls `on_change` with it and its new [`Key`]; if
-    /// unchanged or gone, `on_change` is dropped without being called.
+    /// thread (never taking a download slot). With `on_change`, decodes the
+    /// new version when the file changed and calls `on_change` with it and its
+    /// new [`Key`] (dropping `on_change` without calling it if unchanged or
+    /// gone). With `None`, performs a metadata-only check that retires stale
+    /// L3/L4 entries without decoding bytes.
     pub fn revalidate(
         &self,
         request: &Request,
         current_source: &str,
-        on_change: KeyedDone<V>,
+        on_change: Option<KeyedDone<V>>,
     ) -> Option<Ticket> {
+        if !request.context.unbundled_file(&request.location) {
+            return None;
+        }
         let Location::File(path) = &request.location else {
             return None;
         };
-        if request.context.bundled(path) {
-            return None;
-        }
+        let Some(on_change) = on_change else {
+            return Some(self.loader.check_file(
+                path.clone(),
+                request.context.clone(),
+                current_source.to_owned(),
+                None,
+            ));
+        };
         let id = self.shared.waiters.fetch_add(1, Ordering::Relaxed) + 1;
         let stage = Arc::new(Mutex::new(Stage::default()));
         let images = self.clone();
@@ -652,8 +645,9 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             Ok((value, natural, cost)) => {
                 let decoded = Decoded { value, natural };
                 // A file replaced mid-decode keeps its own key for waiters
-                // while retiring immediately once those leases end.
-                let transient = transient || !self.loader.is_current_file_source(&key.source);
+                // while retiring immediately once those leases end. Re-claim
+                // the stamp if L3 eviction cleared `files` during the decode.
+                let transient = transient || !self.loader.claim_current_file_source(&key.source);
                 // Register before inserting: insertion can evict another bucket
                 // of this source (or replace this key). Its callback releases
                 // only that entry's hold, including concurrent replacements.

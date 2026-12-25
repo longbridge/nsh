@@ -632,7 +632,7 @@ impl ImageView {
             self.refresh = images().revalidate(
                 &request,
                 &key.source,
-                Box::new(move |result| {
+                Some(Box::new(move |result| {
                     let Ok((decoded, _, lease)) = result else {
                         return;
                     };
@@ -646,7 +646,7 @@ impl ImageView {
                     if tx.send(Message::Image(loaded)).is_ok() {
                         wake.notify();
                     }
-                }),
+                })),
             );
             return;
         }

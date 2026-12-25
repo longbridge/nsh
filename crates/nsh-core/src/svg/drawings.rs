@@ -168,7 +168,7 @@ fn parsed(key: String, bytes: &ImageData) -> (Arc<Drawing>, Lease) {
         log::warn!("svg: {e}");
         Drawing::default()
     }));
-    let lease = if loader().is_current_file_source(&key) {
+    let lease = if loader().claim_current_file_source(&key) {
         drawings().insert(key, drawing.clone(), cost(&drawing))
     } else {
         drawings().insert_transient(key, drawing.clone(), cost(&drawing))

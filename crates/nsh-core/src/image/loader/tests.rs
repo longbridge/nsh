@@ -1489,7 +1489,7 @@ fn same_size_file_replacement_with_newer_mtime_reloads_and_updates_key_of() {
         .revalidate(
             &req,
             &stale_key.source,
-            Box::new(move |r| tx.send(r).unwrap()),
+            Some(Box::new(move |r| tx.send(r).unwrap())),
         )
         .expect("unbundled file revalidates");
     let (second, key2, _lease) = next(&rx).unwrap();
@@ -1665,7 +1665,11 @@ fn revalidate_checks_and_reloads_changed_file_without_using_a_download_slot() {
     write_file_at(&path, &blue, t2);
     let (tx, rx) = mpsc::channel();
     let _ticket = images
-        .revalidate(&req, &key1.source, Box::new(move |r| tx.send(r).unwrap()))
+        .revalidate(
+            &req,
+            &key1.source,
+            Some(Box::new(move |r| tx.send(r).unwrap())),
+        )
         .expect("unbundled file revalidates");
     let (second, key2, _lease2) = next(&rx).unwrap();
     assert_eq!(second.value, blue);
@@ -1722,10 +1726,10 @@ fn revalidate_is_silent_when_unbundled_file_is_unchanged() {
         .revalidate(
             &req,
             &key1.source,
-            Box::new(move |_| {
+            Some(Box::new(move |_| {
                 let _keep = signal;
                 let _ = called_tx.send(());
-            }),
+            })),
         )
         .expect("unbundled file revalidates");
     dropped_rx
@@ -1910,4 +1914,183 @@ fn bundled_files_hit_cached_synchronously_without_read_threads() {
     assert_eq!(rx.try_recv().unwrap().unwrap().0.value, first);
     assert_eq!(decodes.load(Ordering::Relaxed), 1);
     assert!(loader.reads_started.get().is_none());
+}
+
+#[test]
+fn decoded_files_stay_cached_when_encoded_cache_evicts_them_mid_decode() {
+    const COUNT: usize = 8;
+    let dir = TempDir::new("evict-mid-decode");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut paths = Vec::with_capacity(COUNT);
+    let mut max_len = 0usize;
+    for i in 0..COUNT {
+        let mut pixels = Vec::with_capacity(16 * 16 * 4);
+        for p in 0..(16 * 16) {
+            pixels.extend_from_slice(&[
+                ((i * 37 + p * 13) & 0xFF) as u8,
+                ((i * 53 + p * 7) & 0xFF) as u8,
+                ((i * 97 + p * 29) & 0xFF) as u8,
+                255,
+            ]);
+        }
+        let png = crate::image::rgba_png(16, 16, &pixels);
+        max_len = max_len.max(png.len());
+        let path = dir.0.join(format!("photo-{i}.png"));
+        write_file_at(&path, &png, modified);
+        paths.push(path);
+    }
+
+    let loader = own_loader();
+    // Allow files to enter L3 (`size <= limit / 4`) while holding at most 4 so
+    // later reads actually evict file 0 and call `forget_if_unused` mid-decode.
+    loader.set_encoded_limit(max_len * 4);
+    let budget = Budget::new(64 << 20);
+    let decodes = Arc::new(AtomicUsize::new(0));
+    let count = decodes.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let images = Images::new(&budget, move |bytes: &ImageData, target: &Target| {
+        let idx = count.fetch_add(1, Ordering::Relaxed);
+        if idx == 0 {
+            let _ = started_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+        }
+        let natural = target.natural.ok_or("no size")?;
+        Ok((bytes.len(), natural, 64))
+    })
+    .on(loader);
+
+    let reqs: Vec<Request> = paths
+        .into_iter()
+        .map(|path| Request {
+            location: Location::File(path),
+            context: Context::default(),
+            declared: None,
+            want: Want::natural(1.0),
+            frames: Frames::All,
+            priority: Priority::Visible,
+            progress: None,
+        })
+        .collect();
+
+    let (tx, rx) = mpsc::channel();
+    let mut tickets = Vec::with_capacity(COUNT);
+    let tx0 = tx.clone();
+    tickets.push(images.load_keyed(
+        reqs[0].clone(),
+        Box::new(move |r| tx0.send((0, r)).unwrap()),
+    ));
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first decode started");
+
+    // Load the remaining files so L3 evicts file 0's encoded bytes (and calls
+    // `forget_if_unused`) while file 0's decode is still paused.
+    for (i, req) in reqs.iter().enumerate().skip(1) {
+        let txi = tx.clone();
+        tickets.push(images.load_keyed(req.clone(), Box::new(move |r| txi.send((i, r)).unwrap())));
+    }
+    drop(tx);
+
+    // Wait for the later files to finish and evict file 0 from L3 before
+    // releasing file 0's decode.
+    let mut results = Vec::with_capacity(COUNT);
+    for _ in 0..(COUNT - 1) {
+        results.push(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("later load finished"),
+        );
+    }
+    assert!(
+        !lock(&loader.encoded)
+            .entries
+            .keys()
+            .any(|k| k.contains("photo-0.png")),
+        "file 0 must be evicted from L3 before its decode finishes"
+    );
+    assert_eq!(
+        loader.tracked_files(),
+        COUNT - 1,
+        "L3 eviction should have dropped file 0's stamp while decode was in flight"
+    );
+    let _ = release_tx.send(());
+    results.push(
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("first load finished"),
+    );
+    drop(tickets);
+
+    let mut keys = Vec::with_capacity(COUNT);
+    for (i, res) in results {
+        let (_decoded, key, lease) = res.unwrap();
+        keys.push((i, key));
+        drop(lease);
+    }
+    assert_eq!(decodes.load(Ordering::Relaxed), COUNT);
+    for (i, key) in &keys {
+        assert!(
+            images.memory().contains(key),
+            "file {i} must stay cached in L4 even after L3 eviction mid-decode"
+        );
+        assert!(
+            images.cached_keyed(&reqs[*i]).is_some(),
+            "file {i} must hit cached_keyed synchronously"
+        );
+    }
+    assert_eq!(decodes.load(Ordering::Relaxed), COUNT);
+}
+
+#[test]
+fn passive_revalidate_retires_changed_file_without_decoding() {
+    let dir = TempDir::new("passive-revalidate");
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("swatch.png");
+    let red = crate::image::rgba_png(2, 2, &[255, 0, 0, 255].repeat(4));
+    let blue = crate::image::rgba_png(2, 2, &[0, 0, 255, 255].repeat(4));
+    let t1 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let t2 = t1 + Duration::from_secs(2);
+    write_file_at(&path, &red, t1);
+
+    let loader = own_loader();
+    let budget = Budget::new(64 << 20);
+    let (images, decodes) = images_with_bytes(&budget, loader);
+    let req = Request {
+        location: Location::File(path.clone()),
+        context: Context::default(),
+        declared: None,
+        want: Want::natural(1.0),
+        frames: Frames::All,
+        priority: Priority::Visible,
+        progress: None,
+    };
+
+    let (tx, rx) = mpsc::channel();
+    images
+        .load_keyed(req.clone(), Box::new(move |r| tx.send(r).unwrap()))
+        .detach();
+    let (_, key1, lease1) = next(&rx).unwrap();
+    drop(lease1);
+    assert_eq!(decodes.load(Ordering::Relaxed), 1);
+
+    write_file_at(&path, &blue, t2);
+    images
+        .revalidate(&req, &key1.source, None)
+        .expect("unbundled file revalidates")
+        .detach();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while images.memory().contains(&key1) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for passive revalidate to retire key1"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(images.cached_keyed(&req).is_none());
+    assert_eq!(decodes.load(Ordering::Relaxed), 1);
 }

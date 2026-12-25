@@ -1006,11 +1006,12 @@ impl Drop for Load {
     }
 }
 
-fn unbundled_check(request: &Request, key: &Key) -> Option<(Request, String)> {
-    request
-        .context
-        .is_unbundled_file(&request.location)
-        .then(|| (request.clone(), key.source.clone()))
+fn unbundled_check(request: Request, key: &Key) -> Option<(Request, String)> {
+    (matches!(
+        &request.location,
+        nsh_core::image::loader::Location::File(_)
+    ) && key.source != request.location.key())
+    .then(|| (request, key.source.clone()))
 }
 
 /// Loads `source` at `want` for `surface`; `done` runs on the main thread.
@@ -1029,8 +1030,10 @@ fn fetch(
     done: Done,
 ) -> Option<Load> {
     let (load, check) = fetch_inner(surface, source, want, frames, priority, progress, done);
-    if let Some((request, current_source)) = check {
-        images().check_cached(&request, &current_source);
+    if let Some((request, current_source)) = check
+        && let Some(ticket) = images().revalidate(&request, &current_source, None)
+    {
+        ticket.detach();
     }
     load
 }
@@ -1072,7 +1075,7 @@ fn fetch_inner(
     // In memory: here and now, as the callers expect.
     if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
-        let check = unbundled_check(&request, &key);
+        let check = unbundled_check(request, &key);
         done(Ok((picture(&decoded.value, key), lease)));
         return (None, check);
     }
@@ -1738,36 +1741,8 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
             }
-        } else if let Some((request, current_source)) = check
-            && view
-                .state()
-                .image
-                .as_ref()
-                .is_some_and(|i| i.generation == generation)
-        {
-            let refresh = images().revalidate(
-                &request,
-                &current_source,
-                Box::new(move |result| {
-                    let Ok((decoded, key, lease)) = result else {
-                        return;
-                    };
-                    let pixels = decoded.value;
-                    rt::invoke(move || {
-                        let (Some(_surface), Some(view)) =
-                            (Surface::by_key(owner.0), owner_view(owner))
-                        else {
-                            return;
-                        };
-                        refreshed(&view, generation, picture(&pixels, key), lease);
-                    });
-                }),
-            );
-            if let Some(i) = view.state_mut().image.as_mut()
-                && i.generation == generation
-            {
-                i.refresh = refresh;
-            }
+        } else if let Some((request, current_source)) = check {
+            start_refresh(view, generation, owner, request, current_source);
         }
     }
     let placeholder = view.state().image.as_ref().and_then(|i| {
@@ -1865,7 +1840,7 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
     {
         i.refresh = None;
     }
-    let load = fetch(
+    let (load, check) = fetch_inner(
         surface,
         &source,
         want,
@@ -1874,11 +1849,53 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
         None,
         Box::new(done),
     );
-    if let Some(load) = load
-        && let Some(i) = view.state_mut().image.as_mut()
+    if let Some(load) = load {
+        if let Some(i) = view.state_mut().image.as_mut()
+            && i.generation == generation
+        {
+            i.load = Some(load);
+        }
+    } else if let Some((request, current_source)) = check {
+        start_refresh(view, generation, owner, request, current_source);
+    }
+}
+
+fn start_refresh(
+    view: &NshView,
+    generation: u64,
+    owner: (u64, NodeId),
+    request: Request,
+    current_source: String,
+) {
+    if !view
+        .state()
+        .image
+        .as_ref()
+        .is_some_and(|i| i.generation == generation)
+    {
+        return;
+    }
+    let refresh = images().revalidate(
+        &request,
+        &current_source,
+        Some(Box::new(move |result| {
+            let Ok((decoded, key, lease)) = result else {
+                return;
+            };
+            let pixels = decoded.value;
+            rt::invoke(move || {
+                let (Some(_surface), Some(view)) = (Surface::by_key(owner.0), owner_view(owner))
+                else {
+                    return;
+                };
+                refreshed(&view, generation, picture(&pixels, key), lease);
+            });
+        })),
+    );
+    if let Some(i) = view.state_mut().image.as_mut()
         && i.generation == generation
     {
-        i.load = Some(load);
+        i.refresh = refresh;
     }
 }
 

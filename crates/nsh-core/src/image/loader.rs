@@ -274,7 +274,7 @@ impl Context {
 
     /// Whether `location` is a file outside [`Self::asset_base`], whose size
     /// and modification time must be checked off the UI thread.
-    pub fn is_unbundled_file(&self, location: &Location) -> bool {
+    pub(crate) fn unbundled_file(&self, location: &Location) -> bool {
         matches!(location, Location::File(path) if !self.bundled(path))
     }
 }
@@ -701,7 +701,7 @@ impl Loader {
             handler.finish(key, Ok(data.clone()));
             return Ticket::done();
         }
-        let unbundled = context.is_unbundled_file(&location);
+        let unbundled = context.unbundled_file(&location);
         if !unbundled {
             if let Some(bytes) = self.encoded_exact(&key) {
                 handler.finish(key, Ok(bytes));
@@ -1189,13 +1189,17 @@ impl Loader {
         lock(&self.files).get(path).cloned()
     }
 
-    /// Whether `source` is still the current recorded stamp (or not a stamped
-    /// unbundled file key at all).
-    pub(crate) fn is_current_file_source(&self, source: &str) -> bool {
+    /// Returns whether `source` is still the current recorded stamp (or not a
+    /// stamped unbundled file key at all), re-recording it if L3 eviction
+    /// cleared `self.files` while a decode or parse was still in flight.
+    pub(crate) fn claim_current_file_source(&self, source: &str) -> bool {
         let Some(path) = stamped_file_path(source) else {
             return true;
         };
-        self.file_key(path).as_deref() == Some(source)
+        lock(&self.files)
+            .entry(path.to_path_buf())
+            .or_insert_with(|| source.to_owned())
+            == source
     }
 
     /// Drops `source` from `self.files` once neither L3 nor any registered L4

@@ -410,11 +410,9 @@ impl Drop for Load {
     }
 }
 
-fn unbundled_check(request: &Request, key: &nsh_core::image::Key) -> Option<(Request, String)> {
-    request
-        .context
-        .is_unbundled_file(&request.location)
-        .then(|| (request.clone(), key.source.clone()))
+fn unbundled_check(request: Request, key: &nsh_core::image::Key) -> Option<(Request, String)> {
+    (matches!(&request.location, Location::File(_)) && key.source != request.location.key())
+        .then(|| (request, key.source.clone()))
 }
 
 /// A pending background refresh for a cached unbundled file. Removing `id`
@@ -469,8 +467,10 @@ fn fetch(
     done: Done,
 ) -> Option<Load> {
     let (load, check) = fetch_inner(surface, source, want, frames, priority, progress, done);
-    if let Some((request, current_source)) = check {
-        images().check_cached(&request, &current_source);
+    if let Some((request, current_source)) = check
+        && let Some(ticket) = images().revalidate(&request, &current_source, None)
+    {
+        ticket.detach();
     }
     load
 }
@@ -511,7 +511,7 @@ fn fetch_inner(
     };
     if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
-        let check = unbundled_check(&request, &key);
+        let check = unbundled_check(request, &key);
         done(Ok((decoded.value, lease)));
         return (None, check);
     }
@@ -523,6 +523,10 @@ fn fetch_inner(
         request,
         Box::new(move |result| done(result.map(|(decoded, _, lease)| (decoded.value, lease)))),
     );
+    if !WAITING.with_borrow(|w| w.contains_key(&id)) {
+        ticket.detach();
+        return (None, None);
+    }
     (
         Some(Load {
             ticket: Some(ticket),
@@ -1010,53 +1014,8 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
             }
-        } else if let Some((request, current_source)) = check
-            && view
-                .state()
-                .image
-                .as_ref()
-                .is_some_and(|i| i.generation == generation)
-        {
-            let refresh_weak = weak.clone();
-            let (refresh_id, run) = on_main(move |result: (Picture, Lease)| {
-                if let Some(view) = refresh_weak.upgrade() {
-                    refreshed(&view, generation, result);
-                }
-            });
-            let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
-            let guard = RefreshGuard {
-                id: refresh_id,
-                active: active.clone(),
-            };
-            let ticket = images().revalidate(
-                &request,
-                &current_source,
-                Box::new(move |result| {
-                    let guard = guard;
-                    let Ok((decoded, _, lease)) = result else {
-                        return;
-                    };
-                    if guard
-                        .active
-                        .swap(false, std::sync::atomic::Ordering::Relaxed)
-                    {
-                        run((decoded.value, lease));
-                    }
-                }),
-            );
-            if let Some(ticket) = ticket
-                && let Some(i) = view.state_mut().image.as_mut()
-                && i.generation == generation
-            {
-                i.refresh = Some(Refresh {
-                    _ticket: ticket,
-                    id: refresh_id,
-                    active,
-                });
-            } else {
-                active.store(false, std::sync::atomic::Ordering::Relaxed);
-                WAITING.with_borrow_mut(|w| w.remove(&refresh_id));
-            }
+        } else if let Some((request, current_source)) = check {
+            start_refresh(view, generation, request, current_source);
         }
     }
     let placeholder = view.state().image.as_ref().and_then(|i| {
@@ -1185,7 +1144,7 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
     {
         i.refresh = None;
     }
-    let load = fetch(
+    let (load, check) = fetch_inner(
         surface,
         &source,
         want,
@@ -1194,11 +1153,14 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
         None,
         Box::new(done),
     );
-    if let Some(load) = load
-        && let Some(i) = view.state_mut().image.as_mut()
-        && i.generation == generation
-    {
-        i.load = Some(load);
+    if let Some(load) = load {
+        if let Some(i) = view.state_mut().image.as_mut()
+            && i.generation == generation
+        {
+            i.load = Some(load);
+        }
+    } else if let Some((request, current_source)) = check {
+        start_refresh(view, generation, request, current_source);
     }
 }
 
@@ -1227,6 +1189,57 @@ pub(crate) fn rescaled(surface: &Surface) {
         }
     }
     walk(surface, surface.root.upcast_ref());
+}
+
+fn start_refresh(view: &NshView, generation: u64, request: Request, current_source: String) {
+    if !view
+        .state()
+        .image
+        .as_ref()
+        .is_some_and(|i| i.generation == generation)
+    {
+        return;
+    }
+    let refresh_weak = view.downgrade();
+    let (refresh_id, run) = on_main(move |result: (Picture, Lease)| {
+        if let Some(view) = refresh_weak.upgrade() {
+            refreshed(&view, generation, result);
+        }
+    });
+    let active = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = RefreshGuard {
+        id: refresh_id,
+        active: active.clone(),
+    };
+    let ticket = images().revalidate(
+        &request,
+        &current_source,
+        Some(Box::new(move |result| {
+            let guard = guard;
+            let Ok((decoded, _, lease)) = result else {
+                return;
+            };
+            if guard
+                .active
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                run((decoded.value, lease));
+            }
+        })),
+    );
+    if let Some(ticket) = ticket
+        && let Some(i) = view.state_mut().image.as_mut()
+        && i.generation == generation
+    {
+        i.refresh = Some(Refresh {
+            _ticket: ticket,
+            id: refresh_id,
+            active,
+        });
+    } else {
+        active.store(false, std::sync::atomic::Ordering::Relaxed);
+        WAITING.with_borrow_mut(|w| w.remove(&refresh_id));
+    }
 }
 
 /// Swaps a background-revalidated unbundled file into `view` without
