@@ -134,6 +134,12 @@ class Checks:
         # Not from within the call: the page may be loaded again.
         self.page.evaluate("(by) => void setTimeout(() => history.go(by))", by)
 
+    def arrive(self, by):
+        """Travels within the page, until the page knows: on a slow machine that takes longer than any fixed wait."""
+        self.page.evaluate("() => { self.told = false; addEventListener('popstate', () => (self.told = true), { once: true }); }")
+        self.travel(by)
+        self.page.wait_for_function("self.told")
+
     def release(self, path, comes=True):
         self.page.evaluate("([path, comes]) => comes ? held(path).resolve() : held(path).reject(new TypeError('Failed to fetch'))", [path, comes])
 
@@ -198,8 +204,8 @@ class Checks:
         self.close()
 
         waiting()
-        self.travel(-1)
-        self.page.wait_for_timeout(100)
+        # What fails before the page knows of Back is still wanted, and is left to the browser.
+        self.arrive(-1)
         self.release("/effects", comes=False)
         self.stands("the wall fails after the reader has gone back", here)
         self.close()
@@ -221,20 +227,19 @@ class Checks:
 
         page = self.open("/effects")
         self.hold(here), self.hold(other)
-        self.press(f'.effect-tile[data-effect="{one}"]')
+        # Not the first: the wall's rehearsal may have its page already.
+        self.press(f'.effect-tile[data-effect="{two}"]')
         page.wait_for_timeout(100)
         self.travel(-1)
         self.stands("Back while an effect is on its way", "/effects")
-        self.travel(1)
+        self.arrive(1)
         page.wait_for_timeout(600)
-        self.travel(-1)
-        self.press(f'.effect-tile[data-effect="{two}"]') if page.evaluate("location.pathname") == "/effects" else None
+        self.arrive(-1)
+        self.press(f'#main > .effects .effect-tile[data-effect="{one}"]')
         page.wait_for_timeout(100)
-        self.release(here, comes=False)
-        self.release(other)
-        page.wait_for_timeout(600)
-        path = page.evaluate("location.pathname").rstrip("/")
-        self.stands("an effect fails after the reader has gone elsewhere", path)
+        self.release(other, comes=False)
+        self.release(here)
+        self.stands("an effect fails after the reader has gone elsewhere", here)
         self.close()
 
         page = self.open("/effects")
