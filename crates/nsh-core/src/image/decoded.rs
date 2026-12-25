@@ -668,8 +668,15 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
                 } else {
                     self.memory.insert(key.clone(), decoded.clone(), cost)
                 };
-                for (_, done) in take(&key) {
+                let mut waiters = take(&key);
+                let last = waiters.pop();
+                for (_, done) in waiters {
                     done(Ok((decoded.clone(), key.clone(), lease.clone())));
+                }
+                // The last waiter takes this lease itself: one kept here would
+                // hold the entry for a moment after every waiter let go of it.
+                if let Some((_, done)) = last {
+                    done(Ok((decoded, key, lease)));
                 }
             }
             Err(error) => {
