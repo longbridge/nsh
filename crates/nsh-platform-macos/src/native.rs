@@ -1247,7 +1247,7 @@ fn place_in(shown: &NSView, top: &NSView) -> Option<Place> {
 }
 
 /// The intersection of two rectangles; `None` when it is empty.
-fn intersect(a: NSRect, b: NSRect) -> Option<NSRect> {
+pub(crate) fn intersect(a: NSRect, b: NSRect) -> Option<NSRect> {
     let x0 = a.origin.x.max(b.origin.x);
     let y0 = a.origin.y.max(b.origin.y);
     let x1 = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);

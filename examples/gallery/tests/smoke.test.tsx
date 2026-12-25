@@ -1,8 +1,8 @@
 // The smoke set a pull request runs on a real platform (`nsh test --target
 // macos|web`, `.github/workflows/macos.yml`, `rust-app.yml`): typing, the
-// focus a press gives, the keymap's shortcuts. Each case is a regression a
-// platform once had while headless runs passed. Keep it small: it runs on
-// every pull request that touches a platform.
+// focus a press gives, the keymap's shortcuts, Tab to a text's links. Each
+// case is a regression a platform once had while headless runs passed. Keep
+// it small: it runs on every pull request that touches a platform.
 import { expect, open, test } from "nsh/test";
 
 const desktop = { platform: "macos", width: 500, height: 220 } as const;
@@ -32,4 +32,18 @@ test("a press outside the input takes the keys from it", async () => {
   await app.keyboard.press("k");
   await app.waitFor("text:/shortcut: 1/");
   expect(app.value("id:field")).toBe("a");
+});
+
+test("Tab reaches the links in a text and Return presses them", async () => {
+  const app = await open("./fixtures/smoke-links.tsx", desktop);
+  await app.waitFor("text:/ask for/");
+  for (let stop = 0; stop < 5; stop++) {
+    await app.keyboard.press("tab");
+    await app.keyboard.press("enter");
+  }
+  await app.waitFor("text:/after/");
+  await app.keyboard.press("shift+tab");
+  await app.keyboard.press("enter");
+  await app.waitFor("text:/after help/");
+  expect(app.texts()).toContain("pressed: before guide notes help after help");
 });

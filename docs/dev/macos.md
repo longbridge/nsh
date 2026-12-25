@@ -52,6 +52,8 @@ NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test nat
 NSH_USER_PRESSES_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # An overlay opening leaves the keyboard focus where it is (tests/native/overlay_open_focus.rs):
 NSH_OVERLAY_OPEN_FOCUS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# Tab goes through the links in a text, whose texts are layers until then (tests/native/link_tab_stops.rs):
+NSH_LINK_TAB_STOPS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Settled LayoutAnimation, transform transition and AnimatedValue hover repick checks:
 NSH_TRANSITION_HOVER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # A deleted view is forgotten by hover and gesture tracking (tests/native/deleted_tracking.rs, needs dev):
@@ -176,7 +178,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   radius, and one solid side or two facing ones around square corners (`decor::BoxBorder`: a plain layer per side), so a row
   with a rule stays a box. Styles come after their `Insert` in a batch: `Mounter::begin_batch` reads them first, so
   that a view or text a leaf's layer cannot show goes in as a view at once. A text that only hears the mouse coming and
-  going (`leaf_events`), as every text that can be cut does, stays a leaf until its hint is made. A deleted text that
+  going (`leaf_events`), as every text that can be cut does, stays a leaf until its hint is made, and one with links for
+  Tab to stop at until Tab is pressed (`links::settle`). A deleted text that
   never was more than a leaf is reset and kept for the next text created (`NshView::recycle`, up to 1024 a surface): freeing an `NSView`
   costs more than all else its release does. Native, web and video holders keep mask
   translation on so Auto Layout can size their hosted views from the holder's frame (#7199).
@@ -1041,6 +1044,17 @@ AppKit gives each popover panel its own key view loop. For each Tab,
 `text_input::KeyLoop` follows the panel's loop after the view named by
 `ViewProps::tab_after` and then resumes the owner's loop. Shift+Tab follows
 the same links in reverse. AppKit's own links stay unchanged.
+
+The links in a text are stops as well (`links.rs`, `TextLink::focus_stop`),
+after the text itself and in text order. A link has no view: its text view is
+the first responder for it and knows which one it is (`NshView::focused_link`).
+The keys, the accessibility focus and what gives the focus back go by that. A
+text that is only a layer is not in AppKit's loop and cannot be a first
+responder, so Tab first makes views of the texts with links to stop at
+(`links::settle`). It moves within a text before it goes on along the loop: a
+view in the text comes after its links, as in the TUI. The ring is a layer of
+the text's (`links::sync_ring`), around the characters as high as their fonts,
+on every line the link is on, and inside the text's box where the text clips.
 
 A modal remembers the input or Tab stop that had the focus when it was
 presented (`ModalNav::focus_before`, held weakly) and gives it back when it

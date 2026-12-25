@@ -82,9 +82,10 @@ pub(crate) struct Mounter {
     /// selectability in a way that could affect an active area selection.
     selection_dirty: Cell<bool>,
     /// The views that lost the keyboard focus as this batch took them out
-    /// of their window, and whether it put them in a parent again
+    /// of their window, the node that had it (the view's own, or a link's of
+    /// its text), and whether the batch put them in a parent again
     /// ([`Mounter::report_moved_blurs`]).
-    unfocused: RefCell<Vec<(NshView, bool)>>,
+    unfocused: RefCell<Vec<(NshView, NodeId, bool)>>,
 }
 
 /// Items known never to change tree structure, layout geometry, scroll
@@ -511,16 +512,16 @@ impl Mounter {
     /// window itself (one still in it only as its removal animates too), and
     /// a deleted one hears none.
     fn report_moved_blurs(&self, surface: &Surface) {
-        let moved: Vec<NshView> = self
+        let moved: Vec<(NshView, NodeId)> = self
             .unfocused
             .borrow_mut()
-            .extract_if(.., |(view, moved)| {
+            .extract_if(.., |(view, _, moved)| {
                 *moved && view.key_window().is_some() && !crate::transition::animating_out(view)
             })
-            .map(|(view, _)| view)
+            .map(|(view, node, _)| (view, node))
             .collect();
-        for view in moved.iter().filter(|view| self.alive(view)) {
-            surface.event(view.id(), EventKind::Blur, EventPayload::None);
+        for (_, node) in moved.iter().filter(|(view, _)| self.alive(view)) {
+            surface.event(*node, EventKind::Blur, EventPayload::None);
         }
     }
 
@@ -656,7 +657,7 @@ impl Mounter {
                 let (Some(parent), Some(child)) = (self.get(parent_id), self.get(*child)) else {
                     return;
                 };
-                for (view, moved) in self.unfocused.borrow_mut().iter_mut() {
+                for (view, _, moved) in self.unfocused.borrow_mut().iter_mut() {
                     *moved |= view.is_within(child.ns());
                 }
                 match child.kind() {
@@ -681,8 +682,8 @@ impl Mounter {
                 if child.has_parent() && !child.detach_for_same_window_insert(parent) {
                     // It leaves the window, if for a moment, and the focus
                     // does not go with it.
-                    if let Some(view) = crate::input::end_focus(surface, child) {
-                        self.unfocused.borrow_mut().push((view, true));
+                    if let Some((view, node)) = crate::input::end_focus(surface, child) {
+                        self.unfocused.borrow_mut().push((view, node, true));
                     }
                     child.unparent();
                 }
@@ -700,8 +701,8 @@ impl Mounter {
             MountItem::Remove { id } => {
                 self.removed.insert(*id);
                 if let Some(view) = self.get(*id) {
-                    if let Some(focused) = crate::input::removed(surface, view) {
-                        self.unfocused.borrow_mut().push((focused, false));
+                    if let Some((focused, node)) = crate::input::removed(surface, view) {
+                        self.unfocused.borrow_mut().push((focused, node, false));
                     }
                     // A removal animation detaches the view when it ends.
                     if !crate::transition::removing(surface, view, self.layout_animation.as_ref()) {
@@ -730,8 +731,9 @@ impl Mounter {
                             .parent_view()
                             .is_some_and(|p| self.deleting.contains(&p.id()));
                     // Inside, it leaves with its root.
-                    if !inside && let Some(focused) = crate::input::removed(surface, &view) {
-                        self.unfocused.borrow_mut().push((focused, false));
+                    if !inside && let Some((focused, node)) = crate::input::removed(surface, &view)
+                    {
+                        self.unfocused.borrow_mut().push((focused, node, false));
                     }
                     if inside {
                         // Its running layout animation ends with it.

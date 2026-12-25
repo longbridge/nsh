@@ -66,7 +66,7 @@ const GRADIENT_Z: CGFloat = -1024.0 + 0.25;
 /// Inset shadows sit above backgrounds, below borders.
 const INSET_Z: CGFloat = -1024.0 + 0.5;
 /// Outlines and the brightness veil are above everything.
-const OUTLINE_Z: CGFloat = 2048.0;
+pub(crate) const OUTLINE_Z: CGFloat = 2048.0;
 const VEIL_Z: CGFloat = 2049.0;
 
 /// `mixBlendMode` as a Core Animation compositing filter name: `None` for

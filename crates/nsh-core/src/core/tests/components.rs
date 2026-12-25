@@ -9451,6 +9451,7 @@ fn StatefulSpans() -> impl IntoElement {
                 text("the docs")
                     .on_press(|_: &()| {})
                     .hover(|s| s.underline())
+                    .focus(|s| s.italic())
                     .active(|s| s.text_color(rgb(0xff0000))),
             )
             .child(" or ")
@@ -9522,6 +9523,16 @@ fn a_span_takes_its_hover_and_press_styles_where_the_pointer_is() {
     assert!(style_at(&t, 5).decoration.underline);
     assert!(!style_at(&t, 4).decoration.underline, "only the span's run");
     assert!(!style_at(&t, 17).decoration.underline);
+    // The keyboard focus coming and going under the pointer: a platform
+    // reports nothing else of a link.
+    c.set_states(docs.node, crate::tailwind::state::FOCUSED);
+    let t = paragraph(&mut c).expect("the span focused");
+    assert!(style_at(&t, 5).decoration.underline);
+    assert!(style_at(&t, 5).italic);
+    c.set_states(docs.node, 0);
+    let t = paragraph(&mut c).expect("the focus moved on");
+    assert!(style_at(&t, 5).decoration.underline);
+    assert!(!style_at(&t, 5).italic);
 
     let press = EventPayload::Press(crate::PressEvent::default());
     c.component_event(docs.node, EventKind::PressDown, &press);

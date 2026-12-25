@@ -74,6 +74,7 @@ use rustc_hash::FxHashMap;
 
 use crate::{
     decor::cg_color,
+    links::Stop,
     surface::{Next, Surface},
     view::{Container, NshView, ViewObj, ns_rect},
 };
@@ -218,7 +219,15 @@ struct ModalNav {
     /// presented (a popover's trigger, a field; held weakly, as the app
     /// may remove it meanwhile): it gets the focus back when the modal
     /// closes, as on the other desktops.
-    focus_before: Option<objc2::rc::Weak<ViewObj>>,
+    focus_before: Option<Focused>,
+}
+
+/// An input or a stop of Tab that had the keyboard focus: its view, held
+/// weakly, and which of its stops it was.
+#[derive(Clone)]
+struct Focused {
+    view: objc2::rc::Weak<ViewObj>,
+    stop: Stop,
 }
 
 /// What leaves the screen during a pop.
@@ -513,7 +522,7 @@ fn modal_host(surface: &Surface, id: NodeId, config: &ModalConfig) -> NshView {
 /// edits in the window's shared field editor, a subview of the field only
 /// while it edits, and a text view sits in a scroll view: the input is the
 /// responder's nearest view of ours.
-fn focused(root: &NshView) -> Option<objc2::rc::Weak<ViewObj>> {
+fn focused(root: &NshView) -> Option<Focused> {
     let root = root.ns();
     let responder = crate::popup::focus_window(&*root.window()?).firstResponder()?;
     let mut at = responder.downcast::<NSView>().ok()?;
@@ -522,10 +531,12 @@ fn focused(root: &NshView) -> Option<objc2::rc::Weak<ViewObj>> {
     }
     while &*at != root {
         if let Some(view) = NshView::from_ns(&at)
-            && (view.kind() == ViewKind::Input || crate::input::is_key_stop(&view))
+            && let stop = crate::links::focused_stop(&view)
+            && (view.kind() == ViewKind::Input || crate::links::takes(&view, stop))
         {
             let obj: &ViewObj = &view;
-            return Some(objc2::rc::Weak::from(obj));
+            let view = objc2::rc::Weak::from(obj);
+            return Some(Focused { view, stop });
         }
         at = crate::view::superview(&at)?;
     }
@@ -537,11 +548,11 @@ fn focused(root: &NshView) -> Option<objc2::rc::Weak<ViewObj>> {
 /// `view` can still take it inside `scope` (the newest modal still
 /// presented, else the root). A field gets the caret at the end, as
 /// `focus()` puts it (AppKit would select its whole text).
-fn restore_focus(surface: &Surface, scope: &NSView, view: Option<objc2::rc::Weak<ViewObj>>) {
-    let Some(view) = view
-        .and_then(|w| w.load())
-        .and_then(|v| NshView::from_ns(&v))
-    else {
+fn restore_focus(surface: &Surface, scope: &NSView, before: Option<Focused>) {
+    let Some(Focused { view, stop }) = before else {
+        return;
+    };
+    let Some(view) = view.load().and_then(|v| NshView::from_ns(&v)) else {
         return;
     };
     let Some(window) = scope.window() else {
@@ -565,8 +576,8 @@ fn restore_focus(surface: &Surface, scope: &NSView, view: Option<objc2::rc::Weak
         {
             crate::text_input::focus(&view);
         }
-    } else if crate::input::is_key_stop(&view) {
-        crate::popup::make_first_responder(&window, Some(view.ns()));
+    } else if crate::links::takes(&view, stop) {
+        crate::links::move_to(&window, view.ns(), stop);
     }
 }
 
@@ -1346,7 +1357,7 @@ impl Nav {
             if let Some(n) = self.modals.get_mut(&newer)
                 && n.focus_before
                     .as_ref()
-                    .and_then(|w| w.load())
+                    .and_then(|before| before.view.load())
                     .is_some_and(|v| crate::view::is_descendant(&v, view.ns()))
             {
                 n.focus_before = focus_before.clone();
