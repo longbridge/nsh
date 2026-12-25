@@ -91,8 +91,8 @@ public final class InputCompositionRegression extends Instrumentation {
     }
 
     private static void configure(InputBox input, int color, boolean secure, boolean multiline, boolean editable) {
-        input.configure(16, 400, false, color, null, 0, 0, "", false, 0, secure, 0, 0, 0, true, multiline, -1, editable,
-                false, false, false, 0, false, 0, multiline ? 2 : 1, false, null, null);
+        input.configure(16, 400, false, color, null, 0, 0, "", false, 0, secure, 0, 0, 0, true, true, multiline, -1,
+                editable, false, false, false, 0, false, 0, multiline ? 2 : 1, false, null, null);
     }
 
     private static void check(boolean holds, String message) {

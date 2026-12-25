@@ -30,6 +30,7 @@ use nsh_core::{
     audio::AudioCommand,
     canvas::FillRule,
     geometry::{DefiniteLength, REM_SIZE},
+    platform::Os,
 };
 use rustc_hash::FxHashSet;
 
@@ -2087,6 +2088,7 @@ fn input(e: &mut Encoded, c: &InputConfig) {
         AutoCapitalize::Characters => 3,
     });
     e.bool(c.auto_correct);
+    e.bool(c.checks_spelling(Os::Android));
     e.bool(c.multiline);
     e.int(c.max_length.map_or(-1, |m| m as i32));
     e.bool(c.editable);
@@ -3139,5 +3141,49 @@ mod tests {
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
         assert_eq!(reset_ints[reset_ints.len() - 2..], [-1, -1]);
+    }
+
+    #[test]
+    fn inputs_encode_resolved_spelling() {
+        use nsh_core::{AutoFill, InputConfig};
+
+        let spell_for = |cfg: InputConfig| {
+            let multiline = i32::from(cfg.multiline);
+            let encoded = encode(
+                MountBatch {
+                    items: vec![MountItem::Input {
+                        id: 5,
+                        config: Box::new(cfg),
+                    }],
+                },
+                0,
+                &mut Default::default(),
+            );
+            let ints: Vec<_> = encoded
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect();
+            // Opcode, id, then the config: `autoCorrect` is index 16 and
+            // `spellCheck` index 17 before `multiline`.
+            assert_eq!(ints[18], multiline);
+            ints[17]
+        };
+        let mut config = InputConfig::default();
+        config.auto_correct = false;
+        assert_eq!(spell_for(config.clone()), 0, "unset follows autoCorrect");
+        config.spell_check = Some(true);
+        assert_eq!(spell_for(config.clone()), 1);
+        config.auto_correct = true;
+        config.spell_check = Some(false);
+        assert_eq!(spell_for(config.clone()), 0);
+        config.spell_check = Some(true);
+        config.secure = true;
+        assert_eq!(spell_for(config.clone()), 0, "a masked password");
+        config.secure = false;
+        config.auto_fill = AutoFill::Password;
+        assert_eq!(spell_for(config), 0, "a visible password");
     }
 }
