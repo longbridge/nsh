@@ -38,7 +38,7 @@ use objc2_ui_kit::{
     UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPress, UIPressesEvent,
     UIResponder, UISceneActivationState, UISceneDidActivateNotification,
     UISceneDidEnterBackgroundNotification, UISceneWillDeactivateNotification,
-    UISceneWillEnterForegroundNotification, UIScreen, UITraitCollection, UITraitEnvironment,
+    UISceneWillEnterForegroundNotification, UITraitCollection, UITraitEnvironment,
     UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewLayoutRegion,
     UIViewLayoutRegionAdaptivityAxis, UIWindowScene,
 };
@@ -209,6 +209,9 @@ pub(crate) struct RootViewIvars {
     /// before it left on the view is the system's to the engine, which does
     /// not know of it.
     appearance_set: Cell<bool>,
+    /// The scene whose traits it follows and the registration for them
+    /// ([`RootView::observe_scene_traits`]).
+    scene_traits: RefCell<Option<(Retained<UIWindowScene>, Retained<AnyObject>)>>,
     /// Its pixel ratio, for the text engine, which puts baselines on its
     /// device pixels. Set before the core hears of a new one: the core then
     /// prepares every text again.
@@ -334,6 +337,7 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
             // Another window may be another scene, in another state.
             self.ivars().lifecycle.set(self.scene_state());
+            self.observe_scene_traits();
             // Keys held through a window move lose their releases.
             if let Some(target) = self.target() {
                 target.keyboard().clear();
@@ -490,6 +494,7 @@ impl RootView {
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
             appearance_set: Cell::new(false),
+            scene_traits: RefCell::new(None),
             text_scale: DeviceScale::default(),
             host: Cell::default(),
             host_tokens: RefCell::new(None),
@@ -630,22 +635,62 @@ impl RootView {
         let () = unsafe { msg_send![&**this, addInteraction: &*interaction] };
     }
 
+    /// Hears of the system's appearance from the window's scene, as UIKit
+    /// tells a view that forces a style of no change around it (from iOS 17
+    /// on; before, and on Mac Catalyst, whose scene takes the window's style,
+    /// the change is read as the app sets its appearance).
+    fn observe_scene_traits(&self) {
+        if let Some((scene, registration)) = self.ivars().scene_traits.take() {
+            // SAFETY: `registration` is the scene's own.
+            let () = unsafe { msg_send![&*scene, unregisterForTraitChanges: &*registration] };
+        }
+        let Some(scene) = self.window().and_then(|window| window.windowScene()) else {
+            return;
+        };
+        if cfg!(target_abi = "macabi")
+            || !scene.respondsToSelector(sel!(registerForTraitChanges:withHandler:))
+        {
+            return;
+        }
+        let Some(style) = AnyClass::get(c"UITraitUserInterfaceStyle") else {
+            return;
+        };
+        let weak = Weak::new(self);
+        let block = RcBlock::new(move |_: NonNull<AnyObject>, _: NonNull<AnyObject>| {
+            if let Some(view) = weak.load() {
+                view.publish_environment();
+            }
+        });
+        let traits = NSArray::from_slice(&[style.as_ref() as &AnyObject]);
+        // SAFETY: an array of trait classes and a handler of the documented
+        // signature, which the scene copies and calls on the main thread.
+        let registration: Retained<AnyObject> =
+            unsafe { msg_send![&*scene, registerForTraitChanges: &*traits, withHandler: &*block] };
+        self.ivars()
+            .scene_traits
+            .replace(Some((scene, registration)));
+    }
+
     /// The system's color scheme as the surface follows it, under any
-    /// appearance the app forces, which the core resolves over it: around an
-    /// embedded view, its superview's; in a standalone app, whose window and
-    /// controller are forced too ([`crate::system::set_appearance`]), the
-    /// screen's. A Mac Catalyst window keeps a style it was given after it
-    /// is cleared, so a standalone app there always follows the screen's.
+    /// appearance the app forces, which the core resolves over it: in a
+    /// standalone app, whose window and controller are forced too
+    /// ([`crate::system::set_appearance`]), its scene's, whether or not the
+    /// view forces one now: its style is cleared before theirs, and its
+    /// traits are theirs until then. On Mac Catalyst a window's style reaches
+    /// its scene, so the screen's there; elsewhere the screen's change only
+    /// after the scene told of a new one. Around an embedded view, its
+    /// superview's.
     fn system_scheme(&self) -> ColorScheme {
         let forced = self.overrideUserInterfaceStyle() != UIUserInterfaceStyle::Unspecified;
-        let standalone = crate::app::RootController::for_surface(self).is_some();
         let around = if forced && !self.ivars().appearance_set.get() {
             None
-        } else if standalone && (forced || cfg!(target_abi = "macabi")) {
-            let screen = self
-                .window()
-                .map_or_else(|| UIScreen::mainScreen(self.mtm()), |w| w.screen());
-            Some(UITraitEnvironment::traitCollection(&*screen))
+        } else if crate::app::RootController::for_surface(self).is_some() {
+            self.window().map(|window| match window.windowScene() {
+                Some(scene) if !cfg!(target_abi = "macabi") => {
+                    UITraitEnvironment::traitCollection(&*scene)
+                }
+                _ => UITraitEnvironment::traitCollection(&*window.screen()),
+            })
         } else if forced {
             self.superview().map(|view| view.traitCollection())
         } else {
