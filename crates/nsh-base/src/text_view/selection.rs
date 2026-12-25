@@ -824,6 +824,11 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                         escaped = c == '\\' && !escaped;
                     }
                     out.push_str(" |");
+                    // Keep the following cells under their headings even
+                    // though Markdown has no colspan.
+                    for _ in 1..cell.span() {
+                        out.push_str("  |");
+                    }
                 }
             };
             // Markdown has no table without a header: a table with none
@@ -1594,6 +1599,19 @@ mod tests {
             sel(md, "3\t4", TextSelectionFormat::Markdown),
             "| a | b |\n| --- | --- |\n| 3 | 4 |"
         );
+    }
+
+    #[test]
+    fn copied_spanning_cells_keep_their_columns() {
+        let html = "<table><tr><th colspan=2>Group</th><th>C</th></tr>\
+                    <tr><td>A</td><td>B</td><td>3</td></tr>\
+                    <tr><td colspan=2>Total</td><td>4</td></tr></table>";
+        let md = to_markdown(&Parser::new().html(html));
+        assert_eq!(
+            md,
+            "| Group |  | C |\n| --- | --- | --- |\n| A | B | 3 |\n| Total |  | 4 |"
+        );
+        assert!(matches!(&doc(&md).blocks[..], [Block::Table(_)]));
     }
 
     /// A table without a header copies without one: no empty header row
