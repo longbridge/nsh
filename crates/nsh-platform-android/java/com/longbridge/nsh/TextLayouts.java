@@ -832,7 +832,7 @@ final class TextLayouts {
      * Texts about this many times as wide as their font is high, or wider, often wrap or are cut. Their runs are
      * prepared at once, on the text workers, and not on the engine thread once the box is known.
      */
-    private static final int PLAIN_EMS = 12;
+    private static final int PLAIN_EMS = 8;
 
     /**
      * Whether a text can be a {@link PlainLine}: one run of a style a paint holds, left to right without looking
