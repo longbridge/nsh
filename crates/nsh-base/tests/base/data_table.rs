@@ -135,6 +135,82 @@ fn header_and_body_rows_carry_the_row_role() {
     );
 }
 
+/// VoiceOver passes over what is in a view without an area, and a view it
+/// stops at hides what it holds: on iOS the rows and titles lie in views
+/// with one, and neither the rows nor the hit layer are elements. The
+/// other platforms read rows by their role.
+#[test]
+fn voiceover_reaches_the_cells_and_titles() {
+    #[derive(Default)]
+    struct Seen {
+        parents: HashMap<NodeId, NodeId>,
+        areas: HashMap<NodeId, bool>,
+        roles: HashMap<NodeId, AccessibilityRole>,
+        no_elements: HashMap<NodeId, bool>,
+    }
+    for os in [Os::Ios, Os::MacOs] {
+        let viewport = Size::new(px(600.0), px(300.0));
+        let mut app = Headless::start(EngineConfig {
+            viewport,
+            environment: Environment {
+                window: viewport,
+                os,
+                ..Environment::default()
+            },
+            ..EngineConfig::new(nsh_testing::windowed_root::<Quotes>())
+        })
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let into = seen.clone();
+        app.observe(move |_, batch| {
+            let mut seen = into.lock().unwrap();
+            for item in &batch.items {
+                match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        seen.parents.insert(*child, *parent);
+                    }
+                    MountItem::Frame { id, frame, .. } => {
+                        let area = frame.size.width.0 > 0.0 && frame.size.height.0 > 0.0;
+                        seen.areas.insert(*id, area);
+                    }
+                    MountItem::ViewProps { id, props } => {
+                        seen.roles.insert(*id, props.accessibility.role);
+                        let no_element = props.accessibility.accessible == Some(false);
+                        seen.no_elements.insert(*id, no_element);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        app.first_render().unwrap();
+        app.wait_for("AAPL").unwrap();
+        let seen = seen.lock().unwrap();
+        let ios = os == Os::Ios;
+        let rows: Vec<_> = seen
+            .roles
+            .iter()
+            .filter(|(_, role)| **role == AccessibilityRole::Row)
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(rows.len(), 3, "{os:?}: the titles' row and two body rows");
+        if ios {
+            for row in &rows {
+                let mut view = *row;
+                while let Some(&parent) = seen.parents.get(&view) {
+                    assert_ne!(seen.areas.get(&parent), Some(&false), "above row {row}");
+                    view = parent;
+                }
+            }
+        }
+        let no_elements = seen.no_elements.values().filter(|no| **no).count();
+        let expected = if ios { 3 } else { 0 };
+        assert_eq!(
+            no_elements, expected,
+            "{os:?}: two body rows, the hit layer"
+        );
+    }
+}
+
 #[test]
 fn a_hidden_column_shows_no_title_or_cells() {
     let mut app = start::<HiddenQuote>();
