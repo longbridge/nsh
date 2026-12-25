@@ -215,7 +215,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             let shown = c.shown_popup.borrow().clone();
             if let Some(menu) = shown {
                 *c.closed_by_core.borrow_mut() = Some(menu.clone());
-                menu.popdown();
+                crate::popup::close_menu(surface, menu.upcast_ref());
             }
         }
         DesktopCommand::SetQuitMode(_) => {}
@@ -997,6 +997,15 @@ fn set_menu_bar(surface: &Rc<Surface>, model: Option<&gio::Menu>) {
     show_menu_bar(surface);
 }
 
+/// Closes the menu bar's open menu, as the app is hidden
+/// ([`crate::popup::close_menus`]).
+pub(crate) fn close_bar_menus(surface: &Surface) {
+    let bar = surface.chrome.bar.borrow().clone();
+    if let Some(bar) = bar {
+        crate::popup::close_menus(bar.upcast_ref());
+    }
+}
+
 /// The menu bar shows unless the title bar is hidden or the window is in
 /// full screen.
 fn show_menu_bar(surface: &Surface) {
@@ -1132,7 +1141,7 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
             }
         });
     });
-    crate::key_focus::popup_menu(&menu);
+    crate::key_focus::popup_menu(surface, &menu);
 }
 
 /// An item was chosen: the platform carries out its role, the app hears
