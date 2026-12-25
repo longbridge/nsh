@@ -626,7 +626,8 @@ config of the app may override it). The release `nsh.aar` does not.
   ```
 
   `NshView` follows the new size, color scheme, font scale, bold text setting, display density and layout direction
-  itself; the app keeps its state. Scroll positions are restored in logical coordinates within the new content bounds.
+  itself; the app keeps its state. `fontWeightAdjustment` (the bold text setting) needs `compileSdk` 31 or later; leave
+  it out with an earlier one. Scroll positions are restored in logical coordinates within the new content bounds.
   Sticky views and open modal windows follow the new density too.
 - **Lifecycle.** Call `destroy()` when the hosting activity or fragment goes away.
 

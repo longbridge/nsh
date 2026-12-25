@@ -1310,6 +1310,13 @@ fn manifest_xml(
     } else {
         r#" android:allowBackup="false""#
     };
+    // The bold text setting is Android 12's, and its value one the manifest
+    // of an app that targets an earlier level does not compile with.
+    let bold_text = if apk.target_sdk >= 31 {
+        "|fontWeightAdjustment"
+    } else {
+        ""
+    };
     let rust = if apk.rust {
         "\n        <meta-data android:name=\"com.longbridge.nsh.RUST\" android:value=\"true\" />"
     } else {
@@ -1488,7 +1495,7 @@ fn manifest_xml(
             android:grantUriPermissions="true" />{updater_provider}
         <activity android:name="{activity}" android:exported="true"{launch_mode}{screen_orientation}
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale{bold_text}|locale|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -4036,6 +4043,23 @@ mod tests {
         match &file.contents {
             super::ResContents::Text(text) => text.clone(),
             super::ResContents::Copy(path) => panic!("res/{dir} copies {}", path.display()),
+        }
+    }
+
+    /// `aapt2` refuses a `configChanges` value the target's SDK lacks.
+    #[test]
+    fn bold_text_is_handled_from_the_level_that_has_it() {
+        for (target_sdk, handled) in [(28, false), (30, false), (31, true)] {
+            let manifest = manifest_of(&super::Apk {
+                target_sdk,
+                ..apk(false, false)
+            });
+            let changes = if handled {
+                "|fontScale|fontWeightAdjustment|locale|"
+            } else {
+                "|fontScale|locale|"
+            };
+            assert!(manifest.contains(changes), "{target_sdk}: {manifest}");
         }
     }
 
