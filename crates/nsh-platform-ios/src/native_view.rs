@@ -17,21 +17,23 @@ use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Retained, Weak},
     runtime::AnyObject,
+    sel,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
-use objc2_foundation::{NSArray, NSNumber, NSObject, NSSet, NSString, ns_string};
+use objc2_foundation::{NSArray, NSNumber, NSObject, NSObjectProtocol, NSSet, NSString, ns_string};
 use objc2_quartz_core::{CABasicAnimation, CAGradientLayer, CALayer};
 use objc2_ui_kit::{
     NSLayoutConstraint, UIAccessibilityContainerType, UIAccessibilityCustomAction,
-    UIAccessibilityTraitAdjustable, UIAccessibilityTraitButton, UIAccessibilityTraitHeader,
-    UIAccessibilityTraitImage, UIAccessibilityTraitKeyboardKey, UIAccessibilityTraitLink,
-    UIAccessibilityTraitNone, UIAccessibilityTraitNotEnabled, UIAccessibilityTraitSearchField,
-    UIAccessibilityTraitSelected, UIAccessibilityTraitStaticText,
+    UIAccessibilityPageScrolledNotification, UIAccessibilityPostNotification,
+    UIAccessibilityScrollDirection, UIAccessibilityTraitAdjustable, UIAccessibilityTraitButton,
+    UIAccessibilityTraitHeader, UIAccessibilityTraitImage, UIAccessibilityTraitKeyboardKey,
+    UIAccessibilityTraitLink, UIAccessibilityTraitNone, UIAccessibilityTraitNotEnabled,
+    UIAccessibilityTraitSearchField, UIAccessibilityTraitSelected, UIAccessibilityTraitStaticText,
     UIAccessibilityTraitSummaryElement, UIAccessibilityTraitUpdatesFrequently,
     UIAccessibilityTraits, UIEvent, UIFocusAnimationCoordinator, UIFocusUpdateContext,
     UIGestureRecognizer, UIGestureRecognizerState, UIKeyCommand, UIPress, UIPressesEvent,
-    UIResponder, UIScrollView, UITapGestureRecognizer, UITouch, UIView,
+    UIResponder, UIScrollView, UIScrollViewDelegate, UITapGestureRecognizer, UITouch, UIView,
 };
 
 use crate::target::EventTarget;
@@ -758,6 +760,26 @@ define_class!(
             self.a11y_activate()
         }
 
+        /// VoiceOver's three-finger swipe on what the view holds, asked of
+        /// each view up from there until one scrolls.
+        #[unsafe(method(accessibilityScroll:))]
+        fn accessibility_scroll(&self, direction: UIAccessibilityScrollDirection) -> bool {
+            let grid = matches!(
+                self.ivars().props.borrow().accessibility.role,
+                AccessibilityRole::Grid | AccessibilityRole::Table
+            );
+            if grid && page_inside(self, direction) {
+                // SAFETY: a system notification, without an argument.
+                unsafe {
+                    UIAccessibilityPostNotification(UIAccessibilityPageScrolledNotification, None);
+                }
+                true
+            } else {
+                // SAFETY: the superclass's method.
+                unsafe { msg_send![super(self), accessibilityScroll: direction] }
+            }
+        }
+
         #[unsafe(method(accessibilityIncrement))]
         fn accessibility_increment(&self) {
             self.standard_action("increment");
@@ -974,7 +996,7 @@ impl FocusTap {
         // implemented by `EventTarget`, which the mounter keeps alive as
         // long as the recognizer's view.
         let this: Retained<Self> = unsafe {
-            msg_send![super(this), initWithTarget: target, action: objc2::sel!(handleFocusTap:)]
+            msg_send![super(this), initWithTarget: target, action: sel!(handleFocusTap:)]
         };
         // The view's own press handlers still hear the touches.
         this.setCancelsTouchesInView(false);
@@ -1139,6 +1161,19 @@ impl NshView {
         if self.ivars().pressable.get() && props.accessibility.role == AccessibilityRole::None {
             // SAFETY: an immutable UIKit constant.
             traits |= unsafe { UIAccessibilityTraitButton };
+        }
+        // A control in a cell says its own state.
+        let read_for_cell = match props.accessibility.role {
+            AccessibilityRole::Cell => true,
+            AccessibilityRole::None
+            | AccessibilityRole::Text
+            | AccessibilityRole::Image
+            | AccessibilityRole::Header => !self.ivars().pressable.get(),
+            _ => false,
+        };
+        if read_for_cell && in_selected(self) {
+            // SAFETY: an immutable UIKit constant.
+            traits |= unsafe { UIAccessibilityTraitSelected };
         }
         traits
     }
@@ -1630,6 +1665,12 @@ impl NshView {
         self.ivars().props.borrow().accessibility.state.disabled
     }
 
+    /// The view is `disabled`, not only said to be so to assistive
+    /// technologies ([`Self::accessibility_disabled`]).
+    pub(crate) fn disabled(&self) -> bool {
+        self.ivars().props.borrow().disabled
+    }
+
     /// The view has press handlers.
     pub(crate) fn set_pressable(&self, pressable: bool, control: &EngineControl) {
         self.ivars().pressable.set(pressable);
@@ -1726,6 +1767,131 @@ fn holds_elements(view: &UIView) -> bool {
             && !v.isHidden()
             && (element || parts.is_some_and(|p| p.count() > 0) || holds_elements(&v))
     })
+}
+
+/// Whether `view` is in a selected cell or row of a table. VoiceOver says a
+/// state only on an element, and it stops at what a cell holds.
+pub(crate) fn in_selected(view: &UIView) -> bool {
+    let mut above = view.superview();
+    while let Some(parent) = above {
+        if let Some(part) = parent.downcast_ref::<NshView>() {
+            let props = part.ivars().props.borrow();
+            let a = &props.accessibility;
+            match a.role {
+                AccessibilityRole::Cell | AccessibilityRole::Row if a.state.selected => {
+                    return true;
+                }
+                AccessibilityRole::Row | AccessibilityRole::Grid | AccessibilityRole::Table => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        above = parent.superview();
+    }
+    false
+}
+
+/// Scrolls the largest scroll view in `view` that can still move in
+/// `direction` by a page; whether one did. The cells of a `DataTable` are
+/// beside its scroll views, not in them, so UIKit finds none from a cell.
+/// What scrolls inside a row or a cell is not the table's.
+fn page_inside(view: &UIView, direction: UIAccessibilityScrollDirection) -> bool {
+    fn find(
+        view: &UIView,
+        direction: UIAccessibilityScrollDirection,
+        best: &mut Option<(f64, Retained<UIScrollView>, CGPoint)>,
+    ) {
+        for child in view.subviews() {
+            let part = child.downcast_ref::<NshView>().is_some_and(|v| {
+                matches!(
+                    v.ivars().props.borrow().accessibility.role,
+                    AccessibilityRole::Row
+                        | AccessibilityRole::Cell
+                        | AccessibilityRole::ColumnHeader
+                        | AccessibilityRole::Grid
+                        | AccessibilityRole::Table
+                )
+            });
+            if part || child.isHidden() {
+                continue;
+            }
+            find(&child, direction, best);
+            let Ok(scroll) = child.downcast::<UIScrollView>() else {
+                continue;
+            };
+            let size = scroll.bounds().size;
+            let area = size.width * size.height;
+            if scroll.isScrollEnabled()
+                && best.as_ref().is_none_or(|(a, ..)| area > *a)
+                && let Some(to) = page_offset(&scroll, direction)
+            {
+                *best = Some((area, scroll, to));
+            }
+        }
+    }
+    let mut best = None;
+    find(view, direction, &mut best);
+    let Some((_, scroll, to)) = best else {
+        return false;
+    };
+    scroll.setContentOffset_animated(to, false);
+    // UIKit reports no end of a scroll without animation, which the app's
+    // `onScrollEnd` and the table's own settling wait for.
+    if let Some(delegate) = scroll.delegate()
+        && delegate.respondsToSelector(sel!(scrollViewDidEndScrollingAnimation:))
+    {
+        delegate.scrollViewDidEndScrollingAnimation(&scroll);
+    }
+    true
+}
+
+/// Where `scroll` goes by a page in `direction`; none at its end. The
+/// vertical directions are those the scroll bar moves in, the horizontal
+/// ones those the fingers move in. Sideways a page is half the view: fixed
+/// columns cover a part of it, and none may be skipped.
+fn page_offset(
+    scroll: &UIScrollView,
+    direction: UIAccessibilityScrollDirection,
+) -> Option<CGPoint> {
+    use UIAccessibilityScrollDirection as Direction;
+    let (x, y) = match direction {
+        Direction::Down | Direction::Next => (0.0, 1.0),
+        Direction::Up | Direction::Previous => (0.0, -1.0),
+        Direction::Left => (0.5, 0.0),
+        Direction::Right => (-0.5, 0.0),
+        _ => return None,
+    };
+    let (from, size, content) = (
+        scroll.contentOffset(),
+        scroll.bounds().size,
+        scroll.contentSize(),
+    );
+    let inset = scroll.adjustedContentInset();
+    let page = |from: f64, by: f64, size: f64, content: f64, before: f64, after: f64| {
+        let page = size - before - after;
+        let last = (content + after - size).max(-before);
+        (from + by * page).clamp(-before, last)
+    };
+    let to = CGPoint::new(
+        page(
+            from.x,
+            x,
+            size.width,
+            content.width,
+            inset.left,
+            inset.right,
+        ),
+        page(
+            from.y,
+            y,
+            size.height,
+            content.height,
+            inset.top,
+            inset.bottom,
+        ),
+    );
+    ((to.x - from.x) * x + (to.y - from.y) * y >= 1.0).then_some(to)
 }
 
 /// Roles of groups whose elements stay VoiceOver's own: a semantic
@@ -2130,6 +2296,103 @@ mod tests {
         list.addSubview(&row);
         row.setFrame(at(80.0, 32.0));
         assert!(!hidden(), "a list scrolls to it");
+    }
+
+    /// What a selected row or cell holds says so; a control in it does not.
+    #[test]
+    fn what_a_selected_row_holds_is_selected() {
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let of = |role| {
+            let view = NshView::new(mtm);
+            view.ivars().props.borrow_mut().accessibility.role = role;
+            view
+        };
+        let select = |view: &NshView, on| {
+            view.ivars().props.borrow_mut().accessibility.state.selected = on;
+        };
+        // SAFETY: an immutable UIKit constant.
+        let selected = |view: &NshView| unsafe {
+            view.a11y_traits() & UIAccessibilityTraitSelected == UIAccessibilityTraitSelected
+        };
+        let (grid, row, cell) = (
+            of(AccessibilityRole::Grid),
+            of(AccessibilityRole::Row),
+            of(AccessibilityRole::Cell),
+        );
+        let (text, checkbox) = (of(AccessibilityRole::None), of(AccessibilityRole::Checkbox));
+        let holder = UIView::new(mtm);
+        grid.addSubview(&row);
+        row.addSubview(&holder);
+        holder.addSubview(&cell);
+        cell.addSubview(&text);
+        cell.addSubview(&checkbox);
+        assert!(!selected(&text));
+        select(&row, true);
+        assert!(selected(&text) && selected(&cell), "a selected row");
+        cell.ivars().pressable.set(true);
+        assert!(selected(&cell), "a cell that takes presses is read itself");
+        assert!(!selected(&checkbox), "a control says its own state");
+        select(&row, false);
+        select(&cell, true);
+        assert!(selected(&text), "a selected cell");
+        select(&cell, false);
+        select(&grid, true);
+        assert!(!selected(&text), "what is around the table");
+    }
+
+    /// A table pages its own scroll view from a cell beside it, and leaves
+    /// the swipe to the page around it at its end.
+    #[test]
+    fn a_table_pages_the_scroll_view_beside_its_cells() {
+        use UIAccessibilityScrollDirection as Direction;
+        // SAFETY: these views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let sized = |w, h| CGRect::new(CGPoint::ZERO, CGSize::new(w, h));
+        let table = UIView::initWithFrame(UIView::alloc(mtm), sized(100.0, 100.0));
+        assert!(!page_inside(&table, Direction::Down));
+        let rows = UIScrollView::initWithFrame(UIScrollView::alloc(mtm), sized(100.0, 100.0));
+        rows.setContentSize(CGSize::new(100.0, 250.0));
+        // The columns' scroll view is as tall as the rows and inside theirs.
+        let columns = UIScrollView::initWithFrame(UIScrollView::alloc(mtm), sized(100.0, 250.0));
+        columns.setContentSize(CGSize::new(170.0, 250.0));
+        rows.addSubview(&columns);
+        table.addSubview(&rows);
+        // A cell with a larger list of its own, which is never the table's.
+        let cell = NshView::new(mtm);
+        cell.ivars().props.borrow_mut().accessibility.role = AccessibilityRole::Cell;
+        let list = UIScrollView::initWithFrame(UIScrollView::alloc(mtm), sized(300.0, 300.0));
+        list.setContentSize(CGSize::new(900.0, 900.0));
+        cell.addSubview(&list);
+        table.addSubview(&cell);
+        let mut at = Vec::new();
+        for direction in [
+            Direction::Up,
+            Direction::Down,
+            Direction::Next,
+            Direction::Down,
+            Direction::Left,
+            Direction::Left,
+            Direction::Right,
+            Direction::Previous,
+        ] {
+            let moved = page_inside(&table, direction);
+            at.push((moved, columns.contentOffset().x, rows.contentOffset().y));
+        }
+        assert_eq!(
+            at,
+            [
+                (false, 0.0, 0.0),
+                (true, 0.0, 100.0),
+                (true, 0.0, 150.0),
+                (false, 0.0, 150.0),
+                (true, 50.0, 150.0),
+                (true, 70.0, 150.0),
+                (true, 20.0, 150.0),
+                (true, 20.0, 50.0),
+            ]
+        );
+        assert_eq!((list.contentOffset().x, list.contentOffset().y), (0.0, 0.0));
     }
 
     /// Fading edges fade the content alone, by the core's fades, as it

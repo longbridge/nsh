@@ -31,6 +31,7 @@ use crate::{
         virtual_list::{self, RowFn, SeparatorFn, VirtualListEl},
     },
     geometry::Points,
+    keymap::{KeyFocus, KeyMatch},
     list_diff::{ListDiff, longest_increasing},
     tailwind::ClassList,
 };
@@ -9234,6 +9235,64 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Runs the handler of a view's binding, with the text typed or else the
+    /// keystroke as written.
+    fn run_view_key(&mut self, binding: u32, typed: Option<String>) {
+        let found = self.components.executor.keys.borrow().handler(binding);
+        // A binding removed since the platform matched it.
+        if let Some((text, handler)) = found {
+            let text = typed.map_or(text, Rc::from);
+            let result = caught(|| handler(&text));
+            self.apply_actions();
+            if let Err(message) = result {
+                log::error!(target: "js", "a keyboard shortcut failed: {message}");
+            }
+        }
+    }
+
+    /// The key that fired `binding` goes on to the bindings below it, as if
+    /// that one were not there.
+    fn pass_key(&mut self, binding: u32) {
+        let _entered = self.components.runtime.enter();
+        let keymap = self.keymap();
+        let Some(keystroke) = keymap
+            .bindings()
+            .iter()
+            .find(|b| b.id == binding)
+            .map(|b| b.keystroke)
+        else {
+            return;
+        };
+        let focus = self
+            .focus
+            .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id));
+        let window = focus.map_or(crate::ROOT_ID, |(key, _)| self.key_window(key));
+        let focus = KeyFocus {
+            editing: focus.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
+            ..KeyFocus::default()
+        };
+        let mut below = binding;
+        loop {
+            let found = keymap.find_below(below, window, keystroke, focus, false);
+            let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
+                return;
+            };
+            if id < crate::element::keys::FIRST_ID {
+                self.events.push(JsEvent::Event(
+                    crate::ROOT_ID,
+                    EventKind::KeyCommand,
+                    EventPayload::Value(crate::PayloadValue::Number(f64::from(id))),
+                ));
+            } else {
+                self.run_view_key(id, None);
+            }
+            if matches!(found, KeyMatch::Fire(_)) {
+                return;
+            }
+            below = id;
+        }
+    }
+
     fn apply_action(&mut self, action: Action) {
         match action {
             Action::Command(id, command) => {
@@ -9250,6 +9309,7 @@ impl<M: TextEngine> Core<M> {
             }
             Action::FocusBack { to, from, past } => self.focus_back = Some((to, from, past)),
             Action::FocusOrigin { to } => self.note_focus_origin(to),
+            Action::PassKey { binding } => self.pass_key(binding),
             Action::Dialog(mut dialog, answer) => {
                 dialog.id = self.components.next_dialog;
                 self.components.next_dialog += 1;
@@ -10384,16 +10444,7 @@ impl<M: TextEngine> Core<M> {
                     }
                     return true;
                 }
-                let found = self.components.executor.keys.borrow().handler(binding);
-                // A binding removed since the platform matched it.
-                if let Some((text, handler)) = found {
-                    let text = typed.map_or(text, Rc::from);
-                    let result = caught(|| handler(&text));
-                    self.apply_actions();
-                    if let Err(message) = result {
-                        log::error!(target: "js", "a keyboard shortcut failed: {message}");
-                    }
-                }
+                self.run_view_key(binding, typed);
                 true
             }
             // A view's menu item runs here; JS's go to JS. A context menu

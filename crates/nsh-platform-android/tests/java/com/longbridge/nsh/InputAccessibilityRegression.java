@@ -9,9 +9,13 @@ import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction;
 import android.widget.FrameLayout;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -46,6 +50,7 @@ public final class InputAccessibilityRegression extends Instrumentation {
                 exploresThePadding(host);
                 activates(host);
             });
+            saysTheValueStepped(host);
             result.putString("stream", "InputAccessibilityRegression: PASS\n");
         } catch (Throwable error) {
             result.putString("stream", "InputAccessibilityRegression: FAIL " + android.util.Log.getStackTraceString(error));
@@ -187,6 +192,76 @@ public final class InputAccessibilityRegression extends Instrumentation {
         check(false, input.edit.isFocused(), "the field has the focus already");
         input.edit.performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null);
         check(true, input.edit.isFocused(), "a click focuses a field with an action");
+    }
+
+    /** What services hear as a value changes: a number they step, choices taken away; a key typed is the field's own. */
+    private void saysTheValueStepped(HostActivity host) {
+        List<String> said = Collections.synchronizedList(new ArrayList<>());
+        getUiAutomation().setOnAccessibilityEventListener(event -> {
+            if (event.getEventType() == AccessibilityEvent.TYPE_ANNOUNCEMENT) said.add("say " + event.getText());
+            if (event.getEventType() == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) said.add("text " + event.getText());
+            if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+                    && (event.getContentChangeTypes() & 64) != 0) said.add("state");
+        });
+        InputBox[] input = {null};
+        A11y[] last = {null};
+        onMain(() -> {
+            input[0] = input(host);
+            input[0].edit.setText("5");
+            last[0] = value(host, input[0], "5", null);
+        });
+        waitForIdleSync();
+        SystemClock.sleep(500);
+        said.clear();
+        // The core sends the value before the text.
+        onMain(() -> {
+            input[0].edit.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null);
+            last[0] = value(host, input[0], "6", last[0]);
+            input[0].setValue("6", input[0].count);
+            check("6", input[0].edit.getText().toString(), "the text a step gives");
+        });
+        SystemClock.sleep(500);
+        check("[say [6]]", said.toString(), "what a step says");
+        onMain(() -> check(true, input[0].edit.requestFocus(), "the field took no focus"));
+        SystemClock.sleep(500);
+        said.clear();
+        onMain(() -> {
+            input[0].edit.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null);
+            last[0] = value(host, input[0], "7", last[0]);
+            input[0].setValue("7", input[0].count);
+            check("7", input[0].edit.getText().toString(), "the text a step gives");
+        });
+        SystemClock.sleep(500);
+        check("[say [7]]", said.toString(), "what a step of the focused field says");
+        said.clear();
+        onMain(() -> {
+            input[0].edit.append("1");
+            last[0] = value(host, input[0], "71", last[0]);
+        });
+        SystemClock.sleep(500);
+        check("[text [71]]", said.toString(), "what a value typed says");
+        onMain(() -> {
+            input[0].edit.setText("");
+            last[0] = value(host, input[0], "Apple, Pear", last[0]);
+        });
+        SystemClock.sleep(500);
+        said.clear();
+        onMain(() -> last[0] = value(host, input[0], null, last[0]));
+        SystemClock.sleep(500);
+        check("[state]", said.toString(), "what choices taken away say");
+        getUiAutomation().setOnAccessibilityEventListener(null);
+    }
+
+    private static A11y value(HostActivity host, InputBox input, String text, A11y before) {
+        A11y a = new A11y(host.surface.mounter(), 1000);
+        a.state = COLLAPSED;
+        a.hasValue = text != null;
+        a.valueText = text;
+        a.actionNames = new String[] {"increment"};
+        a.actionLabels = new String[] {null};
+        a.apply(input);
+        a.changed(input, before);
+        return a;
     }
 
     private static InputBox input(HostActivity host) {

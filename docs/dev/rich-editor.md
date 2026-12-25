@@ -335,8 +335,9 @@ start stays on that line. Left or Right onto a selectable inline atom a node vie
 first and the next press moves past it (`inline_node_beside`, prosemirror-view's `selectHorizontally`): the node view
 shows it as `selected`, the caret being hidden. An atom drawn without a node view (a built-in image), or whose spec
 turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
-a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it (Escape
-stays bound for the plugins' own, a suggestion's). What follows the plugins is `key_default`. A key a JS plugin
+a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it, and elsewhere it
+passes the key on to the binding below the editor's (`KeyBindingHandle::pass_on`), so the app's Escape shortcut
+runs (Escape stays bound for the plugins' own, a suggestion's). What follows the plugins is `key_default`. A key a JS plugin
 captured (`captureKeys`) is taken at once, so the press never waits for JS; `hand_back_later` awaits the handler's
 answer and, when it is `false` (ProseMirror's `handleKeyDown` returning `false`), runs `key_default` for the key in
 the focused view, outside a composition, unless the document or selection changed meanwhile (a key typed after it):
@@ -370,6 +371,8 @@ other HTML is fitted to the selection (`parse_with_context`); else text through 
 `clipboard_text_parser` (else `slice_from_text`, its text with the stored marks when set and only else the marks at the
 selection: a format chosen with nothing selected goes on pasted text as on typed text, where ProseMirror's paste takes
 only the latter); then `transform_pasted`, `handle_paste`, else a replace of the selection (origin `Paste`).
+A paste with nothing in it (a terminal's, with only an image on the clipboard) asks `handle_paste` alone, with an empty
+slice, as ProseMirror does; unhandled, it changes nothing.
 A JS plugin's paste hooks (`RichEditorPlugin.transformPasted` / `handlePaste`; `PluginSpec::__js_hooks` hands them
 to the view) cannot run in the paste event, where JS is not running: when a plugin has one, pastes queue
 (`Rv::pastes`) and one task (`drain_pastes`) takes them in order through the same steps, awaiting each JS hook

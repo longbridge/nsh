@@ -1473,7 +1473,8 @@ impl Node {
         if props.pointer_events == crate::props::PointerEvents::Auto {
             props.pointer_events = self.class_pointer;
         }
-        if self.states & crate::tailwind::state::DISABLED != 0 {
+        props.disabled = self.states & crate::tailwind::state::DISABLED != 0;
+        if props.disabled {
             props.accessibility.state.disabled = true;
         }
         if self.spare || self.hidden_in_text || self.left_behind {

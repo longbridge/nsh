@@ -1229,13 +1229,14 @@ const CROSS_SLOP: f32 = 4.0;
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct CrossScroll<V> {
-    /// The axis of the view the scroll began on.
-    horizontal: bool,
+    /// The axis of the view the scroll began on. `None`: nothing is across
+    /// it, and it takes everything, as it does alone.
+    horizontal: Option<bool>,
     /// The scroll began mostly across that axis, where nothing could move:
     /// the view rests while the fingers hardly move along it.
     gated: bool,
-    /// The scroll views across it where the scroll began, innermost first.
-    /// Empty: that view takes everything, as it does alone.
+    /// The scroll views across it where the scroll began, innermost first,
+    /// without those [`Self::leave`] forgot.
     across: Vec<V>,
     /// The one that joined.
     joined: Option<V>,
@@ -1254,7 +1255,7 @@ pub struct CrossScroll<V> {
 impl<V> Default for CrossScroll<V> {
     fn default() -> Self {
         Self {
-            horizontal: false,
+            horizontal: None,
             gated: false,
             across: Vec::new(),
             joined: None,
@@ -1292,12 +1293,13 @@ impl<V: Clone> CrossScroll<V> {
         let Some(horizontal) = axis(target).filter(|_| joins(target)) else {
             return Self::default();
         };
+        let across: Vec<V> = views
+            .into_iter()
+            .filter(|v| axis(v) == Some(!horizontal) && joins(v))
+            .collect();
         Self {
-            horizontal,
-            across: views
-                .into_iter()
-                .filter(|v| axis(v) == Some(!horizontal) && joins(v))
-                .collect(),
+            horizontal: (!across.is_empty()).then_some(horizontal),
+            across,
             ..Self::default()
         }
     }
@@ -1309,13 +1311,13 @@ impl<V: Clone> CrossScroll<V> {
         delta: Point<Points>,
         takes: impl Fn(&V, Point<Points>) -> bool,
     ) -> CrossStep<V> {
-        if self.across.is_empty() {
+        let Some(horizontal) = self.horizontal else {
             return CrossStep {
                 own: delta,
                 across: None,
                 joins: false,
             };
-        }
+        };
         let (mut own, across) = self.split(delta);
         if self.left {
             return CrossStep {
@@ -1324,7 +1326,7 @@ impl<V: Clone> CrossScroll<V> {
                 joins: false,
             };
         }
-        let (along, by) = if self.horizontal {
+        let (along, by) = if horizontal {
             (delta.x.0, delta.y.0)
         } else {
             (delta.y.0, delta.x.0)
@@ -1374,10 +1376,12 @@ impl<V: Clone> CrossScroll<V> {
         self.joined.as_ref()
     }
 
-    /// Takes the view that joined, which is going away: its axis rests for
-    /// the rest of the scroll.
-    pub fn leave(&mut self) -> Option<V> {
-        let joined = self.joined.take();
+    /// Forgets the views that are `gone`, so none joins later. Returns the
+    /// one that had joined, if it is one of them: its axis rests for the rest
+    /// of the scroll.
+    pub fn leave(&mut self, gone: impl Fn(&V) -> bool) -> Option<V> {
+        self.across.retain(|v| !gone(v));
+        let joined = self.joined.take_if(|v| gone(v));
         self.left |= joined.is_some();
         joined
     }
@@ -1385,15 +1389,16 @@ impl<V: Clone> CrossScroll<V> {
     /// The parts of `v` (a delta, a velocity) that are the first view's and
     /// the other's.
     pub fn split(&self, v: Point<Points>) -> (Point<Points>, Point<Points>) {
-        if self.across.is_empty() {
-            return (v, Point::default());
-        }
         let (x, y) = (point(v.x, Points::ZERO), point(Points::ZERO, v.y));
-        if self.horizontal { (x, y) } else { (y, x) }
+        match self.horizontal {
+            None => (v, Point::default()),
+            Some(true) => (x, y),
+            Some(false) => (y, x),
+        }
     }
 
     fn across(&self, by: f32) -> Point<Points> {
-        if self.horizontal {
+        if self.horizontal == Some(true) {
             point(Points::ZERO, Points(by))
         } else {
             point(Points(by), Points::ZERO)
@@ -2629,10 +2634,19 @@ mod tests {
     fn a_view_that_goes_away_leaves_its_axis() {
         let (_, mut cross) = touchpad(&[COLUMNS, ROWS], 8.0, 10.0).unwrap();
         run(&mut cross, [(8.0, 10.0)]);
-        assert_eq!(cross.leave().map(|v| v.0), Some("columns"));
+        assert!(cross.leave(|v| *v == ROWS).is_none());
+        assert_eq!(cross.leave(|v| *v == COLUMNS), Some(COLUMNS));
         let (own, across, joined) = run(&mut cross, [(8.0, 10.0)]);
         assert_eq!((own, across, joined), ((0.0, 10.0), (0.0, 0.0), None));
-        assert!(cross.leave().is_none());
+        assert!(cross.leave(|v| *v == COLUMNS).is_none());
+
+        // Before it joined: the one around it takes the axis instead.
+        let outer = ("outer", true, true, true);
+        let (_, mut cross) = touchpad(&[COLUMNS, outer, ROWS], 0.0, 10.0).unwrap();
+        run(&mut cross, [(0.0, 10.0)]);
+        assert!(cross.leave(|v| *v == COLUMNS).is_none());
+        let turn = [(12.0, 1.0)].into_iter().cycle().take(10);
+        assert_eq!(run(&mut cross, turn).2, Some("outer"));
     }
 
     #[test]

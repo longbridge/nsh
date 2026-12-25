@@ -5,6 +5,8 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.text.Layout;
 import android.view.View;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 
 /**
@@ -399,6 +401,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
         // New text: the selection's offsets mean nothing in it.
         if (changed && own != null) own.clear();
         if (changed && mounter.selectedArea != null) mounter.selectedArea.textChanged(this);
+        boolean told = changed && this.layout != null;
         this.layout = layout;
         this.contentX = x;
         this.contentY = y;
@@ -420,6 +423,25 @@ final class TextBox extends android.view.ViewGroup implements Node {
         // Directly, as `Box.reportInside` does: the invalidation of an empty text, or one out of a window, reaches no
         // parent, which would go on clipping glyphs that now reach past the box.
         if (getParent() instanceof Box) ((Box) getParent()).recheck(this);
+        if (told) reportText();
+    }
+
+    /**
+     * Tells accessibility services that the text is another, as `TextView.setText` does: they hold the node they read,
+     * and TalkBack speaks a live region's change from this event alone. A label is read in the text's place, and
+     * reports its own changes. In a list's cell that now shows another row no text changed, which a live region would
+     * speak: the cell has them read again ({@link Mounter#inCellShown}).
+     */
+    private void reportText() {
+        AccessibilityManager manager = mounter.host.accessibility();
+        if (manager == null || !manager.isEnabled() || getContentDescription() != null || !isShown()
+                || !isImportantForAccessibility() || mounter.inCellShown(this)) return;
+        if (getAccessibilityLiveRegion() != ACCESSIBILITY_LIVE_REGION_NONE) {
+            A11y.sendContentChange(this, AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT);
+        } else if (getParent() != null) {
+            // The framework merges these, at most one every 100 ms.
+            getParent().notifySubtreeAccessibilityStateChanged(this, this, AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT);
+        }
     }
 
     /**

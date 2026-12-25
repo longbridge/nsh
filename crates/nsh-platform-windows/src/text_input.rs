@@ -4998,11 +4998,13 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             // `selectable_view::key`: a chat's composer keeps the focus
             // while the messages above it are selected. What the field
             // selects itself still copies first.
-            0x43 if !m.shift && copy_is_elsewhere(surface, &input) => false,
-            _ if vk == VK_INSERT.0 && !m.shift && copy_is_elsewhere(surface, &input) => false,
+            0x43 if !m.shift && !m.meta && copy_is_elsewhere(surface, &input) => false,
+            _ if vk == VK_INSERT.0 && !m.shift && !m.meta && copy_is_elsewhere(surface, &input) => {
+                false
+            }
             // Select all: plain selection without rich text's trailing
-            // paragraph mark (never forward Ctrl+Shift+A).
-            0x41 if !m.shift => {
+            // paragraph mark (never forward Ctrl+Shift+A or Ctrl+Win+A).
+            0x41 if !m.shift && !m.meta => {
                 input.select_all();
                 process(surface, &view, &input);
                 true
@@ -5010,13 +5012,13 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             // Copy and cut go through our own Win32 clipboard helpers rather
             // than RichEdit's OLE WM_COPY/WM_CUT path, which can raise an
             // uncaught C++ exception inside msftedit.dll on windowless hosts.
-            // Also guard `!m.shift` so Ctrl+Shift+C/X never hit RichEdit's
-            // formatting shortcuts.
-            0x43 if !m.shift => {
+            // Also guard `!m.shift && !m.meta` so Ctrl+Shift+C and Ctrl+Win+C
+            // never trigger copy or RichEdit's formatting shortcuts.
+            0x43 if !m.shift && !m.meta => {
                 copy(surface, &view, &input);
                 true
             }
-            _ if vk == VK_INSERT.0 && !m.shift => {
+            _ if vk == VK_INSERT.0 && !m.shift && !m.meta => {
                 copy(surface, &view, &input);
                 true
             }
@@ -11463,5 +11465,68 @@ mod tests {
 
             destroyed(&surface);
         }
+    }
+
+    #[test]
+    fn copy_and_select_all_require_exact_modifiers_through_full_key_dispatch() {
+        let with_mods = |vk: u16, modifiers: Modifiers| crate::input::KeyEvent {
+            vk,
+            down: true,
+            repeat: false,
+            modifiers,
+            scan: 0,
+            extended: false,
+            sys: false,
+            time: None,
+            translated: false,
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl_meta = Modifiers {
+            ctrl: true,
+            meta: true,
+            ..Default::default()
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+
+        let surface = Surface::new(Default::default());
+        let field = NshView::new(14, nsh_core::ViewKind::Input);
+        create(&surface, &field);
+        field.insert_before(&surface.root, None);
+        let input = input_of(&field).expect("input");
+        set_focus(&surface, Some(&field));
+        value(&field, "hello", 0);
+        input.send(EM_SETSEL, 1, 3);
+        assert_eq!(input.selection(), (1, 3));
+
+        // Focused input with its own selection: extra Shift/Meta/Alt modifiers must pass through.
+        for (vk, mods) in [
+            (0x41, ctrl_shift),
+            (0x41, ctrl_meta),
+            (0x43, ctrl_shift),
+            (0x43, ctrl_meta),
+            (0x43, ctrl_alt),
+            (VK_INSERT.0, ctrl_shift),
+            (VK_INSERT.0, ctrl_meta),
+        ] {
+            assert!(!crate::input::key(&surface, with_mods(vk, mods)));
+            assert_eq!(input.selection(), (1, 3));
+        }
+        // Exact Ctrl+A selects all in the focused field through full dispatch.
+        assert!(crate::input::key(&surface, with_mods(0x41, ctrl)));
+        assert_eq!(input.selection(), (0, 5));
+
+        destroyed(&surface);
     }
 }

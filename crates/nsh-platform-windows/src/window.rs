@@ -2258,7 +2258,15 @@ fn window_api(
             // SAFETY: `lparam` is the system's proposed WINDOWPOS for this window.
             let pos = unsafe { &mut *(lparam.0 as *mut WINDOWPOS) };
             crate::chrome::fit_maximized_frame(hwnd, pos);
-            None
+            let id = data.window.filter(|_| shell.attrs().custom_caption())?;
+            // It holds the frame to the window's limits (`WM_GETMINMAXINFO`),
+            // which is the one to prepare.
+            // SAFETY: the default handling of this message.
+            let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            // SAFETY: as above; the call left the WINDOWPOS in place.
+            let pos = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+            crate::app_window::prepare_maximized(surface, id, pos);
+            Some(Some(result))
         }
         WM_SIZING => {
             let attrs = shell.attrs();
