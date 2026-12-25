@@ -174,7 +174,7 @@ impl ScrollHost for Host<'_> {
     }
 
     fn dark(&self) -> bool {
-        self.surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark
+        crate::system::dark(self.surface)
     }
 }
 

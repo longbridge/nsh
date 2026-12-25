@@ -1557,7 +1557,7 @@ fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) 
         if s.indicator && visible.and_then(|v| thumb(s, w, h, v)).is_some() {
             s.live.shown = now(surface);
             s.live.alpha = 1.0;
-            s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
+            s.live.dark = crate::system::dark(surface);
         } else {
             s.live.alpha = 0.0;
         }
@@ -3824,7 +3824,7 @@ pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView) {
             return;
         }
         s.live.alpha = 1.0;
-        s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
+        s.live.dark = crate::system::dark(surface);
     }
     update_overlays_with(view, Some(visible));
     ensure_ticking(surface, view);
@@ -3849,7 +3849,7 @@ pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
         s.live.phase = Phase::Thumb { start };
         s.live.shown = now(surface);
         s.live.alpha = 1.0;
-        s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
+        s.live.dark = crate::system::dark(surface);
     }
     update_overlays_with(view, Some(visible));
     emit(surface, view, EventKind::ScrollDragStart);

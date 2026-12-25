@@ -2045,7 +2045,12 @@ impl Mounter {
             MountItem::Events { id, events } => self.set_events(id, events),
             MountItem::Appearance { appearance } => {
                 if let Some(root) = self.slot(nsh_core::ROOT_ID) {
-                    crate::system::set_appearance(appearance, root.native.view());
+                    let view = root.native.view();
+                    let apply = || crate::system::set_appearance(appearance, view);
+                    match view.downcast_ref::<crate::surface::RootView>() {
+                        Some(root) => root.with_app_appearance(apply),
+                        None => apply(),
+                    }
                 }
             }
             MountItem::LayoutDirection { rtl } => {
