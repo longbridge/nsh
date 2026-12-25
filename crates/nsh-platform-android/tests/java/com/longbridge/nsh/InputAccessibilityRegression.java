@@ -217,7 +217,8 @@ public final class InputAccessibilityRegression extends Instrumentation {
         onMain(() -> {
             input[0].edit.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null);
             last[0] = value(host, input[0], "6", last[0]);
-            input[0].setValue("6", 0);
+            input[0].setValue("6", input[0].count);
+            check("6", input[0].edit.getText().toString(), "the text a step gives");
         });
         SystemClock.sleep(500);
         check("[say [6]]", said.toString(), "what a step says");
@@ -227,7 +228,8 @@ public final class InputAccessibilityRegression extends Instrumentation {
         onMain(() -> {
             input[0].edit.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null);
             last[0] = value(host, input[0], "7", last[0]);
-            input[0].setValue("7", 0);
+            input[0].setValue("7", input[0].count);
+            check("7", input[0].edit.getText().toString(), "the text a step gives");
         });
         SystemClock.sleep(500);
         check("[say [7]]", said.toString(), "what a step of the focused field says");
