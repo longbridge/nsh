@@ -398,9 +398,8 @@ impl TextEngine for AndroidTextEngine {
     /// its text workers. Preparing (span objects, `PrecomputedText`, i.e.
     /// shaping) is most of a text's cost on Android, and texts do not
     /// depend on each other. Each is measured at its natural width there
-    /// too, which builds the `StaticLayout` a text that fits keeps (or
-    /// measures a plain line's glyphs), so the layout's own measurements of
-    /// it find it built.
+    /// too, which builds the `StaticLayout` a text that fits keeps, so the
+    /// layout's own measurements of it find it built.
     fn prepare_batch(&self, texts: &[nsh_core::PrepareRequest<'_>]) -> Vec<Prepared> {
         fn warm(
             engine: &AndroidTextEngine,

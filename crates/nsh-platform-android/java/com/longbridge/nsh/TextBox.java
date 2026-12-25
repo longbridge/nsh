@@ -434,8 +434,6 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private float[] measureInk(int shown) {
         float[] k = ink(layout, drawn(), shown);
         if (k == null || k[0] == k[2]) return k;
-        // A plain line keeps its own.
-        if (layout instanceof TextLayouts.PlainLine) k = k.clone();
         k[0] += contentX;
         k[1] += contentY;
         k[2] += contentX;
@@ -446,13 +444,12 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /**
      * The glyphs' reach over the first {@code shown} lines of {@code layout}, drawn with {@code drawn}: each run of one
      * paint (its metric spans applied) measured by {@code Paint.getTextBounds}, which shapes as the layout did
-     * (Minikin's cache keeps what it shaped), at its position on its line. A plain line has it from the engine thread.
+     * (Minikin's cache keeps what it shaped), at its position on its line.
      */
     static float[] ink(Layout layout, Layout drawn, int shown) {
         if (android.os.Build.VERSION.SDK_INT < 29) return null;
         android.text.TextPaint base = layout.getPaint();
         if (base.getShadowLayerRadius() > 0) return null;
-        if (layout instanceof TextLayouts.PlainLine) return ((TextLayouts.PlainLine) layout).ink;
         CharSequence text = layout.getText();
         android.text.Spanned spanned = text instanceof android.text.Spanned ? (android.text.Spanned) text : null;
         int length = text.length();

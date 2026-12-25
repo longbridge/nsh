@@ -887,23 +887,14 @@ final class TextLayouts {
         /** The font size asked for, in pixels: the paint's is whole, as {@code AbsoluteSizeSpan} draws ({@link #lines}). */
         final float fontSize;
         private final int height, descent;
-        /** Where its glyphs reach (left, top, right, bottom), in pixels ({@link TextBox#ink}). */
-        final float[] ink;
         private PlainLine opaque;
 
         PlainLine(CharSequence text, TextPaint paint, float fontSize, int width, Alignment alignment, int height,
-                  int descent, android.graphics.Rect bounds) {
+                  int descent) {
             super(text, paint, width, alignment, 1, 0);
             this.fontSize = fontSize;
             this.height = height;
             this.descent = descent;
-            if (bounds.isEmpty()) {
-                ink = new float[4];
-            } else {
-                float x = alignment == Alignment.ALIGN_NORMAL ? 0 : getPrimaryHorizontal(0);
-                int y = height - descent;
-                ink = new float[] {x + bounds.left, y + bounds.top, x + bounds.right, y + bounds.bottom};
-            }
         }
 
         /** With {@link #drawCoverage}'s paint. */
@@ -912,8 +903,7 @@ final class TextLayouts {
                 TextPaint paint = new TextPaint(getPaint());
                 paint.setColor(0xff000000);
                 paint.clearShadowLayer();
-                opaque = new PlainLine(getText(), paint, fontSize, getWidth(), getAlignment(), height, descent,
-                        new android.graphics.Rect());
+                opaque = new PlainLine(getText(), paint, fontSize, getWidth(), getAlignment(), height, descent);
             }
             return opaque;
         }
@@ -945,8 +935,6 @@ final class TextLayouts {
         private java.util.function.Supplier<Prepared> prepare;
         private Prepared runs;
         private PlainLine line;
-        /** The glyphs' reach from the start of the line on its baseline, once asked. */
-        private android.graphics.Rect bounds;
 
         Plain(String text, TextPaint paint, float fontSize, Layout.Alignment alignment, int height, int descent,
               float lineHeightPx, float density, java.util.function.Supplier<Prepared> prepare) {
@@ -962,24 +950,12 @@ final class TextLayouts {
             size = size(natural, height, 1, lineHeightPx, density);
         }
 
-        /**
-         * Measures the glyphs' reach, which the view of the text needs, here rather than on the UI thread: a batch
-         * asks for it on the text workers.
-         */
-        android.graphics.Rect bounds() {
-            if (bounds == null) {
-                bounds = new android.graphics.Rect();
-                paint.getTextBounds(text, 0, text.length(), bounds);
-            }
-            return bounds;
-        }
-
         /** Its line in a box at least {@link #natural} wide. */
         PlainLine line(int widthPx) {
             // At the left it draws the same in any.
             int width = alignment == Layout.Alignment.ALIGN_NORMAL ? natural : widthPx;
             if (line == null || line.getWidth() != width) {
-                line = new PlainLine(text, paint, fontSize, width, alignment, height, descent, bounds());
+                line = new PlainLine(text, paint, fontSize, width, alignment, height, descent);
             }
             return line;
         }
@@ -1205,11 +1181,9 @@ final class TextLayouts {
     static long measure(Object prepared, float maxWidthDp) {
         if (prepared instanceof Plain) {
             Plain plain = (Plain) prepared;
-            if (Float.isNaN(maxWidthDp)) {
-                plain.bounds();
+            if (Float.isNaN(maxWidthDp) || toPixels(maxWidthDp, plain.density, false) >= plain.natural) {
                 return plain.size;
             }
-            if (toPixels(maxWidthDp, plain.density, false) >= plain.natural) return plain.size;
             prepared = plain.runs();
         }
         Prepared p = (Prepared) prepared;

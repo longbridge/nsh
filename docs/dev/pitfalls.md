@@ -683,7 +683,7 @@ Things that were found the hard way. Read the section of the area you change bef
   A text that is likely to wrap (`PLAIN_EMS`) is not one: its runs would be prepared once its box is known, on the
   engine thread alone, and not on the text workers with the others.
   Its paint has the size drawn, in whole pixels; `onTextLayout`'s cap and x heights are of the size asked for
-  (`fontSize`). Its glyph bounds (`TextBox.ink`) come with it from the engine's threads.
+  (`fontSize`).
 - **Android, text hit testing**: `Layout.getOffsetForHorizontal` stops before the last cluster of a wrapped (non-last)
   line, so a hit past its end is snapped to the line's end (`TextLayouts.hitTest`, upstream); `getSelectionPath` adds
   margin rectangles when a range ends at a wrapped line's end, so range boxes come from the run's carets
