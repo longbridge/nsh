@@ -819,8 +819,9 @@ impl ScaleTicks {
                 }
             }
             ScaleTicks::Linear([lo, hi], _) => {
+                let explicit = values.is_some();
                 let count = f64::from(count.unwrap_or(DEFAULT_TICKS));
-                let values = match values {
+                let values: Arc<[f64]> = match values {
                     Some(values) => {
                         let slack = (hi - lo) * 1e-9;
                         values
@@ -831,10 +832,16 @@ impl ScaleTicks {
                     }
                     None => linear_ticks(lo, hi, count).into(),
                 };
-                TickValues {
-                    values,
-                    precision: precision(lo, hi, count),
-                }
+                let precision = if explicit {
+                    values
+                        .iter()
+                        .map(|&v| precision(v, v, 0.0))
+                        .max()
+                        .unwrap_or_default()
+                } else {
+                    precision(lo, hi, count)
+                };
+                TickValues { values, precision }
             }
             ScaleTicks::Rows { places, rows } => {
                 let values = match values {
@@ -1060,6 +1067,15 @@ mod tests {
         assert!((top + 0.02 * (100.0 - top) - 5.0).abs() < 1e-4, "{top}");
         // A tick past the domain has no share and needs nothing.
         assert_eq!(label_insets(&h, &[], 100.0), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn explicit_fractional_ticks_have_distinct_labels() {
+        let ticks =
+            ScaleTicks::Linear([0.0, 100.0], None).ticks(None, Some(&[0.25, 0.4, 50.0, 101.125]));
+        assert_eq!(ticks.values.len(), 3);
+        assert_eq!(default_text(ticks.values[0], ticks.precision), "0.25");
+        assert_eq!(default_text(ticks.values[1], ticks.precision), "0.40");
     }
 
     /// d3's default text: the step's decimals, thousands grouped, a minus
