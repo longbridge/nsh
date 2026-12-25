@@ -1685,6 +1685,131 @@ fn follow_end_survives_a_viewport_growth_reported_late() {
     }
 }
 
+/// A chat at its end or a few points above it as the software keyboard goes
+/// away: the viewport grows, the platform clamps the offset to the nearer
+/// end as the frame animates (a scroll would land ahead of it), and the next commit moves the end again (the composer that floats over
+/// the list, the list's end padding, grows into the bottom safe area).
+/// Whatever the platform reported by then, its clamp counts once.
+#[test]
+fn a_bottom_aligned_list_survives_a_viewport_growth_reported_late() {
+    // The threshold the list follows its end within, and how far above
+    // the end it is.
+    let places = [
+        (None, 0.0),
+        (None, 10.0),
+        (Some(px(40.0)), 0.0),
+        (Some(px(40.0)), 10.0),
+        (Some(px(40.0)), 60.0),
+        (Some(px(40.0)), 120.0),
+    ];
+    // The viewport and the end padding after the second commit: the end
+    // further, where it was, and nearer.
+    let moves = [(716.0, 83.0), (700.0, 83.0), (716.0, 16.0), (750.0, 0.0)];
+    for (threshold, above) in places {
+        for (viewport, padding) in moves {
+            for reported in [None, Some(4450.0), Some(4300.0)] {
+                let mut c = bottom_aligned_list(threshold, 4600.0 - above);
+                let mut platform = ClampingScroll {
+                    viewport: 400.0,
+                    content: 5000.0,
+                    offset: 4600.0 - above,
+                };
+                c.apply(style_op(2, &[("height", StyleValue::Number(700.0))]))
+                    .unwrap();
+                let grown = c.commit().expect("the viewport grew");
+                assert_eq!(scrolled(&grown, 0.0), 0.0, "{above} above");
+                platform.apply(&grown);
+                assert_eq!(platform.offset, 4300.0);
+                if let Some(y) = reported {
+                    c.set_scroll_offset(2, point(px(0.0), px(y)), u32::MAX);
+                }
+                apply(
+                    &mut c,
+                    vec![
+                        style_op(2, &[("height", StyleValue::Number(viewport))]),
+                        end_padding(padding),
+                    ],
+                );
+                platform.apply(&c.commit().expect("the end moved"));
+                assert_eq!(
+                    platform.offset,
+                    5000.0 + padding - viewport,
+                    "threshold {threshold:?}, {above} above, viewport {viewport}, \
+                     padding {padding}, reported {reported:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The same move leaves alone a reader whose place the grown viewport
+/// still has room for, and a list a finger holds.
+#[test]
+fn a_viewport_growth_moves_no_bottom_aligned_list_that_keeps_its_place() {
+    for (above, held) in [(500.0, false), (10.0, true)] {
+        let start = 4600.0 - above;
+        let mut c = bottom_aligned_list(Some(px(40.0)), start);
+        if held {
+            let scroll = EventPayload::Scroll(point(px(0.0), px(start)));
+            assert!(c.component_event(2, EventKind::ScrollDragStart, &scroll));
+        }
+        for (viewport, padding) in [(700.0, 0.0), (716.0, 83.0)] {
+            apply(
+                &mut c,
+                vec![
+                    style_op(2, &[("height", StyleValue::Number(viewport))]),
+                    end_padding(padding),
+                ],
+            );
+            let batch = c.commit().expect("the list resized");
+            assert_eq!(scrolled(&batch, start), start, "{above} above, held {held}");
+        }
+    }
+}
+
+fn end_padding(bottom: f32) -> Op {
+    Op::SetProp {
+        id: 2,
+        prop: Prop::ListContent(crate::ListContentStyle {
+            padding: crate::Edges {
+                bottom: px(bottom),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    }
+}
+
+/// List 2 aligned to its bottom with 100 rows of 50 pt in a viewport of
+/// 400 pt, following its end within `threshold`, that the user scrolled to
+/// `offset`.
+fn bottom_aligned_list(threshold: Option<Points>, offset: f32) -> Core<FakeEngine> {
+    let mut c = core();
+    estimated_list(&mut c);
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::ListAlignment(crate::ListAlignment::Bottom),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FollowEnd(threshold, false),
+            },
+        ],
+    );
+    let (mut next_id, mut cells) = (100, Vec::new());
+    let mut platform = ScrollingPlatform::default();
+    platform.settle(&mut c, &mut next_id, &mut cells, &|_| 50.0);
+    assert_eq!(platform.y, 4600.0, "opens at its end");
+    c.set_scroll_offset(2, point(px(0.0), px(offset)), u32::MAX);
+    platform.y = offset;
+    platform.settle(&mut c, &mut next_id, &mut cells, &|_| 50.0);
+    assert_eq!(platform.y, offset);
+    c
+}
+
 /// A list at its end folded to no height while a row above its viewport
 /// grows: the scroll that kept its rows in place counts once.
 #[test]
