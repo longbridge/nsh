@@ -1233,7 +1233,7 @@ fn edit_menu(surface: &Rc<Surface>, target: &NshView, x: f32, y: f32) -> bool {
         let menu = menu.clone();
         glib::idle_add_local_once(move || menu.unparent());
     });
-    popover.popup();
+    crate::popup::popup_menu(surface, popover.upcast_ref());
     true
 }
 
@@ -1305,7 +1305,7 @@ pub(crate) fn open_edit_menu(
     bounds: nsh_core::Bounds<Points>,
     actions: &[nsh_core::EditAction],
 ) {
-    close_edit_menu();
+    close_edit_menu(surface);
     let items = input_edit_menu_items(actions);
     if items.is_empty() {
         return;
@@ -1366,7 +1366,7 @@ pub(crate) fn open_edit_menu(
         glib::idle_add_local_once(move || menu.unparent());
     });
     INPUT_EDIT_MENU.with(|m| *m.borrow_mut() = Some(popover.clone()));
-    popover.popup();
+    crate::popup::popup_menu(surface, popover.upcast_ref());
 }
 
 /// Whether `focus` (a window's focus widget) is in the edit menu an input
@@ -1381,9 +1381,9 @@ pub(crate) fn in_edit_menu(focus: &gtk::Widget) -> bool {
 }
 
 /// Closes the edit menu an input opened (`Command::CloseEditMenu`).
-pub(crate) fn close_edit_menu() {
+pub(crate) fn close_edit_menu(surface: &Surface) {
     if let Some(menu) = INPUT_EDIT_MENU.with(|m| m.borrow_mut().take()) {
-        menu.popdown();
+        crate::popup::close_menu(surface, menu.upcast_ref());
     }
 }
 

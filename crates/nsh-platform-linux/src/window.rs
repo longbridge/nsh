@@ -767,6 +767,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     crate::file_drop::attach(surface, view);
     // The keyboard scrolls its scroll views.
     crate::scroll::watch_keys(surface, window, view);
+    // Its overlays' popups show and hide with it.
+    crate::popup::watch(surface, view);
     // The mouse's back button goes back in it, as Escape does.
     let back = gtk::GestureClick::new();
     back.set_button(8);
@@ -873,7 +875,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         });
     });
     let weak = Rc::downgrade(surface);
-    window.connect_unmap(move |_| {
+    window.connect_unmap(move |window| {
+        crate::popup::close_menus(window.upcast_ref());
         crate::system::lifecycle_changed();
         // Its clock stops: frames move to a window that still shows.
         if let Some(surface) = weak.upgrade() {
