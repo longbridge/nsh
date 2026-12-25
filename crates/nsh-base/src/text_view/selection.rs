@@ -777,12 +777,15 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
             }
         }
         Block::CodeBlock(code) => {
-            let fence = if code.code.contains("```") {
-                "````"
-            } else {
-                "```"
-            };
-            out.push_str(fence);
+            // A fence in a Markdown example must stay inside the copied block.
+            let longest = code
+                .code
+                .split(|c| c != '`')
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            let fence = "`".repeat(3.max(longest + 1));
+            out.push_str(&fence);
             if let Some(lang) = &code.language {
                 out.push_str(lang);
             }
@@ -797,7 +800,7 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
             }
             out.push('\n');
             out.push_str(indent);
-            out.push_str(fence);
+            out.push_str(&fence);
         }
         Block::Math { tex } => {
             let _ = write!(out, "$$\n{indent}{tex}\n{indent}$$");
@@ -1619,6 +1622,17 @@ mod tests {
             ),
             "| 1 | 2 |\n| --- | --- |"
         );
+    }
+
+    #[test]
+    fn copied_code_keeps_a_fence_inside_the_block() {
+        for run in ["```", "````", "```````"] {
+            let html = format!("<pre>before\n{run}\nafter</pre>");
+            let source = Parser::new().html(&html);
+            let md = to_markdown(&source);
+            assert_eq!(doc(&md).plain_text(), source.plain_text(), "{md}");
+            assert_eq!(doc(&md).blocks.len(), 1);
+        }
     }
 
     /// Copied as Markdown, an inline code span reads back as the same

@@ -13,6 +13,7 @@ import android.text.TextWatcher;
 import android.text.method.ArrowKeyMovementMethod;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.inputmethod.BaseInputConnection;
@@ -147,6 +148,23 @@ final class InputBox extends FrameLayout implements Node {
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) padTouch = false;
         // After the field: its press comes after the focus a tap gives it.
         if (press != null) press.onTouchEvent(e);
+        return handled;
+    }
+
+    /**
+     * A finger that explores the padding for a screen reader finds the field, as a touch there does: the box is no
+     * element of its own ({@link A11y#element}).
+     */
+    @Override
+    protected boolean dispatchHoverEvent(MotionEvent e) {
+        boolean explores = e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+                && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
+        if (!explores || pointerEvents == 1 || pointerEvents == 2) return super.dispatchHoverEvent(e);
+        MotionEvent inside = MotionEvent.obtain(e);
+        inside.offsetLocation(clamp(e.getX(), edit.getLeft(), edit.getRight() - 1) - e.getX(),
+                clamp(e.getY(), edit.getTop(), edit.getBottom() - 1) - e.getY());
+        boolean handled = super.dispatchHoverEvent(inside);
+        inside.recycle();
         return handled;
     }
 
