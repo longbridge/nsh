@@ -609,6 +609,15 @@ async function rehearse() {
     fly(stage, { ...boxOf(picture), y: small.y }, large, picture);
     for (const part of stage.querySelectorAll<HTMLElement>('*')) part.style.visibility = 'visible';
     if (plays > 1) film.style.scale = `${plays}`;
+    if (!plays) {
+      // A fading picture whose four edges are all cut off is drawn without smoothing them. On the ways that takes a fraction
+      // of a pixel, so here is one for which it is certain.
+      const cut = stage.querySelector('.effect__clip')!.lastElementChild!.cloneNode(true) as HTMLElement;
+      cut.querySelector('video')?.remove();
+      cut.style.cssText = 'position:absolute;inset:-10%;opacity:0.5;will-change:transform,opacity';
+      stage.querySelector('.effect__clip')!.append(cut);
+      undo.push(() => cut.remove());
+    }
     // Taken along, it shows nothing until its next frame.
     if (plays && film.requestVideoFrameCallback) await atMost(new Promise((done) => film.requestVideoFrameCallback(done)), 4 * STEP);
     on = await draw(room, [stage], running, CROSS / 2);
