@@ -2115,6 +2115,13 @@ impl KeyBindingHandle {
             keys.borrow_mut().set_pass_through(self.id, pass_through);
         }
     }
+
+    /// The key that fired this binding goes on to the next binding below it,
+    /// for a handler that turns out to have no use for it.
+    #[doc(hidden)]
+    pub fn pass_on(&self) {
+        act_if_running(Action::PassKey { binding: self.id });
+    }
 }
 
 /// [`on_key_with`] returning a handle that can update `pass_through` in place.
@@ -2725,7 +2732,7 @@ mod tests {
 
     #[test]
     fn a_timer_no_instant_can_hold_stays_pending() {
-        let mut delay = Box::pin(timer(Duration::MAX));
+        let mut delay = std::pin::pin!(timer(Duration::MAX));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         assert!(delay.as_mut().poll(&mut cx).is_pending());

@@ -33,7 +33,8 @@ colored with the theme's tokens; the app restyles each part over it.
   `RichEditor`'s Markdown format uses too), so a reply of thousands of nested quotes or lists cannot run the stack
   out. Both read through `mdast_parse.rs`: markdown-rs ends a block left open in a list item (fenced code, math, an
   HTML comment) one line late and panics when a list of another kind starts there, so the text is split before that
-  line and read in parts. A text it still panics on is shown as its source by `TextView` and an error of
+  line and read in parts. Front matter that nothing closes, which makes markdown-rs lose or panic on the lists and
+  quotes after it, is read as Markdown. A text it still panics on is shown as its source by `TextView` and an error of
   `RichEditor`'s `setContent` (on the web a panic ends the app). Streaming repair removes trailing marker runs (`a * * *`) in a loop for the same reason.
 - **Blocks are rows of an `Each`, keyed by position and kind** (`BlockKey`, avoiding heap allocations for built-in blocks). A streamed reply grows at its
   end: the blocks before it parse to equal values and keep their nodes, the block being written keeps its row (same
@@ -99,7 +100,7 @@ colored with the theme's tokens; the app restyles each part over it.
   `math:2.0.1`, ...); content rendered for a key stays while the value is equal, so a streamed reply renders the app's
   code blocks again only while they are being written.
 - **Formulas are typeset** when the app gives no `renderMath` (`math.rs`): parsed and laid out by RaTeX (KaTeX's
-  parser and layout in Rust), drawn natively in the text's color; TeX it rejects shows as its source.
+  parser and layout in Rust), drawn natively in the text's size and color; TeX it rejects shows as its source.
 - **Links report presses**: `onLinkPress({ url })`; a heading's anchor is `#<slug>` (GitHub's slugs, `common.rs`), a
   footnote reference `#footnote-<label>`. By default nothing opens a URL: the app decides. `links="open"`
   (`TextViewLinks::Open`, opt-in) also opens a link with a scheme after reporting it (`nsh_core::element::open_url`,
@@ -395,7 +396,7 @@ browser builds. It walks the tree in block or inline context (runs of inline con
 paragraphs), collapses whitespace as a browser does except in `<pre>`, skips what a reader does not show (`DROPPED`:
 metadata, scripts, styles, form controls, embedded media; elements `hidden`, `aria-hidden="true"` or inline
 `display: none`, such as KaTeX's HTML beside its MathML), and reads GitHub's own markup back (alerts, task list
-checkboxes, `<math>` with a TeX annotation, `language-*` classes of code). Depth is bounded (256) and `colspan` too
+checkboxes, `<math>` with a TeX annotation or LaTeXML `alttext`, `language-*` classes of code). Depth is bounded (256) and `colspan` too
 (64): the input is untrusted.
 
 Text colors are read where rich text editors write them (Tiptap's `textStyle`, which `RichEditor` writes too): a

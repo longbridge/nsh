@@ -505,6 +505,11 @@ pub struct ViewProps {
     /// recycles its cells, so in the tree they are not in their rows'
     /// order. Scroll views read their content so without it.
     pub screen_order: Option<crate::geometry::Axis>,
+    /// The `disabled` prop. `accessibility.state.disabled` says it too, but
+    /// also what the app only tells assistive technologies
+    /// (`accessibilityState`). Set by the core.
+    #[doc(hidden)]
+    pub disabled: bool,
     /// Which touches the view and its subtree receive.
     pub pointer_events: PointerEvents,
     /// Extends the touch area beyond the view's bounds.

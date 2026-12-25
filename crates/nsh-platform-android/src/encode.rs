@@ -1906,6 +1906,9 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
         }
         None => e.int(0),
     }
+    // Beside the accessibility state's: that one is also set by an
+    // `accessibilityState` alone, which keeps no focus from an input.
+    e.bool(p.disabled);
     e.bool(p.selectable_view);
     e.bool(p.continues_text);
     // A selectable view's document (0 none) and the line of it a text

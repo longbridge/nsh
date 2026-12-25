@@ -92,9 +92,9 @@
   `gfx::trim` drops cached bitmaps while every window on the thread is hidden and they are recreated lazily on redraw;
   evicting the entry releases its bitmaps (`on_evict`). macOS (`nsh-platform-macos` `image.rs`): ImageIO thumbnails
   (`CGImageSourceCreateThumbnailAtIndex`, `ThumbnailMaxPixelSize` the bucket's side when it shrinks) and the bucket's
-  SVG raster; static single-frame 8-bit sRGB / Display P3 images (and SVG / transparent RGBA decodes) are backed by a
-  single non-volatile `'BGRA'` `IOSurface` handed directly to Core Animation (tagged with `kIOSurfaceColorSpace`),
-  reserving one page-rounded store instead of two; animated, HDR / >8-bit, non-sRGB/P3, zero-copy opaque RGBA, and
+  SVG raster; each frame of an 8-bit sRGB / Display P3 image, still or animated (and SVG / transparent RGBA decodes), is
+  backed by a single non-volatile `'BGRA'` `IOSurface` handed directly to Core Animation (tagged with
+  `kIOSurfaceColorSpace`), reserving one page-rounded store instead of two; HDR / >8-bit, non-sRGB/P3, zero-copy opaque RGBA, and
   filtered pictures keep `CGImage` backing and reserve two page-rounded stores per frame (decoded pixels plus Core
   Animation's display copy, a conservative estimate, not a process footprint cap); a tint mask shows the same surface;
   secondary consumers (filters, canvas, menu icons) materialize a `CGImage` on demand;
@@ -216,7 +216,7 @@
   written, and the last `seek` asked meanwhile follows the source. The file goes with the source, the node or the
   core. Files are in `<app cache>/media/` (else the system's temporary folder), one locked directory per core; the
   next start removes those of processes that died, and nothing the app keeps in that folder. A malformed URI or a
-  failed write is the video's `onError`.
+  failed write is the video's `onError`. `AudioPlayer`s use the same files (`core/audio_source.rs`, `audio-design.md`).
 - **Pixel buffers** (`ImageSrc::rgba`, Rust only): an `ImageData` made by `ImageData::from_rgba` keeps the app's
   straight RGBA buffer (no copy) and reports it through `ImageData::rgba()`. The source goes by a fresh
   `data:image/png;nsh-key=<random>` key per buffer (no digest of megabytes of pixels per frame; the key's form is one

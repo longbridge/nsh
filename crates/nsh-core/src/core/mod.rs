@@ -1,4 +1,6 @@
 mod apply;
+#[cfg(not(target_arch = "wasm32"))]
+mod audio_source;
 mod canvas_render;
 mod classes;
 mod commit;
@@ -61,6 +63,8 @@ mod views;
 mod watch;
 mod web_evaluation;
 mod windows;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use audio_source::AudioWritten;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use video_source::VideoWritten;
 
@@ -1065,6 +1069,9 @@ struct Rare {
     animated: Vec<(AnimationProp, crate::animation::NodeId)>,
     /// What a canvas draws.
     drawing: Option<Arc<crate::canvas::Drawing>>,
+    /// Reference font size a fitted [`Self::drawing`]'s natural size scales
+    /// from ([`Prop::CanvasFontSize`]).
+    canvas_font_size: Option<Points>,
     /// A shader's program, uniforms and layer.
     shader: Option<Box<ShaderNode>>,
     /// The `data-*` attributes it shows as a part of a component
@@ -1182,6 +1189,7 @@ impl Default for Rare {
             data: Box::default(),
             paint: None,
             drawing: None,
+            canvas_font_size: None,
             shader: None,
             insets: None,
             env: None,
@@ -1465,7 +1473,8 @@ impl Node {
         if props.pointer_events == crate::props::PointerEvents::Auto {
             props.pointer_events = self.class_pointer;
         }
-        if self.states & crate::tailwind::state::DISABLED != 0 {
+        props.disabled = self.states & crate::tailwind::state::DISABLED != 0;
+        if props.disabled {
             props.accessibility.state.disabled = true;
         }
         if self.spare || self.hidden_in_text || self.left_behind {
@@ -2262,6 +2271,12 @@ pub struct Core<M: TextEngine> {
     /// ([`crate::canvas::ViewPaint::Fit`]) to send once this round's
     /// layout gave them their size ([`Core::send_fitted`]).
     fitted_pending: Vec<Key>,
+    /// Font-sized canvases ([`Prop::CanvasFontSize`]) whose resolved font
+    /// size or enclosing text multiplier may have changed since the last
+    /// commit round ([`Core::sync_font_sized_canvases`]).
+    font_sized_pending: Vec<Key>,
+    /// Live canvases with [`Rare::canvas_font_size`] set.
+    font_sized_readers: usize,
     /// Scroll views and lists that show a built-in bar.
     decorated: Vec<Key>,
     /// Sticky views came, went or moved: their ranges are worked out
@@ -2476,6 +2491,10 @@ pub struct Core<M: TextEngine> {
     /// between them, is one change of `focus-within`, not a leave and a
     /// new enter.
     blur_held: bool,
+    /// A view was disabled, or the focus or a view around it moved, since
+    /// the last commit round: the focus may be on a disabled input
+    /// (`focus::blur_disabled_input`).
+    disabled_focus: bool,
     /// The view the core blurred as it left the window, until it takes the
     /// focus again (`classes::blur_detached_focus`).
     blur_told: Option<NodeId>,
@@ -2697,6 +2716,12 @@ pub struct Core<M: TextEngine> {
     /// The files of the videos given a `blob:` URL or a `data:` URI.
     #[cfg(not(target_arch = "wasm32"))]
     videos: video_source::Videos,
+    /// The `AudioPlayer`s given a `blob:` URL or a `data:` URI.
+    #[cfg(not(target_arch = "wasm32"))]
+    audio_players: audio_source::Players,
+    /// Where both write their files, made at the first write.
+    #[cfg(not(target_arch = "wasm32"))]
+    temp_session: Option<std::sync::Arc<temp_media::Session>>,
 }
 
 impl<M: TextEngine + 'static> Core<M> {

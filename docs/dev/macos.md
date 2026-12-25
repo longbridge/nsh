@@ -752,7 +752,7 @@ the modal loop of an alert shown on its own), and posts an event after either fo
 only at the next event. Pointer input goes to the window
 the agent targets (the main one or a window of the app's own), keys to the window that has the keyboard (an app run in
 the background never activates, so AppKit makes none of its windows key: the window that would be, the one last
-shown, focused or pressed, is the focused one in its state and gets the keys), a view's bounds are in its own window's content, a window's state is read
+shown, focused or pressed (a press in an overlay's panel counts for its window), is the focused one in its state and gets the keys), a view's bounds are in its own window's content, a window's state is read
 from it as it would be reported, pressing a window's close button clicks its standard close button, so the
 window's close policy answers it; `app.screenshot` is of the window the app shows (the targeted window, else the key
 one, as for a viewport: the invisible host never shows) and `app.window(id).screenshot` of that window, each its
@@ -955,8 +955,9 @@ application lifecycle. `WindowRef::close()` (TS `WindowRef.close()`) remains a w
 request; an Exit or restart uses `quit_app()` from the host, or the app's
 `quit()` (TS: `Application.quit()`), which takes the same path. `restart()` (TS: `Application.restart()`) takes it
 too (`app.rs` `restart_app`) and marks the run; once `app.run()` returns, `run_app` calls
-`nsh_core::restart::spawn_after_exit`, whose shell waits for the process to exit before `open -n` starts the bundle
-again (the executable itself outside a bundle). A development host (feature `dev`) only quits: `nsh run` ends with
+`nsh_core::restart::spawn_after_exit`, whose shell waits for the process to exit and for Launch Services to drop it
+(an instance started before that gets a second Dock icon) before `open -n` starts the bundle again (the executable
+itself outside a bundle). A development host (feature `dev`) only quits: `nsh run` ends with
 its host and stops the dev server, so a host started again would be cut off from both.
 
 Acceptance requires visible/hidden/minimized close, Dock reopen preserving

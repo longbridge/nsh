@@ -69,6 +69,15 @@
   hands `wheel_line` its own line). iOS, Android and the web ignore both: their scroll views are the system's and the
   browser's, whose wheels already scroll as theirs do. With a
   mouse alone, pull to refresh needs a touchpad that rubber-bands (macOS): apps offer another way on the desktop.
+- **Diagonal touchpad scrolls**: a scroll view scrolls along one axis, so a gesture over one in another across it
+  (columns in rows, a code block in a page) goes to two. The first view (`scroll_target`) keeps its axis to the end of
+  the gesture; `nsh_core::input::CrossScroll` gives the other axis to the innermost view that was under the pointer
+  when the gesture began, scrolls that way and can move, once the fingers move there by half as much. A scroll that
+  drifts by less moves nothing else, and views that snap, page or zoom never share a gesture (`pans_freely`). Each
+  view begins, glides and ends by itself, and fingers resting on the touchpad stop both glides. So components leave the
+  wheel to their scroll views instead of listening to `onWheel`, which would take it from the page around them. Linux,
+  Windows, macOS and GPUI; mouse notches go to one view, and iOS, Android and the web scroll as the system and the
+  browser do.
 - **Scroll bars of the app's own** (`nsh/base`'s `Scrollbar`, `docs/dev/components.md` "Scroll bars"): a view the
   app places that names a scroll view or a list (`scroll={ref}`), with its look (`class`, `thumbClass`) and `mode`;
   the target's own indicator off with `scrollbar={false}`. It follows the target through the core
