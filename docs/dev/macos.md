@@ -1210,6 +1210,8 @@ taken only when what they show changed:
   reader's part the pixels its own picture would have;
 - a screen effect reading the surface pictures the whole window after any change in it, so one over a spinner, a list
   that animates or a scroll pictures every frame that runs;
+- a screen effect added to a window off screen may find the root's new container not in its layer yet: its picture
+  stays due, with no frames running for it, until the window shows (`shader::window_shown`), whoever shows it;
 - a page's or a dialog's overlay pictures both sides once, the live side on the next three frames and after a view
   under its host changed. Before, it pictured the whole stack on every frame of the run.
 
