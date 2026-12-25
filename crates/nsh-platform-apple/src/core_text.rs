@@ -3156,6 +3156,13 @@ mod tests {
             ("14pt", &font_14),
             ("tnr14", &tnr_14),
         ] {
+            // CoreText (macOS 27.0) sets the first Chinese text of a process
+            // in the 20 point system font 2 points higher than any later
+            // one. The reference typesets anew, so the text compared with it
+            // must not be the first.
+            let (first, whole) = set_in(sample, font);
+            // SAFETY: a valid attributed string and its range.
+            unsafe { frame_slot(&CTFramesetter::with_attributed_string(&first), whole) };
             for lh in [0.0, 20.0, 24.0] {
                 let (attr, range) = set_in(sample, font);
                 if lh > 0.0 {

@@ -243,7 +243,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     boolean rowsLayer;
 
     /** The scroll view beside this box that scrolls its rows, or null. */
-    private ScrollBox rowsScroll() {
+    ScrollBox rowsScroll() {
         if (!rowsLayer || !(getParent() instanceof ViewGroup)) return null;
         ViewGroup parent = (ViewGroup) getParent();
         for (int i = parent.indexOfChild(this) + 1; i < parent.getChildCount(); i++) {

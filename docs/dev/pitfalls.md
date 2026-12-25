@@ -535,6 +535,10 @@ Things that were found the hard way. Read the section of the area you change bef
   comes once (the text system repeats on its own), so a binding that repeats needs a timer of its own
   (`keymap.rs`). A press's `responder` is the first responder it went to: presses bubbling up to the root view from
   an input were matched there already.
+- **iOS 27, a system menu and the first responder**: an open menu selects its items by typing, and UIKit gives the
+  first responder the software keyboard for it, though that responder edits nothing (the root view, a focused view). A
+  responder that only takes hardware keys answers `inputView` with an empty view while it is the first responder
+  (`keyboard.rs`, `no_software_keyboard`); `tests/menu_keyboard` checks it (`nsh test --target ios`).
 
 - **iOS, the screen scale**: a `UIView` that draws nothing itself keeps a `contentScaleFactor` of 1 on a 3x screen, and a
   drawn one raises it while zoomed, so neither is the screen's scale. Images decoded at it came out at a third of their
@@ -554,6 +558,10 @@ Things that were found the hard way. Read the section of the area you change bef
   so it vanished in one frame. `Mounter.leaving` keeps the slots deleted in a view that animates out (a nested stack
   with its page, shaders and GPU views drawing on, media paused) and takes them down when it ends. Meanwhile `retire`
   keeps touches, gestures, the focus and VoiceOver off it, as leaving the window did.
+- **iOS, VoiceOver passes over everything in a view without an area or out of sight**, though the views in it overflow
+  it and show: a view that only places absolute children (`DataTable`'s row origins) needs the size of what it holds;
+  1 × 1 works only until it is scrolled away. It also stops at views an ancestor clips away
+  (`native_view.rs` `cut_from_table` leaves out the rows a table keeps beyond its edges).
 - **iOS, VoiceOver's increment / decrement**: VoiceOver calls `accessibilityIncrement` / `accessibilityDecrement`
   (swipe up / down) only on elements with `UIAccessibilityTraitAdjustable`, so an element with those actions gets the
   trait on top of its role's (`native_view.rs` `traits`; an image with them is announced as an adjustable image). It
@@ -839,8 +847,10 @@ Things that were found the hard way. Read the section of the area you change bef
   screen draws no frame.
 - **Android, a disabled view and the focus**: an `EditText` knows nothing of NSH's `disabled`, and a view that is made
   not focusable lets go only of its own focus. A field disabled while the user typed in it, or inside a view that was,
-  kept the focus and the text went on (#7828). `Mounter.releaseDisabledFocus` takes the focus from what a batch
-  disabled, as the batch ends: a field the batch focuses instead has it by then, and the keyboard stays up for it.
+  kept the focus and the text went on (#7828). The core blurs an input (`Core::blur_disabled_input`), but does not know
+  of a web page's field: `Mounter.releaseDisabledFocus` takes the focus from that, and from any other view a batch
+  disabled, as the batch ends. It leaves inputs alone: one that mounts with `autoFocus` takes the focus only after the
+  batch, and a blur before it makes the keyboard hide and come back.
 - **Android, focusing a view that is not shown**: `requestFocus` fails on a view that is not shown, and a page's
   `focus()` (from a timer of the render, say) can arrive in the batch that pushes it, the engine merging a wake-up's
   commits into one batch, whose commands run before `finishNavigation` places the page (a transition shader also

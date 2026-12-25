@@ -36,6 +36,12 @@ public final class TableRowsRegression extends Instrumentation {
             waitForIdleSync();
             readsRowsInTheirScrollView(h);
             onMain(() -> {
+                java.util.ArrayList<View> of = new java.util.ArrayList<>();
+                h.scroll.scroller().addChildrenForAccessibility(of);
+                check(of.contains(h.rows), "the scroll view after the rows has them");
+                of.clear();
+                h.other.scroller().addChildrenForAccessibility(of);
+                check(!of.contains(h.rows), "a second scroll view after them does not");
                 float x = h.row.getWidth() / 2f, y = h.row.getHeight() / 2f;
                 h.hover(MotionEvent.ACTION_HOVER_ENTER, InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER, x, y);
                 check(h.row.isHovered() && !h.hit.isHovered(), "a finger explores the row, not the layer over it");
@@ -121,6 +127,7 @@ public final class TableRowsRegression extends Instrumentation {
         NshView owner;
         FrameLayout root;
         Box rows, row, hit;
+        ScrollBox scroll, other;
 
         @Override public void onCreate(Bundle state) {
             super.onCreate(state);
@@ -148,11 +155,17 @@ public final class TableRowsRegression extends Instrumentation {
             hit.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             place(columns.content, hit, w, h * 4);
             columns.setContentSize(w, h * 4);
-            ScrollBox scroll = new ScrollBox(this, m, 5);
+            scroll = new ScrollBox(this, m, 5);
             scroll.configure(false, false, 0);
             place(scroll.content, columns, w, h * 4);
             scroll.setContentSize(w, h * 4);
             place(table, scroll, w, h);
+            // Beside the table's own, below it.
+            other = new ScrollBox(this, m, 8);
+            other.configure(false, false, 0);
+            place(table, other, w, h);
+            Box.frame(other).top = h;
+            Box.frame(other).bottom = h * 2;
             setContentView(root);
         }
 

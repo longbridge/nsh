@@ -3982,6 +3982,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-image-io",
  "objc2-io-surface",
+ "objc2-metal",
  "objc2-quartz-core",
  "objc2-ui-kit",
  "rustc-hash 2.1.3",

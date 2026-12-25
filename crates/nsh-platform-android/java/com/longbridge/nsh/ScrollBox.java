@@ -200,7 +200,7 @@ final class ScrollBox extends FrameLayout implements Node {
         ViewGroup parent = (ViewGroup) getParent();
         for (int i = parent.indexOfChild(this) - 1; i >= 0; i--) {
             View v = parent.getChildAt(i);
-            if (v instanceof Box && ((Box) v).rowsLayer && v.getVisibility() == VISIBLE) return (Box) v;
+            if (v instanceof Box && ((Box) v).rowsScroll() == this && v.getVisibility() == VISIBLE) return (Box) v;
         }
         return null;
     }
