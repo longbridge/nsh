@@ -1228,10 +1228,6 @@ mod tests {
     /// (a frame without a composition never arranges).
     #[test]
     fn closing_the_last_host_takes_layers_out_of_a_kept_tree() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
-        };
-
         struct StubItem(IDCompositionVisual2);
 
         impl crate::view::Hosted for StubItem {
@@ -1276,21 +1272,10 @@ mod tests {
         assert!(surface.has_damage(), "a whole frame is queued");
         // The hidden window's frame can sit in target/present retry
         // after the release; pump so its retry timer fires.
-        for _ in 0..10 {
-            surface.paint();
-            if c.order.borrow().is_empty() {
-                break;
-            }
-            let mut msg = MSG::default();
-            // SAFETY: dispatching messages taken from this thread's queue.
-            unsafe {
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-        }
-        assert!(c.order.borrow().is_empty(), "the next frame took them out");
+        assert!(
+            surface.paint_until(|| c.order.borrow().is_empty()),
+            "the next frame took them out"
+        );
         app.stop();
         // SAFETY: the test's own window.
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
