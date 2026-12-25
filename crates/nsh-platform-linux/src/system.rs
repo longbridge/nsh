@@ -1142,7 +1142,7 @@ fn screen_reader(proxy: &gio::DBusProxy) {
 }
 
 /// A command not addressed to a kind of view.
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
     match command {
         Command::Dialog(dialog) => show_dialog(surface, dialog),
         Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
@@ -1204,7 +1204,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         Command::MediaSession(command) => {
             surface.control(|c| crate::media_session::command(c, surface, command));
         }
-        Command::Back => crate::navigation::default_back(surface),
+        Command::Back => crate::navigation::default_back(surface, id),
         Command::Tokens(tokens) => {
             set_menu_tokens(tokens);
             surface

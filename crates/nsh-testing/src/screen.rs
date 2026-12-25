@@ -232,8 +232,9 @@ pub struct Screen {
     /// What the app asked that only a real platform answers, since the
     /// last call.
     unsupported: Vec<&'static str>,
-    /// The app asked for a back (`Command::Back`, what no listener took).
-    back_asked: bool,
+    /// The window the app asked for a back in (`Command::Back`, what no
+    /// listener took), by its root.
+    back_asked: Option<NodeId>,
     /// A JS responder holds the touches and keeps native drags from
     /// starting (`SetJsResponder`'s `block`).
     js_block: bool,
@@ -1237,7 +1238,7 @@ impl Screen {
                 self.file_requests.push((**request).clone());
                 self.file_answers.push((*id, (**request).clone()));
             }
-            Command::Back => self.back_asked = true,
+            Command::Back => self.back_asked = Some(id),
             Command::Desktop(desktop) => match &**desktop {
                 nsh_core::desktop::DesktopCommand::PopupMenu { items, .. } => {
                     self.menu = Some(items.clone());
@@ -2282,8 +2283,18 @@ impl Screen {
     /// screen, or asks it when it prevents going back;
     /// without one, the newest modal asks to close.
     pub(crate) fn back_target(&self) -> Back {
-        let attached = self.attached();
-        let modal = self.modals_among(&attached).last().copied();
+        self.back_target_among(&self.attached())
+    }
+
+    /// [`Screen::back_target`] in one window, by its root.
+    pub(crate) fn back_target_in(&self, window: NodeId) -> Back {
+        let mut attached = self.attached();
+        attached.retain(|id| self.window_of(*id) == window);
+        self.back_target_among(&attached)
+    }
+
+    fn back_target_among(&self, attached: &[NodeId]) -> Back {
+        let modal = self.modals_among(attached).last().copied();
         let can_go_back = |stack: NodeId| {
             let screens = self.screens(stack);
             screens.len() >= 2
@@ -2495,8 +2506,8 @@ impl Screen {
         self.window_sizes.remove(&id);
     }
 
-    /// Whether the app asked for a back since the last call.
-    pub(crate) fn take_back_asked(&mut self) -> bool {
+    /// The window the app asked for a back in since the last call.
+    pub(crate) fn take_back_asked(&mut self) -> Option<NodeId> {
         std::mem::take(&mut self.back_asked)
     }
 
