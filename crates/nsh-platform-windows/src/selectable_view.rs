@@ -771,12 +771,16 @@ pub(crate) fn pointer(
             if changed {
                 current.apply(&texts);
             }
+            let focus = current
+                .model
+                .focus()
+                .and_then(|f| texts.views.get(f.text).cloned());
             current.cached_texts = Some(texts);
             current.last = area.to_root().and_then(|m| m.map(event.x, event.y));
             let past = current
                 .last
-                .zip(scroll_view_of(area))
-                .is_some_and(|((x, y), view)| past_edges(&view, x, y) != (0.0, 0.0));
+                .and_then(|(x, y)| past_edge(area, focus, x, y))
+                .is_some();
             if past && !current.autoscrolling {
                 current.autoscrolling = true;
                 schedule(Rc::downgrade(surface));
@@ -803,12 +807,26 @@ pub(crate) fn pointer(
 
 // --- Autoscroll ---------------------------------------------------------------------
 
-/// The nearest scroll view around `area`.
-fn scroll_view_of(area: &NshView) -> Option<NshView> {
-    let mut at = area.parent_view();
+/// The innermost scroll view around the selection's focus that can still
+/// move toward where the pointer at `(x, y)` (root coordinates) is near or
+/// past its edge, and its step per tick ([`autoscroll_step`]): one inside
+/// `area` (a wide table's horizontal scroll), then those around it. Without
+/// a focus, from `area` out.
+fn past_edge(
+    area: &NshView,
+    focus: Option<NshView>,
+    x: f32,
+    y: f32,
+) -> Option<(NshView, f32, f32)> {
+    let mut at = Some(focus.unwrap_or_else(|| area.clone()));
     while let Some(v) = at {
-        if v.state().scroll.is_some() {
-            return Some(v);
+        let horizontal = v.state().scroll.as_ref().map(|s| s.horizontal);
+        if let Some(horizontal) = horizontal {
+            let (px, py) = past_edges(&v, x, y);
+            let (dx, dy) = if horizontal { (px, 0.0) } else { (0.0, py) };
+            if (dx, dy) != (0.0, 0.0) && crate::scroll::can_scroll(&v, dx, dy) {
+                return Some((v, dx, dy));
+            }
         }
         at = v.parent_view();
     }
@@ -832,30 +850,14 @@ fn past_edges(view: &NshView, x: f32, y: f32) -> (f32, f32) {
     )
 }
 
-/// Scrolls `view` toward the mouse at `(x, y)` (root coordinates) when it
-/// is past an edge along the view's axis, by how far; false when it is
-/// not or the view cannot move that way.
-fn autoscroll_by(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) -> bool {
-    let Some(horizontal) = view.state().scroll.as_ref().map(|s| s.horizontal) else {
-        return false;
-    };
-    let (px, py) = past_edges(view, x, y);
-    let (dx, dy) = if horizontal { (px, 0.0) } else { (0.0, py) };
-    if (dx, dy) == (0.0, 0.0) || !crate::scroll::can_scroll(view, dx, dy) {
-        return false;
-    }
-    // A mouse wheel's scroll: clamped, settles when it stops.
-    crate::scroll::wheel(surface, view, dx, dy);
-    true
-}
-
 fn schedule(surface: Weak<Surface>) {
     crate::input::after_ms(AUTOSCROLL_TICK, move || autoscroll(surface));
 }
 
-/// One autoscroll tick: while the mouse is held past an edge of the scroll
-/// view around the area, it scrolls and the selection follows the mouse
-/// over the content that moved in; it stops on the release or back inside.
+/// One autoscroll tick: while the mouse is held past an edge of a scroll
+/// view around the selection's focus, it scrolls and the selection follows
+/// the mouse over the content that moved in; it stops on release or back
+/// inside.
 fn autoscroll(surface: Weak<Surface>) {
     let Some(strong) = surface.upgrade() else {
         return;
@@ -870,7 +872,18 @@ fn autoscroll(surface: Weak<Surface>) {
         return;
     };
     let area = current.area.clone();
-    let scrolled = scroll_view_of(&area).is_some_and(|view| autoscroll_by(&strong, &view, x, y));
+    let focus = current.model.focus().and_then(|f| {
+        current
+            .cached_texts
+            .as_ref()
+            .and_then(|t| t.views.get(f.text).cloned())
+            .or_else(|| Texts::of(&area).views.get(f.text).cloned())
+    });
+    let scrolled = past_edge(&area, focus, x, y).is_some_and(|(view, dx, dy)| {
+        // A mouse wheel's scroll: clamped, settles when it stops.
+        crate::scroll::wheel(&strong, &view, dx, dy);
+        true
+    });
     if !scrolled {
         current.autoscrolling = false;
         put(current, false);
@@ -2897,5 +2910,63 @@ mod tests {
                 "bench_area_drag_selection (diff_120_chrome, 60 steps): total={total_ms:.2}ms input_mean={input_mean:.3}ms paint_mean={paint_mean:.3}ms step_p95={p95:.3}ms collect_walks={collects} lines_drawn={lines} range_lines={rlines} rounded_layers={layers} avg_dmg={avg_dmg:.1}% whole={whole_frames}"
             );
         }
+    }
+
+    #[test]
+    fn past_edge_prefers_nested_horizontal_scroll_then_falls_back_to_outer_vertical() {
+        use nsh_core::ViewKind;
+
+        let surface = Surface::new(Default::default());
+        let outer = NshView::new(301, ViewKind::Scroll);
+        outer.state_mut().frame = rect(0.0, 0.0, 400.0, 200.0);
+        outer.insert_before(&surface.root, None);
+        crate::scroll::config(&surface, &outer, false, false, false, false);
+        crate::scroll::content(
+            &surface,
+            &outer,
+            nsh_core::geometry::size(Points(400.0), Points(800.0)),
+        );
+
+        let area = NshView::new(302, ViewKind::View);
+        area.state_mut().props.selectable_view = true;
+        area.state_mut().frame = rect(0.0, 0.0, 400.0, 600.0);
+        area.insert_before(&outer, None);
+
+        let table_scroll = NshView::new(303, ViewKind::Scroll);
+        table_scroll.state_mut().frame = rect(0.0, 20.0, 200.0, 100.0);
+        table_scroll.insert_before(&area, None);
+        crate::scroll::config(&surface, &table_scroll, true, false, false, false);
+        crate::scroll::content(
+            &surface,
+            &table_scroll,
+            nsh_core::geometry::size(Points(600.0), Points(100.0)),
+        );
+
+        let cell_text = NshView::new(304, ViewKind::Text);
+        cell_text.state_mut().frame = rect(0.0, 0.0, 500.0, 20.0);
+        cell_text.insert_before(&table_scroll, None);
+
+        // Pointer past right edge of inner horizontal scroll picks the inner table scroll.
+        let (target, dx, dy) = past_edge(&area, Some(cell_text.clone()), 220.0, 50.0)
+            .expect("inner horizontal scroll should autoscroll");
+        assert_eq!(target.id(), table_scroll.id());
+        assert!(dx > 0.0 && dy == 0.0);
+
+        // Pointer past bottom edge of outer vertical scroll (inner is horizontal-only) falls
+        // through to the outer vertical scroll.
+        let (target, dx, dy) = past_edge(&area, Some(cell_text.clone()), 100.0, 210.0)
+            .expect("outer vertical scroll should autoscroll");
+        assert_eq!(target.id(), outer.id());
+        assert!(dx == 0.0 && dy > 0.0);
+
+        // Once the inner horizontal scroll reaches its right limit, it stops claiming autoscroll.
+        crate::scroll::scroll_by(&surface, &table_scroll, 400.0, 0.0);
+        assert!(past_edge(&area, Some(cell_text), 220.0, 50.0).is_none());
+
+        // Without a focus view, past_edge still walks from `area` outward to `outer`.
+        let (target, dx, dy) =
+            past_edge(&area, None, 100.0, 210.0).expect("area fallback should find outer scroll");
+        assert_eq!(target.id(), outer.id());
+        assert!(dx == 0.0 && dy > 0.0);
     }
 }
