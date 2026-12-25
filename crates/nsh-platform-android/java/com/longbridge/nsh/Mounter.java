@@ -3542,15 +3542,29 @@ final class Mounter {
     }
 
     /**
-     * The view is destroyed ({@link NshView#destroy}): its dialogs go now, as when the activity goes
-     * ({@link ModalHost#leaveWindow}), and do not come back; so does a page's full screen. No {@code DELETE} closes
+     * The view is destroyed ({@link NshView#destroy}): its dialogs, alerts and menu go now, as when the activity goes
+     * ({@link #leaveWindows}), and do not come back; so does a page's full screen. No {@code DELETE} closes
      * them any more, so their windows would otherwise stay over the activity until it goes, and a window still laid
      * out reports its insets ({@code ModalHost.Container#report}) through the handle {@link NshView#destroy} has
      * released.
      */
     void closeModals() {
         leaveWebFullScreen();
+        // Another view of the activity may be the one whose menu is open.
+        SystemMenus.dismissIf(this::holdsComponent);
+        java.util.ArrayList<java.util.function.Supplier<Runnable>> alerts = new java.util.ArrayList<>();
+        for (int i = 0; i < dialogMoves.size(); i++) alerts.add(dialogMoves.valueAt(i));
+        // Closes each unanswered; what would show it again is dropped.
+        for (java.util.function.Supplier<Runnable> alert : alerts) alert.get();
         for (int i = 0; i < modals.size(); i++) modals.valueAt(i).leaveWindow();
+    }
+
+    /** Whether {@code view} is in a native component of this app, in its page or a dialog. */
+    private boolean holdsComponent(View view) {
+        for (Object at = view; at instanceof View; at = ((View) at).getParent()) {
+            if (at instanceof ComponentBox) return views.get(((ComponentBox) at).nodeId()) == at;
+        }
+        return false;
     }
 
     /** Shows the dialogs and alerts {@link #leaveWindows} took in the activity made again, the focus as it was. */
