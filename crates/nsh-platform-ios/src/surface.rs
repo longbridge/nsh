@@ -12,9 +12,10 @@ use nsh_core::{
     platform::{ReservedRegion, ReservedRegionKind, ReservedRegions},
 };
 use nsh_engine::{
-    App, ColorScheme, Edges, Engine, EngineConfig, Environment, Idiom, Lifecycle, MainThreadTask,
-    MountSink, Policy,
+    App, AppError, AppErrorKind, ColorScheme, Edges, Engine, EngineConfig, Environment, Idiom,
+    Lifecycle, MainThreadTask, MountSink, Policy,
 };
+use nsh_platform_apple::core_text::DeviceScale;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Allocated, Retained, Weak},
@@ -48,7 +49,7 @@ use crate::{
     text::CoreTextEngine,
 };
 
-type ErrorHandler = Box<dyn Fn(&str)>;
+type ErrorHandler = Box<dyn Fn(&AppError)>;
 type SharedErrorHandler = Arc<MainThreadBound<RefCell<Option<ErrorHandler>>>>;
 type SharedHandler = Arc<MainThreadBound<RefCell<Option<Box<dyn Fn()>>>>>;
 /// A test session's model of the app (`nsh test --target ios`): every
@@ -130,17 +131,17 @@ impl MountSink for MainThreadSink {
         });
     }
 
-    fn report_error(&self, message: &str) {
+    fn report(&self, error: &AppError) {
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.lock().unwrap_or_else(|e| e.into_inner()) {
-            model.error(message);
+            model.error(error.to_string());
         }
         let on_error = self.on_error.clone();
-        let message = message.to_owned();
+        let error = error.clone();
         DispatchQueue::main().exec_async(move || {
             let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
             if let Some(handler) = on_error.get(mtm).borrow().as_ref() {
-                handler(&message);
+                handler(&error);
             }
         });
     }
@@ -204,6 +205,10 @@ pub(crate) struct RootViewIvars {
     lifecycle: Cell<Lifecycle>,
     /// Last environment sent to the engine.
     environment: Cell<Option<Environment>>,
+    /// Its pixel ratio, for the text engine, which puts baselines on its
+    /// device pixels. Set before the core hears of a new one: the core then
+    /// prepares every text again.
+    text_scale: DeviceScale,
     /// The embedding app's locale and text size over the system's
     /// ([`Surface::set_host_environment`]).
     host: Cell<nsh_engine::HostEnvironment>,
@@ -299,20 +304,24 @@ define_class!(
         /// so this is how a VoiceOver user leaves it.
         #[unsafe(method(accessibilityPerformEscape))]
         fn accessibility_perform_escape(&self) -> bool {
-            let shared = self
-                .ivars()
-                .running
-                .borrow()
-                .as_ref()
-                .map(|r| r.mounter.clone());
-            let taken = shared.is_some_and(|shared| {
-                shared
-                    .get(self.mtm())
-                    .try_borrow()
-                    .is_ok_and(|m| m.as_ref().is_some_and(Mounter::escape))
-            });
-            // SAFETY: calling the superclass implementation.
-            taken || unsafe { msg_send![super(self), accessibilityPerformEscape] }
+            if crate::navigation::escape_modal(self) {
+                true
+            } else {
+                let shared = self
+                    .ivars()
+                    .running
+                    .borrow()
+                    .as_ref()
+                    .map(|r| r.mounter.clone());
+                let taken = shared.is_some_and(|shared| {
+                    shared
+                        .get(self.mtm())
+                        .try_borrow()
+                        .is_ok_and(|m| m.as_ref().is_some_and(Mounter::escape))
+                });
+                // SAFETY: calling the superclass implementation.
+                taken || unsafe { msg_send![super(self), accessibilityPerformEscape] }
+            }
         }
 
         #[unsafe(method(didMoveToWindow))]
@@ -476,6 +485,7 @@ impl RootView {
             keyboard_guide_tracked: Cell::new(false),
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
+            text_scale: DeviceScale::default(),
             host: Cell::default(),
             host_tokens: RefCell::new(None),
             fonts: RefCell::new(Vec::new()),
@@ -724,6 +734,7 @@ impl RootView {
         let env = published_environment(self.environment(), previous);
         if previous != Some(env) {
             self.ivars().environment.set(Some(env));
+            self.ivars().text_scale.set(f64::from(env.pixel_ratio));
             running.engine.control().set_environment(env);
         }
     }
@@ -1285,7 +1296,10 @@ impl RootView {
         let links = std::mem::take(&mut *self.ivars().url_schemes.borrow_mut());
         let fonts = self.ivars().fonts.borrow().clone();
         let errors = sink.clone();
-        let engine = match Engine::start_with(config, CoreTextEngine::default, sink, |control| {
+        let scale = self.ivars().text_scale.clone();
+        scale.set(f64::from(config.environment.pixel_ratio));
+        let text_engine = || CoreTextEngine::on_screen(scale);
+        let engine = match Engine::start_with(config, text_engine, sink, |control| {
             if tokens.is_some() {
                 control.set_tokens(tokens);
             }
@@ -1300,7 +1314,7 @@ impl RootView {
             Err(err) => {
                 let message = format!("failed to start the engine: {err}");
                 log::error!("{message}");
-                return errors.report_error(&message);
+                return errors.report(&AppError::new(AppErrorKind::Load, &message));
             }
         };
         // The test moves its clock through the engine.
@@ -1576,9 +1590,16 @@ impl Surface {
         &self.view
     }
 
-    /// Receives fatal app errors (bundle failed to load, uncaught JS
-    /// exceptions) on the main thread. Errors are logged either way.
+    /// Receives the app's errors as text (the bundle failed to load, an
+    /// uncaught JS exception, which the app outlives, a stopped VM) on the
+    /// main thread. Errors are logged either way.
     pub fn set_error_handler(&self, handler: impl Fn(&str) + 'static) {
+        self.on_app_error(move |error| handler(&error.to_string()));
+    }
+
+    /// [`Surface::set_error_handler`] with the error's parts; the two
+    /// replace each other.
+    pub(crate) fn on_app_error(&self, handler: impl Fn(&AppError) + 'static) {
         *self.view.ivars().on_error.get(self.view.mtm()).borrow_mut() = Some(Box::new(handler));
     }
 

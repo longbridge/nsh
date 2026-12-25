@@ -111,7 +111,7 @@ fn visible_rect(hwnd: HWND) -> Option<RECT> {
 }
 
 /// What `hwnd`'s rectangle `rect` takes beyond its visible edge now.
-fn margins(hwnd: HWND, rect: RECT) -> Margins {
+pub(crate) fn margins(hwnd: HWND, rect: RECT) -> Margins {
     if window::is_full_screen(hwnd) {
         return (0, 0, 0, 0);
     }
@@ -355,13 +355,19 @@ pub(crate) fn report_main(surface: &Surface) {
     }
 }
 
-/// The displays changed (or may have): tells the engine, and reports the
-/// main window again.
-pub(crate) fn displays_changed(surface: &Surface) {
+/// Re-reads the monitors and sends any display change to the engine without
+/// reporting the main window's state yet.
+pub(crate) fn refresh_displays(surface: &Surface) {
     if refresh() {
         let displays = displays();
         surface.control(|c| c.set_displays(displays));
     }
+}
+
+/// The displays changed (or may have): tells the engine, and reports the
+/// main window again.
+pub(crate) fn displays_changed(surface: &Surface) {
+    refresh_displays(surface);
     report_main(surface);
 }
 
@@ -510,14 +516,18 @@ pub(crate) fn set_bounds(hwnd: HWND, frame: &WindowFrame) {
 }
 
 /// Restores a visible `hwnd` out of full screen, maximized, or minimized mode
-/// into normal mode (including a minimized window with `WPF_RESTORETOMAXIMIZED`).
+/// into normal mode without activating it (including a minimized window with
+/// `WPF_RESTORETOMAXIMIZED`, which needs a second non-activating restore after
+/// leaving minimized state).
 fn restore_normal(hwnd: HWND) {
     window::set_full_screen(hwnd, false);
     // SAFETY: plain calls on a live window.
     unsafe {
         if zoomed(hwnd) || IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if zoomed(hwnd) {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
         }
     }
 }
@@ -717,11 +727,41 @@ fn opening_level(hwnd: HWND) -> WindowLevel {
     window::shell(hwnd).map_or(WindowLevel::Normal, |shell| shell.attrs().level)
 }
 
+fn uses_full_display(level: WindowLevel) -> bool {
+    matches!(level, WindowLevel::AboveDock | WindowLevel::ScreenSaver)
+}
+
 fn opening_area(display: &Display, level: WindowLevel) -> Bounds<Points> {
-    match level {
-        WindowLevel::AboveDock | WindowLevel::ScreenSaver => display.bounds,
-        _ => display.visible_bounds,
+    if uses_full_display(level) {
+        display.bounds
+    } else {
+        display.visible_bounds
     }
+}
+
+fn monitor_area_for_level(monitor: RECT, work: RECT, level: WindowLevel) -> RECT {
+    if uses_full_display(level) {
+        monitor
+    } else {
+        work
+    }
+}
+
+/// The monitor rectangle `hwnd` is clamped to when resizing its content
+/// (pixels): the full display for taskbar-covering levels (`AboveDock`,
+/// `ScreenSaver`), else the work area (matching [`opening_area`]).
+pub(crate) fn resize_area_of(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain calls with a local out value.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info).as_bool()
+    }
+    .then(|| monitor_area_for_level(info.rcMonitor, info.rcWork, opening_level(hwnd)))
 }
 
 /// The outer rectangle (pixels) that a window with content `content`
@@ -905,6 +945,31 @@ mod tests {
         assert_eq!(opening_area(&display, WindowLevel::Normal), work);
         assert_eq!(opening_area(&display, WindowLevel::AboveDock), full);
         assert_eq!(opening_area(&display, WindowLevel::ScreenSaver), full);
+
+        let full_px = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let work_px = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(
+            monitor_area_for_level(full_px, work_px, WindowLevel::Normal),
+            work_px
+        );
+        assert_eq!(
+            monitor_area_for_level(full_px, work_px, WindowLevel::AboveDock),
+            full_px
+        );
+        assert_eq!(
+            monitor_area_for_level(full_px, work_px, WindowLevel::ScreenSaver),
+            full_px
+        );
     }
 
     #[test]
@@ -991,6 +1056,74 @@ mod tests {
             system, suggested,
             "a move of the system's takes the suggestion"
         );
+    }
+
+    #[test]
+    fn dpi_changed_reports_main_window_state_once_after_resize() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Default::default());
+        let hwnd =
+            window::create(&surface, "NSH dpi report test", (400, 300), None, false).unwrap();
+        let before = window_rect(hwnd).unwrap();
+        let real = Screens::read();
+        let seed_stale = || {
+            let mut stale = real.clone();
+            for screen in &mut stale.0 {
+                screen.scale *= 1.5;
+            }
+            SCREENS.with(|s| *s.borrow_mut() = Some(stale));
+            report_main(&surface);
+        };
+        let suggested = RECT {
+            left: before.left,
+            top: before.top,
+            right: before.left + (before.right - before.left) * 3 / 2,
+            bottom: before.top + (before.bottom - before.top) * 3 / 2,
+        };
+        let send = |rect: &RECT| {
+            // SAFETY: the test's own window; lparam points at a live RECT.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_DPICHANGED,
+                    Some(windows::Win32::Foundation::WPARAM(96 | (96 << 16))),
+                    Some(windows::Win32::Foundation::LPARAM(
+                        rect as *const RECT as isize,
+                    )),
+                )
+            };
+        };
+
+        // Moving to a new scale with SetWindowPos must report once, at the new
+        // rectangle and refreshed scale (never an intermediate old-rect report).
+        seed_stale();
+        surface.record_environments();
+        send(&suggested);
+        let reports = surface.take_environments();
+        let expected_after_resize = state(hwnd);
+        assert_eq!(reports.len(), 1, "expected one report, got {reports:?}");
+        assert_eq!(reports[0].window_state, expected_after_resize);
+
+        // When SetWindowPos is skipped (PLACING), WM_DPICHANGED still reports once.
+        seed_stale();
+        surface.take_environments();
+        PLACING.with(|p| p.set(hwnd.0 as isize));
+        send(&before);
+        PLACING.with(|p| p.set(0));
+        let skipped_reports = surface.take_environments();
+        let expected_skipped = state(hwnd);
+        assert_eq!(
+            skipped_reports.len(),
+            1,
+            "expected one report when resize is skipped, got {skipped_reports:?}"
+        );
+        assert_eq!(skipped_reports[0].window_state, expected_skipped);
+
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        refresh();
     }
 
     /// An unshown window's compositor frame is its whole rectangle, not
@@ -1265,5 +1398,71 @@ mod tests {
             SetThreadDpiAwarenessContext(previous);
         }
         refresh();
+    }
+
+    #[test]
+    fn restore_normal_restores_maximized_and_minimized_from_maximized_without_activating() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
+
+        let surface = Surface::new(Default::default());
+        let other = window::create(
+            &surface,
+            "NSH restore_normal active",
+            (240, 180),
+            None,
+            false,
+        )
+        .unwrap();
+        let hwnd =
+            window::create(&surface, "NSH restore_normal test", (320, 240), None, false).unwrap();
+        // SAFETY: plain Win32 window state transitions on this test's own windows.
+        unsafe {
+            let _ = ShowWindow(other, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            assert!(zoomed(hwnd));
+            let _ = SetActiveWindow(other);
+            let active_before = GetActiveWindow();
+            assert_eq!(
+                active_before, other,
+                "control window must be active before restoring maximized window"
+            );
+            restore_normal(hwnd);
+            assert!(!zoomed(hwnd), "maximized window must return to normal");
+            assert!(!IsIconic(hwnd).as_bool());
+            assert_eq!(
+                GetActiveWindow(),
+                active_before,
+                "restoring maximized window must not steal active window"
+            );
+
+            // Minimize from maximized (sets WPF_RESTORETOMAXIMIZED).
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            assert!(IsIconic(hwnd).as_bool());
+            let _ = SetActiveWindow(other);
+            let active_before = GetActiveWindow();
+            assert_eq!(
+                active_before, other,
+                "control window must be active before restoring minimized window"
+            );
+            restore_normal(hwnd);
+            assert!(
+                !IsIconic(hwnd).as_bool(),
+                "minimized window must leave minimized state"
+            );
+            assert!(
+                !zoomed(hwnd),
+                "minimized-from-maximized window must also leave maximized state"
+            );
+            assert_eq!(
+                GetActiveWindow(),
+                active_before,
+                "restoring minimized-from-maximized window must not steal active window"
+            );
+
+            let _ = DestroyWindow(hwnd);
+            let _ = DestroyWindow(other);
+        }
     }
 }
