@@ -594,7 +594,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   tooltip's text as its `Accessibility::label` while the tooltip is plain text (texts in views only), as the web's
   `title` does; the element's own label is kept apart and wins (`core/relations.rs`). The props go as one `MountItem::ViewProps`, except
   a label changing alone on mounted props (one that follows app state: a count, a price), which goes as
-  `MountItem::AccessibilityLabel`. Android tells TalkBack when new props change what a mounted view's node says,
+  `MountItem::AccessibilityLabel`. Android tells services of a drawn text's change itself (`TextBox.reportText`, as
+  `TextView.setText` does): TalkBack speaks a live region from that event alone. It tells TalkBack when new props
+  change what a mounted view's node says,
   as its own widgets do (`A11y.changed`, the choice in `A11yChanges`): a new state description (mixed, expanded,
   current, a value's text, invalid, with them the checked word) is a content change of that type, sent on every API
   level (before 30 the description is the node's extras entry androidx reads); a checked or pressed change or a
