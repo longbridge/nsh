@@ -2638,13 +2638,20 @@ commit are the same.
 
 Against `d5c9c3c45`, release runtime, an app that is not debuggable (a debuggable one takes about 1.9 times as long on
 the Redmi, in one run), the two builds in turn. Time from an update to Android's frame commit callback, after warming
-up, median of five runs:
+up, median of ten runs on the Honor and five on the others:
 
 | | 16 rows (176 texts), before | after | 240 short texts, before | after |
 | --- | ---: | ---: | ---: | ---: |
 | Honor BKQ-AN00, Android 17 | 84 ms | 80 ms | 48 ms | 50 ms |
-| Redmi 26020RN1AC, Android 16 | 280 ms | 216 ms | 94 ms | 74 ms |
-| Huawei WLZ-AL10, Android 12 | 230 ms | 200 ms | 126 ms | 118 ms |
+| Redmi 26020RN1AC, Android 16 | 273 ms | 204 ms | 100 ms | 76 ms |
+| Huawei WLZ-AL10, Android 12 | 246 ms | 202 ms | 153 ms | 147 ms |
+
+The same code in a second package took 83 and 46 ms on the Honor: its short texts are neither faster nor slower.
+
+A text likely to wrap (`PLAIN_EMS`) keeps the path it had, prepared on the text workers: 240 texts of about 45 characters
+on two lines take 73 → 72 ms on the Honor, 211 → 210 ms on the Redmi and 181 → 188 ms on the Huawei, within the spread of
+the runs. Tried as plain lines first, they took 80, 224 and 193 ms: on the Honor 7 ms more than before, comparing within
+each run (95% interval 4.7 to 9.6).
 
 CPU time (UI, engine, text and render threads) of an update that changes 200 numbers, ten updates a second, median of
 three runs: 51.5 → 40.0 ms on the Honor, 126.7 → 59.6 ms on the Redmi, 120.4 → 103.6 ms on the Huawei; of it on the UI

@@ -17,7 +17,8 @@ public final class PlainLineTest extends android.app.Instrumentation {
     private static final String[] PLAIN = {"+1,234.56", "A", "Two words", "AVATAR To. fi ffl", "腾讯控股 00700", "ＡＢＣ，１２３",
             "naïve café", "e\u0301 a\u030a", "Привет, мир", "ไทย ภาษา", "नमस्ते", " led and trailed ", "   ", "a\u00a0b",
             "so\u00adft", "3 < 4 && 5 > 2", "€ £ ¥ ₿ → ✓"};
-    private static final String[] RUNS = {"", "two\nlines", "a\tb", "مرحبا", "שלום 12", "OK 👍", "a\u200fb", "a\u2028b", "a\u200bb"};
+    private static final String[] RUNS = {"", "two\nlines", "a\tb", "مرحبا", "שלום 12", "OK 👍", "a\u200fb", "a\u2028b", "a\u200bb",
+            "A title that may well wrap", "一行里多半放不下的较长标题文字"};
     private static final int[] ALIGNS = {TextLayouts.ALIGN_AUTO, TextLayouts.ALIGN_LEFT, TextLayouts.ALIGN_CENTER,
             TextLayouts.ALIGN_RIGHT};
 

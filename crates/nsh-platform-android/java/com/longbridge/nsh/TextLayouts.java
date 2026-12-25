@@ -787,10 +787,14 @@ final class TextLayouts {
                           float shadowDx, float shadowDy, float shadowRadius, float[] attachments,
                           String strutFamily, int strutWeight, boolean strutItalic, float strutSize,
                           float strutLineHeight) {
+        if (!plain(text, ints, floats, align, indent, attachments)) {
+            return prepareRuns(text, ints, floats, strings, align, maxLines, ellipsize, density, indent, shadowColor,
+                    shadowDx, shadowDy, shadowRadius, attachments, strutFamily, strutWeight, strutItalic, strutSize,
+                    strutLineHeight);
+        }
         java.util.function.Supplier<Prepared> runs = () -> prepareRuns(text, ints, floats, strings, align, maxLines,
                 ellipsize, density, indent, shadowColor, shadowDx, shadowDy, shadowRadius, attachments, strutFamily,
                 strutWeight, strutItalic, strutSize, strutLineHeight);
-        if (!plain(text, ints, floats, align, indent, attachments)) return runs.get();
         TextPaint paint = paint(density, shadowColor, shadowDx, shadowDy, shadowRadius);
         int sizePx = Math.round(floats[0] * density);
         Typeface face = typeface(ints[6] >= 0 ? strings[ints[6]] : null, ints[2], (ints[3] & ITALIC) != 0);
@@ -824,8 +828,11 @@ final class TextLayouts {
                 line.descent - line.ascent, line.descent, Math.max(0, strutHeight), density, runs);
     }
 
-    /** Longer texts are paragraphs more often than lines: they are not measured as one first. */
-    private static final int PLAIN_CHARS = 64;
+    /**
+     * Texts about this many times as wide as their font is high, or wider, often wrap or are cut. Their runs are
+     * prepared at once, on the text workers, and not on the engine thread once the box is known.
+     */
+    private static final int PLAIN_EMS = 12;
 
     /**
      * Whether a text can be a {@link PlainLine}: one run of a style a paint holds, left to right without looking
@@ -835,12 +842,14 @@ final class TextLayouts {
     private static boolean plain(String text, int[] ints, float[] floats, int align, float indent,
                                  float[] attachments) {
         int length = text.length();
-        if (length == 0 || length > PLAIN_CHARS) return false;
+        // A letter is about half an em wide.
+        if (length == 0 || length > 2 * PLAIN_EMS) return false;
         if (ints.length != SPAN_INTS || ints[0] != 0 || ints[1] < length) return false;
         // Italic is the typeface's. Variable font axes, letter spacing, a baseline shift.
         if ((ints[3] & ~ITALIC) != 0 || ints[11] >= 0 || floats[2] != 0 || floats[8] != 0) return false;
         // The writing direction, the layout's and `justify`.
         if (indent > 0 || attachments.length > 0 || (align >> 4) > 1 || (align & 15) == ALIGN_JUSTIFY) return false;
+        float ems = 0;
         for (int i = 0; i < length; i++) {
             char c = text.charAt(i);
             if (c < ' ' || c == 0x85 || (c >= 0x0590 && c <= 0x08ff) || (c >= 0x200b && c <= 0x200f)
@@ -849,8 +858,10 @@ final class TextLayouts {
                 // Fullwidth forms are left to right.
                 if (c < 0xff00 || c > 0xffef) return false;
             }
+            // Ideographs, kana and Hangul are an em wide.
+            ems += c >= 0x1100 ? 1 : 0.55f;
         }
-        return true;
+        return ems <= PLAIN_EMS;
     }
 
     private static TextPaint paint(float density, int shadowColor, float shadowDx, float shadowDy,

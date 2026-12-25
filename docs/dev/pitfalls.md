@@ -680,6 +680,8 @@ Things that were found the hard way. Read the section of the area you change bef
   line breaking. `TextLayouts.plain` says which texts can be one; `prepareRuns` lays out the others, and a plain text
   once a box is narrower than it. What a layout's text says must therefore not depend on its spans being there: check
   `instanceof Spanned`. A style that a run gets by a span needs its place in both; `PlainLineTest` compares the two.
+  A text that is likely to wrap (`PLAIN_EMS`) is not one: its runs would be prepared once its box is known, on the
+  engine thread alone, and not on the text workers with the others.
   Its paint has the size drawn, in whole pixels; `onTextLayout`'s cap and x heights are of the size asked for
   (`fontSize`). Its glyph bounds (`TextBox.ink`) come with it from the engine's threads.
 - **Android, text hit testing**: `Layout.getOffsetForHorizontal` stops before the last cluster of a wrapped (non-last)
