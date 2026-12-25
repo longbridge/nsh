@@ -3996,6 +3996,7 @@ dependencies = [
  "crossbeam-channel",
  "gtk4",
  "image",
+ "libc",
  "libloading",
  "log",
  "nsh-base",
