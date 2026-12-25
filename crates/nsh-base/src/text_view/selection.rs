@@ -999,6 +999,14 @@ fn md_url(url: &str) -> String {
 /// written ([`escape_markdown`]).
 fn escape_block_start(out: &mut String, from: usize) {
     let line = &out[from..];
+    // Three dashes, even with spaces between them, would become a rule.
+    if line.starts_with('-')
+        && line.bytes().all(|b| matches!(b, b'-' | b' ' | b'\t'))
+        && line.bytes().filter(|&b| b == b'-').count() >= 3
+    {
+        out.insert(from, '\\');
+        return;
+    }
     let digits = line.bytes().take_while(u8::is_ascii_digit).count();
     let at = match line.as_bytes().get(digits) {
         Some(b'.' | b')') if (1..=9).contains(&digits) => digits,
@@ -1426,6 +1434,16 @@ mod tests {
         // A cell of a table row is no marker.
         assert_eq!(without_list_markers("1\t2"), "1\t2");
         assert_eq!(without_list_markers("1.5\tx"), "1.5\tx");
+    }
+
+    #[test]
+    fn copied_hyphens_remain_a_paragraph() {
+        for text in ["---", "------", "-- --", "--hello"] {
+            let source = Parser::new().html(&format!("<p>{text}</p>"));
+            let md = to_markdown(&source);
+            assert_eq!(doc(&md).plain_text(), text);
+        }
+        assert_eq!(to_markdown(&doc("---")), "---");
     }
 
     // A paragraph that starts as a list item would: its number is its
