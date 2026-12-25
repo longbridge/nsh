@@ -1019,6 +1019,29 @@ fn md_blocks(blocks: &[Block], indent: &str, out: &mut String) {
     }
 }
 
+/// Whether `next` starts on the line right after `last`, with no empty
+/// line between them: under a paragraph, most blocks do, but of the lists
+/// only one with text in its first item, numbered from 1 if at all.
+fn continues(last: &Block, next: &Block) -> bool {
+    matches!(last, Block::Paragraph { .. })
+        && match next {
+            Block::List {
+                ordered,
+                start,
+                items,
+                ..
+            } => {
+                (!ordered || *start == 1)
+                    && items
+                        .first()
+                        .and_then(|item| item.children.first())
+                        .is_some_and(|b| !b.plain_text().is_empty())
+            }
+            Block::CodeBlock(_) | Block::Blockquote { .. } | Block::Heading { .. } => true,
+            _ => false,
+        }
+}
+
 fn md_block(block: &Block, indent: &str, out: &mut String) {
     match block {
         Block::Paragraph { content, .. } => {
@@ -1073,7 +1096,20 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                     None => {}
                 }
                 let inner = format!("{indent}{}", " ".repeat(marker.len()));
-                md_blocks(&item.children, &inner, out);
+                let mut last: Option<&Block> = None;
+                for b in &item.children {
+                    if let Some(last) = last {
+                        out.push('\n');
+                        // An empty line would make a tight list loose.
+                        if *loose || !continues(last, b) {
+                            out.push_str(inner.trim_end());
+                            out.push('\n');
+                        }
+                        out.push_str(&inner);
+                    }
+                    md_block(b, &inner, out);
+                    last = Some(b);
+                }
             }
         }
         Block::CodeBlock(code) => {
@@ -1382,8 +1418,8 @@ fn html_block(block: &Block, out: &mut String) {
         Block::List {
             ordered,
             start,
+            loose,
             items,
-            ..
         } => {
             if *ordered {
                 if *start == 1 {
@@ -1404,6 +1440,11 @@ fn html_block(block: &Block, out: &mut String) {
                 // A tight item's paragraph is its text.
                 match item.children.as_slice() {
                     [Block::Paragraph { content, .. }] => html_inlines(content, out),
+                    [Block::Paragraph { content, .. }, rest @ ..] if !loose => {
+                        html_inlines(content, out);
+                        out.push('\n');
+                        html_blocks(rest, out);
+                    }
                     children => html_blocks(children, out),
                 }
                 out.push_str("</li>");
@@ -1700,6 +1741,34 @@ mod tests {
     fn ordered_list_keeps_its_numbers() {
         let md = "1. a\n2. b\n3. c";
         assert_eq!(sel(md, "b\nc", TextSelectionFormat::Markdown), "2. b\n3. c");
+    }
+
+    #[test]
+    fn a_tight_list_stays_tight_around_the_lists_in_it() {
+        for md in [
+            "- a\n  - b\n    1. c\n    2. d\n- e",
+            "1. a\n   - [x] b\n2. c",
+        ] {
+            let copied = to_markdown(&doc(md));
+            assert_eq!(copied, md);
+            assert_eq!(doc(&copied), doc(md));
+        }
+        assert_eq!(
+            to_html(&doc("- a\n  - b\n- c")),
+            "<ul><li>a\n<ul><li>b</li></ul></li><li>c</li></ul>"
+        );
+        // A loose list keeps its empty lines, and its paragraphs.
+        let md = "- a\n\n  - b\n\n- c";
+        assert_eq!(to_markdown(&doc(md)), md);
+        assert_eq!(
+            to_html(&doc(md)),
+            "<ul><li><p>a</p>\n<ul><li>b</li></ul></li><li>c</li></ul>"
+        );
+        // A list that would not start right under the text it follows (it
+        // starts at another number) keeps the empty line.
+        let source = Parser::new().html("<ul><li>a<ol start=\"3\"><li>b</li></ol></li></ul>");
+        let copied = to_markdown(&source);
+        assert_eq!(doc(&copied).plain_text(), source.plain_text(), "{copied}");
     }
 
     // Platforms report a list item's marker before its text, a tab between.
