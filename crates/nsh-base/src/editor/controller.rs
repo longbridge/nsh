@@ -10,8 +10,8 @@ use std::{
 use nsh_core::{element::Os, keymap::When, prelude::*};
 
 use super::{
-    EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange, EditorPosition,
-    EditorProps, EditorSelection,
+    EditorChange, EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange,
+    EditorPosition, EditorProps, EditorSelection,
     commands::{Case, Command, EditOptions, Outcome},
     diagnostics,
     fold::FoldRange,
@@ -586,6 +586,8 @@ impl Ed {
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
             st.reported_pending = false;
+            let st = &mut *st;
+            st.edit_log.reset(&st.buffer);
             changes
         };
         if !changes.is_empty() {
@@ -1782,7 +1784,7 @@ impl Ed {
     }
 
     fn report_text(&self) {
-        let text = {
+        let change = {
             let mut st = self.st.borrow_mut();
             let version = st.buffer.version();
             if st.reported.as_ref().is_some_and(|(v, _)| *v == version) {
@@ -1803,9 +1805,13 @@ impl Ed {
                 st.unechoed.push_back(echo_key(&last));
             }
             st.reported_pending = true;
-            text
+            let st = &mut *st;
+            EditorChange {
+                value: text,
+                edits: st.edit_log.take(&st.buffer),
+            }
         };
-        self.cx.emit(EditorEvent::Change(text));
+        self.cx.emit(EditorEvent::Change(change));
     }
 
     pub(crate) fn report_selections(&self) {

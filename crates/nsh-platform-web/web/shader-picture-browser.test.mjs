@@ -618,6 +618,34 @@ test("a transition of what an effect holds takes no pictures at rest", { skip: !
   assert.deepEqual(got, [0, 2]);
 });
 
+test("a canvas icon stays in a shader's picture at rest and redraws after zoom", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const scroll = add(root, [0, 0, 50, 50]);
+    scroll._behavior = { minZoom: 1, maxZoom: 3 };
+    const layer = scroll._layer = add(scroll, [0, 0, 50, 50]);
+    player.views = new Map();
+    player.op_c(['c', 1, 'canvas']);
+    const icon = player.view(1);
+    layer.append(icon);
+    icon.style.cssText = 'width:16px;height:16px;';
+    icon._frame = [0, 0, 16, 16];
+    icon._ops = [['=fillStyle', '#f00'], ['fillRect', 0, 0, 16, 16]];
+    player.draw(icon);
+    const color = () => pixel(picture(layer, 0), 5, 5);
+    const first = color();
+    while (!icon.querySelector('img')) await wait(20);
+    const still = color();
+    const released = !icon._canvas.width;
+    scroll._zoom = 2;
+    player.zoomEnded(scroll, 0, 0);
+    player.flushDraws();
+    const resolution = icon.querySelector('canvas').width / devicePixelRatio;
+    player.op_cv(['cv', 1, [['=fillStyle', '#00f'], ['fillRect', 0, 0, 16, 16]]]);
+    return [first, still, released, resolution, color()];
+  `);
+  assert.deepEqual(got, ['255,0,0,255', '255,0,0,255', true, 32, '0,0,255,255']);
+});
+
 test("a picture draws an image where its position puts it", { skip: !chromium }, async () => {
   const got = await inPage(`
     // Red, green, blue thirds; covering the box, a third of it shows.
@@ -1173,4 +1201,26 @@ test("a transition's pictures stay on the GPU", { skip: !chromium }, async () =>
     return [taken(), [2, 3].map((n) => kept(page._shader.pictures[n])).join()];
   `);
   assert.deepEqual(got, ['gpu,gpu', 'false,false']);
+});
+
+test('a tinted image under a shader effect keeps its shape and clear corners', { skip: !chromium }, async () => {
+  const got = await inPage(STILL + `
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+      + '<circle cx="40" cy="40" r="24" fill="#ffffff"/></svg>';
+    const src = 'data:image/svg+xml,' + encodeURIComponent(svg);
+    const host = add(root, [0, 0, 80, 80]);
+    const view = add(host, [0, 0, 80, 80]);
+    const img = document.createElement('img');
+    img.src = src;
+    view.append(img);
+    await img.decode();
+    Object.assign(view, {
+      _kind: 'image', _img: img, _src: src, _tint: '#3355ff', _fit: 'contain', _position: '', _loaded: true,
+    });
+    player.applyTint(view);
+    show(host, 1, 0);
+    await frames(4);
+    return { corner: out(host, 6, 6), center: out(host, 40, 40) };
+  `);
+  assert.deepEqual(got, { corner: NONE, center: '51,85,255,255' });
 });

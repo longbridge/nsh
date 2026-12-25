@@ -9361,27 +9361,35 @@ impl<M: TextEngine> Core<M> {
     fn pass_key(&mut self, binding: u32) {
         let _entered = self.components.runtime.enter();
         let keymap = self.keymap();
-        let Some(keystroke) = keymap
-            .bindings()
-            .iter()
-            .find(|b| b.id == binding)
-            .map(|b| b.keystroke)
+        let Some((keystroke, bound)) =
+            keymap.bindings().iter().find(|b| b.id == binding).map(|b| {
+                (
+                    b.keystroke,
+                    b.window.or_else(|| self.window_of_binding(b.id)),
+                )
+            })
         else {
             return;
         };
-        let focus = self
+        let focused = self
             .focus
             .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id));
-        let window = focus.map_or(crate::ROOT_ID, |(key, _)| self.key_window(key));
+        // The key was pressed in the window of the view that passes it on.
+        // The focus last reported may be another window's: GTK reports none
+        // when a window that kept its own is made active again.
+        let window = bound
+            .or_else(|| focused.map(|(key, _)| self.key_window(key)))
+            .unwrap_or(crate::ROOT_ID);
+        let focused = focused.filter(|&(key, _)| self.key_window(key) == window);
         let focus = KeyFocus {
-            editing: focus.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
+            editing: focused.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
             ..KeyFocus::default()
         };
         let mut below = binding;
         loop {
             let found = keymap.find_below(below, window, keystroke, focus, false);
             let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
-                return;
+                break;
             };
             if id < crate::element::keys::FIRST_ID {
                 self.events.push(JsEvent::Event(
@@ -9397,6 +9405,62 @@ impl<M: TextEngine> Core<M> {
             }
             below = id;
         }
+        // The platform took the key as used, so an Escape in a dialog, which
+        // closes it unused, goes back from here, in the dialog's window.
+        let escape = crate::keymap::Keystroke {
+            modifiers: crate::keymap::Modifiers::default(),
+            key: crate::keymap::Key::Escape,
+        };
+        let in_dialog = match focused {
+            Some((key, _)) => self.in_modal(key, window),
+            None => self.has_dialog(window),
+        };
+        if keystroke == escape && in_dialog {
+            let _ = self.apply_op(Op::Command {
+                id: window,
+                command: Command::Back,
+            });
+        }
+    }
+
+    /// The window the view that made binding `id` shows in; `None` for an
+    /// app-wide binding and JS's. ([`crate::keymap::KeyBinding::window`] is
+    /// `None` for the main window's views too.)
+    fn window_of_binding(&self, id: u32) -> Option<NodeId> {
+        let owner = {
+            let keys = self.components.executor.keys.borrow();
+            let key = keys.list.iter().find(|k| k.binding.id == id && !k.app)?;
+            key.owner
+        };
+        self.host_and_window_of_owner(owner).1
+    }
+
+    /// Whether `window` shows a dialog, which has the keyboard then.
+    fn has_dialog(&self, window: NodeId) -> bool {
+        self.roots.iter().any(|&key| {
+            let node = &self.nodes[key as usize];
+            node.kind == Kind::Modal
+                && node.id != window
+                && self.key_window(key) == window
+                && self.displayed_in_tree(key)
+        })
+    }
+
+    /// Whether `key` is inside a dialog of `window`, its window (whose own
+    /// root is a modal too, but no dialog).
+    fn in_modal(&self, key: Key, window: NodeId) -> bool {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.id == window {
+                return false;
+            }
+            if node.kind == Kind::Modal {
+                return true;
+            }
+            k = node.parent;
+        }
+        false
     }
 
     fn apply_action(&mut self, action: Action) {
@@ -11093,9 +11157,10 @@ impl<M: TextEngine> Core<M> {
             keys.clear_host_windows();
             return self.components.js_keymap.clone();
         }
+        let desktop = self.components.environment.os.is_desktop();
         let (views, typed) = {
             let _entered = self.components.runtime.enter();
-            keys.bindings(|owner| self.host_and_window_of_owner(owner))
+            keys.bindings(desktop, |owner| self.host_and_window_of_owner(owner))
         };
         drop(keys);
         // The overlays' Escape ids, counting down from `u32::MAX` by window

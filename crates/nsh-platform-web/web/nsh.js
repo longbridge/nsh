@@ -338,6 +338,23 @@ const NAVIGATED = new Set(["stack", "screen", "modal", "header", "accessory"]);
  * `CanvasImageStatus`): the image's bytes, or a message why there are none. */
 const CANVAS_IMAGE = { FAILED: 0, OK: 1, TOO_LARGE: 2 };
 
+// Only small icons are worth a PNG (`stillCanvas`). Bound readback at high zoom and pixel ratios too.
+const ICON_SIZE = 32;
+const ICON_PIXELS = (ICON_SIZE * 4) ** 2;
+const ICON_REST_MS = 500;
+const ICON_BATCH = 32;
+const ICON_BUDGET_MS = 4;
+
+/** A data URL without the synchronous registration of a blob URL. */
+function blobDataURL(blob) {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reader.onabort = () => resolve(null);
+    reader.readAsDataURL(blob);
+  });
+}
+
 /** An offscreen render over the browser's canvas size limit
  * (`CANVAS_IMAGE.TOO_LARGE`). */
 class CanvasTooLarge extends Error {}
@@ -392,22 +409,36 @@ function pixelsPerPoint(uri) {
 }
 
 /**
- * A computed `object-position`'s two axes, each a `share` of the room left in
- * the box and a `length` in px: `"25% 10px"`, `"calc(100% - 10px) 50%"`.
- * The center without one.
+ * An `object-position`'s two axes (computed or as `op_img` receives it), each
+ * a `share` of the room left in the box and a `length` in px: `"25% 10px"`,
+ * `"calc(100% - 10px) 50%"`, `"right 10px bottom 5px"`. The center without one.
  */
 function objectPosition(position) {
-  const axes = position?.match(/calc\([^)]*\)|\S+/g) ?? [];
-  return [0, 1].map((i) => {
-    if (axes[i] == null) return { share: 0.5, length: 0 };
-    const axis = { share: 0, length: 0 };
-    for (const [, sign, number, unit] of axes[i].matchAll(/([+-]?)\s*(\d*\.?\d+(?:e[+-]?\d+)?)(px|%)/g)) {
-      const n = sign === "-" ? -number : +number;
+  const tokens = position?.match(/calc\([^)]*\)|\S+/g) ?? [];
+  const center = () => ({ share: 0.5, length: 0 });
+  const parse = (token, end = false) => {
+    if (token == null || token === "center") return center();
+    if (token === "left" || token === "top") return { share: 0, length: 0 };
+    if (token === "right" || token === "bottom") return { share: 1, length: 0 };
+    const axis = { share: end ? 1 : 0, length: 0 };
+    for (const [, sign, number, unit] of token.matchAll(/([+-]?)\s*(\d*\.?\d+(?:e[+-]?\d+)?)(px|%)/g)) {
+      const n = (sign === "-" ? -number : +number) * (end ? -1 : 1);
       if (unit === "%") axis.share += n / 100;
       else axis.length += n;
     }
     return axis;
-  });
+  };
+  if (tokens.length === 4) {
+    const out = [center(), center()];
+    for (let i = 0; i < 4; i += 2) {
+      const edge = tokens[i];
+      out[edge === "top" || edge === "bottom" ? 1 : 0] = parse(tokens[i + 1], edge === "right" || edge === "bottom");
+    }
+    return out;
+  }
+  if (tokens.length === 1 && (tokens[0] === "top" || tokens[0] === "bottom")) return [center(), parse(tokens[0])];
+  const swap = tokens[0] === "top" || tokens[0] === "bottom" || tokens[1] === "left" || tokens[1] === "right";
+  return swap ? [parse(tokens[1]), parse(tokens[0])] : [parse(tokens[0]), parse(tokens[1])];
 }
 
 /**
@@ -1595,18 +1626,21 @@ function setTextColor(el, color) {
  * link (`role="link"`). Each link's elements are kept in its `parts`, in
  * text order: the first is its stop of Tab (`linkStops`).
  */
-function fillRun(run, text, parts, links) {
-  if (!parts) {
-    run.textContent = text;
+function fillRun(run, text, parts, links, join = 0) {
+  run._join = join || 0;
+  const lead = (join & 1) ? "\u200d" : "";
+  const tail = (join & 2) ? "\u200d" : "";
+  if (!parts?.length) {
+    run.textContent = lead + text + tail;
     return;
   }
   let at = 0;
   for (const [from, to, index] of parts) {
-    if (from > at) run.append(text.slice(at, from));
+    if (from > at) run.append((at === 0 ? lead : "") + text.slice(at, from));
     const link = links[index];
     const presses = PRESS_EVENTS.some((e) => link.events?.has(e));
     const el = document.createElement(presses && link.address ? "a" : "span");
-    el.textContent = text.slice(from, to);
+    el.textContent = (from === 0 ? lead : "") + text.slice(from, to) + (to === text.length ? tail : "");
     el._link = link;
     (link.parts ??= []).push(el);
     if (el.localName === "a") {
@@ -1624,7 +1658,7 @@ function fillRun(run, text, parts, links) {
     run.append(el);
     at = to;
   }
-  if (at < text.length) run.append(text.slice(at));
+  if (at < text.length) run.append(text.slice(at) + tail);
 }
 
 /** The text node and offset of character `offset` of a run. */
@@ -3197,12 +3231,15 @@ class Player {
         if (!el?.isConnected) return null;
         for (const run of el.querySelectorAll(":scope > .nsh-run")) {
           if (run._start == null) continue;
+          const lead = (run._join & 1) ? 1 : 0;
+          const tail = (run._join & 2) ? 1 : 0;
+          const len = run.textContent.length - lead - tail;
           const from = Math.max(query.start - run._start, 0);
-          const to = Math.min(query.end - run._start, run.textContent.length);
+          const to = Math.min(query.end - run._start, len);
           if (from >= to) continue;
           const range = document.createRange();
-          range.setStart(...runPoint(run, from));
-          range.setEnd(...runPoint(run, to));
+          range.setStart(...runPoint(run, lead + from));
+          range.setEnd(...runPoint(run, lead + to));
           const r = range.getBoundingClientRect();
           return [r.left, r.top, r.width, r.height];
         }
@@ -3794,6 +3831,10 @@ class Player {
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
     clearTimeout(this.timer);
+    this.drawQueue?.clear();
+    clearTimeout(this.canvasStills?.timer);
+    if (this.canvasStills?.frame != null) cancelAnimationFrame(this.canvasStills.frame);
+    this.canvasStills = null;
     // Shaders that wait for the same callback still draw in it. The motions
     // that do are of this app's views, whose ids the next one uses again.
     this.frame = false;
@@ -5015,6 +5056,10 @@ class Player {
     this.wheelTracked.delete(id);
     if (el._kind === "scroll") this.scrolls?.delete(el);
     if (el._shader) this.dropShader(el);
+    if (el._canvas) {
+      this.drawQueue?.delete(el);
+      this.cancelStill(el);
+    }
     this.dropGpu(el, id);
     this.dropComponent(el);
     this.dropValue(el);
@@ -5465,14 +5510,16 @@ class Player {
       el.insertBefore(span, before ?? null);
       spans.push(span);
     }
-    runs.forEach(([x, y, text, style, start, , after, height, rtl, spread], i) => {
+    runs.forEach(([x, y, text, style, start, , after, height, rtl, spread, join], i) => {
       const span = spans[i];
       const name = this.styleClass(styles[style]);
       const className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       if (span.className !== className) span.className = className;
       span._styleClass = name || null;
       this.placeRun(span, name, cx + x, cy + y, height, spread);
-      if (span.firstChild.data !== text) span.firstChild.data = text;
+      span._join = join || 0;
+      const drawn = ((join & 1) ? "\u200d" : "") + text + ((join & 2) ? "\u200d" : "");
+      if (span.firstChild.data !== drawn) span.firstChild.data = drawn;
       span._start = start;
       span._run = i;
       if (after) span._after = after;
@@ -5528,13 +5575,13 @@ class Player {
     // of its `focus:` state, new characters): its new element takes it.
     const active = document.activeElement;
     const focused = active?._link && el.contains(active) ? active._link.node : null;
-    runs.forEach(([x, y, text, style, start, parts, after, height, rtl, spread], i) => {
+    runs.forEach(([x, y, text, style, start, parts, after, height, rtl, spread, join], i) => {
       const span = document.createElement("span");
       const name = this.styleClass(styles[style]);
       span.className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       span._styleClass = name || null;
       this.placeRun(span, name, cx + x, cy + y, height, spread);
-      fillRun(span, text, parts, spans);
+      fillRun(span, text, parts, spans, join);
       // Where its characters are in the text (UTF-16, as JS strings).
       span._start = start;
       // Which run it is (attachments' copy texts name it).
@@ -7857,6 +7904,7 @@ class Player {
           if (stops.size === 0) return true;
         }
       } else if (child === stop) return true;
+      if (node._kind === "image" && node._tint && node._src && (child === node._img || (child === node._ph && node._loaded))) continue;
       if (child._shaderOutput && (child.parentElement === owner || child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx"))) continue;
       if (child.classList.contains("nsh-nav-shader")) continue;
       // An effect's output shows in place of its children.
@@ -7917,7 +7965,9 @@ class Player {
         cx.translate(-x - t.x, -y - t.y);
       }
       cx.globalAlpha = alpha;
-      if (cs.background) {
+      // `applyTint` puts `background-color` on the view to feed its CSS mask.
+      const tinted = child._kind === "image" && Boolean(child._tint && child._src);
+      if (cs.background && !tinted) {
         cx.fillStyle = cs.background;
         shape();
         cx.fill();
@@ -7961,6 +8011,8 @@ class Player {
       }
       if (child.tagName === "IMG") {
         if (child.complete && child.naturalWidth && this.paintable(child)) this.paintImage(cx, child, cs, x, y, w, h, radii);
+      } else if (tinted) {
+        this.paintTintedImage(cx, child, x, y, w, h, radii);
       } else if (child.tagName === "CANVAS") {
         const letters = node._canvas === child && node._letters && cx.canvas._letters !== undefined && reaches(cx, x, y, w, h);
         if (letters) cx.canvas._letters = true;
@@ -8006,6 +8058,8 @@ class Player {
     if (cs.spacing) cx.letterSpacing = `${cs.spacing}px`;
     // The spaces of a justified line, as wide as on the page.
     cx.wordSpacing = run.style.wordSpacing || "0px";
+    cx.direction = run.classList.contains("nsh-rtl") ? "rtl" : "ltr";
+    cx.textAlign = "left";
     const text = run.textContent;
     // Its baseline as the DOM lays it out, which canvas rounds otherwise (`fontMetrics`).
     let ascent = this.metricsCache?.get(cs.measured)?.[0];
@@ -8066,6 +8120,80 @@ class Player {
       y + (h - dh) * py.share + py.length,
       dw, dh,
     );
+    cx.restore();
+  }
+
+  /** A tinted `<Image>` (`applyTint` hides its `<img>` under a CSS mask), composited on a scratch canvas. */
+  paintTintedImage(cx, el, x, y, w, h, radii) {
+    const img = el._img;
+    if (!(w > 0 && h > 0) || el._loaded === false || !img?.complete || !img.naturalWidth || !this.paintable(img)) return;
+    const density = img._density ?? 1;
+    const iw = img.naturalWidth / density;
+    const ih = (img.naturalHeight || img.naturalWidth) / density;
+    if (!(iw > 0 && ih > 0)) return;
+    const m = cx.getTransform?.();
+    let sx, sy;
+    if (m && Number.isFinite(m.a) && Number.isFinite(m.d)) {
+      sx = Math.hypot(m.a, m.b);
+      sy = Math.hypot(m.c, m.d);
+    } else {
+      sx = sy = globalThis.devicePixelRatio || 1;
+    }
+    const pw = Math.min(4096, Math.round(w * sx));
+    const ph = Math.min(4096, Math.round(h * sy));
+    if (!(pw > 0 && ph > 0)) return;
+    // A picture painted in main memory (`letterCanvas`) would read a scratch on the GPU back, icon by icon.
+    const key = cx.canvas?._steady ? "_steadyTintCanvas" : "_tintCanvas";
+    let c = this[key];
+    let tcx = c?.getContext?.("2d");
+    if (!tcx) {
+      const next = cx.canvas?._steady ? letterCanvas() : globalThis.document?.createElement?.("canvas");
+      tcx = next?.getContext?.("2d");
+      if (!tcx) return;
+      this[key] = c = next;
+    }
+    const limit = 4 * pw * ph;
+    if (c.width >= pw && c.height >= ph && c.width * c.height <= limit) {
+      tcx.setTransform(1, 0, 0, 1, 0, 0);
+      tcx.clearRect(0, 0, c.width, c.height);
+    } else {
+      const gw = Math.max(c.width || 0, pw);
+      const gh = Math.max(c.height || 0, ph);
+      c.width = gw * gh <= limit ? gw : pw;
+      c.height = gw * gh <= limit ? gh : ph;
+    }
+    let dw = w, dh = h;
+    const fit = el._fit || "cover";
+    if (fit === "contain" || fit === "cover" || fit === "scale-down") {
+      // Match `applyTint`, which uses `contain` for `scale-down`.
+      const s = fit === "cover" ? Math.max(w / iw, h / ih) : Math.min(w / iw, h / ih);
+      dw = iw * s;
+      dh = ih * s;
+    } else if (fit === "none") {
+      dw = iw;
+      dh = ih;
+    }
+    const [px, py] = objectPosition(el._position);
+    tcx.setTransform(pw / w, 0, 0, ph / h, 0, 0);
+    tcx.globalAlpha = 1;
+    tcx.globalCompositeOperation = "source-over";
+    tcx.imageSmoothingEnabled = !el._pixelated;
+    tcx.drawImage(
+      img,
+      (w - dw) * px.share + px.length,
+      (h - dh) * py.share + py.length,
+      dw,
+      dh,
+    );
+    tcx.globalCompositeOperation = "source-in";
+    tcx.fillStyle = el._tint;
+    tcx.fillRect(0, 0, w, h);
+    cx.save();
+    cx.beginPath();
+    cx.roundRect(x, y, w, h, radii);
+    cx.clip();
+    if (el._pixelated) cx.imageSmoothingEnabled = false;
+    cx.drawImage(c, 0, 0, pw, ph, x, y, w, h);
     cx.restore();
   }
 
@@ -9610,7 +9738,7 @@ class Player {
   /** A zoom ended: back within the limits, and canvases drawn again at the new resolution. */
   zoomEnded(el, fx, fy) {
     const settled = () => {
-      for (const canvas of el._layer?.querySelectorAll("canvas") ?? []) {
+      for (const canvas of el._layer?.querySelectorAll("canvas, .nsh-canvas-still") ?? []) {
         const view = this.viewOf(canvas);
         if (view) this.drawSoon(view);
       }
@@ -9977,6 +10105,11 @@ class Player {
 
   draw(el, canvas = el._canvas) {
     if (!canvas || !el._frame || !el._ops) return;
+    this.cancelStill(el);
+    if (el._still) {
+      el._still.replaceWith(canvas);
+      el._still = null;
+    }
     // Zoomed in, drawn at the resolution it is shown at.
     const ratio = (devicePixelRatio || 1) * Math.min(4, this.zoomOf(el));
     const [, , w, h] = el._frame;
@@ -10006,6 +10139,83 @@ class Player {
       if (img && !this.paintable(img)) canvas._tainted = true;
       return img;
     });
+    // A canvas and an image can round a fractional edge differently.
+    if (w > 0 && h > 0 && w <= ICON_SIZE && h <= ICON_SIZE && pw * ph <= ICON_PIXELS &&
+        Number.isInteger(w) && Number.isInteger(h) && w * ratio === pw && h * ratio === ph &&
+        !el._slots.length && !canvas._tainted && el._ops.length && canvas.isConnected) this.queueStill(el);
+  }
+
+  cancelStill(el) {
+    this.canvasStills?.queue.delete(el);
+    if (el._settling) el._settling = null;
+  }
+
+  /**
+   * A redraw removes the old entry before adding the new one, so the
+   * earliest deadline comes first. Share one timer and spread the work
+   * of a long list over frames, even when all its icons rest at once.
+   */
+  queueStill(el) {
+    const pending = (this.canvasStills ??= { queue: new Map() });
+    pending.queue.set(el, performance.now() + ICON_REST_MS);
+    if (pending.timer != null || pending.frame != null) return;
+    const frame = () => {
+      pending.timer = null;
+      pending.frame = requestAnimationFrame(run);
+    };
+    const run = () => {
+      pending.frame = null;
+      const now = performance.now();
+      let count = 0;
+      for (const [icon, due] of pending.queue) {
+        if (due > now) {
+          pending.timer = setTimeout(frame, Math.ceil(due - now));
+          return;
+        }
+        // toBlob can read pixels back from the GPU before it returns.
+        // Always start one. Limit the count too when readback is cheap.
+        if (count > 0 && (count >= ICON_BATCH || performance.now() - now >= ICON_BUDGET_MS)) return frame();
+        pending.queue.delete(icon);
+        this.stillCanvas(icon);
+        count++;
+      }
+    };
+    pending.timer = setTimeout(frame, ICON_REST_MS);
+  }
+
+  /**
+   * Chromium can keep a compositor layer per canvas, even a small icon
+   * drawn just once. Let a decoded picture take its place until the next
+   * draw. Keep the canvas on screen throughout encoding and decoding.
+   */
+  async stillCanvas(el) {
+    // Only vector drawings. A font or image may still be loading.
+    if (el._ops.some(([op]) => op === "drawImage" || op === "fillText" || op === "strokeText")) return;
+    const canvas = el._canvas;
+    const pending = this.canvasStills;
+    const still = (el._settling = document.createElement("img"));
+    const current = () => this.canvasStills === pending && el._settling === still &&
+      !this.drawQueue?.has(el) && canvas.parentNode === el && canvas.isConnected && !el._slots.length;
+    try {
+      if (!current()) return;
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+      if (!blob || !current()) return;
+      const uri = await blobDataURL(blob);
+      if (!uri || !current()) return;
+      still.className = "nsh-fill nsh-canvas-still";
+      still.alt = "";
+      still.draggable = false;
+      still.src = uri;
+      await still.decode();
+      if (!current()) return;
+      canvas.replaceWith(still);
+      el._still = still;
+      canvas.width = 0; // Release the backing store. The next draw sets its size again.
+    } catch {
+      // Encoding failed or the page disallows data images. Keep the drawing.
+    } finally {
+      if (el._settling === still) el._settling = null;
+    }
   }
 
   /**
@@ -13768,12 +13978,7 @@ class Player {
       // Denied, or no clipboard access (an insecure context).
     }
     if (!blob || hasOnly) return answer({ has: !!blob });
-    const uri = await new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => resolve(null);
-      reader.readAsDataURL(blob);
-    });
+    const uri = await blobDataURL(blob);
     if (!uri) return answer({ has: true });
     const img = new Image();
     img.onload = () => answer({ has: true, uri, width: img.naturalWidth, height: img.naturalHeight });
@@ -15711,8 +15916,12 @@ class Player {
     let inline = null;
     for (const run of find ? scope.querySelectorAll(".nsh-run") : this._runsForRange(scope, range)) {
       if (!(find || run._copyOnly || range.intersectsNode(run)) || !ctx.isSelectable(run)) continue;
-      // A link's characters are in a span inside the run.
-      const chars = run.textContent;
+      // A link's characters are in a span inside the run; edge joiners
+      // (`_join`) shape cursive runs in the DOM without being copied.
+      const lead = (run._join & 1) ? 1 : 0;
+      const tail = (run._join & 2) ? 1 : 0;
+      const drawn = run.textContent;
+      const chars = lead || tail ? drawn.slice(lead, drawn.length - tail) : drawn;
       // One of an attachment-only text has none: its attachments are copied.
       const span = !run._copyOnly ? null : find ? [0, Infinity] : copyOnlySpan(run.parentNode, range);
       if (!chars && !span) continue;
@@ -15728,8 +15937,9 @@ class Player {
         }
         inline = outer;
       }
-      const from = !find && run.contains(range.startContainer) ? runOffset(run, range.startContainer, range.startOffset) : 0;
-      const to = !find && run.contains(range.endContainer) ? runOffset(run, range.endContainer, range.endOffset) : chars.length;
+      const at = (node, offset) => Math.max(0, Math.min(chars.length, runOffset(run, node, offset) - lead));
+      const from = !find && run.contains(range.startContainer) ? at(range.startContainer, range.startOffset) : 0;
+      const to = !find && run.contains(range.endContainer) ? at(range.endContainer, range.endOffset) : chars.length;
       reached.push([run, chars, from, to, span]);
     }
     take(reached, inline);

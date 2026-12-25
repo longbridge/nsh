@@ -191,6 +191,9 @@ jobs:
           # Two global Alt+Right shortcuts run in order, not round robin as
           # mnemonics (#7329).
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib keymap::tests::alt_shortcuts -- --nocapture
+          # An open overlay's popup the compositor took down shows again with
+          # the window's focus.
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_the_compositor -- --nocapture
 
       # The tests above linked it already, for the ones that run it
       # (`crates/nsh-cli/tests`): with other packages or none of the tests'
@@ -225,6 +228,7 @@ jobs:
           run examples/gallery/tests/environment.test.tsx --filter appearance
           # On the virtual display `nsh` starts itself.
           env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- ./target/debug/nsh test examples/counter --target linux --headless
+          env -u DISPLAY -u WAYLAND_DISPLAY dbus-run-session -- ./target/debug/nsh test examples/gallery/tests/popover-tab-order.test.tsx --target linux --headless
 
       # Match the GTK coverage above, but for the tests that ask a
       # window's native alert: `navigation`, and storage's clearing, read a

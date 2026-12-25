@@ -6499,10 +6499,10 @@ unsafe extern "C" fn provider_run(
 }
 
 /// A memo of `props.children` (owned), made under the owner that set a
-/// context for them (an `ErrorBoundary`, a `Loading`, a provider): it reads
-/// them, so that owner does not run again, which would set the context
-/// again on top of itself.
-fn children_memo(cx: *mut JsContext, props: JsValue) -> JsValue {
+/// context for them (an `ErrorBoundary`, a `Loading`, a provider, a
+/// `<Window>` off the desktops): it reads them, so that owner does not run
+/// again, which would set the context again on top of itself.
+pub(crate) fn children_memo(cx: *mut JsContext, props: JsValue) -> JsValue {
     let mut data = [props];
     // SAFETY: the function keeps a dup of the props; the memo takes it.
     let func =
