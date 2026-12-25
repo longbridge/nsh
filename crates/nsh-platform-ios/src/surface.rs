@@ -15,6 +15,7 @@ use nsh_engine::{
     App, AppError, AppErrorKind, ColorScheme, Edges, Engine, EngineConfig, Environment, Idiom,
     Lifecycle, MainThreadTask, MountSink, Policy,
 };
+use nsh_platform_apple::core_text::DeviceScale;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Allocated, Retained, Weak},
@@ -204,6 +205,10 @@ pub(crate) struct RootViewIvars {
     lifecycle: Cell<Lifecycle>,
     /// Last environment sent to the engine.
     environment: Cell<Option<Environment>>,
+    /// Its pixel ratio, for the text engine, which puts baselines on its
+    /// device pixels. Set before the core hears of a new one: the core then
+    /// prepares every text again.
+    text_scale: DeviceScale,
     /// The embedding app's locale and text size over the system's
     /// ([`Surface::set_host_environment`]).
     host: Cell<nsh_engine::HostEnvironment>,
@@ -476,6 +481,7 @@ impl RootView {
             keyboard_guide_tracked: Cell::new(false),
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
+            text_scale: DeviceScale::default(),
             host: Cell::default(),
             host_tokens: RefCell::new(None),
             fonts: RefCell::new(Vec::new()),
@@ -724,6 +730,7 @@ impl RootView {
         let env = published_environment(self.environment(), previous);
         if previous != Some(env) {
             self.ivars().environment.set(Some(env));
+            self.ivars().text_scale.set(f64::from(env.pixel_ratio));
             running.engine.control().set_environment(env);
         }
     }
@@ -1285,7 +1292,10 @@ impl RootView {
         let links = std::mem::take(&mut *self.ivars().url_schemes.borrow_mut());
         let fonts = self.ivars().fonts.borrow().clone();
         let errors = sink.clone();
-        let engine = match Engine::start_with(config, CoreTextEngine::default, sink, |control| {
+        let scale = self.ivars().text_scale.clone();
+        scale.set(f64::from(config.environment.pixel_ratio));
+        let text_engine = || CoreTextEngine::on_screen(scale);
+        let engine = match Engine::start_with(config, text_engine, sink, |control| {
             if tokens.is_some() {
                 control.set_tokens(tokens);
             }
