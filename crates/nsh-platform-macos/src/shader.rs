@@ -1785,6 +1785,27 @@ pub(crate) fn shown(view: &NshView) {
     }
 }
 
+/// A window of the surface may have come on screen, by the app or by AppKit
+/// alone (restored from the Dock, the app unhidden), or its root into one
+/// that is: the screen shaders whose picture waited for that ([`frame`])
+/// take it.
+pub(crate) fn window_shown(surface: &Surface) {
+    let views = surface.shaders.pictured.borrow().clone();
+    let mut queued = false;
+    for view in &views {
+        let due = view.try_state_mut().is_some_and(|state| {
+            state
+                .shader
+                .as_ref()
+                .is_some_and(|s| s.stale && !s.ticking && is_screen(s.role))
+        });
+        queued |= due && on_screen(surface, view) && tick_due(view);
+    }
+    if queued {
+        wake(surface);
+    }
+}
+
 /// Starts rendering the views whose animated slots were written
 /// ([`set_args`]), once the animator is no longer borrowed.
 pub(crate) fn wake(surface: &Surface) {
@@ -2020,7 +2041,15 @@ fn frame(surface: &Rc<Surface>) {
             .is_some_and(|s| is_screen(s.role));
         let hidden = !deleted && !screen && !view.shown();
         if !deleted && screen && awaits_container(surface, &view) {
-            kept.push(view);
+            // AppKit puts the container in when it next displays the
+            // window. One off screen may not display, and takes no frames
+            // meanwhile: the picture stays due until it shows
+            // ([`window_shown`]).
+            if on_screen(surface, &view) {
+                kept.push(view);
+            } else if let Some(shader) = view.state_mut().shader.as_mut() {
+                shader.ticking = false;
+            }
             continue;
         }
         if !deleted && !hidden {
@@ -2047,20 +2076,25 @@ fn frame(surface: &Rc<Surface>) {
 }
 
 /// Whether screen shader `view` is due a picture of a root whose new
-/// container AppKit has not put in its layer yet, as it does when it next
-/// displays the window: the picture would be empty, and stay so. A window
-/// that is not on screen may not display, and is not waited for.
+/// container AppKit has not put in its layer yet: the picture would be
+/// empty, and stay so.
 fn awaits_container(surface: &Surface, view: &NshView) -> bool {
     let role = match view.state().shader.as_ref() {
         Some(s) if s.stale => s.role,
         _ => return false,
     };
-    let host = host(surface, view, role);
-    host.ns().window().is_some_and(|w| w.isVisible())
-        && host
-            .container_view()
-            .and_then(|c| c.layer())
-            .is_some_and(|l| l.superlayer().is_none())
+    host(surface, view, role)
+        .container_view()
+        .and_then(|c| c.layer())
+        .is_some_and(|l| l.superlayer().is_none())
+}
+
+/// Whether the window screen shader `view` draws over is on screen.
+fn on_screen(surface: &Surface, view: &NshView) -> bool {
+    host(surface, view, ShaderRole::Screen)
+        .ns()
+        .window()
+        .is_some_and(|w| w.isVisible())
 }
 
 /// Renders and collects `view`'s frame, showing one that came back;
@@ -3087,6 +3121,42 @@ mod tests {
         let state = view.state();
         let shader = state.shader.as_ref().expect("a shader");
         (shader.canvas.is_some(), shader.backdrop_canvas.is_some())
+    }
+
+    #[test]
+    fn a_screen_effect_off_screen_keeps_its_picture_due_and_takes_no_frames() {
+        let (surface, view) = pictured_view();
+        let renderer = Renderer::new(PixelFormat::Rgba);
+        if renderer.is_none() {
+            return;
+        }
+        assert!(surface.shaders.renderer.set(renderer).is_ok());
+        surface
+            .mounter
+            .borrow_mut()
+            .views
+            .insert(view.id(), view.clone());
+        **view.state_mut().shader.as_mut().expect("a shader") = ShaderState {
+            surface: Rc::downgrade(&surface),
+            stale: true,
+            ..state(ShaderRole::Screen)
+        };
+        // In no window, AppKit does not put the container in the root's layer.
+        surface.root.ensure_container();
+        assert!(awaits_container(&surface, &view));
+
+        assert!(tick_due(&view));
+        frame(&surface);
+        assert_eq!(needs(&surface), Need::None, "no pass runs for it");
+        let parked = |view: &NshView| {
+            let state = view.state();
+            let shader = state.shader.as_ref().expect("a shader");
+            shader.stale && !shader.ticking
+        };
+        assert!(parked(&view));
+        // Still off screen: nothing to take.
+        window_shown(&surface);
+        assert!(parked(&view));
     }
 
     #[test]

@@ -2343,6 +2343,7 @@ define_class!(
                 // batches, and an idle surface has no frame to revisit at.
                 if self.window().is_some() {
                     surface.revisit();
+                    crate::shader::window_shown(&surface);
                 }
             }
         }
