@@ -373,6 +373,9 @@ pub(crate) struct Surface {
     /// A wake-up came while the queue was drained or a batch applied
     /// ([`Surface::drain`]): the queue is drained again once it is done.
     drain_deferred: Cell<bool>,
+    /// What the app asked of its windows that runs once the drain is over
+    /// ([`crate::app_window::run_requests`]).
+    pub(crate) window_requests: crate::app_window::Requests,
     /// A [`Surface::stop`] arrived while `mounter` or `nav` was borrowed and
     /// was deferred to [`Self::ui_thread`].
     stop_deferred: Cell<bool>,
@@ -627,6 +630,7 @@ impl Surface {
             pending: RefCell::new(Arc::new(AtomicBool::new(false))),
             draining: Cell::new(false),
             drain_deferred: Cell::new(false),
+            window_requests: Default::default(),
             stop_deferred: Cell::new(false),
             hwnd: Arc::new(std::sync::atomic::AtomicIsize::new(0)),
             scale: Cell::new(1.0),
@@ -1213,6 +1217,7 @@ impl Surface {
         self.resize_late.set(false);
         self.frame_clients.borrow_mut().clear();
         crate::app_window::close_all(self);
+        self.window_requests.clear();
         self.invalidate();
     }
 
@@ -1460,6 +1465,10 @@ impl Surface {
             return;
         };
         self.as_the_drain(|| self.apply_until_resized(&rx, id, size));
+        // Put off meanwhile: not run inside the resize that waits here.
+        if self.window_requests.any() {
+            self.wake();
+        }
     }
 
     /// Applies what the engine sends until it laid root `id` out at `size`,
@@ -2195,6 +2204,13 @@ impl Surface {
             return;
         }
         self.as_the_drain(|| self.drain_queued());
+        crate::app_window::run_requests(self);
+    }
+
+    /// Whether what the engine sent is being applied
+    /// ([`Surface::as_the_drain`]).
+    pub(crate) fn is_draining(&self) -> bool {
+        self.draining.get()
     }
 
     /// Runs `f`, which applies what the engine sent, as the queue's one
