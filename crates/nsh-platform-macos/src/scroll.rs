@@ -3693,15 +3693,32 @@ fn ancestors(view: &NshView) -> impl Iterator<Item = NshView> {
 
 // Pointer drags.
 
-/// The mouse went down in `view`: a snap after a fling stops where it is,
-/// as a finger catches one on iOS. Whether it caught one.
-pub(crate) fn catch(surface: &Rc<Surface>, view: &NshView) -> bool {
-    let moving = matches!(phase(view), Phase::Animate { momentum: true, .. });
-    if moving {
+/// Stops an active scroll animation, smooth mouse-wheel glide, or coast in
+/// `view` at its current visual offset so a mouse press inside it lands on a
+/// stationary control instead of sliding away before release.
+pub(crate) fn stop_for_press(surface: &Rc<Surface>, view: &NshView) {
+    let active = match phase(view) {
+        Phase::Animate { end: true, .. } => true,
+        Phase::Wheel {
+            gesture: false,
+            glide,
+            ..
+        } => now(surface) < glide.end(),
+        Phase::Coast { momentum: true, .. } => {
+            momentum_end(surface, view);
+            return;
+        }
+        _ => false,
+    };
+    if active {
         interrupt(surface, view);
         emit(surface, view, EventKind::ScrollEnd);
     }
-    moving
+}
+
+/// Whether `view`'s system scroller style is macOS's transient overlay style.
+pub(crate) fn is_overlay_scroller(view: &NshView) -> bool {
+    overlay_scrollers(view)
 }
 
 /// Whether a release of `view` at its offset starts a refresh (pulled far
@@ -3728,8 +3745,10 @@ fn pulled_to_refresh(surface: &Surface, view: &NshView) -> bool {
 
 /// Whether a mouse press at `(x, y)` (view coordinates) grabs `view`'s
 /// indicator: on the desktop it is a scroll bar, faded out or not with
-/// legacy scrollers, only while it shows with overlay ones.
-pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
+/// legacy scrollers, only while it shows with overlay ones. When
+/// `over_press` is true, extra invisible slop outside the drawn indicator
+/// yields to the pressable control underneath.
+pub(crate) fn grabs_thumb_for_press(view: &NshView, x: f32, y: f32, over_press: bool) -> bool {
     let state = view.state();
     let Some(s) = &state.scroll else {
         return false;
@@ -3775,8 +3794,68 @@ pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
             visible.size.width.0,
         )
     };
-    (edge - grab_band(size)..=edge).contains(&across)
-        && (start - THUMB_SLOP..=start + len + THUMB_SLOP).contains(&along)
+    let (band, slop) = if over_press {
+        (INDICATOR_THICK + INDICATOR_EDGE, 0.0)
+    } else {
+        (grab_band(size), THUMB_SLOP)
+    };
+    (edge - band..=edge).contains(&across) && (start - slop..=start + len + slop).contains(&along)
+}
+
+#[cfg(test)]
+pub(crate) fn test_start_animate(
+    surface: &Surface,
+    view: &NshView,
+    to_y: f32,
+    duration: f64,
+    momentum: bool,
+) {
+    let from = current(view);
+    set_phase(
+        view,
+        Phase::Animate {
+            from,
+            to: Offset::new(from.x, to_y),
+            start: now(surface),
+            duration,
+            momentum,
+            end: true,
+        },
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn test_start_wheel_glide(surface: &Surface, view: &NshView, to_y: f32) {
+    let from = current(view);
+    let to = Offset::new(from.x, to_y);
+    let at = now(surface);
+    let glide = Glide::new(from.into(), to.into(), at);
+    set_phase(
+        view,
+        Phase::Wheel {
+            last: at,
+            total: to_y - from.y,
+            gesture: false,
+            raw: to,
+            glide,
+        },
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn test_is_idle(view: &NshView) -> bool {
+    matches!(phase(view), Phase::Idle)
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_indicator_alpha(view: &NshView, alpha: f32) {
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.indicator = true;
+        s.live.alpha = alpha;
+        if s.live.indicator.is_none() {
+            s.live.indicator = Some(CALayer::new());
+        }
+    }
 }
 
 /// How close to its edge (points) a press grabs the indicator of a view
@@ -3792,7 +3871,21 @@ fn grab_band(size: f32) -> f32 {
 /// rather than as legacy bars that stay where they are. Asked at each use:
 /// AppKit follows the setting and the pointing devices that come and go.
 fn overlay_scrollers(view: &NshView) -> bool {
+    #[cfg(test)]
+    if let Some(overlay) = TEST_OVERLAY_SCROLLER.get() {
+        return overlay;
+    }
     NSScroller::preferredScrollerStyle(view.mtm()) == NSScrollerStyle::Overlay
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OVERLAY_SCROLLER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_overlay_scroller(overlay: Option<bool>) {
+    TEST_OVERLAY_SCROLLER.set(overlay);
 }
 
 /// Reveal the indicator on hover, as legacy scrollers are always there;
