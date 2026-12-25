@@ -688,7 +688,11 @@ async function go(path: string, back: boolean) {
         leaving = undefined;
       }
       // Its bar is in the other language: from a Chinese wall to an effect, loaded there, and back.
-      if (page.lang !== document.documentElement.lang) return location.reload();
+      if (page.lang !== document.documentElement.lang) {
+        // The place to leave is the one of the page that is still shown, not of the wall whose address this is by now.
+        key = undefined;
+        return location.reload();
+      }
       next = { path, root: page.view.cloneNode(true) as HTMLElement };
       know(next.root);
       initTiles(next.root);

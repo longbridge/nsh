@@ -4,9 +4,14 @@
 
 Requires Python Playwright and its browser. `--channel chrome` runs the
 installed Chrome, which plays the loops: Playwright's Chromium has no H.264.
+
+The catalog is a repository of its own: any sound one passes, whichever effects
+it has and however few. What needs a second effect, or a loop, is left out
+where there is none.
 """
 import argparse
 import functools
+import html
 import http.server
 import pathlib
 import re
@@ -55,12 +60,31 @@ LOOP = """(id) => {
 class Site(http.server.SimpleHTTPRequestHandler):
     # What was asked for of the player, by a worker or a frame as well, and how long it takes to come.
     player, late = [], 0
+    # Pages that are not there.
+    missing = set()
+    # Pages come at once, as from `astro preview`; GitHub Pages leads to their address with a slash first.
+    direct = False
 
     def do_GET(self):
+        if Site.direct and not self.path.endswith("/") and pathlib.Path(self.translate_path(self.path)).is_dir():
+            self.path += "/"
+        if self.path.rstrip("/") in Site.missing:
+            return self.send_error(404)
         if ".wasm" in self.path:
             Site.player.append(self.path)
             time.sleep(Site.late)
         super().do_GET()
+
+    def send_error(self, code, *rest):
+        # As GitHub Pages does.
+        if code != 404:
+            return super().send_error(code, *rest)
+        page = (pathlib.Path(self.directory) / "404.html").read_bytes()
+        self.send_response(404)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
 
     def log_message(self, *_):
         pass
@@ -76,7 +100,10 @@ class Site(http.server.SimpleHTTPRequestHandler):
 class Checks:
     def __init__(self, browser, dist, url):
         self.browser, self.dist, self.url, self.failed = browser, dist, url, 0
-        self.ids = re.findall(r'data-effect="([a-z0-9-]+)"', self.html("/effects"))
+        tiles = re.findall(r'data-effect="([a-z0-9-]+)"(.*?)</a>', self.html("/effects"), re.S)
+        self.ids = [id for id, _ in tiles]
+        # A tile without a loop keeps its still.
+        self.loops = [id for id, tile in tiles if "<video" in tile]
 
     def html(self, path):
         return (self.dist / path.strip("/") / "index.html").read_text()
@@ -111,7 +138,7 @@ class Checks:
         """Address, title, view and what is seen of it are all those of `path`."""
         self.page.wait_for_timeout(1200)
         page = self.html(path)
-        text = lambda tag: re.sub(r"&#39;", "'", re.search(rf"<{tag}[^>]*>([^<]*)</{tag}>", page)[1]).replace("&amp;", "&")
+        text = lambda tag: html.unescape(re.search(rf"<{tag}[^>]*>([^<]*)</{tag}>", page)[1])
         wall = path.endswith("/effects")
         want = {"path": path, "title": text("title"), "name": text("h1"), "wall": str(wall).lower(), "faded": 0, "moved": 0}
         for _ in range(20):
@@ -125,8 +152,8 @@ class Checks:
 
     def on_its_way(self):
         """A press, Back or Forward while a page is on its way: the last one counts."""
-        one, two = self.ids[0], self.ids[1]
-        here, other = f"/effects/{one}", f"/effects/{two}"
+        one = self.ids[0]
+        here = f"/effects/{one}"
         to_wall, following = ".effect__bar a:not([rel])", ".effect__bar a[rel=next]"
 
         def waiting():
@@ -164,6 +191,18 @@ class Checks:
         self.stands("  one Back leaves it", here)
         self.close()
 
+        waiting()
+        self.travel(-1)
+        self.page.wait_for_timeout(100)
+        self.release("/effects", comes=False)
+        self.stands("the wall fails after the reader has gone back", here)
+        self.close()
+
+        if len(self.ids) < 2:
+            return print("skip the ways between two effects: there is one")
+        two = self.ids[1]
+        other = f"/effects/{two}"
+
         page = waiting()
         self.press(following)
         self.release("/effects")
@@ -172,13 +211,6 @@ class Checks:
         self.travel(-1)
         self.stands("  Back to the wall", "/effects")
         self.say("  at its top, not where the effect was scrolled to", page.evaluate("scrollY"))
-        self.close()
-
-        waiting()
-        self.travel(-1)
-        self.page.wait_for_timeout(100)
-        self.release("/effects", comes=False)
-        self.stands("the wall fails after the reader has gone back", here)
         self.close()
 
         page = self.open("/effects")
@@ -227,8 +259,39 @@ class Checks:
         self.say("  its bar is Chinese too", page.evaluate("document.documentElement.lang") != "zh-CN" and "it is not")
         self.close()
 
+        Site.direct = True
+        page = self.open("/zh-CN/effects")
+        page.evaluate("scrollTo(0, 1239)")
+        page.wait_for_timeout(200)
+        left = page.evaluate("scrollY")
+        self.press(".effect-tile")
+        page.wait_for_timeout(1200)
+        page.reload(wait_until="load")
+        page.evaluate("scrollTo(0, 150)")
+        page.wait_for_timeout(200)
+        self.travel(-1)
+        self.stands("the Chinese wall that was scrolled", "/zh-CN/effects")
+        at = page.evaluate("scrollY")
+        self.say("  at the place it was left", abs(at - left) > 1 and {"at": at, "left at": left})
+        Site.direct = False
+        self.close()
+
+    def missing(self):
+        """An effect's page that is not there: the site's own page says so, and Back leads to the wall."""
+        Site.missing.add(f"/effects/{self.ids[0]}")
+        page = self.open("/effects")
+        self.press(".effect-tile")
+        page.wait_for_timeout(1500)
+        self.say("an effect that is not there", page.locator(".effects, .effect").count() and "its page shows")
+        self.travel(-1)
+        self.stands("  Back to the wall", "/effects")
+        Site.missing.clear()
+        self.close()
+
     def bar(self):
         """What moves does not lie in the way of the bar, seen or not."""
+        if len(self.ids) < 2:
+            return print("skip Next while an effect opens: there is one effect")
         page = self.open("/effects", viewport={"width": 390, "height": 844})
         self.press(".effect-tile")
         page.wait_for_timeout(1200)
@@ -250,13 +313,14 @@ class Checks:
 
     def loads(self):
         """While the player is on its way the loop plays on in the stage, and a line says so after a second."""
+        needs = "#main > .effect .effect__needs:not([hidden])"
         phone = {"viewport": {"width": 390, "height": 844}, "has_touch": True, "is_mobile": True}
         for late in (True, False):
             page = self.open("/effects", **phone)
             Site.late = 4 if late else 0
             tall = page.evaluate("""() => [...document.querySelectorAll('#main > .effects .effect-tile')].find((tile) => {
               const { width, height } = tile.querySelector('.effect-tile__picture').getBoundingClientRect();
-              return height > width * 1.12;
+              return height > width * 1.12 && tile.querySelector('video');
             })?.dataset.effect""")
             plays = page.evaluate("document.createElement('video').canPlayType('video/mp4; codecs=\"avc1.640028\"')") and tall
             id = tall or self.ids[0]
@@ -276,7 +340,12 @@ class Checks:
               look();
             }""")
             tile.evaluate("(tile) => tile.click()")
-            page.wait_for_selector("#main > .effect .effect__still[data-drawn]", state="attached", timeout=60000)
+            page.wait_for_selector(f"#main > .effect .effect__still[data-drawn], {needs}", state="attached", timeout=60000)
+            if page.locator(needs).count():
+                print(f"skip the wait for {id}: this browser cannot run it")
+                Site.late = 0
+                self.close()
+                continue
             page.wait_for_timeout(500)
             seen = page.evaluate("({ lines: seen.lines, span: Math.max(...seen.loop) - Math.min(...seen.loop), over: document.querySelectorAll('#main > .effect .effect__clip video').length })")
             if late:
@@ -317,9 +386,16 @@ class Checks:
             print("skip the loops: this browser does not play them")
             return self.close()
 
-        def loop(name, id):
+        # WebKit's build for Linux says that a loop put back into the page plays, and its clock stands at 0: the tile then
+        # shows the first frame, which is its still. On macOS the clock goes on.
+        stands_still = sys.platform == "linux" and self.browser.browser_type.name == "webkit"
+
+        def loop(name, id, back=False):
             page.locator(f'#main > .effects .effect-tile[data-effect="{id}"]').evaluate("(tile) => tile.scrollIntoView({ block: 'center' })")
             try:
+                if back and stands_still:
+                    page.wait_for_function(f"(id) => ({LOOP})(id) !== false", arg=id, timeout=8000)
+                    return self.say(name, "")
                 page.wait_for_function(LOOP, arg=id, timeout=8000)
                 first = page.evaluate(LOOP, id)
                 page.wait_for_function(f"([id, first]) => {{ const at = ({LOOP})(id); return at !== false && at !== first; }}", arg=[id, first], timeout=3000)
@@ -327,18 +403,21 @@ class Checks:
             except Exception:
                 self.say(name, page.evaluate("(id) => { const video = document.querySelector(`#main > .effects .effect-tile[data-effect=\"${id}\"] video`); return { y: scrollY, rehearsing: document.querySelectorAll('.effects-rehearsal').length, paused: video?.paused, at: video?.currentTime, ...video?.dataset }; }", id))
 
-        for id in self.ids:
+        if not self.loops:
+            print("skip the loops: no tile has one")
+            return self.close()
+        for id in self.loops:
             loop(f"{id}: its loop plays", id)
             self.press(f'#main > .effects .effect-tile[data-effect="{id}"]')
             page.wait_for_timeout(1200)
             self.travel(-1)
             page.wait_for_timeout(1000)
-            loop("  and after the way back", id)
+            loop("  and after the way back", id, back=True)
         self.travel(1)
         page.wait_for_timeout(1200)
         self.travel(-1)
         page.wait_for_timeout(1000)
-        loop("  after Forward and Back", id)
+        loop("  after Forward and Back", id, back=True)
         self.travel(1)
         page.wait_for_timeout(1200)
         page.reload(wait_until="load")
@@ -362,10 +441,11 @@ def main():
     with sync_playwright() as playwright:
         browser = getattr(playwright, options.browser).launch(channel=options.channel, executable_path=options.executable)
         checks = Checks(browser, options.dist, f"http://127.0.0.1:{server.server_port}")
-        if len(checks.ids) < 2:
-            return print("The wall has fewer than two effects.")
+        if not checks.ids:
+            return print("The wall has no effects.")
         checks.on_its_way()
         checks.languages()
+        checks.missing()
         checks.bar()
         if options.browser != "firefox":
             checks.loads()
