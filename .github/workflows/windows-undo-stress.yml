@@ -57,10 +57,12 @@ jobs:
             echo "## $name: $(cat out/$name-*.count | awk '{n+=$1; f+=$2} END {print n " runs, " f " failed"}')"
             grep -h 'panicked at' out/$name-FAIL-*.log 2>/dev/null | sed 's/([0-9]*)//' | sort | uniq -c || true
           }
-          round plain-1 1 240
-          round plain-4 4 420
-          round plain-16 16 420
-          UNDO_TRACE=1 round trace-16 16 420
-          UNDO_STOP_GROUP=1 round stop-16 16 420
-          echo "=== a passing trace"; UNDO_TRACE=1 ./stress.exe --exact $t --nocapture | grep TRACE | tail -40
-          for f in $(ls out/trace-16-FAIL-*.log 2>/dev/null | head -6); do echo "=== $f"; grep -E 'TRACE|panicked|left|right' "$f" | tail -30; done
+          export UNDO_TRACE=1
+          for o in base stop nozero noredo swap pausevalue pauseinsert empty base2; do
+            UNDO_OPT=$o round $o 4 150
+            echo "   insert dropped / replay dropped / after multiline=false:"
+            grep -l 'NOT MATCHED' out/$o-FAIL-*.log 2>/dev/null | wc -l || true
+            grep -L 'NOT MATCHED' out/$o-FAIL-*.log 2>/dev/null | wc -l || true
+            grep -l 'failed: multiline=false' out/$o-FAIL-*.log 2>/dev/null | wc -l || true
+          done
+          for f in $(ls out/base-FAIL-*.log out/swap-FAIL-*.log 2>/dev/null | head -8); do echo "=== $f"; grep -E 'TRACE|panicked|left|right' "$f" | tail -16; done

@@ -11325,7 +11325,11 @@ mod tests {
             ..Default::default()
         };
 
-        for multiline in [false, true] {
+        let opt = |name: &str| {
+            std::env::var("UNDO_OPT").is_ok_and(|v| v.split(',').any(|o| o == name))
+        };
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(40));
+        for multiline in if opt("swap") { [true, false] } else { [false, true] } {
             let surface = Surface::new(Default::default());
             surface.record_events();
             let view = NshView::new(14, nsh_core::ViewKind::Input);
@@ -11402,6 +11406,7 @@ mod tests {
             assert!(key(&surface, &key_event(0x5A, ctrl)));
             assert_eq!(input.text(), "abc", "multiline={multiline}");
 
+            if !opt("nozero") {
             // Zero-room no-op clipped commit falls back to delete_range so RichEdit
             // never retains discarded redo entries or resurrects clipped text.
             value(&view, "abc", input.count.get());
@@ -11428,7 +11433,7 @@ mod tests {
                 "abz",
                 "Ctrl+Y after zero-room clipped commit must not resurrect clipped text (multiline={multiline})"
             );
-            input.send(EM_REDO, 0, 0);
+            if !opt("noredo") { input.send(EM_REDO, 0, 0); }
             process(&surface, &view, &input);
             assert_eq!(
                 input.text(),
@@ -11442,15 +11447,20 @@ mod tests {
                 "Ctrl+Z after zero-room fallback stays at abz (multiline={multiline})"
             );
 
+            }
+
             // Direct external insert after typing preserves earlier undo ("x你好" -> "x" -> "abc").
+            if opt("pausevalue") { pause(); }
             value(&view, "abc", input.count.get());
+            if opt("empty") { input.send(0x00CD, 0, 0); }
             input.with_editor(Editor::take_notes);
             assert!(key(&surface, &key_event(0x41, ctrl)));
             char_input(&surface, "x");
             assert_eq!(input.text(), "x", "multiline={multiline}");
             println!("TRACE last section multiline={multiline}");
             input.with_editor(|e| e.trace("typed x"));
-            if std::env::var_os("UNDO_STOP_GROUP").is_some() {
+            if opt("pauseinsert") { pause(); }
+            if opt("stop") {
                 input.send(EM_STOPGROUPTYPING, 0, 0);
             }
             raw_insert("你好世界");
