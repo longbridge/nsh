@@ -1887,6 +1887,114 @@ fn a_focus_ring_in_a_scroll_view_fits_its_content_not_its_viewport() {
     assert_eq!(style.outline.offset, px(-2.0));
 }
 
+/// A row of cards that scrolls sideways in a page that scrolls down: a card past the page's width is out of sight in
+/// the row, not cut by the page (#8024).
+#[test]
+fn a_focus_ring_far_along_a_row_fits_the_page_the_row_is_in() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = core();
+    let page = |padding| {
+        [
+            ("width", StyleValue::Number(200.0)),
+            ("height", StyleValue::Number(100.0)),
+            ("padding", StyleValue::Number(padding)),
+        ]
+    };
+    add(&mut c, 2, Tag::Scroll, ROOT_ID, &page(0.0));
+    add(
+        &mut c,
+        3,
+        Tag::Scroll,
+        2,
+        &[
+            ("width", StyleValue::Number(200.0)),
+            ("height", StyleValue::Number(60.0)),
+            ("padding", StyleValue::Number(4.0)),
+        ],
+    );
+    c.apply(Op::SetProp {
+        id: 3,
+        prop: Prop::Horizontal(true),
+    })
+    .unwrap();
+    for id in 4..8 {
+        apply(
+            &mut c,
+            vec![
+                Op::Create { id, tag: Tag::View },
+                class_op(id, "w-20 h-10 shrink-0 focus:outline-2"),
+                Op::Insert {
+                    parent: 3,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+    }
+    c.commit().unwrap();
+    for id in [4, 7] {
+        c.set_states(id, FOCUSED);
+        let style = view_style_of(&c.commit().unwrap(), id).unwrap();
+        assert_eq!(style.outline.offset, px(0.0), "card {id}");
+        c.set_states(id, 0);
+        c.commit();
+    }
+    // Without room at the row's own edges the ring is cut there, wherever the row is scrolled.
+    apply(
+        &mut c,
+        vec![style_op(
+            3,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("height", StyleValue::Number(60.0)),
+                ("padding", StyleValue::Number(0.0)),
+            ],
+        )],
+    );
+    c.commit();
+    c.set_states(7, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 7).unwrap();
+    assert_eq!(style.outline.offset, px(-2.0));
+}
+
+/// Around a scroll view that itself sticks out of a clip, the ring of a view at that side is still cut.
+#[test]
+fn a_focus_ring_is_cut_with_the_scroll_view_it_is_in() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = focus_ring_in_clip("w-full h-10", 0.0);
+    apply(&mut c, vec![class_op(3, "w-full h-40 overflow-visible")]);
+    add(
+        &mut c,
+        4,
+        Tag::Scroll,
+        3,
+        &[
+            ("width", StyleValue::Number(200.0)),
+            ("height", StyleValue::Number(60.0)),
+            ("marginTop", StyleValue::Number(70.0)),
+            ("padding", StyleValue::Number(4.0)),
+        ],
+    );
+    for id in [5, 6] {
+        apply(
+            &mut c,
+            vec![
+                Op::Create { id, tag: Tag::View },
+                class_op(id, "w-full h-10 shrink-0 focus:outline-2"),
+                Op::Insert {
+                    parent: 4,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+    }
+    c.commit();
+    c.set_states(6, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 6).unwrap();
+    assert_eq!(style.outline.offset, px(-2.0));
+}
+
 #[test]
 fn another_key_does_not_pair() {
     let mut c = core();

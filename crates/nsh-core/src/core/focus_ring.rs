@@ -13,10 +13,11 @@
 //! clipping ancestor up to its layout root. A scroll view clips to its
 //! content, not its viewport: a view scrolled partly out of sight shows its
 //! ring again once scrolled back, while a ring past the content's edge
-//! never shows. When the ring does not fit, the mounted style draws it
-//! inside the view's border box instead (the outline's offset becomes
-//! minus its width, ring shadows become inset), so every platform shows it
-//! whole.
+//! never shows. The ancestors around that scroll view are compared with
+//! where the view is once scrolled into its viewport. When the ring does
+//! not fit, the mounted style draws it inside the view's border box instead
+//! (the outline's offset becomes minus its width, ring shadows become
+//! inset), so every platform shows it whole.
 
 use super::{Core, Key, Kind, NO_KEY};
 use crate::{effects::Outline, style::ViewStyle, tailwind::state, text::TextEngine};
@@ -71,6 +72,15 @@ pub(super) fn draw_inside(style: &mut ViewStyle) {
             s.inset = true;
         }
     }
+}
+
+/// Where `start..end` of a scroll view's content is in its viewport of
+/// `size`, scrolled by the least that shows it. Longer than the viewport, it
+/// takes all of it.
+fn scrolled_into(start: f32, end: f32, size: f32) -> (f32, f32) {
+    let length = (end - start).min(size);
+    let start = start.min(size - length).max(0.0);
+    (start, start + length)
 }
 
 impl<M: TextEngine> Core<M> {
@@ -130,6 +140,13 @@ impl<M: TextEngine> Core<M> {
             // is around it does not place it.
             if a.is_layout_root() || a.is_overlay() || a.inline {
                 return false;
+            }
+            // Around a scroll view, a view in it is where scrolling shows
+            // it: its place in the content, past the viewport's size, is no
+            // place in the views around (#8024).
+            if matches!(a.kind, Kind::Scroll | Kind::List) {
+                (x0, x1) = scrolled_into(x0, x1, w);
+                (y0, y1) = scrolled_into(y0, y1, h);
             }
             let (dx, dy) = (af.origin.x.0, af.origin.y.0);
             (x0, y0, x1, y1) = (x0 + dx, y0 + dy, x1 + dx, y1 + dy);
