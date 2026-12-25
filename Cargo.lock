@@ -9119,6 +9119,9 @@ dependencies = [
 [[package]]
 name = "tsl-diagnostics"
 version = "0.1.0"
+dependencies = [
+ "rustc-hash 2.1.3",
+]
 
 [[package]]
 name = "tsl-driver"
@@ -9164,6 +9167,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "tsl-diagnostics",
  "tsl-gc",
  "tsl-mir",
  "tsl-runtime",

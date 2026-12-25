@@ -734,6 +734,75 @@ opt-level = 3
 [profile.dev.package.fdeflate]
 opt-level = 3
 
+# ts-lite compiles an app when it starts (`nsh-tsl`): unoptimized, the compiler
+# takes minutes for a large app. As QuickJS above.
+[profile.dev.package.ts-lite]
+opt-level = 3
+[profile.dev.package.nsh-jsx]
+opt-level = 3
+[profile.dev.package.tsl-abi]
+opt-level = 3
+[profile.dev.package.tsl-bytecode]
+opt-level = 3
+[profile.dev.package.tsl-diagnostics]
+opt-level = 3
+[profile.dev.package.tsl-driver]
+opt-level = 3
+[profile.dev.package.tsl-gc]
+opt-level = 3
+[profile.dev.package.tsl-hir]
+opt-level = 3
+[profile.dev.package.tsl-interp]
+opt-level = 3
+[profile.dev.package.tsl-jit]
+opt-level = 3
+[profile.dev.package.tsl-mir]
+opt-level = 3
+[profile.dev.package.tsl-native]
+opt-level = 3
+[profile.dev.package.tsl-regex]
+opt-level = 3
+[profile.dev.package.tsl-runtime]
+opt-level = 3
+[profile.dev.package.tsl-syntax]
+opt-level = 3
+[profile.dev.package.tsl-types]
+opt-level = 3
+[profile.dev.package.tsl-std-path]
+opt-level = 3
+[profile.dev.package.tsl-std-crypto]
+opt-level = 3
+[profile.dev.package.tsl-std-zlib]
+opt-level = 3
+# Its native code generator (functions are compiled as they are first run) and
+# parser.
+[profile.dev.package.cranelift-codegen]
+opt-level = 3
+[profile.dev.package.cranelift-frontend]
+opt-level = 3
+[profile.dev.package.cranelift-entity]
+opt-level = 3
+[profile.dev.package.cranelift-bforest]
+opt-level = 3
+[profile.dev.package.cranelift-bitset]
+opt-level = 3
+[profile.dev.package.cranelift-control]
+opt-level = 3
+[profile.dev.package.cranelift-module]
+opt-level = 3
+[profile.dev.package.cranelift-jit]
+opt-level = 3
+[profile.dev.package.regalloc2]
+opt-level = 3
+[profile.dev.package.oxc_parser]
+opt-level = 3
+[profile.dev.package.oxc_ast]
+opt-level = 3
+[profile.dev.package.oxc_allocator]
+opt-level = 3
+[profile.dev.package.oxc_syntax]
+opt-level = 3
+
 # Code that runs on loads and one-off events, not every frame (highlighting
 # a code block, drawing an SVG, decoding an image, checking a signature, a TLS
 # handshake, parsing HTML, translating a shader): optimized for size
