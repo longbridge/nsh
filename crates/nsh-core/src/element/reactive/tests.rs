@@ -246,6 +246,277 @@ fn a_removed_list_row_never_starts_its_queued_computation() {
     outer.dispose();
 }
 
+// A handler and a user effect both run inside an update round. Pulling a
+// row memo there must not settle the list in the middle of app code.
+#[test]
+fn a_row_removing_itself_can_finish_its_handler() {
+    row_removing_itself_can_finish(false);
+}
+
+#[test]
+fn a_row_removing_itself_can_finish_its_user_effect() {
+    row_removing_itself_can_finish(true);
+}
+
+fn row_removing_itself_can_finish(in_effect: bool) {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (rows, trigger)) = create_root(|| (signal(vec![0, 1, 2, 3, 4]), signal(false)));
+    let cell: Rc<Cell<Option<Owner>>> = Rc::default();
+    let retired = cell.clone();
+    let moves = outer.run(move || {
+        computed(move || {
+            if rows.with(Vec::len) < 5 {
+                retired.get().unwrap().dispose();
+            }
+        })
+    });
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    let (row, action) = outer.run(|| {
+        create_root(move || {
+            moves.node().before_children();
+            let left = computed(move || rows.with(Vec::len));
+            let pressed = signal(0);
+            let action = Rc::new(move || {
+                rows.update(|rows| {
+                    rows.remove(0);
+                });
+                let count = left.get();
+                pressed.set(1);
+                log.borrow_mut().push((count, pressed.get()));
+            });
+            if in_effect {
+                let action = action.clone();
+                effect(move || {
+                    if trigger.get() {
+                        action();
+                    }
+                });
+            }
+            action
+        })
+    });
+    cell.set(Some(row));
+    if in_effect {
+        trigger.set(true);
+    } else {
+        crate::reactive::handler_batch(Rust, || row.scope(|| action()));
+    }
+    assert_eq!(
+        *seen.borrow(),
+        [(4, 1)],
+        "app code completed with fresh data"
+    );
+    assert!(
+        !row.is_live(),
+        "the row was disposed after app code finished"
+    );
+    assert!(runtime.take_failures().is_empty());
+    outer.dispose();
+}
+
+#[test]
+fn a_failed_list_prerequisite_is_not_retried_for_every_row_binding() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, data) = create_root(|| signal(0));
+    let attempts = Rc::new(Cell::new(0));
+    let tries = attempts.clone();
+    let moves = outer.run(move || {
+        computed(move || {
+            let value = data.get();
+            tries.set(tries.get() + 1);
+            assert_ne!(value, 1, "list keys failed");
+        })
+    });
+    let reads = Rc::new(Cell::new(0));
+    let (row, ()) = outer.run(|| {
+        create_root(|| {
+            moves.node().before_children();
+            for _ in 0..10 {
+                let reads = reads.clone();
+                computed(move || {
+                    data.get();
+                    reads.set(reads.get() + 1);
+                });
+            }
+        })
+    });
+    assert_eq!(attempts.get(), 1);
+    data.set(1);
+    assert_eq!(attempts.get(), 2, "one failed attempt for this update");
+    assert_eq!(runtime.take_failures().len(), 1);
+    assert_eq!(reads.get(), 20, "all ten bindings ran");
+    data.set(2);
+    assert_eq!(attempts.get(), 3, "a new dependency value retries the list");
+    assert_eq!(reads.get(), 30);
+    assert!(runtime.take_failures().is_empty());
+    row.dispose();
+    outer.dispose();
+}
+
+#[test]
+fn a_pending_row_settles_its_list_before_looking_upstream() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (data, rows, marker)) = create_root(|| (signal(0), signal(0), signal(false)));
+    let cell: Rc<Cell<Option<Owner>>> = Rc::default();
+    let retired = cell.clone();
+    let (moves, derived) = outer.run(move || {
+        (
+            computed(move || {
+                if rows.get() == 1 {
+                    retired.get().unwrap().dispose();
+                }
+            }),
+            computed(move || data.get() % 2),
+        )
+    });
+    let (row, ()) = outer.run(|| {
+        create_root(|| {
+            moves.node().before_children();
+            computed(move || derived.get());
+        })
+    });
+    cell.set(Some(row));
+    outer.run(move || {
+        computed(move || {
+            if marker.get() {
+                assert!(!row.is_live(), "the earlier Pending row settled its list");
+            }
+        });
+    });
+    batch(|| {
+        data.set(2);
+        assert_eq!(derived.get(), 0); // Equal output leaves the row Pending.
+        marker.set(true);
+        rows.set(1);
+    });
+    assert!(!row.is_live());
+    assert!(runtime.take_failures().is_empty());
+    outer.dispose();
+}
+
+#[test]
+fn settling_a_list_does_not_run_a_replacement_in_the_retired_rows_slot() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (data, rows, replacement_data)) = create_root(|| (signal(0), signal(0), signal(0)));
+    let cell: Rc<Cell<Option<Owner>>> = Rc::default();
+    let replacements = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let (retired, made, seen) = (cell.clone(), replacements.clone(), log.clone());
+    let moves = outer.run(move || {
+        computed(move || {
+            if rows.get() == 1 {
+                retired.get().unwrap().dispose();
+                outer.run(|| {
+                    for _ in 0..4 {
+                        let seen = seen.clone();
+                        made.borrow_mut().push(computed(move || {
+                            if replacement_data.get() == 1 {
+                                seen.borrow_mut().push("replacement");
+                            }
+                        }));
+                    }
+                });
+                replacement_data.set(1);
+            }
+        })
+    });
+    let (row, old) = outer.run(|| {
+        create_root(|| {
+            moves.node().before_children();
+            computed(move || data.get())
+        })
+    });
+    cell.set(Some(row));
+    let seen = log.clone();
+    outer.run(move || {
+        computed(move || {
+            if data.get() == 1 {
+                seen.borrow_mut().push("marker");
+            }
+        });
+    });
+    batch(|| {
+        data.set(1); // Queue the old row before the marker and structure.
+        rows.set(1);
+    });
+    assert!(
+        replacements
+            .borrow()
+            .iter()
+            .any(|memo| memo.node().0.id == old.node().0.id)
+    );
+    assert_eq!(
+        *log.borrow(),
+        [
+            "marker",
+            "replacement",
+            "replacement",
+            "replacement",
+            "replacement"
+        ]
+    );
+    assert!(runtime.take_failures().is_empty());
+    outer.dispose();
+}
+
+#[test]
+fn settling_a_list_does_not_rerun_a_reentered_rows_old_queue_entry() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (data, rows, marker)) = create_root(|| (signal(0), signal(0), signal(false)));
+    let target: Rc<Cell<Option<Memo<i32>>>> = Rc::default();
+    let pulled = target.clone();
+    let moves = outer.run(move || {
+        computed(move || {
+            if rows.get() == 1 {
+                untracked(|| pulled.get().unwrap().get());
+                data.set(2);
+            }
+        })
+    });
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let seen = log.clone();
+    let (row, memo) = outer.run(|| {
+        create_root(move || {
+            moves.node().before_children();
+            computed(move || {
+                let value = data.get();
+                if value != 0 {
+                    seen.borrow_mut().push(value);
+                }
+                value
+            })
+        })
+    });
+    target.set(Some(memo));
+    let seen = log.clone();
+    outer.run(move || {
+        computed(move || {
+            if marker.get() {
+                seen.borrow_mut().push(-1);
+            }
+        });
+    });
+    batch(|| {
+        data.set(1);
+        marker.set(true);
+        rows.set(1);
+    });
+    assert_eq!(
+        *log.borrow(),
+        [1, -1, 2],
+        "only the newly queued run follows the marker"
+    );
+    assert!(runtime.take_failures().is_empty());
+    row.dispose();
+    outer.dispose();
+}
+
 #[test]
 fn nested_list_row_computations_follow_their_updated_positions() {
     let runtime = Runtime::default();

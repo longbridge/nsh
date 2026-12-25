@@ -617,7 +617,7 @@ impl<H: Host> Graph<H> {
         id
     }
 
-    /// What is made under the current owner settles `memo` before running.
+    /// Queued computations made under the current owner settle `memo` first.
     /// The list's memo lives outside its cells; nested lists inherit the
     /// outer cell's prerequisite before installing their own.
     pub(crate) fn prerequisite(&mut self, memo: u32) {
@@ -1478,7 +1478,7 @@ fn run_queued_updates<H: Host>(h: H) {
         if !count_run(h) {
             break;
         }
-        run_top(h, next);
+        run_queued(h, next);
     }
     let graph = g(h);
     let q = graph.updates.take();
@@ -1511,10 +1511,34 @@ fn run_effects<H: Host>(h: H, effects: &[u32]) {
         for &e in effects {
             let kind = g(h).kind(e);
             if (kind == Kind::UserEffect) == user && count_run(h) {
-                run_top(h, e);
+                run_queued(h, e);
             }
         }
     }
+}
+
+/// Settles list structure before queued work, not on direct memo updates.
+/// A running handler or effect may remove its own row and still read its
+/// memos before the queued structural update retires it.
+fn run_queued<H: Host>(h: H, id: u32) {
+    let graph = g(h);
+    let Some(node) = graph.slot(id) else {
+        return;
+    };
+    if node.state == DirtyState::Clean || !node.is_live() || !node.is_computation() {
+        return;
+    }
+    if let Some(before) = node.prerequisite {
+        let slot = SlotRef::new(id, node.generation);
+        let last_run = node.last_run;
+        settle_prerequisite(h, before);
+        let graph = g(h);
+        // Settling structure may retire/reuse this slot or run it already.
+        if !graph.is_live_slot(slot) || graph.nodes[id as usize].last_run != last_run {
+            return;
+        }
+    }
+    run_top(h, id);
 }
 
 /// Solid's `runTop`: updates the node, its stale owners first.
@@ -1604,24 +1628,6 @@ fn look_upstream<H: Host>(h: H, id: u32, ignore: u32) {
 
 /// Solid's `updateComputation`: cleans the node and runs it again.
 pub fn update_computation<H: Host>(h: H, id: u32) {
-    let graph = g(h);
-    let Some(node) = graph.slot(id).filter(|n| n.is_live()) else {
-        return;
-    };
-    let before = node.prerequisite;
-    let slot_before = SlotRef::new(id, node.generation);
-    let last_run = node.last_run;
-    if let Some(before) = before {
-        // A position read can synchronously retire this cell. Settle its
-        // rows before entering any of the cell's computations, rather than
-        // disposing one on its own stack (Rust cancellation needs unwind,
-        // which the web runtime's panic=abort cannot provide).
-        settle_prerequisite(h, before);
-        let graph = g(h);
-        if !graph.is_live_slot(slot_before) || graph.nodes[id as usize].last_run != last_run {
-            return;
-        }
-    }
     let slot = {
         let Some(n) = g(h).slot_mut(id) else {
             return;
@@ -1657,7 +1663,7 @@ fn settle_prerequisite<H: Host>(h: H, before: SlotRef) {
         settle_prerequisite(h, outer);
     }
     let graph = g(h);
-    if graph.is_live_slot(before) && graph.needs_update(before.id) {
+    if graph.is_live_slot(before) && graph.outdated(before.id) {
         let value = untracked(h, || read(h, before.id));
         h.free(value);
     }

@@ -511,7 +511,7 @@ fn disposed_handle(running_disposed: bool, what: &str) -> ! {
 pub(crate) struct Node(Handle);
 
 impl Node {
-    /// Settles this memo before computations made under the current owner
+    /// Settles this memo before queued computations under the current owner
     /// run. Used by a list cell before it builds its row's bindings.
     pub(crate) fn before_children(self) {
         if self.is_live() {
