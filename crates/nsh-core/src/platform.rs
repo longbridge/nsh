@@ -263,9 +263,22 @@ pub struct Network {
     /// `CTCellularData`; on devices sold in mainland China, the system's
     /// prompt for wireless data). [`CellularData::Unknown`] elsewhere.
     pub cellular_data: CellularData,
+    /// Bitmask of underlying physical/link interfaces available on the device
+    /// (see [`Network::INTERFACE_WIFI`] etc.). Useful when a VPN tunnel makes
+    /// [`Network::kind`] report [`NetworkKind::Other`].
+    pub available_interfaces: u8,
 }
 
 impl Network {
+    /// Bit flag in [`Self::available_interfaces`] for Wi-Fi.
+    pub const INTERFACE_WIFI: u8 = 1 << 0;
+    /// Bit flag in [`Self::available_interfaces`] for cellular.
+    pub const INTERFACE_CELLULAR: u8 = 1 << 1;
+    /// Bit flag in [`Self::available_interfaces`] for wired Ethernet.
+    pub const INTERFACE_WIRED: u8 = 1 << 2;
+    /// Bit flag in [`Self::available_interfaces`] for another interface type.
+    pub const INTERFACE_OTHER: u8 = 1 << 3;
+
     /// A network of `kind`, neither expensive nor constrained, with the
     /// cellular data permission unknown.
     pub fn new(kind: NetworkKind) -> Self {
@@ -291,6 +304,45 @@ impl Network {
     pub fn cellular_data(mut self, cellular_data: CellularData) -> Self {
         self.cellular_data = cellular_data;
         self
+    }
+
+    /// Bitmask of underlying available interfaces.
+    pub fn available_interfaces(mut self, mask: u8) -> Self {
+        self.available_interfaces = mask;
+        self
+    }
+
+    /// Build a [`Self::available_interfaces`] bitmask from a slice of [`NetworkKind`]s.
+    pub fn interface_mask(kinds: &[NetworkKind]) -> u8 {
+        let mut mask = 0u8;
+        for kind in kinds {
+            mask |= match kind {
+                NetworkKind::Wifi => Self::INTERFACE_WIFI,
+                NetworkKind::Cellular => Self::INTERFACE_CELLULAR,
+                NetworkKind::Wired => Self::INTERFACE_WIRED,
+                NetworkKind::Other => Self::INTERFACE_OTHER,
+                NetworkKind::Unknown | NetworkKind::None => 0,
+            };
+        }
+        mask
+    }
+
+    /// Names of all available interfaces in canonical order (for JS serialization).
+    pub fn available_interface_names(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.available_interfaces & Self::INTERFACE_WIFI != 0 {
+            out.push("wifi");
+        }
+        if self.available_interfaces & Self::INTERFACE_CELLULAR != 0 {
+            out.push("cellular");
+        }
+        if self.available_interfaces & Self::INTERFACE_WIRED != 0 {
+            out.push("wired");
+        }
+        if self.available_interfaces & Self::INTERFACE_OTHER != 0 {
+            out.push("other");
+        }
+        out
     }
 
     /// Whether a route to the network exists (TS: `network().online`):

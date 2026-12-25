@@ -707,6 +707,8 @@ pub struct NetworkStateOptions {
     pub constrained: Option<bool>,
     /// Whether the user lets the app use cellular data.
     pub cellular_data: Option<nsh_core::platform::CellularData>,
+    /// Underlying interface kinds available on the device.
+    pub available_interfaces: Option<Vec<nsh_core::platform::NetworkKind>>,
 }
 
 impl NetworkStateOptions {
@@ -724,6 +726,9 @@ impl NetworkStateOptions {
         if let Some(cellular_data) = self.cellular_data {
             network.cellular_data = cellular_data;
         }
+        if let Some(ref interfaces) = self.available_interfaces {
+            network.available_interfaces = nsh_core::platform::Network::interface_mask(interfaces);
+        }
     }
 
     /// The ones these name, as a test writes them (`{ kind: "none" }`).
@@ -734,6 +739,9 @@ impl NetworkStateOptions {
             self.constrained.map(|c| format!("constrained: {c}")),
             self.cellular_data
                 .map(|c| format!("cellularData: {:?}", c.name())),
+            self.available_interfaces
+                .as_ref()
+                .map(|list| format!("availableInterfaces: {:?}", list.iter().map(|k| k.name()).collect::<Vec<_>>())),
         ];
         let named: Vec<String> = named.into_iter().flatten().collect();
         format!("{{ {} }}", named.join(", "))

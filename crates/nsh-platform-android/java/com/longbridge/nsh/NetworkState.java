@@ -23,10 +23,14 @@ final class NetworkState {
     /** {@code network().kind} as {@code Native.environment} takes it. */
     static final int UNKNOWN = 0, NONE = 1, WIFI = 2, CELLULAR = 3, WIRED = 4, OTHER = 5;
 
+    /** Bitmask matching `nsh_core::platform::Network::INTERFACE_*`. */
+    static final int IFACE_WIFI = 1, IFACE_CELLULAR = 2, IFACE_WIRED = 4, IFACE_OTHER = 8;
+
     private static NetworkState registered;
 
     /** The default network's kind, and whether it is metered and the user saves data on it (Data Saver). */
     int kind = UNKNOWN;
+    int availableInterfaces;
     boolean expensive;
     boolean constrained;
     /** Data Saver keeps the app from metered networks in the background (and asks it to save data in front). */
@@ -51,10 +55,12 @@ final class NetworkState {
             Network active = manager.getActiveNetwork();
             dataSaver = manager.getRestrictBackgroundStatus() == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED;
             route(active == null ? null : manager.getNetworkCapabilities(active), active != null);
+            availableInterfaces = collectAvailableInterfaces(manager);
             manager.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
                     route(capabilities, true);
+                    availableInterfaces = collectAvailableInterfaces(manager);
                     changed();
                 }
 
@@ -62,6 +68,7 @@ final class NetworkState {
                 public void onLost(Network network) {
                     // Another default network brings its capabilities next.
                     route(null, false);
+                    availableInterfaces = collectAvailableInterfaces(manager);
                     changed();
                 }
             }, main);
@@ -108,6 +115,24 @@ final class NetworkState {
         if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return CELLULAR;
         if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return WIRED;
         return OTHER;
+    }
+
+    /** Bitmask of all non-VPN underlying transports available across active networks. */
+    private static int collectAvailableInterfaces(ConnectivityManager manager) {
+        int mask = 0;
+        try {
+            for (Network net : manager.getAllNetworks()) {
+                NetworkCapabilities caps = manager.getNetworkCapabilities(net);
+                if (caps == null) continue;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) mask |= IFACE_WIFI;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) mask |= IFACE_CELLULAR;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) mask |= IFACE_WIRED;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) mask |= IFACE_OTHER;
+            }
+        } catch (SecurityException e) {
+            return 0;
+        }
+        return mask;
     }
 
     private void changed() {

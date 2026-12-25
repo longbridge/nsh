@@ -883,6 +883,14 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
     }
     if changed(&|p| p.network == next.network) {
         let network = &next.network;
+        let mut ifaces: Vec<JsValue> = network
+            .available_interface_names()
+            .into_iter()
+            .map(|name| string(cx, name))
+            .collect();
+        // SAFETY: the array takes the strings.
+        let available_interfaces =
+            unsafe { qjs::JS_NewArrayFrom(cx, ifaces.len() as c_int, ifaces.as_mut_ptr()) };
         writes.push((
             Part::Network,
             object(
@@ -893,6 +901,7 @@ pub(crate) fn set_environment(cx: *mut JsContext, next: &Environment) -> Result<
                     (c"expensive", boolean(network.expensive)),
                     (c"constrained", boolean(network.constrained)),
                     (c"cellularData", string(cx, network.cellular_data.name())),
+                    (c"availableInterfaces", available_interfaces),
                 ],
             ),
         ));
@@ -1521,6 +1530,9 @@ export interface NetworkState {
   readonly constrained: boolean;
   /** Whether the user lets the app use cellular data (iOS). */
   readonly cellularData: CellularDataState;
+  /** Underlying interface kinds available on the device (empty when unknown).
+   * Helps distinguish a VPN over Wi-Fi/Ethernet from a VPN over cellular. */
+  readonly availableInterfaces?: readonly NetworkKind[];
 }
 
 /** The user's locale settings beside the locale (`localeSettings()`). */

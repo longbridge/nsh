@@ -37,6 +37,7 @@ type NwObject = *mut c_void;
 const STATUS_INVALID: c_int = 0;
 const STATUS_UNSATISFIED: c_int = 2;
 // `nw_interface_type_t`.
+const INTERFACE_OTHER: c_int = 0;
 const INTERFACE_WIFI: c_int = 1;
 const INTERFACE_CELLULAR: c_int = 2;
 const INTERFACE_WIRED: c_int = 3;
@@ -115,10 +116,33 @@ unsafe fn route(path: NwObject, network: &mut Network) {
     // SAFETY: guaranteed by the caller, for each call.
     unsafe {
         let status = nw_path_get_status(path);
-        network.kind = kind(status, |t| nw_path_uses_interface_type(path, t));
+        let uses = |t| nw_path_uses_interface_type(path, t);
+        network.kind = kind(status, uses);
+        network.available_interfaces = available_mask(status, uses);
         network.expensive = nw_path_is_expensive(path);
         network.constrained = nw_path_is_constrained(path);
     }
+}
+
+/// Bitmask of interface types usable on `path`.
+fn available_mask(status: c_int, uses: impl Fn(c_int) -> bool) -> u8 {
+    if status == STATUS_INVALID || status == STATUS_UNSATISFIED {
+        return 0;
+    }
+    let mut mask = 0u8;
+    if uses(INTERFACE_WIFI) {
+        mask |= Network::INTERFACE_WIFI;
+    }
+    if uses(INTERFACE_CELLULAR) {
+        mask |= Network::INTERFACE_CELLULAR;
+    }
+    if uses(INTERFACE_WIRED) {
+        mask |= Network::INTERFACE_WIRED;
+    }
+    if uses(INTERFACE_OTHER) {
+        mask |= Network::INTERFACE_OTHER;
+    }
+    mask
 }
 
 /// The kind of link of a path of `status` that uses the interface types
@@ -227,5 +251,10 @@ mod tests {
         // A VPN over Wi-Fi uses both: the link beneath names it.
         assert_eq!(kind(1, uses(&[0, INTERFACE_WIFI])), NetworkKind::Wifi);
         assert_eq!(kind(1, uses(&[0])), NetworkKind::Other);
+        assert_eq!(
+            available_mask(1, uses(&[INTERFACE_OTHER, INTERFACE_WIFI, INTERFACE_CELLULAR])),
+            Network::INTERFACE_OTHER | Network::INTERFACE_WIFI | Network::INTERFACE_CELLULAR
+        );
+        assert_eq!(available_mask(STATUS_UNSATISFIED, uses(&[INTERFACE_WIFI])), 0);
     }
 }
