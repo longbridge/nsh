@@ -63,11 +63,11 @@ use nsh_core::{
     MouseButton, MouseEvent, NodeId, PayloadValue, PinchEvent, PinchPhase, PointerEvents, ROOT_ID,
     TouchEvent, TouchPhase, TouchPoint, ViewKind,
     desktop::{ResizeEdge, WindowControl},
-    geometry::{Points, point},
+    geometry::{Point, Points, point},
     input::{
-        self, AuxClickTracker, Candidate, ContextMenuTarget, Gate, HitArea, PAN_SLOP, PRESS_SLOP,
-        TOUCHPAD_IDLE, VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE, has_press, laid_out,
-        latch_holds, transforms,
+        self, AuxClickTracker, Candidate, ContextMenuTarget, CrossScroll, Gate, HitArea, PAN_SLOP,
+        PRESS_SLOP, TOUCHPAD_IDLE, VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE, has_press,
+        laid_out, latch_holds, transforms,
     },
     platform::InputModality,
     tailwind::state::{FOCUSED, HOVERED, PRESSED},
@@ -156,7 +156,8 @@ pub(crate) struct Input {
     /// A trackpad scroll gesture.
     wheel: RefCell<Option<Wheel>>,
     /// The scroll view the system's momentum after a gesture goes to.
-    momentum: RefCell<Option<NshView>>,
+    /// A diagonal gesture leaves two: one for each axis.
+    momentum: RefCell<Vec<NshView>>,
     /// When the gesture that set [`Self::momentum`] ended or its last
     /// momentum event came (ms). A gesture whose fingers stop before they
     /// lift gets no momentum events, so `momentum` outlives it: only this
@@ -316,8 +317,12 @@ struct Pointer {
 struct Wheel {
     /// The scroll view it moves (none until a delta finds one).
     view: Option<NshView>,
+    /// Its other axis.
+    cross: CrossScroll<NshView>,
     /// The fingers' speed, as AppKit measures it.
     speed: crate::scroll::GestureSpeed,
+    /// Their speed along the other axis, from when a view joined there.
+    cross_speed: crate::scroll::GestureSpeed,
     /// Began with fingers resting (`MayBegin`) and has not scrolled yet.
     held: bool,
 }
@@ -340,7 +345,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.rotation.borrow_mut().take();
     input.zoom.borrow_mut().take();
     input.wheel.borrow_mut().take();
-    input.momentum.borrow_mut().take();
+    input.momentum.borrow_mut().clear();
     input.latch.borrow_mut().take();
     input.wheel_listener.borrow_mut().clear();
     input.pinch_listener.borrow_mut().clear();
@@ -4379,6 +4384,38 @@ fn scroll_target(surface: &Surface, x: f32, y: f32, dx: f32, dy: f32) -> Option<
     })
 }
 
+/// Where a trackpad gesture beginning at `(x, y)` by `(dx, dy)` goes: the
+/// view [`gesture_target`] picks, and those that take its other axis.
+fn touchpad_target(
+    surface: &Surface,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+) -> Option<(NshView, CrossScroll<NshView>)> {
+    let views = chain(&pick(&event_root(surface), x, y)?.view);
+    let target = gesture_target(surface, x, y, dx, dy);
+    input::touchpad_target(
+        views,
+        target,
+        point(Points(dx), Points(dy)),
+        |v| v.state().scroll.as_ref().map(|s| s.horizontal),
+        takes_delta,
+        |v| {
+            v.kind() == ViewKind::Scroll
+                && v.state()
+                    .scroll
+                    .as_ref()
+                    .is_some_and(|s| s.behavior.pans_freely())
+        },
+    )
+}
+
+/// Whether scroll view `view` can move by `delta`.
+fn takes_delta(view: &NshView, delta: Point<Points>) -> bool {
+    view.kind() == ViewKind::Scroll && crate::scroll::can_scroll(view, delta.x.0, delta.y.0)
+}
+
 /// The scroll view a trackpad gesture by `(dx, dy)` at `(x, y)` moves:
 /// the one [`scroll_target`] picks, else, at the edges, the view
 /// [`crate::scroll::bounce_target`] picks, which stretches as on macOS.
@@ -4472,10 +4509,8 @@ fn wheel_event(
     if takes && !took && !phase.is_empty() {
         // The scroll views held this gesture for the resting fingers, or
         // began it before it moved: they let go.
-        if let Some(w) = input.wheel.borrow_mut().take()
-            && let Some(held) = w.view
-        {
-            crate::scroll::wheel_end(surface, &held, crate::scroll::Offset::default(), time);
+        if let Some(w) = input.wheel.borrow_mut().take() {
+            stop_wheel(surface, &w, time);
         }
     }
     if moved {
@@ -4571,8 +4606,8 @@ pub(crate) fn scrolling(surface: &Surface, root: &NshView, event: &NSEvent) -> b
         && input
             .momentum
             .borrow()
-            .as_ref()
-            .is_some_and(|v| v.is_within(root.ns())))
+            .iter()
+            .any(|v| v.is_within(root.ns())))
         || active_latch(input, root, horizontal, time).is_some()
 }
 
@@ -4730,7 +4765,9 @@ fn wheel_step(surface: &Rc<Surface>, x: f32, y: f32, dx: f32, dy: f32, notched: 
 fn new_wheel(view: Option<NshView>, time: f64) -> Wheel {
     Wheel {
         view,
+        cross: CrossScroll::default(),
         speed: crate::scroll::GestureSpeed::began(time),
+        cross_speed: crate::scroll::GestureSpeed::began(time),
         held: false,
     }
 }
@@ -4750,10 +4787,8 @@ fn gesture_event(
         // Fingers resting on the trackpad stop what moves; lifting them
         // without scrolling ends that (`Cancelled`).
         end_momentum(surface);
-        if let Some(w) = input.wheel.borrow_mut().take()
-            && let Some(view) = w.view
-        {
-            crate::scroll::wheel_end(surface, &view, crate::scroll::Offset::default(), time);
+        if let Some(w) = input.wheel.borrow_mut().take() {
+            stop_wheel(surface, &w, time);
         }
         let scroll = pick(&event_root(surface), x, y).and_then(|hit| {
             chain(&hit.view)
@@ -4772,10 +4807,8 @@ fn gesture_event(
         end_momentum(surface);
         let held = input.wheel.borrow().as_ref().is_some_and(|w| w.held);
         if !held {
-            if let Some(w) = input.wheel.borrow_mut().take()
-                && let Some(view) = w.view
-            {
-                crate::scroll::wheel_end(surface, &view, crate::scroll::Offset::default(), time);
+            if let Some(w) = input.wheel.borrow_mut().take() {
+                stop_wheel(surface, &w, time);
             }
             *input.wheel.borrow_mut() = Some(new_wheel(None, time));
         }
@@ -4794,7 +4827,12 @@ fn gesture_event(
             && let Some(w) = input.wheel.borrow_mut().as_mut()
         {
             // Resting fingers' events, which move by 0, count too.
-            w.speed.add(time, dx, dy);
+            if w.cross.joined().is_none() {
+                w.speed.add(time, dx, dy);
+            } else if dx == 0.0 && dy == 0.0 {
+                w.speed.add(time, 0.0, 0.0);
+                w.cross_speed.add(time, 0.0, 0.0);
+            }
         }
         if dx == 0.0 && dy == 0.0 {
             return;
@@ -4806,14 +4844,18 @@ fn gesture_event(
             _ => None,
         };
         if let Some(held) = held {
-            let target = gesture_target(surface, x, y, dx, dy);
-            if target.as_ref() == Some(&held) {
-                if let Some(w) = input.wheel.borrow_mut().as_mut() {
-                    w.held = false;
+            match touchpad_target(surface, x, y, dx, dy) {
+                Some((view, cross)) if view == held => {
+                    if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                        w.held = false;
+                        w.cross = cross;
+                    }
                 }
-            } else {
-                crate::scroll::wheel_end(surface, &held, crate::scroll::Offset::default(), time);
-                *input.wheel.borrow_mut() = Some(new_wheel(None, time));
+                _ => {
+                    let still = crate::scroll::Offset::default();
+                    crate::scroll::wheel_end(surface, &held, still, time);
+                    *input.wheel.borrow_mut() = Some(new_wheel(None, time));
+                }
             }
         }
         let needs_view = input
@@ -4822,17 +4864,43 @@ fn gesture_event(
             .as_ref()
             .is_some_and(|w| w.view.is_none());
         if needs_view {
-            let Some(view) = gesture_target(surface, x, y, dx, dy) else {
+            let Some((view, cross)) = touchpad_target(surface, x, y, dx, dy) else {
                 return;
             };
             crate::scroll::wheel_begin(surface, &view);
             if let Some(w) = input.wheel.borrow_mut().as_mut() {
                 w.view = Some(view);
+                w.cross = cross;
             }
         }
-        let view = input.wheel.borrow().as_ref().and_then(|w| w.view.clone());
-        if let Some(view) = view {
-            crate::scroll::wheel(surface, &view, dx, dy, false, time);
+        let moved = {
+            let mut wheel = input.wheel.borrow_mut();
+            wheel.as_mut().and_then(|w| {
+                let view = w.view.clone()?;
+                let joined = w.cross.joined().is_some();
+                let step = w.cross.step(point(Points(dx), Points(dy)), takes_delta);
+                if joined {
+                    // Two views: AppKit's measure of each one's own axis.
+                    let by = step.across.as_ref().map_or(Point::default(), |(_, by)| *by);
+                    w.speed.add(time, step.own.x.0, step.own.y.0);
+                    w.cross_speed.add(time, by.x.0, by.y.0);
+                } else if step.joins {
+                    w.cross_speed = crate::scroll::GestureSpeed::began(time);
+                }
+                Some((view, step))
+            })
+        };
+        if let Some((view, step)) = moved {
+            if step.own != Point::default() {
+                let (dx, dy) = (step.own.x.0, step.own.y.0);
+                crate::scroll::wheel(surface, &view, dx, dy, false, time);
+            }
+            if let Some((across, by)) = step.across {
+                if step.joins {
+                    crate::scroll::wheel_begin(surface, &across);
+                }
+                crate::scroll::wheel(surface, &across, by.x.0, by.y.0, false, time);
+            }
         }
     }
     if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
@@ -4840,26 +4908,46 @@ fn gesture_event(
             return;
         };
         let Some(view) = w.view else { return };
-        crate::scroll::wheel_end(surface, &view, w.speed.get(), time);
-        *input.momentum.borrow_mut() = Some(view);
+        let speed = w.speed.get();
+        let (own, _) = w.cross.split(point(Points(speed.x), Points(speed.y)));
+        let own = crate::scroll::Offset::new(own.x.0, own.y.0);
+        crate::scroll::wheel_end(surface, &view, own, time);
+        let mut momentum = vec![view];
+        if let Some(across) = w.cross.joined() {
+            crate::scroll::wheel_end(surface, across, w.cross_speed.get(), time);
+            momentum.push(across.clone());
+        }
+        *input.momentum.borrow_mut() = momentum;
         input.momentum_last.set(time);
     }
 }
 
+/// Gesture `wheel` stops where it is (fingers rest again, another began).
+fn stop_wheel(surface: &Rc<Surface>, wheel: &Wheel, time: f64) {
+    for view in wheel.view.iter().chain(wheel.cross.joined()) {
+        crate::scroll::wheel_end(surface, view, crate::scroll::Offset::default(), time);
+    }
+}
+
 /// The system's momentum after a gesture, which goes to the gesture's
-/// view: the view glides as `NSScrollView` does from when it begins
+/// view (each of the two of a diagonal one): the view glides as `NSScrollView` does from when it begins
 /// ([`crate::scroll::momentum_begin`]) until it ends, and its events move
 /// nothing.
 fn momentum_event(surface: &Rc<Surface>, phase: NSEventPhase, time: f64) {
     let input = &surface.input;
-    let Some(view) = input.momentum.borrow().clone() else {
+    if input.momentum.borrow().is_empty() {
         return;
-    };
+    }
     input.momentum_last.set(time);
-    if phase.contains(NSEventPhase::Began) && !crate::scroll::momentum_begin(surface, &view) {
-        // The view springs back or snaps instead.
-        input.momentum.borrow_mut().take();
-        return;
+    if phase.contains(NSEventPhase::Began) {
+        // A view that springs back or snaps instead leaves it.
+        let mut views = std::mem::take(&mut *input.momentum.borrow_mut());
+        views.retain(|view| crate::scroll::momentum_begin(surface, view));
+        let ended = views.is_empty();
+        *input.momentum.borrow_mut() = views;
+        if ended {
+            return;
+        }
     }
     if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
         // `NSScrollView`'s glide ends with the momentum, whether it ran out
@@ -4869,11 +4957,11 @@ fn momentum_event(surface: &Rc<Surface>, phase: NSEventPhase, time: f64) {
     }
 }
 
-/// Ends the system's momentum on its view (it ended, or fingers touched
+/// Ends the system's momentum on its views (it ended, or fingers touched
 /// the trackpad again).
 fn end_momentum(surface: &Rc<Surface>) {
-    let view = surface.input.momentum.borrow_mut().take();
-    if let Some(view) = view {
+    let views = std::mem::take(&mut *surface.input.momentum.borrow_mut());
+    for view in views {
         crate::scroll::momentum_end(surface, &view);
     }
 }
@@ -5658,7 +5746,7 @@ mod tests {
 
         // Coast 20 ms at 6 pt/ms (~119 pt), moving the 200 pt viewport over y=260..290.
         crate::scroll::test_start_momentum_coast(&surface, &scroll, 20.0, 6.0);
-        *surface.input.momentum.borrow_mut() = Some(scroll.clone());
+        *surface.input.momentum.borrow_mut() = vec![scroll.clone()];
         (surface, scroll, offscreen)
     }
 

@@ -2828,10 +2828,13 @@ mod tests {
             card.setShadowRadius(2.0);
             assert!(layer_behind(&card, &bar, 0.0), "a shadow without a path");
             card.setShadowPath(Some(&rect_path((0.0, 0.0, 100.0, 15.0))));
+            // Pictures hold no shadow of a layer that draws nothing itself.
+            assert!(!layer_behind(&card, &bar, 0.0), "nothing casts it");
+            let red = objc2_core_graphics::CGColor::new_srgb(1.0, 0.0, 0.0, 1.0);
+            card.setBackgroundColor(Some(&red));
+            assert!(layer_behind(&card, &bar, 0.0), "its shadow");
             card.setShadowRadius(0.5);
             assert!(!layer_behind(&card, &bar, 0.0), "a short shadow");
-            card.setShadowRadius(2.0);
-            assert!(layer_behind(&card, &bar, 0.0), "its shadow");
             let anchor = sublayer(Some(&page), (0.0, 0.0, 10.0, 10.0));
             let _overflowing = sublayer(Some(&anchor), (0.0, 75.0, 10.0, 10.0));
             assert!(layer_behind(&anchor, &bar, 0.0), "its child");

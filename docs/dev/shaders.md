@@ -501,8 +501,8 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
   (painting writes nothing). A picture is in its view's own coordinates: under a rotated or scaled ancestor (by a CSS `zoom` too) the boxes
   come from the layout and the transforms instead. A picture's canvas is resized only when its size changes (setting a
   canvas's size reallocates it), else cleared and drawn again; the built-ins and the slots' float view are one buffer
-  per view. Letters in a content or a backdrop are drawn on a canvas in main memory (`letterCanvas`);
-  the rest, and a transition's pictures, on the GPU.
+  per view. Pictures are painted on the GPU; a content or a backdrop with letters once more in main memory when it
+  has come to rest (`letterCanvas`, `settleLetters`).
 - **Effects.** The output canvas (`nsh-fx-out`) is appended over the children and grows by the overflow; the view
   has `nsh-fx`, which puts its children at opacity 0 (they keep their pointer events and hit testing under the
   canvas) and isolates its stacking. While `paintHost` paints them it lifts `nsh-fx` (`nsh-painting` turns CSS
@@ -510,7 +510,7 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
   content stale, as `["shi"]` does; stale pictures are painted again in `shaderFrame`, at most once per animation
   frame. Views draw in the order they paint (`shadersInOrder`): the shaders in an effect draw before it takes its
   picture, and a fill, which is under what it holds, before the backdrops there. `shownChange` ignores the
-  shaders' own canvases, an app canvas moved for its letters (`steadyCanvas`) and painting's class toggles.
+  shaders' own canvases and painting's class toggles.
 - **Backdrops.** `sample_backdrop` is the root painted up to the view (`paintTree` stops at it), the effects the view
   is in lifted as their own pictures lift them, watched by one
   observer on the root for every backdrop shader; readers due in the same frame near each other share one painting

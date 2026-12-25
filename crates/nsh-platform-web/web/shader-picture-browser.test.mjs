@@ -285,205 +285,6 @@ test("a picture draws text in the DOM's font, letter spacing and figures", { ski
   assert.deepEqual(got.keycap.pieces, ['2', '1\uFE0F\u20E3'], 'a keycap emoji is one piece');
 });
 
-/** For the pages about where letters are drawn. */
-const LETTERS = `
-  const kept = (c) => Boolean(c.getContext('2d').getContextAttributes().willReadFrequently);
-  const RUN = (left, top = 10) => '<span class="nsh-run" style="left:' + left + 'px;top:' + top + 'px;font:30px Arial;color:#000">Letters</span>';
-  const WRITE = [['=font', '30px Arial'], ['fillText', 'Letters', 10, 40]];
-  const views = [];
-  /** An app's canvas, drawn on the page before a shader pictures it. */
-  const drawing = (parent, ops = WRITE, box = [0, 0, 160, 60]) => {
-    const el = add(parent, box);
-    el._canvas = document.createElement('canvas');
-    el._canvas.className = 'nsh-fill';
-    el._canvas.style.cssText = 'position:absolute;inset:0;width:100%;height:100%';
-    el.append(el._canvas);
-    el._slots = [];
-    const id = views.push(el);
-    player.view = (n) => views[n - 1];
-    player.op_cv(['cv', id, ops]);
-    player.flushDraws();
-    return el;
-  };
-`;
-
-test('letters a shader samples are drawn on canvases kept in main memory, everything else is not', { skip: !chromium }, async () => {
-  const got = await inPage(LETTERS + `
-    const host = () => add(root, [0, 0, 160, 60]);
-    const text = host(); text.innerHTML = RUN(10);
-    const away = host(); away.innerHTML = RUN(500);
-    const box = add(root, [0, 0, 160, 60], '', '<div style="left:0;top:0;width:50px;height:60px;background:rgb(255,0,0)"></div>');
-    const pictures = [text, away, box].map((el) => kept(picture(el, 0)));
-
-    const written = host(), filled = host();
-    const letters = drawing(written), shapes = drawing(filled, [['fillRect', 10, 10, 50, 30]]);
-    const alone = [kept(letters._canvas), kept(shapes._canvas)];
-    const page = letters._canvas;
-    const before = data(page);
-    const own = [kept(picture(written, 0)), kept(letters._canvas), kept(picture(filled, 0)), kept(shapes._canvas)];
-    const moved = [page.isConnected, page.width, letters.children.length, letters.firstChild === letters._canvas, letters._canvas.className];
-    const after = data(letters._canvas);
-    const most = before.length === after.length && before.reduce((m, v, i) => Math.max(m, Math.abs(v - after[i])), 0);
-    return { pictures, alone, own, moved, same: most <= 2, shown: ink(written._shader.pictures[0]).join() === ink(letters._canvas).join() };
-  `);
-  assert.deepEqual(got, {
-    pictures: [true, false, false],
-    alone: [false, false],
-    own: [false, true, false, false],
-    moved: [false, 0, 1, true, 'nsh-fill'],
-    same: true,
-    shown: true,
-  });
-});
-
-test('a canvas with letters stays where it is while no picture shows it', { skip: !chromium }, async () => {
-  const got = await inPage(LETTERS + `
-    const far = drawing(root), near = drawing(root, WRITE, [280, 290, 100, 60]);
-    const glass = add(root, [300, 300, 50, 50]);
-    picture(glass, 1);
-    return [kept(far._canvas), kept(near._canvas)];
-  `);
-  assert.deepEqual(got, [false, true]);
-});
-
-test('backdrops with letters behind them are painted on a canvas kept in main memory, shared or not', { skip: !chromium }, async () => {
-  const got = await inPage(LETTERS + `
-    const behind = add(root, [0, 0, 400, 100]);
-    const glass = [add(root, [0, 0, 80, 60]), add(root, [90, 0, 80, 60])].map((el) => shader(el, 1));
-    player.shaderDraws = () => true;
-    const take = () => {
-      for (const el of glass) el._shader.stale = 2;
-      player.moving = undefined;
-      player.shareBackdrops();
-      return [glass.map((el) => el._shader.stale).join(), kept(player._sharedBackdrop)];
-    };
-    const plain = take();
-    const first = player._sharedBackdrop;
-    behind.innerHTML = '<span class="nsh-run" style="left:10px;top:10px;font:30px Arial;color:#000">Letters behind</span>';
-    const typed = take();
-    const inks = glass.map((el) => ink(el._shader.pictures[1])[2] > 0);
-    const one = add(root, [0, 0, 80, 60]);
-    return { plain, typed, inks, freed: first.width, alone: kept(picture(one, 1)) };
-  `);
-  assert.deepEqual(got, { plain: ['0,0', false], typed: ['0,0', true], inks: [true, true], freed: 0, alone: true });
-});
-
-test('letters beside the backdrops due do not count, whatever size the canvas they share had before', { skip: !chromium }, async () => {
-  const got = await inPage(LETTERS + `
-    const words = add(root, [0, 0, 400, 40], '', RUN(200, 5));
-    const view = drawing(root, WRITE, [200, 40, 160, 60]);
-    player.shaderDraws = () => true;
-    const take = (...boxes) => {
-      const glass = boxes.map((box) => shader(add(root, box), 1));
-      player.moving = undefined;
-      player.shareBackdrops();
-      const c = player._sharedBackdrop;
-      const got = [glass.map((el) => el._shader.stale).join(), c.width / devicePixelRatio, kept(c)];
-      for (const el of glass) { player.shaderViews.delete(el); el.remove(); }
-      return got;
-    };
-    return [take([0, 200, 190, 100], [200, 200, 190, 100]), take([0, 0, 90, 100], [100, 0, 90, 100]), kept(view._canvas)];
-  `);
-  assert.deepEqual(got, [['0,0', 390, false], ['0,0', 390, false], false]);
-});
-
-test('a canvas its new drawing taints stays out of the picture, and one whose drawing throws still enters the page', { skip: !chromium }, async () => {
-  const got = await inPage(LETTERS + `
-    const image = new Image();
-    image.src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"/>');
-    await image.decode();
-    const host = add(root, [0, 0, 160, 60]);
-    Object.assign(player, { images: new Map(), asset: (uri) => uri, canvasImage: () => null });
-    const view = drawing(host, [...WRITE, ['drawImage', 'x.svg', null, 0, 0, 20, 20]]);
-    // Its image is there by the time a picture moves it, from another origin.
-    player.canvasImage = () => image;
-    player.paintable = () => false;
-    const c = picture(host, 0);
-    const tainted = [view._canvas._tainted === true, ink(c)[2] > 0];
-
-    const other = add(root, [0, 0, 160, 60]);
-    const thrown = drawing(other);
-    const draw = player.draw;
-    player.draw = () => { throw Error('no memory'); };
-    let error = '';
-    try { picture(other, 0); } catch (e) { error = e.message; }
-    player.draw = draw;
-    player.op_cv(['cv', views.length, WRITE]);
-    player.flushDraws();
-    return { tainted, error, page: [thrown.firstChild === thrown._canvas, thrown.children.length, ink(thrown.firstChild)[2] > 0] };
-  `);
-  assert.deepEqual(got, { tainted: [true, false], error: 'no memory', page: [true, 1, true] });
-});
-
-test('content whose letters come and go is painted twice only the first time', { skip: !chromium }, async () => {
-  const got = await inPage(LETTERS + `
-    const el = shader(add(root, [0, 0, 160, 60]), 0);
-    let paints = 0;
-    const paintHost = player.paintHost;
-    player.paintHost = function (...args) { paints++; return paintHost.apply(this, args); };
-    const seen = [];
-    for (const html of [RUN(10), '', RUN(10), '', RUN(10)]) {
-      el.innerHTML = html;
-      paints = 0;
-      el._shader.stale = 1;
-      player.moving = undefined;
-      player.paintInputs(el);
-      seen.push([paints, ink(el._shader.pictures[0])[2] > 0]);
-      // As a picture that rests goes.
-      el._shader.pictures[0] = null;
-    }
-    return seen;
-  `);
-  assert.deepEqual(got, [[2, true], [1, false], [1, true], [1, false], [1, true]]);
-});
-
-test("a transition's pictures stay on the GPU, and so do the canvases in them", { skip: !chromium }, async () => {
-  const got = await inPage(LETTERS + `
-    let paints = 0;
-    const paintHost = player.paintHost;
-    player.paintHost = function (...args) { paints++; return paintHost.apply(this, args); };
-    const page = add(root, [0, 0, 200, 100], '', RUN(10, 50));
-    const view = drawing(page);
-    const all = (s) => [paints, ...[2, 3].map((n) => kept(s.pictures[n])), ...[2, 3].map((n) => ink(s.pictures[n])[2] > 0), kept(view._canvas)];
-
-    mount(page, 2, 2);
-    player.view = () => page;
-    paints = 0;
-    player.op_sht(['sht', 1, 5000]);
-    page._shader.stale = 8;
-    player.paintInputs(page);
-    const change = all(page._shader);
-
-    paints = 0;
-    const upper = add(root, [0, 0, 400, 400], '', RUN(10, 200));
-    const began = player.shaderNav(root, upper, { layer: page._shader.layer, ms: 5000 }, false, () => {});
-    return { change, began, pages: all(root._navOverlay._shader) };
-  `);
-  const still = [2, false, false, true, true, false];
-  assert.deepEqual(got, { change: still, began: true, pages: still });
-});
-
-test('drawings a picture moves to other canvases enter the page together, and take no second picture', { skip: !chromium }, async () => {
-  const got = await inPage(LETTERS + `
-    const el = add(root, [0, 0, 160, 60]);
-    const drawn = [drawing(el), drawing(el), drawing(el)];
-    const pages = drawn.map((view) => view._canvas);
-    let paints = 0;
-    const paint = player.paintInputs;
-    player.paintInputs = function (el) { if (el._shader.stale) paints++; return paint.call(this, el); };
-    // Whether the page still has its old canvases as each part of the painting ends.
-    const during = new Set();
-    const paintTree = player.paintTree;
-    player.paintTree = function (...args) { const done = paintTree.apply(this, args); during.add(pages.every((c) => c.isConnected)); return done; };
-    const view = player.view;
-    mount(el, 1, 0);
-    player.view = view;
-    await frames(6);
-    return { during: [...during], left: pages.filter((c) => c.isConnected).length, moved: drawn.every((view) => view.firstChild === view._canvas && kept(view._canvas)), paints };
-  `);
-  assert.deepEqual(got, { during: [true], left: 0, moved: true, paints: 1 });
-});
-
 test('a picture is taken after the shaders in it drew their frame, once', { skip: !chromium }, async () => {
   const got = await inPage(`
     const outer = add(root, [0, 0, 100, 100]);
@@ -1150,4 +951,183 @@ test('content that changes on every frame keeps one canvas, which goes once it r
     return { during, rests: [canvas(moving, 0), timer, out(moving, 50, 30), out(moving, 10, 30)] };
   `);
   assert.deepEqual(got, { during: [1, false, null], rests: [null, null, RED, NONE] });
+});
+
+/** For the pages about letters: `paints` lists where each picture was painted, the GPU or main memory, and when one from there came into use. */
+const LETTERS = `
+  const kept = (c) => Boolean(c.getContext('2d').getContextAttributes().willReadFrequently);
+  const RUN = (left, top = 10) => '<span class="nsh-run" style="left:' + left + 'px;top:' + top + 'px;font:30px Arial;color:#000">Letters</span>';
+  const paints = [];
+  const paintHost = player.paintHost;
+  player.paintHost = function (cx, ...rest) { paints.push(kept(cx.canvas) ? 'memory' : 'gpu'); return paintHost.call(this, cx, ...rest); };
+  const drawImage = CanvasRenderingContext2D.prototype.drawImage;
+  CanvasRenderingContext2D.prototype.drawImage = function (from, ...rest) { if (from instanceof OffscreenCanvas) paints.push('used'); return drawImage.call(this, from, ...rest); };
+  const taken = () => paints.splice(0).join();
+  /** Paints the pictures of \`el\` that came to rest. */
+  const settle = (el) => {
+    for (const c of el._shader.pictures) if (c) c._paintedAt = -1e6;
+    // Painted first, then in use.
+    player.settleLetters();
+    player.settleLetters();
+  };
+  const WRITE = [['=font', '30px Arial'], ['fillText', 'Letters', 10, 40]];
+  /** A \`<Canvas>\` with its drawing, on the page before a shader pictures it. */
+  const drawing = (parent, ops = WRITE, box = [0, 0, 160, 60]) => {
+    const el = add(parent, box);
+    el._canvas = document.createElement('canvas');
+    el._canvas.className = 'nsh-fill';
+    el.append(el._canvas);
+    el._slots = [];
+    const view = player.view;
+    player.view = () => el;
+    player.op_cv(['cv', 1, ops]);
+    player.view = view;
+    player.flushDraws();
+    return el;
+  };
+`;
+
+test('a picture with letters is painted on the GPU while it changes, and once in main memory when it rests', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const el = mount(add(root, [0, 0, 160, 60], '', RUN(10)), 1, 0);
+    const turning = [];
+    const box = add(el, [0, 50, 5, 5], 'background:rgb(255,0,0)');
+    for (const end = performance.now() + 600; performance.now() < end;) {
+      box.style.left = turning.length + 'px';
+      await frames(1);
+      turning.push(taken());
+    }
+    await frames(2);
+    turning.push(taken());
+    await wait(500);
+    const rested = taken();
+    await wait(500);
+    const still = taken();
+    box.style.left = '0px';
+    await frames(3);
+    const changed = taken();
+    await wait(500);
+    return { frames: turning.length > 5, turning: [...new Set(turning.filter(Boolean))], rested, still, changed, again: taken() };
+  `);
+  assert.deepEqual(got, { frames: true, turning: ['gpu'], rested: 'memory,used', still: '', changed: 'gpu', again: 'memory,used' });
+});
+
+test('only letters inside a picture have it painted again', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const host = (html) => add(root, [0, 0, 160, 60], '', html);
+    const written = host(''), filled = host(''), far = host('');
+    drawing(written);
+    drawing(filled, [['fillRect', 10, 10, 50, 30]]);
+    drawing(far, WRITE, [300, 0, 160, 60]);
+    return [host(RUN(10)), host(RUN(500)), host('<div style="width:50px;height:60px;background:rgb(255,0,0)"></div>'), written, filled, far].map((el) => {
+      picture(el, 0);
+      taken();
+      settle(el);
+      return taken();
+    });
+  `);
+  assert.deepEqual(got, ['memory,used', '', '', 'memory,used', '', '']);
+});
+
+test('a <Canvas> with letters is drawn again for the picture at rest alone, its own canvas stays', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const host = add(root, [0, 0, 160, 60]);
+    const view = drawing(host);
+    const own = view._canvas;
+    const drawn = [];
+    const draw = player.draw;
+    player.draw = function (el, ...rest) { draw.call(this, el, ...rest); drawn.push(kept(rest[0] ?? el._canvas) ? 'memory' : 'gpu'); };
+    const first = ink(picture(host, 0));
+    const moving = drawn.splice(0).join();
+    settle(host);
+    const picked = ink(host._shader.pictures[0]);
+    return { moving, resting: drawn.join(), same: first.every((v, i) => Math.abs(v - picked[i]) <= 1) && picked[2] > 0,
+      own: [view._canvas === own, own.isConnected, view.children.length, own.width > 0, kept(own)] };
+  `);
+  assert.deepEqual(got, { moving: '', resting: 'memory', same: true, own: [true, true, 1, true, false] });
+});
+
+test('a drawing tainted since the last frame stays out of the picture at rest', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const image = new Image();
+    image.src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"/>');
+    await image.decode();
+    const host = add(root, [0, 0, 160, 60]);
+    Object.assign(player, { images: new Map(), asset: (uri) => uri, canvasImage: () => null });
+    const view = drawing(host, [...WRITE, ['drawImage', 'x.svg', null, 0, 0, 20, 20]]);
+    const before = ink(picture(host, 0))[2] > 0;
+    // Its image is there by the time the picture rests, from another origin.
+    player.canvasImage = () => image;
+    player.paintable = () => false;
+    settle(host);
+    return [before, ink(host._shader.pictures[0])[2] > 0, Boolean(view._canvas._tainted)];
+  `);
+  assert.deepEqual(got, [true, false, false]);
+});
+
+test('backdrops that share a painting come to rest one by one, the first painted first, each painted before it is used', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    add(root, [0, 0, 400, 100], '', RUN(10) + RUN(200));
+    const glass = [0, 100, 200].map((x) => shader(add(root, [x, 0, 80, 60]), 1));
+    player.shaderDraws = () => true;
+    player.shaderDirty = () => {};
+    const share = () => { player.moving = undefined; player.shareBackdrops(); return taken(); };
+    const waits = () => glass.map((el) => Number(Boolean(el._shader.loose & 2))).join('');
+    const together = share();
+    glass.forEach((el, i) => { el._shader.pictures[1]._paintedAt = [-1e6, -3e6, -2e6][i]; });
+    const steps = [];
+    for (let i = 0; i < 7; i++) {
+      player.settleLetters();
+      steps.push([taken(), waits()].join(' '));
+    }
+    const shown = glass.map((el) => ink(el._shader.pictures[1])[2] > 0).join();
+    // One that changes when its painting is ready gives that up.
+    glass[0]._shader.pictures[1] = null;
+    glass[0]._shader.stale = 2;
+    player.paintInputs(glass[0]);
+    glass[0]._shader.pictures[1]._paintedAt = -1e6;
+    taken();
+    player.settleLetters();
+    const ready = player._settled.canvas;
+    const beside = [taken(), ready.width > 0, waits()];
+    glass[0]._shader.stale = 2;
+    player.settleLetters();
+    return { together, steps, shown, beside, given: [ready.width, player._settled, taken(), waits()] };
+  `);
+  assert.deepEqual(got, {
+    together: 'gpu',
+    steps: ['memory 111', 'used 101', 'memory 101', 'used 100', 'memory 100', 'used 000', ' 000'],
+    shown: 'true,true,true',
+    beside: ['memory', true, '100'],
+    given: [0, null, '', '100'],
+  });
+});
+
+test('a picture whose view was out of sight when it came to rest is painted in main memory when it is back', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const el = mount(add(root, [0, 0, 160, 60], '', RUN(10)), 1, 0);
+    await frames(3);
+    const first = taken();
+    el._shaderVisible = false;
+    await wait(400);
+    const away = taken();
+    el._shaderVisible = true;
+    player.shaderDirty(el);
+    await wait(500);
+    return [first, away, taken()];
+  `);
+  assert.deepEqual(got, ['gpu', '', 'memory,used']);
+});
+
+test("a transition's pictures stay on the GPU", { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const page = add(root, [0, 0, 200, 100], '', RUN(10, 50));
+    drawing(page);
+    mount(page, 2, 2);
+    player.view = () => page;
+    player.op_sht(['sht', 1, 1500]);
+    await wait(700);
+    return [taken(), [2, 3].map((n) => kept(page._shader.pictures[n])).join()];
+  `);
+  assert.deepEqual(got, ['gpu,gpu', 'false,false']);
 });
