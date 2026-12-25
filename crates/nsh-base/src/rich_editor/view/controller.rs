@@ -18,6 +18,7 @@ use std::{
 
 use nsh_core::{
     EventPayload, PayloadValue,
+    element::KeyBindingHandle,
     keymap::{Modifiers, When},
     platform::Os,
     prelude::*,
@@ -616,6 +617,8 @@ pub(crate) struct Rv {
     pub(super) window_settled: Signal<u64>,
     blink_task: Rc<RefCell<Option<Spawned<()>>>>,
     base_keymap: Rc<Keymap>,
+    /// The plain Escape binding while it is bound, to pass its key on.
+    escape: Rc<RefCell<Option<KeyBindingHandle>>>,
     /// A press on a table's handle or grip being dragged.
     pub(crate) table_gesture: Rc<RefCell<Option<TableGesture>>>,
     /// What that drag shows: a column's or row's new size, a drop line.
@@ -729,6 +732,7 @@ impl Rv {
             window_resize: Rc::default(),
             window_settled: signal(0),
             blink_task: Rc::default(),
+            escape: Rc::default(),
             base_keymap: Rc::new(base_keymap),
             table_gesture: Rc::default(),
             table_preview: signal(None),
@@ -822,10 +826,13 @@ impl Rv {
             if !rv.focused.get() || rv.composition.get().is_some() {
                 return;
             }
+            let escape = rv.escape.clone();
+            cleanup(move || drop(escape.borrow_mut().take()));
             for spec in keys::key_table().into_iter().filter(|spec| !spec.copy) {
                 let rv = rv.clone();
                 let event = spec.event.clone();
-                on_key_with(
+                let escape = (spec.keystroke == "escape").then(|| rv.escape.clone());
+                let handle = nsh_core::element::on_key_with_handle(
                     &spec.keystroke,
                     KeyOptions {
                         when: When::Always,
@@ -835,6 +842,9 @@ impl Rv {
                     },
                     move |_| rv.key(&event),
                 );
+                if let Some(escape) = escape {
+                    *escape.borrow_mut() = Some(handle);
+                }
             }
         });
         // Copy, bound again as the selection empties or fills: with nothing
@@ -2311,13 +2321,15 @@ impl Rv {
         // Escape no plugin, node view or keymap took collapses a selection
         // to its head. With nothing to collapse, a terminal's focus leaves
         // the editor, so it is no trap there (Tab then goes on after it);
-        // the other platforms keep Escape as it was. It stays bound for the
-        // plugins' own Escape (a suggestion's).
+        // elsewhere the key goes on to the app's bindings. It is bound at all
+        // for the plugins' own Escape (a suggestion's).
         if plain && event.key == "Escape" {
             let sel = state.selection();
             if sel.empty() {
                 if crate::terminal::is_terminal() {
                     self.blur();
+                } else if let Some(escape) = self.escape.borrow().as_ref() {
+                    escape.pass_on();
                 }
             } else if let Ok(p) = state.doc().resolve(sel.head()) {
                 self.set_selection(Selection::near(&p, 1), false);
