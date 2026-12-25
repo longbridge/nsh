@@ -6858,6 +6858,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         platform: env.platform,
         os_version: env.os_version,
         idiom: env.idiom,
+        foldable: env.foldable,
         locale: env.locale,
         locale_settings: env.locale_settings,
         apple_keyboard: env.apple_keyboard,

@@ -1406,6 +1406,7 @@ interface Platform {
   readonly idiom: "phone" | "pad" | "mac" | "tv" | "desktop" | "terminal";
   readonly desktop: boolean;
   readonly catalyst: boolean;
+  readonly foldable: boolean;
   select<T>(spec: PlatformSelectSpec<T>): T | undefined;
 }
 ```
@@ -1419,6 +1420,7 @@ The platform the app runs on, constant while it runs.
 | `idiom` | `idiom() -> Idiom` | The kind of device: `"terminal"` in a terminal (`--target tui`): drawn on a grid of character cells, with desktop behavior (`desktop` is `true`; `os` is still the machine's); elsewhere `"desktop"` exactly where `desktop` is `true`, else `"phone"`, `"pad"` (an iPad, an Android tablet, Mac Catalyst in the iPad idiom), `"mac"` (Mac Catalyst in UIKit's Mac idiom, a mobile idiom) or `"tv"` (Apple TV, Android TV). |
 | `desktop` | `is_desktop() -> bool` | Desktop behavior applies: macOS, Windows, Linux, browsers with a mouse and a wide window, and terminals. `desktop={{…}}` props, `select({ desktop })` and `idiom` `"desktop"` (outside a terminal) all follow it. Mac Catalyst runs the iOS backend, so it is mobile: `ios={{…}}` props apply there. [`nsh/desktop`](./nsh-desktop.md#isavailable)'s `isAvailable` is the narrower check for its window and menu APIs, which macOS, Windows and Linux have. |
 | `catalyst` | `is_catalyst() -> bool` | The app runs under Mac Catalyst, in the Mac or the iPad idiom (`os` is `"ios"`). |
+| `foldable` | `is_foldable() -> bool` | The device folds, as far as its system tells: an Android device with a hinge angle sensor, folded or not. Unfolded, `idiom` is `"pad"` when the inner display is as wide as a tablet's, so `platform.foldable && platform.idiom === "pad"` is an open fold. On iOS [`reservedRegions`](#reservedregions) reports the fold where it is. |
 | `select(spec)` | `match os() { … }` | The value for this platform (see below). |
 
 ```tsx tabs

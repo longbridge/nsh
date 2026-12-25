@@ -65,6 +65,8 @@ pub struct Environment {
     pub os_version: (u16, u16),
     /// The kind of device.
     pub idiom: Idiom,
+    /// The device folds ([`crate::platform::Environment::foldable`]).
+    pub foldable: bool,
     /// The user's locale, for formatting numbers and dates.
     pub locale: Locale,
     /// The user's locale settings: the preferred languages, the time zone
@@ -175,6 +177,7 @@ impl Default for Environment {
             platform: None,
             os_version: (0, 0),
             idiom: Idiom::Phone,
+            foldable: false,
             locale: Locale::EN_US,
             locale_settings: LocaleSettings::default(),
             apple_keyboard: false,

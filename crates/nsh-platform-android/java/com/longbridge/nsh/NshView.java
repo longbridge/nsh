@@ -1303,6 +1303,8 @@ public class NshView extends FrameLayout {
             // `hardwareKeyboard()`: one with keys, and not folded away behind the screen.
             c.keyboard != Configuration.KEYBOARD_NOKEYS && c.keyboard != Configuration.KEYBOARD_UNDEFINED
                     && c.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO ? 1 : 0,
+            // `platform.foldable`: `PackageManager.FEATURE_SENSOR_HINGE_ANGLE`, API 30.
+            getContext().getPackageManager().hasSystemFeature("android.hardware.sensor.hinge_angle") ? 1 : 0,
         };
         Native.environment(handle, withFontCurve(values, !ownScale), dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's

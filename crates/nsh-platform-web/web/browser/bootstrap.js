@@ -6239,6 +6239,7 @@
 			idiom: "desktop",
 			desktop: true,
 			catalyst: false,
+			foldable: false,
 			select(spec) {
 				if (!spec || typeof spec !== "object") return void 0;
 				const keys = platform.name !== platform.os ? [platform.name, platform.os] : [platform.os];

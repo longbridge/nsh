@@ -525,6 +525,10 @@ pub struct Environment {
     pub os_version: (u16, u16),
     /// The kind of device.
     pub idiom: Idiom,
+    /// The device folds (TS: `platform.foldable`): it has a hinge the
+    /// platform can tell of, Android's hinge angle sensor. `false` where the
+    /// system says nothing of it.
+    pub foldable: bool,
     /// A browser on an Apple platform (macOS, iOS): its keyboard shortcuts
     /// follow Apple's conventions ([`crate::keymap::apple_keys`]: `mod` is
     /// Command, labels use ⌘). Only read for [`Os::Web`]; the other OSes
@@ -733,6 +737,7 @@ impl Default for Environment {
             platform: None,
             os_version: (0, 0),
             idiom: Idiom::Phone,
+            foldable: false,
             apple_keyboard: false,
             ctrl_for_command: false,
             locale: Locale::EN_US,

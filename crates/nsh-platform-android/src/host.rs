@@ -1688,8 +1688,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_resize(
 /// app state (0 resumed, 1 paused, 2 stopped), 24-hour time (1), the
 /// default network's kind (`NetworkState.java`: 0 unknown, 1 none, 2 Wi-Fi,
 /// 3 cellular, 4 wired, 5 other), metered (1), Data Saver on it (1), UI
-/// scale, a keyboard with keys ready to type on (1), the size text of each
-/// of `NshView.CURVE_SIZES` is drawn at (0: the font scale times its size).
+/// scale, a keyboard with keys ready to type on (1), a hinge (1), the size
+/// text of each of `NshView.CURVE_SIZES` is drawn at (0: the font scale
+/// times its size).
 /// `locale`: `Locale.getDefault()`'s language tag; `regional`: the format
 /// locale's, with Android 14's regional preferences as its extension;
 /// `short_date`: `DateFormat.getDateFormat`'s pattern, or empty; `accent`: the dynamic colors' primary in light and in dark (ARGB), null
@@ -1710,7 +1711,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
-    let mut v = [0f32; 20 + 9];
+    let mut v = [0f32; 21 + 9];
     if env.get_float_array_region(&values, 0, &mut v).is_err() {
         return;
     }
@@ -1724,7 +1725,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     environment.keyboard_height = Points(v[4]);
     environment.keyboard_duration = v[5];
     environment.font_scale = v[6];
-    environment.font_curve = (v[20] > 0.0).then(|| std::array::from_fn(|i| Points(v[20 + i])));
+    environment.font_curve = (v[21] > 0.0).then(|| std::array::from_fn(|i| Points(v[21 + i])));
     environment.rtl = v[7] != 0.0;
     environment.reduce_motion = v[8] != 0.0;
     environment.pixel_ratio = v[9];
@@ -1760,6 +1761,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     // `NshView.setUiScale` (the engine holds it to its range).
     environment.ui_scale = v[18];
     environment.hardware_keyboard = Some(v[19] != 0.0);
+    environment.foldable = v[20] != 0.0;
     if let Ok(tag) = env.get_string(&locale) {
         environment.locale = Locale::parse(&String::from(tag)).unwrap_or_default();
     }

@@ -581,7 +581,7 @@ In tests, `open(entry, { reservedRegions })` of `nsh/test` gives the app a fold 
 
 ## The platform
 
-`os()`, `os_version()`, `idiom()`, `is_desktop()` and `is_catalyst()` in Rust, and the `platform` constant from `nsh` in TSX, describe where the app runs. They stay the same while the app runs.
+`os()`, `os_version()`, `idiom()`, `is_desktop()`, `is_catalyst()` and `is_foldable()` in Rust, and the `platform` constant from `nsh` in TSX, describe where the app runs. They stay the same while the app runs.
 
 | Rust | TSX | Description |
 |---|---|---|
@@ -590,6 +590,7 @@ In tests, `open(entry, { reservedRegions })` of `nsh/test` gives the app a fold 
 | `idiom()` | `platform.idiom` | `Idiom::Phone`, `Pad`, `Mac`, `Tv`, `Desktop` or `Terminal`; `Terminal` in a terminal, else `Desktop` exactly where `is_desktop()` holds. |
 | `is_desktop()` | `platform.desktop` | macOS, Windows or Linux, a desktop browser or a terminal ([Desktop and mobile](./platform-specific.md#desktop-and-mobile)). |
 | `is_catalyst()` | `platform.catalyst` | Mac Catalyst, in either of its idioms. |
+| `is_foldable()` | `platform.foldable` | An Android device with a hinge angle sensor, folded or not. |
 
 TSX's `platform` in full:
 
@@ -600,6 +601,7 @@ TSX's `platform` in full:
 | `platform.idiom` | `"phone"`, `"pad"`, `"mac"`, `"tv"`, `"desktop"` or `"terminal"`. `"terminal"` in a terminal, else `"desktop"` exactly where `platform.desktop` is `true`. `"mac"` is UIKit's Mac idiom under Mac Catalyst, a mobile idiom. |
 | `platform.desktop` | Desktop behavior applies: macOS, Windows, Linux, desktop browsers and terminals. `desktop={{…}}` props and `platform.select({ desktop })` follow it. |
 | `platform.catalyst` | The app runs under Mac Catalyst (`os` `"ios"`), in the Mac or the iPad idiom. |
+| `platform.foldable` | The device folds, as far as its system tells: an Android device with a hinge angle sensor, folded or not. Unfolded, its idiom is `"pad"` when the inner display is as wide as a tablet's. On iOS, `reservedRegions()` reports the fold where it is. |
 | `platform.select(spec)` | The value for this platform; see [Platform-specific code](./platform-specific.md#platformselect). |
 
 ```tsx tabs

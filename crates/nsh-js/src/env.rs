@@ -1242,6 +1242,7 @@ fn platform(cx: *mut JsContext) -> JsValue {
             (c"idiom", string(cx, idiom(&e))),
             (c"desktop", boolean(e.desktop())),
             (c"catalyst", boolean(e.os.is_catalyst())),
+            (c"foldable", boolean(e.foldable)),
             (c"select", select),
         ],
     )
@@ -1605,6 +1606,12 @@ export interface PlatformInfo {
   /** The app runs under Mac Catalyst, in the Mac or the iPad idiom
    * (`os` is `"ios"`, `desktop` false). */
   readonly catalyst: boolean;
+  /** The device folds, as far as its system tells: an Android device with a
+   * hinge angle sensor, folded or not. `false` elsewhere, an iPhone that
+   * folds included: iOS reports its fold where it is (`reservedRegions()`),
+   * not the hinge. Unfolded, the idiom is `"pad"` when the inner display is
+   * as wide as a tablet's. */
+  readonly foldable: boolean;
   /** The value for this platform: its `name` (`"miniprogram"`, ...),
    * else its OS (`ios`, `macos`, `web`, ...), else `desktop` / `mobile`
    * (by `platform.desktop`), else `native` (not on the web), else

@@ -39,7 +39,7 @@ export function createEnvironment(reactive, invoke, dom, wake) {
   // (`setInputModality`): none before any.
   const inputModality = reactive.signal(null);
   const insets = reactive.context(() => fields.safeArea());
-  const platform = { name: "web", os: "web", version: "0.0", idiom: "desktop", desktop: true, catalyst: false,
+  const platform = { name: "web", os: "web", version: "0.0", idiom: "desktop", desktop: true, catalyst: false, foldable: false,
     select(spec) {
       if (!spec || typeof spec !== "object") return undefined;
       const keys = platform.name !== platform.os ? [platform.name, platform.os] : [platform.os];

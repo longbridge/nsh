@@ -645,6 +645,18 @@ pub fn cell_size() -> Option<Size<Points>> {
         .with_untracked(|e| e.cell)
 }
 
+/// Whether the device folds, as far as its system tells (TS:
+/// `platform.foldable`): an Android device with a hinge angle sensor, folded
+/// or not; it does not change. `false` elsewhere, an iPhone that folds
+/// included: UIKit reports its fold where it is ([`reserved_regions`]), not
+/// the hinge. An unfolded one is [`Idiom::Pad`] only when its inner display is
+/// as wide as a tablet's, so read [`idiom`] too for a tablet that folds.
+pub fn is_foldable() -> bool {
+    with_data(|d| d.ambient.env.as_ref().map(|e| e.env))
+        .expect("the core sets the environment")
+        .with_untracked(|e| e.foldable)
+}
+
 /// Whether the app runs under Mac Catalyst, in every idiom (TS:
 /// `platform.catalyst`, [`Os::is_catalyst`]); Catalyst is mobile, not
 /// desktop.

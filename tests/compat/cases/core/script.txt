@@ -607,6 +607,11 @@ covers [nsh] WebView
 tap id:case-shaders-available
 expect Shaders available: true
 covers [nsh] shadersAvailable
+# platform-foldable
+tap id:case-platform-foldable
+expect Folds: false
+expect One pane
+covers [nsh] platform
 # core-templates
 tap id:case-core-templates
 expect Packed once
