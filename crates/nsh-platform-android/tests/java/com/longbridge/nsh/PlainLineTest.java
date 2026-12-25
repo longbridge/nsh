@@ -66,7 +66,10 @@ public final class PlainLineTest extends android.app.Instrumentation {
     /** One text's arguments to {@code TextLayouts.prepare}. */
     private static final class Text {
         final String text;
-        float size = 15, lineHeight = 20, density = 2.625f, spacing, indent, shadow;
+        float size = 15, lineHeight = 20, density = 2.625f, spacing, indent, shadow, shift;
+        /** The paragraph's line height where it is not the run's own; negative: the run's. */
+        float strutLineHeight = -1;
+        float[] attachments = new float[0];
         /** The paragraph's strut where it is not the run's own style. */
         float strutSize;
         int strutWeight = 400;
@@ -81,18 +84,19 @@ public final class PlainLineTest extends android.app.Instrumentation {
             java.util.ArrayList<String> strings = new java.util.ArrayList<>();
             int[] ints = {0, text.length(), weight, flags, color, 0, index(strings, family), index(strings, features), 0, 0, 0,
                     index(strings, axes)};
-            float[] floats = {size, lineHeight, spacing, 0, 0, 0, 0, 0, 0};
+            float[] floats = {size, lineHeight, spacing, 0, 0, 0, 0, 0, shift};
             String[] names = strings.toArray(new String[0]);
             int shade = shadow > 0 ? 0x80ff0000 : 0;
+            float strut = strutLineHeight < 0 ? lineHeight : strutLineHeight;
             return runs
                     ? TextLayouts.prepareRuns(text, ints, floats, names, align, maxLines, ellipsize, density, indent, shade,
-                            1, 2, shadow, new float[0], family,
+                            1, 2, shadow, attachments, family,
                             strutSize > 0 ? strutWeight : weight, (flags & 1) != 0, strutSize > 0 ? strutSize : size,
-                            lineHeight)
+                            strut)
                     : TextLayouts.prepare(text, ints, floats, names, align, maxLines, ellipsize, density, indent, shade,
-                            1, 2, shadow, new float[0], family,
+                            1, 2, shadow, attachments, family,
                             strutSize > 0 ? strutWeight : weight, (flags & 1) != 0, strutSize > 0 ? strutSize : size,
-                            lineHeight);
+                            strut);
         }
 
         private static int index(java.util.List<String> strings, String s) {
@@ -184,7 +188,7 @@ public final class PlainLineTest extends android.app.Instrumentation {
 
     private static String styles() {
         for (String text : PLAIN) for (int weight : new int[] {100, 400, 500, 700, 900}) for (int italic = 0; italic < 2; italic++) {
-            for (int style = 0; style < 8; style++) {
+            for (int style = 0; style < 11; style++) {
                 Text t = new Text(text);
                 t.weight = weight;
                 t.flags = italic;
@@ -199,6 +203,13 @@ public final class PlainLineTest extends android.app.Instrumentation {
                     t.strutSize = 24;
                     t.strutWeight = 700;
                 }
+                // The run's line height alone, the paragraph's alone, and both.
+                if (style == 8) t.strutLineHeight = 0;
+                if (style == 9) {
+                    t.lineHeight = 0;
+                    t.strutLineHeight = 26;
+                }
+                if (style == 10) t.strutLineHeight = 26;
                 String problem = compare(t, 20, true);
                 if (problem != null) return "style " + style + ": " + problem;
             }
@@ -231,7 +242,7 @@ public final class PlainLineTest extends android.app.Instrumentation {
 
     private static String otherTexts() {
         for (String text : RUNS) if (!fromRuns(new Text(text))) return "\"" + text + "\" is a plain line";
-        for (int style = 0; style < 10; style++) {
+        for (int style = 0; style < 12; style++) {
             Text t = new Text("Two words");
             if (style == 0) t.spacing = 1;
             if (style == 1) t.indent = 4;
@@ -243,9 +254,24 @@ public final class PlainLineTest extends android.app.Instrumentation {
             if (style == 7) t.axes = "'wdth' 80";
             if (style == 8) t.flags = 4;
             if (style == 9) t.flags = 16;
+            if (style == 10) t.shift = 4;
+            if (style == 11) t.attachments = new float[] {0, 10, 10, 0, -1, 0};
             if (!fromRuns(t)) return "style " + style + " is a plain line";
         }
-        return null;
+        // Two runs, and one that ends before the text.
+        int[] run = {0, 9, 400, 0, 0xff203040, 0, -1, -1, 0, 0, 0, -1}, two = Arrays.copyOf(run, 24);
+        System.arraycopy(run, 0, two, 12, 12);
+        two[1] = two[12] = 3;
+        if (!fromRuns(two)) return "two runs are a plain line";
+        run[1] = 3;
+        return fromRuns(run) ? null : "a run that ends before the text is a plain line";
+    }
+
+    private static boolean fromRuns(int[] runs) {
+        float[] floats = new float[runs.length / 12 * 9];
+        for (int i = 0; i < floats.length; i += 9) floats[i] = 15;
+        return TextLayouts.prepare("Two words", runs, floats, new String[0], TextLayouts.ALIGN_LEFT, 0, 0, 2.625f, 0, 0, 0,
+                0, 0, new float[0], null, 400, false, 15, 0) instanceof TextLayouts.Prepared;
     }
 
     private static boolean fromRuns(Text t) {

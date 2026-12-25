@@ -877,12 +877,13 @@ final class TextLayouts {
     private static boolean plain(String text, int[] ints, float[] floats, int align, float indent,
                                  float[] attachments) {
         int length = text.length();
-        // A letter is about half an em wide.
+        // The estimate below lets none this long through.
         if (length == 0 || length > 2 * PLAIN_EMS) return false;
         if (ints.length != SPAN_INTS || ints[0] != 0 || ints[1] < length) return false;
-        // Italic is the typeface's. Variable font axes, letter spacing, a baseline shift.
+        // Spans draw decorations, a background, hidden text, variable font axes, letter spacing and a baseline shift.
+        // Italic is the typeface's.
         if ((ints[3] & ~ITALIC) != 0 || ints[11] >= 0 || floats[2] != 0 || floats[8] != 0) return false;
-        // The writing direction, the layout's and `justify`.
+        // An indent, attachments, a direction from right to left and `justify` take a layout with line breaking.
         if (indent > 0 || attachments.length > 0 || (align >> 4) > 1 || (align & 15) == ALIGN_JUSTIFY) return false;
         float ems = 0;
         for (int i = 0; i < length; i++) {
@@ -893,7 +894,8 @@ final class TextLayouts {
                 // Fullwidth forms are left to right.
                 if (c < 0xff00 || c > 0xffef) return false;
             }
-            // Ideographs, kana and Hangul are an em wide.
+            // Hangul, kana and ideographs are an em wide. Symbols above U+1100 count as one too: at worst a text that
+            // would fit is laid out from its runs.
             ems += c >= 0x1100 ? 1 : 0.55f;
         }
         return ems <= PLAIN_EMS;
