@@ -1029,7 +1029,7 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
         Block::Heading { level, content, .. } => {
             out.push_str(&"#".repeat((*level).clamp(1, 6) as usize));
             out.push(' ');
-            md_inlines(content, out);
+            out.push_str(&md_line(content));
         }
         Block::Blockquote { children, alert } => {
             let inner = format!("{indent}> ");
@@ -1111,8 +1111,7 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                 out.push('|');
                 for cell in cells {
                     out.push(' ');
-                    let mut text = String::new();
-                    md_inlines(&cell.content, &mut text);
+                    let text = md_line(&cell.content);
                     // Plain text is already escaped. Inline code and link
                     // destinations can still contain a bare separator.
                     let mut escaped = false;
@@ -1120,7 +1119,7 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                         if c == '|' && !escaped {
                             out.push('\\');
                         }
-                        out.push(if c == '\n' { ' ' } else { c });
+                        out.push(c);
                         escaped = c == '\\' && !escaped;
                     }
                     out.push_str(" |");
@@ -1179,6 +1178,30 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
             }
         }
     }
+}
+
+/// `inlines` as the one line a heading or a cell of a table is: a break,
+/// written as a backslash at the end of its line, is `<br>` there.
+fn md_line(inlines: &[Inline]) -> String {
+    let mut text = String::new();
+    md_inlines(inlines, &mut text);
+    if !text.contains('\n') {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut escaped = false;
+    for c in text.chars() {
+        match c {
+            '\n' if escaped => {
+                out.pop();
+                out.push_str("<br>");
+            }
+            '\n' => out.push(' '),
+            c => out.push(c),
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    out
 }
 
 fn md_inlines(inlines: &[Inline], out: &mut String) {
@@ -1296,9 +1319,24 @@ fn md_url(url: &str) -> String {
 /// Escapes what would make the paragraph written from `from` in `out` a
 /// list item: a number and `.` or `)` (`2. place`), or `-` or `+`, then a
 /// space or the end (#3284). Other marks are escaped where they are
-/// written ([`escape_markdown`]).
+/// written ([`escape_markdown`]). A line after a break could start one too,
+/// or make a heading of those before it (`---`, `===`).
 fn escape_block_start(out: &mut String, from: usize) {
-    let line = &out[from..];
+    escape_line_start(out, from);
+    let mut at = from;
+    while let Some(end) = out[at..].find('\n') {
+        at += end + 1;
+        let line = out[at..].split('\n').next().unwrap_or_default().trim();
+        if !line.is_empty() && ['-', '='].iter().any(|c| line.trim_matches(*c).is_empty()) {
+            out.insert(at, '\\');
+        } else {
+            escape_line_start(out, at);
+        }
+    }
+}
+
+fn escape_line_start(out: &mut String, from: usize) {
+    let line = out[from..].split('\n').next().unwrap_or_default();
     // Three dashes, even with spaces between them, would become a rule.
     if line.starts_with('-')
         && line.bytes().all(|b| matches!(b, b'-' | b' ' | b'\t'))
@@ -2003,6 +2041,23 @@ mod tests {
         assert_eq!(doc.plain_text(), "one\ntwo");
         assert_eq!(to_html(&doc), "<p>one<br>two</p>");
         assert_eq!(to_markdown(&doc), "one\\\ntwo");
+    }
+
+    #[test]
+    fn line_breaks_stay_in_their_cell_heading_and_paragraph() {
+        // A cell and a heading are one line in Markdown: a backslash at its
+        // end is no break there.
+        for md in ["| a<br>b |\n| --- |\n| c<br>**d<br>e** |", "# a<br>b\n\nc"] {
+            let copied = to_markdown(&doc(md));
+            assert_eq!(copied, md);
+            assert_eq!(doc(&copied), doc(md));
+        }
+        // A line after a break starts no list, heading or rule.
+        for text in ["- b", "+ b", "1. b", "---", "==="] {
+            let source = Parser::new().html(&format!("<p>a<br>{text}</p>"));
+            let copied = to_markdown(&source);
+            assert_eq!(doc(&copied), source, "{copied}");
+        }
     }
 
     #[test]
