@@ -67,7 +67,8 @@ use nsh_core::{
     scroll::{
         EdgeFade, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
         indicator_span_within, projected, rate, reveal_focus_delta, snap_duration, thumb_place,
-        thumb_scroll, visible_bar_shift, visible_edges, wheel_glide::Glide,
+        thumb_scroll, visible_bar_shift, visible_edges,
+        wheel_glide::{Glide, Notches},
     },
 };
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained};
@@ -4051,6 +4052,12 @@ pub(crate) fn wheel(
                 glide.map(|glide| (glide, prev.into())),
                 pos(s).into(),
                 d.into(),
+                // A mouse's lines are its notches, more of them in one
+                // event as the system accelerates.
+                Notches::new(
+                    d.along(s.horizontal).abs() / (crate::input::WHEEL_LINE * k),
+                    time,
+                ),
                 at,
                 |from, d| stop_at_edges(from.into(), d.into(), (min, max)).into(),
             );

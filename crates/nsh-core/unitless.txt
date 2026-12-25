@@ -316,6 +316,10 @@ scroll::wheel_glide::Glide::new(now)                             # time
 scroll::wheel_glide::Glide::notch(now)                           # time
 scroll::wheel_glide::Glide::retargeted(now)                      # time
 scroll::wheel_glide::Glide::value(now)                           # time
+scroll::wheel_glide::Notches.count                               # a number of notches
+scroll::wheel_glide::Notches.time                                # time (milliseconds)
+scroll::wheel_glide::Notches::new(count)                         # a number of notches
+scroll::wheel_glide::Notches::new(time)                          # time (milliseconds)
 selection::ListedText.zoom                                       # a zoom scale factor
 selection::TextTree::content_offset ->                           # a zoom scale factor (the offset it gives is typed)
 shader::UniformValue::Number.0                                  # a uniform's value, whatever the app's program makes of it

@@ -68,7 +68,10 @@
   reduces motion. `wheelMomentum` glides them with momentum in its place, under the same conditions (`Glide::notch`):
   a notch moves part of its way at once and decays over the rest, a run's speed lengthens its notches (`FEELS`), and
   a fast run coasts on for a time at its speed (`COAST_*`), critically damped, so the speed only falls after the last
-  notch; a turn drops what is left, and a pause (`RUN_GAP`) starts a new run.
+  notch; a turn drops what is left, and a pause (`RUN_GAP`) starts a new run. Speeds and a run's length are in notches,
+  not points, so a slow wheel goes line by line however long a line is (a tenth of a window on Linux, `wheelLineHeight`
+  anywhere). Each backend hands the glide how many notches an event turned and when (`Notches`: the event's own time,
+  except on GPUI, whose events have none); the parts a high-resolution wheel sends count once they add up to a notch.
   `wheelLineHeight` sets a wheel line's length in points instead of the platform's (each backend hands `wheel_line`
   its own line). iOS, Android and the web ignore all three: their scroll views are the system's and the browser's,
   whose wheels already scroll as theirs do. With a

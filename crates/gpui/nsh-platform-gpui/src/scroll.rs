@@ -28,7 +28,9 @@ use nsh_core::{
     Color, Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size,
     StickyCell, ViewKind,
     geometry::{Percentage, Radians, point},
-    scroll::{self as shared, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
+    scroll::{
+        self as shared, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState, wheel_glide::Notches,
+    },
 };
 use rustc_hash::FxHashSet;
 
@@ -782,21 +784,23 @@ pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
-/// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
-/// each axis: in the view's own lines (`wheelLineHeight`), and gliding on
-/// a `smoothWheel` view unless the system reduces motion. `None` once it
-/// glides, else the notch for the platform's own wheel to take.
+/// A mouse wheel's notch of `(dx, dy)` points (`notches` of them), `line`
+/// points a line along each axis: in the view's own lines
+/// (`wheelLineHeight`), and gliding on a `smoothWheel` view unless the
+/// system reduces motion. `None` once it glides, else the notch for the
+/// platform's own wheel to take.
 pub(crate) fn wheel_notch(
     surface: &Rc<Surface>,
     view: &NshView,
     dx: f32,
     dy: f32,
     line: Point<Points>,
+    notches: Notches,
 ) -> Option<(f32, f32)> {
     let host = Host::new(surface, view);
     let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
     if !surface.environment.get().reduce_motion && shared::smooth_wheel(&host) {
-        shared::wheel_smooth(&host, d);
+        shared::wheel_smooth(&host, d, notches);
         return None;
     }
     Some((d.x.0, d.y.0))

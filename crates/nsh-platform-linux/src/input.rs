@@ -71,6 +71,7 @@ use nsh_core::{
         Link, PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, TapCounter, VelocityTracker,
         WheelLatch, WheelStep, ZOOM_IDLE, has_press, laid_out, latch_holds, transforms,
     },
+    scroll::wheel_glide::Notches,
     tailwind::state::{HOVERED, PRESSED},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -4042,8 +4043,9 @@ fn wheel_input(
                         Points(notch(s.frame.size.height.0)),
                     )
                 };
-                match crate::scroll::wheel_notch(surface, &view, dx * line.x.0, dy * line.y.0, line)
-                {
+                let turned = Notches::new(dx.abs().max(dy.abs()), time);
+                let (dx, dy) = (dx * line.x.0, dy * line.y.0);
+                match crate::scroll::wheel_notch(surface, &view, dx, dy, line, turned) {
                     Some(d) => d,
                     None => return true,
                 }
