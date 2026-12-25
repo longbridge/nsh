@@ -503,14 +503,38 @@ impl<M: TextEngine> Core<M> {
             anchor += clamped - list.offset;
             list.offset = clamped;
         }
-        // A row growing under its own layout animation (a reveal) moves
-        // the end while its frames slide: a scroll to the new end would
-        // land at once, ahead of them, so the list keeps its place.
+        // A row or section growing along the list's axis under its own
+        // layout animation (a reveal) moves the end while its frames slide:
+        // a scroll to the new end would land at once, ahead of them, so the
+        // list keeps its place. A cross-axis or frame-only animation inside
+        // a cell does not push the end along.
         let revealing = !self.scoped_layout.is_empty() && {
+            let ratio = main_of(self.frame_ratio());
+            // A box's rounded extent can vary by 1 device pixel as content above
+            // shifts its origin; require growth beyond 1 device pixel to count as
+            // a reveal.
+            let one_px = if ratio > 0.0 { 1.01 / ratio } else { 0.0 };
             let scoped = &self.scoped_layout;
-            scoped.iter().any(|&(scope, ..)| {
-                self.key(scope)
-                    .is_ok_and(|k| k != key && self.is_within(k, key))
+            scoped.iter().any(|&(scope, _, own_frame)| {
+                if own_frame {
+                    return false;
+                }
+                let Ok(k) = self.key(scope) else {
+                    return false;
+                };
+                if k == key || !self.is_within(k, key) {
+                    return false;
+                }
+                let size = self.nodes[k as usize].frame.size;
+                let prev = if horizontal {
+                    size.width.0
+                } else {
+                    size.height.0
+                };
+                let prev = if prev.is_nan() { 0.0 } else { prev };
+                self.nodes[k as usize]
+                    .layout
+                    .is_some_and(|layout| main_of(self.rounded_layout(layout).size) - prev > one_px)
             })
         };
         let list = self.nodes[key as usize].list.as_mut().expect("list");

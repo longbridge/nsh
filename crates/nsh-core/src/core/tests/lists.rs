@@ -1802,6 +1802,218 @@ fn an_inverted_list_whose_viewport_and_header_grow_together_stays_at_its_end() {
 }
 
 #[test]
+fn follow_end_tracks_streaming_growth_during_a_label_animation() {
+    let (mut c, last) = list_following_its_end(false);
+    let label = |width| {
+        [
+            ("width", StyleValue::Number(width)),
+            ("height", StyleValue::Number(20.0)),
+        ]
+    };
+    apply(&mut c, styled_view(3, last, &label(40.0)));
+    c.commit();
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: 3,
+                command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+            },
+            style_op(3, &label(90.0)),
+        ],
+    );
+    assert_eq!(last_row_resized(&mut c, last, 200.0).1, [150.0]);
+    assert_eq!(last_row_resized(&mut c, last, 220.0).1, [20.0]);
+}
+
+#[test]
+fn follow_end_ignores_single_pixel_rounding_on_fractional_animated_label() {
+    for (scale, step_growth) in [(2.0_f32, 22.4_f32), (1.0_f32, 100.4_f32)] {
+        let (mut c, last) = list_following_its_end(false);
+        at_ratio(&mut c, scale);
+        let mut ops = vec![style_op(last, &[("height", StyleValue::Null)])];
+        ops.extend(styled_view(
+            3,
+            last,
+            &[("height", StyleValue::Number(50.0))],
+        ));
+        ops.extend(styled_view(
+            4,
+            last,
+            &[
+                ("width", StyleValue::Number(40.0)),
+                ("height", StyleValue::Number(18.7)),
+            ],
+        ));
+        apply(&mut c, ops);
+        if let Some(batch) = c.commit() {
+            let mut offset = 100.0 * 50.0 - 400.0;
+            for item in &batch.items {
+                if let MountItem::ScrollBy { id: 2, dy, .. } = item {
+                    offset += dy.0;
+                }
+            }
+            c.set_scroll_offset(2, point(px(0.0), px(offset)), u32::MAX);
+            c.commit();
+        }
+
+        // Stream fractional growth above the 18.7pt animated label across multiple commits
+        // so its rounded height oscillates by 1 device pixel while its width animates.
+        let mut h = 50.0_f32;
+        for step in 0..6 {
+            h += step_growth;
+            let width = if step % 2 == 0 { 90.0 } else { 40.0 };
+            apply(
+                &mut c,
+                vec![
+                    style_op(3, &[("height", StyleValue::Number(h))]),
+                    Op::Command {
+                        id: 4,
+                        command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+                    },
+                    style_op(
+                        4,
+                        &[
+                            ("width", StyleValue::Number(width)),
+                            ("height", StyleValue::Number(18.7)),
+                        ],
+                    ),
+                ],
+            );
+            let batch = c.commit().unwrap();
+            let followed = batch.items.iter().any(|item| {
+                matches!(
+                    item,
+                    MountItem::ScrollBy { id: 2, dy, .. } if dy.0 > 0.0
+                )
+            }) || !scroll_tos(&batch).is_empty();
+            assert!(
+                followed,
+                "1px rounding jitter on fractional label must not suppress follow_end (scale={scale}, step={step})"
+            );
+        }
+    }
+}
+
+#[test]
+fn follow_end_keeps_its_place_for_main_axis_reveals_in_rows_and_footer() {
+    // Row's own root view grows 50 -> 350 under its own animateLayout.
+    {
+        let (mut c, last) = list_following_its_end(false);
+        apply(
+            &mut c,
+            styled_view(3, last, &[("height", StyleValue::Number(50.0))]),
+        );
+        c.commit();
+        apply(
+            &mut c,
+            vec![
+                Op::Command {
+                    id: 3,
+                    command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+                },
+                style_op(3, &[("height", StyleValue::Number(350.0))]),
+            ],
+        );
+        assert!(last_row_resized(&mut c, last, 350.0).1.is_empty());
+    }
+    // Padded closed region (height 0 + 8pt vertical padding = 16pt) reveals to 166pt.
+    {
+        let (mut c, last) = list_following_its_end(false);
+        apply(
+            &mut c,
+            styled_view(
+                3,
+                last,
+                &[
+                    ("height", StyleValue::Number(0.0)),
+                    ("paddingTop", StyleValue::Number(8.0)),
+                    ("paddingBottom", StyleValue::Number(8.0)),
+                ],
+            ),
+        );
+        c.commit();
+        apply(
+            &mut c,
+            vec![
+                Op::Command {
+                    id: 3,
+                    command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+                },
+                style_op(
+                    3,
+                    &[
+                        ("height", StyleValue::Number(150.0)),
+                        ("paddingTop", StyleValue::Number(8.0)),
+                        ("paddingBottom", StyleValue::Number(8.0)),
+                    ],
+                ),
+            ],
+        );
+        assert!(last_row_resized(&mut c, last, 200.0).1.is_empty());
+    }
+    // Panel mounted in the same commit as its reveal (previous frame is NaN).
+    {
+        let (mut c, last) = list_following_its_end(false);
+        let mut ops = styled_view(3, last, &[("height", StyleValue::Number(150.0))]);
+        ops.push(Op::Command {
+            id: 3,
+            command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+        });
+        apply(&mut c, ops);
+        assert!(last_row_resized(&mut c, last, 200.0).1.is_empty());
+    }
+    // Collapsible region in the list's footer reveals.
+    {
+        let (mut c, _last) = list_following_its_end(false);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Cell,
+                },
+                Op::SetProp {
+                    id: 3,
+                    prop: Prop::Slot(CellSlot::Footer),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::View,
+                },
+                style_op(4, &[("height", StyleValue::Number(30.0))]),
+                Op::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        let at = scrolled(&batch, 4600.0);
+        c.set_scroll_offset(2, point(px(0.0), px(at)), u32::MAX);
+        c.commit();
+        apply(
+            &mut c,
+            vec![
+                Op::Command {
+                    id: 4,
+                    command: Command::LayoutAnimation(crate::LayoutAnimation::LINEAR),
+                },
+                style_op(4, &[("height", StyleValue::Number(180.0))]),
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(scrolled(&batch, at), at);
+    }
+}
+
+#[test]
 fn follow_end_keeps_its_place_while_the_last_row_reveals() {
     // #2218: a scroll to the new end lands at once while the row slides
     // open, so the content above jumps by the row's growth.
