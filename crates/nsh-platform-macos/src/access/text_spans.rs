@@ -6,14 +6,15 @@ use std::{collections::BTreeMap, ops::Range, rc::Rc, sync::Arc};
 use nsh_core::{AttributedText, NodeId};
 use nsh_platform_apple::text_access::{has_pressable_links, stretches};
 use objc2::{
-    DefinedClass, MainThreadOnly, define_class, msg_send,
+    DefinedClass, MainThreadOnly, Message, define_class, msg_send,
     rc::{Retained, Weak},
     runtime::{AnyObject, Sel},
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityElement, NSAccessibilityLinkRole,
-    NSAccessibilityStaticTextRole, NSView,
+    NSAccessibility, NSAccessibilityElement, NSAccessibilityFocusedUIElementChangedNotification,
+    NSAccessibilityLinkRole, NSAccessibilityPostNotification, NSAccessibilityStaticTextRole,
+    NSView,
 };
 use objc2_foundation::{NSArray, NSRange, NSRect, NSString};
 
@@ -83,6 +84,14 @@ define_class!(
             })
         }
 
+        #[unsafe(method(isAccessibilityFocused))]
+        fn focused(&self) -> bool {
+            crate::access::on_main(|| {
+                self.ivars().identity.0.zip(self.resolve()).is_some_and(|(node, (view, _, _))|
+                    view.focused_link() == Some(node))
+            })
+        }
+
         #[unsafe(method(isAccessibilityEnabled))]
         fn enabled(&self) -> bool {
             crate::access::on_main(|| {
@@ -148,7 +157,7 @@ impl TextSpan {
         let node = self.ivars().identity.0?;
         let (view, _, _) = self.resolve()?;
         let surface = view.surface()?;
-        crate::input::accessibility_span_events(&surface, &view, node)
+        crate::input::span_events(&surface, &view, node)
     }
 }
 
@@ -380,6 +389,32 @@ pub(crate) fn children(
     ordered.sort_by_key(|(at, _)| *at);
     let elements: Vec<_> = ordered.into_iter().map(|(_, element)| element).collect();
     Some(NSArray::from_retained_slice(&elements))
+}
+
+/// The element of the link of `view` that has the keyboard focus
+/// ([`crate::links`]), a link over several stretches by its first.
+pub(crate) fn focused(view: &NshView) -> Option<Retained<AnyObject>> {
+    let link = view.focused_link()?;
+    let snapshot = snapshot(view)?;
+    let index = *snapshot.identities.get(&(Some(link), 0))?;
+    Some(snapshot.elements.objectAtIndex(index))
+}
+
+/// The keyboard focus moved between the links of `view`, or to it from one:
+/// AppKit, whose first responder is the same view, tells no client.
+pub(crate) fn focus_moved(view: &NshView) {
+    if !super::asked() {
+        return;
+    }
+    let element = focused(view).unwrap_or_else(|| view.as_object().retain());
+    // SAFETY: an accessibility element of ours and an immutable AppKit
+    // notification name.
+    unsafe {
+        NSAccessibilityPostNotification(
+            &element,
+            NSAccessibilityFocusedUIElementChangedNotification,
+        );
+    }
 }
 
 pub(crate) fn is_static(element: &AnyObject) -> bool {

@@ -155,7 +155,8 @@ struct Shown {
 /// The focus to restore when an alert closes ([`Shown::focus_before`]).
 struct FocusBefore {
     window: objc2::rc::Weak<objc2_app_kit::NSWindow>,
-    view: Option<objc2::rc::Weak<NSView>>,
+    /// The view that had it, and which of its stops of Tab that was.
+    view: Option<(objc2::rc::Weak<NSView>, crate::links::Stop)>,
 }
 
 /// Where an alert shows ([`show_dialog`]).
@@ -1453,10 +1454,15 @@ fn focused_view(window: &objc2_app_kit::NSWindow) -> Option<Retained<NSView>> {
 fn focus_before(surface: &Surface) -> Option<FocusBefore> {
     let window = surface.root.ns().window()?;
     let root = crate::input::root_in(surface, &window);
-    let view = focused_view(&window).filter(|v| !std::ptr::eq(&**v, root.ns()));
+    let view = focused_view(&window)
+        .filter(|v| !std::ptr::eq(&**v, root.ns()))
+        .and_then(|v| crate::view::NshView::from_ns(&v));
     Some(FocusBefore {
         window: objc2::rc::Weak::from_retained(&window),
-        view: view.map(|v| objc2::rc::Weak::from_retained(&v)),
+        view: view.map(|v| {
+            let stop = crate::links::focused_stop(&v);
+            (objc2::rc::Weak::new(v.ns()), stop)
+        }),
     })
 }
 
@@ -1472,14 +1478,14 @@ fn restore_focus(surface: &Surface, before: &FocusBefore) {
     let previous = before
         .view
         .as_ref()
-        .and_then(|w| w.load())
-        .filter(|v| {
+        .and_then(|(view, stop)| Some((view.load()?, *stop)))
+        .filter(|(v, _)| {
             v.window().is_some_and(|w| std::ptr::eq(&*w, &*window))
                 && !v.isHiddenOrHasHiddenAncestor()
         })
-        .and_then(|v| crate::view::NshView::from_ns(&v));
+        .and_then(|(v, stop)| Some((crate::view::NshView::from_ns(&v)?, stop)));
     let now = focused_view(&window);
-    if let Some(view) = previous {
+    if let Some((view, stop)) = previous {
         if now.as_deref().is_some_and(|n| std::ptr::eq(n, view.ns())) {
             return;
         }
@@ -1488,8 +1494,8 @@ fn restore_focus(surface: &Surface, before: &FocusBefore) {
                 crate::text_input::focus(&view);
                 return;
             }
-        } else if crate::input::is_key_stop(&view)
-            && crate::popup::make_first_responder(&window, Some(view.ns()))
+        } else if crate::links::takes(&view, stop)
+            && crate::links::move_to(&window, view.ns(), stop)
         {
             return;
         }

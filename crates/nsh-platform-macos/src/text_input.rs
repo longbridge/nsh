@@ -102,6 +102,7 @@ use objc2_foundation::{
 use objc2_quartz_core::{CALayer, CAShapeLayer};
 
 use crate::{
+    links::Stop,
     surface::Surface,
     view::{NshView, ns_rect},
 };
@@ -1388,6 +1389,7 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
         return false;
     };
     let scope = crate::navigation::focus_scope(surface);
+    crate::links::settle(surface);
     let order = KeyLoop::new(surface, &window);
     // An editor whose pad is raised above transformed views (`place_pad`)
     // sits in the loop beside the highest of them, away from its input:
@@ -1400,6 +1402,14 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
         Some(input) => Retained::from(input.ns()),
         None => Retained::from(from),
     };
+    // A text can have more stops than itself: the links in it.
+    let text = NshView::from_ns(&start).filter(|_| !leave);
+    if let Some(stop) = text
+        .as_ref()
+        .and_then(|t| crate::links::beside(t, backward))
+    {
+        return crate::links::move_to(&window, &start, stop);
+    }
     let mut at = start.clone();
     // Bounded: a loop always comes back, but a broken one must not hang.
     for _ in 0..1 << 16 {
@@ -1409,7 +1419,8 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
         // A raised field can come between its input and the end of the
         // panel. Pass over it until we return to the input's own place.
         if next == start {
-            return false;
+            let stop = text.and_then(|t| crate::links::around(&t, backward));
+            return stop.is_some_and(|stop| crate::links::move_to(&window, &start, stop));
         }
         if raised_input(&next).is_some() {
             at = next;
@@ -1418,25 +1429,29 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
         let (target, stop) = match raised_editor(&next) {
             Some((input, editor)) => {
                 let stop = input.seen_by_keys() && held_stop(&editor);
-                (editor, stop)
+                (editor, stop.then_some(Stop::View))
             }
             None if crate::view::is_ours(&next) => {
                 let stop =
-                    NshView::from_ns(&next).is_some_and(|view| crate::input::is_key_stop(&view));
+                    NshView::from_ns(&next).and_then(|view| crate::links::reached(&view, backward));
                 (next.clone(), stop)
             }
             None => {
                 let stop = held_seen(&next) && held_stop(&next);
-                (next.clone(), stop)
+                (next.clone(), stop.then_some(Stop::View))
             }
         };
-        let stop = stop && target.canBecomeKeyView();
         // A text view's clip view comes right before it in the loop and
-        // gives the focus back to it: skip the views around `from`.
-        if stop
+        // gives the focus back to it: skip the views around `from`. A link
+        // is around nothing, though its text can be (a view in the text).
+        let takes = |stop: &Stop| {
+            *stop != Stop::View
+                || (target.canBecomeKeyView()
+                    && !from.isDescendantOf(&next)
+                    && !start.isDescendantOf(&next))
+        };
+        if let Some(stop) = stop.filter(takes)
             && crate::view::is_descendant(&next, &scope)
-            && !from.isDescendantOf(&next)
-            && !start.isDescendantOf(&next)
             && !(leave && next.isDescendantOf(from))
         {
             let direction = if backward {
@@ -1445,7 +1460,7 @@ fn tab_walk(surface: &Surface, from: &NSView, backward: bool, leave: bool) -> bo
                 nsh_core::FocusDirection::Forward
             };
             return crate::native::moving_focus(direction, || {
-                crate::popup::make_first_responder(&window, Some(&target))
+                crate::links::move_to(&window, &target, stop)
             });
         }
         at = next;

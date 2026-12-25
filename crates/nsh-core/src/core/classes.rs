@@ -450,8 +450,14 @@ impl<M: TextEngine> Core<M> {
     /// tracks ([`MountItem::TrackStates`]), and `FOCUSED` whatever it
     /// tracks ([`crate::input::reported_states`]); see
     /// [`crate::tailwind::state`].
-    pub fn set_states(&mut self, id: NodeId, states: u16) {
+    pub fn set_states(&mut self, id: NodeId, mut states: u16) {
         let Ok(key) = self.key(id) else { return };
+        if self.is_text_span(key) {
+            // Of a link a platform reports the focus alone: its hover and
+            // press are the core's own ([`Self::span_state`]).
+            let kept = self.nodes[key as usize].states & (state::HOVERED | state::PRESSED);
+            states = states & state::FOCUSED | kept;
+        }
         self.set_node_states(key, states);
     }
 

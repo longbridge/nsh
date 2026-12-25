@@ -107,6 +107,8 @@ mod keymap_ime;
 #[cfg(target_os = "macos")]
 mod layout_animation_bench;
 #[cfg(target_os = "macos")]
+mod link_tab_stops;
+#[cfg(target_os = "macos")]
 mod mask_corners;
 #[cfg(target_os = "macos")]
 mod menu_copy;
@@ -436,6 +438,8 @@ fn main() {
                 input_line_height::run();
             } else if std::env::var_os("NSH_INPUT_TAB_STOPS_CHECK_ONLY").is_some() {
                 input_tab_stops::run();
+            } else if std::env::var_os("NSH_LINK_TAB_STOPS_CHECK_ONLY").is_some() {
+                link_tab_stops::run();
             } else if std::env::var_os("NSH_COMPONENT_FOCUS_CHECK_ONLY").is_some() {
                 component_focus::run();
             } else if std::env::var_os("NSH_NATIVE_LAYOUT_CHECK_ONLY").is_some() {
@@ -651,6 +655,7 @@ fn main() {
                 ime::run();
                 input_hidden::run();
                 input_tab_stops::run();
+                link_tab_stops::run();
                 component_focus::run();
                 mount::native_layout();
                 disabled_region_tab::run();

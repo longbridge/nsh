@@ -2336,12 +2336,19 @@ pub(crate) struct DrawnText {
     /// glyph backing store so dragging a selection never invalidates the
     /// off-thread IOSurface raster or forces main-thread CoreText redraws.
     selection_layer: RefCell<Option<Retained<CAShapeLayer>>>,
+    /// The link of it that has the keyboard focus, while the view is the
+    /// first responder for that link ([`crate::links`]).
+    pub(crate) focused_link: std::cell::Cell<Option<nsh_core::NodeId>>,
+    /// The ring around that link ([`crate::links::sync_ring`]).
+    pub(crate) link_ring: RefCell<Option<Retained<CAShapeLayer>>>,
 }
 
 impl Drop for DrawnText {
     fn drop(&mut self) {
-        if let Some(layer) = self.selection_layer.get_mut().take() {
-            crate::surface::quiet(|| layer.removeFromSuperlayer());
+        for layer in [&mut self.selection_layer, &mut self.link_ring] {
+            if let Some(layer) = layer.get_mut().take() {
+                crate::surface::quiet(|| layer.removeFromSuperlayer());
+            }
         }
     }
 }
@@ -2389,6 +2396,9 @@ pub(crate) fn set(
     let mut old = view.state_mut().text.take();
     let was = old.as_ref().is_some_and(|o| o.text.is_selectable());
     let cut = old.as_ref().is_some_and(|o| o.cut.get());
+    // Its link keeps the focus while it is there (`input::release_hidden_focus`).
+    let focused_link = old.as_ref().and_then(|o| o.focused_link.get());
+    let link_ring = old.as_ref().and_then(|o| o.link_ring.borrow_mut().take());
     // The area's selection is set again at the end of the batch; the same
     // content keeps its part until then.
     let area_range = old
@@ -2426,6 +2436,8 @@ pub(crate) fn set(
         area_range: std::cell::Cell::new(area_range),
         raster: std::cell::Cell::new(raster),
         selection_layer: RefCell::new(old_layer),
+        focused_link: std::cell::Cell::new(focused_link),
+        link_ring: RefCell::new(link_ring),
     }));
     if was != text.is_selectable() {
         // The I-beam.
@@ -2435,6 +2447,10 @@ pub(crate) fn set(
     view.restyle();
     if had_layer || has_selection {
         crate::surface::quiet(|| sync_selection(view));
+    }
+    if focused_link.is_some() {
+        // The link can stand elsewhere in it.
+        crate::links::sync_ring(view);
     }
 }
 
@@ -3283,6 +3299,43 @@ impl<'a> LineBox<'a> {
         }
     }
 
+    /// How far above and below the baseline the runs of the characters
+    /// `a..b` reach by their own fonts, whatever line height they stand in.
+    fn reach(&self, a: CFIndex, b: CFIndex) -> (CGFloat, CGFloat) {
+        let (mut up, mut down): (CGFloat, CGFloat) = (0.0, 0.0);
+        // SAFETY: the line's own run array (of CTRuns).
+        let runs = unsafe { self.line.glyph_runs() };
+        for i in 0..runs.count() {
+            // SAFETY: an index within the array.
+            let run = unsafe { &*runs.value_at_index(i).cast::<CTRun>() };
+            let (mut first, mut ascent, mut descent) = (CGPoint::ZERO, 0.0, 0.0);
+            // SAFETY: a valid run with a glyph, one position into a
+            // one-point buffer and valid out pointers.
+            unsafe {
+                let range = run.string_range();
+                if run.glyph_count() == 0
+                    || range.location >= b
+                    || range.location + range.length <= a
+                {
+                    continue;
+                }
+                run.positions(
+                    CFRange {
+                        location: 0,
+                        length: 1,
+                    },
+                    NonNull::from(&mut first),
+                );
+                run.typographic_bounds(WHOLE, &mut ascent, &mut descent, std::ptr::null_mut());
+            }
+            // A shifted run (`verticalAlign`) stands off the baseline by
+            // its position.
+            up = up.max(ascent + first.y);
+            down = down.max(descent - first.y);
+        }
+        (up, down)
+    }
+
     /// Fills `spans` with the stretches of x the characters `a..b` cover,
     /// left to right, adjacent ones joined: one per run (bidirectional text
     /// splits a range), through the line's end when the range goes on past
@@ -3593,6 +3646,42 @@ pub(crate) fn range_rects(state: &crate::view::ViewState, start: u32, end: u32) 
         return Vec::new();
     };
     selection_rects(layout, drawn.content, (start, end))
+}
+
+/// The boxes (view coordinates) around those of the characters `start..end`
+/// that show, on each line they are on: as high as their fonts, not the line
+/// height, as a browser outlines a link. None where `numberOfLines` cut them
+/// away.
+pub(crate) fn drawn_boxes(state: &crate::view::ViewState, start: u32, end: u32) -> Vec<CGRect> {
+    let Some(drawn) = state.text.as_ref() else {
+        return Vec::new();
+    };
+    let Some(layout) = drawn.layout.downcast::<CoreTextLayout>() else {
+        return Vec::new();
+    };
+    let origin = drawn.content.origin;
+    let (x, y) = (origin.x.0 as CGFloat, origin.y.0 as CGFloat);
+    let mut boxes = Vec::new();
+    let mut spans = Vec::new();
+    for shown in drawn.text.visible_ranges(start..end) {
+        let (a, b) = (shown.start as CFIndex, shown.end as CFIndex);
+        for (line, laid) in line_boxes(layout).zip(&layout.lines) {
+            if b <= line.start || line.end <= a {
+                continue;
+            }
+            line.spans(a, b, &mut spans);
+            let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
+                continue;
+            };
+            let (up, down) = line.reach(a, b);
+            let baseline = y + layout.height - laid.origin.y;
+            boxes.push(CGRect::new(
+                CGPoint::new(x + first.0, baseline - up),
+                CGSize::new(last.1 - first.0, up + down),
+            ));
+        }
+    }
+    boxes
 }
 
 /// The rectangles (view coordinates) the selected `range` covers: the
@@ -6590,6 +6679,8 @@ mod tests {
             area_range: Cell::new(None),
             raster: Cell::new(None),
             selection_layer: std::cell::RefCell::new(None),
+            focused_link: std::cell::Cell::new(None),
+            link_ring: std::cell::RefCell::new(None),
         }));
 
         // Draws in a layer of `w` by `h`; `dirty` is the height a partial

@@ -1315,8 +1315,13 @@ define_class!(
             // because AppKit calls this during display cycles (`_resetDragMargins`),
             // where `input::enter` or `window::blocked`'s beep must not run, while
             // views in a window under a modal dialog still refuse first responder.
+            //
+            // A text takes it for a link of its own only while the focus
+            // moves there (`crate::links::move_to`), not on a click.
             let view = NshView(self.retain());
-            (self.is_window_root() || crate::input::is_key_stop(&view))
+            (self.is_window_root()
+                || view.focused_link().is_some()
+                || crate::input::is_key_stop(&view))
                 && self
                     .root_surface(Self::unblocked_content_surface)
                     .is_some_and(|s| !(crate::text_input::editing(&s) && clicking(self.mtm())))
@@ -1331,15 +1336,19 @@ define_class!(
                 // A component whose own views had the focus loses it
                 // (AppKit's key view loop moved it here).
                 crate::native::focus_moved(Some(self));
-                crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, true);
-                // The stops Tab reaches report it, as inputs do.
-                if !self.is_window_root() {
-                    surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
-                    // A stop the keyboard or the app focuses scrolls into
-                    // view, as a field does; one a click or the pointer
-                    // focuses is where the pointer is already, and stays.
-                    if !pressing(self.mtm()) && !crate::input::focusing_in_place() {
-                        crate::scroll::reveal(&surface, &view);
+                if let Some(link) = view.focused_link() {
+                    crate::links::focused(&surface, &view, link);
+                } else {
+                    crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, true);
+                    // The stops Tab reaches report it, as inputs do.
+                    if !self.is_window_root() {
+                        surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
+                        // A stop the keyboard or the app focuses scrolls into
+                        // view, as a field does; one a click or the pointer
+                        // focuses is where the pointer is already, and stays.
+                        if !pressing(self.mtm()) && !crate::input::focusing_in_place() {
+                            crate::scroll::reveal(&surface, &view);
+                        }
                     }
                 }
             }
@@ -1361,13 +1370,17 @@ define_class!(
                 let view = NshView(self.retain());
                 // The composition does not outlive the focus.
                 crate::text_input::custom_cancel_view(&surface, &view);
-                // Not when leaving the tree: its focus went unannounced
-                // (`input::removed`).
-                let focused = view.state().states & nsh_core::tailwind::state::FOCUSED != 0;
-                crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, false);
-                // The stops Tab reaches report it, as inputs do.
-                if focused && !self.is_window_root() {
-                    surface.event(view.id(), nsh_core::EventKind::Blur, nsh_core::EventPayload::None);
+                if let Some(link) = view.focus_link(None) {
+                    crate::links::blurred(&surface, &view, link);
+                } else {
+                    // Not when leaving the tree: its focus went unannounced
+                    // (`input::removed`).
+                    let focused = view.state().states & nsh_core::tailwind::state::FOCUSED != 0;
+                    crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, false);
+                    // The stops Tab reaches report it, as inputs do.
+                    if focused && !self.is_window_root() {
+                        surface.event(view.id(), nsh_core::EventKind::Blur, nsh_core::EventPayload::None);
+                    }
                 }
             }
             accepted
@@ -1696,6 +1709,17 @@ define_class!(
                 // SAFETY: NSResponder's own handling (beeps at the end).
                 unsafe { msg_send![super(self), keyDown: event] }
             }
+        }
+
+        // The focus is on a link's element, not on the text around it.
+        #[unsafe(method_id(accessibilityFocusedUIElement))]
+        fn accessibility_focused_element(&self) -> Option<Retained<AnyObject>> {
+            crate::access::on_main(|| {
+                crate::access::text_spans::focused(&NshView(self.retain())).or_else(|| {
+                    // SAFETY: NSView's own answer.
+                    unsafe { msg_send![super(self), accessibilityFocusedUIElement] }
+                })
+            })
         }
 
         // `AXPress`: what accessibility clients press a button with.
@@ -2371,7 +2395,9 @@ define_class!(
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn view_did_change_effective_appearance(&self) {
-            crate::decor::apply_drop_shadow(&NshView(self.retain()));
+            let view = NshView(self.retain());
+            crate::decor::apply_drop_shadow(&view);
+            crate::links::sync_ring(&view);
             if let Some(surface) = self.surface() {
                 crate::system::appearance_changed(&surface);
             }
@@ -3399,6 +3425,21 @@ impl NshView {
     pub(crate) fn weak(&self) -> objc2::rc::Weak<ViewObj> {
         self.ivars().weakly_held.set(true);
         objc2::rc::Weak::from_retained(&self.0)
+    }
+
+    /// The link of its text that has the keyboard focus, if one does.
+    pub(crate) fn focused_link(&self) -> Option<NodeId> {
+        self.try_state()?.text.as_ref()?.focused_link.get()
+    }
+
+    /// Has it be the first responder for `link` of its text, the ring around
+    /// it (`None`: for itself); the link it was that for.
+    pub(crate) fn focus_link(&self, link: Option<NodeId>) -> Option<NodeId> {
+        let had = self.try_state()?.text.as_ref()?.focused_link.replace(link);
+        if had != link {
+            crate::links::sync_ring(self);
+        }
+        had
     }
 
     /// Whether this handle is all that keeps the view alive.
@@ -5871,6 +5912,21 @@ impl NshView {
         }
     }
 
+    /// Makes it (and its sibling leaves) views again, though it can be a
+    /// leaf: only a view takes the keyboard focus ([`crate::links`]).
+    pub(crate) fn materialize(&self) {
+        if !self.is_leaf_layer() {
+            return;
+        }
+        let Some(parent) = self.parent_view() else {
+            return;
+        };
+        if parent.is_cell_leaf() {
+            parent.materialize_cell();
+        }
+        parent.materialize_leaves();
+    }
+
     /// Makes it (and its sibling leaves) views again once something needs
     /// it to be one: a listener, props or tracked states.
     pub(crate) fn settle_leaf(&self) {
@@ -5899,10 +5955,7 @@ impl NshView {
             if self.kind() == ViewKind::View {
                 return self.materialize_cell();
             }
-            if parent.is_cell_leaf() {
-                parent.materialize_cell();
-            }
-            parent.materialize_leaves();
+            self.materialize();
         }
     }
 
