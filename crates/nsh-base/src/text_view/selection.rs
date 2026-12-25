@@ -813,7 +813,16 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                     out.push(' ');
                     let mut text = String::new();
                     md_inlines(&cell.content, &mut text);
-                    out.push_str(&text.replace('|', "\\|").replace('\n', " "));
+                    // Plain text is already escaped. Inline code and link
+                    // destinations can still contain a bare separator.
+                    let mut escaped = false;
+                    for c in text.chars() {
+                        if c == '|' && !escaped {
+                            out.push('\\');
+                        }
+                        out.push(if c == '\n' { ' ' } else { c });
+                        escaped = c == '\\' && !escaped;
+                    }
                     out.push_str(" |");
                 }
             };
@@ -1568,6 +1577,14 @@ mod tests {
             sel(md, "Alpha bold $x^2$ omega", TextSelectionFormat::Html)
                 .contains("<strong>bold</strong>"),
         );
+    }
+
+    #[test]
+    fn copied_pipes_stay_in_the_cell() {
+        let html = "<table><tr><th>A</th><th>B</th></tr><tr><td>a|b</td><td><code>c|d</code></td></tr></table>";
+        let md = to_markdown(&Parser::new().html(html));
+        assert_eq!(md, "| A | B |\n| --- | --- |\n| a\\|b | `c\\|d` |");
+        assert_eq!(doc(&md).plain_text(), "A\tB\na|b\tc|d");
     }
 
     #[test]
