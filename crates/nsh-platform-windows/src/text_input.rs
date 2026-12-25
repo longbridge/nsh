@@ -11491,7 +11491,6 @@ mod tests {
             vk, down: true, repeat: false, modifiers, scan: 0, extended: false,
             sys: false, time: None, translated: false,
         };
-        let ctrl = Modifiers { ctrl: true, ..Default::default() };
         let surface = Surface::new(Default::default());
         surface.record_events();
         let view = NshView::new(14, nsh_core::ViewKind::Input);
@@ -11502,41 +11501,61 @@ mod tests {
             let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
             input.send(EM_REPLACESEL, 1, wide.as_ptr() as isize);
         };
-        config(&surface, &view, &InputConfig { max_length: Some(3), multiline, ..Default::default() });
+        config(&surface, &view, &InputConfig { multiline, ..Default::default() });
         set_focus(&surface, Some(&view));
         value(&view, "abc", 0);
         input.with_editor(Editor::take_notes);
-        let last = |n: usize| {
-            let len = input.units().len();
-            input.send(EM_SETSEL, len.saturating_sub(n), len as isize);
-        };
         let mut typed = String::new();
-        for step in steps.chars() {
+        for step in steps.split(' ') {
             typed = input.text();
-            match step {
-                'V' => { value(&view, "abc", input.count.get()); input.with_editor(Editor::take_notes); }
-                'A' => { key(&surface, &key_event(0x41, ctrl)); }
-                'x' => char_input(&surface, "x"),
-                'z' => char_input(&surface, "z"),
-                'w' => char_input(&surface, "xyz"),
-                'P' => std::thread::sleep(std::time::Duration::from_millis(40)),
-                'Q' => std::thread::sleep(std::time::Duration::from_millis(1000)),
-                'I' => insert("你好世界"),
-                'C' => insert("世界"),
-                'i' => insert("y"),
-                'j' => insert_text(&view, "y"),
-                'p' => { process(&surface, &view, &input); }
-                'N' => { input.with_editor(Editor::start_composition); }
-                'T' => for unit in "nihao".encode_utf16() { input.send(WM_CHAR, unit as usize, 1); },
-                's' => last(5),
-                'l' => last(1),
-                'e' => last(0),
-                'E' => { input.with_editor(Editor::end_composition); }
-                'B' => { key(&surface, &key_event(VK_BACK.0, Modifiers::default())); }
-                'Z' => { key(&surface, &key_event(0x5A, ctrl)); }
-                'Y' => { key(&surface, &key_event(0x59, ctrl)); }
-                'R' => { input.send(EM_REDO, 0, 0); }
-                'O' => { input.send(0x00CD, 0, 0); }
+            let (name, arg) = step.split_once(':').unwrap_or((step, ""));
+            let vk = || usize::from_str_radix(arg, 16).unwrap();
+            match name {
+                "down" => { input.send(WM_KEYDOWN, vk(), 1); }
+                "up" => { input.send(WM_KEYUP, vk(), 1 | (3 << 30)); }
+                "key" => { key(&surface, &key_event(vk() as u16, Modifiers::default())); }
+                "type" => char_input(&surface, arg),
+                "wmchar" => for unit in arg.encode_utf16() { input.send(WM_CHAR, unit as usize, 1); },
+                "ins" => insert(arg),
+                "insp" => { insert(arg); process(&surface, &view, &input); }
+                "sleep" => std::thread::sleep(std::time::Duration::from_millis(arg.parse().unwrap())),
+                "stop" => { input.send(EM_STOPGROUPTYPING, 0, 0); }
+                "noctf" => { input.send(0x04CC, 0, 0x10000); }
+                "nospell" => {
+                    let lang = input.send(0x0479, 0, 0).0.0 as u32;
+                    input.send(0x0478, 0, (lang & !0x0800) as isize);
+                }
+                "noautofont" => {
+                    let lang = input.send(0x0479, 0, 0).0.0 as u32;
+                    input.send(0x0478, 0, (lang & !0x0002) as isize);
+                }
+                "settextex" => {
+                    // ST_KEEPUNDO | ST_SELECTION, UTF-16.
+                    let st = [3u32, 1200];
+                    let wide: Vec<u16> = arg.encode_utf16().chain(Some(0)).collect();
+                    input.send(0x0461, st.as_ptr() as usize, wide.as_ptr() as isize);
+                }
+                "tomset" | "tomtype" | "tomwrap" => {
+                    use windows::{Win32::UI::Controls::RichEdit::ITextDocument, core::{BSTR, Interface}};
+                    input.with_editor(|e| {
+                        let doc = e.services().cast::<ITextDocument>().unwrap();
+                        // SAFETY: a live document on its own thread.
+                        unsafe {
+                            let sel = doc.GetSelection().unwrap();
+                            match name {
+                                "tomset" => sel.SetText(&BSTR::from(arg)).unwrap(),
+                                "tomtype" => sel.TypeText(&BSTR::from(arg)).unwrap(),
+                                _ => {
+                                    let _ = doc.BeginEditCollection();
+                                    insert(arg);
+                                    let _ = doc.EndEditCollection();
+                                }
+                            }
+                        }
+                    });
+                }
+                "sel" => { input.send(EM_SETSEL, arg.parse().unwrap(), arg.parse().unwrap()); }
+                "undo" => { input.send(EM_UNDO, 0, 0); }
                 _ => panic!("unknown step {step}"),
             }
             println!("STEP {step} {:?} canundo={} canredo={} undoname={}", input.text(),

@@ -1501,6 +1501,11 @@ impl Editor {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn services(&self) -> &ITextServices2 {
+        &self.services
+    }
+
     pub(crate) fn trace(&self, what: &str) {
         if std::env::var_os("UNDO_TRACE").is_some() {
             let can = self.send(0x00C6, 0, 0).0.0;
