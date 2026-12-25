@@ -20,7 +20,9 @@ use std::fmt::Write as _;
 
 use nsh_core::prelude::*;
 
-use super::document::{Alert, Block, ColumnAlign, Document, Inline, ListItem, Table, TableCell};
+use super::document::{
+    Alert, Block, ColumnAlign, Document, Image, ImageLength, Inline, ListItem, Table, TableCell,
+};
 
 /// The form [`TextViewApi::selected_text`](super::TextViewApi::selected_text)
 /// gives the selection in.
@@ -1204,7 +1206,11 @@ fn md_inline(inline: &Inline, out: &mut String) {
         Inline::Emphasis { content } => wrap("*", content, out),
         Inline::Strikethrough { content } => wrap("~~", content, out),
         Inline::Underline { content } => tag("u", content, out),
-        Inline::Highlight { content, .. } => tag("mark", content, out),
+        Inline::Highlight { content, color } => {
+            html_mark(color.as_deref(), out);
+            md_inlines(content, out);
+            out.push_str("</mark>");
+        }
         Inline::SearchMatch { content, .. } => md_inlines(content, out),
         // Markdown has no colors: a colored run is written as the HTML
         // span that carries its color, its content Markdown.
@@ -1254,6 +1260,10 @@ fn md_inline(inline: &Inline, out: &mut String) {
                 let _ = write!(out, " \"{}\"", title.replace('"', "\\\""));
             }
             out.push(')');
+        }
+        // Markdown's own image has no size.
+        Inline::Image(image) if image.width.is_some() || image.height.is_some() => {
+            html_image(image, out);
         }
         Inline::Image(image) => {
             let _ = write!(
@@ -1506,7 +1516,11 @@ fn html_inline(inline: &Inline, out: &mut String) {
         Inline::Emphasis { content } => tag("em", content, out),
         Inline::Strikethrough { content } => tag("del", content, out),
         Inline::Underline { content } => tag("u", content, out),
-        Inline::Highlight { content, .. } => tag("mark", content, out),
+        Inline::Highlight { content, color } => {
+            html_mark(color.as_deref(), out);
+            html_inlines(content, out);
+            out.push_str("</mark>");
+        }
         Inline::SearchMatch { content, .. } => html_inlines(content, out),
         Inline::TextStyle { content, color } => match style_color(color.as_deref()) {
             Some(color) => {
@@ -1548,19 +1562,7 @@ fn html_inline(inline: &Inline, out: &mut String) {
             html_inlines(content, out);
             out.push_str("</a>");
         }
-        Inline::Image(image) => {
-            out.push_str("<img src=\"");
-            escape(&image.src, out);
-            out.push_str("\" alt=\"");
-            escape(&image.alt, out);
-            out.push('"');
-            if let Some(title) = &image.title {
-                out.push_str(" title=\"");
-                escape(title, out);
-                out.push('"');
-            }
-            out.push('>');
-        }
+        Inline::Image(image) => html_image(image, out),
         Inline::Math { tex } => {
             out.push_str("<span class=\"math\">$");
             escape(tex, out);
@@ -1580,6 +1582,41 @@ fn html_inline(inline: &Inline, out: &mut String) {
             }
         }
     }
+}
+
+/// Opens a highlight, in its own background when it has one.
+fn html_mark(color: Option<&str>, out: &mut String) {
+    match style_color(color) {
+        Some(color) => {
+            out.push_str("<mark style=\"background-color: ");
+            escape(color, out);
+            out.push_str("\">");
+        }
+        None => out.push_str("<mark>"),
+    }
+}
+
+fn html_image(image: &Image, out: &mut String) {
+    out.push_str("<img src=\"");
+    escape(&image.src, out);
+    out.push_str("\" alt=\"");
+    escape(&image.alt, out);
+    out.push('"');
+    if let Some(title) = &image.title {
+        out.push_str(" title=\"");
+        escape(title, out);
+        out.push('"');
+    }
+    for (name, length) in [("width", image.width), ("height", image.height)] {
+        let _ = match length {
+            Some(ImageLength::Points(points)) => write!(out, " {name}=\"{}\"", points.0),
+            Some(ImageLength::Fraction(fraction)) => {
+                write!(out, " {name}=\"{}%\"", fraction.0 * 100.0)
+            }
+            None => Ok(()),
+        };
+    }
+    out.push('>');
 }
 
 /// Writes `text` with HTML's special characters escaped.
@@ -1663,6 +1700,30 @@ mod tests {
             sel(md, "is red pa", TextSelectionFormat::Html),
             r#"<p><span style="color: #e54545">is <strong>red</strong></span> pa</p>"#
         );
+    }
+
+    #[test]
+    fn a_part_keeps_its_highlight_color_and_image_size() {
+        let md = concat!(
+            r#"Quote <mark style="background-color: #ffd700">this</mark> "#,
+            r#"<img src="a.png" alt="logo" title="The &quot;logo&quot;" width="32" height="50%"> part"#
+        );
+        for (format, copied) in [
+            (TextSelectionFormat::Markdown, md.to_owned()),
+            (TextSelectionFormat::Html, format!("<p>{md}</p>")),
+        ] {
+            let source = doc(md);
+            let out = match format {
+                TextSelectionFormat::Html => to_html(&source),
+                _ => to_markdown(&source),
+            };
+            assert_eq!(out, copied);
+        }
+        assert_eq!(doc(md), Parser::new().html(&format!("<p>{md}</p>")));
+        // One of no size stays Markdown's own, a highlight of no color the
+        // view's.
+        let md = "<mark>a</mark> ![logo](a.png)";
+        assert_eq!(to_markdown(&doc(md)), md);
     }
 
     #[test]
