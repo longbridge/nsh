@@ -673,6 +673,10 @@ Things that were found the hard way. Read the section of the area you change bef
   on the UI thread (`Native.retain`) and gives it back after its last use (`Native.release`), so `destroy` never
   frees one it holds; a short call from any thread (`send`, a component's `emit` / `setSize`) reads and uses the
   handle under `NshView.hostLock`, which `destroy` holds while it clears the handle.
+- **Android, what the app shows in windows of its own**: a modal, an alert and a system menu are not in `NshView`'s tree,
+  so nothing takes them off with it, and once `destroy` cleared the handle nothing of the app can. `Mounter.closeModals`
+  does; a new kind of window goes there too, without an exit transition: the window it is over may go at once, and one
+  still on its way out then stays. `tests/destroyed-windows/run.py` checks alerts and menus on a device or emulator.
 - **Android, text**: `StaticLayout` ignores `maxLines` without an ellipsis: clip mode counts lines itself, and the view
   clips at the last line shown, reported and hit (`TextLayouts.shownLines`), not at its box, which may be taller;
   build layouts from `PrecomputedText` with the same break strategy / hyphenation / text direction as its params, or it
@@ -730,6 +734,12 @@ Things that were found the hard way. Read the section of the area you change bef
   `stickyHosts` and `stickyOffsets` had none: a deleted `ScrollBox` with sticky cells (sticky headers, a built-in
   scroll bar) stayed reachable with its scroller, content and spinner, 4 views per removed list (#6028).
   `ScrollBox.forgetSticky` drops its cells' entries; `tests/delete-forgets/run.py` checks it on a device or emulator.
+  Ids are unique within one app only: an app that replaces another in the same `NshView` (a reload, a package started in
+  place) counts from the start again, and no delete follows for the old views. `Mounter.forgetViews` drops all entries
+  as the app stops; before it, a view of the new app stood turned by the angle a spinner of the same id had stopped at.
+  So the removal of a new map goes in `Mounter.forget`, which both share. What is held outside those maps goes in
+  `forgetViews` itself: the sticky cells a list finds by id, the root's listeners, the dialogs' touch trackers, the
+  focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
 - **Android, shadows moved by fractions of a pixel**: Skia caches a shadow's blurred mask keyed on the subpixel part
   of its position, so a view moved by a fractional offset each frame blurs its shadows again every frame (on the GPU,
   each into a new render target, slow on PowerVR). `StackBox`'s push / pop slides move by whole pixels; going back to
@@ -815,7 +825,15 @@ Things that were found the hard way. Read the section of the area you change bef
   (`Backdrop.needsRenderNodes`), and so does one whose content changes on frame after frame and takes over a
   millisecond to draw in software, and longer than the RenderThread would take to walk the views behind
   (`Backdrop.costly`): by time alone, a list of cards under several blurs went to the nodes too, and each backdrop
-  made the RenderThread walk its hundreds of views on every frame. A blurred view's display list holds its
+  made the RenderThread walk its hundreds of views on every frame. A page scrolling under a blur changes on every
+  frame though its cards only move, so a box of a card's size is drawn into a picture of its own once
+  (`Backdrop.drawKept`), and that picture into each recording, until an invalidation in the box reaches the box
+  around it (`Box.onDescendantInvalidated`); a box out of the blur's reach is neither drawn nor looked into (#8020).
+  A view of no size reports no invalidation, so a view hidden in an empty box, or the box moving, is told by hand
+  (`Box.changedEmpty`), and only boxes that show where they are laid out are left out (`Backdrop.placesAsLaidOut`:
+  a skew and a shared element's scale are not in `getMatrix()`).
+  Box shadows go into the picture as the cached bitmaps a hardware canvas gets (`Decor.cachedShadows`): the
+  RenderThread draws it, and blurred each shadow layer again on every frame. A blurred view's display list holds its
   backdrop node, so a backdrop that records it holds everything behind it a second time, and hwui's `prepareTree`
   walks a node once for every display list that draws it: the five stacked layers of a progressive blur (the
   gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling

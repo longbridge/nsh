@@ -14,8 +14,9 @@
 //!
 //! The environment follows, re-read on every `WM_SETTINGCHANGE` (and
 //! theme, color and DWM colorization changes, [`settings_changed`]):
-//! - the color scheme: the app's appearance (`nsh.json` `"appearance"`,
-//!   `setColorScheme`; [`set_appearance`]) when it forces one, else
+//! - the color scheme, whatever appearance the app forces over it
+//!   (`nsh.json` `"appearance"`, `setColorScheme`; [`set_appearance`]: the
+//!   core resolves it, and [`dark`] does for what this backend draws):
 //!   `AppsUseLightTheme` (Settings > Personalization > Colors), live;
 //! - the locale (`Intl`'s default): the user's regional format
 //!   (`GetUserDefaultLocaleName`), what number and date formats follow on
@@ -267,10 +268,12 @@ pub(crate) fn taskbar_dark() -> bool {
     ) != Some(1)
 }
 
-/// True when the surface draws in its dark appearance. The environment is
-/// kept current by this module, so drawing never reads the registry.
+/// True when the surface draws in its dark appearance: the app's, else the
+/// system's. The environment is kept current by this module, so drawing
+/// never reads the registry.
 pub(crate) fn dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == ColorScheme::Dark
+    let system = surface.environment.get().color_scheme;
+    surface.appearance.get().resolve(system) == ColorScheme::Dark
 }
 
 /// The color behind the app's views (the default theme's background).
@@ -335,8 +338,14 @@ pub(crate) fn environment_applied(surface: &Surface) {
 /// `MountItem::Appearance`: the app forces light or dark (or follows the
 /// system again).
 pub(crate) fn set_appearance(surface: &Rc<Surface>, appearance: Appearance) {
-    if surface.appearance.replace(appearance) != appearance {
+    let first = !surface.appearance_set.replace(true);
+    let changed = surface.appearance.replace(appearance) != appearance;
+    if changed || first {
         update(surface, settings());
+    }
+    if changed {
+        // What the backend draws follows it, though the system's stayed.
+        environment_applied(surface);
     }
 }
 
@@ -567,7 +576,12 @@ fn update(surface: &Surface, settings: Settings) {
     } else {
         ColorScheme::Light
     };
-    env.color_scheme = surface.appearance.get().resolve(system);
+    // The core resolves the appearance the app set over it.
+    env.color_scheme = if surface.appearance_set.get() {
+        system
+    } else {
+        surface.appearance.get().resolve(system)
+    };
     env.accent_color = ACCENT
         .with(Cell::get)
         .map(|(light, dark)| AdaptiveColor::new(light, dark));
@@ -893,7 +907,7 @@ fn clipboard_written(surface: &Rc<Surface>, written: bool) {
 }
 
 /// A command not addressed to a kind of view.
-pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
+pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
     match command {
         Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
         Command::SetClipboard(text) => {
@@ -964,7 +978,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             *format,
         ),
         Command::OpenUrl { id, url } => open_url_later(surface, *id, url),
-        Command::Back => crate::navigation::default_back(surface),
+        Command::Back => crate::navigation::default_back(surface, id),
         Command::ExitApp => {
             // Closing destroys the window, whose handler stops the surface:
             // not while the surface is applying this batch, so the message

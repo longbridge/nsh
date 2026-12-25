@@ -11,7 +11,11 @@
 //! - triggering a first-frame `ScreenTransition` and restoring live content
 //!   after it ends;
 //! - opening a `<Window>` with a `ScreenEffect` from inside another one, which
-//!   stays unmasked, also while an effect of its own keeps frames running.
+//!   stays unmasked, also while an effect of its own keeps frames running;
+//! - adding a `ScreenEffect` to a minimized `<Window>` while another window
+//!   animates, then restoring it as the Dock does, without the app showing it;
+//! - putting an embedded surface that rendered a `ScreenEffect` in no window
+//!   into a window already on screen.
 
 use std::{
     sync::atomic::{AtomicBool, Ordering::SeqCst},
@@ -56,6 +60,8 @@ const TITLE_D_CHILD: &str = "NSH screen effect close child";
 const TITLE_E: &str = "NSH screen transition first frame";
 const TITLE_F_OUTER: &str = "NSH screen effect nested outer";
 const TITLE_F_INNER: &str = "NSH screen effect nested inner";
+const TITLE_H_MINIMIZED: &str = "NSH screen effect minimized";
+const TITLE_H_ANIMATED: &str = "NSH screen effect animated";
 
 static OPEN_SECOND: AtomicBool = AtomicBool::new(false);
 static SHOW_CHILD: AtomicBool = AtomicBool::new(true);
@@ -787,6 +793,122 @@ fn check_nested_window(mtm: MainThreadMarker, app: &NSApplication, animates: boo
     pump(50);
 }
 
+// --- (h) A ScreenEffect added to a minimized <Window>, which AppKit restores ---
+
+#[component]
+fn MinimizedApp() -> impl IntoElement {
+    let effect = signal(false);
+    set_interval(Duration::from_millis(10), move || {
+        let want = OPEN_SECOND.load(SeqCst);
+        if effect.get_untracked() != want {
+            effect.set(want);
+        }
+    });
+    view()
+        .size_full()
+        .child(
+            desktop::window()
+                .id("minimized")
+                .title(TITLE_H_MINIMIZED)
+                .default_size(size(px(320.0), px(240.0)))
+                .content(move || {
+                    view().flex_1().bg(rgb(0x2080d0)).child(when(
+                        move || effect.get(),
+                        || screen_effect().source(Shader::compile(IDENTITY).unwrap()),
+                    ))
+                }),
+        )
+        // Keeps frames running while the other window is off screen.
+        .child(
+            desktop::window()
+                .id("animated")
+                .title(TITLE_H_ANIMATED)
+                .default_size(size(px(200.0), px(150.0)))
+                .content(|| {
+                    view()
+                        .flex_1()
+                        .bg(rgb(0x8030c0))
+                        .child(screen_effect().source(Shader::compile(ANIMATED).unwrap()))
+                }),
+        )
+}
+
+fn check_restored_window(mtm: MainThreadMarker, app: &NSApplication) {
+    OPEN_SECOND.store(false, SeqCst);
+    let (host, surface) = make_host(mtm, "NSH screen effect host h", (320, 240));
+    surface.load(platform::App::Rust(platform::Root::of::<MinimizedApp>()));
+
+    let win = until("window h must appear", || {
+        find_window(app, TITLE_H_MINIMIZED)
+    });
+    let wroot = window_root(&win);
+    let animated = until("animated window h must appear", || {
+        find_window(app, TITLE_H_ANIMATED)
+    });
+    let aroot = window_root(&animated);
+    until("animated window h must render its ScreenEffect", || {
+        (masked(&aroot) && is_purple(sample_rgba(&aroot, 0.5, 0.5))).then_some(())
+    });
+
+    win.miniaturize(None);
+    until("window h must leave the screen", || {
+        (!win.isVisible()).then_some(())
+    });
+    pump(300);
+    OPEN_SECOND.store(true, SeqCst);
+    until("window h must get its ScreenEffect while minimized", || {
+        (outputs(&wroot).len() == 1 && masked(&wroot)).then_some(())
+    });
+    pump(300);
+    assert!(!win.isVisible(), "window h must still be minimized");
+
+    // As the Dock restores it: the app does not show it, and nothing in it
+    // changes.
+    win.deminiaturize(None);
+    let rgba = until("restored window h must render its ScreenEffect", || {
+        let rgba = sample_rgba(&wroot, 0.5, 0.5);
+        is_blue(rgba).then_some(rgba)
+    });
+    println!("window_screen_effect [h]: restored window ok, rgba={rgba:?}");
+
+    surface.stop();
+    host.close();
+    pump(50);
+}
+
+// --- (i) An embedded surface that rendered in no window joins a visible one ---
+
+#[component]
+fn DetachedApp() -> impl IntoElement {
+    view()
+        .size_full()
+        .bg(rgb(0x2080d0))
+        .child(screen_effect().source(Shader::compile(IDENTITY).unwrap()))
+}
+
+fn check_detached_surface(mtm: MainThreadMarker) {
+    let (host, surface) = make_host(mtm, "NSH screen effect host i", (320, 240));
+    host.setContentView(Some(&NSView::new(mtm)));
+    host.orderFrontRegardless();
+    surface.load(platform::App::Rust(platform::Root::of::<DetachedApp>()));
+    let hroot = host_root(&surface);
+    until("detached surface i must mount its ScreenEffect", || {
+        (outputs(&hroot).len() == 1 && masked(&hroot)).then_some(())
+    });
+    pump(300);
+
+    host.setContentView(Some(&surface.view()));
+    let rgba = until("attached surface i must render its ScreenEffect", || {
+        let rgba = sample_rgba(&hroot, 0.5, 0.5);
+        is_blue(rgba).then_some(rgba)
+    });
+    println!("window_screen_effect [i]: attached surface ok, rgba={rgba:?}");
+
+    surface.stop();
+    host.close();
+    pump(50);
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -799,4 +921,6 @@ pub(super) fn run() {
     check_first_frame_screen_transition(mtm, &app);
     check_nested_window(mtm, &app, false);
     check_nested_window(mtm, &app, true);
+    check_restored_window(mtm, &app);
+    check_detached_surface(mtm);
 }

@@ -409,22 +409,36 @@ function pixelsPerPoint(uri) {
 }
 
 /**
- * A computed `object-position`'s two axes, each a `share` of the room left in
- * the box and a `length` in px: `"25% 10px"`, `"calc(100% - 10px) 50%"`.
- * The center without one.
+ * An `object-position`'s two axes (computed or as `op_img` receives it), each
+ * a `share` of the room left in the box and a `length` in px: `"25% 10px"`,
+ * `"calc(100% - 10px) 50%"`, `"right 10px bottom 5px"`. The center without one.
  */
 function objectPosition(position) {
-  const axes = position?.match(/calc\([^)]*\)|\S+/g) ?? [];
-  return [0, 1].map((i) => {
-    if (axes[i] == null) return { share: 0.5, length: 0 };
-    const axis = { share: 0, length: 0 };
-    for (const [, sign, number, unit] of axes[i].matchAll(/([+-]?)\s*(\d*\.?\d+(?:e[+-]?\d+)?)(px|%)/g)) {
-      const n = sign === "-" ? -number : +number;
+  const tokens = position?.match(/calc\([^)]*\)|\S+/g) ?? [];
+  const center = () => ({ share: 0.5, length: 0 });
+  const parse = (token, end = false) => {
+    if (token == null || token === "center") return center();
+    if (token === "left" || token === "top") return { share: 0, length: 0 };
+    if (token === "right" || token === "bottom") return { share: 1, length: 0 };
+    const axis = { share: end ? 1 : 0, length: 0 };
+    for (const [, sign, number, unit] of token.matchAll(/([+-]?)\s*(\d*\.?\d+(?:e[+-]?\d+)?)(px|%)/g)) {
+      const n = (sign === "-" ? -number : +number) * (end ? -1 : 1);
       if (unit === "%") axis.share += n / 100;
       else axis.length += n;
     }
     return axis;
-  });
+  };
+  if (tokens.length === 4) {
+    const out = [center(), center()];
+    for (let i = 0; i < 4; i += 2) {
+      const edge = tokens[i];
+      out[edge === "top" || edge === "bottom" ? 1 : 0] = parse(tokens[i + 1], edge === "right" || edge === "bottom");
+    }
+    return out;
+  }
+  if (tokens.length === 1 && (tokens[0] === "top" || tokens[0] === "bottom")) return [center(), parse(tokens[0])];
+  const swap = tokens[0] === "top" || tokens[0] === "bottom" || tokens[1] === "left" || tokens[1] === "right";
+  return swap ? [parse(tokens[1]), parse(tokens[0])] : [parse(tokens[0]), parse(tokens[1])];
 }
 
 /**
@@ -7808,6 +7822,7 @@ class Player {
           if (stops.size === 0) return true;
         }
       } else if (child === stop) return true;
+      if (node._kind === "image" && node._tint && node._src && (child === node._img || (child === node._ph && node._loaded))) continue;
       if (child._shaderOutput && (child.parentElement === owner || child.classList.contains("nsh-fx-out") && !child.parentElement.classList.contains("nsh-fx"))) continue;
       if (child.classList.contains("nsh-nav-shader")) continue;
       // An effect's output shows in place of its children.
@@ -7868,7 +7883,9 @@ class Player {
         cx.translate(-x - t.x, -y - t.y);
       }
       cx.globalAlpha = alpha;
-      if (cs.background) {
+      // `applyTint` puts `background-color` on the view to feed its CSS mask.
+      const tinted = child._kind === "image" && Boolean(child._tint && child._src);
+      if (cs.background && !tinted) {
         cx.fillStyle = cs.background;
         shape();
         cx.fill();
@@ -7912,6 +7929,8 @@ class Player {
       }
       if (child.tagName === "IMG") {
         if (child.complete && child.naturalWidth && this.paintable(child)) this.paintImage(cx, child, cs, x, y, w, h, radii);
+      } else if (tinted) {
+        this.paintTintedImage(cx, child, x, y, w, h, radii);
       } else if (child.tagName === "CANVAS") {
         const letters = node._canvas === child && node._letters && cx.canvas._letters !== undefined && reaches(cx, x, y, w, h);
         if (letters) cx.canvas._letters = true;
@@ -8016,6 +8035,80 @@ class Player {
       y + (h - dh) * py.share + py.length,
       dw, dh,
     );
+    cx.restore();
+  }
+
+  /** A tinted `<Image>` (`applyTint` hides its `<img>` under a CSS mask), composited on a scratch canvas. */
+  paintTintedImage(cx, el, x, y, w, h, radii) {
+    const img = el._img;
+    if (!(w > 0 && h > 0) || el._loaded === false || !img?.complete || !img.naturalWidth || !this.paintable(img)) return;
+    const density = img._density ?? 1;
+    const iw = img.naturalWidth / density;
+    const ih = (img.naturalHeight || img.naturalWidth) / density;
+    if (!(iw > 0 && ih > 0)) return;
+    const m = cx.getTransform?.();
+    let sx, sy;
+    if (m && Number.isFinite(m.a) && Number.isFinite(m.d)) {
+      sx = Math.hypot(m.a, m.b);
+      sy = Math.hypot(m.c, m.d);
+    } else {
+      sx = sy = globalThis.devicePixelRatio || 1;
+    }
+    const pw = Math.min(4096, Math.round(w * sx));
+    const ph = Math.min(4096, Math.round(h * sy));
+    if (!(pw > 0 && ph > 0)) return;
+    // A picture painted in main memory (`letterCanvas`) would read a scratch on the GPU back, icon by icon.
+    const key = cx.canvas?._steady ? "_steadyTintCanvas" : "_tintCanvas";
+    let c = this[key];
+    let tcx = c?.getContext?.("2d");
+    if (!tcx) {
+      const next = cx.canvas?._steady ? letterCanvas() : globalThis.document?.createElement?.("canvas");
+      tcx = next?.getContext?.("2d");
+      if (!tcx) return;
+      this[key] = c = next;
+    }
+    const limit = 4 * pw * ph;
+    if (c.width >= pw && c.height >= ph && c.width * c.height <= limit) {
+      tcx.setTransform(1, 0, 0, 1, 0, 0);
+      tcx.clearRect(0, 0, c.width, c.height);
+    } else {
+      const gw = Math.max(c.width || 0, pw);
+      const gh = Math.max(c.height || 0, ph);
+      c.width = gw * gh <= limit ? gw : pw;
+      c.height = gw * gh <= limit ? gh : ph;
+    }
+    let dw = w, dh = h;
+    const fit = el._fit || "cover";
+    if (fit === "contain" || fit === "cover" || fit === "scale-down") {
+      // Match `applyTint`, which uses `contain` for `scale-down`.
+      const s = fit === "cover" ? Math.max(w / iw, h / ih) : Math.min(w / iw, h / ih);
+      dw = iw * s;
+      dh = ih * s;
+    } else if (fit === "none") {
+      dw = iw;
+      dh = ih;
+    }
+    const [px, py] = objectPosition(el._position);
+    tcx.setTransform(pw / w, 0, 0, ph / h, 0, 0);
+    tcx.globalAlpha = 1;
+    tcx.globalCompositeOperation = "source-over";
+    tcx.imageSmoothingEnabled = !el._pixelated;
+    tcx.drawImage(
+      img,
+      (w - dw) * px.share + px.length,
+      (h - dh) * py.share + py.length,
+      dw,
+      dh,
+    );
+    tcx.globalCompositeOperation = "source-in";
+    tcx.fillStyle = el._tint;
+    tcx.fillRect(0, 0, w, h);
+    cx.save();
+    cx.beginPath();
+    cx.roundRect(x, y, w, h, radii);
+    cx.clip();
+    if (el._pixelated) cx.imageSmoothingEnabled = false;
+    cx.drawImage(c, 0, 0, pw, ph, x, y, w, h);
     cx.restore();
   }
 

@@ -1865,6 +1865,7 @@ fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, 
         window.orderFrontRegardless();
     }
     crate::box_none::shown(window);
+    crate::shader::window_shown(surface);
 }
 
 /// How [`order_front`] activates the app (and [`panel_window`], for an
@@ -2348,6 +2349,7 @@ pub(crate) fn main_shown(surface: &Surface) {
     if let Some(window) = surface.root.ns().window() {
         crate::window_state::shown(&surface.window, &window);
     }
+    crate::shader::window_shown(surface);
 }
 
 // --- Reports ------------------------------------------------------------------------------

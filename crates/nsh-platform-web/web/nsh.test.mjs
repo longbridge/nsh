@@ -6458,6 +6458,457 @@ test("a canvas that drew a cross-origin image is left out of shaders' pictures",
   assert.deepEqual(drawn, ["clean"]);
 });
 
+test("paintTree composites a tinted image through source-in without filling its CSS mask background", () => {
+  const { player } = fakePlayer();
+  const scratchOps = [];
+  const resizes = [];
+  let created = 0;
+  const scratchCx = {
+    globalAlpha: 1,
+    globalCompositeOperation: "source-over",
+    fillStyle: "",
+    imageSmoothingEnabled: true,
+    setTransform(...args) { scratchOps.push(["setTransform", ...args]); },
+    clearRect(...args) { scratchOps.push(["clearRect", ...args]); },
+    drawImage(target, ...args) {
+      scratchOps.push(["drawImage", target.name, this.globalCompositeOperation, this.imageSmoothingEnabled, ...args]);
+    },
+    fillRect(...args) {
+      scratchOps.push(["fillRect", this.globalCompositeOperation, this.fillStyle, ...args]);
+    },
+  };
+  let sw = 0, sh = 0;
+  const scratchCanvas = {
+    name: "scratch",
+    get width() { return sw; },
+    set width(v) { sw = v; resizes.push(["w", v]); },
+    get height() { return sh; },
+    set height(v) { sh = v; resizes.push(["h", v]); },
+    getContext: (kind) => (kind === "2d" ? scratchCx : null),
+  };
+
+  const makeImg = (name, props = {}) => ({
+    name,
+    tagName: "IMG",
+    src: "https://app.example/icon@2x.png",
+    currentSrc: "https://app.example/icon@2x.png",
+    crossOrigin: null,
+    complete: true,
+    naturalWidth: 40,
+    naturalHeight: 20,
+    _density: 2,
+    children: [],
+    classList: { contains: (c) => c === "nsh-hidden" },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 50, height: 40 }),
+    ...props,
+  });
+
+  const img1 = makeImg("icon1");
+  const tinted1 = {
+    _kind: "image",
+    _tint: "rgb(255, 64, 32)",
+    _src: img1.src,
+    _fit: "none",
+    _position: "right 4px bottom 2px",
+    _pixelated: true,
+    _loaded: true,
+    _img: img1,
+    children: [img1],
+    classList: { contains: () => false },
+    contains: (n) => n === img1,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 50, height: 40 }),
+  };
+  // An `<Image>` with `tintColor` but no `src` has no `_tintClass`: its own view background still paints.
+  const emptyImg = makeImg("empty", { src: "", currentSrc: "", complete: false, naturalWidth: 0, naturalHeight: 0 });
+  const emptyTinted = {
+    _kind: "image",
+    _tint: "rgb(255, 0, 0)",
+    _src: "",
+    _loaded: false,
+    _img: emptyImg,
+    children: [emptyImg],
+    classList: { contains: () => false },
+    contains: (n) => n === emptyImg,
+    getBoundingClientRect: () => ({ left: 80, top: 0, width: 20, height: 10 }),
+  };
+
+  const destOps = [];
+  let path = null;
+  let clipped = null;
+  const makeDestCx = (withTransform) => {
+    const cx = {
+      globalAlpha: 1,
+      fillStyle: "",
+      imageSmoothingEnabled: true,
+      ...(withTransform ? { getTransform: () => ({ a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 }) } : {}),
+      save() { destOps.push(["save"]); },
+      restore() { clipped = null; destOps.push(["restore"]); },
+      beginPath() { path = null; },
+      roundRect(x, y, w, h, radii) { path = [x, y, w, h, radii]; },
+      fill() { destOps.push(["fill", this.fillStyle, path]); },
+      clip() { clipped = path; destOps.push(["clip", path]); },
+      drawImage(target, ...args) {
+        destOps.push(["drawImage", target.name, this.globalAlpha, this.imageSmoothingEnabled, clipped, ...args]);
+      },
+    };
+    return cx;
+  };
+
+  const saved = [globalThis.getComputedStyle, globalThis.document, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.document = {
+    createElement: (tag) => {
+      assert.equal(tag, "canvas");
+      created += 1;
+      return scratchCanvas;
+    },
+  };
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 2;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: el === tinted1 ? "0.5" : "1",
+    visibility: el.classList.contains("nsh-hidden") ? "hidden" : "visible",
+    // `_tintClass` sets `background-color: el._tint` on `tinted1` in the DOM.
+    backgroundColor: el === tinted1 ? tinted1._tint : el === emptyTinted ? "rgb(10, 20, 30)" : "transparent",
+    overflowX: "clip",
+    overflowY: "clip",
+    borderTopLeftRadius: el === tinted1 ? "12px" : "0px",
+    borderTopRightRadius: el === tinted1 ? "12px" : "0px",
+    borderBottomRightRadius: el === tinted1 ? "12px" : "0px",
+    borderBottomLeftRadius: el === tinted1 ? "12px" : "0px",
+    borderTopWidth: "0px",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    player.paintTree(makeDestCx(true), { children: [tinted1, emptyTinted] }, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created, 1);
+    assert.deepEqual(resizes, [["w", 100], ["h", 80]]);
+    // `tinted1` never fills its solid `_tintClass` background; `emptyTinted` (no `_src`) keeps its own view background.
+    assert.deepEqual(
+      destOps.filter((op) => op[0] === "fill"),
+      [["fill", "rgb(10, 20, 30)", [80, 0, 20, 10, [0, 0, 0, 0]]]],
+    );
+    // 40x20 @2x is 20x10 pt; in a 50x40 box at `right 4px bottom 2px`: x = 30 - 4 = 26, y = 30 - 2 = 28.
+    assert.deepEqual(scratchOps, [
+      ["setTransform", 2, 0, 0, 2, 0, 0],
+      ["drawImage", "icon1", "source-over", false, 26, 28, 20, 10],
+      ["fillRect", "source-in", "rgb(255, 64, 32)", 0, 0, 50, 40],
+    ]);
+    assert.deepEqual(
+      destOps.filter((op) => op[0] === "drawImage"),
+      [["drawImage", "scratch", 0.5, false, [10, 20, 50, 40, [12, 12, 12, 12]], 0, 0, 100, 80, 10, 20, 50, 40]],
+    );
+
+    // A second paint with a smaller contain-fitted image and a mock `cx` without `getTransform`
+    // reuses and clears the scratch canvas in place at `devicePixelRatio`.
+    scratchOps.length = 0;
+    destOps.length = 0;
+    resizes.length = 0;
+    const img2 = makeImg("icon2", { _density: 1, naturalWidth: 40, naturalHeight: 20 });
+    const tinted2 = {
+      _kind: "image",
+      _tint: "rgba(0, 128, 255, 0.75)",
+      _src: img2.src,
+      _fit: "contain",
+      _position: "",
+      _pixelated: false,
+      _loaded: true,
+      _img: img2,
+      children: [img2],
+      classList: { contains: () => false },
+      contains: (n) => n === img2,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 30, height: 30 }),
+    };
+    player.paintTree(makeDestCx(false), { children: [tinted2] }, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.equal(created, 1, "reuses the scratch canvas");
+    assert.deepEqual(resizes, [], "cleared in place without reallocating");
+    assert.deepEqual(scratchOps, [
+      ["setTransform", 1, 0, 0, 1, 0, 0],
+      ["clearRect", 0, 0, 100, 80],
+      ["setTransform", 2, 0, 0, 2, 0, 0],
+      ["drawImage", "icon2", "source-over", true, 0, 7.5, 30, 15],
+      ["fillRect", "source-in", "rgba(0, 128, 255, 0.75)", 0, 0, 30, 30],
+    ]);
+    assert.deepEqual(
+      destOps.filter((op) => op[0] === "drawImage"),
+      [["drawImage", "scratch", 1, true, [0, 0, 30, 30, [0, 0, 0, 0]], 0, 0, 60, 60, 0, 0, 30, 30]],
+    );
+
+    // `scale-down` matches `applyTint` (fits as `contain` even when larger than the natural size).
+    scratchOps.length = 0;
+    destOps.length = 0;
+    const img3 = makeImg("icon3", { _density: 1, naturalWidth: 48, naturalHeight: 24 });
+    const tinted3 = {
+      _kind: "image",
+      _tint: "rgb(10, 20, 30)",
+      _src: img3.src,
+      _fit: "scale-down",
+      _position: "",
+      _pixelated: false,
+      _loaded: true,
+      _img: img3,
+      children: [img3],
+      classList: { contains: () => false },
+      contains: (n) => n === img3,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 60, height: 50 }),
+    };
+    player.paintTree(makeDestCx(false), { children: [tinted3] }, { left: 0, top: 0 }, 1, null, null, 0);
+    assert.deepEqual(scratchOps, [
+      ["setTransform", 2, 0, 0, 2, 0, 0],
+      ["drawImage", "icon3", "source-over", true, 0, 10, 60, 30],
+      ["fillRect", "source-in", "rgb(10, 20, 30)", 0, 0, 60, 50],
+    ]);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.document, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("paintTree uses a separate main-memory scratch canvas for tinted images in steady pictures", () => {
+  const { player } = fakePlayer();
+  const created = [];
+  const makeCanvas = (label) => {
+    const ops = [];
+    const cx = {
+      globalAlpha: 1,
+      globalCompositeOperation: "source-over",
+      fillStyle: "",
+      imageSmoothingEnabled: true,
+      setTransform() {},
+      clearRect() {},
+      drawImage(target) { ops.push(["drawImage", target.name]); },
+      fillRect() {},
+      save() {},
+      restore() {},
+    };
+    return {
+      name: label,
+      width: 0,
+      height: 0,
+      ops,
+      getContext(kind, options) {
+        if (kind === "2d" && options) this.options = options;
+        return kind === "2d" ? cx : null;
+      },
+    };
+  };
+  const img = {
+    name: "icon",
+    tagName: "IMG",
+    src: "https://app.example/icon.png",
+    currentSrc: "https://app.example/icon.png",
+    crossOrigin: null,
+    complete: true,
+    naturalWidth: 20,
+    naturalHeight: 20,
+    _density: 1,
+    children: [],
+    classList: { contains: (c) => c === "nsh-hidden" },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 20, height: 20 }),
+  };
+  const tinted = {
+    _kind: "image",
+    _tint: "rgb(255, 0, 0)",
+    _src: img.src,
+    _fit: "contain",
+    _position: "",
+    _loaded: true,
+    _img: img,
+    children: [img],
+    classList: { contains: () => false },
+    contains: (n) => n === img,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 20, height: 20 }),
+  };
+  const makeDest = (steady) => {
+    const draws = [];
+    return {
+      draws,
+      cx: {
+        canvas: { _steady: steady },
+        globalAlpha: 1,
+        fillStyle: "",
+        save() {},
+        restore() {},
+        beginPath() {},
+        roundRect() {},
+        clip() {},
+        fill() {},
+        drawImage(target) { draws.push(target); },
+      },
+    };
+  };
+  const saved = [
+    globalThis.getComputedStyle,
+    globalThis.document,
+    globalThis.OffscreenCanvas,
+    globalThis.location,
+    globalThis.devicePixelRatio,
+  ];
+  globalThis.OffscreenCanvas = undefined;
+  globalThis.document = {
+    createElement: () => {
+      const c = makeCanvas(`c${created.length}`);
+      created.push(c);
+      return c;
+    },
+  };
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: el.classList.contains("nsh-hidden") ? "hidden" : "visible",
+    backgroundColor: el === tinted ? tinted._tint : "transparent",
+    borderTopWidth: "0px",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    const gpuDest = makeDest(false);
+    player.paintTree(gpuDest.cx, { children: [tinted] }, { left: 0, top: 0 }, 1, null, null, 0);
+    const steadyDest = makeDest(true);
+    player.paintTree(steadyDest.cx, { children: [tinted] }, { left: 0, top: 0 }, 1, null, null, 0);
+    player.paintTree(steadyDest.cx, { children: [tinted] }, { left: 0, top: 0 }, 1, null, null, 0);
+
+    assert.equal(created.length, 2);
+    assert.equal(gpuDest.draws[0], player._tintCanvas);
+    assert.equal(steadyDest.draws[0], player._steadyTintCanvas);
+    assert.equal(steadyDest.draws[1], player._steadyTintCanvas, "reuses the steady scratch canvas");
+    assert.notEqual(player._tintCanvas, player._steadyTintCanvas);
+    assert.equal(player._steadyTintCanvas._steady, true);
+    assert.deepEqual(player._steadyTintCanvas.options, { willReadFrequently: true });
+    assert.equal(player._tintCanvas.options, undefined);
+  } finally {
+    [
+      globalThis.getComputedStyle,
+      globalThis.document,
+      globalThis.OffscreenCanvas,
+      globalThis.location,
+      globalThis.devicePixelRatio,
+    ] = saved;
+  }
+});
+
+test("unloaded and cross-origin tinted images neither paint a solid tint block nor taint the picture", () => {
+  const { player } = fakePlayer();
+  const scratchDraws = [];
+  const scratchCanvas = {
+    name: "scratch",
+    width: 0,
+    height: 0,
+    getContext: () => ({
+      setTransform() {},
+      clearRect() {},
+      drawImage(img) { scratchDraws.push(img.name); },
+      fillRect() {},
+    }),
+  };
+  const makeTinted = (name, src, { loaded, complete, naturalWidth, crossOrigin = null, ph = null }) => {
+    const img = {
+      name,
+      tagName: "IMG",
+      src,
+      currentSrc: src,
+      crossOrigin,
+      complete,
+      naturalWidth,
+      naturalHeight: naturalWidth,
+      children: [],
+      classList: { contains: (c) => c === "nsh-hidden" },
+      contains: () => false,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 24, height: 24 }),
+    };
+    return {
+      _kind: "image",
+      _tint: "rgb(255, 0, 128)",
+      _src: src,
+      _fit: "cover",
+      _position: "",
+      _loaded: loaded,
+      _img: img,
+      _ph: ph,
+      children: ph ? [ph, img] : [img],
+      classList: { contains: () => false },
+      contains: (n) => n === img || n === ph,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 24, height: 24 }),
+    };
+  };
+  const placeholder = {
+    name: "placeholder",
+    tagName: "IMG",
+    src: "https://app.example/ph.png",
+    currentSrc: "https://app.example/ph.png",
+    crossOrigin: null,
+    complete: true,
+    naturalWidth: 24,
+    naturalHeight: 24,
+    children: [],
+    classList: { contains: () => false },
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 24, height: 24 }),
+  };
+
+  const pending = makeTinted("pending", "https://app.example/pending.png", {
+    loaded: false,
+    complete: false,
+    naturalWidth: 0,
+    ph: placeholder,
+  });
+  const broken = makeTinted("broken", "https://app.example/broken.png", {
+    loaded: false,
+    complete: true,
+    naturalWidth: 0,
+  });
+  const foreign = makeTinted("foreign", "https://cdn.example/foreign.png", {
+    loaded: true,
+    complete: true,
+    naturalWidth: 24,
+  });
+  const cors = makeTinted("cors", "https://cdn.example/cors.png", {
+    loaded: true,
+    complete: true,
+    naturalWidth: 24,
+    crossOrigin: "anonymous",
+  });
+
+  const fills = [];
+  const destDraws = [];
+  const cx = {
+    globalAlpha: 1,
+    fillStyle: "",
+    save() {},
+    restore() {},
+    beginPath() {},
+    roundRect() {},
+    clip() {},
+    fill() { fills.push(this.fillStyle); },
+    drawImage(target) { destDraws.push(target.name); },
+  };
+
+  const saved = [globalThis.getComputedStyle, globalThis.document, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.document = { createElement: () => scratchCanvas };
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  globalThis.getComputedStyle = (el) => ({
+    display: "block",
+    opacity: "1",
+    visibility: el.classList.contains("nsh-hidden") ? "hidden" : "visible",
+    backgroundColor: el._tint ?? "transparent",
+    objectFit: "cover",
+    objectPosition: "50% 50%",
+    borderTopWidth: "0px",
+  });
+  player.paintGen = player.paintReset = 0;
+  try {
+    player.paintTree(cx, { children: [pending, broken, foreign, cors] }, { left: 0, top: 0 }, 1, null, null, 0);
+  } finally {
+    [globalThis.getComputedStyle, globalThis.document, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
+  assert.deepEqual(fills, [], "no solid tint background is filled");
+  assert.deepEqual(scratchDraws, ["cors"], "only the loaded CORS-allowed tinted image touches the scratch canvas");
+  assert.deepEqual(destDraws, ["placeholder", "scratch"], "the pending image's placeholder still paints, followed by the CORS tinted image");
+});
+
 test("one painting stops at several views and gives each what painting up to it gives", () => {
   const { player } = fakePlayer();
   const node = (name, left, children = []) => ({
