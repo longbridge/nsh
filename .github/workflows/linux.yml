@@ -235,6 +235,9 @@ jobs:
           # Two global Alt+Right shortcuts run in order, not round robin as
           # mnemonics (#7329).
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib keymap::tests::alt_shortcuts -- --nocapture
+          # An open overlay's popup the compositor took down shows again with
+          # the window's focus.
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_the_compositor -- --nocapture
 
       # The apps with Rust crates build a host of their own from the
       # workspace the steps above built, so they stay in this job.
