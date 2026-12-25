@@ -621,13 +621,14 @@ config of the app may override it). The release `nsh.aar` does not.
 
   ```xml
   <activity android:name=".MainActivity"
-      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection"
       android:windowSoftInputMode="adjustResize" />
   ```
 
-  `NshView` follows the new size, color scheme, font scale, display density and layout direction itself; the app keeps
-  its state. Scroll positions are restored in logical coordinates within the new content bounds. Sticky views and
-  open modal windows follow the new density too.
+  `NshView` follows the new size, color scheme, font scale, bold text setting, display density and layout direction
+  itself; the app keeps its state. `fontWeightAdjustment` (the bold text setting) needs `compileSdk` 31 or later; leave
+  it out with an earlier one. Scroll positions are restored in logical coordinates within the new content bounds.
+  Sticky views and open modal windows follow the new density too.
 - **Screenshots.** Where the window the view is in has `FLAG_SECURE`, the dialogs and alerts the app opens over it are
   kept out of screenshots, recordings and Recents too. They take the flag as they open: set it before.
 - **Lifecycle.** Call `destroy()` when the hosting activity or fragment goes away.

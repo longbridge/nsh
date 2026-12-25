@@ -42,7 +42,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -392,7 +392,7 @@ impl Transport for UrlSession {
 /// `'BGRA'`: 8 bits per channel, premultiplied, blue first in memory.
 const BGRA: i32 = 0x4247_5241;
 
-/// Color spaces supported for single-frame 8-bit `IOSurface`-backed images.
+/// Color spaces supported for 8-bit `IOSurface`-backed frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SurfaceColorSpace {
     Srgb,
@@ -442,6 +442,36 @@ impl SurfaceColorSpace {
     }
 }
 
+/// At most this many `IOSurface`s hold images at once; frames past it keep a
+/// `CGImage`. macOS gives a process 16,384, and one-page frames would take
+/// nearly all of them as they fill the image budget: the rest are for texts,
+/// shaders and windows.
+const MAX_SURFACES: usize = 12_000;
+
+/// How many `IOSurface`s hold images.
+static SURFACES: AtomicUsize = AtomicUsize::new(0);
+
+/// One of the `IOSurface`s images may hold ([`MAX_SURFACES`]), given back on
+/// drop.
+struct SurfaceSlot(&'static AtomicUsize);
+
+impl SurfaceSlot {
+    /// A slot of the `max` that `used` counts, or `None` when all are taken.
+    fn take(used: &'static AtomicUsize, max: usize) -> Option<Self> {
+        used.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < max).then_some(n + 1)
+        })
+        .ok()?;
+        Some(Self(used))
+    }
+}
+
+impl Drop for SurfaceSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// An 8-bit premultiplied `'BGRA'` frame backed by a single non-volatile
 /// `IOSurface`. Core Animation hands the surface directly to WindowServer
 /// without allocating a second display copy.
@@ -449,6 +479,7 @@ impl SurfaceColorSpace {
 struct SurfacePicture {
     surface: CFRetained<IOSurfaceRef>,
     color_space: SurfaceColorSpace,
+    _slot: Arc<SurfaceSlot>,
 }
 
 impl SurfacePicture {
@@ -684,12 +715,13 @@ impl Picture {
 }
 
 /// Allocates a non-volatile `'BGRA'` `IOSurface` of `width` × `height` pixels
-/// tagged with `color_space` (`kCGColorSpaceSRGB` or `kCGColorSpaceDisplayP3`).
+/// tagged with `color_space` (`kCGColorSpaceSRGB` or `kCGColorSpaceDisplayP3`),
+/// or `None` past [`MAX_SURFACES`].
 fn new_iosurface(
     width: usize,
     height: usize,
     color_space: SurfaceColorSpace,
-) -> Option<CFRetained<IOSurfaceRef>> {
+) -> Option<SurfacePicture> {
     if width == 0 || height == 0 {
         return None;
     }
@@ -710,6 +742,7 @@ fn new_iosurface(
     if row < unaligned_row || row.checked_mul(height).is_none() {
         return None;
     }
+    let slot = SurfaceSlot::take(&SURFACES, MAX_SURFACES)?;
     let numbers = [
         CFNumber::new_i64(i64::try_from(width).ok()?),
         CFNumber::new_i64(i64::try_from(height).ok()?),
@@ -724,11 +757,15 @@ fn new_iosurface(
     // SAFETY: `kIOSurfaceColorSpace` accepts CoreGraphics color-space name
     // `CFString` constants (`kCGColorSpaceSRGB` or `kCGColorSpaceDisplayP3`).
     unsafe { surface.set_value(kIOSurfaceColorSpace, color_space.iosurface_name().as_ref()) };
-    Some(surface)
+    Some(SurfacePicture {
+        surface,
+        color_space,
+        _slot: Arc::new(slot),
+    })
 }
 
-/// Converts an eligible single-frame 8-bit sRGB / Display P3 `CGImage` into a
-/// single `'BGRA'` `IOSurface`. Returns `None` for ineligible formats (>8 bpc,
+/// Converts an eligible 8-bit sRGB / Display P3 `CGImage` into a single
+/// `'BGRA'` `IOSurface`. Returns `None` for ineligible formats (>8 bpc,
 /// float/HDR, custom decode arrays, non-sRGB/P3 color spaces) or on allocation
 /// failure so callers fall back to `CGImage`.
 fn surface_from_cg_image(image: &CGImage) -> Option<SurfacePicture> {
@@ -747,7 +784,8 @@ fn surface_from_cg_image(image: &CGImage) -> Option<SurfacePicture> {
     let cg_space = CGImage::color_space(Some(image))?;
     let color_space = SurfaceColorSpace::from_cg(&cg_space)?;
     let target_space = color_space.cg_space()?;
-    let surface = new_iosurface(width, height, color_space)?;
+    let picture = new_iosurface(width, height, color_space)?;
+    let surface = &picture.surface;
     // SAFETY: `surface` is freshly allocated and exclusively owned by this
     // thread. We lock it for writing, draw into a `CGBitmapContext` over its
     // `height` rows of `bytes_per_row` bytes, flush and drop the context
@@ -789,10 +827,7 @@ fn surface_from_cg_image(image: &CGImage) -> Option<SurfacePicture> {
         result
     };
     drawn?;
-    Some(SurfacePicture {
-        surface,
-        color_space,
-    })
+    Some(picture)
 }
 
 /// Writes sRGB RGBA pixels directly into a fresh `'BGRA'` `IOSurface`,
@@ -809,7 +844,8 @@ fn rgba_surface(
     if rgba.len() < expected {
         return None;
     }
-    let surface = new_iosurface(width, height, SurfaceColorSpace::Srgb)?;
+    let picture = new_iosurface(width, height, SurfaceColorSpace::Srgb)?;
+    let surface = &picture.surface;
     // SAFETY: `surface` is freshly allocated and exclusively owned by this
     // thread. Locking for writing grants exclusive access to `height` rows of
     // `stride >= row_bytes` bytes, and we unlock before returning.
@@ -856,10 +892,7 @@ fn rgba_surface(
         surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
         ok
     };
-    wrote.then_some(SurfacePicture {
-        surface,
-        color_space: SurfaceColorSpace::Srgb,
-    })
+    wrote.then_some(picture)
 }
 
 /// Page-rounded backing storage for a single `IOSurface` (composited directly
@@ -1345,15 +1378,25 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         }
         let options = CFDictionary::from_slices(&keys, &values);
         let options: &CFDictionary = options.as_opaque();
+        // At its own size a frame decodes as it draws into its surface; a
+        // thumbnail would be a bitmap of its own in between.
+        let direct = !shrinks && image_source::is_upright(&source, shown.start);
         let count = shown.len();
         let mut frames = Vec::with_capacity(count);
         let mut delays = Vec::with_capacity(count);
         for i in shown {
-            let Some(image) = source.thumbnail_at_index(i, Some(options)) else {
-                break;
-            };
+            let surface = direct
+                .then(|| source.image_at_index(i, None))
+                .flatten()
+                .and_then(|image| surface_from_cg_image(&image));
             // One at a time, so an animation never holds its frames twice.
-            frames.push(Frame::new(image));
+            frames.push(match surface {
+                Some(surface) => Frame::Surface(surface),
+                None => match source.thumbnail_at_index(i, Some(options)) {
+                    Some(image) => Frame::new(image),
+                    None => break,
+                },
+            });
             delays.push(if count > 1 {
                 image_source::frame_delay(&source, i)
             } else {
@@ -3410,6 +3453,127 @@ mod tests {
             shown.push(pixels);
         }
         assert_ne!(shown[0], shown[1]);
+    }
+
+    #[test]
+    fn surface_slots_run_out_and_come_back() {
+        static USED: AtomicUsize = AtomicUsize::new(0);
+        let first = SurfaceSlot::take(&USED, 2).unwrap();
+        let _second = SurfaceSlot::take(&USED, 2).unwrap();
+        assert!(SurfaceSlot::take(&USED, 2).is_none());
+        assert_eq!(USED.load(Ordering::Relaxed), 2, "a refusal takes none");
+        drop(first);
+        assert!(SurfaceSlot::take(&USED, 2).is_some());
+    }
+
+    #[test]
+    fn frames_at_their_own_size_match_their_thumbnails() {
+        // Not shrunk, each frame draws into its surface without a thumbnail.
+        for bytes in [
+            include_bytes!("../../../examples/gallery/bounce.gif").as_slice(),
+            include_bytes!("../../../examples/gallery/spinner.webp").as_slice(),
+        ] {
+            let picture = decoded(bytes, 0).unwrap();
+            assert!(picture.is_surface() && picture.frame_count() > 1);
+            let data = CFData::from_bytes(bytes);
+            // SAFETY: valid data, options of the documented types and frame
+            // indexes within the count.
+            unsafe {
+                let source = CGImageSource::with_data(&data, None).unwrap();
+                let yes: &CFType = kCFBooleanTrue.unwrap();
+                let options = CFDictionary::from_slices(
+                    &[kCGImageSourceCreateThumbnailFromImageAlways],
+                    &[yes],
+                );
+                for (i, frame) in picture.frames.iter().enumerate() {
+                    let thumbnail = source
+                        .thumbnail_at_index(i, Some(options.as_opaque()))
+                        .unwrap();
+                    assert!(
+                        rgba(&frame.cg_image().unwrap()) == rgba(&thumbnail),
+                        "frame {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_turned_photo_at_its_own_size_displays_upright() {
+        // 4 × 2 pixels stored, turned a quarter by EXIF orientation 6.
+        let png = png_with_pixels(4, 2, [255, 0, 0, 255].repeat(8), unsafe {
+            kCGColorSpaceSRGB
+        });
+        let exif = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let mut chunk = b"eXIf".to_vec();
+        chunk.extend_from_slice(exif);
+        let crc = !chunk.iter().fold(!0u32, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |c, _| {
+                (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg())
+            })
+        });
+        // After the signature and IHDR.
+        let mut turned = png[..33].to_vec();
+        turned.extend_from_slice(&(exif.len() as u32).to_be_bytes());
+        turned.extend_from_slice(&chunk);
+        turned.extend_from_slice(&crc.to_be_bytes());
+        turned.extend_from_slice(&png[33..]);
+
+        let size = |bytes: &[u8]| {
+            let frame = &decoded(bytes, 0).unwrap().frames[0];
+            (frame.width(), frame.height())
+        };
+        assert_eq!(size(&png), (4, 2));
+        assert_eq!(size(&turned), (2, 4));
+    }
+
+    #[test]
+    fn an_animation_mixes_surfaces_and_cg_images() {
+        use objc2_foundation::ns_string;
+        use objc2_quartz_core::{CAKeyframeAnimation, CALayer};
+
+        // Plays once, so the last frame stays on the layer.
+        let mut gif = animated_gif_two_frames();
+        gif.drain(19..38);
+        let all = decoded(&gif, 0).unwrap();
+        // The second frame without its surface, as when one fails to allocate.
+        let fallback = all.frames[1].cg_image().unwrap();
+        let mixed = Picture {
+            frames: Arc::new([all.frames[0].clone(), Frame::Image(fallback)]),
+            ..all.clone()
+        };
+        assert!(matches!(mixed.frames[0], Frame::Surface(_)));
+        assert_eq!(
+            mixed.cost(),
+            page_size() * 3,
+            "one store for the surface, two for the CGImage"
+        );
+
+        let mut decor = crate::decor::Decor::default();
+        decor.set_image(Some((&mixed, (1.0, 1.0))), 0.0);
+        let layer = decor.picture_layer();
+        // SAFETY: set_image installed the animation on this layer.
+        let animation = unsafe { layer.animationForKey(ns_string!("frames")) }.unwrap();
+        let animation = animation.downcast::<CAKeyframeAnimation>().unwrap();
+        let values = animation.values().unwrap();
+        assert_eq!(values.len(), 2);
+        let render = |contents: &AnyObject| {
+            let layer = CALayer::new();
+            layer.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0)));
+            // SAFETY: an IOSurface or a CGImage, valid layer contents.
+            unsafe { layer.setContents(Some(contents)) };
+            render_layer(&layer, 1, 1)
+        };
+        let expected = all.animation_objects().unwrap();
+        for (i, value) in values.iter().enumerate() {
+            assert_eq!(render(&value), render(&expected[i]), "frame {i}");
+        }
+        // SAFETY: the contents are the last frame's CGImage, kept by the picture.
+        let rest = unsafe { layer.contents() }.unwrap();
+        assert!(std::ptr::eq(
+            &*rest,
+            &*mixed.animation_objects().unwrap()[1]
+        ));
     }
 
     #[test]

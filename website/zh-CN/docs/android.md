@@ -563,11 +563,11 @@ adb reverse tcp:8790 tcp:8790
 
   ```xml
   <activity android:name=".MainActivity"
-      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection"
+      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|fontWeightAdjustment|locale|layoutDirection"
       android:windowSoftInputMode="adjustResize" />
   ```
 
-  `NshView` 会自行适应新的尺寸、配色方案、字体缩放、显示密度和布局方向，应用状态保持不变。滚动位置会按逻辑坐标恢复，并限制在新的内容范围内；吸顶视图和已打开的模态窗口也会适应新的密度。
+  `NshView` 会自行适应新的尺寸、配色方案、字体缩放、粗体文字设置、显示密度和布局方向，应用状态保持不变。`fontWeightAdjustment`（粗体文字设置）需要 `compileSdk` 31 或更高，低于 31 时请去掉它。滚动位置会按逻辑坐标恢复，并限制在新的内容范围内；吸顶视图和已打开的模态窗口也会适应新的密度。
 - **截屏。** 视图所在的窗口设了 `FLAG_SECURE` 时，应用在它上面打开的弹窗和提示框也不会出现在截屏、录屏和最近任务里。
   它们在打开时读取这个标志，请在此之前设置。
 - **生命周期。** 宿主 Activity 或 Fragment 销毁时调用 `destroy()`。

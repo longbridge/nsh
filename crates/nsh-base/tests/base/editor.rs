@@ -775,6 +775,57 @@ fn late_echoes_of_a_long_burst_of_typing_keep_it_in_order() {
     see(&mut app, &value(&format!("x{long}!")));
 }
 
+/// Typing two or more keys before the very first `onChange` report comes
+/// back still recognizes that oldest report as an echo rather than
+/// replacing the text and moving the caret back.
+#[test]
+fn late_echoes_of_initial_typing_keep_the_caret_at_the_end() {
+    let mut app = start_component::<LaggingParent>("Queued 0");
+    app.type_text("id:editor", "ab").unwrap();
+    see(&mut app, "Queued 2");
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 1");
+    see(&mut app, "ab");
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 0");
+    see(&mut app, "ab");
+    app.type_text("id:editor", "g").unwrap();
+    see(&mut app, &value("abg"));
+    see(&mut app, "abg");
+
+    // Typing again after only the first report echoed (while the second is
+    // still in flight) keeps every keystroke in order once the queue drains.
+    let mut app = start_component::<LaggingParent>("Queued 0");
+    app.type_text("id:editor", "ab").unwrap();
+    see(&mut app, "Queued 2");
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 1");
+    app.type_text("id:editor", "g").unwrap();
+    see(&mut app, &value("abg"));
+    see(&mut app, "Queued 2");
+    app.press("id:echo").unwrap();
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 0");
+    see(&mut app, "abg");
+}
+
+/// A long burst typed right after mount (with no prior warm-up echo) keeps
+/// every keystroke in order as the late echoes replay.
+#[test]
+fn late_echoes_of_an_initial_long_burst_keep_it_in_order() {
+    let mut app = start_component::<LaggingParent>("Queued 0");
+    let long = "the quick brown fox jumps over the lazy dog, ".repeat(4);
+    app.type_text("id:editor", &long).unwrap();
+    let n = long.chars().count();
+    see(&mut app, &format!("Queued {n}"));
+    for _ in 0..n {
+        app.press("id:echo").unwrap();
+    }
+    see(&mut app, "Queued 0");
+    app.type_text("id:editor", "!").unwrap();
+    see(&mut app, &value(&format!("{long}!")));
+}
+
 /// An app that binds `value` to its own draft signal (never echoing `onChange`
 /// back) can still write an earlier typed text such as a revert/history state.
 #[component]
@@ -821,6 +872,70 @@ fn non_echoing_app_can_write_back_an_earlier_typed_text() {
     app.press("id:revert-ab").unwrap();
     app.press("id:read-api").unwrap();
     see(&mut app, &value("ab"));
+}
+
+#[component]
+fn NonEchoingInitialDraftParent() -> impl IntoElement {
+    let draft = signal(String::from("init"));
+    let last = signal(String::from("init"));
+    let ed = component_ref::<Editor>();
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                editor()
+                    .value(move || SharedString::from(draft.get()))
+                    .on_change(move |text: &SharedString| last.set(text.to_string()))
+                    .component_ref(&ed)
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Value {:?}", last.get())))
+        .child(
+            view()
+                .test_id("revert-initxy")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || draft.set("initxy".into())),
+        )
+        .child(
+            view()
+                .test_id("reset-init")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || draft.set("init".into())),
+        )
+        .child(
+            view()
+                .test_id("read-api")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        last.set(api.value());
+                    }
+                }),
+        )
+}
+
+#[test]
+fn non_echoing_app_can_reset_to_its_initial_value() {
+    let mut app = start_component::<NonEchoingInitialDraftParent>("Value \"init\"");
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    app.type_text("id:editor", "xyz").unwrap();
+    see(&mut app, &value("initxyz"));
+    app.press("id:revert-initxy").unwrap();
+    app.press("id:read-api").unwrap();
+    see(&mut app, &value("initxy"));
+
+    focus(&mut app);
+    keys(&mut app, &["backspace", "backspace"]);
+    app.type_text("id:editor", "!").unwrap();
+    see(&mut app, &value("init!"));
+    app.press("id:reset-init").unwrap();
+    app.press("id:read-api").unwrap();
+    see(&mut app, &value("init"));
+    see(&mut app, "init");
 }
 
 /// Imperative `set_value` clears pending unechoed history on a controlled
