@@ -42,19 +42,27 @@ impl EditLog {
     /// `buffer`, last in the text first; from now on the app knows it.
     pub(crate) fn take(&mut self, buffer: &Buffer) -> Vec<EditorEdit> {
         let old = &self.known;
-        let edits = merge(&self.changes)
-            .into_iter()
-            .rev()
-            .filter_map(|(was, now)| {
-                let text = buffer.slice(now);
-                // Undone within one report: nothing changed there.
-                if was.len() == text.len() && old.slice(was.clone()) == text {
-                    return None;
-                }
-                let range = EditorRange::new(old.position(was.start), old.position(was.end));
-                Some(EditorEdit::new(range, text))
-            })
-            .collect();
+        let hunks = merge(&self.changes);
+        let mut edits: Vec<EditorEdit> = Vec::with_capacity(hunks.len());
+        for (was, now) in hunks.into_iter().rev() {
+            let new = buffer.rope().byte_slice(now);
+            // Undone within one report: nothing changed there.
+            if was.len() == new.len_bytes() && old.rope().byte_slice(was.clone()) == new {
+                continue;
+            }
+            // What is typed at every caret, or replaces every match, is one
+            // text they share.
+            let text = match edits.last() {
+                Some(last) if new == *last.text => last.text.clone(),
+                _ => new.to_string().into(),
+            };
+            let start = old.position(was.start);
+            let end = match was.is_empty() {
+                true => start,
+                false => old.position(was.end),
+            };
+            edits.push(EditorEdit::new(EditorRange::new(start, end), text));
+        }
         self.reset(buffer);
         edits
     }
