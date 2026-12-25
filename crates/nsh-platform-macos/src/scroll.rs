@@ -67,7 +67,8 @@ use nsh_core::{
     scroll::{
         EdgeFade, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
         indicator_span_within, projected, rate, reveal_focus_delta, snap_duration, thumb_place,
-        thumb_scroll, visible_bar_shift, visible_edges, wheel_glide::Glide,
+        thumb_scroll, visible_bar_shift, visible_edges,
+        wheel_glide::{Glide, Notches},
     },
 };
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained};
@@ -3971,8 +3972,9 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
 /// A wheel or trackpad scroll by `(dx, dy)` points (positive: the content
 /// moves up / left). Without [`wheel_begin`] it is a mouse wheel, which
 /// settles by itself once it stops; a `notched` one on a `smoothWheel`
-/// view glides there as Chromium's does ([`nsh_core::scroll::wheel_glide`]), others
-/// land at once as AppKit's.
+/// view glides there as Chromium's does, on a `wheelMomentum` one with
+/// momentum ([`nsh_core::scroll::wheel_glide`]), others land at once as
+/// AppKit's.
 pub(crate) fn wheel(
     surface: &Rc<Surface>,
     view: &NshView,
@@ -3998,14 +4000,14 @@ pub(crate) fn wheel(
         }
     };
     let at = now(surface);
-    let (pos, total, raw, smooth) = {
+    let (pos, total, raw, smooth, glide) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         let (min, max) = limits(&state);
         let b = &s.behavior;
         let smooth = notched
             && !gesture
-            && b.smooth_wheel
+            && (b.smooth_wheel || b.wheel_momentum)
             && !b.zooms()
             && !b.snaps()
             && !b.paging
@@ -4038,22 +4040,44 @@ pub(crate) fn wheel(
                 max.y.max(min.y),
                 Rubber::of(&state, s, false),
             );
-            (Offset::new(x, y), total, Offset::new(rx, ry), false)
+            (
+                Offset::new(x, y),
+                total,
+                Offset::new(rx, ry),
+                false,
+                Glide::default(),
+            )
+        } else if smooth && b.wheel_momentum {
+            let (glide, to) = Glide::notch(
+                glide.map(|glide| (glide, prev.into())),
+                pos(s).into(),
+                d.into(),
+                // A mouse's lines are its notches, more of them in one
+                // event as the system accelerates.
+                Notches::new(
+                    d.along(s.horizontal).abs() / (crate::input::WHEEL_LINE * k),
+                    time,
+                ),
+                at,
+                |from, d| stop_at_edges(from.into(), d.into(), (min, max)).into(),
+            );
+            let to = Offset::from(to);
+            (to, total, to, true, glide)
         } else {
             // A smooth wheel's steps add up from where the last one
             // pointed, not from where its glide has got to. Past an edge
             // (the refresh space) wheels only move back.
             let from = if smooth { prev } else { pos(s) };
             let to = stop_at_edges(from, d, (min, max));
-            (to, total, to, smooth)
+            // It glides there, in the frames ([`tick`]): on from the glide
+            // in flight, or anew from where it is.
+            let glide = match glide {
+                _ if !smooth => Glide::default(),
+                Some(g) if at < g.end() => g.retargeted(prev.into(), to.into(), at),
+                _ => Glide::new(pos(s).into(), to.into(), at),
+            };
+            (to, total, to, smooth, glide)
         }
-    };
-    // A smooth wheel glides there, in the frames ([`tick`]): on from the
-    // glide in flight, or anew from where it is.
-    let glide = match glide {
-        _ if !smooth => Glide::default(),
-        Some(g) if at < g.end() => g.retargeted(prev.into(), raw.into(), at),
-        _ => Glide::new(current(view).into(), raw.into(), at),
     };
     set_phase(
         view,

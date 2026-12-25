@@ -547,11 +547,14 @@ impl Surface {
             }
         });
         let weak = Rc::downgrade(&surface);
-        root.connect_unmap(move |_| {
+        root.connect_unmap(move |root| {
+            crate::popup::close_menus(root.upcast_ref());
             if let Some(surface) = weak.upgrade() {
+                crate::chrome::close_bar_menus(&surface);
                 surface.ensure_ticking();
             }
         });
+        crate::popup::watch(&surface, &surface.root);
         crate::input::install(&surface);
         crate::scroll::install_keyboard(&surface);
         crate::key_focus::install(&surface);
