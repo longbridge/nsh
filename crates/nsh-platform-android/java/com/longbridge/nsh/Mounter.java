@@ -825,6 +825,7 @@ final class Mounter {
                     if (v == null || a == null) break;
                     a.label = label;
                     a.apply(v);
+                    a.labelChanged(v);
                     break;
                 }
                 case SCREEN_CONFIG: screenConfig(b, objects); break;
@@ -2731,6 +2732,7 @@ final class Mounter {
         if (v instanceof Box) {
             Box box = (Box) v;
             box.pointerEvents = pointerEvents;
+            box.rowsLayer = pointerEvents == 1 && a.role == A11y.ROLE_ROW_GROUP;
             box.sheetScrollHandoff = sheetScrollHandoff;
         }
         if (v instanceof InputBox) ((InputBox) v).pointerEvents = pointerEvents;
@@ -4529,7 +4531,9 @@ final class Mounter {
             }
             case 18: {
                 if (v != null) {
-                    v.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);
+                    A11y a = a11y.get(id);
+                    (a != null ? a.element(v) : v).performAccessibilityAction(
+                            android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);
                 }
                 break;
             }
