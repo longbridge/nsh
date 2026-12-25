@@ -2578,27 +2578,37 @@ mod native {
         }
     }
 
-    /// Retries [`nsh_updater::install::Staged::try_finish`] briefly at exit
-    /// when Windows still reports an open-file lock (for example while a Media
-    /// Foundation worker thread finishes releasing a media file right after
-    /// `IMFMediaEngine::Shutdown`).
+    /// Whether `err` is a cleanly rolled-back Windows lock held solely by this
+    /// process ([`nsh_updater::install::Staged::finish`]).
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    fn is_deferred_lock(err: &nsh_updater::Error) -> bool {
+        matches!(err, nsh_updater::Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::ResourceBusy)
+    }
+
+    /// Retries [`nsh_updater::install::Staged::finish`] briefly at exit when
+    /// Windows still reports an open-file lock owned by this process (for
+    /// example while a Media Foundation worker thread finishes releasing a
+    /// media file right after `IMFMediaEngine::Shutdown`).
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
         windows
     ))]
     fn finish_staged_at_exit(
-        mut staged: nsh_updater::install::Staged,
+        staged: &nsh_updater::install::Staged,
     ) -> Result<PathBuf, nsh_updater::Error> {
         const RETRY_DELAYS_MS: &[u64] = &[10, 25, 50, 100, 150, 200];
         for &delay_ms in RETRY_DELAYS_MS {
-            match staged.try_finish() {
+            match staged.finish() {
                 Ok(program) => return Ok(program),
-                Err((Some(next), _)) => {
-                    staged = *next;
+                Err(err) if is_deferred_lock(&err) => {
                     std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 }
-                Err((None, err)) => return Err(err),
+                Err(err) => return Err(err),
             }
         }
         staged.finish()
@@ -2618,15 +2628,15 @@ mod native {
             // A restart after the swap starts the app at the path the
             // user knows, as `install` has it.
             crate::restart::remember_program();
-            match finish_staged_at_exit(staged) {
+            match finish_staged_at_exit(&staged) {
                 Ok(program) => {
                     // The update may have renamed the executable or its `.app`.
                     crate::restart::set_program(program);
+                    let _ = std::fs::remove_file(&archive);
                     log::info!("installed version {version} as the app quit");
                 }
                 Err(e) => log::error!("cannot install version {version} as the app quits: {e}"),
             }
-            let _ = std::fs::remove_file(&archive);
         })));
     }
 
@@ -2655,7 +2665,7 @@ mod native {
                 // the directory or `.app` is swapped, this process' executable
                 // is the old one, moved aside and deleted.
                 crate::restart::remember_program();
-                match staged.try_finish() {
+                match staged.finish() {
                     Ok(program) => {
                         // Installed now instead of as the app quits
                         // (`installOnQuit`): only once it is, so a failed
@@ -2664,13 +2674,13 @@ mod native {
                         let _ = std::fs::remove_file(&archive);
                         Ok(Outcome::Installed(program))
                     }
-                    Err((Some(staged), err)) => {
+                    Err(err) if is_deferred_lock(&err) => {
                         log::info!(
                             "deferring update to version {version} until the app closes its open files: {err}"
                         );
-                        Ok(Outcome::Deferred(*staged, archive))
+                        Ok(Outcome::Deferred(staged, archive))
                     }
-                    Err((None, err)) => Err(err.to_string()),
+                    Err(err) => Err(err.to_string()),
                 }
             }
         })
@@ -3233,6 +3243,175 @@ mod native {
             assert_eq!(std::fs::read(&video).unwrap(), b"video-v2");
             assert_eq!(crate::restart::program_path().unwrap(), new_exe);
             assert!(!archive_v2.exists());
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_install_rejects_file_held_by_another_process_without_deferring() {
+            use std::{
+                io::{BufRead as _, BufReader, Read as _, Write as _},
+                os::windows::fs::OpenOptionsExt as _,
+                process::{Command, Stdio},
+            };
+
+            const SUBPROCESS_ENV: &str = "NSH_TEST_INSTALL_EXTERNAL_LOCK_SUBPROCESS";
+            const HOLD_ENV: &str = "NSH_TEST_CORE_HOLD_LOCK_PATH";
+            const FILE_SHARE_READ: u32 = 1;
+
+            if let Some(path) = std::env::var_os(HOLD_ENV) {
+                let _file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(path)
+                    .unwrap();
+                println!("LOCKED");
+                std::io::stdout().flush().unwrap();
+                let _ = std::io::stdin().read(&mut [0u8; 1]);
+                return;
+            }
+            if std::env::var_os(SUBPROCESS_ENV).is_none() {
+                let exe = std::env::current_exe().unwrap();
+                let out = Command::new(exe)
+                    .args([
+                        "--exact",
+                        "runtime::updater::native::tests::windows_install_rejects_file_held_by_another_process_without_deferring",
+                        "--nocapture",
+                    ])
+                    .env(SUBPROCESS_ENV, "1")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "subprocess did not pass test: stdout={stdout} stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return;
+            }
+
+            struct ChildGuard(Option<std::process::Child>);
+            impl Drop for ChildGuard {
+                fn drop(&mut self) {
+                    if let Some(mut child) = self.0.take() {
+                        drop(child.stdin.take());
+                        let _ = child.wait();
+                    }
+                }
+            }
+
+            let dir = TempDir::new("external-locked-file");
+            let root = dir.0.join("Pal");
+            let exe = root.join("Pal.exe");
+            let assets = root.join("nsh/assets");
+            let video = assets.join("intro.mp4");
+            std::fs::create_dir_all(&assets).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+            std::fs::write(&video, b"video-v1").unwrap();
+
+            let archive_v2 = dir.0.join("v2.zip");
+            write_stored_zip(
+                &archive_v2,
+                &[
+                    ("Pal/Pal.exe", b"2.0.0", 0o100755),
+                    ("Pal/nsh/assets/intro.mp4", b"video-v1", 0o100644),
+                ],
+            );
+            let archive_v3 = dir.0.join("v3.zip");
+            write_stored_zip(
+                &archive_v3,
+                &[
+                    ("Pal/Pal.exe", b"3.0.0", 0o100755),
+                    ("Pal/nsh/assets/intro.mp4", b"video-v3", 0o100644),
+                ],
+            );
+
+            let installation = nsh_updater::install::Installation::directory(&root, &exe).unwrap();
+            let make_pending = |version: &str, archive: PathBuf| {
+                let mut available = Available::default();
+                available.version = version.to_owned();
+                Rc::new(Pending {
+                    host: Arc::new(Channels(Default::default())),
+                    available,
+                    dir: dir.0.clone(),
+                    archive: RefCell::new(Some(archive)),
+                    installation: installation.clone(),
+                })
+            };
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let sys = System::default();
+            let found = sys.locals.get::<Found>();
+
+            *found.0.borrow_mut() = Some(make_pending("2.0.0", archive_v2));
+            rt.block_on(install_on_quit(sys.clone())).unwrap();
+            let stages_before = std::fs::read_dir(&dir.0)
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".nsh-updater-staged-")
+                })
+                .count();
+            assert_eq!(stages_before, 1);
+
+            let test_exe = std::env::current_exe().unwrap();
+            let mut child = Command::new(test_exe)
+                .args([
+                    "--exact",
+                    "runtime::updater::native::tests::windows_install_rejects_file_held_by_another_process_without_deferring",
+                    "--nocapture",
+                ])
+                .env(HOLD_ENV, &video)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let holder_pid = child.id();
+            let mut reader = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                assert!(n > 0, "lock-holder child exited before signaling LOCKED");
+                if line.trim() == "LOCKED" {
+                    break;
+                }
+            }
+            let guard = ChildGuard(Some(child));
+
+            *found.0.borrow_mut() = Some(make_pending("3.0.0", archive_v3.clone()));
+            let err = rt.block_on(prepare_install(sys)).unwrap_err();
+            let message = err.message();
+            assert!(
+                message.contains("intro.mp4")
+                    && message.contains("in use by")
+                    && message.contains(&holder_pid.to_string()),
+                "expected locked file and holder pid {holder_pid} in error, got: {message}"
+            );
+            assert!(archive_v3.is_file());
+            assert_eq!(std::fs::read(&exe).unwrap(), b"1.0.0");
+            assert_eq!(std::fs::read(&video).unwrap(), b"video-v1");
+            let stages_after = std::fs::read_dir(&dir.0)
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".nsh-updater-staged-")
+                })
+                .count();
+            assert_eq!(stages_after, 1);
+
+            drop(guard);
+            crate::restart::run_at_exit();
+            assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+            assert_eq!(std::fs::read(&video).unwrap(), b"video-v1");
         }
 
         #[test]
