@@ -719,6 +719,9 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   After a batch every bound value goes out, so what it inserted (again) gets its values; on a frame, a gesture or a
   scroll only the values that changed since they last went (`UiAnimation::outputs`), so values that hold still cost a
   frame nothing however many views hold them.
+  A motion binds both depth rotations even when it only slides. The inline value skips zero turns around X
+  and Y so a flat view can give up its compositor layer at rest. The compositor's keyframes keep the full
+  transform list so a rotation through zero has matching steps on both sides.
   A motion handed to the compositor covers the inline values, so whatever changes what it shows (an animation
   replacing it on the same value, a value or an offset set) has to take it back in the same batch.
 - **Without frames** (a hidden tab, and often an iframe out of view: browsers run no `requestAnimationFrame` there),
