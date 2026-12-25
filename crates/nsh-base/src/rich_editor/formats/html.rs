@@ -716,7 +716,13 @@ fn propagate_colgroup_widths(el: &mut DomElement, left: &mut usize) {
                     if let DomNode::Element(c) = col
                         && c.tag == "col"
                     {
-                        col_widths.push(c.attr("width").map(str::to_owned));
+                        // Written once per cell: a number, not whatever
+                        // the page has there.
+                        let width = c
+                            .attr("width")
+                            .and_then(|w| w.trim().parse::<f64>().ok())
+                            .filter(|w| *w > 0.0 && w.is_finite());
+                        col_widths.push(width.map(|w| w.to_string()));
                     }
                 }
             }

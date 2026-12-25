@@ -380,6 +380,15 @@ mod tests {
         );
         assert_eq!(colwidth(&t, 0, 0), json!([0, 200, 0]));
         assert_eq!(colwidth(&t, 0, 1), json!(null));
+
+        // Only a number is a width, however long what is written is.
+        let t = parse(&format!(
+            r#"<table><colgroup><col width=" 64.5 "><col width="{}"><col width="0"><col width="50%"><col width="{}7"></colgroup><tbody><tr><td>a</td><td>b</td><td>c</td><td>d</td><td>e</td></tr></tbody></table>"#,
+            "x".repeat(10_000),
+            "0".repeat(10_000),
+        ));
+        let widths: Vec<_> = (0..5).map(|i| colwidth(&t, 0, i)).collect();
+        assert_eq!(json!(widths), json!([[64.5], null, null, null, [7]]));
     }
 
     #[test]
