@@ -111,7 +111,7 @@ fn visible_rect(hwnd: HWND) -> Option<RECT> {
 }
 
 /// What `hwnd`'s rectangle `rect` takes beyond its visible edge now.
-fn margins(hwnd: HWND, rect: RECT) -> Margins {
+pub(crate) fn margins(hwnd: HWND, rect: RECT) -> Margins {
     if window::is_full_screen(hwnd) {
         return (0, 0, 0, 0);
     }
@@ -717,11 +717,41 @@ fn opening_level(hwnd: HWND) -> WindowLevel {
     window::shell(hwnd).map_or(WindowLevel::Normal, |shell| shell.attrs().level)
 }
 
+fn uses_full_display(level: WindowLevel) -> bool {
+    matches!(level, WindowLevel::AboveDock | WindowLevel::ScreenSaver)
+}
+
 fn opening_area(display: &Display, level: WindowLevel) -> Bounds<Points> {
-    match level {
-        WindowLevel::AboveDock | WindowLevel::ScreenSaver => display.bounds,
-        _ => display.visible_bounds,
+    if uses_full_display(level) {
+        display.bounds
+    } else {
+        display.visible_bounds
     }
+}
+
+fn monitor_area_for_level(monitor: RECT, work: RECT, level: WindowLevel) -> RECT {
+    if uses_full_display(level) {
+        monitor
+    } else {
+        work
+    }
+}
+
+/// The monitor rectangle `hwnd` is clamped to when resizing its content
+/// (pixels): the full display for taskbar-covering levels (`AboveDock`,
+/// `ScreenSaver`), else the work area (matching [`opening_area`]).
+pub(crate) fn resize_area_of(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain calls with a local out value.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        GetMonitorInfoW(monitor, &mut info).as_bool()
+    }
+    .then(|| monitor_area_for_level(info.rcMonitor, info.rcWork, opening_level(hwnd)))
 }
 
 /// The outer rectangle (pixels) that a window with content `content`
@@ -905,6 +935,31 @@ mod tests {
         assert_eq!(opening_area(&display, WindowLevel::Normal), work);
         assert_eq!(opening_area(&display, WindowLevel::AboveDock), full);
         assert_eq!(opening_area(&display, WindowLevel::ScreenSaver), full);
+
+        let full_px = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let work_px = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(
+            monitor_area_for_level(full_px, work_px, WindowLevel::Normal),
+            work_px
+        );
+        assert_eq!(
+            monitor_area_for_level(full_px, work_px, WindowLevel::AboveDock),
+            full_px
+        );
+        assert_eq!(
+            monitor_area_for_level(full_px, work_px, WindowLevel::ScreenSaver),
+            full_px
+        );
     }
 
     #[test]
