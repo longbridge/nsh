@@ -1119,6 +1119,49 @@ test('a picture whose view was out of sight when it came to rest is painted in m
   assert.deepEqual(got, ['gpu', '', 'memory,used']);
 });
 
+test('letters at rest are where they were, whatever the page says about its text', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const html = document.documentElement;
+    const pixels = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    /** How many pixels of the picture differ once it rested, and whether it has any. */
+    const moved = (content, css = '') => {
+      const host = add(root, [0, 0, 300, 60], css);
+      content(host);
+      const before = pixels(picture(host, 0));
+      settle(host);
+      const after = pixels(host._shader.pictures[0]);
+      let n = 0, ink = 0;
+      for (let i = 3; i < before.length; i += 4) { n += Math.abs(before[i] - after[i]) > 40; ink += before[i] > 40; }
+      host.remove();
+      return n + (ink ? '' : ' empty');
+    };
+    const canvas = (host) => drawing(host, [['=font', '30px sans-serif'], ['fillText', 'AV to\u9aa8\u76f4?', 150, 40]], [0, 0, 300, 60]);
+    const text = (host) => { host.innerHTML = '<span class="nsh-run" style="left:100px;top:10px;font:30px sans-serif;color:#000">AV to\u9aa8\u76f4?</span>'; };
+    const out = {};
+    const both = (name, css) => { out[name] = [moved(canvas, css), moved(text, css)].join(); };
+    both('plain');
+    root.dir = 'rtl';
+    both('app from right to left');
+    root.dir = 'ltr';
+    html.dir = 'rtl';
+    both('page from right to left');
+    html.dir = '';
+    html.lang = 'ja';
+    both('Japanese page');
+    html.lang = '';
+    root.lang = 'ja';
+    both('Japanese app');
+    root.lang = '';
+    both('letters apart', 'letter-spacing:5px');
+    both('words apart', 'word-spacing:9px');
+    both('smoothing', '-webkit-font-smoothing:antialiased');
+    both('ligatures', 'font-variant-ligatures:none');
+    both('features', 'font-feature-settings:"kern" 0');
+    return out;
+  `);
+  for (const [name, n] of Object.entries(got)) assert.equal(n, '0,0', name);
+});
+
 test("a transition's pictures stay on the GPU", { skip: !chromium }, async () => {
   const got = await inPage(LETTERS + `
     const page = add(root, [0, 0, 200, 100], '', RUN(10, 50));

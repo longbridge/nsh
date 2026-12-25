@@ -1368,7 +1368,13 @@ function letterCanvas() {
   // process (12 to 18 ms in Chrome), one on a canvas without an element does not.
   const canvas = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(1, 1) : document.createElement("canvas");
   // The first call decides, later ones give the same context.
-  canvas.getContext("2d", { willReadFrequently: true });
+  const cx = canvas.getContext("2d", { willReadFrequently: true });
+  // Chrome's `save` forgets the language, by which it picks the shapes of Chinese characters.
+  cx.save = () => {
+    const { lang } = cx;
+    Object.getPrototypeOf(cx).save.call(cx);
+    cx.lang = lang;
+  };
   canvas._steady = true;
   return canvas;
 }
@@ -7162,7 +7168,12 @@ class Player {
     }
     const canvas = letterCanvas();
     this.moving = undefined;
-    this.paintPicture(el, input, this.clearPicture(s, canvas, box));
+    const cx = this.clearPicture(s, canvas, box);
+    // As on the picture in use, an element outside the page: an
+    // `OffscreenCanvas` would write as the document does (its `dir`, `lang`).
+    cx.direction = "ltr";
+    cx.lang = "";
+    this.paintPicture(el, input, cx);
     // Holds no view until the next frame.
     this.moving = undefined;
     try {
@@ -9557,6 +9568,15 @@ class Player {
     const cx = canvas.getContext("2d");
     cx.setTransform(ratio, 0, 0, ratio, 0, 0);
     cx.clearRect(0, 0, w, h);
+    // What text takes from the page's canvas, as another one is not in its
+    // place (after the size, which resets a context).
+    if (canvas !== el._canvas) {
+      const cs = getComputedStyle(el._canvas);
+      cx.direction = cs.direction;
+      cx.lang = (el._canvas.closest("[lang]") ?? document.documentElement).lang;
+      cx.letterSpacing = cs.letterSpacing === "normal" ? "0px" : cs.letterSpacing;
+      cx.wordSpacing = cs.wordSpacing;
+    }
     this.replayCanvas(cx, el._ops, el._slots, (uri) => {
       const img = this.canvasImage(uri, el);
       // A cross-origin image without CORS taints the canvas for good
@@ -9567,8 +9587,17 @@ class Player {
     });
   }
 
-  /** Canvas view `el`'s drawing on a canvas in main memory (`letterCanvas`), for the caller to free. */
+  /**
+   * Canvas view `el`'s drawing on a canvas in main memory (`letterCanvas`),
+   * for the caller to free; the page's own where its text takes something
+   * from the page that a context cannot be given: it would look different.
+   */
   steadyDrawing(el) {
+    const cs = getComputedStyle(el._canvas);
+    const plain = (v, none) => !v || v === none;
+    if (!plain(cs.webkitFontSmoothing, "auto") || !plain(cs.fontFeatureSettings, "normal") || !plain(cs.fontVariantLigatures, "normal")) {
+      return el._canvas;
+    }
     const canvas = letterCanvas();
     this.draw(el, canvas);
     return canvas;
