@@ -345,22 +345,36 @@ impl Staged {
     /// update, the user moving the app). Returns the new app's executable, the one to
     /// restart. The running app is left as it is.
     pub fn finish(self) -> Result<PathBuf, Error> {
+        self.try_finish().map_err(|(_, err)| err)
+    }
+
+    /// Internal desktop self-update helper used by `nsh-core`: attempts
+    /// [`Staged::finish`] now, returning `Err((Some(staged), error))` when an
+    /// open file in the Windows installation blocked the swap and every
+    /// completed rename rolled back cleanly so the caller can finish as the
+    /// app exits.
+    #[doc(hidden)]
+    pub fn try_finish(self) -> Result<PathBuf, (Option<Box<Self>>, Error)> {
         let Installation { root, executable } = &self.installation;
         if self.target != *root {
             // The next run, under the new name, would not know these.
             self.installation.remove_leftovers();
         }
         if cfg!(windows) {
-            swap_entries(root, &self.new, executable)?;
+            if let Err((err, can_defer)) = try_swap_entries(root, &self.new, executable) {
+                return Err((can_defer.then(|| Box::new(self)), err));
+            }
         } else if cfg!(target_os = "macos") && self.target == *root && is_app_bundle(root) {
             // The `.app` directory itself stays and only what it holds
             // (`Contents`) is swapped: the bundle keeps its file identity,
             // which the Dock's pinned tile and Launch Services follow. A new
             // directory at the same path left the Dock with the old app's
             // tile beside the restarted one's.
-            swap_entries(root, &self.new, Path::new(""))?;
-        } else {
-            swap_directory(root, &self.new, &self.target)?;
+            if let Err(err) = swap_entries(root, &self.new, Path::new("")) {
+                return Err((None, err));
+            }
+        } else if let Err(err) = swap_directory(root, &self.new, &self.target) {
+            return Err((None, err));
         }
         Ok(self.target.join(&self.executable))
     }
@@ -552,6 +566,75 @@ fn single_entry(dir: &Path) -> Result<PathBuf, Error> {
     }
 }
 
+#[derive(Debug)]
+struct PathIoError {
+    path: PathBuf,
+    source: std::io::Error,
+    in_use_dir: bool,
+}
+
+impl std::fmt::Display for PathIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.source)
+    }
+}
+
+impl std::error::Error for PathIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn rename_error(path: &Path, source: std::io::Error) -> Error {
+    Error::Io(std::io::Error::new(
+        source.kind(),
+        PathIoError {
+            path: path.to_owned(),
+            source,
+            in_use_dir: false,
+        },
+    ))
+}
+
+fn rename_in_use_dir_error(path: &Path, source: std::io::Error) -> Error {
+    Error::Io(std::io::Error::new(
+        source.kind(),
+        PathIoError {
+            path: path.to_owned(),
+            source,
+            in_use_dir: true,
+        },
+    ))
+}
+
+/// Whether `error` is a Windows open-file or in-use-directory lock that
+/// closing the running app's handles can release.
+fn is_windows_in_use_error(error: &Error) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    const ERROR_USER_MAPPED_FILE: i32 = 1224;
+    let Error::Io(io_err) = error else {
+        return false;
+    };
+    if let Some(wrapped) = io_err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<PathIoError>())
+    {
+        return wrapped.in_use_dir
+            || matches!(
+                wrapped.source.raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_USER_MAPPED_FILE)
+            );
+    }
+    matches!(
+        io_err.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_USER_MAPPED_FILE)
+    )
+}
+
 /// Replaces `root` by `new`, moved to `target` (`root`, or a new name
 /// beside it), by renames; puts the old one back if the new one cannot
 /// move.
@@ -564,10 +647,10 @@ fn swap_directory(root: &Path, new: &Path, target: &Path) -> Result<(), Error> {
         std::process::id(),
         name.to_string_lossy()
     ));
-    fs::rename(root, &old)?;
+    fs::rename(root, &old).map_err(|e| rename_error(root, e))?;
     if let Err(e) = fs::rename(new, target) {
-        fs::rename(&old, root)?;
-        return Err(e.into());
+        fs::rename(&old, root).map_err(|e| rename_error(&old, e))?;
+        return Err(rename_error(target, e));
     }
     let _ = fs::remove_dir_all(&old);
     Ok(())
@@ -581,14 +664,22 @@ fn swap_directory(root: &Path, new: &Path, target: &Path) -> Result<(), Error> {
 /// and the new app does not ship, stay ([`installer_owned`]). Undone if any
 /// step fails.
 fn swap_entries(root: &Path, new: &Path, executable: &Path) -> Result<(), Error> {
+    try_swap_entries(root, new, executable).map_err(|(err, _)| err)
+}
+
+fn try_swap_entries(root: &Path, new: &Path, executable: &Path) -> Result<(), (Error, bool)> {
     let pid = std::process::id();
     let mut renames = Vec::new();
     let mut remove_dirs = Vec::new();
     if let Err(e) = swap_into(root, new, executable, true, &mut renames, &mut remove_dirs) {
+        let mut rolled_back = true;
         for (from, to) in renames.iter().rev() {
-            let _ = fs::rename(to, from);
+            if fs::rename(to, from).is_err() {
+                rolled_back = false;
+            }
         }
-        return Err(e);
+        let can_defer = rolled_back && is_windows_in_use_error(&e);
+        return Err((e, can_defer));
     }
     let mut leftover_dirs = BTreeSet::new();
     for (_, to) in renames.iter().rev() {
@@ -679,10 +770,10 @@ fn swap_into(
                     None => {
                         evacuate_dir(&path, pid, renames, remove_dirs)?;
                     }
-                    Some((_, false)) => return Err(e.into()),
+                    Some((_, false)) => return Err(rename_in_use_dir_error(&path, e)),
                 }
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(rename_error(&path, e)),
         }
     }
     for entry in new_entries {
@@ -696,7 +787,7 @@ fn swap_into(
         }
         let from = entry.path();
         let to = root.join(&name);
-        fs::rename(&from, &to)?;
+        fs::rename(&from, &to).map_err(|e| rename_error(&to, e))?;
         renames.push((from, to));
     }
     if let Some((old_dir, new_dir)) = descend {
@@ -777,7 +868,7 @@ fn evacuate_dir(
             {
                 evacuate_dir(&path, pid, renames, remove_dirs)?;
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(rename_error(&path, e)),
         }
     }
     remove_dirs.push(dir.to_owned());
@@ -2240,5 +2331,130 @@ mod tests {
         assert!(!old_backup.exists());
         assert!(!root.join(LEFTOVERS).exists());
         assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
+    }
+
+    #[cfg(windows)]
+    fn open_shared_read_only(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path)
+            .unwrap()
+    }
+
+    /// Files opened without `FILE_SHARE_DELETE` (for example Media Foundation
+    /// playing a local video or audio asset, C `fopen`, or SQLite) refuse
+    /// `fs::rename` with `ERROR_SHARING_VIOLATION` while open. `try_finish`
+    /// names the locked file, rolls back cleanly, and preserves the staged
+    /// update so it can finish once the handle closes.
+    #[cfg(windows)]
+    #[test]
+    fn windows_try_finish_defers_file_opened_without_delete_sharing_and_names_path() {
+        let dir = TempDir::new();
+        let (root, exe) = package_of(dir.path(), "Pal", "Pal", "com.example.pal", "1.0.0");
+        let video = resources(&root).join("assets").join("intro.mp4");
+        fs::write(&video, b"video-v1").unwrap();
+
+        let build = dir.path().join("build");
+        let (new, _) = package_of(&build, "Endless", "Endless", "com.example.pal", "2.0.0");
+        fs::write(
+            resources(&new).join("assets").join("intro.mp4"),
+            b"video-v2",
+        )
+        .unwrap();
+        let archive = tar_gz(&build, &new, "new.tar.gz");
+
+        let handle = open_shared_read_only(&video);
+        let installation = Installation::of(&exe, "com.example.pal", CONFIG).unwrap();
+        let staged = installation.stage(&archive).unwrap();
+
+        let (deferred, err) = staged.try_finish().unwrap_err();
+        let staged = deferred.expect("cleanly rolled-back sharing violation must retain Staged");
+        let message = err.to_string();
+        assert!(
+            message.contains(&video.display().to_string()),
+            "expected locked path in error, got: {message}"
+        );
+        assert_eq!(version(&root), "1.0.0");
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "1.0.0");
+        assert_eq!(fs::read(&video).unwrap(), b"video-v1");
+        assert!(!root.join("Endless.exe").exists());
+        assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
+        assert_eq!(left_beside(dir.path()).len(), 1);
+
+        drop(handle);
+        let installed = staged.finish().unwrap();
+        assert_eq!(installed, root.join("Endless.exe"));
+        assert_eq!(version(&root), "2.0.0");
+        assert_eq!(fs::read(&video).unwrap(), b"video-v2");
+        assert!(!exe.exists());
+        assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
+        assert_eq!(left_beside(dir.path()), Vec::<String>::new());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_try_finish_defers_in_use_directory_replaced_by_file() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let blocked_dir = resources(&root).join("assets").join("z_blocked");
+        fs::create_dir_all(&blocked_dir).unwrap();
+        let blocked_file = blocked_dir.join("held.ttf");
+        fs::write(&blocked_file, b"held-v1").unwrap();
+
+        let build = dir.path().join("build");
+        let (new, _) = package(&build, name(), "com.example.app", "2.0.0");
+        fs::write(
+            resources(&new).join("assets").join("z_blocked"),
+            b"file-now",
+        )
+        .unwrap();
+        let archive = tar_gz(&build, &new, "new.tar.gz");
+
+        let handle = open_shared_read_delete(&blocked_file);
+        let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+        let staged = installation.stage(&archive).unwrap();
+
+        let (deferred, err) = staged.try_finish().unwrap_err();
+        let staged = deferred.expect("in-use directory replaced by file must retain Staged");
+        let message = err.to_string();
+        assert!(
+            message.contains(&blocked_dir.display().to_string()),
+            "expected directory path in error, got: {message}"
+        );
+        assert_eq!(version(&root), "1.0.0");
+        assert_eq!(fs::read(&blocked_file).unwrap(), b"held-v1");
+        assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
+
+        drop(handle);
+        staged.finish().unwrap();
+        assert_eq!(version(&root), "2.0.0");
+        assert_eq!(
+            fs::read(resources(&root).join("assets/z_blocked")).unwrap(),
+            b"file-now"
+        );
+        assert_eq!(old_entries_under(&root), Vec::<PathBuf>::new());
+        assert_eq!(left_beside(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn try_finish_drops_stage_on_non_recoverable_error() {
+        let dir = TempDir::new();
+        let (root, exe) = package(dir.path(), name(), "com.example.app", "1.0.0");
+        let build = dir.path().join("build");
+        let (new, _) = package(&build, name(), "com.example.app", "2.0.0");
+        sign(&new);
+        let archive = tar_gz(&build, &new, "new.tar.gz");
+        let installation = Installation::of(&exe, "com.example.app", CONFIG).unwrap();
+        let staged = installation.stage(&archive).unwrap();
+        let moved = dir.path().join("moved");
+        fs::rename(&root, &moved).unwrap();
+
+        let (deferred, _err) = staged.try_finish().unwrap_err();
+        assert!(deferred.is_none());
+        assert_eq!(version(&moved), "1.0.0");
+        assert_eq!(left_beside(dir.path()), Vec::<String>::new());
     }
 }

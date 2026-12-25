@@ -2578,32 +2578,122 @@ mod native {
         }
     }
 
+    /// Retries [`nsh_updater::install::Staged::try_finish`] briefly at exit
+    /// when Windows still reports an open-file lock (for example while a Media
+    /// Foundation worker thread finishes releasing a media file right after
+    /// `IMFMediaEngine::Shutdown`).
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    fn finish_staged_at_exit(
+        mut staged: nsh_updater::install::Staged,
+    ) -> Result<PathBuf, nsh_updater::Error> {
+        const RETRY_DELAYS_MS: &[u64] = &[10, 25, 50, 100, 150, 200];
+        for &delay_ms in RETRY_DELAYS_MS {
+            match staged.try_finish() {
+                Ok(program) => return Ok(program),
+                Err((Some(next), _)) => {
+                    staged = *next;
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err((None, err)) => return Err(err),
+            }
+        }
+        staged.finish()
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    fn register_exit_install(
+        staged: nsh_updater::install::Staged,
+        version: String,
+        archive: PathBuf,
+    ) {
+        crate::restart::set_at_exit(Some(Box::new(move || {
+            // A restart after the swap starts the app at the path the
+            // user knows, as `install` has it.
+            crate::restart::remember_program();
+            match finish_staged_at_exit(staged) {
+                Ok(program) => {
+                    // The update may have renamed the executable or its `.app`.
+                    crate::restart::set_program(program);
+                    log::info!("installed version {version} as the app quit");
+                }
+                Err(e) => log::error!("cannot install version {version} as the app quits: {e}"),
+            }
+            let _ = std::fs::remove_file(&archive);
+        })));
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        windows
+    ))]
+    async fn prepare_install(sys: System) -> Result<(), JsError> {
+        enum Outcome {
+            Installed(PathBuf),
+            Deferred(nsh_updater::install::Staged, PathBuf),
+        }
+
+        let found = sys.locals.get::<Found>();
+        let _operation = begin(&found)?;
+        wound_down(&found).await;
+        let (pending, archive) = downloaded_app(&sys)?;
+        let installation = pending.installation.clone();
+        let version = pending.available.version.clone();
+        let outcome = blocking({
+            let version = version.clone();
+            move || {
+                let staged = installation.stage(&archive).map_err(|e| e.to_string())?;
+                // The restart starts the app at the path the user knows: once
+                // the directory or `.app` is swapped, this process' executable
+                // is the old one, moved aside and deleted.
+                crate::restart::remember_program();
+                match staged.try_finish() {
+                    Ok(program) => {
+                        // Installed now instead of as the app quits
+                        // (`installOnQuit`): only once it is, so a failed
+                        // install keeps the update staged.
+                        crate::restart::set_at_exit(None);
+                        let _ = std::fs::remove_file(&archive);
+                        Ok(Outcome::Installed(program))
+                    }
+                    Err((Some(staged), err)) => {
+                        log::info!(
+                            "deferring update to version {version} until the app closes its open files: {err}"
+                        );
+                        Ok(Outcome::Deferred(*staged, archive))
+                    }
+                    Err((None, err)) => Err(err.to_string()),
+                }
+            }
+        })
+        .await?;
+        match outcome {
+            Outcome::Installed(program) => {
+                // The update may have renamed the executable or its `.app`.
+                crate::restart::set_program(program);
+            }
+            Outcome::Deferred(staged, archive) => {
+                register_exit_install(staged, version, archive);
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "macos",
         windows
     ))]
     pub(super) async fn install(sys: System) -> Result<(), JsError> {
-        let found = sys.locals.get::<Found>();
-        let _operation = begin(&found)?;
-        wound_down(&found).await;
-        let (pending, archive) = downloaded_app(&sys)?;
-        let installation = pending.installation.clone();
-        // The restart starts the app at the path the user knows: once the
-        // directory or `.app` is swapped, this process' executable is the
-        // old one, moved aside and deleted.
-        crate::restart::remember_program();
-        let program = blocking(move || {
-            let program = installation.install(&archive).map_err(|e| e.to_string())?;
-            // Installed now instead of as the app quits (`installOnQuit`):
-            // only once it is, so a failed install keeps the update staged.
-            crate::restart::set_at_exit(None);
-            let _ = std::fs::remove_file(&archive);
-            Ok(program)
-        })
-        .await?;
-        // The update may have renamed the executable or its `.app`.
-        crate::restart::set_program(program);
+        prepare_install(sys).await?;
         // As `Application.restart()`: the app quits as the user's quit does
         // (storage written, windows closed), and the new version starts
         // once this process has exited (`crate::restart`).
@@ -2657,20 +2747,7 @@ mod native {
         })
         .await?;
         let version = pending.available.version.clone();
-        crate::restart::set_at_exit(Some(Box::new(move || {
-            // A restart after the swap starts the app at the path the
-            // user knows, as `install` has it.
-            crate::restart::remember_program();
-            match staged.finish() {
-                Ok(program) => {
-                    // The update may have renamed the executable or its `.app`.
-                    crate::restart::set_program(program);
-                    log::info!("installed version {version} as the app quit")
-                }
-                Err(e) => log::error!("cannot install version {version} as the app quits: {e}"),
-            }
-            let _ = std::fs::remove_file(&archive);
-        })));
+        register_exit_install(staged, version, archive);
         Ok(())
     }
 
@@ -2913,6 +2990,81 @@ mod native {
             target_os = "macos",
             windows
         ))]
+        fn write_stored_zip(dest: &std::path::Path, entries: &[(&str, &[u8], u32)]) {
+            fn crc32(bytes: &[u8]) -> u32 {
+                let mut crc = !0u32;
+                for &b in bytes {
+                    crc ^= b as u32;
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xedb8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                !crc
+            }
+
+            let mut out = Vec::new();
+            let mut central = Vec::new();
+            for &(name, data, unix_mode) in entries {
+                let offset = out.len() as u32;
+                let crc = crc32(data);
+                let len = data.len() as u32;
+                let name_bytes = name.as_bytes();
+                out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(name_bytes);
+                out.extend_from_slice(data);
+
+                central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                central.extend_from_slice(&0x0314u16.to_le_bytes());
+                central.extend_from_slice(&20u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&crc.to_le_bytes());
+                central.extend_from_slice(&len.to_le_bytes());
+                central.extend_from_slice(&len.to_le_bytes());
+                central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes());
+                central.extend_from_slice(&(unix_mode << 16).to_le_bytes());
+                central.extend_from_slice(&offset.to_le_bytes());
+                central.extend_from_slice(name_bytes);
+            }
+            let cd_offset = out.len() as u32;
+            let cd_len = central.len() as u32;
+            out.extend_from_slice(&central);
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_len.to_le_bytes());
+            out.extend_from_slice(&cd_offset.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            std::fs::write(dest, out).unwrap();
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
         #[test]
         fn failed_install_on_quit_refresh_keeps_earlier_staged_exit_hook() {
             // Run in an isolated child process so mutating process-global
@@ -2936,75 +3088,6 @@ mod native {
                     String::from_utf8_lossy(&out.stderr)
                 );
                 return;
-            }
-            fn crc32(bytes: &[u8]) -> u32 {
-                let mut crc = !0u32;
-                for &b in bytes {
-                    crc ^= b as u32;
-                    for _ in 0..8 {
-                        crc = if crc & 1 != 0 {
-                            (crc >> 1) ^ 0xedb8_8320
-                        } else {
-                            crc >> 1
-                        };
-                    }
-                }
-                !crc
-            }
-
-            fn write_stored_zip(dest: &std::path::Path, entries: &[(&str, &[u8], u32)]) {
-                let mut out = Vec::new();
-                let mut central = Vec::new();
-                for &(name, data, unix_mode) in entries {
-                    let offset = out.len() as u32;
-                    let crc = crc32(data);
-                    let len = data.len() as u32;
-                    let name_bytes = name.as_bytes();
-                    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-                    out.extend_from_slice(&20u16.to_le_bytes());
-                    out.extend_from_slice(&0u16.to_le_bytes());
-                    out.extend_from_slice(&0u16.to_le_bytes());
-                    out.extend_from_slice(&0u16.to_le_bytes());
-                    out.extend_from_slice(&0u16.to_le_bytes());
-                    out.extend_from_slice(&crc.to_le_bytes());
-                    out.extend_from_slice(&len.to_le_bytes());
-                    out.extend_from_slice(&len.to_le_bytes());
-                    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-                    out.extend_from_slice(&0u16.to_le_bytes());
-                    out.extend_from_slice(name_bytes);
-                    out.extend_from_slice(data);
-
-                    central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-                    central.extend_from_slice(&0x0314u16.to_le_bytes());
-                    central.extend_from_slice(&20u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&crc.to_le_bytes());
-                    central.extend_from_slice(&len.to_le_bytes());
-                    central.extend_from_slice(&len.to_le_bytes());
-                    central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&0u16.to_le_bytes());
-                    central.extend_from_slice(&(unix_mode << 16).to_le_bytes());
-                    central.extend_from_slice(&offset.to_le_bytes());
-                    central.extend_from_slice(name_bytes);
-                }
-                let cd_offset = out.len() as u32;
-                let cd_len = central.len() as u32;
-                out.extend_from_slice(&central);
-                out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
-                out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-                out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-                out.extend_from_slice(&cd_len.to_le_bytes());
-                out.extend_from_slice(&cd_offset.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
-                std::fs::write(dest, out).unwrap();
             }
 
             let dir = TempDir::new("refresh-hook");
@@ -3057,6 +3140,99 @@ mod native {
 
             crate::restart::run_at_exit();
             assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn windows_install_defers_locked_file_until_exit_and_updates_restart_program() {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            const SUBPROCESS_ENV: &str = "NSH_TEST_INSTALL_LOCKED_FILE_SUBPROCESS";
+            if std::env::var_os(SUBPROCESS_ENV).is_none() {
+                let exe = std::env::current_exe().unwrap();
+                let out = std::process::Command::new(exe)
+                    .args([
+                        "--exact",
+                        "runtime::updater::native::tests::windows_install_defers_locked_file_until_exit_and_updates_restart_program",
+                        "--nocapture",
+                    ])
+                    .env(SUBPROCESS_ENV, "1")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "subprocess did not pass test: stdout={stdout} stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return;
+            }
+
+            const FILE_SHARE_READ: u32 = 1;
+
+            let dir = TempDir::new("deferred-locked-file");
+            let root = dir.0.join("Pal");
+            let old_exe = root.join("Pal.exe");
+            let assets = root.join("nsh/assets");
+            let video = assets.join("intro.mp4");
+            std::fs::create_dir_all(&assets).unwrap();
+            std::fs::write(&old_exe, b"1.0.0").unwrap();
+            std::fs::write(&video, b"video-v1").unwrap();
+
+            let archive_v2 = dir.0.join("v2.zip");
+            write_stored_zip(
+                &archive_v2,
+                &[
+                    ("Endless/Endless.exe", b"2.0.0", 0o100755),
+                    ("Endless/nsh/assets/intro.mp4", b"video-v2", 0o100644),
+                ],
+            );
+
+            let locked = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&video)
+                .unwrap();
+
+            let installation =
+                nsh_updater::install::Installation::directory(&root, &old_exe).unwrap();
+            let mut available = Available::default();
+            available.version = "2.0.0".to_owned();
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let sys = System::default();
+            *sys.locals.get::<Found>().0.borrow_mut() = Some(Rc::new(Pending {
+                host: Arc::new(Channels(Default::default())),
+                available,
+                dir: dir.0.clone(),
+                archive: RefCell::new(Some(archive_v2.clone())),
+                installation,
+            }));
+
+            rt.block_on(prepare_install(sys)).unwrap();
+
+            // Still running with the media file locked: old files remain untouched.
+            assert_eq!(std::fs::read(&old_exe).unwrap(), b"1.0.0");
+            assert_eq!(std::fs::read(&video).unwrap(), b"video-v1");
+            assert!(archive_v2.is_file());
+
+            // Release the handle slightly after `run_at_exit` begins, as an
+            // async Media Foundation worker thread may do after `Shutdown()`.
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                drop(locked);
+            });
+            crate::restart::run_at_exit();
+            release.join().unwrap();
+
+            let new_exe = root.join("Endless.exe");
+            assert!(!old_exe.exists());
+            assert_eq!(std::fs::read(&new_exe).unwrap(), b"2.0.0");
+            assert_eq!(std::fs::read(&video).unwrap(), b"video-v2");
+            assert_eq!(crate::restart::program_path().unwrap(), new_exe);
+            assert!(!archive_v2.exists());
         }
 
         #[test]
