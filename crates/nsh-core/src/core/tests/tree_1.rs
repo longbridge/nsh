@@ -606,12 +606,17 @@ fn typewriter_letters_keep_measurements_where_colors_are_typeset() {
 /// metric engines where `shapes_across_paint_spans` must remain `false`.
 #[derive(Default)]
 struct SplitSensitiveEngine {
+    draws_colors_from_text: bool,
     measures: Cell<u32>,
 }
 
 impl TextEngine for SplitSensitiveEngine {
     /// Unwrapped span-shaped width.
     type Prepared = f32;
+
+    fn draws_colors_from_text(&self) -> bool {
+        self.draws_colors_from_text
+    }
 
     fn prepare(&self, text: &AttributedText) -> f32 {
         let units: Vec<u16> = text.text.encode_utf16().collect();
@@ -808,6 +813,115 @@ fn split_sensitive_static_texts_do_not_share_measure_cache_across_span_cuts() {
     };
     assert_eq!(content_of(10).unwrap().size, size_pt(72.0, 16.0));
     assert_eq!(content_of(20).unwrap().size, size_pt(74.0, 16.0));
+}
+
+#[test]
+fn draws_colors_from_text_without_shapes_across_paint_spans_keeps_separate_cache_keys() {
+    let mut c = Core::new(
+        SplitSensitiveEngine {
+            draws_colors_from_text: true,
+            ..Default::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("alignItems", StyleValue::Str("flex-start"))]),
+            Op::Create {
+                id: 10,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 11,
+                text: "AVAVAVAV".into(),
+            },
+            Op::Insert {
+                parent: 10,
+                child: 11,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 10,
+                before: None,
+            },
+            Op::Create {
+                id: 20,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 22,
+                tag: Tag::Text,
+            },
+            style_op(22, &[("textDecorationLine", StyleValue::Str("underline"))]),
+            Op::CreateText {
+                id: 23,
+                text: "A".into(),
+            },
+            Op::Insert {
+                parent: 22,
+                child: 23,
+                before: None,
+            },
+            Op::Create {
+                id: 24,
+                tag: Tag::Text,
+            },
+            style_op(24, &[("color", StyleValue::Str("#0000ff"))]),
+            Op::CreateText {
+                id: 25,
+                text: "VAVAVAV".into(),
+            },
+            Op::Insert {
+                parent: 24,
+                child: 25,
+                before: None,
+            },
+            Op::Insert {
+                parent: 20,
+                child: 22,
+                before: None,
+            },
+            Op::Insert {
+                parent: 20,
+                child: 24,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 20,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let content_of = |target: NodeId| {
+        batch.items.iter().find_map(|item| match item {
+            MountItem::Text { id, content, .. } if *id == target => Some(*content),
+            _ => None,
+        })
+    };
+    assert_eq!(content_of(10).unwrap().size, size_pt(72.0, 16.0));
+    assert_eq!(content_of(20).unwrap().size, size_pt(74.0, 16.0));
+
+    // In-place color changes on one block still take the `same_but_colors` fast path.
+    let measures_before = c.text_engine.measures.get();
+    apply(
+        &mut c,
+        vec![style_op(10, &[("color", StyleValue::Str("#00ff00"))])],
+    );
+    c.commit().unwrap();
+    assert_eq!(c.text_engine.measures.get(), measures_before);
 }
 
 /// A GPU view named from JS gets its registered renderer's source with its

@@ -3894,3 +3894,42 @@ mod hard_break_clamp_tests {
         assert!(non_token_runs(&core.lines[1].line).is_empty());
     }
 }
+
+#[cfg(test)]
+mod paint_span_tests {
+    use super::*;
+
+    #[test]
+    fn paint_only_span_splits_measure_same_as_single_span() {
+        let engine = CoreTextEngine::default();
+        let base = ResolvedTextStyle {
+            font_size: Points(16.0),
+            ..Default::default()
+        };
+        for sample in ["AVAVAVAV", "Tokyo", "office", "سلام"] {
+            let mut single = AttributedText::default();
+            single.push(sample, base);
+            let whole = engine.measure(&engine.prepare(&single), None);
+
+            let mut split = AttributedText::default();
+            for (i, ch) in sample.chars().enumerate() {
+                let mut style = base;
+                style.color = if i % 2 == 0 {
+                    Color(0xFF00_00FF)
+                } else {
+                    Color(0x0000_FFFF)
+                };
+                style.decoration.underline = i % 2 == 1;
+                style.hidden = i % 3 == 0;
+                let mut buf = [0u8; 4];
+                split.push(ch.encode_utf8(&mut buf), style);
+            }
+            let cut = engine.measure(&engine.prepare(&split), None);
+            assert!(
+                (cut.width.0 - whole.width.0).abs() < 0.01
+                    && (cut.height.0 - whole.height.0).abs() < 0.01,
+                "{sample:?}: split {cut:?} != single {whole:?}"
+            );
+        }
+    }
+}

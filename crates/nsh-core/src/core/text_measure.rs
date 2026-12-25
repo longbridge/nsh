@@ -847,9 +847,7 @@ pub(super) fn min_content_width<M: TextEngine>(
                     part.attachments.push(attachment);
                 }
             }
-            let hash = part.layout_hash_for(
-                engine.shapes_across_paint_spans() || engine.draws_colors_from_text(),
-            );
+            let hash = part.layout_hash_for(engine.shapes_across_paint_spans());
             let measured = cache.get(hash, None).unwrap_or_else(|| {
                 cache.prepares += 1;
                 let measured = engine.measure(&engine.prepare(&part), None);

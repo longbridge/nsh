@@ -5,7 +5,7 @@ use super::*;
 impl<M: TextEngine> Core<M> {
     #[inline]
     pub(super) fn merge_paint_spans(&self) -> bool {
-        self.text_engine.shapes_across_paint_spans() || self.text_engine.draws_colors_from_text()
+        self.text_engine.shapes_across_paint_spans()
     }
 
     pub(super) fn text_cx(&mut self, layout: LayoutId) -> &mut TextContext<M::Prepared> {
@@ -442,7 +442,7 @@ impl<M: TextEngine> Core<M> {
             .layout
             .expect("text block has layout");
         let colors_at_draw = self.text_engine.draws_colors_from_text();
-        let merge_paint_spans = colors_at_draw || self.text_engine.shapes_across_paint_spans();
+        let merge_paint_spans = self.text_engine.shapes_across_paint_spans();
         let cx = self.text_cx(layout);
         cx.deferred = deferred;
         cx.spacers = spacers;
