@@ -42,8 +42,8 @@ use windows::{
         },
         UI::Shell::{
             Common::COMDLG_FILTERSPEC, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
-            FOS_FORCEFILESYSTEM, FileOpenDialog, IFileOpenDialog, SHCreateMemStream,
-            SIGDN_FILESYSPATH,
+            FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FileOpenDialog, IFileOpenDialog,
+            SHCreateMemStream, SIGDN_FILESYSPATH,
         },
     },
     core::{GUID, HSTRING, Interface, PCWSTR, PWSTR},
@@ -89,7 +89,8 @@ fn open(owner: HWND, request: &PickRequest) -> windows::core::Result<Vec<PathBuf
         let result = (|| {
             let dialog: IFileOpenDialog =
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            let mut options = dialog.GetOptions()? | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM;
+            let mut options =
+                dialog.GetOptions()? | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
             if request.multiple() {
                 options |= FOS_ALLOWMULTISELECT;
             }
