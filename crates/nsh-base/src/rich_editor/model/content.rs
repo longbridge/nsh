@@ -140,16 +140,41 @@ impl ContentMatch {
     /// none when no generatable nodes do it.
     pub fn fill_before(&self, after: &Fragment, to_end: bool, start: usize) -> Option<Fragment> {
         let mut seen = vec![self.state];
-        self.search_fill(after, to_end, start, &mut seen, &mut Vec::new())
+        let mut types = Vec::new();
+        if let Some(filled) = self.filled(after, to_end, start, &types) {
+            return Some(filled);
+        }
+        // Depth first over the states, each with its next edge: on a stack
+        // of its own, as `paragraph{1000}` is a thousand states deep.
+        let mut path = vec![(self.state, 0)];
+        while let Some((state, edge)) = path.last_mut() {
+            let Some(&(t, next)) = self.schema.0.matches[*state].next.get(*edge) else {
+                path.pop();
+                types.pop();
+                continue;
+            };
+            *edge += 1;
+            let d = &self.schema.0.nodes[t];
+            if d.is_text || d.has_required_attrs || seen.contains(&next) {
+                continue;
+            }
+            seen.push(next);
+            types.push(t);
+            if let Some(filled) = self.at(next).filled(after, to_end, start, &types) {
+                return Some(filled);
+            }
+            path.push((next, 0));
+        }
+        None
     }
 
-    fn search_fill(
+    /// Nodes of `types`, which lead here, when `after` matches from here.
+    fn filled(
         &self,
         after: &Fragment,
         to_end: bool,
         start: usize,
-        seen: &mut Vec<usize>,
-        types: &mut Vec<usize>,
+        types: &[usize],
     ) -> Option<Fragment> {
         if let Some(finished) = self.match_fragment(after, start, after.child_count())
             && (!to_end || finished.valid_end())
@@ -158,21 +183,7 @@ impl ContentMatch {
                 .iter()
                 .map(|&t| self.ty(t).create_and_fill(None, Fragment::empty(), vec![]))
                 .collect();
-            if let Some(nodes) = nodes {
-                return Some(Fragment::from(nodes));
-            }
-        }
-        for &(t, next) in &self.data().next {
-            let d = &self.schema.0.nodes[t];
-            if !(d.is_text || d.has_required_attrs) && !seen.contains(&next) {
-                seen.push(next);
-                types.push(t);
-                let found = self.at(next).search_fill(after, to_end, start, seen, types);
-                types.pop();
-                if found.is_some() {
-                    return found;
-                }
-            }
+            return nodes.map(Fragment::from);
         }
         None
     }
@@ -230,6 +241,24 @@ impl ContentMatch {
     }
 }
 
+/// How deep parentheses and stacked quantifiers (`a+?`) nest: both are read
+/// and compiled recursively.
+const MAX_NESTING: usize = 64;
+
+/// The largest number in a `{min,max}`: each repeat is compiled on its own.
+const MAX_REPEAT: usize = 1000;
+
+/// The most states of an expression's NFA: a `+` compiles what it repeats
+/// twice, so nested ones double it.
+const MAX_NFA_STATES: usize = 4096;
+
+/// The most edges of an expression's NFA (a group is an edge per type).
+const MAX_NFA_EDGES: usize = 1 << 17;
+
+/// The most states of an expression's DFA, which can have one for every set
+/// of the NFA's.
+const MAX_DFA_STATES: usize = 4096;
+
 #[derive(Debug)]
 enum Expr {
     Choice(Vec<Expr>),
@@ -244,6 +273,8 @@ enum Expr {
 struct Stream<'a> {
     tokens: Vec<String>,
     pos: usize,
+    /// The parentheses open here and the quantifiers stacked so far.
+    nesting: usize,
     inline: Option<bool>,
     types: &'a [NodeTypeData],
     names: &'a HashMap<String, usize>,
@@ -323,12 +354,19 @@ impl Stream<'_> {
     fn parse_subscript(&mut self) -> Result<Expr, String> {
         let mut expr = self.parse_atom()?;
         loop {
+            // A quantifier repeated (`a++`) says nothing new.
             if self.eat("+") {
-                expr = Expr::Plus(Box::new(expr));
+                if !matches!(expr, Expr::Plus(_)) {
+                    expr = Expr::Plus(self.operand(expr)?);
+                }
             } else if self.eat("*") {
-                expr = Expr::Star(Box::new(expr));
+                if !matches!(expr, Expr::Star(_)) {
+                    expr = Expr::Star(self.operand(expr)?);
+                }
             } else if self.eat("?") {
-                expr = Expr::Opt(Box::new(expr));
+                if !matches!(expr, Expr::Opt(_)) {
+                    expr = Expr::Opt(self.operand(expr)?);
+                }
             } else if self.eat("{") {
                 expr = self.parse_range(expr)?;
             } else {
@@ -337,11 +375,33 @@ impl Stream<'_> {
         }
     }
 
+    fn nest(&mut self) -> Result<(), String> {
+        self.nesting += 1;
+        if self.nesting > MAX_NESTING {
+            return Err(format!("Nested deeper than {MAX_NESTING} levels"));
+        }
+        Ok(())
+    }
+
+    /// `expr` for a quantifier to apply to.
+    fn operand(&mut self, expr: Expr) -> Result<Box<Expr>, String> {
+        if matches!(
+            expr,
+            Expr::Plus(_) | Expr::Star(_) | Expr::Opt(_) | Expr::Range(..)
+        ) {
+            self.nest()?;
+        }
+        Ok(Box::new(expr))
+    }
+
     fn parse_num(&mut self) -> Result<usize, String> {
         let tok = self.next().unwrap_or("");
         let n = tok
             .parse::<usize>()
             .map_err(|_| format!("Expected number, got '{tok}'"))?;
+        if n > MAX_REPEAT {
+            return Err(format!("Range bound {n} above {MAX_REPEAT}"));
+        }
         self.pos += 1;
         Ok(n)
     }
@@ -362,7 +422,7 @@ impl Stream<'_> {
         if max.is_some_and(|m| m < min) {
             return Err(format!("Range maximum below its minimum ({min}, {max:?})"));
         }
-        Ok(Expr::Range(Box::new(expr), min, max))
+        Ok(Expr::Range(self.operand(expr)?, min, max))
     }
 
     fn resolve_name(&self, name: &str) -> Result<Vec<usize>, String> {
@@ -384,10 +444,12 @@ impl Stream<'_> {
 
     fn parse_atom(&mut self) -> Result<Expr, String> {
         if self.eat("(") {
+            self.nest()?;
             let expr = self.parse_expr()?;
             if !self.eat(")") {
                 return Err("Missing closing paren".into());
             }
+            self.nesting -= 1;
             return Ok(expr);
         }
         let Some(tok) = self.next().filter(|t| is_word(t)).map(str::to_owned) else {
@@ -423,6 +485,7 @@ type EdgeRef = (usize, usize);
 
 struct Nfa {
     states: Vec<Vec<Edge>>,
+    edges: usize,
 }
 
 impl Nfa {
@@ -432,6 +495,7 @@ impl Nfa {
     }
 
     fn edge(&mut self, from: usize, to: Option<usize>, term: Option<usize>) -> EdgeRef {
+        self.edges += 1;
         self.states[from].push(Edge { term, to });
         (from, self.states[from].len() - 1)
     }
@@ -442,15 +506,24 @@ impl Nfa {
         }
     }
 
-    fn compile(&mut self, expr: &Expr, from: usize) -> Vec<EdgeRef> {
-        match expr {
-            Expr::Choice(exprs) => exprs.iter().flat_map(|e| self.compile(e, from)).collect(),
+    fn compile(&mut self, expr: &Expr, from: usize) -> Result<Vec<EdgeRef>, String> {
+        if self.states.len() > MAX_NFA_STATES || self.edges > MAX_NFA_EDGES {
+            return Err("Content expression too large".into());
+        }
+        Ok(match expr {
+            Expr::Choice(exprs) => {
+                let mut out = Vec::new();
+                for e in exprs {
+                    out.extend(self.compile(e, from)?);
+                }
+                out
+            }
             Expr::Seq(exprs) => {
                 let mut from = from;
                 for (i, e) in exprs.iter().enumerate() {
-                    let next = self.compile(e, from);
+                    let next = self.compile(e, from)?;
                     if i == exprs.len() - 1 {
-                        return next;
+                        return Ok(next);
                     }
                     from = self.node();
                     self.connect(&next, from);
@@ -460,41 +533,41 @@ impl Nfa {
             Expr::Star(e) => {
                 let lp = self.node();
                 self.edge(from, Some(lp), None);
-                let inner = self.compile(e, lp);
+                let inner = self.compile(e, lp)?;
                 self.connect(&inner, lp);
                 vec![self.edge(lp, None, None)]
             }
             Expr::Plus(e) => {
                 let lp = self.node();
-                let first = self.compile(e, from);
+                let first = self.compile(e, from)?;
                 self.connect(&first, lp);
-                let inner = self.compile(e, lp);
+                let inner = self.compile(e, lp)?;
                 self.connect(&inner, lp);
                 vec![self.edge(lp, None, None)]
             }
             Expr::Opt(e) => {
                 let mut out = vec![self.edge(from, None, None)];
-                out.extend(self.compile(e, from));
+                out.extend(self.compile(e, from)?);
                 out
             }
             Expr::Range(e, min, max) => {
                 let mut cur = from;
                 for _ in 0..*min {
                     let next = self.node();
-                    let edges = self.compile(e, cur);
+                    let edges = self.compile(e, cur)?;
                     self.connect(&edges, next);
                     cur = next;
                 }
                 match max {
                     None => {
-                        let edges = self.compile(e, cur);
+                        let edges = self.compile(e, cur)?;
                         self.connect(&edges, cur);
                     }
                     Some(max) => {
                         for _ in *min..*max {
                             let next = self.node();
                             self.edge(cur, Some(next), None);
-                            let edges = self.compile(e, cur);
+                            let edges = self.compile(e, cur)?;
                             self.connect(&edges, next);
                             cur = next;
                         }
@@ -503,79 +576,91 @@ impl Nfa {
                 vec![self.edge(cur, None, None)]
             }
             Expr::Name(t) => vec![self.edge(from, None, Some(*t))],
-        }
+        })
     }
 
-    /// The states reachable from `node` over null edges, sorted.
-    fn null_from(&self, node: usize) -> Vec<usize> {
+    /// The states reachable from `nodes` over null edges, sorted. A state
+    /// that only leads on is not one of them.
+    fn null_from(&self, nodes: Vec<usize>) -> Vec<usize> {
+        let mut seen = vec![false; self.states.len()];
         let mut result = Vec::new();
-        self.scan(node, &mut result);
+        let mut open = nodes;
+        while let Some(node) = open.pop() {
+            if std::mem::replace(&mut seen[node], true) {
+                continue;
+            }
+            let edges = &self.states[node];
+            let leads_on = edges.len() == 1 && edges[0].term.is_none() && edges[0].to.is_some();
+            if !leads_on {
+                result.push(node);
+            }
+            open.extend(
+                edges
+                    .iter()
+                    .filter(|e| e.term.is_none())
+                    .filter_map(|e| e.to),
+            );
+        }
         result.sort_unstable();
         result
     }
 
-    fn scan(&self, node: usize, result: &mut Vec<usize>) {
-        let edges = &self.states[node];
-        if edges.len() == 1
-            && edges[0].term.is_none()
-            && let Some(to) = edges[0].to
-        {
-            return self.scan(to, result);
-        }
-        result.push(node);
-        for e in edges {
-            if e.term.is_none()
-                && let Some(to) = e.to
-                && !result.contains(&to)
-            {
-                self.scan(to, result);
-            }
-        }
-    }
-}
-
-fn explore(
-    nfa: &Nfa,
-    states: Vec<usize>,
-    labeled: &mut HashMap<Vec<usize>, usize>,
-    out_states: &mut Vec<MatchState>,
-) -> usize {
-    let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
-    for &node in &states {
-        for e in &nfa.states[node] {
-            let (Some(term), Some(to)) = (e.term, e.to) else {
-                continue;
-            };
-            for n in nfa.null_from(to) {
-                let p = match out.iter().position(|(t, _)| *t == term) {
-                    Some(p) => p,
-                    None => {
-                        out.push((term, Vec::new()));
-                        out.len() - 1
-                    }
+    /// The types that may come next in the set `states`, in order, and the
+    /// NFA states each leads to.
+    fn terms(&self, states: &[usize]) -> Vec<(usize, Vec<usize>)> {
+        let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
+        for &node in states {
+            for e in &self.states[node] {
+                let (Some(term), Some(to)) = (e.term, e.to) else {
+                    continue;
                 };
-                if !out[p].1.contains(&n) {
-                    out[p].1.push(n);
+                match out.iter_mut().find(|(t, _)| *t == term) {
+                    Some((_, targets)) => targets.push(to),
+                    None => out.push((term, vec![to])),
                 }
             }
         }
+        out
     }
+}
+
+/// Adds the DFA of `nfa` to `out_states`, returning its start state.
+fn explore(nfa: &Nfa, out_states: &mut Vec<MatchState>) -> Result<usize, String> {
     let accept = nfa.states.len() - 1;
-    let index = out_states.len();
-    out_states.push(MatchState {
-        valid_end: states.contains(&accept),
-        next: Vec::new(),
-    });
-    labeled.insert(states, index);
-    for (term, mut set) in out {
-        set.sort_unstable();
-        let next = match labeled.get(&set) {
-            Some(&s) => s,
-            None => explore(nfa, set, labeled, out_states),
+    let first = out_states.len();
+    let mut labeled: HashMap<Vec<usize>, usize> = HashMap::new();
+    let mut enter = |states: Vec<usize>, out_states: &mut Vec<MatchState>| {
+        if let Some(&index) = labeled.get(&states) {
+            return Ok((index, None));
+        }
+        let index = out_states.len();
+        if index - first == MAX_DFA_STATES {
+            return Err("Content expression too large".to_owned());
+        }
+        out_states.push(MatchState {
+            valid_end: states.contains(&accept),
+            next: Vec::new(),
+        });
+        let terms = nfa.terms(&states).into_iter();
+        labeled.insert(states, index);
+        Ok((index, Some(terms)))
+    };
+    // Depth first, on a stack of its own: a long sequence is as deep as it
+    // is long.
+    let (start, terms) = enter(nfa.null_from(vec![0]), out_states)?;
+    let mut path: Vec<_> = terms.map(|terms| (start, terms)).into_iter().collect();
+    while let Some((index, terms)) = path.last_mut() {
+        let Some((term, targets)) = terms.next() else {
+            path.pop();
+            continue;
         };
-        out_states[index].next.push((term, next));
+        let (next, terms) = enter(nfa.null_from(targets), out_states)?;
+        out_states[*index].next.push((term, next));
+        if let Some(terms) = terms {
+            path.push((next, terms));
+        }
     }
-    index
+    Ok(start)
 }
 
 /// Compiles `expr` into `matches`, returning its start state (0, the shared
@@ -589,6 +674,7 @@ pub(crate) fn compile(
     let mut stream = Stream {
         tokens: tokenize(expr),
         pos: 0,
+        nesting: 0,
         inline: None,
         types,
         names,
@@ -602,13 +688,14 @@ pub(crate) fn compile(
     }
     let mut nfa = Nfa {
         states: vec![Vec::new()],
+        edges: 0,
     };
-    let edges = nfa.compile(&parsed, 0);
+    let edges = nfa.compile(&parsed, 0)?;
     let accept = nfa.node();
     nfa.connect(&edges, accept);
 
     let first = matches.len();
-    let start = explore(&nfa, nfa.null_from(0), &mut HashMap::new(), matches);
+    let start = explore(&nfa, matches)?;
 
     // Dead ends: states that cannot end and lead on only through nodes that
     // cannot be generated, which no fill could ever complete.
@@ -728,6 +815,51 @@ mod tests {
         ] {
             assert!(expr_schema(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn oversized_expressions_are_errors() {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let error = |content: &str| match expr_schema(content) {
+                    Err(crate::rich_editor::model::SchemaError::ContentExpr {
+                        message, ..
+                    }) => message,
+                    other => panic!("{:?}", other.map(|_| "a schema")),
+                };
+                let nested =
+                    |depth: usize| format!("{}paragraph{}", "(".repeat(depth), ")".repeat(depth));
+                assert!(error(&nested(100_000)).contains("Nested"));
+                assert!(expr_schema(&nested(MAX_NESTING)).is_ok());
+                assert!(error(&format!("paragraph{}", "+*".repeat(50_000))).contains("Nested"));
+                assert!(error("paragraph{100000000}").contains("Range bound"));
+                assert!(error("paragraph{1,100000000}").contains("Range bound"));
+                assert!(error("paragraph{1000}{1000}").contains("too large"));
+                // Each `+` around a sequence doubles it.
+                let doubled = format!("{}hr{}", "(".repeat(30), " hr)+".repeat(30));
+                assert!(error(&doubled).contains("too large"));
+                // Its DFA remembers the last 21 blocks.
+                let ambiguous = "(paragraph | hr)* hr (paragraph | hr){20}";
+                assert!(error(ambiguous).contains("too large"));
+
+                // `+` repeated is `+`.
+                let plus = format!("paragraph{}", "+".repeat(1000));
+                assert!(!matches(&plus, ""));
+                assert!(matches(&plus, "paragraph paragraph"));
+
+                // What the limits allow is no deeper than the stack.
+                let long = expr_schema("paragraph{1000}").unwrap();
+                let doc = long
+                    .top_node_type()
+                    .create_and_fill(None, Fragment::empty(), vec![])
+                    .unwrap();
+                assert_eq!(doc.child_count(), MAX_REPEAT);
+                assert!(expr_schema("paragraph{0,1000}").is_ok());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
