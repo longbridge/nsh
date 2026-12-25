@@ -1619,22 +1619,45 @@ function viewWords(el) {
   return [...el.children].filter((child) => child._id !== undefined).map(viewWords).filter(Boolean).join(" ");
 }
 
+/** The outermost text with inline views around `el` (or `el`) in `scope`, or
+ * null: the runs in it are together in the DOM, but copied in an order of
+ * their own (`copyOrder`). */
+function outermostInline(el, scope) {
+  let out = null;
+  for (; el && el !== scope; el = el.parentNode) if (el._inline) out = el;
+  return out;
+}
+
 /**
- * The runs a selection reached (`[run, text, from, to]`, in the DOM's order)
- * as a copy takes them: a text's inline views are among its runs in the DOM,
- * but its own runs stay together and the texts in those views come after
- * them, as the native platforms list them. A selection that ends in the
- * text's own runs passed over the views: they are left out (`copyText` says
- * what they copy as), unless it started in them. No `range` takes them all.
+ * The runs reached in one text and in its inline views (`[run, text, from,
+ * to]`, in the DOM's order) as a copy takes them. The views are among the
+ * text's runs in the DOM, but its own runs stay together and the texts in
+ * the views come after them, as the native platforms list them. A selection
+ * (`range`) that ends in the text's own runs passed over the views: they are
+ * left out (`copyText` says what they copy as), unless it started in them.
+ * No `range` takes them all.
  */
 function copyOrder(reached, range) {
+  // Each text's own runs, and the texts in its inline views.
+  const texts = new Map();
+  const top = [];
+  const listed = (text) => {
+    let entry = texts.get(text);
+    if (entry) return entry;
+    entry = { runs: [], inner: [] };
+    texts.set(text, entry);
+    let around = text.parentNode;
+    while (around && !around._inline) around = around.parentNode;
+    (around ? listed(around).inner : top).push(entry);
+    return entry;
+  };
+  for (const item of reached) listed(item[0].parentNode).runs.push(item);
   const out = [];
-  for (const item of reached) {
-    const text = item[0].parentNode;
-    const at = text._inline ? out.findIndex(([run]) => run.parentNode !== text && text.contains(run)) : -1;
-    if (at < 0) out.push(item);
-    else out.splice(at, 0, item);
-  }
+  const take = ({ runs, inner }) => {
+    out.push(...runs);
+    inner.forEach(take);
+  };
+  top.forEach(take);
   const end = range?.endContainer;
   const ended = (end?.nodeType === 1 ? end : end?.parentElement)?.closest(".nsh-run")?.parentNode;
   if (!ended?._inline) return out;
@@ -4184,6 +4207,9 @@ class Player {
   placeInline() {
     const texts = [...this.inlining].map((id) => this.view(id)).filter((el) => el?._inline);
     this.inlining.clear();
+    const sel = getSelection();
+    const held = sel?.rangeCount && texts.some((el) => el.contains(sel.anchorNode) || el.contains(sel.focusNode))
+      ? [sel.anchorNode, sel.anchorOffset, sel.focusNode, sel.focusOffset] : null;
     for (const el of texts) {
       const { places } = el._inline;
       this.lineBreaks(el);
@@ -4196,32 +4222,47 @@ class Player {
         return at < 0 ? null : left.splice(at, 1)[0];
       });
       el._inline.views = views;
-      // Beside run `run`: after it (0), before it (1) or after its line's
-      // break (2).
-      const beside = (run, side) => views.filter((view, i) => view && places[i]?.[2] === run && places[i][3] === side);
-      const order = [];
+      // The views beside each run: after it (0), before it (1) or after its
+      // line's break (2).
+      const beside = new Map();
+      views.forEach((view, i) => {
+        if (!view || !places[i]) return;
+        const [, , run, side] = places[i];
+        if (!beside.has(run)) beside.set(run, [[], [], []]);
+        beside.get(run)[side].push(view);
+      });
+      const order = new Set();
+      const add = (nodes) => nodes?.forEach((node) => order.add(node));
       for (const run of el.querySelectorAll(":scope > .nsh-run")) {
-        const after = run.nextSibling;
-        order.push(...beside(run._run, 1), run, ...beside(run._run, 0));
+        const [after, before, below] = beside.get(run._run) ?? [];
         // The line's break (`lineBreaks`) ends its line, views and all.
-        if (after?.nodeType === 3) order.push(after);
-        order.push(...beside(run._run, 2));
+        const end = run.nextSibling?.nodeType === 3 ? run.nextSibling : null;
+        add(before);
+        order.add(run);
+        add(after);
+        if (end) order.add(end);
+        add(below);
       }
       // Those cut off, and those of a text with no words, come last.
-      order.push(...views.filter((view) => view && !order.includes(view)));
+      add(views.filter(Boolean));
       const inline = new Set(views);
+      const nodes = [...order].reverse();
       let next = null;
-      for (const view of order.filter((node) => inline.has(node)).reverse()) {
+      for (const view of nodes) {
+        if (!inline.has(view)) continue;
         if (next && !(view.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING)) this.placeChild(el, view, next);
         next = view;
       }
       // Appended runs stay under a border drawn over them.
       next = el._borderOver && el._border?.parentNode === el ? el._border : null;
-      for (const node of order.reverse()) {
+      for (const node of nodes) {
         if (!inline.has(node)) this.placeChild(el, node, next);
         next = node;
       }
     }
+    // A selection in a run that moved goes on in it.
+    if (held && (sel.anchorNode !== held[0] || sel.anchorOffset !== held[1] || sel.focusNode !== held[2] || sel.focusOffset !== held[3])
+        && held[0].isConnected && held[2].isConnected) sel.setBaseAndExtent(...held);
     // Named once all are placed: a view may hold another such text.
     for (const el of texts) this.nameText(el);
   }
@@ -14869,6 +14910,7 @@ class Player {
     const areas = new Map();
     const selectable = new Map();
     const ancestorHidden = new Map();
+    const inlineOrders = new Map();
     return {
       rect(el) {
         let r = rects.get(el);
@@ -14896,6 +14938,20 @@ class Player {
         const ok = !!this.selectableText(run);
         if (parent) selectable.set(parent, ok);
         return ok;
+      },
+      // Of a text with inline views: the run copied right before each text in
+      // it but the first (`before`), and the one copied last (`last`).
+      inlineOrder: (text) => {
+        let order = inlineOrders.get(text);
+        if (order) return order;
+        order = { before: new Map(), last: null };
+        for (const [run] of copyOrder([...text.querySelectorAll(".nsh-run")].map((run) => [run]), null)) {
+          const { last, before } = order;
+          if (last && last.parentNode !== run.parentNode) before.set(run.parentNode, last);
+          order.last = run;
+        }
+        inlineOrders.set(text, order);
+        return order;
       },
       ancestorHidden,
     };
@@ -14959,16 +15015,24 @@ class Player {
     return null;
   }
 
-  /** The immediately preceding `.nsh-run` before `el` inside `stop` in
-   * document order, or null. */
-  _previousRunBefore(el, stop) {
-    let cur = el;
+  /** The run before text `el` inside `stop` in the order texts are copied
+   * in (the document's, but in a text with inline views: `copyOrder`), or
+   * null. */
+  _previousRunBefore(el, stop, ctx) {
+    const outer = outermostInline(el, stop);
+    if (outer && outer !== el) {
+      const before = ctx.inlineOrder(outer).before.get(el);
+      if (before) return before;
+    }
+    let cur = outer ?? el;
     while (cur && cur !== stop) {
       let sib = cur.previousElementSibling;
       while (sib) {
-        if (sib.classList?.contains("nsh-run")) return sib;
-        const last = this._lastRunInside(sib);
-        if (last) return last;
+        const last = sib.classList?.contains("nsh-run") ? sib : this._lastRunInside(sib);
+        if (last) {
+          const text = outermostInline(last.parentNode, stop);
+          return text ? ctx.inlineOrder(text).last : last;
+        }
         sib = sib.previousElementSibling;
       }
       cur = cur.parentElement;
@@ -14981,7 +15045,7 @@ class Player {
    * of scanning every `.nsh-run` in the document. */
   _markerFor(el, area, ctx) {
     if (!area) return null;
-    const prevRun = this._previousRunBefore(el, area);
+    const prevRun = this._previousRunBefore(el, area, ctx);
     if (!prevRun) return null;
     const c = prevRun.parentNode;
     if (!c || ctx.areaOf(c) !== area || ctx.isSelectable(prevRun)) return null;
@@ -15067,7 +15131,7 @@ class Player {
    * start offset without re-scanning the DOM. `begin` is the first thing
    * copied: which of a run's `parts` it is in, and how much of that part
    * is copied. Given one (`find`) instead of a range, all of `only` is
-   * copied, and `start` is where that is in the copy. */
+   * copied, as far as it takes to know where that is in it: `start`. */
   _selectedText(only, range, trim, ctx, find = null) {
     const scope = only ?? this.root;
     const rows = [];
@@ -15075,33 +15139,6 @@ class Player {
     let lastArea = null;
     let lastBox = null;
     let found = false;
-    const reached = [];
-    const covered = new Map();
-    // Nothing after the run looked for comes before it in the copy, but in
-    // a text with inline views, whose copy has an order of its own.
-    let within = find?.run;
-    for (let el = within?.parentNode; el && el !== scope; el = el.parentNode) if (el._inline) within = el;
-    let passed = false;
-    const candidates = find ? scope.querySelectorAll(".nsh-run") : this._runsForRange(scope, range);
-    for (const run of candidates) {
-      if (passed && !within.contains(run)) break;
-      if (run === find?.run) passed = true;
-      const hit = find ? true : range.intersectsNode(run);
-      if (hit && ctx.isSelectable(run)) {
-        // A link's characters are in a span inside the run.
-        const text = run.textContent;
-        if (text) {
-          const from = find ? 0 : (run.contains(range.startContainer) ? runOffset(run, range.startContainer, range.startOffset) : 0);
-          const to = !find && run.contains(range.endContainer) ? runOffset(run, range.endContainer, range.endOffset) : text.length;
-          reached.push([run, text, from, to]);
-          if (run._start != null && run.parentNode._copyTexts) {
-            const span = covered.get(run.parentNode);
-            const start = run._start + from, end = run._start + Math.max(from, to);
-            covered.set(run.parentNode, span ? [Math.min(span[0], start), Math.max(span[1], end)] : [start, end]);
-          }
-        }
-      }
-    }
     let begin = null;
     let place = null;
     const write = (run, part, s, skipped = 0) => {
@@ -15135,29 +15172,65 @@ class Player {
       }
     };
     const visibleRuns = [];
-    for (const [run, text, from, to] of reached.some(([run]) => run.parentNode._inline) ? copyOrder(reached, range) : reached) {
-      const span = covered.get(run.parentNode);
-      // A text taken from its start gets its list marker before it.
-      if (from === 0 && from < to && this._isFirstRun(run)) {
-        const area = ctx.areaOf(run.parentNode);
-        const marker = this._markerFor(run.parentNode, area, ctx);
-        if (marker) write(run, "marker", marker + " ");
+    /** Copies `reached`, the runs reached in one text (and its inline views). */
+    const take = (reached, inline) => {
+      const covered = new Map();
+      for (const [run, , from, to] of reached) {
+        if (run._start == null || !run.parentNode._copyTexts) continue;
+        const span = covered.get(run.parentNode);
+        const start = run._start + from, end = run._start + Math.max(from, to);
+        covered.set(run.parentNode, span ? [Math.min(span[0], start), Math.max(span[1], end)] : [start, end]);
       }
-      const copies = (before) => span ? copiesAround(run.parentNode._copyTexts, run._run, before, span[0], span[1]) : "";
-      write(run, "before", copies(true));
-      if (from < to) {
-        found = true;
-        // A hidden run (`visibility: hidden` on a span) keeps its place
-        // but is not copied; the line's break after it still is.
-        if (!this._isRunHidden(run, ctx.ancestorHidden)) {
-          visibleRuns.push(run);
-          const copied = (s) => (ctx.areaOf(run.parentNode) ? s.replaceAll(ATTACHMENT, "") : s);
-          write(run, "text", copied(text.slice(from, to)), copied(text.slice(0, from)).length);
+      for (const [run, text, from, to] of inline ? copyOrder(reached, range) : reached) {
+        const span = covered.get(run.parentNode);
+        // A text taken from its start gets its list marker before it.
+        if (from === 0 && from < to && this._isFirstRun(run)) {
+          const area = ctx.areaOf(run.parentNode);
+          const marker = this._markerFor(run.parentNode, area, ctx);
+          if (marker) write(run, "marker", marker + " ");
         }
+        const copies = (before) => span ? copiesAround(run.parentNode._copyTexts, run._run, before, span[0], span[1]) : "";
+        write(run, "before", copies(true));
+        if (from < to) {
+          found = true;
+          // A hidden run (`visibility: hidden` on a span) keeps its place
+          // but is not copied; the line's break after it still is.
+          if (!this._isRunHidden(run, ctx.ancestorHidden)) {
+            visibleRuns.push(run);
+            const copied = (s) => (ctx.areaOf(run.parentNode) ? s.replaceAll(ATTACHMENT, "") : s);
+            write(run, "text", copied(text.slice(from, to)), copied(text.slice(0, from)).length);
+          }
+        }
+        write(run, "after", copies(false));
+        if (from < to && to === text.length && run._after) write(run, "break", run._after);
       }
-      write(run, "after", copies(false));
-      if (from < to && to === text.length && run._after) write(run, "break", run._after);
+    };
+    // Text by text: a text with inline views goes with all the texts in them.
+    let reached = [];
+    let text = null;
+    let inline = null;
+    for (const run of find ? scope.querySelectorAll(".nsh-run") : this._runsForRange(scope, range)) {
+      if (!(find || range.intersectsNode(run)) || !ctx.isSelectable(run)) continue;
+      // A link's characters are in a span inside the run.
+      const chars = run.textContent;
+      if (!chars) continue;
+      if (run.parentNode !== text) {
+        text = run.parentNode;
+        const outer = this.inlining ? outermostInline(text, this.root) : null;
+        if (reached.length && !(outer && outer === inline)) {
+          take(reached, inline);
+          reached = [];
+          // The breaks before a row depend on how many cells it has: what is
+          // looked for is known to be where it is once a row follows its own.
+          if (place && place.row < rows.length - 1) break;
+        }
+        inline = outer;
+      }
+      const from = !find && run.contains(range.startContainer) ? runOffset(run, range.startContainer, range.startOffset) : 0;
+      const to = !find && run.contains(range.endContainer) ? runOffset(run, range.endContainer, range.endOffset) : chars.length;
+      reached.push([run, chars, from, to]);
     }
+    take(reached, inline);
     if (!found) return null;
     let out = "";
     let start = 0;

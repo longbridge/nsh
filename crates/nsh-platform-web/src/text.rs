@@ -655,38 +655,54 @@ impl WebLayout {
 
     /// The inline views of `text`, in text order: where the layout put each
     /// (in the content box), and among the runs
-    /// ([`attachment_place`](Self::attachment_place)); `None` for one cut off
+    /// (as [`attachment_place`](Self::attachment_place)); `None` for one cut off
     /// with the lines after `numberOfLines`. The padding of spans is no view,
     /// and hidden views are left out, as [`AttributedText::visible_text`]
     /// leaves out both: the views stand for its placeholders one by one.
     pub(crate) fn inline_views(&self, text: &AttributedText) -> Vec<Option<InlineView>> {
+        if text.attachments.is_empty() {
+            return Vec::new();
+        }
+        // Each attachment's run by its offset, line by line.
+        let mut beside = FxHashMap::default();
+        let mut waiting = Vec::new();
+        for line in &self.hit {
+            let mut before = None;
+            for part in &line.parts {
+                match (&part.text, before) {
+                    (Some(t), _) => {
+                        // Those before the first run of their line, or alone
+                        // on lines above.
+                        for at in waiting.drain(..) {
+                            beside.insert(at, (t.run, RunSide::Before));
+                        }
+                        before = Some(t.run);
+                    }
+                    (None, Some(run)) => {
+                        beside.insert(part.start, (run, RunSide::After));
+                    }
+                    (None, None) => waiting.push(part.start),
+                }
+            }
+        }
+        // Alone on the last lines: after the break that led to them.
+        for at in waiting {
+            let end = self.runs.len().checked_sub(1);
+            beside.insert(
+                at,
+                end.map_or((0, RunSide::Before), |run| (run, RunSide::AfterBreak)),
+            );
+        }
         text.attachments
             .iter()
             .zip(&self.attachments)
             .filter(|(a, _)| a.height > Points::ZERO && !text.hidden_at(a.index))
             .map(|(a, at)| {
                 let (x, y) = (*at)?;
-                let (run, side) = match self.attachment_place(a.index) {
-                    Some((run, true)) => (run, RunSide::Before),
-                    // Alone on the last line: after the break that led to it.
-                    Some((run, false)) if self.ends_before(run, a.index) => {
-                        (run, RunSide::AfterBreak)
-                    }
-                    Some((run, false)) => (run, RunSide::After),
-                    None => (0, RunSide::Before),
-                };
+                let &(run, side) = beside.get(&a.index).unwrap_or(&(0, RunSide::Before));
                 Some(InlineView { x, y, run, side })
             })
             .collect()
-    }
-
-    /// Whether run `run` is on a line above the attachment at `index`.
-    fn ends_before(&self, run: usize, index: u32) -> bool {
-        !self.hit.iter().any(|line| {
-            let has = |f: &dyn Fn(&HitPart) -> bool| line.parts.iter().any(f);
-            has(&|p| p.text.is_none() && p.start == index)
-                && has(&|p| p.text.as_ref().is_some_and(|t| t.run == run))
-        })
     }
 
     /// Where a copy of the text puts the attachment at UTF-16 offset
