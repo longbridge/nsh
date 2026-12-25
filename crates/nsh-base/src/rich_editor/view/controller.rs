@@ -3012,7 +3012,9 @@ impl Rv {
     /// rules), plain text through `transform_pasted_text` and
     /// `clipboard_text_parser`; then `transform_pasted`, and `handle_paste`
     /// or a replace of the selection. Into code, the plain text is pasted
-    /// as it is; HTML that parses to nothing falls back to the text.
+    /// as it is; HTML that parses to nothing falls back to the text. With
+    /// nothing to paste, `handle_paste` is asked with an empty slice (a
+    /// terminal pastes that when the clipboard has only an image).
     /// A paste: files go to the app (`onPasteFiles`) with any text and HTML
     /// copied along with them, which the app inserts if it wants; otherwise
     /// text and HTML go into the document.
@@ -3049,7 +3051,7 @@ impl Rv {
     }
 
     pub(crate) fn paste(&self, text: &str, html: &str) {
-        if !self.editable() || (text.is_empty() && html.is_empty()) {
+        if !self.editable() {
             return;
         }
         let state = self.session.state();
@@ -3065,17 +3067,21 @@ impl Rv {
             }
             return;
         }
-        let Some(mut slice) = parse_paste(&state, text, html, false) else {
-            return;
-        };
-        for plugin in state.plugins() {
-            slice = plugin.transform_pasted(&state, slice);
+        let mut pasted = parse_paste(&state, text, html, false);
+        if let Some(slice) = &mut pasted {
+            for plugin in state.plugins() {
+                *slice = plugin.transform_pasted(&state, std::mem::take(slice));
+            }
         }
-        if self.some_hook(&state, |p, d| p.handle_paste(&state, &slice, d)) {
+        let empty = Slice::empty();
+        let slice = pasted.as_ref().unwrap_or(&empty);
+        if self.some_hook(&state, |p, d| p.handle_paste(&state, slice, d)) {
             self.sync_state();
             return;
         }
-        self.insert_paste(&state, slice);
+        if let Some(slice) = pasted {
+            self.insert_paste(&state, slice);
+        }
     }
 
     /// Text dropped on the editor at `page` (the root view's coordinates):
@@ -3143,14 +3149,14 @@ impl Rv {
                     None
                 }
             };
-            let Some(mut slice) = parse_paste(&state, text, html, false) else {
-                return;
-            };
+            let parsed = parse_paste(&state, text, html, false);
+            let nothing = parsed.is_none();
+            let mut slice = parsed.unwrap_or_else(Slice::empty);
             let plugins: Vec<Plugin> = state.plugins().to_vec();
-            for plugin in &plugins {
+            for plugin in plugins.iter().filter(|_| !nothing) {
                 slice = match paste_hooks(plugin).and_then(|h| h.transform) {
                     Some(hook) => {
-                        let answered = hook.call_async(SliceJson(slice.to_json())).await;
+                        let answered = hook.call_async(SliceJson::of(&slice)).await;
                         if changed(self) {
                             continue 'paste;
                         }
@@ -3169,7 +3175,7 @@ impl Rv {
                 let handled = match paste_hooks(plugin).and_then(|h| h.handle) {
                     Some(hook) => {
                         let answered = hook
-                            .call_async((SliceJson(slice.to_json()), clipboard.clone()))
+                            .call_async((SliceJson::of(&slice), clipboard.clone()))
                             .await;
                         let handled = answer(answered, "handlePaste").unwrap_or(false);
                         // What a hook that handled the paste changed is its
@@ -3196,7 +3202,9 @@ impl Rv {
                     return;
                 }
             }
-            self.insert_paste(&state, slice);
+            if !nothing {
+                self.insert_paste(&state, slice);
+            }
             return;
         }
         log::warn!(
