@@ -153,7 +153,7 @@ test('a drag beside a text\'s lines and a triple click select as on a page', { s
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -372,7 +372,7 @@ test('a list\'s recycled cells in a selectable view are selected and copied in t
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -487,7 +487,7 @@ test('a press in a selectable view puts its lists\' cells in order, but for a se
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -530,7 +530,337 @@ test('an input\'s selectionColor is its selection\'s background', { skip: !chrom
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+// Runs and views are placed by their coordinates, so nothing on screen tells
+// their order in the DOM, which is the one a screen reader reads them in.
+test('a text\'s inline views are read, and left out of a copy, where they are in it', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-inline-views-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style = document.createElement('style'); style.textContent = KEYFRAMES; document.head.append(style);
+        const same = (got, want, what) => { if (got !== want) throw Error(what + ': ' + JSON.stringify(got) + ', not ' + JSON.stringify(want)); };
+        const player = Object.create(Player.prototype);
+        const root = document.createElement('div');
+        root.className = 'nsh-root'; root._id = 1; root._kind = 'view';
+        document.body.append(root);
+        player.root = root; player.views = new Map([[1, root]]);
+        player.changedStacks = new Set(); player.removals = []; player.appearing = []; player.disappearing = [];
+        const view = (id, text) => {
+          const el = document.createElement('div');
+          el.className = 'nsh-v'; el._id = id; el._kind = text ? 'text' : 'view'; el._events = new Set(); el._animation = {};
+          player.views.set(id, el);
+          return el;
+        };
+        const plain = (id, says) => ['t', id, 0, 0, 0, 0, [[0, 0, says, 0, 0]], [], true, null];
+        const text = view(2, true);
+        // A box holding a text, inside the text; another comes later.
+        for (const [box, inner] of [[3, 4], [5, 6]]) { view(box); view(inner, true); }
+        player.apply([['i', 1, 2, null], ['f', 2, 0, 0, 300, 40]]);
+        const sentence = (runs, words, places) => ['t', 2, 0, 0, 0, 0, runs, [], true, null, null, [], [], [], words, places];
+        const read = () => text.textContent;
+        const label = () => text.getAttribute('aria-label');
+        player.apply([
+          ['i', 2, 3, null], ['i', 3, 4, null], plain(4, 'red'),
+          sentence([[0, 0, 'Take the ', 0, 0], [90, 0, ' line', 0, 10, null, ' '], [0, 20, 'north.', 0, 16]],
+            ['Take the ', ' line north.'], [[60, 0, 0, 0]]),
+          ['f', 3, 60, 0, 30, 20],
+        ]);
+        same(read(), 'Take the red line north.', 'the DOM');
+        same(label(), 'Take the red line north.', 'the name');
+        // Its own words change, without the text around it.
+        const box = player.views.get(3);
+        player.apply([plain(4, 'blue')]);
+        same(label(), 'Take the blue line north.', 'the name after the view changed');
+        player.apply([['al', 3, 'Blue Line']]);
+        same(label(), 'Take the Blue Line line north.', 'the name with a labelled view');
+        player.apply([['al', 3, null]]);
+        // A view that comes before it, appended after it; the runs change and
+        // the line breaks after the second view. The first is never moved.
+        let moved = 0;
+        const seen = new MutationObserver(() => {});
+        seen.observe(text, { childList: true });
+        player.apply([
+          ['i', 2, 5, null], ['i', 5, 6, null], plain(6, 'Now'),
+          sentence([[30, 0, ' take the ', 0, 1, null, ' '], [0, 20, 'line', 0, 13], [40, 20, ' south.', 0, 17]],
+            ['', ' take the ', ' line south.'], [[0, 0, 0, 1], [90, 0, 0, 0]]),
+          ['f', 3, 90, 0, 30, 20], ['f', 5, 0, 0, 30, 20],
+        ]);
+        for (const r of seen.takeRecords()) if ([...r.removedNodes].includes(box)) moved++;
+        same(moved, 0, 'moves of the view that stayed');
+        same(read(), 'Now take the blue line south.', 'the DOM with two views');
+        same(label(), 'Now take the blue line south.', 'the name with two views');
+        // A copy leaves the views out, wherever the selection ends.
+        const runs = [...text.querySelectorAll(':scope > .nsh-run')];
+        getSelection().setBaseAndExtent(runs[0].firstChild, 0, runs[2].firstChild, 6);
+        same(player.selectedText(), ' take the  line south', 'the copy');
+        // Selected on its own, a view's text copies.
+        const inner = player.views.get(4).querySelector('.nsh-run').firstChild;
+        getSelection().setBaseAndExtent(inner, 0, inner, 4);
+        same(player.selectedText(), 'blue', 'the copy of a view');
+        // Cut to its first line, the text is still named by all of it.
+        player.apply([
+          sentence([[30, 0, ' take t…', 0, 1]], ['', ' take the ', ' line south.'], [[0, 0, 0, 1], null]),
+          ['f', 3, -100000, 0, 30, 20],
+        ]);
+        same(label(), 'Now take the blue line south.', 'the name of a cut text');
+        same(read(), 'Now take t…blue', 'the DOM of a cut text');
+        // Alone on its last line, a view comes after the break before it.
+        player.apply([
+          sentence([[30, 0, ' take the', 0, 1, null, ' ']], ['', ' take the ', ''], [[0, 0, 0, 1], [0, 20, 0, 2]]),
+          ['f', 3, 0, 20, 30, 20],
+        ]);
+        same(read(), 'Now take the blue', 'the DOM with a view on the last line');
+        // Without views it is a text as any other.
+        player.apply([['r', 3], ['r', 5], ['t', 2, 0, 0, 0, 0, [[0, 0, 'Gone', 0, 0]], [], true, null]]);
+        same(label(), 'Gone', 'the name without views');
+        same(read(), 'Gone', 'the DOM without views');
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+// Where a selection starts is an offset in the copy of the whole view, which
+// lists the texts in a text's inline views after that text, not where they
+// are in the DOM.
+test('a selection by inline views starts where it is in the copy of the view', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-selection-start-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><style>body { margin:0; font:16px/20px sans-serif; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      try {
+        const style = document.createElement('style'); style.textContent = KEYFRAMES; document.head.append(style);
+        const same = (got, want, what) => { if (got !== want) throw Error(what + ': ' + JSON.stringify(got) + ', not ' + JSON.stringify(want)); };
+        const player = Object.create(Player.prototype);
+        const root = document.createElement('div');
+        root.className = 'nsh-root'; root._id = 1; root._kind = 'view';
+        root.style.cssText = 'position:absolute;left:0;top:0;width:300px;height:200px;';
+        document.body.append(root);
+        player.root = root; player.views = new Map([[1, root]]);
+        player.changedStacks = new Set(); player.removals = []; player.appearing = []; player.disappearing = [];
+        for (const [id, kind] of [[2, 'view'], [3, 'text'], [4, 'view'], [5, 'text'], [6, 'text']]) {
+          const el = document.createElement('div');
+          el.className = 'nsh-v'; el._id = id; el._kind = kind; el._events = new Set(); el._animation = {};
+          player.views.set(id, el);
+        }
+        const plain = (id, says) => ['t', id, 0, 0, 0, 0, [[0, 0, says, 0, 0]], [], null, null];
+        const sentence = (copies) => ['t', 3, 0, 0, 0, 0, [[0, 0, 'Take the ', 0, 0], [90, 0, ' line north.', 0, 10]],
+          [], null, null, null, [], [], copies, ['Take the ', ' line north.'], [[60, 0, 0, 0]]];
+        player.apply([
+          ['vp', 2, { pointerEvents: 'auto', hitSlop: [0, 0, 0, 0], role: 'none', selectableView: true }],
+          ['i', 1, 2, null], ['f', 2, 0, 0, 300, 200], ['i', 2, 3, null], ['i', 2, 6, null],
+          ['i', 3, 4, null], ['i', 4, 5, null], plain(5, 'red'), sentence([]), plain(6, 'Next one'),
+          ['f', 3, 0, 0, 300, 20], ['f', 4, 60, 0, 30, 20], ['f', 5, 0, 0, 30, 20], ['f', 6, 0, 20, 300, 20],
+        ]);
+        const area = player.views.get(2);
+        const chars = (id, n = 0) => player.views.get(id).querySelectorAll(':scope > .nsh-run')[n].firstChild;
+        const [take, north, red, next] = [chars(3), chars(3, 1), chars(5), chars(6)];
+        const all = document.createRange(); all.selectNodeContents(area);
+        const copy = 'Take the  line north.\\tred\\nNext one';
+        same(player.selectedText(area, all), copy, 'the copy of the view');
+        const starts = (from, a, to, b, text, start) => {
+          getSelection().setBaseAndExtent(from, a, to, b);
+          same(player.selectedText(area), text, 'the copy');
+          same(player.selectionStart(area), start, 'the start of ' + JSON.stringify(text));
+        };
+        starts(red, 0, red, 2, 're', 22);
+        starts(red, 1, red, 3, 'ed', 23);
+        starts(north, 0, next, 8, ' line north.\\nNext one', 9);
+        starts(take, 5, north, 5, 'the  line', 5);
+        starts(take, 0, next, 8, copy, 0);
+        starts(red, 1, next, 4, ' line north.\\ted\\nNext', 9);
+        starts(next, 5, next, 8, 'one', 31);
+        // A copy text counts, and is the start when nothing comes before it.
+        player.apply([sentence([[9, '(red)', 0, 0]])]);
+        const again = chars(3), rest = chars(3, 1);
+        starts(rest, 1, rest, 5, 'line', 15);
+        starts(again, 9, rest, 5, '(red) line', 9);
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
+    assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('a selection in rows of cells starts where it is in the copy of the view', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-selection-rows-'));
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player, KEYFRAMES };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><style>body { margin:0; font:16px/20px sans-serif; }</style>
+    <script type="module">
+      import { Player, KEYFRAMES } from '${module}';
+      const failed = [];
+      try {
+        const style = document.createElement('style'); style.textContent = KEYFRAMES; document.head.append(style);
+        const same = (got, want, what) => { if (got !== want) failed.push(what + ': ' + JSON.stringify(got) + ', not ' + JSON.stringify(want)); };
+        const props = { pointerEvents: 'auto', hitSlop: [0, 0, 0, 0], role: 'none' };
+        // A text of [id, x, y, width, runs, views]: a run is [x, words, offset],
+        // a view [id, x, run, texts in it, side of the run: 0 after it, 1 before].
+        const text = ([id, , , , runs, views = []], selectable = null) => ['t', id, 0, 0, 0, 0, runs.map(([x, says, at]) => [x, 0, says, 0, at]), [],
+          selectable, null, null, [], [], [], ...(views.length ? [[...views.filter((v) => v[4]).map(() => ''), ...runs.map(([, says]) => says)], views.map(([, x, run, , side = 0]) => [x, 0, run, side])] : [])];
+        const show = (texts, chrome = []) => {
+          document.querySelector('.nsh-root')?.remove();
+          const player = Object.create(Player.prototype);
+          const root = document.createElement('div');
+          root.className = 'nsh-root'; root._id = 1; root._kind = 'view';
+          root.style.cssText = 'position:absolute;left:0;top:0;width:600px;height:300px;';
+          document.body.append(root);
+          player.root = root; player.views = new Map([[1, root]]);
+          player.changedStacks = new Set(); player.removals = []; player.appearing = []; player.disappearing = [];
+          const make = (id, kind) => {
+            const el = document.createElement('div');
+            el.className = 'nsh-v'; el._id = id; el._kind = kind; el._events = new Set(); el._animation = {};
+            player.views.set(id, el);
+          };
+          make(2, 'view');
+          const ops = [['vp', 2, { ...props, selectableView: true }], ['i', 1, 2, null], ['f', 2, 0, 0, 600, 300]];
+          const add = (parent, spec) => {
+            const [id, x, y, w, , views = []] = spec;
+            make(id, 'text');
+            ops.push(['i', parent, id, null], text(spec, chrome.includes(id) ? false : null), ['f', id, x, y, w, 20]);
+            for (const [view, at, , inner] of views) {
+              make(view, 'view');
+              ops.push(['i', id, view, null], ['f', view, at, 0, 30, 20]);
+              for (const each of inner) add(view, each);
+            }
+          };
+          for (const spec of texts) add(2, spec);
+          player.apply(ops);
+          const area = player.views.get(2);
+          const chars = (id, n = 0) => player.views.get(id).querySelectorAll(':scope > .nsh-run')[n].firstChild;
+          const all = document.createRange(); all.selectNodeContents(area);
+          return { player, chars, copy: player.selectedText(area, all), starts: (what, from, a, to, b, copied, start) => {
+            getSelection().setBaseAndExtent(from, a, to, b);
+            same(player.selectedText(area), copied, what);
+            same(player.selectionStart(area), start, 'the start of ' + what);
+            getSelection().setBaseAndExtent(to, b, from, a);
+            same(player.selectionStart(area), start, 'the start, backwards, of ' + what);
+          } };
+        };
+
+        // A row of two cells under a gap: no blank line comes before it.
+        let view = show([
+          [10, 0, 0, 200, [[0, 'above', 0]]],
+          [11, 0, 50, 200, [[0, 'left', 0]]], [12, 250, 50, 200, [[0, 'right', 0]]],
+          [13, 0, 100, 200, [[0, 'below', 0]]],
+        ]);
+        same(view.copy, 'above\\nleft\\tright\\nbelow', 'the copy of a row of cells');
+        view.starts('the first cell', view.chars(11), 0, view.chars(11), 4, 'left', 6);
+        view.starts('the second cell', view.chars(12), 1, view.chars(13), 5, 'ight\\n\\nbelow', 12);
+        view.starts('the text below', view.chars(13), 0, view.chars(13), 5, 'below', 17);
+
+        // The same with an inline view in the second cell.
+        view = show([
+          [10, 0, 0, 200, [[0, 'above', 0]]],
+          [11, 0, 50, 200, [[0, 'left', 0]]],
+          [12, 250, 50, 200, [[0, 'Take ', 0], [80, ' north', 6]], [[20, 50, 0, [[21, 0, 0, 30, [[0, 'red', 0]]]]]]],
+        ]);
+        same(view.copy, 'above\\nleft\\tTake  north\\tred', 'the copy of a row whose second cell has an inline view');
+        view.starts('the cell before one with an inline view', view.chars(11), 1, view.chars(12), 4, 'eft\\tTake', 7);
+
+        // And in the first cell.
+        view = show([
+          [10, 0, 0, 200, [[0, 'above', 0]]],
+          [11, 0, 50, 200, [[0, 'Take ', 0], [80, ' north', 6]], [[20, 50, 0, [[21, 0, 0, 30, [[0, 'red', 0]]]]]]],
+          [12, 250, 50, 200, [[0, 'right', 0]]],
+        ]);
+        same(view.copy, 'above\\nTake  north\\tred\\tright', 'the copy of a cell with an inline view');
+        view.starts('the words before the view', view.chars(11), 0, view.chars(11), 4, 'Take', 6);
+        view.starts('the words after the view', view.chars(11, 1), 1, view.chars(12), 5, 'north\\tright', 12);
+        view.starts('the words in the view', view.chars(21), 0, view.chars(21), 3, 'red', 18);
+
+        // Two views, one holding a text with a view of its own.
+        view = show([
+          [10, 0, 0, 200, [[0, 'above', 0]]],
+          [11, 0, 50, 300, [[0, 'A', 0], [60, 'B', 2], [120, 'C', 4]], [
+            [20, 20, 0, [[21, 0, 0, 30, [[0, 'D', 0], [20, 'E', 2]], [[22, 10, 0, [[23, 0, 0, 10, [[0, 'F', 0]]]]]]]]],
+            [24, 80, 1, [[25, 0, 0, 30, [[0, 'G', 0]]]]],
+          ]],
+        ]);
+        same(view.copy, 'above\\nABC\\tDE\\tF\\tG', 'the copy of nested inline views');
+        view.starts('the nested view', view.chars(23), 0, view.chars(23), 1, 'F', 13);
+        view.starts('the words after the nested view', view.chars(21, 1), 0, view.chars(25), 1, 'B\\tE\\tG', 7);
+
+        // A list marker goes with the text copied after it.
+        view = show([
+          [10, 20, 0, 200, [[0, 'Take ', 0], [80, ' north', 6]], [[20, 50, 0, [[21, 0, 0, 30, [[0, 'red', 0]]]]]]],
+          [30, 0, 40, 10, [[0, '1.', 0]]],
+          [31, 20, 40, 200, [[0, 'See ', 0], [80, ' here', 5]], [[32, 50, 0, [[33, 0, 0, 30, [[0, 'blue', 0]]]]]]],
+        ], [30]);
+        same(view.copy, 'Take  north\\tred\\n1. See  here\\tblue', 'the copy of a list item');
+        view.starts('the words in a list item', view.chars(31, 1), 1, view.chars(31, 1), 5, 'here', 24);
+
+        // It goes there once when the text begins with an inline view.
+        view = show([
+          [30, 0, 0, 10, [[0, '1.', 0]]],
+          [31, 20, 0, 200, [[40, ' here', 1]], [[32, 0, 0, [[33, 0, 0, 30, [[0, 'blue', 0]]]], 1]]],
+        ], [30]);
+        same(view.copy, '1.  here\\tblue', 'the copy of a list item that begins with an inline view');
+        view.starts('the view a list item begins with', view.chars(33), 1, view.chars(33), 4, 'lue', 10);
+
+        // A selection stays as the view it goes past moves among the runs.
+        view = show([[11, 0, 0, 300, [[0, 'one', 0], [60, 'two', 4], [120, 'three', 7]], [[20, 30, 0, []]]]]);
+        const [one, two] = [view.chars(11), view.chars(11, 1)];
+        getSelection().setBaseAndExtent(one, 1, two, 2);
+        view.player.apply([['t', 11, 0, 0, 0, 0, [[0, 0, 'one', 0, 0], [40, 0, 'two', 0, 3], [120, 0, 'three', 0, 7]], [],
+          null, null, null, [], [], [], ['onetwo', 'three'], [[90, 0, 1, 0]]], ['f', 20, 90, 0, 30, 20]]);
+        same(getSelection().toString().replace(/\\s/g, ''), 'netw', 'the selection past a view that moved');
+
+        // So does one that ends in the text itself, between its runs and views:
+        // the third run ends a line, and the view goes to and from its end.
+        view = show([[11, 0, 0, 300, [[0, 'one', 0], [60, 'two', 4], [120, 'three', 7]], [[20, 30, 0, [[21, 0, 0, 30, [[0, 'red', 0]]]]]]]]);
+        const put = (run) => view.player.apply([['t', 11, 0, 0, 0, 0, [[0, 0, 'one', 0, 0], [40, 0, 'two', 0, 3], [120, 0, 'three', 0, 7, null, '\\n']], [],
+          null, null, null, [], [], [], [['one', 'twothree'], ['onetwo', 'three'], ['onetwothree', '']][run], [[90, 0, run, 0]]], ['f', 20, 90, 0, 30, 20]]);
+        const line = view.player.views.get(11);
+        const covers = () => {
+          const range = getSelection().getRangeAt(0);
+          return [...line.children].filter((child) => range.intersectsNode(child)).map((child) => child.textContent).join(' ');
+        };
+        for (const [what, from, to, before, after] of [
+          ['all of the text', () => [line, 0], () => [line, line.childNodes.length], 'one red two three', 'one two three red'],
+          ['the text from its second run', () => [view.chars(11, 1), 0], () => [line, line.childNodes.length], 'two three', 'two three red'],
+          ['the text to its view', () => [line, 0], () => [line, 2], 'one red', 'one two three red'],
+          ['two runs', () => [line, 2], () => [line, 4], 'two three', 'two three'],
+        ]) for (const backward of [false, true]) {
+          put(0);
+          getSelection().setBaseAndExtent(...(backward ? [...to(), ...from()] : [...from(), ...to()]));
+          same(covers(), before, what);
+          put(2);
+          same(covers(), after, what + ', the view last');
+          same(line.getAttribute('aria-label'), 'onetwothreered', 'the name with the view last');
+          put(1);
+          same(line.getAttribute('aria-label'), 'onetworedthree', 'the name with the view in it');
+          const { anchorNode, anchorOffset } = getSelection(), { startContainer, startOffset } = getSelection().getRangeAt(0);
+          same(anchorNode === startContainer && anchorOffset === startOffset, !backward, 'whether ' + what + ' is selected forwards');
+        }
+        document.body.dataset.result = failed.length ? 'failed: ' + failed.join('; ') : 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.stack; }
+    </script>`);
+    const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
+      '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
