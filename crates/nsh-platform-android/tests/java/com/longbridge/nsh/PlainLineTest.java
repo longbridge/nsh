@@ -7,7 +7,8 @@ import java.util.Arrays;
 /**
  * A text in one style that fits its box is a {@code PlainLine}, without spans or line breaking. It is the same text as
  * the {@code StaticLayout} of its runs ({@code TextLayouts.prepareRuns}): its measured sizes, its line, carets, hits,
- * ranges and ink, and its pixels. Where it does not fit, and for any other text, that layout is still made.
+ * ranges and ink, and its pixels. So is one that is cut with an ellipsis at the end of its only line. Where a text does
+ * not fit otherwise, and for any other text, that layout is still made.
  *
  * <p>An instrumentation on a device or emulator, built and run as {@link SelectionGeometryTest} (package
  * {@code com.longbridge.nsh.plainlinetest}). It prints {@code PASS} or {@code FAIL} per check and {@code ok} when all
@@ -22,6 +23,10 @@ public final class PlainLineTest extends android.app.Instrumentation {
     private static final String[] RUNS = {"", "two\nlines", "a\tb", "مرحبا", "שלום 12", "OK 👍", "a\u200fb", "a\u2028b", "a\u200bb",
             // A letter and an ideograph more, and texts that are likely to wrap.
             "Fifteen letters", "九个汉字长的文字吗", "A title that may well wrap", "一行里多半放不下的较长标题文字"};
+    /** Longer ones, which are plain lines where they are cut on their only line. */
+    private static final String[] CUT = {"A name of twenty letters or more", "长桥证券（香港）有限公司 02588", "Cache layer for the  catalogue",
+            "WAVE To. AVATAR fi ffl Ty", "a\u00a0b\u00a0c no\u00a0break", "Привет, мир и все остальные", "ภาษาไทย ที่ยาวกว่ากล่อง", "नमस्ते दुनिया कैसे हो",
+            "1,234,567.89 USD (+12.34%)", "e\u0301 a\u030a e\u0301 a\u030a e\u0301 a\u030a", "Supercalifragilisticexpialidocious"};
     private static final int[] ALIGNS = {TextLayouts.ALIGN_AUTO, TextLayouts.ALIGN_LEFT, TextLayouts.ALIGN_CENTER,
             TextLayouts.ALIGN_RIGHT};
 
@@ -41,6 +46,7 @@ public final class PlainLineTest extends android.app.Instrumentation {
         failed += run("a plain line is what its runs lay out to", PlainLineTest::sameAsRuns);
         failed += run("its styles are its runs'", PlainLineTest::styles);
         failed += run("a text that does not fit wraps and ellipsizes", PlainLineTest::doesNotFit);
+        failed += run("a line is cut as its runs are", PlainLineTest::cut);
         failed += run("any other text is laid out from its runs", PlainLineTest::otherTexts);
         report.append(failed == 0 ? "ok" : failed + " failed").append('\n');
         android.os.Bundle result = new android.os.Bundle();
@@ -127,6 +133,11 @@ public final class PlainLineTest extends android.app.Instrumentation {
         if (size != expected) return t + ": measures " + size(size) + " in " + box + ", not " + size(expected);
         Layout a = (Layout) TextLayouts.layout(plain, box, 100), b = (Layout) TextLayouts.layout(runs, box, 100);
         if (a instanceof StaticLayout) return t + ": is not a plain line";
+        return compare(t, a, b, box, pixels);
+    }
+
+    /** What differs between its layouts {@code a} and {@code b} in a box {@code box} dp wide. */
+    private static String compare(Text t, Layout a, Layout b, float box, boolean pixels) {
         float d = t.density;
         float[] line = TextLayouts.lines(a, d), other = TextLayouts.lines(b, d);
         if (!Arrays.equals(line, other)) return t + ": line " + Arrays.toString(line) + ", not " + Arrays.toString(other);
@@ -236,13 +247,61 @@ public final class PlainLineTest extends android.app.Instrumentation {
                 Layout a = (Layout) TextLayouts.layout(plain, box, 100), b = (Layout) TextLayouts.layout(runs, box, 100);
                 // A box lands on whole pixels: one a hair narrower than the text holds it.
                 boolean holds = Math.ceil(box * t.density - 1e-3f) >= Math.round(width(TextLayouts.measure(plain, Float.NaN)) * t.density);
-                if (holds == a instanceof StaticLayout) return t + ": " + a.getClass() + " in " + box;
+                if ((holds || cuts(t)) == a instanceof StaticLayout) return t + ": " + a.getClass() + " in " + box;
                 if (!holds && !Arrays.equals(TextLayouts.lines(a, t.density), TextLayouts.lines(b, t.density))) return t + ": other lines in " + box;
                 // And fits again.
                 if (TextLayouts.layout(plain, 300, 100) instanceof StaticLayout) return t + ": not a plain line again";
             }
         }
         return null;
+    }
+
+    /** Whether a plain line cuts {@code t} where it does not fit. */
+    private static boolean cuts(Text t) {
+        char last = t.text.charAt(t.text.length() - 1);
+        return t.maxLines == 1 && t.ellipsize == 0 && last != ' ' && t.text.indexOf('\u00ad') < 0;
+    }
+
+    private static String cut() {
+        java.util.List<String> texts = new java.util.ArrayList<>(Arrays.asList(PLAIN));
+        texts.addAll(Arrays.asList(CUT));
+        int all = 0, spaces = 0;
+        for (String text : texts) for (int style = 0; style < 6; style++) {
+            Text t = new Text(text);
+            t.maxLines = 1;
+            t.align = ALIGNS[style % 4];
+            if (!cuts(t)) continue;
+            // Sizes that are whole pixels and that are not, an ellipsis of another size than the text's.
+            t.size = new float[] {15, 12, 17.3f, 9.5f, 13, 28}[style];
+            t.density = new float[] {2.625f, 3, 2.75f, 2, 3.5f, 2.625f}[style];
+            t.lineHeight = style == 1 ? 0 : t.size * 1.47f;
+            if (style == 2) t.flags = 1;
+            if (style == 3) t.weight = 700;
+            if (style == 4) t.features = "'tnum' 1";
+            if (style == 5) t.shadow = 3;
+            Object plain = t.prepare(false), runs = t.prepare(true);
+            int natural = Math.round(width(TextLayouts.measure(plain, Float.NaN)) * t.density);
+            // Every width in pixels, from none to one less than the text's.
+            for (int w = 0; w < natural; w++) {
+                float box = w / t.density;
+                long size = TextLayouts.measure(plain, box), expected = TextLayouts.measure(runs, box);
+                if (size != expected) return t + ": measures " + size(size) + " in " + w + " px, not " + size(expected);
+                Layout a = (Layout) TextLayouts.layout(plain, box, 100), b = (Layout) TextLayouts.layout(runs, box, 100);
+                if (a instanceof StaticLayout) return t + ": is not a plain line in " + w + " px";
+                int start = a.getEllipsisStart(0), count = a.getEllipsisCount(0);
+                if (start != b.getEllipsisStart(0) || count != b.getEllipsisCount(0)) {
+                    return t + ": cut at " + start + " (" + count + ") in " + w + " px, not at " + b.getEllipsisStart(0) + " ("
+                            + b.getEllipsisCount(0) + ")";
+                }
+                if (!a.getText().toString().equals(b.getText().toString())) return t + ": shows " + a.getText() + " in " + w + " px";
+                all++;
+                if (text.charAt(start) == ' ') spaces++;
+                if (w % 7 != style) continue;
+                String problem = compare(t, a, b, box, w % 3 == 0);
+                if (problem != null) return problem + ", in " + w + " px";
+            }
+        }
+        return all > 10000 && spaces > 100 ? null : "only " + all + " cuts, " + spaces + " before a space: the check proves nothing";
     }
 
     private static String otherTexts() {
