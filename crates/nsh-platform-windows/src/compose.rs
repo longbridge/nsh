@@ -77,7 +77,7 @@ use crate::gfx::{self, Gfx};
 
 /// Where a frame put a composed item (a web view, a component's visual,
 /// [`crate::NativeComponent::placed`]): what its visuals are set to, plus
-/// the drawing window's DPI [`Self::scale`].
+/// the drawing window's [`Self::scale`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct Placement {

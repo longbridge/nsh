@@ -232,10 +232,11 @@ pub trait NativeComponent {
     /// Where the frame just shown put the view of a composed component
     /// (`None`: it was not drawn, and its visual is out of the window's
     /// tree): the component sets its visual to it (its transform, clip,
-    /// corners and opacity) and may read [`crate::Placement::scale`] for the
-    /// window's DPI when sizing its own surface, and the window commits its
-    /// composition after. A window that closes while the component lives does
-    /// not call it with `None`; the component drops with its view.
+    /// corners and opacity), and the window commits its composition after.
+    /// `size` is in pixels already; [`crate::Placement::scale`] converts what
+    /// the component draws or receives in points (such as [`Pointer`]
+    /// positions). A window that closes while the component lives does not
+    /// call it with `None`; the component drops with its view.
     fn placed(&mut self, at: Option<crate::Placement>) {
         let _ = at;
     }
