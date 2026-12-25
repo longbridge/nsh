@@ -5559,7 +5559,8 @@ final class Mounter {
                     index = i;
                     break;
                 }
-                if (holder < 0 && holds(stops.get(i).view, focus)) holder = i;
+                // The innermost, which comes last: a text's links are stops around an input in it.
+                if (holds(stops.get(i).view, focus)) holder = i;
             }
             if (index < 0) index = holder;
         }
@@ -5643,6 +5644,8 @@ final class Mounter {
         if (text.isFocused()) {
             if (text.focusedLink == link) return true;
             dropPendingFocus();
+            // A key still held presses what it went down on, as when the focus moves to another view.
+            text.setPressed(false);
             reportFocus(id, text, text.focusedLink, false);
             text.focusLink(link);
             reportFocus(id, text, link, true);

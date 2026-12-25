@@ -66,6 +66,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 || decor.hasAnyDecoration()
                 || getChildCount() > 0
                 || areaStart >= 0
+                || focusedLink != 0
                 || colored
                 || transitioning
                 || getForeground() != null
@@ -721,11 +722,11 @@ final class TextBox extends android.view.ViewGroup implements Node {
 
     /**
      * Whether all it draws stays inside its bounds ({@code Box.drawsInside}): its glyphs as measured
-     * ({@link #ink}), its decor, no attachment, selection or highlighted area.
+     * ({@link #ink}), its decor, no attachment, selection, highlighted area or link with the focus.
      */
     boolean drawsInside() {
         float[] k = ink;
-        if (k == null || getChildCount() > 0 || areaStart >= 0 || !decor.drawsInside()) return false;
+        if (k == null || getChildCount() > 0 || areaStart >= 0 || focusedLink != 0 || !decor.drawsInside()) return false;
         return k[0] >= 0 && k[1] >= 0 && k[2] <= getWidth() && k[3] <= getHeight();
     }
 

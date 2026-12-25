@@ -58,7 +58,15 @@ test("a press elsewhere takes the focus off a link", async () => {
 
 test("a link out of sight scrolls into view", async () => {
   const app = await open("./LinkTab.tsx");
-  await tab(app, 7);
+  await tab(app, 12);
   expect(log(app, "focused")).toMatch(/\+far$/);
   await app.waitFor("text:far:scrolled");
+});
+
+test("Tab goes past an input in a text with links or in a pressable view, both ways", async () => {
+  const app = await open("./LinkTab.tsx");
+  await tab(app, 12);
+  expect(log(app, "focused")).toMatch(/\+after -after \+one -one \+two -two \+input -input \+row -row \+field -field \+far$/);
+  await tab(app, 6, "shift+tab");
+  expect(log(app, "focused")).toMatch(/\+far -far \+field -field \+row -row \+input -input \+two -two \+one -one \+after$/);
 });
