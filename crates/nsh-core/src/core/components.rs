@@ -9255,18 +9255,26 @@ impl<M: TextEngine> Core<M> {
     fn pass_key(&mut self, binding: u32) {
         let _entered = self.components.runtime.enter();
         let keymap = self.keymap();
-        let Some(keystroke) = keymap
-            .bindings()
-            .iter()
-            .find(|b| b.id == binding)
-            .map(|b| b.keystroke)
+        let Some((keystroke, bound)) =
+            keymap.bindings().iter().find(|b| b.id == binding).map(|b| {
+                (
+                    b.keystroke,
+                    b.window.or_else(|| self.window_of_binding(b.id)),
+                )
+            })
         else {
             return;
         };
         let focused = self
             .focus
             .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id));
-        let window = focused.map_or(crate::ROOT_ID, |(key, _)| self.key_window(key));
+        // The key was pressed in the window of the view that passes it on.
+        // The focus last reported may be another window's: GTK reports none
+        // when a window that kept its own is made active again.
+        let window = bound
+            .or_else(|| focused.map(|(key, _)| self.key_window(key)))
+            .unwrap_or(crate::ROOT_ID);
+        let focused = focused.filter(|&(key, _)| self.key_window(key) == window);
         let focus = KeyFocus {
             editing: focused.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
             ..KeyFocus::default()
@@ -9297,12 +9305,39 @@ impl<M: TextEngine> Core<M> {
             modifiers: crate::keymap::Modifiers::default(),
             key: crate::keymap::Key::Escape,
         };
-        if keystroke == escape && focused.is_some_and(|(key, _)| self.in_modal(key, window)) {
+        let in_dialog = match focused {
+            Some((key, _)) => self.in_modal(key, window),
+            None => self.has_dialog(window),
+        };
+        if keystroke == escape && in_dialog {
             let _ = self.apply_op(Op::Command {
                 id: window,
                 command: Command::Back,
             });
         }
+    }
+
+    /// The window the view that made binding `id` shows in; `None` for an
+    /// app-wide binding and JS's. ([`crate::keymap::KeyBinding::window`] is
+    /// `None` for the main window's views too.)
+    fn window_of_binding(&self, id: u32) -> Option<NodeId> {
+        let owner = {
+            let keys = self.components.executor.keys.borrow();
+            let key = keys.list.iter().find(|k| k.binding.id == id && !k.app)?;
+            key.owner
+        };
+        self.host_and_window_of_owner(owner).1
+    }
+
+    /// Whether `window` shows a dialog, which has the keyboard then.
+    fn has_dialog(&self, window: NodeId) -> bool {
+        self.roots.iter().any(|&key| {
+            let node = &self.nodes[key as usize];
+            node.kind == Kind::Modal
+                && node.id != window
+                && self.key_window(key) == window
+                && self.displayed_in_tree(key)
+        })
     }
 
     /// Whether `key` is inside a dialog of `window`, its window (whose own
