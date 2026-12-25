@@ -2637,21 +2637,30 @@ A text in one style that fits its box on one line is a `TextLayouts.PlainLine`: 
 commit are the same.
 
 Against `d5c9c3c45`, release runtime, an app that is not debuggable (a debuggable one takes about 1.9 times as long on
-the Redmi, in one run), the two builds in turn. Time from an update to Android's frame commit callback, after warming
-up, median of ten runs on the Honor and five on the others:
+the Redmi, in one run) and is compiled ahead of time (`cmd package compile -m speed`). Time from an update to Android's
+frame commit callback in ms: `main`, and the difference from it with a 95% interval. 20 runs on each phone, in turn with
+two packages of `main`; a run shows each page six times, the means are without the first:
 
-| | 16 rows (176 texts), before | after | 240 short texts, before | after |
+| | 16 rows (176 texts), `main` | plain lines | 240 short texts, `main` | plain lines |
 | --- | ---: | ---: | ---: | ---: |
-| Honor BKQ-AN00, Android 17 | 84 ms | 80 ms | 48 ms | 50 ms |
-| Redmi 26020RN1AC, Android 16 | 273 ms | 204 ms | 100 ms | 76 ms |
-| Huawei WLZ-AL10, Android 12 | 246 ms | 202 ms | 153 ms | 147 ms |
+| Honor BKQ-AN00, Android 17 | 79.8 | −3.7 (−5.2 to −2.1) | 44.4 | −0.1 (−1.4 to 1.2) |
+| Redmi 26020RN1AC, Android 16 | 257.9 | −63.6 (−66.8 to −60.4) | 100.3 | −28.4 (−30.7 to −26.0) |
+| Huawei WLZ-AL10, Android 12 | 220.0 | −16.5 (−19.4 to −13.5) | 144.2 | −6.9 (−10.5 to −3.4) |
 
-The same code in a second package took 83 and 46 ms on the Honor: its short texts are neither faster nor slower.
+A text likely to wrap (`PLAIN_EMS`) keeps the path it had, prepared on the text workers. 240 texts of about 45 characters
+on two lines, in the same runs, and in an app just installed that Android has not compiled yet. There, "tried first" is
+with these texts tried as plain lines before their runs are prepared:
 
-A text likely to wrap (`PLAIN_EMS`) keeps the path it had, prepared on the text workers: 240 texts of about 45 characters
-on two lines take 73 → 72 ms on the Honor, 211 → 210 ms on the Redmi and 181 → 188 ms on the Huawei, within the spread of
-the runs. Tried as plain lines first, they took 80, 224 and 193 ms: on the Honor 7 ms more than before, comparing within
-each run (95% interval 4.7 to 9.6).
+| | Compiled, `main` | plain lines | Just installed, `main` | plain lines | tried first |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Honor | 69.2 | 0.0 (−1.8 to 1.8) | 72.5 | 0.0 (−2.1 to 2.2) | +6.3 (4.4 to 8.2) |
+| Redmi | 199.1 | +3.1 (0.2 to 6.0) | 204.0 | +5.0 (1.7 to 8.3) | +16.5 (13.0 to 20.0) |
+| Huawei | 173.7 | +2.7 (−1.6 to 7.0) | 175.9 | +6.4 (3.4 to 9.4) | +14.1 (9.1 to 19.2) |
+
+These runs show four pages in turn in one view. What is left on the Redmi and the Huawei depends on the pages before: as the
+first page of a launch they are not slower. It is in the time until the texts are laid out, and that part goes away when
+the short texts of the other pages are also prepared as runs. How the text workers having had less to do makes the same work
+slower is not known.
 
 CPU time (UI, engine, text and render threads) of an update that changes 200 numbers, ten updates a second, median of
 three runs: 51.5 → 40.0 ms on the Honor, 126.7 → 59.6 ms on the Redmi, 120.4 → 103.6 ms on the Huawei; of it on the UI
