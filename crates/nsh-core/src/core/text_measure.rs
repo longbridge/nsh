@@ -236,6 +236,9 @@ pub(super) struct FrameGeometry {
     pub(super) rounded: taffy::Layout,
     /// Its frame in its parent's view.
     pub(super) frame: Bounds<Points>,
+    /// Resolved horizontal auto margins `(left, right)` for a text node's
+    /// selection hit box (`(Points::ZERO, Points::ZERO)` for other nodes).
+    pub(super) selection_margins: (Points, Points),
 }
 
 /// `layout` rounded as Taffy's rounding pass (`taffy::round_layout`) rounds

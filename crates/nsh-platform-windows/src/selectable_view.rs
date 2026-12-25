@@ -27,8 +27,8 @@ use nsh_core::{
     AttributedText, Bounds, EventKind, EventPayload, NodeId, PayloadValue, Point, Points,
     geometry::point,
     selection::{
-        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, autoscroll_step, marker_of,
-        reading_order, reorder,
+        KeptRows, SelectionDocument, SelectionModel, SelectionTexts, autoscroll_step,
+        expand_hit_frame, marker_of, reading_order, reorder,
     },
 };
 
@@ -55,6 +55,8 @@ struct Texts {
     texts: Vec<Arc<AttributedText>>,
     /// Content boxes in the area's coordinates.
     frames: Vec<Bounds<Points>>,
+    /// Selection hit boxes in the area's coordinates.
+    hit_frames: Vec<Bounds<Points>>,
     /// Each text view's transform to the area.
     to_area: Vec<Mat4>,
     /// The list marker beside each text (`selection::marker_of`).
@@ -80,6 +82,7 @@ impl Texts {
             views: Vec::new(),
             texts: Vec::new(),
             frames: Vec::new(),
+            hit_frames: Vec::new(),
             to_area: Vec::new(),
             markers: Vec::new(),
             chrome: None,
@@ -134,12 +137,15 @@ impl Texts {
                             local.then(&parent_to_area)
                         }
                     };
-                    let text = cs.text.as_ref().map(|d| (d.text.clone(), d.content));
+                    let text = cs
+                        .text
+                        .as_ref()
+                        .map(|d| (d.text.clone(), d.content, cs.props.selection_margins));
                     (frame, child_to_area, text)
                 };
                 let from = self.views.len();
-                if let Some((text, content)) = text {
-                    self.add(child, text, content, child_to_area);
+                if let Some((text, content, margins)) = text {
+                    self.add(child, text, content, margins, child_to_area);
                 }
                 self.collect(child, child_to_area);
                 if track_runs {
@@ -153,6 +159,7 @@ impl Texts {
             reorder(&mut self.views, start, &order);
             reorder(&mut self.texts, start, &order);
             reorder(&mut self.frames, start, &order);
+            reorder(&mut self.hit_frames, start, &order);
             reorder(&mut self.to_area, start, &order);
             reorder(&mut self.markers, start, &order);
         }
@@ -164,6 +171,7 @@ impl Texts {
         view: &NshView,
         text: Arc<AttributedText>,
         content: Bounds<Points>,
+        margins: (Points, Points),
         to_area: Mat4,
     ) {
         let Some(frame) = Self::bounds_in_area(&to_area, content) else {
@@ -174,11 +182,14 @@ impl Texts {
             self.chrome = (!text.text.trim().is_empty()).then(|| (text.text.to_string(), frame));
             return;
         }
+        let hit_frame =
+            Self::bounds_in_area(&to_area, expand_hit_frame(content, margins)).unwrap_or(frame);
         self.markers
             .push(marker_of(self.chrome.take().as_ref(), frame));
         self.views.push(view.clone());
         self.texts.push(text);
         self.frames.push(frame);
+        self.hit_frames.push(hit_frame);
         self.to_area.push(to_area);
     }
 
@@ -214,6 +225,10 @@ impl SelectionTexts for Texts {
 
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.frames[i]
+    }
+
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        self.hit_frames[i]
     }
 
     fn offset_at(&self, i: usize, p: Point<Points>) -> u32 {

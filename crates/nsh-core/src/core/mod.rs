@@ -1138,6 +1138,9 @@ struct Rare {
     /// A text block: its attachments (inline views and images, in text
     /// order) whose native views are inside its own.
     attached: Vec<NodeId>,
+    /// Resolved horizontal auto margins `(left, right)` for a text node's
+    /// selection hit box ([`ViewProps::selection_margins`]).
+    selection_margins: (Points, Points),
     /// Paragraph settings of a text block or input; most leave them all
     /// as they are by default.
     paragraph: Paragraph,
@@ -1212,6 +1215,7 @@ impl Default for Rare {
             macos_backdrop: None,
             windows_backdrop: None,
             attached: Vec::new(),
+            selection_margins: (Points::ZERO, Points::ZERO),
             paragraph: Paragraph::default(),
             base_layout: None,
             ranked_children: Vec::new(),
@@ -1470,6 +1474,7 @@ impl Node {
             .and_then(|root| root.overlay.as_ref())
             .and_then(|overlay| overlay.tab_after);
         props.key_parent = self.rare().key_parent;
+        props.selection_margins = self.rare().selection_margins;
         if props.pointer_events == crate::props::PointerEvents::Auto {
             props.pointer_events = self.class_pointer;
         }
