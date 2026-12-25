@@ -1823,6 +1823,7 @@ pub trait TextEngine {
     /// produce a different advance across a span boundary. Engines that shape
     /// across paint-only boundaries can override this to `true` so visibility
     /// and color-only changes keep cached measurements.
+    #[doc(hidden)]
     fn shapes_across_paint_spans(&self) -> bool {
         false
     }

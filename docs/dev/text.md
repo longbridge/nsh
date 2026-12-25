@@ -293,7 +293,8 @@
   (`TextEngine::draws_colors_from_text`: macOS, Windows, Linux and GPUI, which also read `hidden` there): only the new
   text is mounted with the layout, so a word fading in, or shown after waiting hidden, costs one draw, not a new layout
   of its paragraph. macOS draws again only the lines of the characters drawn otherwise
-  (`AttributedText::recolored_ranges`, `text::damage`). The other backends typeset it again.
+  (`AttributedText::recolored_ranges`, `text::damage`). The other backends typeset it again; iOS and the terminal
+  keep its measurements then, as a span cut there never changes a width (`TextEngine::shapes_across_paint_spans`).
 - **Span states**: a nested `<Text>` has no view to report its interaction states, so the core takes them from the
   events of its link. A span whose classes or state styles read `hover:` is a link hearing `MouseEnter` /
   `MouseLeave` (as a hinted one: no press, no stop of Tab, none inside a span taking presses), and a link reading
