@@ -2067,7 +2067,15 @@ fn handle(
                     dy,
                     precise,
                     modifiers: modifiers(),
-                    time: surface.clock(),
+                    // Notches are timed by their messages: those posted
+                    // while the thread was busy arrive together.
+                    time: if precise {
+                        surface.clock()
+                    } else {
+                        // SAFETY: a plain query.
+                        let posted = unsafe { GetMessageTime() } as u32;
+                        surface.event_time(Some(posted)) / 1000.0
+                    },
                 },
             );
             return Some(LRESULT(0));

@@ -74,6 +74,7 @@ use nsh_core::{
         latch_holds, touchpad_wait, transforms,
     },
     platform::InputModality,
+    scroll::wheel_glide::Notches,
     tailwind::state::{HOVERED, PRESSED},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -2128,13 +2129,17 @@ pub(crate) fn wheel(surface: &Rc<Surface>, event: WheelEvent) {
     if event.modifiers.ctrl && dy != 0.0 && wheel_zoom(surface, x, y, dy) {
         return;
     }
+    // A notch is as many lines as the user set for its axis.
+    let notches = (dx / (16.0 * crate::window::chars_per_notch()))
+        .abs()
+        .max((dy / (16.0 * crate::window::lines_per_notch())).abs());
     if !event.precise && dx == 0.0 && event.modifiers.shift {
         (dx, dy) = (dy, dx);
     }
     let kind = if event.precise {
         WheelInput::Touchpad
     } else {
-        WheelInput::Step
+        WheelInput::Step { notches }
     };
     wheel_input(surface, x, y, dx, dy, event.time * 1000.0, kind);
 }
@@ -4613,8 +4618,8 @@ fn set_hover_item(
 /// How a scroll event scrolls.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum WheelInput {
-    /// A mouse wheel notch (points).
-    Step,
+    /// A mouse wheel moved by points, turned by so many notches.
+    Step { notches: f32 },
     /// A precise (touchpad) scroll moved by points.
     Touchpad,
     /// The precise scroll paused: it ended.
@@ -4735,7 +4740,7 @@ fn wheel_input(
 ) -> bool {
     let input = &surface.input;
     match kind {
-        WheelInput::Step => {
+        WheelInput::Step { notches } => {
             if dx == 0.0 && dy == 0.0 {
                 return false;
             }
@@ -4759,10 +4764,11 @@ fn wheel_input(
             *input.latch.borrow_mut() = Some((view.clone(), horizontal, time));
             // Lines of 16 points (`WM_MOUSEWHEEL`'s default), or the view's
             // own (`wheelLineHeight`); a `smoothWheel` view glides them on
-            // Chromium's curve.
+            // Chromium's curve, a `wheelMomentum` one with momentum.
             let notch = if view.kind() == ViewKind::Scroll {
                 let line = nsh_core::geometry::point(Points(16.0), Points(16.0));
-                crate::scroll::wheel_notch(surface, &view, dx, dy, line)
+                let turned = Notches::new(notches, time);
+                crate::scroll::wheel_notch(surface, &view, dx, dy, line, turned)
             } else {
                 Some((dx, dy))
             };

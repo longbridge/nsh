@@ -38,6 +38,11 @@ use crate::{
 pub(crate) const LINE: f32 = 10.0;
 #[cfg(not(target_os = "macos"))]
 pub(crate) const LINE: f32 = 16.0;
+/// How many of those lines GPUI counts a notch as.
+#[cfg(target_os = "macos")]
+const NOTCH_LINES: f32 = 1.0;
+#[cfg(not(target_os = "macos"))]
+const NOTCH_LINES: f32 = 3.0;
 
 fn gesture_phase(phase: TouchPhase) -> GesturePhase {
     match phase {
@@ -382,15 +387,21 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
         let (x, y) = root_point(&s, e.position);
         // GPUI's deltas move the content (positive: down / right); nsh's
         // scroll toward the end.
-        let (dx, dy, precise) = match e.delta {
-            ScrollDelta::Pixels(p) => (-f32::from(p.x), -f32::from(p.y), true),
-            ScrollDelta::Lines(l) => (-l.x * LINE, -l.y * LINE, false),
+        let (dx, dy, precise, notches) = match e.delta {
+            ScrollDelta::Pixels(p) => (-f32::from(p.x), -f32::from(p.y), true, 0.0),
+            ScrollDelta::Lines(l) => (
+                -l.x * LINE,
+                -l.y * LINE,
+                false,
+                l.x.abs().max(l.y.abs()) / NOTCH_LINES,
+            ),
             // Pages (a wheel set to scroll one screen at a time) are the
             // viewport's width and height; the surface's size stands for
-            // it, as a page is on the web backend. Steps, like lines.
+            // it, as a page is on the web backend. Steps, like lines, each
+            // a notch.
             ScrollDelta::Pages(p) => {
                 let (width, height) = s.size();
-                (-p.x * width, -p.y * height, false)
+                (-p.x * width, -p.y * height, false, p.x.abs().max(p.y.abs()))
             }
         };
         let event = WheelEvent {
@@ -399,6 +410,7 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
             dx,
             dy,
             precise,
+            notches,
             modifiers: crate::keys::modifiers(&e.modifiers),
             time: s.clock(),
         };
