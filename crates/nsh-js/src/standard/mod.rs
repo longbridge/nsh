@@ -4,7 +4,7 @@
 //! Browser I/O uses host Web APIs; pure standard modules stay upstream-owned.
 use rquickjs::{Ctx, Error, Module, Result, Value, object::Accessor, qjs};
 
-mod bounds;
+pub(crate) mod bounds;
 mod console;
 pub(crate) mod declarations;
 mod encoding;

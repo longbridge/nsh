@@ -1,7 +1,9 @@
 //! Web APIs installed by the host: encoding, URL, headers, abort and fetch.
 
 use nsh_core::{Op, platform::HttpCache};
-use nsh_js::{FetchEvent, FetchOp, Host, HttpBody, HttpHead, HttpRequest, NetworkQueue};
+use nsh_js::{
+    FetchEvent, FetchOp, Host, HostOptions, HttpBody, HttpHead, HttpRequest, Limits, NetworkQueue,
+};
 
 /// The requests started in `queue`.
 fn started(queue: &NetworkQueue) -> Vec<(u32, &HttpRequest)> {
@@ -1083,6 +1085,38 @@ fn byte_streams_read_views_as_the_engine_has_them() {
         "#,
     );
     assert_eq!(out, r#"["TypeError","1,2"]"#);
+}
+
+/// A body read whole is held to the VM's heap limit while it gathers in
+/// Rust memory: a stream may give the same small chunk without end.
+#[test]
+fn reading_a_whole_body_stops_at_the_heap_limit() {
+    let host = Host::with_options(HostOptions {
+        limits: Limits {
+            memory_bytes: 16 << 20,
+            ..Limits::default()
+        },
+        ..HostOptions::default()
+    })
+    .unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const chunk = new Uint8Array(1 << 20);
+        let pulled = 0, cancelled = null;
+        const body = new ReadableStream({
+            pull(c) { if (++pulled > 40) c.close(); else c.enqueue(chunk); },
+            cancel(e) { cancelled = e.name; },
+        });
+        const log = [];
+        try { await new Response(body).arrayBuffer(); log.push("read"); } catch (e) { log.push(e.name); }
+        log.push(pulled < 40, cancelled);
+        const small = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(3)); c.close(); } });
+        log.push((await new Response(small).bytes()).length);
+        return log;
+        "#,
+    );
+    assert_eq!(out, r#"["RangeError",true,"RangeError",3]"#);
 }
 
 #[test]

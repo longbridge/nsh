@@ -3373,6 +3373,7 @@ pub(crate) fn read_all_bytes(cx: Ctx, s: Raw) -> R<V> {
 
 fn read_all_step(cx: Ctx, reader: &V, close: &V, reject: &V, state: &Rc<ReadAll>) -> R<()> {
     let acc = state.clone();
+    let limit = crate::standard::bounds::ceiling(cx);
     let chunk = js::closure(
         cx,
         vec![reader.clone_ref(), close.clone_ref(), reject.clone_ref()],
@@ -3395,7 +3396,29 @@ fn read_all_step(cx: Ctx, reader: &V, close: &V, reject: &V, state: &Rc<ReadAll>
                 let _ = cancel_stream(cx, s.raw(), e.raw());
                 return js::call(cx, reject.raw(), js::UNDEFINED, &[e.raw()]);
             };
-            acc.bytes.borrow_mut().extend_from_slice(bytes);
+            let kept = {
+                let mut all = acc.bytes.borrow_mut();
+                // Outside the JS heap, whose limit it is held to: the bytes
+                // end in one Uint8Array there.
+                let fits = all
+                    .len()
+                    .checked_add(bytes.len())
+                    .is_some_and(|len| len <= limit)
+                    && all.try_reserve(bytes.len()).is_ok();
+                if fits {
+                    all.extend_from_slice(bytes);
+                }
+                fits
+            };
+            if !kept {
+                drop(acc.bytes.take());
+                let _ =
+                    js::range_error(cx, &format!("the body is over the VM's {limit}-byte limit"));
+                let e = js::take_exception(cx);
+                let s = common(cx, reader.raw())?.stream.clone_ref();
+                let _ = cancel_stream(cx, s.raw(), e.raw());
+                return js::call(cx, reject.raw(), js::UNDEFINED, &[e.raw()]);
+            }
             if acc.reading.get() {
                 acc.read_again.set(true);
             } else if read_all_step(cx, reader, close, reject, &acc).is_err() {
