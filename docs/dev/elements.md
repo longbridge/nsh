@@ -512,7 +512,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   stack's swipe back inside a drawer does. iOS: a `PanGate` recognizer on the view (`touch.rs`); the pans of the scroll views around
   it must wait for it to fail (`shouldBeRequiredToFailByGestureRecognizer:`), so a vertical drag scrolls once it passes
   `failOffsetY` and a horizontal one never scrolls. The scroll views inside it that cannot scroll along its one axis
-  (`PanActivation::axis`; content and `alwaysBounce…`) wait too: UIScrollView's pan begins after its slop along the
+  (`PanActivation::axis`; content and `alwaysBounce…`, except non-edge horizontal `PanGate`/`ActivatedPan` pans,
+  which ignore `alwaysBounceHorizontal` and hold back inner scroll views that are disabled, do not overflow, or
+  are at an edge in an accepted direction—yielding early past `PanActivation::MIN_DISTANCE` or at activation when
+  the drag moves toward remaining scroll room, and failing at touchdown on a text `SelectionHandle`) wait too: UIScrollView's pan begins after its slop along the
   finger's path, so it would take a 1.5:1 diagonal before the gate saw 10 points sideways. Android: the root's
   `TouchTracker` decides on each move before the views below see it and, on activation, blocks the `ScrollBox`es
   around (`gateBlocked`) and disallows their
