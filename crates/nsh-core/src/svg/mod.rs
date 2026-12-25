@@ -593,6 +593,8 @@ fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
         once: 0,
         visiting: Vec::new(),
         cut: usize::MAX,
+        partial: HashMap::new(),
+        partial_ids: Vec::new(),
     };
     if has_context {
         scan.context_paint = scan.costliest_paint()?;
@@ -865,6 +867,18 @@ struct TextScan<'a, 'input> {
     visiting: Vec<&'a str>,
     /// The outermost of them that was referred to again and left out there.
     cut: usize,
+    /// What was found without what is being walked, with the `cut` it had.
+    partial: HashMap<PartialKey<'a>, (Expansion, usize)>,
+    partial_ids: Vec<PartialKey<'a>>,
+}
+
+/// A resource, or an element referred to: by its last definition, in text.
+type PartialKey<'a> = (&'a str, Option<(bool, bool)>);
+
+/// What was known around a reference when its walk began.
+struct Outer {
+    cut: usize,
+    partial: usize,
 }
 
 impl<'a, 'input> TextScan<'a, 'input> {
@@ -876,19 +890,39 @@ impl<'a, 'input> TextScan<'a, 'input> {
         at.is_some()
     }
 
-    fn enter(&mut self, id: &'a str) -> usize {
+    fn enter(&mut self, id: &'a str) -> Outer {
         self.visiting.push(id);
-        std::mem::replace(&mut self.cut, usize::MAX)
+        Outer {
+            cut: std::mem::replace(&mut self.cut, usize::MAX),
+            partial: self.partial_ids.len(),
+        }
     }
 
     /// Ends the walk of the last `enter`, which gave `outer`. False when it
-    /// left out something being walked around it, so that what it found holds
-    /// only here: from elsewhere, usvg may ignore another reference.
-    fn leave(&mut self, outer: usize) -> bool {
+    /// left out something being walked around it, so that `found` holds only
+    /// while that is: from elsewhere, usvg may ignore another reference. It is
+    /// kept as `key` until the walk around it ends.
+    fn leave(&mut self, outer: Outer, key: PartialKey<'a>, found: Expansion) -> bool {
         self.visiting.pop();
+        for key in self.partial_ids.drain(outer.partial..) {
+            self.partial.remove(&key);
+        }
         let whole = self.cut >= self.visiting.len();
-        self.cut = if whole { outer } else { outer.min(self.cut) };
+        if whole {
+            self.cut = outer.cut;
+        } else {
+            self.partial.insert(key, (found, self.cut));
+            self.partial_ids.push(key);
+            self.cut = outer.cut.min(self.cut);
+        }
         whole
+    }
+
+    /// What `leave` kept for `key`.
+    fn partial(&mut self, key: PartialKey<'a>) -> Option<Expansion> {
+        let &(found, cut) = self.partial.get(&key)?;
+        self.cut = self.cut.min(cut);
+        Some(found)
     }
 
     fn expand_ref(
@@ -920,10 +954,14 @@ impl<'a, 'input> TextScan<'a, 'input> {
         let Some(target) = target else {
             return Ok(Expansion::default());
         };
+        let key = (id, Some((last, in_text)));
+        if let Some(expansion) = self.partial(key) {
+            return Ok(expansion);
+        }
         let outer = self.enter(id);
         let mut expansion = Expansion::default();
         self.expand(target, in_text, true, depth, &mut expansion)?;
-        if !self.leave(outer) {
+        if !self.leave(outer, key, expansion) {
             return Ok(expansion);
         }
         if last {
@@ -1609,6 +1647,9 @@ impl<'a, 'input> TextScan<'a, 'input> {
         if self.is_cycle(id) {
             return Ok(Expansion::default());
         }
+        if let Some(body) = self.partial((id, None)) {
+            return Ok(body);
+        }
         self.visits = self.visits.saturating_add(1);
         if depth > MAX_DEPTH || self.visits > layers::MAX_VISITS {
             return Err(Error::TooManyNodes);
@@ -1634,7 +1675,7 @@ impl<'a, 'input> TextScan<'a, 'input> {
             let nodes = resource.node.descendants().count() as u64;
             body.add(Expansion::cost(nodes.saturating_mul(nodes) / 4))?;
         }
-        if self.leave(outer) {
+        if self.leave(outer, (id, None), body) {
             self.resource_memo.insert(id, body);
         }
         Ok(body)
