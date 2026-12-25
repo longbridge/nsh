@@ -329,7 +329,7 @@ The whole text is parsed, as before, when a later line can change any block or t
 | A link or footnote definition is in the text (references before it resolve, footnotes are numbered by first reference) | The text is replaced (a definition in the block still being written may yet stop being one: then the boundary moves again). Meanwhile a change of it, more text at its end included, is read around the change (`Edit`, below) |
 | Plugins that turn a construct on or off (`configure`), a declared `:::` container, `options.mdx` | They are gone |
 | Front matter is open (`---` first with `options.frontmatter`, its closing line not arrived) | It closes: nothing is kept before |
-| The repair holds back a line at the start of the tail (it then repairs the block before the boundary) | That update only |
+| The repair holds back a line at the start of the tail (nothing of the tail is left to read) | That update only |
 | The text does not start with the last one (replaced, edited, shorter), or `options` / `extensions` changed | That update: reading starts over from it |
 
 Plugins read a text as one parse shows it to them: `ParseContext::source` is the whole text and positions are in

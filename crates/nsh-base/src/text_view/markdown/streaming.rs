@@ -25,10 +25,10 @@ pub(crate) fn repair_streaming(source: &str) -> Cow<'_, str> {
 /// line after a blank line outside its fenced blocks (an offset a scan of
 /// the source gave `blank`): the scan of the whole source is in the same
 /// state there as at the start of a text, so the repair of the whole is
-/// the text before `tail` as written, then this. `None` when it is not: a
-/// line held back at the start of `tail` leaves the repair to the block
-/// before it. `blank` gets where each line after a blank line of `tail`
-/// outside its fenced blocks starts.
+/// the text before `tail` as written, then this. `None` when a line held
+/// back leaves nothing of `tail` but blank lines: the whole source is then
+/// read, the text before `tail` as written there too. `blank` gets where
+/// each line after a blank line of `tail` outside its fenced blocks starts.
 pub(super) fn repair_tail<'s>(tail: &'s str, blank: &mut dyn FnMut(usize)) -> Option<Cow<'s, str>> {
     repair(tail, true, blank)
 }
@@ -39,8 +39,8 @@ pub(super) fn blank_lines(source: &str, blank: &mut dyn FnMut(usize)) {
     last_block(source, blank);
 }
 
-/// `source` repaired; with `tail`, `None` when the repair would reach the
-/// text before `source` ([`repair_tail`]).
+/// `source` repaired; with `tail`, `None` when a held line leaves nothing
+/// of it but blank lines ([`repair_tail`]).
 fn repair<'s>(source: &'s str, tail: bool, blank: &mut dyn FnMut(usize)) -> Option<Cow<'s, str>> {
     let tail_start = match last_block(source, blank) {
         Last::Block(start) => start,
