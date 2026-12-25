@@ -12,6 +12,10 @@ mod css;
 #[allow(dead_code, reason = "the wasm-only layout uses the rest")]
 mod hit;
 
+#[path = "../../src/text/joining.rs"]
+#[allow(dead_code)]
+mod joining;
+
 #[path = "../../src/text/wrap.rs"]
 #[allow(dead_code)]
 mod wrap;
@@ -103,6 +107,7 @@ mod gpu {
 
 mod animated;
 mod bridge_handles;
+mod cursive;
 mod events;
 mod fonts;
 mod gated_sets;

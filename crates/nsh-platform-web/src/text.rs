@@ -14,6 +14,7 @@
 //! the runs and caret offsets stay in logical order.
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
     ops::Range,
     rc::Rc,
@@ -26,10 +27,15 @@ use nsh_core::{
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-pub(crate) use self::css::{css_font, font_variant_numeric};
+#[cfg(test)]
+pub(crate) use self::joining::joining_type;
 use self::{
     css::{FontSettings, figure_width, measured_by_char},
     hit::Stop,
+};
+pub(crate) use self::{
+    css::{css_font, font_variant_numeric},
+    joining::{JOIN_END, JOIN_START, JoiningType},
 };
 use crate::ffi;
 
@@ -37,6 +43,7 @@ mod bidi;
 mod css;
 pub(crate) use css::family_list;
 mod hit;
+mod joining;
 mod wrap;
 
 /// The placeholder character of an inline attachment.
@@ -95,6 +102,34 @@ fn style_key(run: &RunStyle) -> StyleKey {
         run.numeric.clone(),
         FontSettings::of(&run.style),
     )
+}
+
+/// `text` wrapped with synthetic U+200D at the edges indicated by `join`
+/// (`JOIN_START | JOIN_END`), borrowing `text` without allocating when `join == 0`.
+#[inline]
+fn shaped_cow(text: &str, join: u8) -> Cow<'_, str> {
+    match join & (JOIN_START | JOIN_END) {
+        0 => Cow::Borrowed(text),
+        JOIN_START => {
+            let mut s = String::with_capacity(text.len() + '\u{200d}'.len_utf8());
+            s.push('\u{200d}');
+            s.push_str(text);
+            Cow::Owned(s)
+        }
+        JOIN_END => {
+            let mut s = String::with_capacity(text.len() + '\u{200d}'.len_utf8());
+            s.push_str(text);
+            s.push('\u{200d}');
+            Cow::Owned(s)
+        }
+        _ => {
+            let mut s = String::with_capacity(text.len() + 2 * '\u{200d}'.len_utf8());
+            s.push('\u{200d}');
+            s.push_str(text);
+            s.push('\u{200d}');
+            Cow::Owned(s)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -185,12 +220,13 @@ impl WebTextEngine {
         w
     }
 
-    fn run_width(&self, run: &RunStyle, text: &str) -> f32 {
+    fn run_width(&self, run: &RunStyle, text: &str, join: u8) -> f32 {
+        let shaped = shaped_cow(text, join);
         let advance = self.width(
             &run.font,
             run.numeric.as_ref(),
             FontSettings::of(&run.style),
-            text,
+            &shaped,
         );
         with_letter_spacing(run, text, advance)
     }
@@ -253,16 +289,17 @@ impl WebTextEngine {
                     }
                 });
                 let style_map = cached_maps[canon_i];
-                let text: &str = &atom.text;
-                let is_figure = run.style.font_feature_settings == Default::default()
-                    && text.chars().nth(1).is_some()
-                    && measured_by_char(text);
+                let clean: &str = &atom.text;
+                let is_figure = atom.join == 0
+                    && run.style.font_feature_settings == Default::default()
+                    && clean.chars().nth(1).is_some()
+                    && measured_by_char(clean);
                 if is_figure {
                     let mut all_cached = true;
                     let mut prev_start: Option<usize> = None;
-                    for (i, c) in text.char_indices() {
+                    for (i, c) in clean.char_indices() {
                         let end = i + c.len_utf8();
-                        let ch = &text[i..end];
+                        let ch = &clean[i..end];
                         if style_map.and_then(|m| m.get(ch)).is_none() {
                             all_cached = false;
                             let owned: Box<str> = Box::from(ch);
@@ -271,7 +308,7 @@ impl WebTextEngine {
                             }
                         }
                         if let Some(start) = prev_start {
-                            let pair = &text[start..end];
+                            let pair = &clean[start..end];
                             if style_map.and_then(|m| m.get(pair)).is_none() {
                                 all_cached = false;
                                 let owned: Box<str> = Box::from(pair);
@@ -284,19 +321,22 @@ impl WebTextEngine {
                     }
                     if all_cached {
                         let map = style_map.expect("all figure parts cached");
-                        let advance = figure_width(text, |part| map[part]);
-                        atom.width = with_letter_spacing(run, text, advance);
+                        let advance = figure_width(clean, |part| map[part]);
+                        atom.width = with_letter_spacing(run, clean, advance);
                     } else {
                         unresolved.push(idx);
                     }
-                } else if let Some(&advance) = style_map.and_then(|m| m.get(text)) {
-                    atom.width = with_letter_spacing(run, text, advance);
                 } else {
-                    let owned: Box<str> = Box::from(text);
-                    if pending_seen.insert((canon_i, owned.clone())) {
-                        pending.push((canon_i, owned));
+                    let shaped = shaped_cow(clean, atom.join);
+                    if let Some(&advance) = style_map.and_then(|m| m.get(shaped.as_ref())) {
+                        atom.width = with_letter_spacing(run, clean, advance);
+                    } else {
+                        let owned: Box<str> = shaped.into_owned().into_boxed_str();
+                        if pending_seen.insert((canon_i, owned.clone())) {
+                            pending.push((canon_i, owned));
+                        }
+                        unresolved.push(idx);
                     }
-                    unresolved.push(idx);
                 }
             };
 
@@ -376,16 +416,18 @@ impl WebTextEngine {
             let run = &styles[style_i];
             let canon_i = style_to_canon[style_i].expect("unresolved atom visited");
             let map = &cache.by_style[&unique_keys[canon_i]];
-            let text: &str = &atom.text;
-            let advance = if run.style.font_feature_settings == Default::default()
-                && text.chars().nth(1).is_some()
-                && measured_by_char(text)
+            let clean: &str = &atom.text;
+            let advance = if atom.join == 0
+                && run.style.font_feature_settings == Default::default()
+                && clean.chars().nth(1).is_some()
+                && measured_by_char(clean)
             {
-                figure_width(text, |part| map[part])
+                figure_width(clean, |part| map[part])
             } else {
-                map[text]
+                let shaped = shaped_cow(clean, atom.join);
+                map[shaped.as_ref()]
             };
-            atom.width = with_letter_spacing(run, text, advance);
+            atom.width = with_letter_spacing(run, clean, advance);
         }
     }
 
@@ -439,8 +481,12 @@ impl WebTextEngine {
                         continue;
                     };
                     // Measured in the whole drawn run: an ellipsis or a
-                    // neighbouring piece can change bidi ordering.
-                    let base = u32::try_from(before.encode_utf16().count()).unwrap_or(0);
+                    // neighbouring piece can change bidi ordering, and edge
+                    // joiners shape cursive glyphs at style boundaries.
+                    debug_assert!(!drawn.ellipsis || drawn.join & JOIN_END == 0);
+                    let lead = u32::from(drawn.join & JOIN_START != 0);
+                    let base = lead
+                        .saturating_add(u32::try_from(before.encode_utf16().count()).unwrap_or(0));
                     let mut ranges = Vec::new();
                     let (mut byte, mut unit) = (0, base);
                     while byte < text.len() {
@@ -455,6 +501,7 @@ impl WebTextEngine {
                         unit = end;
                         byte = next;
                     }
+                    let shaped = shaped_cow(&drawn.text, drawn.join);
                     let mut boxes = vec![[0.0; 2]; ranges.len()];
                     ffi::text_cluster_boxes(
                         &run.font,
@@ -463,7 +510,7 @@ impl WebTextEngine {
                             &FontSettings::of(&run.style).css(),
                         ),
                         (run.style.letter_spacing.0, drawn.word_spacing),
-                        &drawn.text,
+                        &shaped,
                         drawn.rtl,
                         &ranges,
                         &mut boxes,
@@ -551,6 +598,8 @@ struct Atom {
     end: u32,
     /// A character of a word wider than a line ([`wrap::Item::in_wide_word`]).
     in_wide_word: bool,
+    /// Synthetic U+200D needed at this piece's edges (`JOIN_START | JOIN_END`).
+    join: u8,
 }
 
 /// What [`WebTextEngine::prepare`] makes.
@@ -605,6 +654,9 @@ pub(crate) struct Run {
     /// What each of its spaces is wider by on a justified line (CSS
     /// `word-spacing`), 0 where it holds none or its line is not spread.
     pub(crate) word_spacing: f32,
+    /// Synthetic U+200D at run edges (`JOIN_START | JOIN_END`) where a style
+    /// boundary splits two cursive characters that join across it.
+    pub(crate) join: u8,
 }
 
 /// A box of a span background, behind the runs.
@@ -906,6 +958,8 @@ struct Part {
     /// The `…` of a truncated last line, which is drawn but belongs to no
     /// offset.
     ellipsis: bool,
+    /// Synthetic U+200D at this piece's edges (`JOIN_START | JOIN_END`).
+    join: u8,
 }
 
 impl Part {
@@ -929,6 +983,7 @@ impl From<&Atom> for Part {
             start: atom.start,
             attachment: None,
             ellipsis: false,
+            join: atom.join,
         }
     }
 }
@@ -1127,6 +1182,21 @@ impl WebTextEngine {
                     AtomKind::Attachment(w, ..) => (w, Rc::clone(&empty)),
                     AtomKind::Newline => (0.0, Rc::clone(&empty)),
                 };
+                let join = if kind == AtomKind::Text {
+                    let start_bit = if joining::joins_across(units, start as usize) {
+                        JOIN_START
+                    } else {
+                        0
+                    };
+                    let end_bit = if joining::joins_across(units, end as usize) {
+                        JOIN_END
+                    } else {
+                        0
+                    };
+                    start_bit | end_bit
+                } else {
+                    0
+                };
                 atoms.push(Atom {
                     text,
                     style: index,
@@ -1136,6 +1206,7 @@ impl WebTextEngine {
                     start,
                     end,
                     in_wide_word: false,
+                    join,
                 });
             };
             // Walk by extended grapheme clusters (with a byte fast path on
@@ -1174,6 +1245,7 @@ impl WebTextEngine {
                         push(out, &s[pos..next], AtomKind::Text, at, at + len);
                         if glue && let Some(atom) = out.last_mut() {
                             atom.padding_glue = true;
+                            atom.join = 0;
                         }
                         pos = next;
                     } else {
@@ -1268,11 +1340,31 @@ impl WebTextEngine {
         let old_end = old_len - suffix;
         let delta = i64::from(new_len) - i64::from(old_len);
         let moved = |at: u32| (i64::from(at) + delta) as u32;
-        // From the first atom the edit touches (a word typed on grows)
-        // to the first one after the edit and the character before it.
-        let first = atoms.partition_point(|a| a.end < prefix);
-        let from = atoms.get(first).map_or(prefix, |a| a.start.min(prefix));
-        let old_after = atoms.partition_point(|a| a.start <= old_end);
+        // From the first atom the edit touches (a word typed on grows, or
+        // an atom before the edit whose cursive edge join changes across
+        // any intervening transparent marks) to the first one after the
+        // edit and any transparent marks following it.
+        let mut join_prefix = prefix as usize;
+        while let Some((prev, c)) = joining::prev_char(units, join_prefix) {
+            if joining::joining_type(c) != JoiningType::Transparent {
+                break;
+            }
+            join_prefix = prev;
+        }
+        let join_prefix = join_prefix as u32;
+        let mut join_old_end = old_end as usize;
+        while let Some((next, c)) = joining::next_char(&old.units, join_old_end) {
+            if joining::joining_type(c) != JoiningType::Transparent {
+                break;
+            }
+            join_old_end = next;
+        }
+        let join_old_end = join_old_end as u32;
+        let first = atoms.partition_point(|a| a.end < join_prefix);
+        let from = atoms
+            .get(first)
+            .map_or(join_prefix, |a| a.start.min(join_prefix));
+        let old_after = atoms.partition_point(|a| a.start <= join_old_end);
         let old_to = atoms.get(old_after).map_or(old_len, |a| a.start);
         let to = moved(old_to);
         // Spans, styles and attachments the same before `from` and after
@@ -1490,7 +1582,24 @@ impl WebTextEngine {
                 s[..at].trim_end()
             }
         };
-        let fits = |&at: &usize| self.run_width(run, fragment(at)) <= room + 0.01;
+        let fragment_join = |at: usize, frag: &str| -> u8 {
+            if frag.is_empty() {
+                return 0;
+            }
+            if suffix {
+                if frag.len() == s.len() - at {
+                    atom.join & JOIN_END
+                } else {
+                    0
+                }
+            } else {
+                atom.join & JOIN_START
+            }
+        };
+        let fits = |&at: &usize| {
+            let frag = fragment(at);
+            self.run_width(run, frag, fragment_join(at, frag)) <= room + 0.01
+        };
         let &at = if ends.len() > 16 && run.style.letter_spacing.0 >= 0.0 {
             ends[..ends.partition_point(fits)].last()
         } else {
@@ -1500,12 +1609,14 @@ impl WebTextEngine {
         if text.is_empty() {
             return None;
         }
+        let join = fragment_join(at, text);
         let mut part = Part::from(atom);
         if suffix {
             part.start = atom.end - text.encode_utf16().count() as u32;
         }
         part.text = text.into();
-        part.width = self.run_width(run, text);
+        part.join = join;
+        part.width = self.run_width(run, text, join);
         Some(part)
     }
 
@@ -1513,11 +1624,11 @@ impl WebTextEngine {
     /// gives the prefix half the advance and the suffix the room left.
     fn clamped_parts(&self, atoms: &[Atom], p: &Prepared, available: f32) -> Vec<Part> {
         let style = atoms.last().map_or(0, |a| a.style);
-        let ellipsis = self.run_width(&p.styles[style as usize], "…");
+        let ellipsis = self.run_width(&p.styles[style as usize], "…", 0);
         let budget = available - ellipsis;
         let mut pieces = Vec::new();
         let mut used = 0.0;
-        let mut left = 0;
+        let mut left: usize = 0;
         let mut prefix_bytes = 0;
         if p.ellipsize != EllipsizeMode::Head {
             let limit = if p.ellipsize == EllipsizeMode::Middle {
@@ -1543,6 +1654,31 @@ impl WebTextEngine {
             while let Some(space) = pieces.pop_if(|p| p.kind == AtomKind::Space) {
                 used -= space.width;
             }
+            // Nothing follows the prefix before `…`: drop any trailing joiner,
+            // trimming the atom if its unjoined final form grows past `limit`.
+            if let Some(last) = pieces.last_mut()
+                && last.join & JOIN_END != 0
+            {
+                let unjoined = last.join & !JOIN_END;
+                let w = self.run_width(&p.styles[last.style as usize], &last.text, unjoined);
+                if used - last.width + w <= limit + 0.01 {
+                    used = used - last.width + w;
+                    last.join = unjoined;
+                    last.width = w;
+                } else {
+                    let popped = pieces.pop().unwrap();
+                    used -= popped.width;
+                    left = left.saturating_sub(1);
+                    let atom = &atoms[left];
+                    if let Some(part) =
+                        self.fit_edge(atom, &p.styles[atom.style as usize], limit - used, None)
+                    {
+                        used += part.width;
+                        prefix_bytes = part.text.len();
+                        pieces.push(part);
+                    }
+                }
+            }
         }
         pieces.push(Part {
             text: "…".into(),
@@ -1553,9 +1689,11 @@ impl WebTextEngine {
             start: 0,
             attachment: None,
             ellipsis: true,
+            join: 0,
         });
         if p.ellipsize != EllipsizeMode::Tail {
             let first = pieces.len();
+            let mut first_suffix: Option<(usize, usize)> = None;
             for (i, atom) in atoms[left..].iter().enumerate().rev() {
                 // The two cuts can fall inside the same word. Never repeat
                 // its prefix, even when only a hard break forced the clamp.
@@ -1567,15 +1705,42 @@ impl WebTextEngine {
                         budget - used,
                         Some(from),
                     ) {
+                        first_suffix = Some((left + i, from));
                         pieces.push(part);
                     }
                     break;
                 }
                 used += atom.width;
+                first_suffix = Some((left + i, from));
                 pieces.push(Part::from(atom));
             }
             while pieces.pop_if(|p| p.kind == AtomKind::Space).is_some() {}
             pieces[first..].reverse();
+            // Nothing precedes the suffix after `…`: drop any leading joiner.
+            if let Some(head) = pieces.get_mut(first)
+                && head.join & JOIN_START != 0
+            {
+                let unjoined = head.join & !JOIN_START;
+                let w = self.run_width(&p.styles[head.style as usize], &head.text, unjoined);
+                if used - head.width + w <= budget + 0.01 {
+                    head.join = unjoined;
+                    head.width = w;
+                } else {
+                    let removed = pieces.remove(first);
+                    let remaining = budget - (used - removed.width);
+                    if let Some((atom_idx, from)) = first_suffix {
+                        let atom = &atoms[atom_idx];
+                        if let Some(part) = self.fit_edge(
+                            atom,
+                            &p.styles[atom.style as usize],
+                            remaining,
+                            Some(from),
+                        ) {
+                            pieces.insert(first, part);
+                        }
+                    }
+                }
+            }
         }
         pieces
     }
@@ -1606,6 +1771,11 @@ impl WebTextEngine {
                             break;
                         };
                         let len = u32::try_from(cluster.encode_utf16().count()).unwrap_or(0);
+                        let join = if atom.padding_glue {
+                            0
+                        } else {
+                            joining::slice_join(&atom.text, atom.join, from..to)
+                        };
                         split_indices.push(atoms.len());
                         atoms.push(Atom {
                             width: 0.0,
@@ -1616,6 +1786,7 @@ impl WebTextEngine {
                             start: at,
                             end: at + len,
                             in_wide_word: true,
+                            join,
                         });
                         at += len;
                         from = to;
@@ -1890,7 +2061,7 @@ impl TextEngine for WebTextEngine {
                     .checked_sub(1)
                     .and_then(|i| atoms.get(i))
                     .map_or(0, |a| a.style);
-                let ellipsis = self.run_width(&prepared.styles[style as usize], "…");
+                let ellipsis = self.run_width(&prepared.styles[style as usize], "…", 0);
                 width = width.max(last.width + last.indent + ellipsis);
             }
         }
@@ -1985,6 +2156,25 @@ impl TextEngine for WebTextEngine {
             } else {
                 shown.iter().map(Part::from).collect()
             };
+            // A soft wrap across a split wide word (or a clipped line cut)
+            // breaks the cursive connection across the line boundary.
+            if let Some(first) = pieces.first_mut()
+                && first.join & JOIN_START != 0
+            {
+                first.join &= !JOIN_START;
+                first.width =
+                    self.run_width(&styles[first.style as usize], &first.text, first.join);
+            }
+            if let Some(last_piece) = pieces.last_mut()
+                && last_piece.join & JOIN_END != 0
+            {
+                last_piece.join &= !JOIN_END;
+                last_piece.width = self.run_width(
+                    &styles[last_piece.style as usize],
+                    &last_piece.text,
+                    last_piece.join,
+                );
+            }
             // A cut can skip attachments before a retained suffix. Match
             // their original slots rather than renumbering visible ones.
             for part in &mut pieces {
@@ -2018,12 +2208,17 @@ impl TextEngine for WebTextEngine {
                 } else {
                     Rc::from(&source.text[slice.bytes.clone()])
                 };
+                let join = if attachment {
+                    0
+                } else {
+                    joining::slice_join(&source.text, source.join, slice.bytes.clone())
+                };
                 let width = if attachment
                     || (slice.bytes.start == 0 && slice.bytes.end == source.text.len())
                 {
                     source.width
                 } else {
-                    self.run_width(&styles[source.style as usize], &text)
+                    self.run_width(&styles[source.style as usize], &text, join)
                 };
                 let start =
                     source.start + source.text[..slice.bytes.start].encode_utf16().count() as u32;
@@ -2037,6 +2232,7 @@ impl TextEngine for WebTextEngine {
                         start,
                         attachment: source.attachment,
                         ellipsis: source.ellipsis,
+                        join,
                     },
                     x: 0.0,
                     level: slice.level,
@@ -2158,6 +2354,8 @@ impl TextEngine for WebTextEngine {
                         r.text.push_str(text);
                         r.ellipsis |= ellipsis;
                         r.word_spacing = r.word_spacing.max(word_spacing);
+                        r.join =
+                            (r.join & JOIN_START) | if ellipsis { 0 } else { part.join & JOIN_END };
                         (index.saturating_sub(1), byte)
                     }
                     _ => {
@@ -2175,6 +2373,7 @@ impl TextEngine for WebTextEngine {
                             ellipsis,
                             after: String::new(),
                             word_spacing,
+                            join: if ellipsis { 0 } else { part.join },
                         });
                         (index, 0)
                     }

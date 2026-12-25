@@ -1680,31 +1680,34 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     out.s.push(']');
                 }
+                let spread = run.word_spacing > 0.0;
+                let joined = run.join != 0;
                 if !run.after.is_empty() {
                     out.s.push(',');
                     push_str(&mut out.s, &run.after);
-                } else if run.line_height.is_some() {
+                } else if run.line_height.is_some() || run.rtl || spread || joined {
                     out.s.push_str(",null");
                 }
                 // Its line's height, when not its own.
                 if let Some(height) = run.line_height {
                     let _ = write!(out.s, ",{height}");
+                } else if run.rtl || spread || joined {
+                    out.s.push_str(",null");
                 }
                 // An odd resolved level shapes the whole run right to left,
                 // including strong LTR characters under an override.
-                let spread = run.word_spacing > 0.0;
-                if run.rtl || spread {
-                    if run.after.is_empty() && run.line_height.is_none() {
-                        out.s.push_str(",null");
-                    }
-                    if run.line_height.is_none() {
-                        out.s.push_str(",null");
-                    }
+                if run.rtl || spread || joined {
                     let _ = write!(out.s, ",{}", run.rtl);
                 }
                 // What a justified line adds to each of its spaces.
                 if spread {
                     let _ = write!(out.s, ",{}", run.word_spacing);
+                } else if joined {
+                    out.s.push_str(",null");
+                }
+                // Synthetic U+200D at run edges that join cursively across styles.
+                if joined {
+                    let _ = write!(out.s, ",{}", run.join);
                 }
                 out.s.push(']');
             }
