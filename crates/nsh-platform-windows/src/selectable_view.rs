@@ -1068,13 +1068,15 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     if !crate::navigation::in_input_scope(surface, &area) {
         return false;
     }
-    let ctrl = event.modifiers.ctrl && !event.modifiers.alt;
+    let m = event.modifiers;
+    let ctrl = m.ctrl && !m.alt && !m.shift && !m.meta;
+    let plain = !m.ctrl && !m.alt && !m.shift && !m.meta;
     match event.vk {
         VK_C | VK_INSERT if ctrl && !empty => {
             copy(key, Some(&area));
         }
         VK_A if ctrl => select_all(key, &area),
-        VK_ESCAPE if !empty => {
+        VK_ESCAPE if plain && !empty => {
             if let Some(mut current) = take(key, Some(&area)) {
                 if current.model.clear() {
                     current.unhighlight();
@@ -1287,10 +1289,51 @@ mod tests {
                 assert!(CURRENT.with_borrow(|c| c.is_none()));
             }
 
-            // 5. In window 7, Escape clears and Ctrl+A selects all.
+            // 5. In window 7, modified shortcuts pass through while plain Escape and Ctrl+A work.
             select_all(surface.key(), &area);
             {
                 let _win7 = crate::app_window::enter(surface, 7);
+                let with_mods =
+                    |vk: u16, modifiers: crate::input::Modifiers| crate::input::KeyEvent {
+                        vk,
+                        down: true,
+                        repeat: false,
+                        modifiers,
+                        scan: 0,
+                        extended: false,
+                        sys: false,
+                        translated: false,
+                        time: None,
+                    };
+                let ctrl_shift = crate::input::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                };
+                let ctrl_alt = crate::input::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..Default::default()
+                };
+                let ctrl_meta = crate::input::Modifiers {
+                    ctrl: true,
+                    meta: true,
+                    ..Default::default()
+                };
+                let shift_only = crate::input::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                };
+                assert!(!key(surface, &with_mods(0x41, ctrl_shift))); // Ctrl+Shift+A
+                assert!(!key(surface, &with_mods(0x43, ctrl_shift))); // Ctrl+Shift+C
+                assert!(!key(surface, &with_mods(0x2D, ctrl_shift))); // Ctrl+Shift+Insert
+                assert!(!key(surface, &with_mods(0x41, ctrl_meta))); // Ctrl+Win+A
+                assert!(!key(surface, &with_mods(0x43, ctrl_meta))); // Ctrl+Win+C
+                assert!(!key(surface, &with_mods(0x43, ctrl_alt))); // Ctrl+Alt+C
+                assert!(!key(surface, &with_mods(0x1B, shift_only))); // Shift+Escape
+                assert!(!key(surface, &key_down(0x1B, true))); // Ctrl+Escape
+                assert_eq!(range(), Some((0, full_len)));
+
                 assert!(key(surface, &key_down(0x1B, false)));
                 assert_eq!(range(), None);
                 assert!(key(surface, &key_down(0x41, true)));
