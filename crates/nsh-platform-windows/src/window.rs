@@ -3704,8 +3704,9 @@ pub(crate) fn set_cursor(hwnd: HWND, cursor: crate::input::Cursor) {
             return;
         }
         Cursor::Native(handle) => {
-            // SAFETY: a cursor handle WebView2 gave (system cursors and its
-            // own stay valid while it shows them).
+            // SAFETY: a cursor handle WebView2 or a native component gave;
+            // both keep it alive while they return it, and `SetCursor` only
+            // fails on one that is gone.
             unsafe { SetCursor(Some(HCURSOR(handle as *mut _))) };
             return;
         }

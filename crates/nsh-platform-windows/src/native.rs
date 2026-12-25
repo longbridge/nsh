@@ -106,7 +106,7 @@ use windows::{
             Input::KeyboardAndMouse::{GetFocus, SetFocus},
             WindowsAndMessaging::{
                 CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
-                GWL_STYLE, GetWindowLongPtrW, HWND_TOP, IsChild, SW_HIDE, SWP_NOACTIVATE,
+                GWL_STYLE, GetWindowLongPtrW, HCURSOR, HWND_TOP, IsChild, SW_HIDE, SWP_NOACTIVATE,
                 SWP_NOZORDER, SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos,
                 ShowWindow, WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP,
             },
@@ -308,6 +308,18 @@ pub trait NativeComponent {
     /// The cursor over `(x, y)` where it hits; `None` (or
     /// [`Cursor::Auto`]) for its view's.
     fn cursor(&self, x: f32, y: f32) -> Option<Cursor> {
+        let _ = (x, y);
+        None
+    }
+
+    /// A cursor of its own over `(x, y)` where it hits, instead of
+    /// [`Self::cursor`]'s: a handle it made (`CreateIconIndirect`), for a
+    /// shape the system has none of (the pointer of a remote desktop, a
+    /// brush). The component keeps the handle alive while it returns it and
+    /// destroys it after it returned another one. When it returns another one,
+    /// [`ComponentContext::cursor_changed`] shows it under a resting mouse.
+    /// By default it has none.
+    fn cursor_handle(&self, x: f32, y: f32) -> Option<HCURSOR> {
         let _ = (x, y);
         None
     }
@@ -518,6 +530,19 @@ impl ComponentContext {
         };
         let window = crate::app_window::window_of(&surface, &view);
         crate::keymap::component_key(&surface, window, vk, repeat)
+    }
+
+    /// The cursor the component shows changed
+    /// ([`NativeComponent::cursor_handle`], [`NativeComponent::cursor`]): the
+    /// window shows it when the mouse rests over it, without waiting for it
+    /// to move (from any thread).
+    pub fn cursor_changed(&self) {
+        let key = self.surface;
+        self.ui.invoke(move || {
+            if let Some(surface) = Surface::by_key(key) {
+                crate::window::refresh_cursor(&surface);
+            }
+        });
     }
 
     /// What the component draws changed: its view draws again, only where
@@ -1608,8 +1633,15 @@ impl Hosted for ComponentItem {
     }
 
     fn cursor(&self, x: f32, y: f32) -> Option<crate::input::Cursor> {
-        let cursor = self.with_component(|c| c.cursor(x, y))??;
-        crate::input::css_cursor(cursor)
+        self.with_component(|component| {
+            if let Some(handle) = component
+                .cursor_handle(x, y)
+                .filter(|handle| !handle.is_invalid())
+            {
+                return Some(crate::input::Cursor::Native(handle.0 as isize));
+            }
+            crate::input::css_cursor(component.cursor(x, y)?)
+        })?
     }
 
     fn composed(&self) -> bool {
@@ -2865,6 +2897,27 @@ mod tests {
         middle.kind = K::Down;
         middle.touch = true;
         assert_eq!(Pointer::new(&middle).button, None);
+    }
+
+    #[test]
+    fn components_show_a_cursor_of_their_own() {
+        use crate::input::Cursor as Shown;
+        /// A handle over its left half; nothing or an invalid one elsewhere.
+        struct Brush;
+        impl NativeComponent for Brush {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+            fn cursor(&self, x: f32, _y: f32) -> Option<Cursor> {
+                (x < 80.0).then_some(Cursor::Text)
+            }
+            fn cursor_handle(&self, x: f32, _y: f32) -> Option<HCURSOR> {
+                (x < 50.0).then(|| HCURSOR(if x < 25.0 { 0x51 } else { 0 } as *mut _))
+            }
+        }
+        let it = item(Some(Box::new(Brush)));
+        assert_eq!(it.cursor(10.0, 5.0), Some(Shown::Native(0x51)));
+        assert_eq!(it.cursor(40.0, 5.0), Some(Shown::Text));
+        assert_eq!(it.cursor(60.0, 5.0), Some(Shown::Text));
+        assert_eq!(it.cursor(90.0, 5.0), None);
     }
 
     #[test]
