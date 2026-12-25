@@ -1753,6 +1753,37 @@ impl Surface {
         self.damage.has_pending()
     }
 
+    /// Paints and dispatches messages until `done`, for up to 5 seconds;
+    /// returns whether it came. A frame is put off while the compositor
+    /// still holds the one before it, for some tens of milliseconds, so a
+    /// fixed number of paints in a row may draw nothing.
+    #[cfg(test)]
+    pub(crate) fn paint_until(self: &Rc<Self>, mut done: impl FnMut() -> bool) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            self.paint();
+            let mut msg = MSG::default();
+            // SAFETY: dispatching messages taken from this thread's queue.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if done() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// What changed since the last frame, in the window's DIPs: where the
     /// changed views were painted and where they draw now. `None`: the
     /// whole window (asked for, or a change whose area is not known).
