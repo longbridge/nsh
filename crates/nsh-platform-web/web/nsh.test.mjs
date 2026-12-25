@@ -9207,6 +9207,39 @@ test("mendTextSelection keeps native text anchor, ignores unmoved scrolls, and c
   assert.equal(player.textDrag, null);
 });
 
+test("a click beside a formula in its text's element selects nothing", (t) => {
+  const saved = ["document", "getSelection", "window", "getComputedStyle"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  const view = { children: [], classList: { contains: () => false }, isConnected: true,
+    getBoundingClientRect: () => ({ left: 0, right: 100, top: 0, bottom: 40 }) };
+  const run = { _copyOnly: true, textContent: "", classList: { contains: (c) => c === "nsh-run" } };
+  const formula = { nodeType: 1, children: [run, view], childNodes: [run, view], isConnected: true,
+    querySelector: () => run, contains: (n) => [formula, run, view].includes(n) };
+  view.parentNode = run.parentNode = formula;
+  let set = 0;
+  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} };
+  globalThis.document = { elementFromPoint: () => formula };
+  globalThis.getComputedStyle = () => ({ direction: "ltr" });
+  globalThis.getSelection = () => ({ rangeCount: 1, anchorNode: formula, anchorOffset: 0, focusNode: formula, focusOffset: 0, setBaseAndExtent: () => { set++; } });
+  const { player } = fakePlayer();
+  player.root = formula;
+  player.editable = () => true;
+  player.selectableText = () => formula;
+  player.areaSelectionChanged = () => {};
+  const at = { pointerType: "mouse", button: 0, clientX: 200, clientY: 20, target: formula };
+  player.textDragPointer({ ...at, type: "pointerdown", buttons: 1 });
+  player.mendTextSelection();
+  player.textDragPointer({ ...at, type: "pointerup", buttons: 0 });
+  assert.equal(set, 0);
+  // Dragged over it, the formula is selected.
+  player.textDragPointer({ ...at, type: "pointerdown", buttons: 1 });
+  player.textDragPointer({ ...at, type: "pointermove", buttons: 1, clientX: 20 });
+  assert.equal(set, 1);
+  player.clearTextDrag();
+});
+
 test("a selection's start counts the copy before it, with the break before its text", (t) => {
   const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
   t.after(() => {

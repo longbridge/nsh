@@ -16868,12 +16868,12 @@ class Player {
         const pressed = this.textBlankForEvent(e);
         const anchor = pressed && !e.shiftKey ? textCaretAt(pressed, from[0], from[1]) : null;
         const drag = { from, to: [e.clientX, e.clientY], anchor };
-        // A press beside a text's lines puts the caret there before any move.
-        if (pressed) drag.pressed = pressed;
         const formula = e.shiftKey || anchor ? null
           : this._formulaAt(e.target?.nodeType === 1 ? e.target : document.elementFromPoint(...from), ...from);
         // The browser anchors no selection on a formula: the drag makes it all.
         if (formula) Object.assign(drag, { formula, synthetic: true });
+        // A press beside a text's lines puts the caret there before any move.
+        else if (pressed) drag.pressed = pressed;
         this.startTextDrag(drag);
       }
       return;
@@ -17097,8 +17097,11 @@ class Player {
         }
       }
     }
-    if (!focusCaret && drag.synthetic && drag.lastFocus?.[0]?.isConnected && this.root.contains(drag.lastFocus[0])) {
-      focusCaret = drag.lastFocus;
+    if (!focusCaret && drag.synthetic && drag.lastFocus) {
+      const [node, offset] = drag.lastFocus;
+      if (node.isConnected && this.root.contains(node) && offset <= (node.data ?? node.childNodes).length) {
+        focusCaret = drag.lastFocus;
+      }
     }
     const focus = focusCaret ?? (sel.rangeCount ? [sel.focusNode, sel.focusOffset] : null);
     if (!anchor?.[0] || !focus?.[0]) return false;
