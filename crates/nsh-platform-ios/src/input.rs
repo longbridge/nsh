@@ -2614,7 +2614,12 @@ impl Input {
 
     /// Selects `start..end` of the text.
     pub(crate) fn select(&self, start: u32, end: u32) {
-        set_selection(self.editor_view(), start, end);
+        // A queued replacement can race the start of composition. Moving the
+        // caret would disturb the IME even though insert_text rejects the edit.
+        let view = self.editor_view();
+        if marked_text(view).is_none() {
+            set_selection(view, start, end);
+        }
     }
 
     /// Puts the caret where a tap at `at` (the input's coordinates) would
