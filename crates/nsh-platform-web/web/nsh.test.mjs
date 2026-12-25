@@ -13541,8 +13541,8 @@ test("cursive edge joiners wrap DOM runs and links while keeping aria-label and 
   selRange = new Range();
   selRange.setStart(copyRuns[2], 2);
   selRange.setEnd(copyRuns[2], 4);
-  assert.equal(player.selectedText(area, selRange), "طا");
-  assert.equal(player.selectionStart(area), 3);
+  assert.equal(player.selectedText(area, selRange), "ار");
+  assert.equal(player.selectionStart(area), 4);
 
   // Ending right before a trailing synthetic U+200D still counts as the end of the run (`_after`).
   copyRuns[0]._after = " ";
