@@ -79,6 +79,8 @@ mod text;
 mod text_input;
 mod transition;
 mod tray;
+#[cfg(feature = "tsl")]
+mod ts_lite;
 mod view;
 mod window;
 mod window_close;
@@ -97,6 +99,8 @@ pub use windows;
 pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
+#[cfg(feature = "tsl")]
+pub use crate::ts_lite::ts_lite_app;
 pub use crate::{
     app::{
         AppOptions, AppSource, AppView, debug_output, fatal_error, run_app, set_components,

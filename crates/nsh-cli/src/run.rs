@@ -220,6 +220,87 @@ impl HostWindow<'_> {
     }
 }
 
+/// The VM `nsh run` runs the app on (`--vm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Vm {
+    /// QuickJS: the app's JS bundle, from the dev server.
+    Quickjs,
+    /// ts-lite (an experiment): the app compiled from its TypeScript
+    /// sources in the host, which reads them from disk.
+    Tsl,
+}
+
+/// `nsh run --vm tsl`: the app on ts-lite in the Windows development host
+/// built for it ([`crate::runtime::ts_lite_host`]), given the entry's path.
+/// No dev server: the host compiles the sources it reads at start, logs to
+/// this terminal, and a change needs the app started again.
+pub(crate) fn run_ts_lite(
+    entry: &Path,
+    target: Target,
+    flags: HostFlags,
+    window: HostWindow<'_>,
+) -> anyhow::Result<()> {
+    if target != Target::Windows {
+        bail!("--vm tsl needs --target windows (the only host built with ts-lite yet)");
+    }
+    if crate::rust_app::current().is_some() {
+        bail!("--vm tsl runs apps without crates of their own (\"rust\", \"dependencies\") yet");
+    }
+    if flags.limits.is_some() || flags.sign.is_some() || flags.points_per_cell.is_some() {
+        bail!("--vm tsl takes none of --limits, --sign, --points-per-cell");
+    }
+    if window.headless || window.name.is_some() {
+        bail!("--vm tsl takes neither --headless nor --name");
+    }
+    window.check(target, false)?;
+    let entry = crate::entry::resolve(entry)?;
+    let entry = entry
+        .canonicalize()
+        .with_context(|| format!("{}", entry.display()))?;
+    let host = crate::runtime::ts_lite_host()?;
+    let mut command = Command::new(&host);
+    command.arg("--ts-lite").arg(&entry);
+    if flags.trace {
+        command.arg("--trace");
+    }
+    if flags.fps {
+        command.arg("--fps");
+    }
+    command.args(window.args()).arg("--").args(&flags.app_args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        // Out of the console's Ctrl-C, as `run_local` starts a host: this
+        // command stops it, so a stop is not taken for the host failing.
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+    }
+    // Its log goes to this terminal (no dev server to forward it).
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("launch {}", host.display()))?;
+    #[cfg(windows)]
+    let _job = KillOnClose::assign(&child);
+    let stoppable = ui::Stoppable::new();
+    let result = loop {
+        if let Some(status) = child.try_wait()? {
+            break if status.success() {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("the ts-lite host exited with {status}"))
+            };
+        }
+        if ui::stop_requested() {
+            break Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(stoppable);
+    ui::exit_if_stopped();
+    result
+}
+
 fn validate_listen(listen: crate::dev::Listen, target: Target) -> anyhow::Result<()> {
     if target == Target::Android
         && !matches!(

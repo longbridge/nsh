@@ -724,6 +724,44 @@ pub(crate) fn locate(
     })
 }
 
+/// The Windows development host built with ts-lite in place of QuickJS
+/// (`nsh run --vm tsl`): `NSH_TSL_HOST` when set, else built from this
+/// checkout (`nsh-windows-host --no-default-features --features tsl`, the
+/// CLI's profile) and copied beside the QuickJS one as
+/// `nsh-windows-host-tsl.exe`, which the next build of either replaces.
+/// No distribution ships one yet.
+pub(crate) fn ts_lite_host() -> anyhow::Result<PathBuf> {
+    if let Some(path) = env::var_os("NSH_TSL_HOST") {
+        return Ok(PathBuf::from(path));
+    }
+    let Some(build) = cli_build() else {
+        bail!(
+            "--vm tsl runs a host built from an nsh checkout (or NSH_TSL_HOST): \
+             cargo build -p nsh-windows-host --no-default-features --features tsl"
+        );
+    };
+    let profile = build.bin.file_name().context("cli profile dir")?;
+    let mut args = vec![
+        "build",
+        "-p",
+        "nsh-windows-host",
+        "--no-default-features",
+        "--features",
+        "tsl",
+    ];
+    match profile.to_str() {
+        Some("debug") => {}
+        Some("release") => args.push("--release"),
+        Some(other) => args.extend(["--profile", other]),
+        None => bail!("cli profile dir is not UTF-8"),
+    }
+    cargo(&build.root, &args, "the Windows host with ts-lite")?;
+    let built = build.bin.join("nsh-windows-host.exe");
+    let copy = build.bin.join("nsh-windows-host-tsl.exe");
+    fs::copy(&built, &copy).with_context(|| format!("copy {}", built.display()))?;
+    Ok(copy)
+}
+
 /// A copy of the executable `built` at `copy` that changes only when the
 /// build does. Every `cargo build`, even one with nothing to do, links the
 /// binary into `target/<profile>/` again, and macOS checks an executable whose

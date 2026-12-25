@@ -28,6 +28,11 @@
 //!   answer input as shown ones do, with `--background`'s effects (`nsh test
 //!   --target windows --headless` passes it).
 //!
+//! - `nsh-windows-host --ts-lite <App.tsx>` (built with feature `tsl` and
+//!   without `js`: `nsh run --vm tsl`) compiles the app from its TypeScript
+//!   sources with ts-lite and runs it, `nsh.json` beside the entry giving
+//!   its window, id and capabilities, its assets read where they are.
+//!
 //! Without arguments it connects to the dev server on this machine.
 //!
 //! A library so that an app with Rust components of its own (`nsh.json`
@@ -39,10 +44,17 @@
 pub fn main() -> std::process::ExitCode {
     use std::{env, path::PathBuf};
 
-    use nsh_platform_windows::{AppOptions, AppSource, AssetBase, Bundle, Limits, dev, run_app};
+    use nsh_platform_windows::{AppOptions, AppSource, Limits, run_app};
+    #[cfg(feature = "js")]
+    use nsh_platform_windows::{AssetBase, Bundle, dev};
 
+    #[cfg(feature = "js")]
     dev::init_logging();
-    let mut source = None;
+    #[cfg(not(feature = "js"))]
+    init_logging();
+    let mut source: Option<AppSource> = None;
+    #[cfg(feature = "tsl")]
+    let mut entry: Option<PathBuf> = None;
     let mut name = None;
     // As the release runner runs the app: on its own.
     let mut options = AppOptions {
@@ -53,7 +65,11 @@ pub fn main() -> std::process::ExitCode {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--" => break,
+            #[cfg(feature = "js")]
             "--dev-server" => source = args.next().map(AppSource::DevServer),
+            #[cfg(feature = "tsl")]
+            "--ts-lite" => entry = args.next().map(PathBuf::from),
+            #[cfg(feature = "js")]
             "--bundle" => {
                 let path = PathBuf::from(args.next().unwrap_or_default());
                 // SAFETY: the developer names the file to run on the
@@ -101,12 +117,41 @@ pub fn main() -> std::process::ExitCode {
         }
     }
     let _launch = nsh_engine::dev_launch(args);
+    #[cfg(feature = "tsl")]
+    if let Some(entry) = entry {
+        match nsh_platform_windows::ts_lite_app(&entry, &mut options, name.take()) {
+            Ok(app) => source = Some(app),
+            Err(err) => {
+                log::error!("{err}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    }
+    #[cfg(feature = "js")]
     let source = source.unwrap_or_else(|| {
         use nsh_dev::protocol::{DEFAULT_PORT, WS_PATH};
         AppSource::DevServer(format!("ws://127.0.0.1:{DEFAULT_PORT}{WS_PATH}"))
     });
-    options.title = name.unwrap_or_else(|| "nsh".to_owned());
+    #[cfg(not(feature = "js"))]
+    let Some(source) = source else {
+        log::error!("nothing to run: pass --ts-lite <App.tsx>");
+        return std::process::ExitCode::FAILURE;
+    };
+    if let Some(name) = name {
+        options.title = name;
+    }
     run_app(source, options)
+}
+
+/// A logger printing to stderr (`RUST_LOG`; `console.*` is target
+/// `nsh::console`), without the dev server's forwarding.
+#[cfg(all(windows, not(feature = "js")))]
+fn init_logging() {
+    #[cfg(feature = "tsl")]
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,cranelift_jit=warn,cranelift=warn"),
+    )
+    .init();
 }
 
 /// `1200x800` → `(1200, 800)` (points; both positive).

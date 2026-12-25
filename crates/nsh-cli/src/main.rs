@@ -531,6 +531,12 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         auto_reload: bool,
+        /// The VM the app runs on: `quickjs` (its JS bundle, from the dev
+        /// server) or `tsl` (an experiment: compiled from its TypeScript
+        /// sources by ts-lite, in a host built for it from this checkout;
+        /// `--target windows`, no hot reload, no app crates yet).
+        #[arg(long, value_enum, default_value_t = run::Vm::Quickjs)]
+        vm: run::Vm,
     },
     /// Create a signing key: `<name>.secret` (keep it offline for a root)
     /// and `<name>.pub` (what apps trust, for a root).
@@ -1858,7 +1864,30 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             profile,
             extensions,
             auto_reload,
+            vm,
         } => {
+            if vm == run::Vm::Tsl {
+                return run::run_ts_lite(
+                    &entry,
+                    target,
+                    run::HostFlags {
+                        app_args,
+                        limits,
+                        trace,
+                        fps,
+                        points_per_cell,
+                        sign,
+                    },
+                    run::HostWindow {
+                        name: name.as_deref(),
+                        size: size.as_deref(),
+                        display: display.map(|n| n as usize),
+                        background,
+                        headless,
+                    },
+                )
+                .map(|()| ExitCode::SUCCESS);
+            }
             no_limits_for_rust(&entry, limits)?;
             if target == run::Target::Ios {
                 ios_device::set_signing(sign.clone(), profile);

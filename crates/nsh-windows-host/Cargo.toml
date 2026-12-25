@@ -13,11 +13,39 @@ repository.workspace = true
 workspace = true
 
 
+[features]
+default = ["js"]
+# Apps' JS bundles on QuickJS, from the dev server (`--dev-server`) or a file
+# (`--bundle`).
+js = ["nsh-platform-windows/dev", "nsh-engine/js", "dep:nsh-dev"]
+# Apps compiled from their TypeScript sources by ts-lite (`--ts-lite
+# <App.tsx>`) in place of QuickJS: build with `--no-default-features
+# --features tsl` (`nsh run --vm tsl`). The parts of `nsh/base` are those of
+# `dev`, without the ones only QuickJS has (`zlib`, `crypto`).
+tsl = [
+    "nsh-platform-windows/tsl",
+    "nsh-platform-windows/shader",
+    "nsh-platform-windows/editor",
+    "nsh-platform-windows/rich-editor",
+    "nsh-platform-windows/plot",
+    "nsh-platform-windows/term",
+    "nsh-platform-windows/highlight",
+    "nsh-platform-windows/math",
+    "nsh-platform-windows/emoji-picker",
+    "nsh-platform-windows/svg",
+    "nsh-platform-windows/net",
+    "nsh-platform-windows/webview",
+    "nsh-platform-windows/media",
+    "nsh-platform-windows/webp",
+    "dep:env_logger",
+]
+
 [dependencies]
 log.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 nsh-base.workspace = true
-nsh-platform-windows = { workspace = true, features = ["dev"] }
-nsh-dev.workspace = true
-nsh-engine = { workspace = true, features = ["js"] }
+nsh-platform-windows.workspace = true
+nsh-dev = { workspace = true, optional = true }
+nsh-engine.workspace = true
+env_logger = { workspace = true, optional = true }

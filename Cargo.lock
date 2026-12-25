@@ -4872,6 +4872,7 @@ dependencies = [
 name = "nsh-windows-host"
 version = "0.11.0"
 dependencies = [
+ "env_logger",
  "log",
  "nsh-base",
  "nsh-dev",
