@@ -3693,12 +3693,12 @@ fn ancestors(view: &NshView) -> impl Iterator<Item = NshView> {
 
 // Pointer drags.
 
-/// Stops an active scroll animation, smooth mouse-wheel glide, or coast in
-/// `view` at its current visual offset so a mouse press inside it lands on a
-/// stationary control instead of sliding away before release.
+/// Stops a momentum snap, smooth mouse-wheel glide, or coast in `view` at its
+/// current visual offset so a mouse press inside it lands on a stationary
+/// control without interrupting programmatic or keyboard scroll animations.
 pub(crate) fn stop_for_press(surface: &Rc<Surface>, view: &NshView) {
     let active = match phase(view) {
-        Phase::Animate { end: true, .. } => true,
+        Phase::Animate { momentum: true, .. } => true,
         Phase::Wheel {
             gesture: false,
             glide,
@@ -3716,9 +3716,15 @@ pub(crate) fn stop_for_press(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-/// Whether `view`'s system scroller style is macOS's transient overlay style.
-pub(crate) fn is_overlay_scroller(view: &NshView) -> bool {
-    overlay_scrollers(view)
+/// How a pointer at `(x, y)` hits a scroll view's scrollbar thumb.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ThumbHit {
+    /// Outside the thumb grab region.
+    None,
+    /// On the drawn indicator, or anywhere in a legacy scrollbar's grab band.
+    Drawn,
+    /// Only in the invisible extra slop around a visible overlay thumb.
+    Slop { horizontal: bool, cross_size: f32 },
 }
 
 /// Whether a release of `view` at its offset starts a refresh (pulled far
@@ -3743,35 +3749,36 @@ fn pulled_to_refresh(surface: &Surface, view: &NshView) -> bool {
     refresh
 }
 
-/// Whether a mouse press at `(x, y)` (view coordinates) grabs `view`'s
+/// Whether a mouse press at `(x, y)` (view coordinates) hits `view`'s
 /// indicator: on the desktop it is a scroll bar, faded out or not with
-/// legacy scrollers, only while it shows with overlay ones. When
-/// `over_press` is true, extra invisible slop outside the drawn indicator
-/// yields to the pressable control underneath.
-pub(crate) fn grabs_thumb_for_press(view: &NshView, x: f32, y: f32, over_press: bool) -> bool {
+/// legacy scrollers, only while it shows with overlay ones. Distinguishes
+/// direct hits on the drawn bar from the extra invisible slop halo on
+/// overlay scrollers so callers can yield that halo to compact controls.
+pub(crate) fn thumb_hit(view: &NshView, x: f32, y: f32) -> ThumbHit {
     let state = view.state();
     let Some(s) = &state.scroll else {
-        return false;
+        return ThumbHit::None;
     };
     if !s.indicator || !s.behavior.enabled {
-        return false;
+        return ThumbHit::None;
     }
+    let overlay = overlay_scrollers(view);
     // An overlay scroller that is not showing takes no clicks (AppKit's
     // pass to the content under them): nothing is drawn there, and in a
     // short strip the band covers its controls. Legacy scrollers are always
     // there, and the indicator shows while the pointer is over the view
     // ([`hovered`]).
-    if s.live.alpha <= 0.0 && overlay_scrollers(view) {
-        return false;
+    if s.live.alpha <= 0.0 && overlay {
+        return ThumbHit::None;
     }
     let visible = view.visible_bounds();
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     let Some((right, bottom)) = visible_edges(state.frame.size, visible) else {
-        return false;
+        return ThumbHit::None;
     };
     let (right, bottom) = (right.0, bottom.0);
     let Some((frame, _)) = thumb(s, w, h, visible) else {
-        return false;
+        return ThumbHit::None;
     };
     // The edge the indicator runs along, moved in by its inset.
     let bar = s.behavior.scrollbar_inset.map(|v| v.0.max(0.0));
@@ -3794,12 +3801,24 @@ pub(crate) fn grabs_thumb_for_press(view: &NshView, x: f32, y: f32, over_press: 
             visible.size.width.0,
         )
     };
-    let (band, slop) = if over_press {
-        (INDICATOR_THICK + INDICATOR_EDGE, 0.0)
+    let band = grab_band(size);
+    if !((edge - band..=edge).contains(&across)
+        && (start - THUMB_SLOP..=start + len + THUMB_SLOP).contains(&along))
+    {
+        return ThumbHit::None;
+    }
+    if !overlay {
+        return ThumbHit::Drawn;
+    }
+    let drawn = (INDICATOR_THICK + INDICATOR_EDGE).min(band);
+    if (edge - drawn..=edge).contains(&across) && (start..=start + len).contains(&along) {
+        ThumbHit::Drawn
     } else {
-        (grab_band(size), THUMB_SLOP)
-    };
-    (edge - band..=edge).contains(&across) && (start - slop..=start + len + slop).contains(&along)
+        ThumbHit::Slop {
+            horizontal: s.horizontal,
+            cross_size: size,
+        }
+    }
 }
 
 #[cfg(test)]

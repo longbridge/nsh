@@ -854,15 +854,71 @@ fn set_cursor_at(surface: &Surface, root: &NshView, x: f32, y: f32, always: bool
     }
 }
 
+/// Whether a compact pressable control inside `scroll_view` sits under
+/// `(x, y)` (root coordinates): strictly a descendant of the scroll view
+/// (never an ancestor wrapping it) and narrower than half the scroll view's
+/// cross-axis size, so full-width list rows do not shrink the scrollbar's
+/// grab band while small edge buttons do not lose clicks to invisible slop.
+fn compact_inner_press(
+    surface: &Surface,
+    hit_view: &NshView,
+    inner_views: &[NshView],
+    x: f32,
+    y: f32,
+    horizontal: bool,
+    cross_size: f32,
+) -> bool {
+    let Some(press) = find_press(surface, hit_view, inner_views, x, y) else {
+        return false;
+    };
+    let frame = press.view.state().frame.size;
+    let press_cross = if horizontal {
+        frame.height.0
+    } else {
+        frame.width.0
+    };
+    press_cross * 2.0 < cross_size
+}
+
+/// Whether `scroll_view` (at `idx` in `views`) grabs a pointer at `(x, y)`
+/// as a scrollbar thumb. Checks the thumb band first so ordinary moves and
+/// presses outside a scrollbar never inspect pressable controls.
+fn grabs_thumb_in_chain(
+    surface: &Surface,
+    hit_view: &NshView,
+    views: &[NshView],
+    idx: usize,
+    scroll_view: &NshView,
+    x: f32,
+    y: f32,
+) -> bool {
+    let (lx, ly) = local(surface, scroll_view, x, y);
+    match crate::scroll::thumb_hit(scroll_view, lx, ly) {
+        crate::scroll::ThumbHit::None => false,
+        crate::scroll::ThumbHit::Drawn => true,
+        crate::scroll::ThumbHit::Slop {
+            horizontal,
+            cross_size,
+        } => !compact_inner_press(
+            surface,
+            hit_view,
+            &views[..idx],
+            x,
+            y,
+            horizontal,
+            cross_size,
+        ),
+    }
+}
+
 /// Whether a mouse press at `(x, y)` (root coordinates) on `view` would
 /// grab the thumb of a scroll view around it.
 fn on_thumb(surface: &Surface, view: &NshView, x: f32, y: f32) -> bool {
     let views = chain(view);
-    let over_press = find_press(surface, view, &views, x, y).is_some();
-    views.iter().any(|v| {
-        let (lx, ly) = local(surface, v, x, y);
-        crate::scroll::grabs_thumb_for_press(v, lx, ly, over_press)
-    })
+    views
+        .iter()
+        .enumerate()
+        .any(|(idx, v)| grabs_thumb_in_chain(surface, view, &views, idx, v, x, y))
 }
 
 /// The cursor to set where the app's is `cursor`, after this surface last
@@ -2631,31 +2687,22 @@ fn down(
     input.js_block.set(false);
     let native = hit.native.is_some();
     let views = chain(&hit.view);
-    // Stop smooth wheel glides, scroll animations, or remaining coasting in
-    // ancestor scroll views so the target does not slide away before release.
+    // Stop momentum snaps, smooth wheel glides, or remaining coasting in
+    // ancestor scroll views so the target does not slide away before release
+    // (programmatic and keyboard scroll animations keep running).
     for v in views.iter().filter(|v| v.kind() == ViewKind::Scroll) {
         crate::scroll::stop_for_press(surface, v);
     }
     // The mouse drags an indicator as a scroll bar: its thumb follows the
     // pointer, where a drag on the content moves the content with it.
-    let press_over_thumb = (!native)
-        .then(|| find_press(surface, &hit.view, &views, x, y))
-        .flatten();
     let thumb = (!native)
         .then(|| {
-            views.iter().find(|v| {
-                let (lx, ly) = local(surface, v, x, y);
-                crate::scroll::grabs_thumb_for_press(v, lx, ly, press_over_thumb.is_some())
+            views.iter().enumerate().find_map(|(idx, v)| {
+                grabs_thumb_in_chain(surface, &hit.view, &views, idx, v, x, y).then_some(v)
             })
         })
         .flatten();
     if let Some(view) = thumb {
-        // An overlay scrollbar floats over content transiently while fading;
-        // if the user clicks a control underneath and releases without
-        // dragging, deliver that click instead of swallowing it.
-        let deferred_press = press_over_thumb
-            .filter(|_| crate::scroll::is_overlay_scroller(view))
-            .map(|p| p.clicked(modifiers(flags), clicks as u32));
         let id = input.next_id.get();
         input.next_id.set(id.wrapping_add(1));
         let mut p = Pointer {
@@ -2670,7 +2717,7 @@ fn down(
             target: view.clone(),
             path: Vec::new(),
             reporting: false,
-            press: deferred_press,
+            press: None,
             candidates: Vec::new(),
             gate: None,
             pressed: Vec::new(),
@@ -2723,11 +2770,14 @@ fn down(
     let input_view = native && hit.view.kind() == ViewKind::Input;
     let press = if native && !input_view {
         None
-    } else if input_view {
-        find_press(surface, &hit.view, std::slice::from_ref(&hit.view), x, y)
-            .map(|p| p.clicked(modifiers(flags), clicks as u32))
     } else {
-        press_over_thumb.map(|p| p.clicked(modifiers(flags), clicks as u32))
+        let pressable = if input_view {
+            std::slice::from_ref(&hit.view)
+        } else {
+            &views[..]
+        };
+        find_press(surface, &hit.view, pressable, x, y)
+            .map(|p| p.clicked(modifiers(flags), clicks as u32))
     };
     match &selecting {
         Some(area) if crate::selectable_view::is_area(area) => {
@@ -2869,15 +2919,6 @@ fn motion(surface: &Rc<Surface>, x: f32, y: f32, time: f64) {
             pan_move(surface, &view, tx, ty);
         }
         Mode::Thumb(view, origin) => {
-            if p.press.is_some() {
-                // Keep tiny click jitter from jumping the scroll view or
-                // cancelling a deferred click on a control under an overlay thumb.
-                if distance <= 3.0 {
-                    put(surface, p);
-                    return;
-                }
-                p.press = None;
-            }
             crate::scroll::thumb_move(surface, view, x - origin.0, y - origin.1);
         }
         _ => {}
@@ -3154,15 +3195,6 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
         }
         Mode::Thumb(view, _) => {
             crate::scroll::thumb_end(surface, &view);
-            if !cancelled && let Some(mut press) = p.press.take() {
-                let at = (p.x, p.y);
-                let inside = can_release_press(surface, &press.view)
-                    && released_inside(surface, &press.view, p.x, p.y);
-                if inside {
-                    press_in(surface, &mut press, p.start);
-                    press_out(surface, &mut press, true, at);
-                }
-            }
         }
         Mode::Idle | Mode::Free | Mode::Select(_) => {
             if selected {
@@ -5806,7 +5838,7 @@ mod tests {
         assert_momentum_stop_revisited(&scroll, &offscreen);
     }
 
-    fn press_in_scroll_fixture() -> (Rc<Surface>, NshView, NshView) {
+    fn press_in_scroll_fixture() -> (Rc<Surface>, NshView, NshView, NshView) {
         use nsh_core::{Bounds, EventMask, MountBatch, MountItem, Point, Points, Size, ViewKind};
         use nsh_engine::Environment;
         use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -5814,6 +5846,7 @@ mod tests {
         const SCROLL_ID: u32 = 10;
         const CONTENT_ID: u32 = 15;
         const BUTTON_ID: u32 = 20;
+        const ROW_ID: u32 = 21;
 
         // SAFETY: detached hierarchy with no windows or event monitors, on this thread.
         let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
@@ -5884,6 +5917,23 @@ mod tests {
                     child: BUTTON_ID,
                     before: None,
                 },
+                MountItem::Create {
+                    id: ROW_ID,
+                    kind: ViewKind::View,
+                },
+                MountItem::Frame {
+                    id: ROW_ID,
+                    frame: rect(0.0, 20.0, 300.0, 24.0),
+                },
+                MountItem::Events {
+                    id: ROW_ID,
+                    events: press_events,
+                },
+                MountItem::Insert {
+                    parent: CONTENT_ID,
+                    child: ROW_ID,
+                    before: None,
+                },
             ],
         };
         {
@@ -5894,48 +5944,72 @@ mod tests {
             }
             mounter.end_batch(&surface);
         }
-        let (scroll, button) = {
+        let (scroll, button, row) = {
             let views = surface.mounter.borrow();
             (
                 views.views.get(&SCROLL_ID).cloned().expect("scroll view"),
                 views.views.get(&BUTTON_ID).cloned().expect("button view"),
+                views.views.get(&ROW_ID).cloned().expect("row view"),
             )
         };
-        (surface, scroll, button)
+        (surface, scroll, button, row)
     }
 
     #[test]
-    fn mouse_down_stops_animated_and_wheel_glides_and_keeps_press() {
+    fn mouse_down_stops_momentum_and_wheel_glides_but_keeps_programmatic_scrolls() {
         let _guard = detached_views_lock();
-        let (surface, scroll, button) = press_in_scroll_fixture();
+        let (surface, scroll, button, _) = press_in_scroll_fixture();
 
-        // Programmatic / snap scroll animations must stop in place without
-        // swallowing a desktop click on a control inside the scroll view.
-        for momentum in [false, true] {
-            crate::scroll::test_start_animate(&surface, &scroll, 500.0, 250.0, momentum);
-            down(
-                &surface,
-                275.0,
-                10.0,
-                10.0,
-                1,
-                NSEventModifierFlags::empty(),
+        // A momentum snap after a flick stops in place without swallowing the click.
+        crate::scroll::test_start_animate(&surface, &scroll, 500.0, 250.0, true);
+        down(
+            &surface,
+            275.0,
+            10.0,
+            10.0,
+            1,
+            NSEventModifierFlags::empty(),
+        );
+        assert!(
+            crate::scroll::test_is_idle(&scroll),
+            "momentum snap animation must stop on mouseDown"
+        );
+        {
+            let pointer = surface.input.pointer.borrow();
+            let p = pointer.as_ref().expect("active pointer");
+            assert_eq!(
+                p.press.as_ref().map(|press| press.view.id()),
+                Some(button.id()),
+                "press on button must survive stopping momentum snap"
             );
-            assert!(
-                crate::scroll::test_is_idle(&scroll),
-                "scroll animation (momentum={momentum}) must stop on mouseDown"
-            );
-            {
-                let pointer = surface.input.pointer.borrow();
-                let p = pointer.as_ref().expect("active pointer");
-                assert_eq!(
-                    p.press.as_ref().map(|press| press.view.id()),
-                    Some(button.id()),
-                    "press on button must survive stopping animation (momentum={momentum})"
-                );
-            }
-            up(&surface, 275.0, 10.0, 60.0);
         }
+        up(&surface, 275.0, 10.0, 60.0);
+
+        // A programmatic/keyboard/reveal scroll animation (momentum=false) must
+        // keep running on mouseDown while still delivering the press.
+        crate::scroll::test_start_animate(&surface, &scroll, 500.0, 250.0, false);
+        down(
+            &surface,
+            275.0,
+            10.0,
+            70.0,
+            1,
+            NSEventModifierFlags::empty(),
+        );
+        assert!(
+            !crate::scroll::test_is_idle(&scroll),
+            "programmatic scroll animation must keep running on mouseDown"
+        );
+        {
+            let pointer = surface.input.pointer.borrow();
+            let p = pointer.as_ref().expect("active pointer");
+            assert_eq!(
+                p.press.as_ref().map(|press| press.view.id()),
+                Some(button.id()),
+                "press on button must still register during programmatic scroll"
+            );
+        }
+        up(&surface, 275.0, 10.0, 90.0);
 
         // Smooth mouse-wheel glides must also stop on mouseDown so the button
         // cannot slide out from under the cursor before mouseUp.
@@ -5965,18 +6039,18 @@ mod tests {
     }
 
     #[test]
-    fn scrollbar_slop_margin_yields_to_pressable_control() {
+    fn overlay_scrollbar_slop_yields_only_to_compact_inner_controls() {
         let _guard = detached_views_lock();
 
-        // Test both overlay and legacy scroller styles deterministically.
         for overlay in [true, false] {
-            let (surface, scroll, button) = press_in_scroll_fixture();
+            let (surface, scroll, button, _row) = press_in_scroll_fixture();
             crate::scroll::test_set_indicator_alpha(&scroll, 1.0);
             crate::scroll::test_set_overlay_scroller(Some(overlay));
 
             // x=290, y=10 is 10pt from the 300pt right edge: inside the 12pt
-            // THUMB_GRAB band, but outside the drawn 8pt indicator.
-            // Over a pressable button it must start a button press, not Mode::Thumb.
+            // THUMB_GRAB band, outside the drawn 8pt indicator, over a compact
+            // 40pt button. Overlay scrollers yield the invisible slop to the
+            // button; legacy scrollers keep the full 12pt grab band.
             down(
                 &surface,
                 290.0,
@@ -5988,23 +6062,31 @@ mod tests {
             {
                 let pointer = surface.input.pointer.borrow();
                 let p = pointer.as_ref().expect("active pointer");
-                assert!(
-                    !matches!(p.mode, Mode::Thumb(..)),
-                    "slop margin outside drawn indicator must not steal button click (overlay={overlay})"
-                );
-                assert_eq!(
-                    p.press.as_ref().map(|press| press.view.id()),
-                    Some(button.id())
-                );
+                if overlay {
+                    assert!(
+                        !matches!(p.mode, Mode::Thumb(..)),
+                        "overlay slop outside drawn bar must yield to compact button"
+                    );
+                    assert_eq!(
+                        p.press.as_ref().map(|press| press.view.id()),
+                        Some(button.id())
+                    );
+                } else {
+                    assert!(
+                        matches!(p.mode, Mode::Thumb(..)),
+                        "legacy scrollbar must keep full 12pt grab band"
+                    );
+                    assert!(p.press.is_none());
+                }
             }
             up(&surface, 290.0, 10.0, 40.0);
 
-            // At x=290, y=24 (no pressable control, still alongside the thumb):
-            // the generous 12pt grab band still grabs the scrollbar thumb.
+            // At x=290, y=28 (over the full-width 300pt pressable row):
+            // both overlay and legacy scrollbars keep the full 12pt grab band.
             down(
                 &surface,
                 290.0,
-                24.0,
+                28.0,
                 50.0,
                 1,
                 NSEventModifierFlags::empty(),
@@ -6014,14 +6096,14 @@ mod tests {
                 let p = pointer.as_ref().expect("active pointer");
                 assert!(
                     matches!(p.mode, Mode::Thumb(..)),
-                    "slop margin without a control underneath must still grab thumb (overlay={overlay})"
+                    "full-width row must not shrink scrollbar grab band (overlay={overlay})"
                 );
+                assert!(p.press.is_none());
             }
-            up(&surface, 290.0, 24.0, 80.0);
+            up(&surface, 290.0, 28.0, 80.0);
 
-            // Directly on the drawn 8pt indicator over the button (x=296, y=10):
-            // enters Mode::Thumb; with overlay scrollers, a press keeps a deferred
-            // press until dragged > 3pt.
+            // Directly on the drawn 8pt indicator over the compact button (x=296, y=10):
+            // always grabs the scrollbar immediately with no deferred press.
             down(
                 &surface,
                 296.0,
@@ -6034,31 +6116,12 @@ mod tests {
                 let pointer = surface.input.pointer.borrow();
                 let p = pointer.as_ref().expect("active pointer");
                 assert!(matches!(p.mode, Mode::Thumb(..)));
-                assert_eq!(p.press.is_some(), overlay);
+                assert!(
+                    p.press.is_none(),
+                    "drawn visible scrollbar thumb must take the click without deferred press"
+                );
             }
-            if overlay {
-                // Tiny jitter (<= 3pt) keeps the deferred click intact.
-                motion(&surface, 296.0, 12.0, 110.0);
-                {
-                    let pointer = surface.input.pointer.borrow();
-                    let p = pointer.as_ref().expect("active pointer");
-                    assert!(
-                        p.press.is_some(),
-                        "small click jitter must keep deferred overlay press"
-                    );
-                }
-                // Dragging past 3pt cancels the deferred click and scrolls the thumb.
-                motion(&surface, 296.0, 20.0, 120.0);
-                {
-                    let pointer = surface.input.pointer.borrow();
-                    let p = pointer.as_ref().expect("active pointer");
-                    assert!(
-                        p.press.is_none(),
-                        "dragging the thumb must cancel deferred press"
-                    );
-                }
-            }
-            up(&surface, 296.0, 20.0, 150.0);
+            up(&surface, 296.0, 10.0, 150.0);
         }
         crate::scroll::test_set_overlay_scroller(None);
     }
