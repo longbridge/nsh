@@ -8,7 +8,7 @@
 
 use std::{
     ffi::{CStr, CString, c_int, c_void},
-    ptr,
+    ptr::{self, NonNull},
 };
 
 use rquickjs::qjs;
@@ -882,35 +882,40 @@ pub(crate) fn record(cx: Ctx, obj: Raw) -> R<Vec<(String, V)>> {
 /// The bytes of an ArrayBuffer or a view (borrowed until JS runs).
 ///
 /// # Safety
+/// Where the bytes of an ArrayBuffer or a view are, and how many: never
+/// null, and none for a detached buffer. Valid until JS runs.
+fn raw_bytes(cx: Ctx, v: Raw) -> Option<(NonNull<u8>, usize)> {
+    let whole = |buffer: Raw| {
+        let mut len: qjs::size_t = 0;
+        // SAFETY: reads a live value.
+        let p = unsafe { qjs::JS_GetArrayBuffer(cx, &mut len, buffer) };
+        match NonNull::new(p) {
+            Some(p) => (p, len as usize),
+            None => {
+                let _ = take_exception(cx);
+                (NonNull::dangling(), 0)
+            }
+        }
+    };
+    // SAFETY: an inline check of a live value.
+    if unsafe { qjs::JS_IsArrayBuffer(v) } {
+        return Some(whole(v));
+    }
+    let view = view(cx, v)?;
+    let (p, len) = whole(view.buffer.raw());
+    let end = view.offset.saturating_add(view.length).min(len);
+    let start = view.offset.min(end);
+    // SAFETY: `start` is within the buffer's `len` bytes.
+    Some((unsafe { p.add(start) }, end - start))
+}
+
 ///
 /// The slice is valid until the buffer is detached, resized or freed: use
 /// it before running any JS.
 pub(crate) unsafe fn bytes_of<'a>(cx: Ctx, v: Raw) -> Option<&'a [u8]> {
-    // SAFETY: reads of a live value; per the contract for the slice.
-    unsafe {
-        if qjs::JS_IsArrayBuffer(v) {
-            let mut len: qjs::size_t = 0;
-            let p = qjs::JS_GetArrayBuffer(cx, &mut len, v);
-            if p.is_null() {
-                let _ = take_exception(cx);
-                return Some(&[]);
-            }
-            return Some(std::slice::from_raw_parts(p, len as usize));
-        }
-        let view = view(cx, v)?;
-        let mut len: qjs::size_t = 0;
-        let p = qjs::JS_GetArrayBuffer(cx, &mut len, view.buffer.raw());
-        if p.is_null() {
-            let _ = take_exception(cx);
-            return Some(&[]);
-        }
-        let len = len as usize;
-        let end = view.offset.saturating_add(view.length).min(len);
-        Some(std::slice::from_raw_parts(
-            p.add(view.offset.min(end)),
-            end - view.offset.min(end),
-        ))
-    }
+    let (p, len) = raw_bytes(cx, v)?;
+    // SAFETY: `len` live bytes at `p`; per the contract for how long.
+    Some(unsafe { std::slice::from_raw_parts(p.as_ptr(), len) })
 }
 
 /// The bytes of an ArrayBuffer or a view, writable.
@@ -919,10 +924,10 @@ pub(crate) unsafe fn bytes_of<'a>(cx: Ctx, v: Raw) -> Option<&'a [u8]> {
 ///
 /// As [`bytes_of`], and no other slice of the same bytes is in use.
 pub(crate) unsafe fn bytes_mut<'a>(cx: Ctx, v: Raw) -> Option<&'a mut [u8]> {
-    // SAFETY: per the contract.
-    unsafe {
-        bytes_of(cx, v).map(|b| std::slice::from_raw_parts_mut(b.as_ptr().cast_mut(), b.len()))
-    }
+    let (p, len) = raw_bytes(cx, v)?;
+    // SAFETY: `len` live bytes at `p`, a pointer QuickJS gives for writing;
+    // per the contract for how long and that nothing else borrows them.
+    Some(unsafe { std::slice::from_raw_parts_mut(p.as_ptr(), len) })
 }
 
 /// Copies the bytes of a BufferSource (`None`: not one).

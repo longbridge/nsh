@@ -86,6 +86,29 @@ fn text_encoding_round_trips() {
 
 #[test]
 fn urls_follow_whatwg() {
+/// `encodeInto` writes within the view it is given, and nothing into an
+/// empty or a detached one.
+#[test]
+fn encode_into_writes_only_the_view() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const encoder = new TextEncoder();
+        const bytes = new Uint8Array(6).fill(9);
+        const part = encoder.encodeInto("abc", bytes.subarray(2, 4));
+        const empty = encoder.encodeInto("abc", bytes.subarray(6));
+        const gone = new Uint8Array(4);
+        gone.buffer.transfer();
+        globalThis.out = [part, bytes.join(), empty, encoder.encodeInto("abc", gone)];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[{"read":2,"written":2},"9,9,97,98,9,9",{"read":0,"written":0},{"read":0,"written":0}]"#
+    );
+}
+
     let host = Host::new().unwrap();
     let out = run(
         &host,
