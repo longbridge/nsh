@@ -950,6 +950,9 @@ nsh-platform-android = { version = "0.6", default-features = false }
 The host registers the crate's components when it makes each view, before the code holding the view registers its
 own: a name registered on the view after that (`AppView::register_component`) replaces the crate's.
 
+An nshm built on another nshm's native component lists that nshm in its own `nsh.json`, so that every app registers
+the component ([Dependencies](./nshm.md#dependencies)).
+
 In the [terminal](./tui.md) (`nsh run --target tui`, `nsh test --target tui`, `nsh package --target tui`) the platform
 is `tui` and the components are those of `nsh_platform_tui`: a `NativeComponent` draws a ratatui widget into the Cells
 of its area. The terminal runs on Linux, macOS and Windows, so this function compiles on all three, beside the
