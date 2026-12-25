@@ -1202,6 +1202,20 @@ impl Surface {
         self.rx.borrow_mut().take();
         self.mounter.borrow_mut().clear();
         self.native.clear();
+        // Closing/stopping the surface drops composed items with their views
+        // rather than calling `placed(None)` during teardown (`close_all`
+        // notifies `lifecycle_changed` -> `visibility_changed`). If the window
+        // keeps its own composition tree (`base`, e.g. on reload or stop),
+        // also detach any composed visuals from the tree so the old app's last
+        // frame cannot linger over the next screen. Take the list before
+        // dropping it so `self.composed` is not borrowed if a dropped item
+        // re-enters.
+        let old_composed = self.composed.take();
+        let had_composed = !old_composed.is_empty();
+        drop(old_composed);
+        if had_composed && let Some(c) = self.composition().or_else(|| self.base.borrow().clone()) {
+            c.arrange(&[], &[]);
+        }
         crate::gpu_view::clear(self);
         crate::system::clear(self);
         self.media_session.clear();
@@ -1609,11 +1623,12 @@ impl Surface {
         // `base` and `composition` are the same tree while nested: release
         // its surfaces once.
         let base = self.base.borrow().clone();
+        let composition = self.composition();
         if let Some(base) = &base {
             base.release_surfaces();
         }
-        if let Some(c) = self.composition()
-            && base.as_ref().is_none_or(|b| !Rc::ptr_eq(b, &c))
+        if let Some(c) = composition.as_ref()
+            && base.as_ref().is_none_or(|b| !Rc::ptr_eq(b, c))
         {
             c.release_surfaces();
         }
@@ -1627,6 +1642,11 @@ impl Surface {
         for child in self.nested_children() {
             child.release_surface();
         }
+        // Notify composed items (native components, web views) last, after the
+        // window's own surfaces, flags, and nested trees are torn down, so a
+        // re-entrant show from `placed(None)` cannot have its new surfaces
+        // detached behind it.
+        self.composed_placed(composition.as_deref(), Vec::new(), &[]);
     }
 
     /// Whether any window of this surface is currently shown and composited
@@ -1658,7 +1678,8 @@ impl Surface {
         let may_have_swap = self.painting.get()
             || self.retry_armed.get()
             || self.swap.try_borrow().map_or(true, |s| s.is_some());
-        if !paintable && may_have_swap {
+        let has_composed = self.composed.try_borrow().is_ok_and(|c| !c.is_empty());
+        if !paintable && (may_have_swap || has_composed) {
             self.release_surface();
         } else if paintable && !may_have_swap {
             self.request_paint();
@@ -6041,5 +6062,154 @@ mod tests {
         })
         .join()
         .expect("re-entrant borrow thread panicked");
+    }
+
+    #[test]
+    fn release_surface_unplaces_composed_items_once() {
+        struct ComposedProbe {
+            calls: Rc<RefCell<Vec<(HWND, bool)>>>,
+        }
+        impl crate::view::Hosted for ComposedProbe {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn compose_at_in(
+                &self,
+                owner: HWND,
+                at: Option<&crate::compose::Placement>,
+                _clips: &[crate::compose::RoundedClip],
+            ) -> bool {
+                self.calls.borrow_mut().push((owner, at.is_some()));
+                false
+            }
+        }
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroying the test app host window.
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+            }
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let _cleanup = DestroyOnDrop(app.hwnd());
+        let surface = app.surface().clone();
+        let hwnd = surface.hwnd();
+        assert!(!hwnd.is_invalid());
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        surface.composed.borrow_mut().push(Rc::new(ComposedProbe {
+            calls: calls.clone(),
+        }));
+
+        // Even with no resident swap chain (e.g. after device loss), a hidden
+        // window's visibility sync still unplaces its composed items.
+        surface.visibility_changed();
+        assert_eq!(&*calls.borrow(), &[(hwnd, false)]);
+        assert!(surface.composed.borrow().is_empty());
+
+        // Releasing again while hidden does not replay `placed(None)`.
+        surface.release_surface();
+        assert_eq!(calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn stop_clears_composed_without_calling_placed_none() {
+        struct ComposedProbe {
+            calls: Rc<RefCell<Vec<(HWND, bool)>>>,
+        }
+        impl crate::view::Hosted for ComposedProbe {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn compose_at_in(
+                &self,
+                owner: HWND,
+                at: Option<&crate::compose::Placement>,
+                _clips: &[crate::compose::RoundedClip],
+            ) -> bool {
+                self.calls.borrow_mut().push((owner, at.is_some()));
+                false
+            }
+        }
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroying the test app host window.
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+            }
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let _cleanup = DestroyOnDrop(app.hwnd());
+        let surface = app.surface().clone();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        surface.composed.borrow_mut().push(Rc::new(ComposedProbe {
+            calls: calls.clone(),
+        }));
+
+        surface.stop();
+        surface.release_surface();
+        assert!(calls.borrow().is_empty());
+        assert!(surface.composed.borrow().is_empty());
+    }
+
+    #[test]
+    fn stop_clears_composed_visuals_from_base_composition() {
+        struct ComposedProbe {
+            calls: Rc<RefCell<Vec<(HWND, bool)>>>,
+        }
+        impl crate::view::Hosted for ComposedProbe {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn compose_at_in(
+                &self,
+                owner: HWND,
+                at: Option<&crate::compose::Placement>,
+                _clips: &[crate::compose::RoundedClip],
+            ) -> bool {
+                self.calls.borrow_mut().push((owner, at.is_some()));
+                false
+            }
+        }
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroying the test window.
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+            }
+        }
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Environment::default());
+        let Ok(hwnd) = crate::window::create(&surface, "NSH stop composed", (120, 80), None, true)
+        else {
+            return;
+        };
+        let _cleanup = DestroyOnDrop(hwnd);
+        let Ok(composition) = surface.compose() else {
+            return;
+        };
+        // SAFETY: creating a visual on the live DirectComposition device.
+        let Ok(visual) = (unsafe { composition.device().CreateVisual() }) else {
+            return;
+        };
+        composition.arrange(&[Some(visual)], &[]);
+        assert_eq!(composition.order_len_for_test(), 1);
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        surface.composed.borrow_mut().push(Rc::new(ComposedProbe {
+            calls: calls.clone(),
+        }));
+
+        surface.stop();
+        assert!(calls.borrow().is_empty());
+        assert!(surface.composed.borrow().is_empty());
+        assert_eq!(composition.order_len_for_test(), 0);
     }
 }
