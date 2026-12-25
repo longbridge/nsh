@@ -15,7 +15,7 @@ use nsh_core::{
     BorderStyle, ClipPath, Color, Command, EventKind, EventMask, Filter, FontSmoothing, Gradient,
     GradientKind, GradientSize, ImageSource, InputConfig, Keyframes, LayoutCurve, LayoutTransition,
     MountItem, NativeProps, ObjectPosition, Points, ResizeMode, ScreenAnimation, ScrollBehavior,
-    Transform, TransformKind, TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
+    TransitionProps, ViewKind, ViewProps, ViewStyle, WebSource,
     canvas::FillRule,
     element::{PropEnum, Spring},
     geometry::{DefiniteLength, Percentage, REM_SIZE, Radians, Size, relative},
@@ -26,6 +26,9 @@ use rustc_hash::FxHashMap;
 use crate::text::{WebLayout, css_font, font_variant_numeric};
 
 mod input;
+mod transform;
+
+pub(crate) use transform::{css_transform, inline_transform};
 
 /// JSON output.
 pub(crate) struct Out {
@@ -536,31 +539,6 @@ fn kebab(name: &str) -> String {
 
 fn enum_name(v: &impl PropEnum) -> &'static str {
     v.js_name()
-}
-
-/// The CSS transform functions of a transform list (`value(i)` overrides
-/// entry `i`).
-pub(crate) fn css_transform(t: &Transform, value: impl Fn(usize) -> Option<f32>) -> String {
-    let mut out = String::new();
-    for (i, op) in t.ops().iter().enumerate() {
-        let v = value(i).unwrap_or(op.value);
-        let _ = match op.kind {
-            TransformKind::TranslateX => write!(out, "translateX({v}px) "),
-            TransformKind::TranslateY => write!(out, "translateY({v}px) "),
-            TransformKind::TranslateXFraction => write!(out, "translateX({}%) ", v * 100.0),
-            TransformKind::TranslateYFraction => write!(out, "translateY({}%) ", v * 100.0),
-            TransformKind::Scale => write!(out, "scale({v}) "),
-            TransformKind::ScaleX => write!(out, "scaleX({v}) "),
-            TransformKind::ScaleY => write!(out, "scaleY({v}) "),
-            TransformKind::Rotate => write!(out, "rotate({v}deg) "),
-            TransformKind::RotateX => write!(out, "rotateX({v}deg) "),
-            TransformKind::RotateY => write!(out, "rotateY({v}deg) "),
-            TransformKind::SkewX => write!(out, "skewX({v}deg) "),
-            TransformKind::SkewY => write!(out, "skewY({v}deg) "),
-            TransformKind::Perspective => write!(out, "perspective({v}px) "),
-        };
-    }
-    out
 }
 
 fn origin(o: DefiniteLength) -> String {
@@ -2534,7 +2512,10 @@ fn base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::desktop::{DesktopCommand, WindowAttributes, WindowRequest};
+    use nsh_core::{
+        TransformKind, Transition,
+        desktop::{DesktopCommand, WindowAttributes, WindowRequest},
+    };
 
     use super::*;
 
