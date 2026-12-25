@@ -582,6 +582,11 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
   -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
 .nsh-root .nsh-area .nsh-noselect.nsh-noselect, .nsh-root .nsh-area .nsh-noselect.nsh-noselect *,
 .nsh-root .nsh-area.nsh-area img, .nsh-root .nsh-area.nsh-area video { -webkit-user-select: none; user-select: none; }
+/* While a mouse drag moves beside a text's runs (\`textDragMove\`), keep the
+   text element itself out of native drag hit-testing so the browser does
+   not snap the selection back between \`mousemove\` and \`selectionchange\`;
+   its \`.nsh-run\` children keep \`user-select: text\`. */
+.nsh-root .nsh-mending.nsh-mending.nsh-mending { -webkit-user-select: none; user-select: none; }
 /* A page's header (the app's view): above the page's content. */
 .nsh-page-header { z-index: 1; }
 .nsh-screen { isolation: isolate; }
@@ -1322,6 +1327,145 @@ function runEdge(run, end) {
   return end ? [last, last.data.length] : [first, 0];
 }
 
+/** Where a caret at viewport point (`x`, `y`) lands inside `run` (whose rect
+ * is `box`). Falls back to the nearer logical edge when caret hit-testing
+ * misses the run. */
+function runCaretAt(run, box, x, y = (box.top + box.bottom) / 2) {
+  const caret = document.caretPositionFromPoint?.(x, y);
+  if (caret && run.contains(caret.offsetNode)) return [caret.offsetNode, caret.offset];
+  const range = document.caretRangeFromPoint?.(x, y);
+  if (range && run.contains(range.startContainer)) return [range.startContainer, range.startOffset];
+  return runEdge(run, (x - box.left > box.right - x) !== (getComputedStyle(run).direction === "rtl"));
+}
+
+/** Collects the non-empty `.nsh-run` children of `text` belonging to the line
+ * nearest viewport `y`, in DOM order as `[run, box]` pairs. Uses binary search
+ * when `text` has many children laid out top-to-bottom, falling back to a full
+ * scan if non-monotonic layout (such as multi-column runs) is detected. */
+function nearestLineRuns(text, y) {
+  const away = (box) => (y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0);
+  // The nearest run: the upper one of two equidistant lines across a gap, and
+  // the lower one on the shared edge of two touching lines, matching the
+  // browser's [top, bottom) hit-test box.
+  const better = (b, best) => {
+    const db = away(b[1]), d = away(best[1]);
+    if (db !== d) return db < d;
+    return d === 0 && y >= best[1].bottom && y < b[1].bottom;
+  };
+  const pickLine = (boxes) => {
+    if (!boxes.length) return null;
+    const [, near] = boxes.reduce((best, b) => (better(b, best) ? b : best));
+    return boxes.filter(([, box]) => box.top < near.bottom && near.top < box.bottom);
+  };
+  const fullScan = () => {
+    const boxes = [];
+    for (const child of text.children) {
+      if (child.classList.contains("nsh-run") && child.textContent) {
+        boxes.push([child, child.getBoundingClientRect()]);
+      }
+    }
+    return pickLine(boxes);
+  };
+  const children = text.children;
+  const n = children.length;
+  if (n <= 64) return fullScan();
+  const isRun = (i) => {
+    const el = children[i];
+    return !!el && el.classList.contains("nsh-run") && el.textContent.length > 0;
+  };
+  let first = -1;
+  for (let i = 0; i < n; i++) if (isRun(i)) { first = i; break; }
+  if (first < 0) return null;
+  let last = first;
+  for (let i = n - 1; i > first; i--) if (isRun(i)) { last = i; break; }
+  const firstBox = children[first].getBoundingClientRect();
+  if (first === last) return [[children[first], firstBox]];
+  const lastBox = children[last].getBoundingClientRect();
+  if (firstBox.top > lastBox.bottom) return fullScan();
+  // Spot-check quartile points (and the run before the midpoint) so a
+  // multi-column or out-of-order layout falls back to a full scan immediately.
+  let prevTop = firstBox.top;
+  for (const frac of [0.25, 0.5, 0.75]) {
+    const idx = first + Math.floor((last - first) * frac);
+    if (idx <= first || idx >= last || !isRun(idx)) continue;
+    const box = children[idx].getBoundingClientRect();
+    if (box.bottom < prevTop - 1) return fullScan();
+    if (idx > first && isRun(idx - 1) && children[idx - 1].getBoundingClientRect().top > box.bottom + 1) return fullScan();
+    prevTop = Math.max(prevTop, box.top);
+  }
+  if (lastBox.bottom < prevTop - 1) return fullScan();
+
+  // Binary search for the first run whose bottom > y.
+  let lo = first, hi = last;
+  let loTop = firstBox.top, hiBottom = lastBox.bottom;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    let k = -1;
+    for (let i = mid; i >= lo; i--) if (isRun(i)) { k = i; break; }
+    if (k < 0) {
+      for (let i = mid + 1; i <= hi; i++) if (isRun(i)) { k = i; break; }
+      if (k < 0) break;
+      lo = k;
+    }
+    const box = children[k].getBoundingClientRect();
+    if (box.bottom < loTop - 1 || box.top > hiBottom + 1) return fullScan();
+    if (box.bottom <= y) {
+      lo = k + 1;
+      loTop = Math.max(loTop, box.top);
+    } else {
+      hi = k;
+      hiBottom = Math.min(hiBottom, box.bottom);
+    }
+  }
+  let pivot = Math.min(lo, last);
+  if (!isRun(pivot)) {
+    let found = -1;
+    for (let i = pivot; i <= last; i++) if (isRun(i)) { found = i; break; }
+    if (found < 0) for (let i = pivot - 1; i >= first; i--) if (isRun(i)) { found = i; break; }
+    if (found < 0) return null;
+    pivot = found;
+  }
+
+  // Expand left and right from `pivot` across full line bands so a short run
+  // on a mixed-font-size line never stops the scan before a taller run of the
+  // same line (or a touching / equidistant sibling line) is seen.
+  const pivotBox = children[pivot].getBoundingClientRect();
+  let bestAway = away(pivotBox);
+  const expand = (start, step, limit) => {
+    const out = [];
+    let curTop = pivotBox.top;
+    let curBottom = pivotBox.bottom;
+    let crossed = 0;
+    for (let i = start; step > 0 ? i <= limit : i >= limit; i += step) {
+      if (!isRun(i)) continue;
+      const box = children[i].getBoundingClientRect();
+      if (step < 0 ? box.top > curBottom + 1 : box.bottom < curTop - 1) return null;
+      const d = away(box);
+      const nextBand = step < 0 ? box.bottom <= curTop : box.top >= curBottom;
+      if (nextBand) {
+        const pastY = step < 0 ? box.bottom <= y : box.top >= y;
+        if (crossed >= 2 && pastY && d > bestAway) break;
+        crossed = d < bestAway ? 0 : crossed + 1;
+        curTop = box.top;
+        curBottom = box.bottom;
+      } else {
+        if (box.top < curTop) curTop = box.top;
+        if (box.bottom > curBottom) curBottom = box.bottom;
+      }
+      if (d < bestAway) bestAway = d;
+      out.push([children[i], box]);
+    }
+    return out;
+  };
+  const left = expand(pivot - 1, -1, first);
+  if (!left) return fullScan();
+  const right = expand(pivot + 1, 1, last);
+  if (!right) return fullScan();
+  left.reverse();
+  left.push([children[pivot], pivotBox], ...right);
+  return pickLine(left);
+}
+
 /**
  * Where a selection at the viewport point (`x`, `y`) goes in `text`, a
  * text's element of absolutely placed runs, as a page's text would take
@@ -1333,14 +1477,8 @@ function runEdge(run, end) {
  * element itself, before every run.
  */
 function textCaretAt(text, x, y) {
-  const runs = [...text.querySelectorAll(":scope > .nsh-run")].filter((run) => run.textContent);
-  if (!runs.length) return null;
-  const boxes = runs.map((run) => [run, run.getBoundingClientRect()]);
-  const away = (box) => (y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0);
-  // The line: the nearest run's (the first, the upper one, of two as
-  // near), its runs in the text's order and left to right.
-  const [, near] = boxes.reduce((best, b) => (away(b[1]) < away(best[1]) ? b : best));
-  const logical = boxes.filter(([, box]) => box.top < near.bottom && near.top < box.bottom);
+  const logical = nearestLineRuns(text, y);
+  if (!logical?.length) return null;
   const line = [...logical].sort((a, b) => a[1].left - b[1].left);
   // The line's direction is the text's: a run's own may differ (`nsh-rtl`).
   const rtl = getComputedStyle(text).direction === "rtl";
@@ -1349,12 +1487,7 @@ function textCaretAt(text, x, y) {
   if (x >= line[line.length - 1][1].right) return edge(!rtl);
   // Over the line, above or below its runs: the character at `x` on it.
   const [run, box] = line.find(([, b]) => x <= b.right) ?? line[line.length - 1];
-  const middle = (box.top + box.bottom) / 2;
-  const caret = document.caretPositionFromPoint?.(x, middle);
-  if (caret && run.contains(caret.offsetNode)) return [caret.offsetNode, caret.offset];
-  const range = document.caretRangeFromPoint?.(x, middle);
-  if (range && run.contains(range.startContainer)) return [range.startContainer, range.startOffset];
-  return runEdge(run, (x - box.left > box.right - x) !== (getComputedStyle(run).direction === "rtl"));
+  return runCaretAt(run, box, x);
 }
 
 /** The runs of the paragraph `run` is in: from the run after the last hard
@@ -2938,6 +3071,7 @@ class Player {
     this.views.clear();
     this.mouseTracked.clear();
     this.wheelTracked.clear();
+    this.clearTextDrag();
     this.scrolls?.clear();
     this.relating = null;
     root._id = ROOT_ID;
@@ -13105,6 +13239,7 @@ class Player {
         p.scrolls = null;
         this.pointerUp({ pointerId, buttons: 0 }, true);
       }
+      this.clearTextDrag();
       if (this._selectionDrag != null) {
         this._selectionDrag = null;
         this.areaSelectionChanged();
@@ -13122,6 +13257,8 @@ class Player {
     root.addEventListener("pointerdown", (e) => this.textDragPointer(e), true);
     window.addEventListener("pointermove", (e) => this.textDragPointer(e), true);
     window.addEventListener("pointerup", (e) => this.textDragPointer(e), true);
+    window.addEventListener("pointercancel", (e) => this.textDragPointer(e), true);
+    window.addEventListener("mousemove", (e) => this.textDragMove(e), true);
     // A selectable view's `onSelectionChange`: what a copy would give.
     document.addEventListener("selectionchange", () => {
       this.mendTextSelection();
@@ -14898,6 +15035,7 @@ class Player {
       return;
     }
     if (e.button === 0 && e.detail === 3 && this.selectParagraph(e.target)) {
+      this.clearTextDrag();
       e.preventDefault();
       return;
     }
@@ -14944,24 +15082,161 @@ class Player {
     return true;
   }
 
-  /** A primary mouse button's press, moves and release: where a drag that
-   * selects text went down and where it is (viewport points) while the
+  /** Marks `el` (or clears the previous element when null) as non-selectable
+   * while a drag moves over its blank background beside its `.nsh-run` lines,
+   * so native `mousemove` drag hit-testing skips the element instead of
+   * snapping the selection back before `selectionchange` mends it. */
+  setMendingText(el) {
+    const prev = this._mendingText ?? null;
+    if (prev === el) return;
+    prev?.classList?.remove("nsh-mending");
+    el?.classList?.add("nsh-mending");
+    this._mendingText = el ?? null;
+  }
+
+  /** Starts tracking an active mouse text drag and attaches a capture-phase
+   * `scroll` listener so autoscrolling or wheel-scrolling with a stationary
+   * pointer keeps updating `.nsh-mending` and the mended selection. */
+  startTextDrag(drag) {
+    this.textDrag = drag;
+    if (!this._textDragScroll && typeof window !== "undefined") {
+      this._textDragScroll = () => this.textDragScroll();
+      window.addEventListener?.("scroll", this._textDragScroll, { capture: true, passive: true });
+    }
+  }
+
+  /** Ends any in-flight mouse text drag, detaches its temporary scroll
+   * listener, and restores its temporary class. */
+  clearTextDrag() {
+    this.setMendingText(null);
+    this.textDrag = null;
+    if (this._textDragScroll && typeof window !== "undefined") {
+      window.removeEventListener?.("scroll", this._textDragScroll, true);
+      this._textDragScroll = null;
+    }
+  }
+
+  /** Resolves and caches the drag's starting caret once (while `drag.from`
+   * still matches the initial viewport layout before scrolling), dropping the
+   * cache cleanly if the text node is later detached or shortened. */
+  dragAnchor(drag) {
+    if (!("anchor" in drag)) {
+      const el = this.textBlankAt(drag.from[0], drag.from[1]);
+      drag.anchor = el ? textCaretAt(el, drag.from[0], drag.from[1]) : null;
+    }
+    const anchor = drag.anchor;
+    if (!anchor) return null;
+    const [node, offset] = anchor;
+    if (!node?.isConnected || !this.root.contains(node)
+        || (node.nodeType === 3 && offset > node.data.length)) {
+      drag.anchor = null;
+      return null;
+    }
+    return anchor;
+  }
+
+  /** Returns `el` when it is a selectable text container inside this player
+   * holding `.nsh-run` children (meaning a hit on `el` itself landed beside
+   * its runs, not on one); null otherwise. */
+  textBlankTarget(el) {
+    if (!el || !this.root.contains(el) || !el.querySelector?.(":scope > .nsh-run") || !this.selectableText(el)) return null;
+    return el;
+  }
+
+  /** The selectable text element directly under viewport point (`x`, `y`)
+   * when that point is beside its `.nsh-run` lines (on the element itself,
+   * not on a run); null otherwise. */
+  textBlankAt(x, y) {
+    return this.textBlankTarget(document.elementFromPoint(x, y));
+  }
+
+  /** Resolves the blank selectable text element for a pointer/mouse event,
+   * reusing `e.target` when the event targets a DOM node to avoid an extra
+   * `elementFromPoint` hit-test on long texts. */
+  textBlankForEvent(e) {
+    const t = e.target;
+    if (t && t !== window && t !== document) return this.textBlankTarget(t);
+    return this.textBlankAt(e.clientX, e.clientY);
+  }
+
+  /** A primary mouse button's press, moves, release and cancel: where a drag
+   * that selects text went down and where it is (viewport points) while the
    * button is held. On the release the selection is mended once more, as
    * the drag left it. */
   textDragPointer(e) {
+    if (e.type === "pointercancel") {
+      if (!e.pointerType || e.pointerType === "mouse") this.clearTextDrag();
+      return;
+    }
     if (e.pointerType !== "mouse") return;
     if (e.type === "pointerdown") {
-      this.textDrag = e.button === 0 && this.editable(e.target)
-        ? { from: [e.clientX, e.clientY], to: [e.clientX, e.clientY] }
-        : null;
+      this.clearTextDrag();
+      if (e.button === 0 && this.editable(e.target)
+          && !e.target?.closest?.(".nsh-field, .nsh-dialog-input, iframe, video")) {
+        const from = [e.clientX, e.clientY];
+        const anchorEl = e.shiftKey ? null : this.textBlankForEvent(e);
+        this.startTextDrag({
+          from,
+          to: [e.clientX, e.clientY],
+          anchor: anchorEl ? textCaretAt(anchorEl, from[0], from[1]) : null,
+        });
+      }
       return;
     }
     if (!this.textDrag) return;
+    if (e.type === "pointermove" && e.buttons != null && !(e.buttons & 1)) {
+      this.clearTextDrag();
+      return;
+    }
     this.textDrag.to = [e.clientX, e.clientY];
     if (e.type === "pointerup") {
-      this.mendTextSelection();
-      this.textDrag = null;
+      this.mendTextSelection(this.textBlankForEvent(e));
+      this.clearTextDrag();
     }
+  }
+
+  /** While a mouse drag moves over the blank background of a selectable text
+   * element, suppresses native drag hit-testing on that element and mends
+   * the selection synchronously before the browser updates it. */
+  textDragMove(e) {
+    if (!this.textDrag) return;
+    if (e.buttons != null && !(e.buttons & 1)) {
+      this.clearTextDrag();
+      return;
+    }
+    this.textDrag.to = [e.clientX, e.clientY];
+    const el = getSelection()?.rangeCount ? this.textBlankForEvent(e) : null;
+    this.setMendingText(el);
+    if (el) this.mendTextSelection(el);
+  }
+
+  /** Re-evaluates `.nsh-mending` and the mended focus when a container scrolls
+   * while a mouse text drag holds the pointer stationary (e.g. browser
+   * autoscroll or wheel scrolling), so selection never freezes under
+   * `.nsh-mending` and cleanly exits `.nsh-mending` if a run scrolls under
+   * the pointer. */
+  textDragScroll() {
+    const drag = this.textDrag;
+    const sel = getSelection();
+    if (!drag || !sel?.rangeCount) return;
+    const [x, y] = drag.to;
+    const wasMending = this._mendingText != null;
+    const el = this.textBlankAt(x, y);
+    this.setMendingText(el);
+    if (el) {
+      this.mendTextSelection(el);
+      return;
+    }
+    if (!wasMending) return;
+    const hit = document.elementFromPoint(x, y);
+    const run = hit?.closest?.(".nsh-run");
+    if (!run || !this.root.contains(run) || !this.selectableText(run)) return;
+    const focus = runCaretAt(run, run.getBoundingClientRect(), x, y);
+    if (!focus) return;
+    const [a, ao] = this.dragAnchor(drag) ?? [sel.anchorNode, sel.anchorOffset];
+    const [f, fo] = focus;
+    if (a === sel.anchorNode && ao === sel.anchorOffset && f === sel.focusNode && fo === sel.focusOffset) return;
+    sel.setBaseAndExtent(a, ao, f, fo);
   }
 
   /** While a mouse drag selects text: an end of the selection whose point
@@ -14972,17 +15247,13 @@ class Player {
    * line selected back to the text's start. The selection is set only
    * when an end moves, so the `selectionchange` it makes mends nothing
    * and sets nothing again. True when it was set. */
-  mendTextSelection() {
+  mendTextSelection(focusEl) {
     const drag = this.textDrag;
     const sel = getSelection();
     if (!drag || !sel?.rangeCount) return false;
-    const mend = ([x, y]) => {
-      const el = document.elementFromPoint(x, y);
-      if (!el || !this.root.contains(el) || !el.querySelector(":scope > .nsh-run") || !this.selectableText(el)) return null;
-      return textCaretAt(el, x, y);
-    };
-    const anchor = mend(drag.from);
-    const focus = mend(drag.to);
+    const anchor = this.dragAnchor(drag);
+    const el = focusEl !== undefined ? focusEl : this.textBlankAt(drag.to[0], drag.to[1]);
+    const focus = el ? textCaretAt(el, drag.to[0], drag.to[1]) : null;
     const [a, ao] = anchor ?? [sel.anchorNode, sel.anchorOffset];
     const [f, fo] = focus ?? [sel.focusNode, sel.focusOffset];
     if (a === sel.anchorNode && ao === sel.anchorOffset && f === sel.focusNode && fo === sel.focusOffset) return false;
