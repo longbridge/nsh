@@ -206,6 +206,121 @@ fn a_computation_disposed_while_it_runs_stops_quietly() {
 }
 
 #[test]
+fn a_removed_list_row_never_starts_its_queued_computation() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (data, rows)) = create_root(|| (signal(0), signal(0)));
+    let cell: Rc<Cell<Option<Owner>>> = Rc::default();
+    let retired = cell.clone();
+    let moves = outer.run(move || {
+        computed(move || {
+            if rows.get() == 1 {
+                retired.get().unwrap().dispose();
+            }
+        })
+    });
+    let runs = Rc::new(Cell::new(0));
+    let observed = runs.clone();
+    let (row, ()) = outer.run(|| {
+        create_root(move || {
+            moves.node().before_children();
+            let entry = signal(42);
+            computed(move || {
+                let _ = data.get();
+                observed.set(observed.get() + 1);
+                entry.get()
+            });
+        })
+    });
+    cell.set(Some(row));
+    assert_eq!(runs.get(), 1);
+    batch(|| {
+        // The row is queued first, before the structural memo. It must
+        // still settle that memo before starting, without cancellation.
+        data.set(1);
+        rows.set(1);
+    });
+    assert!(!row.is_live());
+    assert_eq!(runs.get(), 1, "the removed row never started again");
+    assert!(runtime.take_failures().is_empty());
+    outer.dispose();
+}
+
+#[test]
+fn nested_list_row_computations_follow_their_updated_positions() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (data, rows, index)) = create_root(|| (signal(0), signal(0), signal(0)));
+    let moves = outer.run(move || computed(move || index.set(rows.get())));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    let (row, (nested, ())) = outer.run(|| {
+        create_root(move || {
+            moves.node().before_children();
+            // The inner list's rows stay clean while the outer list moves.
+            let inner_moves = computed(|| ());
+            create_root(move || {
+                inner_moves.node().before_children();
+                computed(move || log.borrow_mut().push((data.get(), index.get())));
+            })
+        })
+    });
+    nested.dispose_with(row);
+    batch(|| {
+        data.set(1);
+        rows.set(7);
+    });
+    assert_eq!(*seen.borrow(), [(0, 0), (1, 7)]);
+    row.dispose();
+    data.set(2);
+    assert_eq!(seen.borrow().len(), 2, "the nested row was released");
+    assert!(runtime.take_failures().is_empty());
+    outer.dispose();
+}
+
+#[test]
+fn a_list_prerequisite_does_not_follow_a_reused_slot() {
+    let runtime = Runtime::default();
+    let _entered = runtime.enter();
+    let (outer, (data, rows)) = create_root(|| (signal(0), signal(0)));
+    let (old_owner, old) = create_root(|| computed(|| ()));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    let (row, ()) = outer.run(|| {
+        create_root(move || {
+            old.node().before_children();
+            computed(move || {
+                data.get();
+                log.borrow_mut().push("row");
+            });
+        })
+    });
+    old_owner.dispose();
+    let log = seen.clone();
+    let (replacement_owner, replacement) = create_root(move || {
+        computed(move || {
+            rows.get();
+            log.borrow_mut().push("replacement");
+        })
+    });
+    assert_eq!(
+        old.node().0.id,
+        replacement.node().0.id,
+        "the slot was reused"
+    );
+    assert_ne!(old.node().0.generation, replacement.node().0.generation);
+    seen.borrow_mut().clear();
+    batch(|| {
+        data.set(1);
+        rows.set(1);
+    });
+    assert_eq!(*seen.borrow(), ["row", "replacement"]);
+    row.dispose();
+    replacement_owner.dispose();
+    outer.dispose();
+}
+
+#[test]
 fn a_live_run_reading_a_disposed_node_is_still_a_failure() {
     let runtime = Runtime::default();
     let _entered = runtime.enter();

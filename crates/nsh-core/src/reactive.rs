@@ -207,6 +207,9 @@ struct Node<H: Host> {
     /// ([`Graph::set_copied_by`]), or [`NONE`]. Made under the signal's own
     /// owner, so it names no other node while the signal lives.
     copied_by: u32,
+    /// Structural work to settle before this owner's computations start:
+    /// a list moves or removes its cells before a row reads its data.
+    prerequisite: Option<SlotRef>,
     owned: Vec<SlotRef>,
     cleanups: Vec<H::Cleanup>,
     context: Option<Rc<Frame<H>>>,
@@ -247,6 +250,7 @@ impl<H: Host> Node<H> {
             owner: NONE,
             owner_generation: 0,
             copied_by: NONE,
+            prerequisite: None,
             owned: Vec::new(),
             cleanups: Vec::new(),
             context: None,
@@ -565,10 +569,13 @@ impl<H: Host> Graph<H> {
     /// Makes a computation running `func` under the current owner, with
     /// first value `value`; it has not run yet ([`update_computation`]).
     pub fn computation(&mut self, kind: Kind, func: H::Func, value: H::Value) -> u32 {
-        let owner = self
-            .slot(self.owner)
-            .filter(|n| n.is_live())
-            .map(|n| (SlotRef::new(self.owner, n.generation), n.context.clone()));
+        let owner = self.slot(self.owner).filter(|n| n.is_live()).map(|n| {
+            (
+                SlotRef::new(self.owner, n.generation),
+                n.context.clone(),
+                n.prerequisite,
+            )
+        });
         let id = self.alloc(kind);
         let n = &mut self.nodes[id as usize];
         let child = SlotRef::new(id, n.generation);
@@ -576,10 +583,11 @@ impl<H: Host> Graph<H> {
         let old = std::mem::replace(&mut n.value, value);
         drop(old);
         n.state = DirtyState::Stale;
-        if let Some((owner, context)) = owner {
+        if let Some((owner, context, prerequisite)) = owner {
             n.owner = owner.id;
             n.owner_generation = owner.generation;
             n.context = context;
+            n.prerequisite = prerequisite;
             self.nodes[owner.id as usize].owned.push(child);
         }
         id
@@ -589,20 +597,38 @@ impl<H: Host> Graph<H> {
     /// it; the current owner does not own it).
     pub fn root(&mut self) -> u32 {
         let current = self.owner;
-        let live_parent = self
-            .slot(current)
-            .filter(|n| n.is_live())
-            .map(|n| (SlotRef::new(current, n.generation), n.context.clone()));
+        let live_parent = self.slot(current).filter(|n| n.is_live()).map(|n| {
+            (
+                SlotRef::new(current, n.generation),
+                n.context.clone(),
+                n.prerequisite,
+            )
+        });
         let id = self.alloc(Kind::Root);
         let n = &mut self.nodes[id as usize];
-        if let Some((parent, context)) = live_parent {
+        if let Some((parent, context, prerequisite)) = live_parent {
             n.owner = parent.id;
             n.owner_generation = parent.generation;
             n.context = context;
+            n.prerequisite = prerequisite;
         } else if current == UNOWNED {
             n.owner = UNOWNED;
         }
         id
+    }
+
+    /// What is made under the current owner settles `memo` before running.
+    /// The list's memo lives outside its cells; nested lists inherit the
+    /// outer cell's prerequisite before installing their own.
+    pub(crate) fn prerequisite(&mut self, memo: u32) {
+        let Some(node) = self.slot(memo).filter(|n| n.is_live()) else {
+            return;
+        };
+        let prerequisite = SlotRef::new(memo, node.generation);
+        let owner = self.owner;
+        if let Some(node) = self.slot_mut(owner).filter(|n| n.is_live()) {
+            node.prerequisite = Some(prerequisite);
+        }
     }
 
     /// The context frames owner `owner` sees, innermost first (none for
@@ -1578,6 +1604,24 @@ fn look_upstream<H: Host>(h: H, id: u32, ignore: u32) {
 
 /// Solid's `updateComputation`: cleans the node and runs it again.
 pub fn update_computation<H: Host>(h: H, id: u32) {
+    let graph = g(h);
+    let Some(node) = graph.slot(id).filter(|n| n.is_live()) else {
+        return;
+    };
+    let before = node.prerequisite;
+    let slot_before = SlotRef::new(id, node.generation);
+    let last_run = node.last_run;
+    if let Some(before) = before {
+        // A position read can synchronously retire this cell. Settle its
+        // rows before entering any of the cell's computations, rather than
+        // disposing one on its own stack (Rust cancellation needs unwind,
+        // which the web runtime's panic=abort cannot provide).
+        settle_prerequisite(h, before);
+        let graph = g(h);
+        if !graph.is_live_slot(slot_before) || graph.nodes[id as usize].last_run != last_run {
+            return;
+        }
+    }
     let slot = {
         let Some(n) = g(h).slot_mut(id) else {
             return;
@@ -1599,6 +1643,24 @@ pub fn update_computation<H: Host>(h: H, id: u32) {
     }
     let exec = graph.exec;
     run_computation(h, id, exec);
+}
+
+/// Outer lists first, even when the inner list's own rows are unchanged:
+/// its cell may be about to disappear with an outer row. Each prerequisite
+/// was made outside the cells it precedes, so this chain is acyclic.
+fn settle_prerequisite<H: Host>(h: H, before: SlotRef) {
+    let graph = g(h);
+    if !graph.is_live_slot(before) {
+        return;
+    }
+    if let Some(outer) = graph.nodes[before.id as usize].prerequisite {
+        settle_prerequisite(h, outer);
+    }
+    let graph = g(h);
+    if graph.is_live_slot(before) && graph.needs_update(before.id) {
+        let value = untracked(h, || read(h, before.id));
+        h.free(value);
+    }
 }
 
 /// Solid's `runComputation`.
