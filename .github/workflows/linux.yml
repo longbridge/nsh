@@ -114,6 +114,8 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             xvfb xauth at-spi2-core python3 libxtst6 fonts-noto-color-emoji
+          # A headless Wayland compositor, for the activation test.
+          sudo apt-get install -y --no-install-recommends sway
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -191,6 +193,10 @@ jobs:
           # Two global Alt+Right shortcuts run in order, not round robin as
           # mnemonics (#7329).
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib keymap::tests::alt_shortcuts -- --nocapture
+          # A window shown with a panel's token asks the compositor for no
+          # other (#8015; starts a headless sway of its own), and a newer
+          # press drops the token.
+          dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib -- --include-ignored --nocapture window::tests::a_token_is_the_only_activation_on_wayland window::tests::a_newer_press_drops_the_activation_token
 
       # The tests above linked it already, for the ones that run it
       # (`crates/nsh-cli/tests`): with other packages or none of the tests'
