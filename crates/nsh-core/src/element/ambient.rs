@@ -156,10 +156,7 @@ impl EnvSignals {
                 accent_color: part!(accent_color),
                 font_scale: part!(font_scale),
                 font_scaling: computed(move || {
-                    signal.with(|e| crate::platform::FontScaling {
-                        scale: e.font_scale,
-                        curve: e.font_curve,
-                    })
+                    signal.with(|e| crate::platform::FontScaling::new(e.font_scale, e.font_curve))
                 }),
                 reduce_motion: part!(reduce_motion),
                 screen_reader: part!(screen_reader),

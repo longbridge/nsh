@@ -37,7 +37,8 @@ pub struct Environment {
     pub font_scale: f32,
     /// How much text of each size grows
     /// ([`crate::platform::Environment::font_curve`]).
-    pub font_curve: Option<crate::platform::FontCurve>,
+    #[doc(hidden)]
+    pub font_curve: Option<[Points; 9]>,
     /// Less motion asked for.
     pub reduce_motion: bool,
     /// A screen reader runs.

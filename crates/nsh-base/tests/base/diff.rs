@@ -1208,9 +1208,7 @@ fn rows_follow_the_user_s_text_size() {
     // A curve that grows text of this size less than the scale says.
     app.set_environment("fontCurve", |env| {
         env.font_scale = 2.0;
-        env.font_curve = nsh_core::platform::FontCurve::new(
-            [10.0, 12.5, 15.0, 17.5, 22.0, 24.0, 28.0, 34.0, 100.0].map(px),
-        );
+        env.font_curve = Some([10.0, 12.5, 15.0, 17.5, 22.0, 24.0, 28.0, 34.0, 100.0].map(px));
     })
     .unwrap();
     see(&mut app, "Scrolled 0 0 800 425 400");

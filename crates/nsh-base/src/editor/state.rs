@@ -3948,7 +3948,7 @@ mod tests {
             weight: FontWeight::NORMAL,
             line_height: px(40.0),
         };
-        st.font_scaling = FontScaling::linear(2.0);
+        st.font_scaling = FontScaling::new(2.0, None);
         st.relayout();
         decorate(
             &mut st,
@@ -3982,12 +3982,10 @@ mod tests {
             weight: FontWeight::NORMAL,
             line_height: px(52.0),
         };
-        st.font_scaling = FontScaling {
-            scale: 2.0,
-            curve: nsh_core::platform::FontCurve::new(
-                [16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(Points),
-            ),
-        };
+        st.font_scaling = FontScaling::new(
+            2.0,
+            Some([16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(Points)),
+        );
         st.relayout();
         decorate(
             &mut st,

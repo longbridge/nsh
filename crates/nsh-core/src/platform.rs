@@ -460,8 +460,10 @@ pub struct Environment {
     pub font_scale: f32,
     /// How much the system grows text of each size at this `font_scale`,
     /// where large text grows less than small text (Android 14 and
-    /// later); `None`: all of it `font_scale` times.
-    pub font_curve: Option<FontCurve>,
+    /// later): the size it draws text of each of `FONT_CURVE_SIZES` at.
+    /// `None`: all of it `font_scale` times.
+    #[doc(hidden)]
+    pub font_curve: Option<[Points; 9]>,
     /// How much larger than the platform's points the whole surface is
     /// drawn (1.0: as large), an embedding app's interface zoom
     /// ([`HostEnvironment::ui_scale`]): every length of the app, text
@@ -771,75 +773,54 @@ impl HostEnvironment {
     }
 }
 
-/// The sizes the system draws text of [`FontCurve::SIZES`] at, for a text
-/// size setting that grows large text less than small text. Sizes between
-/// two of them are interpolated; the ones past the ends grow as the end does.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FontCurve([Points; FontCurve::SIZES.len()]);
-
-impl FontCurve {
-    /// The font sizes a curve is given at: the points of Android's own
-    /// tables (`FontScaleConverterFactory`).
-    pub const SIZES: [Points; 9] = [
-        Points(8.0),
-        Points(10.0),
-        Points(12.0),
-        Points(14.0),
-        Points(18.0),
-        Points(20.0),
-        Points(24.0),
-        Points(30.0),
-        Points(100.0),
-    ];
-
-    /// The curve through `drawn`, the size each of [`Self::SIZES`] is drawn
-    /// at; `None` unless they are positive and each larger than the last.
-    pub fn new(drawn: [Points; Self::SIZES.len()]) -> Option<Self> {
-        let grows = drawn.is_sorted_by(|a, b| a < b);
-        let last = drawn[Self::SIZES.len() - 1];
-        (grows && drawn[0] > Points::ZERO && last.0.is_finite()).then_some(Self(drawn))
-    }
-
-    /// `size` through the line from `from` to `to`, at the same places. A
-    /// size that is not a number stays one, as it does without a curve.
-    fn map(from: &[Points], to: &[Points], size: Points) -> Points {
-        let last = from.len() - 1;
-        if size >= from[last] {
-            return size * (to[last].0 / from[last].0);
-        }
-        let next = from.partition_point(|&at| at <= size);
-        if next == 0 {
-            return size * (to[0].0 / from[0].0);
-        }
-        let along = (size - from[next - 1]).0 / (from[next] - from[next - 1]).0;
-        to[next - 1] + (to[next] - to[next - 1]) * along
-    }
-}
+/// The font sizes a curve ([`Environment::font_curve`]) is given at: the
+/// points of Android's own tables (`FontScaleConverterFactory`).
+const FONT_CURVE_SIZES: [Points; 9] = [
+    Points(8.0),
+    Points(10.0),
+    Points(12.0),
+    Points(14.0),
+    Points(18.0),
+    Points(20.0),
+    Points(24.0),
+    Points(30.0),
+    Points(100.0),
+];
 
 /// How the user's text size grows text: [`Environment::font_scale`] with its
 /// [`Environment::font_curve`], for NSH's own crates.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FontScaling {
-    /// The scale of text no curve is given for.
-    pub scale: f32,
-    /// How much text of each size grows; `None`: `scale` times.
-    pub curve: Option<FontCurve>,
+    scale: f32,
+    curve: Option<[Points; 9]>,
 }
 
 impl FontScaling {
     /// Text at its own size.
-    pub const NONE: Self = Self::linear(1.0);
+    pub const NONE: Self = Self {
+        scale: 1.0,
+        curve: None,
+    };
 
-    /// All text `scale` times its size.
-    pub const fn linear(scale: f32) -> Self {
-        Self { scale, curve: None }
+    /// Text grown `scale` times, or by `curve` where its sizes are positive
+    /// and each is larger than the last. [`Self::NONE`] for a scale that is
+    /// not finite and positive.
+    pub fn new(scale: f32, curve: Option<[Points; 9]>) -> Self {
+        if !(scale.is_finite() && scale > 0.0) {
+            return Self::NONE;
+        }
+        let curve = curve.filter(|drawn| {
+            drawn.is_sorted_by(|a, b| a < b) && drawn[0] > Points::ZERO && drawn[8].0.is_finite()
+        });
+        Self { scale, curve }
     }
 
-    /// The size text of `size` is drawn at.
+    /// The size text of `size` is drawn at. Sizes between two of the
+    /// curve's are interpolated; the ones past its ends grow as the end does.
     pub fn drawn(&self, size: Points) -> Points {
         match &self.curve {
-            Some(curve) => FontCurve::map(&FontCurve::SIZES, &curve.0, size),
+            Some(curve) => map_size(&FONT_CURVE_SIZES, curve, size),
             None => size * self.scale,
         }
     }
@@ -847,12 +828,12 @@ impl FontScaling {
     /// The size of text drawn at `drawn` ([`Self::drawn`]'s inverse).
     pub fn undrawn(&self, drawn: Points) -> Points {
         match &self.curve {
-            Some(curve) => FontCurve::map(&curve.0, &FontCurve::SIZES, drawn),
-            None => drawn / self.scale.max(f32::EPSILON),
+            Some(curve) => map_size(curve, &FONT_CURVE_SIZES, drawn),
+            None => drawn / self.scale,
         }
     }
 
-    /// How many times its size text of `size` is drawn at: `scale` for a
+    /// How many times its size text of `size` is drawn at: the scale for a
     /// size no text has.
     pub fn multiplier(&self, size: Points) -> f32 {
         if self.curve.is_some() && size.0.is_finite() && size > Points::ZERO {
@@ -861,6 +842,20 @@ impl FontScaling {
             self.scale
         }
     }
+}
+
+/// `size` through the line from `from` to `to`, at the same places. A size
+/// that is not a number stays one, as it does without a curve.
+fn map_size(from: &[Points; 9], to: &[Points; 9], size: Points) -> Points {
+    if size >= from[8] {
+        return size * (to[8].0 / from[8].0);
+    }
+    let next = from.partition_point(|&at| at <= size);
+    if next == 0 {
+        return size * (to[0].0 / from[0].0);
+    }
+    let along = (size - from[next - 1]).0 / (from[next] - from[next - 1]).0;
+    to[next - 1] + (to[next] - to[next - 1]) * along
 }
 
 /// The UI scales a surface takes ([`Environment::ui_scale`]): smaller or
@@ -2544,9 +2539,9 @@ mod tests {
     }
 
     use super::{
-        DatePattern, Environment, FontCurve, FontScaling, HostEnvironment, HourCycle, Idiom,
-        Languages, Locale, LocaleSettings, MeasurementSystem, Os, Points, SHORT_DATES,
-        TemperatureUnit, TimeZone, Weekday, content_type, file_mime_type,
+        DatePattern, Environment, FontScaling, HostEnvironment, HourCycle, Idiom, Languages,
+        Locale, LocaleSettings, MeasurementSystem, Os, Points, SHORT_DATES, TemperatureUnit,
+        TimeZone, Weekday, content_type, file_mime_type,
     };
 
     /// Android 16's sizes at a font size setting of 2.
@@ -2564,10 +2559,7 @@ mod tests {
 
     #[test]
     fn a_font_curve_grows_large_text_less_than_small_text() {
-        let scaling = FontScaling {
-            scale: 2.0,
-            curve: FontCurve::new(TWICE),
-        };
+        let scaling = FontScaling::new(2.0, Some(TWICE));
         for (size, drawn) in [
             (8.0, 16.0),
             (14.0, 26.0),
@@ -2585,16 +2577,14 @@ mod tests {
         }
         assert_eq!(scaling.multiplier(Points(24.0)), 1.5);
         assert_eq!(scaling.multiplier(Points(0.0)), 2.0);
-        assert_eq!(FontScaling::linear(2.0).drawn(Points(24.0)), Points(48.0));
-        assert_eq!(FontScaling::linear(2.0).undrawn(Points(48.0)), Points(24.0));
+        let linear = FontScaling::new(2.0, None);
+        assert_eq!(linear.drawn(Points(24.0)), Points(48.0));
+        assert_eq!(linear.undrawn(Points(48.0)), Points(24.0));
     }
 
     #[test]
     fn a_font_curve_takes_any_size() {
-        let scaling = FontScaling {
-            scale: 2.0,
-            curve: FontCurve::new(TWICE),
-        };
+        let scaling = FontScaling::new(2.0, Some(TWICE));
         assert!(scaling.drawn(Points(f32::NAN)).0.is_nan());
         assert!(scaling.undrawn(Points(f32::NAN)).0.is_nan());
         for size in [f32::INFINITY, f32::NEG_INFINITY] {
@@ -2608,11 +2598,12 @@ mod tests {
 
     #[test]
     fn sizes_that_do_not_grow_are_no_font_curve() {
-        assert_eq!(FontCurve::new([Points(0.0); 9]), None);
+        let linear = FontScaling::new(2.0, None);
+        assert_eq!(FontScaling::new(2.0, Some([Points(0.0); 9])), linear);
         for (at, drawn) in [(0, -1.0), (3, 24.0), (8, f32::INFINITY), (4, f32::NAN)] {
             let mut sizes = TWICE;
             sizes[at] = Points(drawn);
-            assert_eq!(FontCurve::new(sizes), None, "{sizes:?}");
+            assert_eq!(FontScaling::new(2.0, Some(sizes)), linear, "{sizes:?}");
         }
     }
 
@@ -2620,7 +2611,7 @@ mod tests {
     fn an_embedding_apps_text_size_has_no_curve() {
         let mut env = Environment {
             font_scale: 2.0,
-            font_curve: FontCurve::new(TWICE),
+            font_curve: Some(TWICE),
             ..Environment::default()
         };
         HostEnvironment::default().apply(&mut env);

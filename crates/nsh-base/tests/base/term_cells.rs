@@ -246,9 +246,7 @@ fn cells_cursor_and_rows_follow_the_users_text_size() {
     // A curve that grows text of this size less than the scale says.
     app.set_environment("fontCurve", |env| {
         env.font_scale = 2.0;
-        env.font_curve = nsh_core::platform::FontCurve::new(
-            [12.0, 15.0, 18.0, 21.0, 27.0, 30.0, 32.0, 34.0, 100.0].map(px),
-        );
+        env.font_curve = Some([12.0, 15.0, 18.0, 21.0, 27.0, 30.0, 32.0, 34.0, 100.0].map(px));
     })
     .unwrap();
     app.wait_until("curved grid reported", Duration::from_secs(5), |s| {
@@ -287,9 +285,7 @@ fn a_font_size_that_is_not_a_number_still_shows_the_text() {
 
     for curve in [
         None,
-        nsh_core::platform::FontCurve::new(
-            [16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(px),
-        ),
+        Some([16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(px)),
     ] {
         let mut config = EngineConfig {
             viewport: Size::new(px(400.0), px(700.0)),

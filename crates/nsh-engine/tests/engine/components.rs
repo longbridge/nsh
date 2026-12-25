@@ -3229,9 +3229,7 @@ fn the_apps_font_scale_overrides_the_systems() {
     engine.control().set_environment(Environment {
         font_scale: 2.0,
         // Android's at 2: large text grows less.
-        font_curve: nsh_core::platform::FontCurve::new(
-            [16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(px),
-        ),
+        font_curve: Some([16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(px)),
         color_scheme: nsh_core::platform::ColorScheme::Dark,
         ..Environment::default()
     });

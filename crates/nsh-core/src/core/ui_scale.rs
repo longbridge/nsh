@@ -50,7 +50,7 @@ impl<M: TextEngine> Core<M> {
     /// together. The app keeps its points: it is laid out in a viewport
     /// `scale` times smaller (so its breakpoints follow, as a browser's do
     /// under its zoom), and every length it reads stays its own. With
-    /// [`Core::set_font_scaling`] text grows by both. Values outside
+    /// [`Core::set_font_scale`] text grows by both. Values outside
     /// [`crate::platform::UI_SCALE_RANGE`] are held to it, and values that
     /// are not finite and positive count as 1.0.
     ///

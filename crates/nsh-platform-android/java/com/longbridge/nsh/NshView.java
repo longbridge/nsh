@@ -1280,7 +1280,7 @@ public class NshView extends FrameLayout {
         if (!java.util.Arrays.equals(previous, safe)) mounter.reportAllScreenInsets();
     }
 
-    /** The font sizes a curve is sampled at (`FontCurve::SIZES`): the points of the system's own tables. */
+    /** The font sizes a curve is sampled at (`FONT_CURVE_SIZES` in `nsh-core`): the points of the system's own tables. */
     private static final float[] CURVE_SIZES = {8, 10, 12, 14, 18, 20, 24, 30, 100};
 
     /**

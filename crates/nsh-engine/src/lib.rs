@@ -6497,10 +6497,7 @@ fn drawn_shaders(env: &mut Environment, unavailable: bool) {
 
 /// How the environment's text size grows text of each size.
 fn font_scaling(env: &Environment) -> nsh_core::platform::FontScaling {
-    nsh_core::platform::FontScaling {
-        scale: env.font_scale,
-        curve: env.font_curve,
-    }
+    nsh_core::platform::FontScaling::new(env.font_scale, env.font_curve)
 }
 
 /// What class variants read from the environment.

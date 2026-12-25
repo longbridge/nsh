@@ -656,7 +656,7 @@ fn font_sized_fitted_canvas_scales_with_enclosing_text_and_font_scale() {
         "enclosing text rebuilds with updated inline span size"
     );
 
-    c.set_font_scaling(crate::platform::FontScaling::linear(1.5));
+    c.set_font_scale(1.5);
     let batch = c.commit().unwrap();
     assert_scale(&batch, 3.6);
 

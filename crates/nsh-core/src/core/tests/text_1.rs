@@ -1487,7 +1487,7 @@ fn font_scale_scales_text_that_allows_it() {
         ],
     );
     c.commit().unwrap();
-    c.set_font_scaling(crate::platform::FontScaling::linear(2.0));
+    c.set_font_scale(2.0);
     let batch = c.commit().unwrap();
     let size = |id| {
         batch.items.iter().find_map(|i| match i {
@@ -1547,12 +1547,10 @@ fn a_font_curve_grows_each_text_by_its_size() {
     }
     apply(&mut c, ops);
     c.commit().unwrap();
-    c.set_font_scaling(crate::platform::FontScaling {
-        scale: 2.0,
-        curve: crate::platform::FontCurve::new(
-            [16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(Points),
-        ),
-    });
+    c.set_font_scaling(crate::platform::FontScaling::new(
+        2.0,
+        Some([16.0, 20.0, 24.0, 26.0, 30.0, 34.0, 36.0, 38.0, 100.0].map(Points)),
+    ));
     let batch = c.commit().unwrap();
     let fonts = |id| {
         batch.items.iter().find_map(|i| match i {
