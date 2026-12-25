@@ -38,11 +38,22 @@
 //!   is kept under the id its bundle carries, in the system's data
 //!   directory.
 //!
+//! - `nsh-macos-host --ts-lite <App.tsx> [--dev-server <ws>]` (built with
+//!   feature `tsl` and without `js`: `nsh run --vm tsl`) compiles the app
+//!   from its TypeScript sources with ts-lite and runs it, `nsh.json`
+//!   beside the entry giving its window, id and capabilities. With a dev
+//!   server it is compiled again for every build the server sends (which
+//!   says when, and the options), the assets served by the server; without
+//!   one, once, the assets read where they are.
+//!
 //! Without arguments it connects to the dev server on this machine.
 //!
 //! A library so that an app with Rust components of its own (`nsh.json`
 //! `"rust"`) builds the development host with them: its `main` calls
 //! `nsh_platform_macos::set_ui_sets` and then [`main`].
+
+#[cfg(all(target_os = "macos", not(any(feature = "js", feature = "tsl"))))]
+compile_error!("nsh-macos-host needs feature `js` or `tsl`");
 
 /// The host's Info.plist, embedded in the executable as AppKit reads it for
 /// one outside an app bundle: the host runs any app, which may let its web
@@ -65,12 +76,16 @@ pub fn main() -> std::process::ExitCode {
     std::hint::black_box(&INFO_PLIST);
 
     use nsh_platform_macos::{
-        ActivationPolicy, AppOptions, AppSource, AssetBase, Bundle, Limits, WindowDisplay, dev,
-        run_app,
+        ActivationPolicy, AppOptions, AppSource, Limits, WindowDisplay, dev, run_app,
     };
+    #[cfg(feature = "js")]
+    use nsh_platform_macos::{AssetBase, Bundle};
 
     dev::init_logging();
-    let mut source = None;
+    let mut source: Option<AppSource> = None;
+    #[cfg(feature = "tsl")]
+    let mut entry: Option<PathBuf> = None;
+    let mut name = None;
     // Named "nsh" unless `--name` names the app.
     // As the release runner runs the app: on its own.
     let mut options = AppOptions {
@@ -82,6 +97,9 @@ pub fn main() -> std::process::ExitCode {
         match arg.as_str() {
             "--" => break,
             "--dev-server" => source = args.next().map(AppSource::DevServer),
+            #[cfg(feature = "tsl")]
+            "--ts-lite" => entry = args.next().map(PathBuf::from),
+            #[cfg(feature = "js")]
             "--bundle" => {
                 let path = PathBuf::from(args.next().unwrap_or_default());
                 // SAFETY: the developer names the file to run on the
@@ -108,11 +126,7 @@ pub fn main() -> std::process::ExitCode {
                     options.app_id = id;
                 }
             }
-            "--name" => {
-                if let Some(name) = args.next().filter(|n| !n.is_empty()) {
-                    options.title = name;
-                }
-            }
+            "--name" => name = args.next().filter(|n| !n.is_empty()),
             "--icon" => options.icon = args.next().map(PathBuf::from),
             // The performance monitor over the app.
             "--fps" => options.fps = true,
@@ -161,10 +175,31 @@ pub fn main() -> std::process::ExitCode {
         }
     }
     let _launch = nsh_engine::dev_launch(args);
+    // ts-lite: the app from its entry and `nsh.json` (the window's title,
+    // size, the app's id); with a dev server, each build it sends is made
+    // from the entry again, the assets served by the server.
+    #[cfg(feature = "tsl")]
+    if let Some(entry) = entry {
+        let app = match nsh_platform_macos::ts_lite_app(&entry, &mut options, name.take()) {
+            Ok(app) => app,
+            Err(err) => {
+                log::error!("{err}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        if matches!(source, Some(AppSource::DevServer(_))) {
+            dev::set_ts_lite_entry(entry);
+        } else {
+            source = Some(app);
+        }
+    }
     let source = source.unwrap_or_else(|| {
         use nsh_dev::protocol::{DEFAULT_PORT, WS_PATH};
         AppSource::DevServer(format!("ws://127.0.0.1:{DEFAULT_PORT}{WS_PATH}"))
     });
+    if let Some(name) = name {
+        options.title = name;
+    }
     run_app(source, options)
 }
 

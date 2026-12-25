@@ -724,32 +724,41 @@ pub(crate) fn locate(
     })
 }
 
-/// The Windows development host built with ts-lite in place of QuickJS
-/// (`nsh run --vm tsl`): `NSH_TSL_HOST` when set, the app's workspace's
-/// `windows-host-tsl` for an app with crates of its own, else built from this
-/// checkout (`nsh-windows-host --no-default-features --features tsl`, the
-/// CLI's profile) and copied beside the QuickJS one as
-/// `nsh-windows-host-tsl.exe`, which the next build of either replaces.
-/// No distribution ships one yet.
-pub(crate) fn ts_lite_host() -> anyhow::Result<PathBuf> {
+/// The development host of `platform` (Windows or macOS) built with ts-lite
+/// in place of QuickJS (`nsh run --vm tsl`): `NSH_TSL_HOST` when set, the
+/// app's workspace's `windows-host-tsl` or `macos-host-tsl` for an app with
+/// crates of its own, else built from this checkout (`nsh-windows-host
+/// --no-default-features --features tsl`, the CLI's profile) and copied
+/// beside the QuickJS one as `nsh-windows-host-tsl.exe`, which the next build
+/// of either replaces. No distribution ships one yet.
+pub(crate) fn ts_lite_host(platform: Platform) -> anyhow::Result<PathBuf> {
     if let Some(path) = env::var_os("NSH_TSL_HOST") {
         return Ok(PathBuf::from(path));
     }
     // An app with crates of its own: its workspace's host on ts-lite.
     if let Some(app) = crate::rust_app::current() {
-        return app.ts_lite_host();
+        return app.ts_lite_host(platform);
     }
+    let (package, exe, what) = match platform {
+        Platform::Windows => (
+            "nsh-windows-host",
+            ".exe",
+            "the Windows host with ts-lite",
+        ),
+        Platform::MacOs => ("nsh-macos-host", "", "the macOS host with ts-lite"),
+        _ => bail!("no host of this platform is built with ts-lite yet"),
+    };
     let Some(build) = cli_build() else {
         bail!(
             "--vm tsl runs a host built from an nsh checkout (or NSH_TSL_HOST): \
-             cargo build -p nsh-windows-host --no-default-features --features tsl"
+             cargo build -p {package} --no-default-features --features tsl"
         );
     };
     let profile = build.bin.file_name().context("cli profile dir")?;
     let mut args = vec![
         "build",
         "-p",
-        "nsh-windows-host",
+        package,
         "--no-default-features",
         "--features",
         "tsl",
@@ -760,11 +769,11 @@ pub(crate) fn ts_lite_host() -> anyhow::Result<PathBuf> {
         Some(other) => args.extend(["--profile", other]),
         None => bail!("cli profile dir is not UTF-8"),
     }
-    cargo(&build.root, &args, "the Windows host with ts-lite")?;
-    let built = build.bin.join("nsh-windows-host.exe");
-    let copy = build.bin.join("nsh-windows-host-tsl.exe");
-    fs::copy(&built, &copy).with_context(|| format!("copy {}", built.display()))?;
-    Ok(copy)
+    cargo(&build.root, &args, what)?;
+    stable_copy(
+        &build.bin.join(format!("{package}{exe}")),
+        &build.bin.join(format!("{package}-tsl{exe}")),
+    )
 }
 
 /// A copy of the executable `built` at `copy` that changes only when the

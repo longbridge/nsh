@@ -534,7 +534,7 @@ enum Command {
         /// The VM the app runs on: `quickjs` (its JS bundle, from the dev
         /// server) or `tsl` (an experiment: compiled from its TypeScript
         /// sources by ts-lite, in a host built for it from this checkout;
-        /// `--target windows`, no hot reload, no app crates yet).
+        /// `--target windows` or `macos`, no hot reload).
         #[arg(long, value_enum, default_value_t = run::Vm::Quickjs)]
         vm: run::Vm,
     },

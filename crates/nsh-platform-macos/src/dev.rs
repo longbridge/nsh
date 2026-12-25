@@ -36,7 +36,9 @@ use nsh_dev::{
     DevClient, DevEvent, HostInfo,
     protocol::{BundleFormat, HostPlatform},
 };
-use nsh_engine::{App, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy};
+#[cfg(feature = "js")]
+use nsh_engine::BYTECODE_VERSION;
+use nsh_engine::{App, Bundle, HotUpdate, Limits, Policy};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
     runtime::AnyObject, sel,
@@ -59,6 +61,28 @@ use crate::{app::AppView, image::AssetBase};
 /// dev server once connected. Call first thing in a development host.
 pub fn init_logging() {
     nsh_dev::logging::init();
+}
+
+/// The entry module of the app a ts-lite host runs ([`set_ts_lite_entry`]).
+#[cfg(feature = "tsl")]
+static TS_LITE_ENTRY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Runs each build the dev server sends as the app whose entry module is
+/// `entry`, compiled by ts-lite from its sources on disk (`nsh run --vm
+/// tsl`): the server's bundle says when (and with which `nsh.json`
+/// options), its JS is not run. Hot patches are left for the full build
+/// that follows them. Call before [`crate::run_app`].
+#[cfg(feature = "tsl")]
+pub fn set_ts_lite_entry(entry: std::path::PathBuf) {
+    let _ = TS_LITE_ENTRY.set(entry);
+}
+
+/// The ts-lite app's entry, when this host runs one.
+fn ts_lite_entry() -> Option<&'static std::path::Path> {
+    #[cfg(feature = "tsl")]
+    return TS_LITE_ENTRY.get().map(std::path::PathBuf::as_path);
+    #[cfg(not(feature = "tsl"))]
+    None
 }
 
 thread_local! {
@@ -151,7 +175,12 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
 
     let mut host = HostInfo::new(HostPlatform::MacOs);
     host.device = device_name();
-    host.bytecode_version = BYTECODE_VERSION.to_owned();
+    // (None without QuickJS: the server then sends source, which a ts-lite
+    // host does not run.)
+    #[cfg(feature = "js")]
+    {
+        host.bytecode_version = BYTECODE_VERSION.to_owned();
+    }
     host.ui_sets = crate::app::ui_sets()
         .iter()
         .flat_map(nsh_core::element::Registry::sets)
@@ -358,14 +387,19 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             application,
         } => {
             hide_status(ui);
-            let mut bundle = match format {
+            let mut bundle = match (ts_lite_entry(), format) {
+                #[cfg(feature = "tsl")]
+                (Some(entry), _) => match Bundle::read_ts_lite(entry) {
+                    Ok(bundle) => bundle.with_policy(Policy::development()),
+                    Err(err) => return show_error(ui, "Cannot read the app", &err, true),
+                },
                 // SAFETY: compiled for this runtime's bytecode version (the
                 // handshake) by the dev server the developer connected to,
                 // a trusted source (docs/dev/sandbox.md).
-                BundleFormat::Bytecode => {
+                (_, BundleFormat::Bytecode) => {
                     unsafe { Bundle::bytecode(bytes) }.with_policy(Policy::development())
                 }
-                BundleFormat::Source => match String::from_utf8(bytes) {
+                (_, BundleFormat::Source) => match String::from_utf8(bytes) {
                     Ok(code) => Bundle::source(code).with_policy(Policy::development()),
                     Err(_) => {
                         return show_error(
@@ -377,15 +411,21 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                     }
                 },
             };
-            if let Some(map) = source_map {
+            if let Some(map) = source_map.filter(|_| ts_lite_entry().is_none()) {
                 bundle = bundle.with_source_map(map);
             }
             // The window is open already: the engine applies its
             // attributes with the first commit.
             bundle = bundle
                 .with_main_window(window.as_deref())
-                .with_application(application.as_deref())
-                .with_extensions(dev_extensions(extensions));
+                .with_application(application.as_deref());
+            // (Extension packages run on QuickJS only.)
+            #[cfg(feature = "js")]
+            {
+                bundle = bundle.with_extensions(dev_extensions(extensions));
+            }
+            #[cfg(not(feature = "js"))]
+            drop(extensions);
             bundle = match bundle
                 .with_url_schemes(url_schemes)
                 .with_app_id(app_id.as_deref())
@@ -423,6 +463,10 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             code,
             source_map,
         } => {
+            if ts_lite_entry().is_some() {
+                // (ts-lite has no hot update: the build's bundle follows.)
+                return;
+            }
             let view = {
                 let ui = ui.borrow();
                 if ui.running != Some((session, base)) {
@@ -1020,6 +1064,7 @@ fn hide_error(ui: &RefCell<DevUi>) {
 
 /// The extensions the dev server sends with the app (`nsh run --extension`),
 /// as the engine runs them: from source, on no trial.
+#[cfg(feature = "js")]
 fn dev_extensions(
     extensions: Vec<nsh_dev::protocol::DevExtension>,
 ) -> Vec<nsh_engine::LaunchedExtension> {

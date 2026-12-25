@@ -32,6 +32,10 @@ pub mod perf;
 mod script;
 #[cfg(all(feature = "tsl", not(feature = "js-core")))]
 mod script_tsl;
+#[cfg(feature = "tsl")]
+mod ts_lite;
+#[cfg(feature = "tsl")]
+pub use ts_lite::TsLiteApp;
 #[cfg_attr(not(feature = "shader"), path = "shader_off.rs")]
 pub mod shader;
 mod shader_frame;

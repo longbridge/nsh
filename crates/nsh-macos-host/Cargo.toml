@@ -12,12 +12,45 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["js"]
+# Apps' JS bundles on QuickJS, from the dev server (`--dev-server`) or a file
+# (`--bundle`).
+js = [
+    "parts",
+    "nsh-platform-macos/js",
+    "nsh-platform-macos/zlib",
+    "nsh-platform-macos/crypto",
+    "nsh-platform-macos/websocket",
+    "nsh-platform-macos/updater",
+    "nsh-engine/js",
+]
+# Apps compiled from their TypeScript sources by ts-lite (`--ts-lite
+# <App.tsx>`, with `--dev-server` reloading on every build) in place of
+# QuickJS: build with `--no-default-features --features tsl` (`nsh run --vm
+# tsl`). Without the parts only QuickJS has (`zlib`, `crypto`, `websocket`,
+# `updater`).
+tsl = ["parts", "nsh-platform-macos/tsl"]
+# The development client and the parts of `nsh/base` either VM's host has.
+parts = [
+    "dep:nsh-dev",
+    "nsh-platform-macos/dev",
+    "nsh-platform-macos/shader",
+    "nsh-platform-macos/editor",
+    "nsh-platform-macos/rich-editor",
+    "nsh-platform-macos/plot",
+    "nsh-platform-macos/term",
+    "nsh-platform-macos/highlight",
+    "nsh-platform-macos/math",
+    "nsh-platform-macos/emoji-picker",
+    "nsh-platform-macos/svg",
+]
 
 [dependencies]
 log.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-base.workspace = true
-nsh-platform-macos = { workspace = true, features = ["dev"] }
-nsh-dev.workspace = true
-nsh-engine = { workspace = true, features = ["js"] }
+nsh-platform-macos.workspace = true
+nsh-dev = { workspace = true, optional = true }
+nsh-engine.workspace = true

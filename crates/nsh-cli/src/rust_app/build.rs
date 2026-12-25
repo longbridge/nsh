@@ -346,11 +346,17 @@ impl RustApp {
         self.host(platform, runner, triple)
     }
 
-    /// The Windows development host on ts-lite with the app's crates
-    /// (`nsh run --vm tsl`): the workspace's `windows-host-tsl`.
-    pub(crate) fn ts_lite_host(&self) -> anyhow::Result<PathBuf> {
-        let triple = crate::runtime::build_target(Platform::Windows, None, None)?;
-        let package = self.bin(super::workspace::TS_LITE_HOST);
+    /// The development host of `platform` on ts-lite with the app's crates
+    /// (`nsh run --vm tsl`): the workspace's `windows-host-tsl` or
+    /// `macos-host-tsl`.
+    pub(crate) fn ts_lite_host(&self, platform: Platform) -> anyhow::Result<PathBuf> {
+        let (dir, what) = match platform {
+            Platform::Windows => ("windows-host-tsl", "the Windows host with ts-lite"),
+            Platform::MacOs => ("macos-host-tsl", "the macOS host with ts-lite"),
+            _ => anyhow::bail!("no host of this platform is built with ts-lite yet"),
+        };
+        let triple = crate::runtime::build_target(platform, None, None)?;
+        let package = self.bin(dir);
         let release = RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed) && !self.shared;
         self.build_profiled(
             &self.workspace,
@@ -359,7 +365,7 @@ impl RustApp {
             release,
             None,
             &[],
-            "the Windows host with ts-lite",
+            what,
         )
     }
 

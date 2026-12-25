@@ -444,7 +444,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             hide_status(ui);
             let mut bundle = match (ts_lite_entry(), format) {
                 #[cfg(feature = "tsl")]
-                (Some(entry), _) => match crate::ts_lite::ts_lite_bundle(entry) {
+                (Some(entry), _) => match Bundle::read_ts_lite(entry) {
                     Ok(bundle) => bundle.with_policy(Policy::development()),
                     Err(err) => return show_error(ui, "Cannot read the app", &err, true),
                 },

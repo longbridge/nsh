@@ -230,8 +230,8 @@ pub(crate) enum Vm {
     Tsl,
 }
 
-/// `nsh run --vm tsl`: the app on ts-lite in the Windows development host
-/// built for it ([`crate::runtime::ts_lite_host`]), given the entry's path
+/// `nsh run --vm tsl`: the app on ts-lite in the Windows or macOS development
+/// host built for it ([`crate::runtime::ts_lite_host`]), given the entry's path
 /// and the dev server: each build the server makes says when to compile
 /// the app again from its sources (and with which `nsh.json` options), its
 /// JS is not run; the host's log comes to this terminal through the server.
@@ -242,8 +242,8 @@ pub(crate) fn run_ts_lite(
     flags: HostFlags,
     window: HostWindow<'_>,
 ) -> anyhow::Result<()> {
-    if target != Target::Windows {
-        bail!("--vm tsl needs --target windows (the only host built with ts-lite yet)");
+    if !matches!(target, Target::Windows | Target::Macos) {
+        bail!("--vm tsl needs --target windows or macos (the hosts built with ts-lite yet)");
     }
     if crate::rust_app::is_root(entry) {
         bail!("--vm tsl runs TSX apps (this one's root is Rust: nsh.json \"root\")");
@@ -251,8 +251,8 @@ pub(crate) fn run_ts_lite(
     if flags.limits.is_some() || flags.sign.is_some() || flags.points_per_cell.is_some() {
         bail!("--vm tsl takes none of --limits, --sign, --points-per-cell");
     }
-    if window.headless || window.name.is_some() {
-        bail!("--vm tsl takes neither --headless nor --name");
+    if window.headless {
+        bail!("--vm tsl takes no --headless");
     }
     window.check(target, false)?;
     if let Some(size) = window.size {
@@ -263,14 +263,32 @@ pub(crate) fn run_ts_lite(
     let entry = crate::entry::resolve(entry)?;
     let entry = dunce::canonicalize(&entry).with_context(|| format!("{}", entry.display()))?;
     let work = nsh_bundler::app_dir::app_dir_of(&entry).join(".nsh");
-    let host = crate::runtime::ts_lite_host()?;
+    let host = crate::runtime::ts_lite_host(target.platform())?;
     let session = DevSession::start(&entry, listen, false, None, None)?;
+    // On macOS as `run` starts its host: named and with the app's icon.
+    let (host, own, what) = if target == Target::Macos {
+        let config = crate::package::read_config_or_default_on_parse_error(&entry)?;
+        let (app_name, id) = crate::package::name_and_id(&entry, &config);
+        let name = window.name.unwrap_or(&app_name);
+        let assets = crate::build::crate_assets_for(nsh_core::platform::Os::MacOs);
+        let signed = work.join("signed");
+        let host = prepare_macos_dev_host(&work, &signed, host, name, &id, None, &assets)?;
+        let mut own = ["--name", name, "--app-id", &id]
+            .map(std::ffi::OsString::from)
+            .to_vec();
+        own.extend(["-ApplePersistenceIgnoreState".into(), "YES".into()]);
+        own.extend(config.macos_host_args(&work).into_iter().map(Into::into));
+        (host, own, "the macOS host with ts-lite")
+    } else {
+        (host, Vec::new(), "the Windows host with ts-lite")
+    };
     let mut command = Command::new(&host);
     command.env("NSH_DEV_APP_DIR", work.parent().expect("source directory"));
     command
         .args(["--dev-server", &session.local_url()])
         .arg("--ts-lite")
-        .arg(&entry);
+        .arg(&entry)
+        .args(own);
     if flags.trace {
         command.arg("--trace");
     }
@@ -278,7 +296,7 @@ pub(crate) fn run_ts_lite(
         command.arg("--fps");
     }
     command.args(window.args()).arg("--").args(&flags.app_args);
-    run_local(&session, &mut command, "the Windows host with ts-lite")
+    run_local(&session, &mut command, what)
 }
 
 fn validate_listen(listen: crate::dev::Listen, target: Target) -> anyhow::Result<()> {

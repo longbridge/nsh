@@ -72,6 +72,8 @@ mod text;
 mod text_input;
 mod transition;
 mod tray;
+#[cfg(feature = "tsl")]
+mod ts_lite;
 mod view;
 mod visual;
 mod window;
@@ -92,6 +94,8 @@ pub use objc2_foundation;
 pub use crate::app::host_profile;
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
+#[cfg(feature = "tsl")]
+pub use crate::ts_lite::ts_lite_app;
 pub use crate::{
     app::{
         ActivationPolicy, AppOptions, AppSource, AppView, WindowDisplay, quit_app, run_app,
