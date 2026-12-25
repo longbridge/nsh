@@ -50,6 +50,7 @@ mod test_attach;
 mod test_host;
 mod test_ios;
 mod test_web;
+mod tsl;
 mod ui;
 mod updater;
 mod web;
@@ -185,6 +186,10 @@ enum Command {
         /// (`Screen.js`, ...), loaded on demand: how web apps are published.
         #[arg(long)]
         split: bool,
+        /// `tsl` (an experiment): the app's TypeScript is checked by ts-lite
+        /// first, and may use what only its language has.
+        #[arg(long, value_enum, default_value_t = run::Vm::Quickjs)]
+        vm: run::Vm,
     },
     /// Run an app's tests headless: its test files (`*.test.tsx`,
     /// `*.test.ts`, importing `nsh/test`), each test opening the app on an
@@ -534,7 +539,8 @@ enum Command {
         /// The VM the app runs on: `quickjs` (its JS bundle, from the dev
         /// server) or `tsl` (an experiment: compiled from its TypeScript
         /// sources by ts-lite, in a host built for it from this checkout;
-        /// `--target windows` or `macos`, no hot reload).
+        /// `--target windows` or `macos`, no hot reload). With `--target
+        /// web` ts-lite checks the sources, and the browser runs their JS.
         #[arg(long, value_enum, default_value_t = run::Vm::Quickjs)]
         vm: run::Vm,
     },
@@ -912,6 +918,10 @@ struct PackageArgs {
     /// What to build for.
     #[arg(long, value_enum)]
     target: package::PackageTarget,
+    /// `tsl` (an experiment, `--target web`): the app's TypeScript is
+    /// checked by ts-lite first, and may use what only its language has.
+    #[arg(long, value_enum, default_value_t = run::Vm::Quickjs)]
+    vm: run::Vm,
     /// Output directory.
     #[arg(short, long, default_value = ".nsh/out")]
     out: PathBuf,
@@ -1689,7 +1699,11 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             out,
             release,
             split,
+            vm,
         } => {
+            if vm == run::Vm::Tsl {
+                tsl::check_builds()?;
+            }
             check::advise(&entry);
             build::build(&entry, &out, release, split)
         }
@@ -1792,6 +1806,7 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             let PackageArgs {
                 entry,
                 target,
+                vm,
                 out,
                 name,
                 id,
@@ -1812,6 +1827,12 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 asset_url,
                 shared_runtime,
             } = *args;
+            if vm == run::Vm::Tsl {
+                if target != package::PackageTarget::Web {
+                    anyhow::bail!("--vm tsl packages apps for --target web (yet)");
+                }
+                tsl::check_builds()?;
+            }
             check::advise(&entry);
             let mut config = package::read_config(&entry)?;
             config.name = name.or(config.name);
@@ -1871,7 +1892,9 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 ios_device::set_signing(sign.clone(), profile);
             }
             dev::set_auto_reload(auto_reload);
-            if vm == run::Vm::Tsl {
+            if vm == run::Vm::Tsl && target == run::Target::Web {
+                tsl::check_builds()?;
+            } else if vm == run::Vm::Tsl {
                 if !extensions.is_empty() {
                     anyhow::bail!(
                         "--vm tsl runs no --extension (extension packages run on QuickJS)"

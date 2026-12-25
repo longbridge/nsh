@@ -6,8 +6,8 @@
 //! queue [`Op`]s; [`App::take_ops`] hands them to the engine, and
 //! [`App::dispatch_event`] gives the core's events to the handlers.
 //!
-//! Prop and style values cross as JSON (`JSON.stringify` in the runtime,
-//! decoded here with the core's decoders through [`HostInput`]).
+//! Prop and style values are read where they are ([`value`]), with the
+//! core's decoders through [`HostInput`].
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
@@ -16,11 +16,12 @@ use nsh_core::{
     js::host::{HostCx, HostInput, HostList, HostProps},
     platform::{ColorScheme, Environment, Idiom},
 };
-use ts_lite::{HostModule, Project, Root, Transforms, TsFunc, Vm};
+use ts_lite::{AnyValue, HostModule, Project, Root, Transforms, TsFunc, Vm};
 
 mod animation;
 mod assets;
 mod canvas;
+pub mod check;
 mod desktop;
 mod json_host;
 mod keymap;
@@ -29,9 +30,11 @@ mod stubs;
 mod style;
 mod tokens;
 mod ui_sets;
+mod value;
 mod web;
 
 pub use canvas::{LineExtentMeasurer, TextMeasurer};
+use value::{Js, PropValue};
 
 const REACTIVE: &str = include_str!("../runtime/reactive.ts");
 const RT: &str = include_str!("../runtime/rt.ts");
@@ -78,9 +81,10 @@ struct Shared {
     ops: Vec<Op>,
     /// The tags of the elements made, for decoding their props.
     tags: HashMap<NodeId, Tag>,
-    /// The parents of the nodes inserted (`isAncestorOf`, for the touch
-    /// responder).
-    parents: HashMap<NodeId, NodeId>,
+    /// The nodes collected since the last [`App::take_ops`].
+    released: Released,
+    /// Told of the nodes collected, for what the runtime keeps by id.
+    forget: Option<Root<TsFunc<(Vec<f64>,), ()>>>,
     dispatcher: Option<Root<Dispatcher>>,
     warned: std::collections::HashSet<String>,
     /// The UI sets' components.
@@ -88,7 +92,7 @@ struct Shared {
     /// What the platform reports (`platform`, `colorScheme()`).
     env: Environment,
     /// Told when [`Shared::env`] changes (the runtime's signal).
-    env_listener: Option<Root<TsFunc<(), ()>>>,
+    env_listener: Option<Root<TsFunc<(String,), ()>>>,
     /// Whether the platform's performance monitor measures
     /// (`fpsEnabled()`), and what it measured last (`perfStats()`, JSON).
     perf_monitor: bool,
@@ -140,6 +144,23 @@ struct Shared {
     keymap: keymap::Keymap,
     /// The web globals' requests (`fetch`).
     web: web::Web,
+}
+
+/// See [`Shared::released`]: apart from [`Shared`], which a host function
+/// may be using when a collection runs.
+type Released = Rc<RefCell<Vec<NodeId>>>;
+
+/// What an element or text of the runtime holds (`ViewNode.held`): dropped
+/// when it is collected, it has the core free the node.
+struct Held {
+    id: NodeId,
+    released: Released,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.released.borrow_mut().push(self.id);
+    }
 }
 
 /// See [`Shared::frames`].
@@ -262,6 +283,107 @@ fn public_modules(
     ]
 }
 
+/// The VM apps are compiled in: the runtime's modules, and those `generated`
+/// makes of the UI sets, given the modules whose names their declarations
+/// may use ([`ui_sets::modules`]).
+fn new_vm(
+    path: &str,
+    shared: &Rc<RefCell<Shared>>,
+    app_tokens: &nsh_core::element::Tokens,
+    generated: impl FnOnce(&[(&str, std::collections::HashSet<String>)]) -> Vec<(String, String)>,
+) -> Result<Vm, Error> {
+    let mut vm = Vm::new();
+    // ts-lite's `path`, `crypto` and `zlib` (nsh's `fs/promises`, `os`,
+    // `process` come from its registries below).
+    vm.register_extension(tsl_std_path::entry)
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_extension(tsl_std_crypto::entry)
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_extension(tsl_std_zlib::entry)
+        .map_err(|e| Error(e.to_string()))?;
+    // Asset imports, from the entry's directory (the app's root).
+    let root = std::path::Path::new(path)
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    vm.set_project(Project {
+        transforms: Transforms(vec![Arc::new(nsh_jsx::NshJsx {
+            jsx_types: "nsh:types".into(),
+            ..Default::default()
+        })]),
+        file_modules: ts_lite::FileModules(Some(Arc::new(move |file: &str| {
+            assets::module(&root, file)
+        }))),
+        global_files: vec!["nsh:globals".into()],
+        ..Default::default()
+    });
+    vm.set_console(|error, line| {
+        if error {
+            log::error!(target: "js", "{line}");
+        } else {
+            log::info!(target: "js", "{line}");
+        }
+    });
+    vm.register_module(native_module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_module(desktop::module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_module(canvas::module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_module(animation::module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_module(keymap::module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_module(web::module(shared))
+        .map_err(|e| Error(e.to_string()))?;
+    vm.register_ts_module("nsh:canvas-ops", canvas::ops_module())
+        .map_err(|e| Error(format!("nsh:canvas-ops: {e}")))?;
+    for (name, source) in [
+        ("nsh:globals", GLOBALS),
+        ("nsh:types", TYPES),
+        ("nsh-reactive", REACTIVE),
+        ("nsh:rt", RT),
+        ("nsh:components", COMPONENTS),
+        ("nsh:navigation", NAVIGATION),
+        ("nsh:back", BACK),
+        ("nsh:canvas", canvas::SOURCE),
+        ("nsh:animated", ANIMATED),
+        ("nsh:resource", RESOURCE),
+        ("nsh:mobile", MOBILE),
+        ("nsh:keymap", KEYMAP),
+        ("nsh:web", WEB),
+    ] {
+        vm.register_ts_module(name, source)
+            .map_err(|e| Error(format!("{name}: {e}")))?;
+    }
+    let mut nsh_names = stubs::exported_names(NSH);
+    nsh_names.extend(stubs::exported_names(NSH_DECL));
+    let mut desktop_names = stubs::exported_names(DESKTOP);
+    desktop_names.extend(stubs::exported_names(DESKTOP_DECL));
+    let known = [
+        ("nsh:types", stubs::exported_names(TYPES)),
+        ("nsh", nsh_names),
+        ("nsh/desktop", desktop_names),
+    ];
+    let generated = generated(&known);
+    let nsh_impl = with_rust_modules(NSH, "nsh:rust", &generated);
+    let desktop_impl = with_rust_modules(DESKTOP, "nsh/desktop:rust", &generated);
+    let public = public_modules(app_tokens, &nsh_impl, &desktop_impl);
+    let runtime = [
+        ("nsh:impl".to_owned(), nsh_impl.clone()),
+        ("nsh/desktop:impl".to_owned(), desktop_impl.clone()),
+    ];
+    for (name, source) in generated
+        .into_iter()
+        .chain(runtime)
+        .chain(public.into_iter().map(|(n, s)| (n.to_owned(), s)))
+    {
+        vm.register_ts_module(&name, &source)
+            .map_err(|e| Error(format!("{name}: {e}")))?;
+    }
+    Ok(vm)
+}
+
 /// A running app.
 pub struct App {
     vm: Vm,
@@ -337,84 +459,10 @@ impl App {
             classes,
             ..Shared::default()
         }));
-        let mut vm = Vm::new();
-        // ts-lite's `path`, `crypto` and `zlib` (nsh's `fs/promises`, `os`,
-        // `process` come from its registries below).
-        vm.register_extension(tsl_std_path::entry)
-            .map_err(|e| Error(e.to_string()))?;
-        vm.register_extension(tsl_std_crypto::entry)
-            .map_err(|e| Error(e.to_string()))?;
-        vm.register_extension(tsl_std_zlib::entry)
-            .map_err(|e| Error(e.to_string()))?;
-        // Asset imports, from the entry's directory (the app's root).
-        let root = std::path::Path::new(path)
-            .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_default();
-        vm.set_project(Project {
-            transforms: Transforms(vec![Arc::new(nsh_jsx::NshJsx {
-                jsx_types: "nsh:types".into(),
-                ..Default::default()
-            })]),
-            file_modules: ts_lite::FileModules(Some(Arc::new(move |file: &str| {
-                assets::module(&root, file)
-            }))),
-            global_files: vec!["nsh:globals".into()],
-            ..Default::default()
-        });
-        vm.set_console(|error, line| {
-            if error {
-                log::error!(target: "js", "{line}");
-            } else {
-                log::info!(target: "js", "{line}");
-            }
-        });
-        vm.register_module(native_module(&shared))
-            .map_err(|e| Error(e.to_string()))?;
-        vm.register_module(desktop::module(&shared))
-            .map_err(|e| Error(e.to_string()))?;
-        vm.register_module(canvas::module(&shared))
-            .map_err(|e| Error(e.to_string()))?;
-        vm.register_module(animation::module(&shared))
-            .map_err(|e| Error(e.to_string()))?;
-        vm.register_module(keymap::module(&shared))
-            .map_err(|e| Error(e.to_string()))?;
-        vm.register_module(web::module(&shared))
-            .map_err(|e| Error(e.to_string()))?;
-        vm.register_ts_module("nsh:canvas-ops", canvas::ops_module())
-            .map_err(|e| Error(format!("nsh:canvas-ops: {e}")))?;
-        for (name, source) in [
-            ("nsh:globals", GLOBALS),
-            ("nsh:types", TYPES),
-            ("nsh-reactive", REACTIVE),
-            ("nsh:rt", RT),
-            ("nsh:components", COMPONENTS),
-            ("nsh:navigation", NAVIGATION),
-            ("nsh:back", BACK),
-            ("nsh:canvas", canvas::SOURCE),
-            ("nsh:animated", ANIMATED),
-            ("nsh:resource", RESOURCE),
-            ("nsh:mobile", MOBILE),
-            ("nsh:keymap", KEYMAP),
-            ("nsh:web", WEB),
-        ] {
-            vm.register_ts_module(name, source)
-                .map_err(|e| Error(format!("{name}: {e}")))?;
-        }
-        let mut nsh_names = stubs::exported_names(NSH);
-        nsh_names.extend(stubs::exported_names(NSH_DECL));
-        let mut desktop_names = stubs::exported_names(DESKTOP);
-        desktop_names.extend(stubs::exported_names(DESKTOP_DECL));
-        let known = [
-            ("nsh:types", stubs::exported_names(TYPES)),
-            ("nsh", nsh_names),
-            ("nsh/desktop", desktop_names),
-        ];
-        let generated = ui_sets::modules(ui_sets, &known);
-        let nsh_impl = with_rust_modules(NSH, "nsh:rust", &generated);
-        let desktop_impl = with_rust_modules(DESKTOP, "nsh/desktop:rust", &generated);
         let app_tokens = tokens::app_tokens(path);
-        let public = public_modules(&app_tokens, &nsh_impl, &desktop_impl);
+        let mut vm = new_vm(path, &shared, &app_tokens, |known| {
+            ui_sets::modules(ui_sets, known)
+        })?;
         // The app's theme: `token()` reads it at once, the core (classes,
         // Rust components) once this op reaches it.
         {
@@ -436,25 +484,23 @@ impl App {
                 });
             }
         }
-        let runtime = [
-            ("nsh:impl".to_owned(), nsh_impl.clone()),
-            ("nsh/desktop:impl".to_owned(), desktop_impl.clone()),
-        ];
-        for (name, source) in generated
-            .into_iter()
-            .chain(runtime)
-            .chain(public.into_iter().map(|(n, s)| (n.to_owned(), s)))
-        {
-            vm.register_ts_module(&name, &source)
-                .map_err(|e| Error(format!("{name}: {e}")))?;
-        }
         let started = std::time::Instant::now();
-        vm.load(path, source).map_err(|e| Error(e.to_string()))?;
+        // Compiled once for each version of the app, where the engine keeps
+        // what can be made again. (The JSX transform has no settings that
+        // change.)
+        match nsh_core::cache_dir() {
+            Some(dir) => vm
+                .load_cached(path, source, &dir.join("tsl"), "nsh")
+                .map(drop),
+            None => vm.load(path, source),
+        }
+        .map_err(|e| Error(e.to_string()))?;
         let t = vm.load_timings();
         log::info!(
-            "{path} started in {:.1?}: compile {:.1?}, native code {:.1?}, top level {:.1?}",
+            "{path} started in {:.1?}: compile {:.1?}, from the cache {:.1?}, native code {:.1?}, top level {:.1?}",
             started.elapsed(),
             t.compile,
+            t.decode,
             t.jit,
             t.init
         );
@@ -463,7 +509,33 @@ impl App {
 
     /// Moves the ops queued since the last call to `out`.
     pub fn take_ops(&mut self, out: &mut Vec<Op>) {
-        out.append(&mut self.shared.borrow_mut().ops);
+        let released = {
+            let mut s = self.shared.borrow_mut();
+            out.append(&mut s.ops);
+            std::mem::take(&mut *s.released.borrow_mut())
+        };
+        if released.is_empty() {
+            return;
+        }
+        let forget = {
+            let mut s = self.shared.borrow_mut();
+            for id in &released {
+                s.tags.remove(id);
+            }
+            if !s.bound_props.is_empty() {
+                s.bound_props.retain(|(id, _)| !released.contains(id));
+            }
+            s.forget.take()
+        };
+        out.extend(released.iter().map(|&id| Op::Release { id }));
+        if let Some(forget) = forget {
+            let ids = released.iter().map(|&id| f64::from(id)).collect();
+            let result = forget.call(&mut self.vm, (ids,));
+            self.shared.borrow_mut().forget = Some(forget);
+            if let Err(e) = result {
+                log::error!(target: "js", "uncaught: {e}");
+            }
+        }
     }
 
     /// Whether ops are waiting.
@@ -511,7 +583,7 @@ impl App {
             desktop::call(&mut self.vm, &self.shared, what, nsh_core::ROOT_ID, json);
         }
         if changed {
-            self.environment_changed();
+            self.environment_changed("environment");
         }
     }
 
@@ -521,7 +593,7 @@ impl App {
         let changed =
             std::mem::replace(&mut self.shared.borrow_mut().perf_monitor, enabled) != enabled;
         if changed {
-            self.environment_changed();
+            self.environment_changed("monitor");
         }
     }
 
@@ -540,7 +612,7 @@ impl App {
         let changed =
             std::mem::replace(&mut self.shared.borrow_mut().perf_stats, json.clone()) != json;
         if changed {
-            self.environment_changed();
+            self.environment_changed("monitor");
         }
     }
 
@@ -554,7 +626,7 @@ impl App {
             changed
         };
         if changed {
-            self.environment_changed();
+            self.environment_changed("tokens");
         }
     }
 
@@ -564,7 +636,7 @@ impl App {
         let changed =
             std::mem::replace(&mut self.shared.borrow_mut().appearance, appearance) != appearance;
         if changed {
-            self.environment_changed();
+            self.environment_changed("environment");
         }
     }
 
@@ -576,17 +648,17 @@ impl App {
         };
         let changed = self.shared.borrow_mut().input_modality.replace(name) != Some(name);
         if changed {
-            self.environment_changed();
+            self.environment_changed("modality");
         }
     }
 
-    /// Tells the runtime the environment changed (its signal; the
-    /// accessors read again).
-    fn environment_changed(&mut self) {
+    /// Tells the runtime that `what` of the environment changed (a signal of
+    /// `runtime/nsh.ts`: `environment`, `tokens`, `monitor`, `modality`).
+    fn environment_changed(&mut self, what: &str) {
         let Some(listener) = self.shared.borrow_mut().env_listener.take() else {
             return;
         };
-        let result = listener.call(&mut self.vm, ());
+        let result = listener.call(&mut self.vm, (what.to_owned(),));
         self.shared.borrow_mut().env_listener = Some(listener);
         if let Err(e) = result {
             log::error!(target: "js", "uncaught: {e}");
@@ -866,6 +938,20 @@ fn payload_json(kind: EventKind, payload: &EventPayload) -> String {
 fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let module = HostModule::new("native:nsh");
     let s = shared.clone();
+    // (Constructed for each node made: the core frees it with the object.)
+    let released = s.borrow().released.clone();
+    let module = module.class(ts_lite::HostClass::<Held>::new("Held").constructor(
+        move |id: f64| Held {
+            id: id as NodeId,
+            released: released.clone(),
+        },
+    ));
+    let module = module.func("setForget", {
+        let s = shared.clone();
+        move |cx: &mut ts_lite::HostCx, f: TsFunc<(Vec<f64>,), ()>| {
+            s.borrow_mut().forget = Some(Root::new(cx, &f));
+        }
+    });
     let module = module.func("create", move |id: f64, tag: String| {
         let id = id as NodeId;
         let tag = Tag::from_name(&tag).unwrap_or(Tag::View);
@@ -890,7 +976,6 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let s = shared.clone();
     let module = module.func("insertNode", move |parent: f64, child: f64, before: f64| {
         let mut s = s.borrow_mut();
-        s.parents.insert(child as NodeId, parent as NodeId);
         s.ops.push(Op::Insert {
             parent: parent as NodeId,
             child: child as NodeId,
@@ -899,12 +984,10 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     });
     let s = shared.clone();
     let module = module.func("removeNode", move |parent: f64, child: f64| {
-        let mut s = s.borrow_mut();
-        let (parent, child) = (parent as NodeId, child as NodeId);
-        if s.parents.get(&child) == Some(&parent) {
-            s.parents.remove(&child);
-        }
-        s.ops.push(Op::Remove { parent, child });
+        s.borrow_mut().ops.push(Op::Remove {
+            parent: parent as NodeId,
+            child: child as NodeId,
+        });
     });
     let s = shared.clone();
     let module = module.func("listen", move |id: f64, name: String, on: bool| {
@@ -919,23 +1002,15 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         }
     });
     let s = shared.clone();
-    let module = module.func("setProp", move |id: f64, name: String, json: String| {
-        let id = id as NodeId;
-        let value = if json.is_empty() {
-            serde_json::Value::Null
-        } else {
-            match serde_json::from_str(&json) {
-                Ok(v) => v,
-                Err(e) => {
-                    s.borrow_mut().warn(format!("prop `{name}`: {e}"));
-                    return;
-                }
-            }
-        };
-        let mut s = s.borrow_mut();
-        let tag = s.tags.get(&id).copied();
-        decode_prop(&mut s, id, tag, &name, Json(value));
-    });
+    let module = module.func(
+        "setProp",
+        move |cx: &mut ts_lite::HostCx, id: f64, name: String, value: AnyValue| {
+            let id = id as NodeId;
+            let mut s = s.borrow_mut();
+            let tag = s.tags.get(&id).copied();
+            decode_prop(&mut s, id, tag, &name, Js(value.read(cx)));
+        },
+    );
     let s = shared.clone();
     let module = module.func("componentSpec", move |name: String| {
         s.borrow().specs.describe(&name)
@@ -1047,7 +1122,7 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let s = shared.clone();
     let module = module.func(
         "setEnvironmentListener",
-        move |cx: &mut ts_lite::HostCx, f: TsFunc<(), ()>| {
+        move |cx: &mut ts_lite::HostCx, f: TsFunc<(String,), ()>| {
             s.borrow_mut().env_listener = Some(Root::new(cx, &f));
         },
     );
@@ -1316,24 +1391,6 @@ fn native_module(shared: &Rc<RefCell<Shared>>) -> HostModule {
         });
         f64::from(call)
     });
-    // Whether `node` is `of` or one of its ancestors (by the insertions
-    // made).
-    let s = shared.clone();
-    let module = module.func("isAncestorOf", move |node: f64, of: f64| -> bool {
-        let s = s.borrow();
-        let (node, mut at) = (node as NodeId, of as NodeId);
-        // (Bounded: a cycle the ops could never make ends it all the same.)
-        for _ in 0..4096 {
-            if at == node {
-                return true;
-            }
-            match s.parents.get(&at) {
-                Some(&p) => at = p,
-                None => return false,
-            }
-        }
-        false
-    });
     let s = shared.clone();
     let module = module.func("rootBack", move || {
         s.borrow_mut().ops.push(Op::Command {
@@ -1404,7 +1461,13 @@ fn platform_json(env: &Environment) -> String {
 }
 
 /// The op setting prop `name` of element `id` to `value`.
-fn decode_prop(s: &mut Shared, id: NodeId, tag: Option<Tag>, name: &str, value: Json) {
+fn decode_prop<V: PropValue + HostInput>(
+    s: &mut Shared,
+    id: NodeId,
+    tag: Option<Tag>,
+    name: &str,
+    value: V,
+) {
     // `ios={{…}}` … `desktop={{…}}`: the props of this platform only
     // (nsh-js's `platform_props`), each set on its own. (A key the next
     // object drops is not cleared, unlike nsh-js.)
@@ -1417,10 +1480,8 @@ fn decode_prop(s: &mut Shared, id: NodeId, tag: Option<Tag>, name: &str, value: 
         } else {
             name == s.env.os.name()
         };
-        if let (true, Some(props)) = (applies, value.0.as_object()) {
-            for (key, v) in props.clone() {
-                decode_prop(s, id, tag, &key, Json(v));
-            }
+        if applies {
+            value.each(&mut |key, v| decode_prop(s, id, tag, key, v));
         }
         return;
     }
@@ -1428,7 +1489,7 @@ fn decode_prop(s: &mut Shared, id: NodeId, tag: Option<Tag>, name: &str, value: 
     // animated value is bound (it reaches the component on every frame it
     // changes), and unbound first when a plain value replaces it.
     if let Some(key) = name.strip_prefix('$') {
-        let node = style::animated_value(&value.0);
+        let node = value.animated();
         let prop = match node {
             Some(node) => {
                 s.bound_props.insert((id, name.to_owned()));
@@ -1441,7 +1502,7 @@ fn decode_prop(s: &mut Shared, id: NodeId, tag: Option<Tag>, name: &str, value: 
                         prop: Prop::ComponentPropBinding(key.into(), None),
                     });
                 }
-                Prop::ComponentProp(key.into(), Some(value.0))
+                Prop::ComponentProp(key.into(), Some(value.to_json()))
             }
         };
         s.ops.push(Op::SetProp { id, prop });
@@ -1449,7 +1510,7 @@ fn decode_prop(s: &mut Shared, id: NodeId, tag: Option<Tag>, name: &str, value: 
     }
     if name == "style" {
         let mut warnings = Vec::new();
-        let (style, patch) = style::decode(&value.0, &mut |m| warnings.push(m));
+        let (style, patch) = style::decode(&value, &mut |m| warnings.push(m));
         for m in warnings {
             s.warn(m);
         }
@@ -1460,7 +1521,7 @@ fn decode_prop(s: &mut Shared, id: NodeId, tag: Option<Tag>, name: &str, value: 
     // `headerStyle`: a style patch over the element's own (none when empty).
     if let Some(make) = nsh_core::js::host::style_patch_prop(name) {
         let mut warnings = Vec::new();
-        let (_, patch) = style::decode(&value.0, &mut |m| warnings.push(m));
+        let (_, patch) = style::decode(&value, &mut |m| warnings.push(m));
         for m in warnings {
             s.warn(m);
         }
@@ -1473,7 +1534,7 @@ fn decode_prop(s: &mut Shared, id: NodeId, tag: Option<Tag>, name: &str, value: 
     }
     // A class list of a part (`headerClass`, a list's `contentClass`).
     if let Some(make) = nsh_core::js::host::part_class_prop(name, tag) {
-        let classes = value.0.as_str().unwrap_or_default();
+        let classes = value.as_string().unwrap_or_default();
         s.ops.push(Op::SetProp {
             id,
             prop: make(classes.into()),

@@ -1,10 +1,23 @@
 // The reactive graph of nsh's runtime on ts-lite: signals, memos and
 // effects with owners, in the manner of Solid (and of nsh-js's graph,
 // `nsh_core::reactive`). Writes mark the computations that read the
-// written value stale; stale memos and render effects run before user
-// effects, and a memo read while stale runs first.
+// written value stale, and what reads those (through memos) pending: a
+// pending computation runs only if a memo it reads changed. Memos and render
+// effects run before user effects, an owner before what it made, and a memo
+// before what reads it, in whatever order they were queued.
+//
+// A source and the computation reading it each keep the place of the link in
+// the other's list, so unlinking swaps the last link in instead of searching:
+// a signal may have thousands of readers.
 
 export type Cleanup = () => void;
+
+/** Up to date. */
+const CLEAN = 0;
+/** A memo it reads, itself or through others, may change. */
+const PENDING = 1;
+/** What it read changed: it runs again. */
+const STALE = 2;
 
 /** What owns computations and cleanups, and holds context values. */
 export class Owner {
@@ -13,6 +26,8 @@ export class Owner {
   cleanups: Cleanup[] = [];
   context: Map<object, unknown> | null = null;
   disposed: boolean = false;
+  /** `CLEAN`, `PENDING` or `STALE` (computations only). */
+  state: number = CLEAN;
   constructor(owner: Owner | null) {
     this.owner = owner;
   }
@@ -21,15 +36,22 @@ export class Owner {
 /** Something computations read: a signal, or a memo's value. */
 export class Source {
   observers: Computation[] = [];
+  /** By observer, the link's index in its `sources`. */
+  observerSlots: number[] = [];
+  /** The computation that sets it (a memo's). */
+  from: Computation | null = null;
 }
 
 /** A function run again when what it read changes. */
 export class Computation extends Owner {
   fn: () => void;
   sources: Source[] = [];
+  /** By source, the link's index in its `observers`. */
+  sourceSlots: number[] = [];
+  /** What it sets (a memo's value). */
+  output: Source | null = null;
   /** A user effect: runs after memos and render effects. */
   user: boolean;
-  stale: boolean = false;
   constructor(owner: Owner | null, fn: () => void, user: boolean) {
     super(owner);
     this.fn = fn;
@@ -60,8 +82,26 @@ let listener: Computation | null = null;
 let owner: Owner | null = null;
 let batchDepth = 0;
 let flushing = false;
-const pending: Computation[] = [];
-const effects: Computation[] = [];
+/** Computations to bring up to date, those before `next` taken. */
+class Queue {
+  items: Computation[] = [];
+  next: number = 0;
+  push(c: Computation): void {
+    this.items.push(c);
+  }
+  take(): Computation | null {
+    if (this.next >= this.items.length) return null;
+    const c = this.items[this.next++];
+    if (this.next === this.items.length) {
+      this.items.length = 0;
+      this.next = 0;
+    }
+    return c;
+  }
+}
+
+const pending = new Queue();
+const effects = new Queue();
 
 export function currentOwner(): Owner | null {
   return owner;
@@ -71,23 +111,48 @@ export function currentOwner(): Owner | null {
 export function track(s: Source): void {
   const l = listener;
   if (l === null || l.disposed) return;
-  if (s.observers.indexOf(l) < 0) {
-    s.observers.push(l);
-    l.sources.push(s);
-  }
+  // Reading the same source again and again makes one link.
+  const n = l.sources.length;
+  if (n > 0 && l.sources[n - 1] === s) return;
+  l.sourceSlots.push(s.observers.length);
+  s.observerSlots.push(n);
+  l.sources.push(s);
+  s.observers.push(l);
 }
 
-function mark(c: Computation): void {
-  if (c.stale || c.disposed) return;
-  c.stale = true;
+function queue(c: Computation): void {
   if (c.user) effects.push(c);
   else pending.push(c);
 }
 
+/** Marks what reads `s`, itself or through memos, pending. */
+function markDownstream(s: Source): void {
+  const observers = s.observers;
+  for (let i = 0; i < observers.length; i++) {
+    const o = observers[i];
+    if (o.state !== CLEAN || o.disposed) continue;
+    o.state = PENDING;
+    queue(o);
+    const out = o.output;
+    if (out !== null) markDownstream(out);
+  }
+}
+
 /** Marks what read `s` stale and, outside a batch, runs it. */
 export function notify(s: Source): void {
-  const observers = s.observers.slice();
-  for (const o of observers) mark(o);
+  // (Marking only queues: the list does not change here.)
+  const observers = s.observers;
+  for (let i = 0; i < observers.length; i++) {
+    const o = observers[i];
+    if (o.disposed) continue;
+    const clean = o.state === CLEAN;
+    o.state = STALE;
+    if (clean) {
+      queue(o);
+      const out = o.output;
+      if (out !== null) markDownstream(out);
+    }
+  }
   if (batchDepth === 0) flush();
 }
 
@@ -102,30 +167,74 @@ export function flush(): void {
   if (flushing) return;
   flushing = true;
   try {
-    while (pending.length > 0 || effects.length > 0) {
-      const c = pending.length > 0 ? pending.shift()! : effects.shift()!;
-      if (c.stale && !c.disposed) run(c);
+    let c = pending.take() ?? effects.take();
+    while (c !== null) {
+      update(c);
+      c = pending.take() ?? effects.take();
     }
   } finally {
     flushing = false;
   }
 }
 
+/** Brings `c` up to date, its owners first, outermost before: they may
+ * dispose it, and it may rely on what they checked (a `Show`'s content). */
+function update(c: Computation): void {
+  let owners: Computation[] | null = null;
+  let o = c.owner;
+  while (o !== null) {
+    if (o.state !== CLEAN && o instanceof Computation) {
+      if (owners === null) owners = [o];
+      else owners.push(o);
+    }
+    o = o.owner;
+  }
+  if (owners !== null) for (let i = owners.length - 1; i >= 0; i--) settle(owners[i]);
+  settle(c);
+}
+
+/** Brings `c` up to date: runs it if it is stale, or if it is pending and a
+ * memo it reads changes. */
+export function settle(c: Computation): void {
+  if (c.state === PENDING && !c.disposed) {
+    c.state = CLEAN;
+    // (A memo that changes marks `c` stale; one may also dispose it.)
+    for (let i = 0; i < c.sources.length && c.state === CLEAN; i++) {
+      const from = c.sources[i].from;
+      if (from !== null && from.state !== CLEAN) update(from);
+    }
+  }
+  if (c.state === STALE && !c.disposed) run(c);
+}
+
+/** Removes `c` from the observers of what it read. */
+function unlink(c: Computation): void {
+  while (c.sources.length > 0) {
+    const s = c.sources.pop()!;
+    const at = c.sourceSlots.pop()!;
+    const last = s.observers.pop()!;
+    const slot = s.observerSlots.pop()!;
+    if (at < s.observers.length) {
+      s.observers[at] = last;
+      s.observerSlots[at] = slot;
+      last.sourceSlots[slot] = at;
+    }
+  }
+}
+
 /** Unlinks `o`'s sources, disposes what it owns and runs its cleanups. */
 function clean(o: Owner): void {
-  if (o instanceof Computation) {
-    for (const s of o.sources) {
-      const i = s.observers.indexOf(o);
-      if (i >= 0) s.observers.splice(i, 1);
-    }
-    o.sources = [];
+  if (o instanceof Computation) unlink(o);
+  if (o.owned.length > 0) {
+    const owned = o.owned;
+    o.owned = [];
+    for (const child of owned) dispose(child);
   }
-  const owned = o.owned;
-  o.owned = [];
-  for (const child of owned) dispose(child);
-  const cleanups = o.cleanups;
-  o.cleanups = [];
-  for (const f of cleanups) f();
+  if (o.cleanups.length > 0) {
+    const cleanups = o.cleanups;
+    o.cleanups = [];
+    for (const f of cleanups) f();
+  }
 }
 
 export function dispose(o: Owner): void {
@@ -135,7 +244,7 @@ export function dispose(o: Owner): void {
 
 export function run(c: Computation): void {
   clean(c);
-  c.stale = false;
+  c.state = CLEAN;
   const prevListener = listener;
   const prevOwner = owner;
   listener = c;
@@ -155,6 +264,14 @@ export function computation(fn: () => void, user: boolean): Computation {
   return c;
 }
 
+/** A computation setting `out`, which what reads `out` runs after. */
+export function derive(out: Source, fn: () => void): Computation {
+  const c = computation(fn, false);
+  c.output = out;
+  out.from = c;
+  return c;
+}
+
 /** Runs `fn` now and again when what it read changes. */
 export function renderEffect(fn: () => void): void {
   const c = computation(fn, false);
@@ -164,7 +281,7 @@ export function renderEffect(fn: () => void): void {
 /** Runs `fn` after the current update, and again when what it read changes. */
 export function userEffect(fn: () => void): void {
   const c = computation(fn, true);
-  c.stale = true;
+  c.state = STALE;
   effects.push(c);
   if (batchDepth === 0 && !flushing) flush();
 }
@@ -177,7 +294,7 @@ export function memo<T>(
 ): () => T {
   const cell = new Cell<T | undefined>(undefined, null, always);
   let first = true;
-  const c = computation((): void => {
+  const c = derive(cell, (): void => {
     const next = fn(cell.value);
     if (first) {
       first = false;
@@ -190,10 +307,10 @@ export function memo<T>(
       cell.value = next;
       notify(cell);
     }
-  }, false);
+  });
   run(c);
   return (): T => {
-    if (c.stale && !c.disposed) run(c);
+    if (c.state !== CLEAN) settle(c);
     track(cell);
     return cell.value as T;
   };

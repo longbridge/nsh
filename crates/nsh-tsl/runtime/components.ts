@@ -3,8 +3,8 @@
 // spec; filled slots are holders inside it (`componentSlot`), its value
 // props are decoded in Rust by the spec (`setRustProp`), its events come
 // as `onNativeEvent` on the host.
-import { callRustFunction, classCall, classDispose, componentCall, componentSpec, setRustProp, setListened, insertNode, moduleCall, setCallbackListener, setReplyListener } from "native:nsh";
-import { ViewNode, element, insert, prop, replies, spread } from "nsh:rt";
+import { callRustFunction, classCall, classDispose, componentCall, componentSpec, setRustProp, setListened, moduleCall, setCallbackListener, setReplyListener } from "native:nsh";
+import { ViewNode, element, insert, insertBefore, prop, replies, spread } from "nsh:rt";
 import { Cell, renderEffect, track, untracked, write } from "nsh-reactive";
 
 const specs: Map<string, any> = new Map<string, any>();
@@ -60,7 +60,7 @@ export function rustComponent(name: string, props: any, makeRef?: (node: ViewNod
     const holder = element("view");
     prop(holder, "componentSlot", slot);
     insert(holder, (): any => props[slot]);
-    insertNode(node.id, holder.id, 0);
+    insertBefore(node, holder, null);
     if (anchor === undefined) anchor = holder;
   }
   // Events: the handlers the app passes, called with the event's data.
@@ -214,8 +214,11 @@ function revive(v: any): any {
     objects.set(id, o);
     return o;
   }
-  for (const k in v) v[k] = revive(v[k]);
-  return v;
+  // (A new object: `v` could be any, and ts-lite would take every object that
+  // becomes `any` to be written to here.)
+  const out: any = {};
+  for (const k in v) out[k] = revive(v[k]);
+  return out;
 }
 
 /** The signals Rust writes, by id. */
@@ -246,7 +249,8 @@ function fnArg(a: any): any {
 /** Whether `a` holds a function (in arrays and objects). */
 function holdsFunction(a: any, depth: number): boolean {
   if (typeof a === "function") return true;
-  if (depth > 16 || typeof a !== "object" || a === null) return false;
+  // (A view crosses by its id: `ViewNode.toJSON`.)
+  if (depth > 16 || typeof a !== "object" || a === null || a instanceof ViewNode) return false;
   if (Array.isArray(a)) {
     const n: number = a.length;
     for (let i = 0; i < n; i++) if (holdsFunction(a[i], depth + 1)) return true;

@@ -191,9 +191,11 @@ pub(crate) fn modules(
         // (`typeof nextTick`): from the implementation.
         let declared = crate::stubs::exported_names(&dts);
         let words = words_of(&dts);
-        let mentioned: Vec<&str> = implemented
+        // (In order: the same text every run, which the cache of the
+        // compiled app goes by.)
+        let mentioned: Vec<&str> = words
             .iter()
-            .filter(|n| !declared.contains(*n) && words.contains(*n))
+            .filter(|n| !declared.contains(*n) && implemented.contains(*n))
             .map(String::as_str)
             .collect();
         if !mentioned.is_empty() {
@@ -225,6 +227,51 @@ pub(crate) fn modules(
                 }
             ),
         ));
+    }
+    out
+}
+
+/// The modules of `sets` as [`modules`] gives them, by their descriptions:
+/// only declarations, to check an app that another engine runs.
+pub(crate) fn described(
+    sets: &[nsh_core::element::description::SetDescription],
+    known: &[(&str, std::collections::HashSet<String>)],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for set in sets {
+        let specifier = &set.specifier;
+        let dts = with_imports(&set.declarations, known);
+        let mut decl = crate::stubs::declarations(&dts, "", &Default::default(), IMPORTS);
+        let declared = crate::stubs::exported_names(&dts);
+        let mut navigation = Vec::new();
+        for name in set.native_values.iter().map(String::as_str) {
+            if declared.contains(name) {
+                continue;
+            }
+            if name == "Input" {
+                decl.push_str(INPUT_TYPES);
+            } else if NAVIGATION.contains(&name) {
+                navigation.push(name);
+            } else {
+                let _ = writeln!(decl, "export declare const {name}: any;");
+            }
+        }
+        let mut public = format!("export * from \"{specifier}:decl.d.ts\";\n");
+        public.push_str(&navigation_exports(&navigation));
+        for (kind, names) in [
+            ("", &set.reexported_values),
+            ("type ", &set.reexported_types),
+        ] {
+            if !names.is_empty() {
+                let _ = writeln!(
+                    public,
+                    "export {kind}{{ {} }} from \"nsh\";",
+                    names.join(", ")
+                );
+            }
+        }
+        out.push((format!("{specifier}:decl.d.ts"), decl));
+        out.push((specifier.clone(), public));
     }
     out
 }
@@ -308,6 +355,17 @@ const IMPORTS: &[(&str, &str)] = &[
     ("./desktop", "nsh/desktop"),
 ];
 
+/// [`INPUT`] in a declaration file.
+const INPUT_TYPES: &str = "\
+import type { CommonProps, InputHostProps, InputRef, InputStyle, IOSInputHostProps, IOSProps, JSX as InputJSX, StyleProp } from \"nsh:types\";
+export interface IOSInputProps extends IOSProps, IOSInputHostProps {}
+export interface InputProps extends CommonProps<InputStyle, InputRef>, InputHostProps {
+  style?: StyleProp<InputStyle>;
+  ios?: IOSInputProps;
+}
+export declare const Input: (props: InputProps) => InputJSX.Element;
+";
+
 /// `Input`, the input host element, with its props.
 const INPUT: &str = "\
 export interface IOSInputProps extends IOSProps, IOSInputHostProps {}
@@ -334,6 +392,18 @@ const NAVIGATION_TYPES: &[&str] = &[
     "DialogChangeReason",
     "DialogProps",
 ];
+
+/// The re-exports of `names`, of [`NAVIGATION`], and their types.
+fn navigation_exports(names: &[&str]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "export {{ {} }} from \"nsh:navigation\";\nexport type {{ {} }} from \"nsh:navigation\";\n",
+        names.join(", "),
+        NAVIGATION_TYPES.join(", ")
+    )
+}
 
 /// A set's implementation module: its components, typed as declared
 /// (`dts`, whose types it imports from `decl`), rendered by their specs.
@@ -512,12 +582,7 @@ fn implementation(set: &Registry, dts: &str, decl: &str) -> String {
         }
     }
     if !navigation.is_empty() {
-        let _ = writeln!(
-            body,
-            "export {{ {} }} from \"nsh:navigation\";\nexport type {{ {} }} from \"nsh:navigation\";",
-            navigation.join(", "),
-            NAVIGATION_TYPES.join(", ")
-        );
+        body.push_str(&navigation_exports(&navigation));
         done.extend(NAVIGATION_TYPES.iter().map(|t| (*t).to_owned()));
     }
     for m in set.module_specs() {

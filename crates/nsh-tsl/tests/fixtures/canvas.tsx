@@ -53,6 +53,7 @@ function Chart() {
           cx.strokeStyle = "rgba(0,0,0,0.5)";
           cx.stroke(triangle);
           cx.fill(square, "evenodd");
+          cx.drawImage("https://example.com/a.png", 1, 2);
           cx.scale(2, 2);
           cx.fill(both);
           const restored = `${cx.lineWidth} ${cx.getLineDash().length} ${cx.fillStyle}`;

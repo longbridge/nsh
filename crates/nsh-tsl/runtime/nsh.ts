@@ -136,8 +136,10 @@ export function signal<T>(value: T, options?: SignalOptions<T>): Signal<T> {
 export function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options: ResourceOptions<T> & { initialValue: T }): InitializedResource<T>;
 export function computed<T>(fn: (info: ResourceInfo) => Promise<T>, options?: ResourceOptions<T>): Resource<T>;
 export function computed<T>(fn: (previous: T | undefined) => T, options?: SignalOptions<T>): Accessor<T>;
-export function computed(fn: (arg: any) => any, options?: any): any {
-  return computedOrResource(fn, options, equalsOf<any>(options), always<any>(options));
+// (Generic: a memo's accessor is made as a function of the type its readers
+// call, without conversions.)
+export function computed<T>(fn: (arg: any) => T | Promise<T>, options?: any): any {
+  return computedOrResource<T>(fn, options, equalsOf<T>(options), always<T>(options));
 }
 
 export function resource<T>(fetcher: (info: ResourceInfo) => T | Promise<T>, options: ResourceOptions<T> & { initialValue: T }): InitializedResource<T>;
@@ -480,16 +482,38 @@ class Platform implements PlatformInfo {
 
 export const platform: PlatformInfo = new Platform();
 
-/** Bumped when the platform reports a change (`colorScheme()`, ...). */
+// What the platform reports, by kind, bumped when it changes. The accessors
+// read computeds of their own part, so that a change of one (the window's
+// size as it is dragged, the numbers of the performance monitor every
+// second) does not make what reads another run again.
+
+/** The window, the appearance, the user's settings, the lifecycle. */
 const environment = signal<number>(0);
-setEnvironmentListener((): void => {
-  environment.update((n: number): number => n + 1);
+/** The design tokens. */
+const tokens = signal<number>(0);
+/** The performance monitor and what it measured. */
+const monitor = signal<number>(0);
+/** What the user gives input with. */
+const modality = signal<number>(0);
+
+function bump(s: Signal<number>): void {
+  s.update((n: number): number => n + 1);
+}
+
+setEnvironmentListener((what: string): void => {
+  if (what === "tokens") {
+    tokenValues.clear();
+    bump(tokens);
+  } else if (what === "monitor") bump(monitor);
+  else if (what === "modality") bump(modality);
+  else bump(environment);
 });
 
-export const colorScheme: Accessor<"light" | "dark"> = (): "light" | "dark" => {
+const colorScheme$ = computed<"light" | "dark">((): "light" | "dark" => {
   environment();
   return colorSchemeName() === "dark" ? "dark" : "light";
-};
+});
+export const colorScheme: Accessor<"light" | "dark"> = (): "light" | "dark" => colorScheme$();
 
 /** Whether the user asked for less motion (reactive). */
 /** The environment's facts the accessors below read, as `environmentJson()` gives them. */
@@ -512,28 +536,50 @@ const facts$ = computed<EnvironmentFacts>((): EnvironmentFacts => {
   return JSON.parse<EnvironmentFacts>(environmentJson());
 });
 
-export const windowSize: Accessor<Size> = (): Size => facts$().window;
-export const safeArea: Accessor<Edges> = (): Edges => facts$().safeArea;
+const windowSize$ = computed<Size>((): Size => facts$().window, {
+  equals: (a: Size, b: Size): boolean => a.width === b.width && a.height === b.height,
+});
+export const windowSize: Accessor<Size> = (): Size => windowSize$();
+const safeArea$ = computed<Edges>((): Edges => facts$().safeArea, {
+  equals: (a: Edges, b: Edges): boolean =>
+    a.top === b.top && a.right === b.right && a.bottom === b.bottom && a.left === b.left,
+});
+export const safeArea: Accessor<Edges> = (): Edges => safeArea$();
+interface KeyboardFrame {
+  height: number;
+  duration: number;
+}
+const keyboardFrame$ = computed<KeyboardFrame>((): KeyboardFrame => facts$().keyboard, {
+  equals: (a: KeyboardFrame, b: KeyboardFrame): boolean => a.height === b.height && a.duration === b.duration,
+});
 export const keyboardFrame: Accessor<{ height: number; duration: number }> = (): { height: number; duration: number } =>
-  facts$().keyboard;
+  keyboardFrame$();
 /** The insets of the page or dialog around (`nsh:navigation` provides
  * them), else the surface's safe area. */
 export function safeAreaInsets(): Accessor<Edges> {
   const found = lookup(insetsKey);
   return found.found ? (found.value as Accessor<Edges>) : safeArea;
 }
-export const fontScale: Accessor<number> = (): number => facts$().fontScale;
-export const pixelRatio: Accessor<number> = (): number => facts$().pixelRatio;
-export const locale: Accessor<string> = (): string => facts$().locale;
-export const horizontalSizeClass: Accessor<SizeClass> = (): SizeClass => facts$().horizontalSizeClass;
-export const verticalSizeClass: Accessor<SizeClass> = (): SizeClass => facts$().verticalSizeClass;
-export const screenReaderEnabled: Accessor<boolean> = (): boolean => facts$().screenReader;
+const fontScale$ = computed<number>((): number => facts$().fontScale);
+export const fontScale: Accessor<number> = (): number => fontScale$();
+const pixelRatio$ = computed<number>((): number => facts$().pixelRatio);
+export const pixelRatio: Accessor<number> = (): number => pixelRatio$();
+const locale$ = computed<string>((): string => facts$().locale);
+export const locale: Accessor<string> = (): string => locale$();
+const horizontalSizeClass$ = computed<SizeClass>((): SizeClass => facts$().horizontalSizeClass);
+export const horizontalSizeClass: Accessor<SizeClass> = (): SizeClass => horizontalSizeClass$();
+const verticalSizeClass$ = computed<SizeClass>((): SizeClass => facts$().verticalSizeClass);
+export const verticalSizeClass: Accessor<SizeClass> = (): SizeClass => verticalSizeClass$();
+const screenReader$ = computed<boolean>((): boolean => facts$().screenReader);
+export const screenReaderEnabled: Accessor<boolean> = (): boolean => screenReader$();
+type Lifecycle = "active" | "inactive" | "background";
+const lifecycle$ = computed<Lifecycle>((): Lifecycle => facts$().lifecycle);
 export const lifecycle: Accessor<"active" | "inactive" | "background"> = (): "active" | "inactive" | "background" =>
-  facts$().lifecycle;
+  lifecycle$();
 /** What the user last gave the surface input with (reactive), `null`
  * until the first input. */
 export const inputModality: Accessor<"keyboard" | "pointer" | null> = (): "keyboard" | "pointer" | null => {
-  environment();
+  modality();
   const name = inputModalityName();
   return name === "keyboard" ? "keyboard" : name === "pointer" ? "pointer" : null;
 };
@@ -541,7 +587,7 @@ export const inputModality: Accessor<"keyboard" | "pointer" | null> = (): "keybo
 /** Shows the app in `scheme`'s appearance (`"system"`: the system's). */
 export function setColorScheme(scheme: "light" | "dark" | "system"): void {
   if (!setAppearance(scheme)) throw new TypeError('setColorScheme: expected "light", "dark" or "system"');
-  environment.update((n: number): number => n + 1);
+  bump(environment);
 }
 
 /** The app as it was built: `nsh.json`'s `"id"`, `"name"`, `"version"`
@@ -570,11 +616,20 @@ export function split<T extends object, K extends readonly (keyof T)[]>(
 
 // ----- design tokens -----
 
+/** The tokens read, by name (`dark ` before it in the dark appearance). */
+const tokenValues: Map<string, any> = new Map<string, any>();
+
 /** The design token `name` of the app's theme in the appearance shown
  * (reactive): a color as `#rrggbbaa`, a number, a font family. */
 export function token<K extends keyof Tokens>(name: K): Tokens[K] {
-  environment();
-  const value: any = JSON.parse<any>(tokenJson(name, colorSchemeName() === "dark"));
+  tokens();
+  const dark = colorScheme$() === "dark";
+  const key = dark ? `dark ${name}` : name;
+  let value: any = tokenValues.get(key);
+  if (value === undefined) {
+    value = JSON.parse<any>(tokenJson(name, dark));
+    tokenValues.set(key, value);
+  }
   return value as Tokens[K];
 }
 
@@ -582,14 +637,14 @@ export function token<K extends keyof Tokens>(name: K): Tokens[K] {
 
 /** Whether the platform's performance monitor measures (reactive). */
 export const fpsEnabled: Accessor<boolean> = (): boolean => {
-  environment();
+  monitor();
   return perfMonitor();
 };
 
 /** What the performance monitor measured last (reactive), `null` while
  * it does not measure. */
 const perfStats$ = computed<PerfStats | null>((): PerfStats | null => {
-  environment();
+  monitor();
   return JSON.parse<PerfStats | null>(perfStatsJson());
 });
 export const perfStats: Accessor<PerfStats | null> = (): PerfStats | null => perfStats$();
@@ -605,10 +660,11 @@ export function setFpsMode(mode: FpsMode): void {
   setPerfMonitorMode(mode);
 }
 
-export const reduceMotion: Accessor<boolean> = (): boolean => {
+const reduceMotion$ = computed<boolean>((): boolean => {
   environment();
   return reduceMotionNow();
-};
+});
+export const reduceMotion: Accessor<boolean> = (): boolean => reduceMotion$();
 
 // ----- the embedding app (`host`) -----
 

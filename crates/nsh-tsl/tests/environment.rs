@@ -19,10 +19,7 @@ fn text(ops: &[Op]) -> Vec<String> {
             Op::CreateText { text, .. } | Op::SetText { text, .. } => Some(text.clone()),
             _ => None,
         })
-        .next_back()
-        .unwrap_or_default()
-        .lines()
-        .map(str::to_owned)
+        .flat_map(|t| t.lines().map(str::to_owned).collect::<Vec<_>>())
         .collect()
 }
 
@@ -47,6 +44,7 @@ fn environment_accessors() {
     assert_eq!(lines[4], "split 1 true x a,c b");
     assert_eq!(lines[5], "bad TypeError");
     assert!(lines[0].starts_with("size "), "{lines:?}");
+    assert_eq!(lines[6], "ran 1 light");
 
     app.set_input_modality(InputModality::Keyboard);
     assert_eq!(text(&take(&mut app))[1], "reader false active keyboard");
@@ -54,7 +52,10 @@ fn environment_accessors() {
     let mut env = nsh_core::platform::Environment::default();
     env.screen_reader = true;
     app.set_environment(&env);
-    assert!(text(&take(&mut app))[1].starts_with("reader true"));
+    let lines = text(&take(&mut app));
+    assert!(lines[1].starts_with("reader true"));
+    // What reads only the appearance did not run for the others' changes.
+    assert_eq!(lines.len(), 6, "{lines:?}");
 
     let press = ops
         .iter()
@@ -80,4 +81,5 @@ fn environment_accessors() {
         "{ops:?}"
     );
     assert_eq!(text(&ops)[2], "scheme dark");
+    assert_eq!(text(&ops)[6], "ran 2 dark");
 }

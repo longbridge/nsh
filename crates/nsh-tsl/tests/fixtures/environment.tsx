@@ -10,6 +10,7 @@ import {
   split,
   Text,
   verticalSizeClass,
+  View,
 } from "nsh";
 
 const info = appInfo();
@@ -33,4 +34,16 @@ function shown(): string {
   ].join("\n");
 }
 
-mount(() => <Text onPress={() => setColorScheme("dark")}>{shown()}</Text>);
+/** How often what reads only the appearance ran. */
+let runs = 0;
+function scheme(): string {
+  runs++;
+  return `ran ${runs} ${colorScheme()}`;
+}
+
+mount(() => (
+  <View>
+    <Text onPress={() => setColorScheme("dark")}>{shown()}</Text>
+    <Text>{scheme()}</Text>
+  </View>
+));

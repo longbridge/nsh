@@ -498,7 +498,10 @@ impl DevSession {
             let bundler = match slot.as_mut() {
                 Some(b) => b,
                 None => {
-                    let b = nsh_bundler::HotBundler::new(&self.entry, &crate::ui_sets())?;
+                    let mut b = nsh_bundler::HotBundler::new(&self.entry, &crate::ui_sets())?;
+                    if let Some(checker) = crate::tsl::checker() {
+                        b = b.with_checker(checker);
+                    }
                     slot.insert(b)
                 }
             };

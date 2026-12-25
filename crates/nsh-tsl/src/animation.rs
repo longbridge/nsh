@@ -31,7 +31,7 @@ use nsh_core::{
 use serde_json::{Value, json};
 use ts_lite::{HostError, HostModule, Root, TsFunc};
 
-use crate::{App, Json, Shared, style::animated_value};
+use crate::{App, Json, Shared, value::PropValue};
 
 /// The function the runtime gives the ends of animations and value reads
 /// to: `[[id, finished, value], ...]` as JSON.
@@ -109,7 +109,7 @@ impl<'a> Reader<'a> {
     /// A node (`{ __av }`) or a number.
     fn operand(&mut self) -> Result<Operand, HostError> {
         let v = self.value();
-        match animated_value(v) {
+        match v.animated() {
             Some(node) => Ok(Operand::Node(node)),
             None => v
                 .as_f64()

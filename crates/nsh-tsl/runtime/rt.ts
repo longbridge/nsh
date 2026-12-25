@@ -14,8 +14,9 @@ import {
   addFont,
   setJsResponder,
   clearJsResponder,
-  isAncestorOf,
   measureNode,
+  setForget,
+  Held,
 } from "native:nsh";
 import {
   Cell,
@@ -81,9 +82,25 @@ function notYet(name: string): void {
 export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRef, WebViewRef, VideoRef {
   id: number;
   tag: string;
-  constructor(id: number, tag: string) {
+  /** Tells the core to free its node when this one is collected. */
+  held: Held | null;
+  // The tree: a node lives as long as the one it is in, or whoever holds it.
+  parent: ViewNode | null = null;
+  first: ViewNode | null = null;
+  last: ViewNode | null = null;
+  next: ViewNode | null = null;
+  previous: ViewNode | null = null;
+  /** Its event handlers, by name. */
+  handlers: Map<string, any> | null = null;
+  constructor(id: number, tag: string, held: Held | null) {
     this.id = id;
     this.tag = tag;
+    this.held = held;
+  }
+  /** What Rust reads a view by, where one is passed as a value
+   * (`<Scrollbar scroll={ref} />`; `JsonHost::node`). */
+  toJSON(): { id: number; tag: string } {
+    return { id: this.id, tag: this.tag };
   }
   focus(): void {
     notYet("focus()");
@@ -186,7 +203,7 @@ export class ViewNode implements InputRef, ScrollRef, ListRef, NativeComponentRe
 }
 
 /** The core's root (id 1); JS gives even ids. */
-export const rootNode: ViewNode = new ViewNode(1, "root");
+export const rootNode: ViewNode = new ViewNode(1, "root", null);
 let nextId = 2;
 
 function newId(): number {
@@ -196,9 +213,9 @@ function newId(): number {
 }
 
 export function element(tag: string): ViewNode {
-  const n = new ViewNode(newId(), tag);
-  create(n.id, tag);
-  return n;
+  const id = newId();
+  create(id, tag);
+  return new ViewNode(id, tag, new Held(id));
 }
 
 function textOf(v: any): string {
@@ -207,9 +224,58 @@ function textOf(v: any): string {
 }
 
 export function text(value: any): ViewNode {
-  const n = new ViewNode(newId(), "#text");
-  createText(n.id, textOf(value));
-  return n;
+  const id = newId();
+  createText(id, textOf(value));
+  return new ViewNode(id, "#text", new Held(id));
+}
+
+// ----- the tree -----
+
+/** Takes `child` out of the list of its parent's children. */
+function unlink(child: ViewNode): void {
+  const parent = child.parent;
+  if (parent === null) return;
+  const next = child.next;
+  const previous = child.previous;
+  if (previous === null) parent.first = next;
+  else previous.next = next;
+  if (next === null) parent.last = previous;
+  else next.previous = previous;
+  child.parent = null;
+  child.next = null;
+  child.previous = null;
+}
+
+/** Puts `child` in `parent` before `before` (`null`: at the end), wherever
+ * it was. */
+export function insertBefore(parent: ViewNode, child: ViewNode, before: ViewNode | null): void {
+  unlink(child);
+  const previous = before === null ? parent.last : before.previous;
+  child.parent = parent;
+  child.next = before;
+  child.previous = previous;
+  if (previous === null) parent.first = child;
+  else previous.next = child;
+  if (before === null) parent.last = child;
+  else before.previous = child;
+  insertNode(parent.id, child.id, before === null ? 0 : before.id);
+}
+
+/** Takes `child` out of `parent` (unless it went elsewhere since). */
+function remove(parent: ViewNode, child: ViewNode): void {
+  if (child.parent !== parent) return;
+  if (touchesFollowed()) touchRemoved(child);
+  unlink(child);
+  removeNode(parent.id, child.id);
+}
+
+function isAncestor(node: ViewNode, of: ViewNode): boolean {
+  let at: ViewNode | null = of;
+  while (at !== null) {
+    if (at === node) return true;
+    at = at.parent;
+  }
+  return false;
 }
 
 // ----- children -----
@@ -241,45 +307,74 @@ function collect(value: any, out: ViewNode[]): void {
   }
 }
 
-function sameNodes(a: ViewNode[], b: ViewNode[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-
-/** Puts `next` in `parent` where `current` was (before `marker`). */
-function replace(parent: ViewNode, current: ViewNode[], next: ViewNode[], marker: number): void {
-  if (sameNodes(current, next)) return;
-  // `current` a prefix of `next` (rows added at the end): only the new.
-  let prefix = current.length <= next.length;
-  for (let i = 0; prefix && i < current.length; i++) if (current[i] !== next[i]) prefix = false;
-  if (prefix) {
-    for (let i = current.length; i < next.length; i++) insertNode(parent.id, next[i].id, marker);
-    return;
-  }
-  // `next` in `current`'s order with some gone (a page popped, a dialog
-  // closed): only those removed.
-  let kept = 0;
-  for (let i = 0; i < current.length && kept < next.length; i++) if (current[i] === next[kept]) kept++;
-  if (kept === next.length) {
-    kept = 0;
-    for (const c of current) {
-      if (kept < next.length && c === next[kept]) kept++;
-      else {
-        removeNode(parent.id, c.id);
-        if (touchesFollowed()) touchRemoved(c.id);
-      }
+/** Which of `positions` (distinct) are a longest increasing run of them. */
+function increasing(positions: number[]): boolean[] {
+  // `tails[k]`: the index of the smallest last position of a run of `k + 1`;
+  // `before[i]`: the index before `i` in its run.
+  const tails: number[] = [];
+  const before: number[] = [];
+  for (let i = 0; i < positions.length; i++) {
+    let low = 0;
+    let high: number = tails.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (positions[tails[mid]] < positions[i]) low = mid + 1;
+      else high = mid;
     }
-    return;
+    before.push(low === 0 ? -1 : tails[low - 1]);
+    if (low === tails.length) tails.push(i);
+    else tails[low] = i;
   }
-  for (const c of current) {
-    removeNode(parent.id, c.id);
-    if (touchesFollowed() && next.indexOf(c) < 0) touchRemoved(c.id);
+  const stays: boolean[] = positions.map((): boolean => false);
+  let at = tails.length === 0 ? -1 : tails[tails.length - 1];
+  while (at >= 0) {
+    stays[at] = true;
+    at = before[at];
   }
-  for (const n of next) insertNode(parent.id, n.id, marker);
+  return stays;
 }
 
-function reconcile(parent: ViewNode, value: any, current: ViewNode[], marker: number): ViewNode[] {
+/** Puts `next` in `parent` where `current` was (before `marker`), moving as
+ * few nodes as it takes. */
+function replace(parent: ViewNode, current: ViewNode[], next: ViewNode[], marker: ViewNode | null): void {
+  let start = 0;
+  let from = current.length;
+  let to = next.length;
+  while (start < from && start < to && current[start] === next[start]) start++;
+  while (from > start && to > start && current[from - 1] === next[to - 1]) {
+    from--;
+    to--;
+  }
+  let before = to < next.length ? next[to] : marker;
+  if (start === from) {
+    for (let i = start; i < to; i++) insertBefore(parent, next[i], before);
+    return;
+  }
+  if (start === to) {
+    for (let i = start; i < from; i++) remove(parent, current[i]);
+    return;
+  }
+  const places: Map<ViewNode, number> = new Map<ViewNode, number>();
+  for (let i = start; i < to; i++) places.set(next[i], i);
+  // The new places of the nodes that stay, in their present order.
+  const kept: number[] = [];
+  for (let i = start; i < from; i++) {
+    const c = current[i];
+    const place = places.get(c);
+    if (place === undefined) remove(parent, c);
+    else if (c.parent === parent) kept.push(place);
+  }
+  const stays = increasing(kept);
+  const fixed: boolean[] = [];
+  for (let i = start; i < to; i++) fixed.push(false);
+  for (let i = 0; i < kept.length; i++) if (stays[i]) fixed[kept[i] - start] = true;
+  for (let i = to - 1; i >= start; i--) {
+    if (!fixed[i - start]) insertBefore(parent, next[i], before);
+    before = next[i];
+  }
+}
+
+function reconcile(parent: ViewNode, value: any, current: ViewNode[], marker: ViewNode | null): ViewNode[] {
   if (isText(value)) {
     const s = textOf(value);
     if (current.length === 1 && current[0].tag === "#text") {
@@ -309,7 +404,7 @@ function changes(value: any): boolean {
 
 /** Children that may change: followed by a render effect. */
 export function insert(parent: ViewNode, value: any, marker?: ViewNode): void {
-  const before = marker === undefined ? 0 : marker.id;
+  const before = marker === undefined ? null : marker;
   if (changes(value)) {
     let current: ViewNode[] = [];
     renderEffect((): void => {
@@ -323,7 +418,7 @@ export function insert(parent: ViewNode, value: any, marker?: ViewNode): void {
 /** A static child at the end. */
 export function append(parent: ViewNode, child: any): void {
   if (child instanceof ViewNode) {
-    insertNode(parent.id, child.id, 0);
+    insertBefore(parent, child, null);
     return;
   }
   insert(parent, child);
@@ -331,7 +426,22 @@ export function append(parent: ViewNode, child: any): void {
 
 // ----- props -----
 
-const handlers: Map<number, Map<string, any>> = new Map<number, Map<string, any>>();
+/** The nodes with handlers, for the core's events; not kept alive by it. */
+const listening: Map<number, WeakRef<ViewNode>> = new Map<number, WeakRef<ViewNode>>([[1, new WeakRef<ViewNode>(rootNode)]]);
+
+function nodeOf(id: number): ViewNode | undefined {
+  const ref = listening.get(id);
+  return ref === undefined ? undefined : ref.deref();
+}
+
+/** The nodes `ids` were collected. */
+setForget((ids: number[]): void => {
+  for (const id of ids) {
+    if (!listening.delete(id)) continue;
+    touchHandlers.delete(id);
+    panGated.delete(id);
+  }
+});
 
 function isHandler(name: string): boolean {
   if (name.length < 3 || !name.startsWith("on")) return false;
@@ -339,27 +449,25 @@ function isHandler(name: string): boolean {
   return c >= 65 && c <= 90;
 }
 
-function setHandler(node: ViewNode, name: string, value: any): void {
-  setHandlerOf(node.id, name, value);
-}
-
 /** A handler of the root (id 1: `onBackPress`, `onBackProgress`), or none
  * (`undefined`). */
 export function setRootHandler(name: string, value: any): void {
-  setHandlerOf(1, name, value);
+  setHandler(rootNode, name, value);
 }
 
-function setHandlerOf(id: number, name: string, value: any): void {
-  let map = handlers.get(id);
-  const had = map !== undefined && map.has(name);
+function setHandler(node: ViewNode, name: string, value: any): void {
+  const id = node.id;
+  let map = node.handlers;
+  const had = map !== null && map.has(name);
   const has = typeof value === "function";
   if (has) {
-    if (map === undefined) {
+    if (map === null) {
       map = new Map<string, any>();
-      handlers.set(id, map);
+      node.handlers = map;
+      if (node !== rootNode) listening.set(id, new WeakRef<ViewNode>(node));
     }
     map.set(name, value);
-  } else if (map !== undefined) {
+  } else if (map !== null) {
     map.delete(name);
   }
   if (had === has) return;
@@ -376,12 +484,6 @@ function setHandlerOf(id: number, name: string, value: any): void {
   listen(id, name, has);
 }
 
-function json(v: any): string {
-  if (v === undefined) return "";
-  const s: any = JSON.stringify(v);
-  return s === undefined ? "" : s;
-}
-
 export function prop(node: ViewNode, name: string, value: any): void {
   if (isHandler(name)) {
     setHandler(node, name, value);
@@ -395,7 +497,7 @@ export function prop(node: ViewNode, name: string, value: any): void {
     if (value === undefined || value === null) panGated.delete(node.id);
     else panGated.add(node.id);
   }
-  setProp(node.id, name, json(value));
+  setProp(node.id, name, value);
 }
 
 export function bindProp(node: ViewNode, name: string, get: () => any): void {
@@ -677,9 +779,18 @@ interface Ours {
   grant: number;
 }
 
+/** Whether view `id` is `of` or around it (both with handlers). */
+function isAncestorOf(id: number, of: number): boolean {
+  const node = nodeOf(id);
+  const inner = nodeOf(of);
+  return node !== undefined && inner !== undefined && isAncestor(node, inner);
+}
+
 function touchHandler(id: number, name: string): any {
-  const map = handlers.get(id);
-  return map === undefined ? undefined : map.get(name);
+  const node = nodeOf(id);
+  if (node === undefined) return undefined;
+  const map = node.handlers;
+  return map === null ? undefined : map.get(name);
 }
 
 function runTouch(id: number, name: string, e: ResponderEvent): any {
@@ -837,19 +948,23 @@ function touchesFollowed(): boolean {
   return responder !== null || touchPaths.size > 0;
 }
 
-/** Node `subtree` left the tree: its views leave the fingers' paths, and a
- * responder in it is terminated. */
-function touchRemoved(subtree: number): void {
+/** Node `subtree` leaves the tree: its views leave the fingers' paths, and
+ * a responder in it is terminated. */
+function touchRemoved(subtree: ViewNode): void {
+  const within = (id: number): boolean => {
+    const node = nodeOf(id);
+    return node !== undefined && isAncestor(subtree, node);
+  };
   const fingers: number[] = [];
   touchPaths.forEach((path: number[], finger: number): void => {
     fingers.push(finger);
   });
   for (const finger of fingers) {
     const path = touchPaths.get(finger);
-    if (path !== undefined) touchPaths.set(finger, path.filter((id: number): boolean => !isAncestorOf(subtree, id)));
+    if (path !== undefined) touchPaths.set(finger, path.filter((id: number): boolean => !within(id)));
   }
   const r = responder;
-  if (r === null || !isAncestorOf(subtree, r)) return;
+  if (r === null || !within(r)) return;
   release();
   const e = lastTouch;
   if (e !== null) runTouch(r, "onResponderTerminate", e);
@@ -866,9 +981,7 @@ setDispatcher((id: number, name: string, payload: string): void => {
     });
     return;
   }
-  const map = handlers.get(id);
-  if (map === undefined) return;
-  const handler = map.get(name);
+  const handler = touchHandler(id, name);
   if (typeof handler !== "function") return;
   // An empty payload is `undefined` (a press's default event comes encoded).
   const event: any = payload === "" ? undefined : JSON.parse(payload);
@@ -969,16 +1082,31 @@ export function each<T>(
         const old = rows;
         const used: boolean[] = [];
         for (let j = 0; j < old.length; j++) used.push(false);
+        // The unused rows by key (`later`: the next with the same one), made
+        // when an item is not where it was.
+        let byKey: Map<unknown, number> | null = null;
+        const later: number[] = [];
         const next: Row<T>[] = [];
         for (let i = 0; i < items.length; i++) {
           const item = items[i];
           const k: unknown = key === undefined ? item : key(item);
-          let found = -1;
-          for (let j = 0; j < old.length; j++) {
-            if (!used[j] && old[j].key === k) {
-              found = j;
-              break;
+          let found = i < old.length && !used[i] && old[i].key === k ? i : -1;
+          if (found < 0 && old.length > 0) {
+            let map = byKey;
+            if (map === null) {
+              map = new Map<unknown, number>();
+              for (let j = 0; j < old.length; j++) later.push(-1);
+              for (let j = old.length - 1; j >= 0; j--) {
+                const after = map.get(old[j].key);
+                if (after !== undefined) later[j] = after;
+                map.set(old[j].key, j);
+              }
+              byKey = map;
             }
+            const first = map.get(k);
+            found = first === undefined ? -1 : first;
+            while (found >= 0 && used[found]) found = later[found];
+            if (first !== undefined) map.set(k, found >= 0 ? later[found] : -1);
           }
           if (found >= 0) {
             used[found] = true;
@@ -1085,7 +1213,7 @@ function build(d: any): ViewNode {
   const len: number = d.length;
   for (let i = 2; i < len; i++) {
     const c = build(d[i]);
-    insertNode(n.id, c.id, 0);
+    insertBefore(n, c, null);
   }
   return n;
 }

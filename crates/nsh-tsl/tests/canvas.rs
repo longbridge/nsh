@@ -142,6 +142,12 @@ fn draws_once_laid_out() {
         d.iter()
             .any(|op| matches!(op, CanvasOp::LineDash(dash) if dash.len() == 6))
     );
+    // An image at its natural size: NaN until it is loaded.
+    let dest = d.iter().find_map(|op| match op {
+        CanvasOp::DrawImage { dest, .. } => Some(format!("{dest:?}")),
+        _ => None,
+    });
+    assert_eq!(dest.expect("an image").matches("NaN").count(), 2);
     assert!(d.iter().any(|op| matches!(op, CanvasOp::Save)));
     assert!(d.iter().any(|op| matches!(op, CanvasOp::Restore)));
     // The state's values as set, then as restored; `measureText`.

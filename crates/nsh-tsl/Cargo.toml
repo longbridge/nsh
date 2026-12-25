@@ -24,7 +24,7 @@ nsh-base.workspace = true
 imagesize.workspace = true
 # ts-lite and its JSX transform for nsh, from a local checkout for now
 # (docs/nsh-integration.md in the ts-lite repository).
-ts-lite = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/ts-lite" }
+ts-lite = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/ts-lite", features = ["js"] }
 nsh-jsx = { path = "../../../../../ts-lite/.worktree/conformance-gaps/crates/nsh-jsx" }
 # ts-lite's standard modules nsh's runtime does not serve itself (`path`,
 # `crypto`, `zlib`; nsh-js's llrt modules).

@@ -344,6 +344,7 @@ pub(crate) fn native_use(entry: &Path) -> Result<nsh_bundler::NativeUse, BuildEr
         asset_root_from: None,
         validate_output: false,
         extension: None,
+        checker: crate::tsl::checker(),
     })?;
     Ok(bundle.native_use)
 }
@@ -381,6 +382,7 @@ fn compile_with(
         asset_root_from: None,
         validate_output: skip_bytecode,
         extension: None,
+        checker: crate::tsl::checker(),
     })?;
     let mut chunk_native_use = std::mem::take(&mut bundle.chunk_native_use);
     // Web packages execute JS source natively in the browser and never ship QuickJS bytecode.

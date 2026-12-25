@@ -4,8 +4,8 @@
 //
 // The context records codes and arguments into a flat list (the recording
 // methods and properties that only push are generated from the core's
-// specs: `nsh:canvas-ops`, src/canvas.rs); when `draw` returns, the list
-// crosses as JSON (`drawCanvas`) and the core decodes it. Paths and
+// specs: `nsh:canvas-ops`, src/canvas.rs); when `draw` returns, Rust reads
+// the list (`drawCanvas`) and the core decodes it. Paths and
 // gradients are taken as they are when a drawing uses them (`fill(path)`,
 // `fillStyle = gradient`), as a browser draws at once.
 import { canvasHit, drawCanvas, measureText as measureWidth, textExtent } from "native:nsh-canvas";
@@ -45,12 +45,6 @@ import type {
 import type { Bounds, ImageAsset, JSX } from "nsh:types";
 
 type FillRuleName = "nonzero" | "evenodd";
-
-/** `JSON.stringify` of a recording. */
-function toJson(list: unknown[]): string {
-  const s: any = JSON.stringify(list);
-  return typeof s === "string" ? s : "[]";
-}
 
 /** Pushes `values` on recording `r` (unless it is closed). */
 function record(r: CanvasRecorder, values: unknown[]): void {
@@ -148,7 +142,7 @@ function paint(v: CanvasPaint): unknown {
 }
 
 /** `drawImage`'s natural size: NaN, which JSON has no number for. */
-const NATURAL: unknown = { nan: true };
+const NATURAL: unknown = NaN;
 
 /** What `measureText` gives: the width at once, the font's extent on the
  * line when first read (laying a line out costs more than measuring it). */
@@ -199,9 +193,6 @@ export class CanvasRenderingContext2D
   /** The canvas's size in points. */
   readonly canvas: { readonly width: number; readonly height: number };
   private stack: CanvasState[] = [];
-  /** Closed: what `draw` recorded (JSON), for hit tests afterwards
-   * (`isPointInPath` in a press handler). */
-  private drawn: string = "[]";
 
   constructor(size: CanvasSize) {
     super();
@@ -336,9 +327,7 @@ export class CanvasRenderingContext2D
   }
 
   private hit(path: Path2D | null, x: number, y: number, evenodd: boolean, stroke: boolean): boolean {
-    const recorded = this.closed ? this.drawn : toJson(this.recorded);
-    const p = path === null ? "" : toJson(path.recorded);
-    return canvasHit(recorded, p, Number(x), Number(y), evenodd, stroke);
+    return canvasHit(this.recorded, path === null ? null : path.recorded, Number(x), Number(y), evenodd, stroke);
   }
 
   createLinearGradient(x0: number, y0: number, x1: number, y1: number): CanvasGradient {
@@ -386,12 +375,11 @@ export class CanvasRenderingContext2D
     }
   }
 
-  /** `draw` returned: what it recorded (JSON); later calls are ignored. */
-  close(): string {
+  /** `draw` returned: what it recorded, kept for hit tests afterwards
+   * (`isPointInPath` in a press handler); later calls are ignored. */
+  close(): unknown[] {
     this.closed = true;
-    this.drawn = toJson(this.recorded);
-    this.recorded = [];
-    return this.drawn;
+    return this.recorded;
   }
 }
 

@@ -201,6 +201,25 @@ fn implicit_window(ops: &[Op]) -> Option<u32> {
 }
 
 #[test]
+fn a_view_is_passed_to_a_component() {
+    let mut app = start("../crates/nsh-tsl/tests/fixtures/view_ref.tsx");
+    let mut ops = Vec::new();
+    app.take_ops(&mut ops);
+    let scroll = created(&ops, nsh_core::Tag::Scroll);
+    assert_eq!(scroll.len(), 1, "{}", brief(&ops));
+    let target = ops.iter().find_map(|op| match op {
+        Op::SetProp {
+            prop: nsh_core::Prop::RustProp("scroll", Some(value)),
+            ..
+        } => Some(value),
+        _ => None,
+    });
+    let target = target.unwrap_or_else(|| panic!("{ops:#?}"));
+    let target = target.clone().take::<nsh_base::ScrollbarTarget>();
+    assert_eq!(target.and_then(|t| t.node()), Some(scroll[0]));
+}
+
+#[test]
 fn navigation_pushes_pops_and_closes() {
     let mut app = start("../crates/nsh-tsl/tests/fixtures/nav.tsx");
     let take = |app: &mut nsh_tsl::App| {
@@ -503,6 +522,12 @@ fn one() {
             if example.starts_with("extra/") {
                 sets.push(nsh_extra::registry());
             }
+            // `NSH_CACHE_DIR`: the compiled app is kept there, as an engine
+            // keeps it.
+            let mut dirs = nsh_core::element::AppDirs::default();
+            dirs.cache_dir = std::env::var_os("NSH_CACHE_DIR").map(Into::into);
+            let context = nsh_core::element::EngineContext::default().with(dirs);
+            let _entered = context.enter();
             match nsh_tsl::App::start_with(&path, &source, &sets, &desktop()) {
                 Ok(mut app) => {
                     let mut ops = Vec::new();

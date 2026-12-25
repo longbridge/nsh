@@ -16,7 +16,13 @@ workspace = true
 name = "nsh"
 path = "src/main.rs"
 
+[features]
+# `--vm tsl` with `--target web`: apps checked by ts-lite (`nsh-tsl`, an
+# experiment).
+tsl = ["dep:nsh-tsl"]
+
 [dependencies]
+nsh-tsl = { path = "../nsh-tsl", optional = true }
 dunce.workspace = true
 semver.workspace = true
 nsh-bundler = { workspace = true, features = ["bundle"] }

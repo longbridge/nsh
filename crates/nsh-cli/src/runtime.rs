@@ -740,11 +740,7 @@ pub(crate) fn ts_lite_host(platform: Platform) -> anyhow::Result<PathBuf> {
         return app.ts_lite_host(platform);
     }
     let (package, exe, what) = match platform {
-        Platform::Windows => (
-            "nsh-windows-host",
-            ".exe",
-            "the Windows host with ts-lite",
-        ),
+        Platform::Windows => ("nsh-windows-host", ".exe", "the Windows host with ts-lite"),
         Platform::MacOs => ("nsh-macos-host", "", "the macOS host with ts-lite"),
         _ => bail!("no host of this platform is built with ts-lite yet"),
     };

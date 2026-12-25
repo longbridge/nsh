@@ -58,6 +58,8 @@ pub struct BundleOptions {
     /// host's) nor of a file it can bundle is refused as an extension's.
     /// Not with [`BundleOptions::split`].
     pub extension: Option<String>,
+    /// Checks the app's TypeScript first (`nsh build --vm tsl`).
+    pub checker: Option<crate::Checker>,
 }
 
 /// The app's identity a build gives it in place of `nsh.json`'s (what a
@@ -837,6 +839,10 @@ async fn bundle_impl(
         }
         None => app,
     };
+    let checked = match &options.checker {
+        Some(checker) => checker.check(&entry).map_err(BundleError::other)?,
+        None => crate::Checked::default(),
+    };
     let plugin_error = Arc::new(Mutex::new(None));
     let assets = Arc::new(Mutex::new(Vec::new()));
     let natives = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
@@ -913,6 +919,7 @@ async fn bundle_impl(
             transform_cache: None,
             theme_gen: 0,
             incremental_deps: None,
+            checked: Arc::new(Mutex::new(checked)),
         })],
     )
     .map_err(|e| BundleError::new(e.into_vec()))?;
@@ -1864,6 +1871,7 @@ pub async fn bundle_hot_async(
         natives: natives.clone(),
         preloads: preloads.clone(),
         incremental: None,
+        checked: Arc::default(),
     })?;
     let output = bundler.generate().await.map_err(|e| {
         match plugin_error.lock().expect("error lock").take() {
@@ -1910,6 +1918,7 @@ struct HotBundlerSetup<'a> {
     natives: Arc<Mutex<std::collections::BTreeSet<String>>>,
     preloads: Arc<Mutex<std::collections::BTreeSet<String>>>,
     incremental: Option<HotIncrementalSetup>,
+    checked: crate::checked::Shared,
 }
 
 fn make_hot_bundler(setup: HotBundlerSetup<'_>) -> Result<Bundler, BundleError> {
@@ -1983,6 +1992,7 @@ fn make_hot_bundler(setup: HotBundlerSetup<'_>) -> Result<Bundler, BundleError> 
             transform_cache,
             theme_gen,
             incremental_deps,
+            checked: setup.checked,
         })],
     )
     .map_err(|e| BundleError::new(e.into_vec()))
@@ -2094,6 +2104,8 @@ pub struct HotBundler {
     transform_cache: Arc<Mutex<plugin::TransformCache>>,
     theme_gen: u64,
     state: Option<HotBundlerState>,
+    checker: Option<crate::Checker>,
+    checked: crate::checked::Shared,
 }
 
 struct HotBundlerState {
@@ -2426,7 +2438,39 @@ impl HotBundler {
             transform_cache: Arc::new(Mutex::new(plugin::TransformCache::default())),
             theme_gen: 0,
             state: None,
+            checker: None,
+            checked: Arc::default(),
         })
+    }
+
+    /// Checks the app's TypeScript with `checker` before each build.
+    pub fn with_checker(mut self, checker: crate::Checker) -> Self {
+        self.checker = Some(checker);
+        self
+    }
+
+    /// Checks the app; returns the files now bundled otherwise.
+    fn check(&self) -> Result<Vec<PathBuf>, BundleError> {
+        let Some(checker) = &self.checker else {
+            return Ok(Vec::new());
+        };
+        let now = checker.check(&self.entry).map_err(BundleError::other)?;
+        let mut checked = self.checked.lock().expect("checked lock");
+        let changed = now.changed(&checked).map(PathBuf::from).collect();
+        *checked = now;
+        Ok(changed)
+    }
+
+    /// Has the files the checker reads watched, some of which are not
+    /// bundled (those of types only).
+    fn watch_checked(&self, bundle: &mut HotBundle) {
+        if self.checker.is_none() {
+            return;
+        }
+        let checked = self.checked.lock().expect("checked lock");
+        bundle.watch_files.extend(checked.files.iter().cloned());
+        bundle.watch_files.sort();
+        bundle.watch_files.dedup();
     }
 
     /// Rebuilds the development bundle, automatically detecting modified files.
@@ -2488,8 +2532,26 @@ impl HotBundler {
             None
         };
 
-        if let Some((changed_ids, changed_paths)) = plan {
+        // (What is wrong is told before anything of the last build changes:
+        // the next build finds the same files changed.)
+        let types_changed = {
+            let checked = self.checked.lock().expect("checked lock");
+            checked.files.iter().any(|f| hinted_canon.contains(f))
+        };
+        let otherwise = match &plan {
+            Some((ids, _)) if ids.is_empty() && !types_changed => Vec::new(),
+            _ => self.check()?,
+        };
+        if let Some((mut changed_ids, mut changed_paths)) = plan {
             let state = self.state.as_mut().expect("state checked");
+            for path in otherwise {
+                if let Some((id, _)) = state.module_stamps.get(&path)
+                    && !changed_paths.contains(&path)
+                {
+                    changed_ids.push(id.clone());
+                    changed_paths.push(path);
+                }
+            }
             if changed_ids.is_empty()
                 && let Some(prev) = &state.last_bundle
             {
@@ -2640,6 +2702,8 @@ impl HotBundler {
                     .extend(state.asset_stamps.values().map(|entry| entry.canon.clone()));
                 bundle.watch_files.sort();
                 bundle.watch_files.dedup();
+                self.watch_checked(&mut bundle);
+                let state = self.state.as_mut().expect("state checked");
                 state.last_bundle = Some(bundle.clone());
                 state.last_build = Instant::now();
                 return Ok(bundle);
@@ -2686,6 +2750,7 @@ impl HotBundler {
                 theme_gen: self.theme_gen,
                 deps: deps.clone(),
             }),
+            checked: self.checked.clone(),
         })?;
         let output = self
             .runtime
@@ -2699,7 +2764,7 @@ impl HotBundler {
             live_ids.iter().map(String::as_str).collect();
         let (natives, preloads, raw_assets) =
             deps.lock().expect("deps lock").prune_and_collect(&live_set);
-        let bundle = assemble_hot_bundle(
+        let mut bundle = assemble_hot_bundle(
             output,
             &bundler,
             HotAssembly {
@@ -2712,6 +2777,7 @@ impl HotBundler {
                 start,
             },
         )?;
+        self.watch_checked(&mut bundle);
         self.transform_cache
             .lock()
             .expect("transform cache lock")

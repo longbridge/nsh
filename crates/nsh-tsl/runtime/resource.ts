@@ -8,7 +8,7 @@
 // starts a load; the effect's cleanup aborts the load and marks it as no
 // longer counting, so a load superseded or orphaned changes nothing when it
 // ends. The load's `signal` is an `AbortController`'s (`nsh:globals`).
-import { batch, Cell, computation, lookup, memo, notify, onCleanup, provide, renderEffect, run as runComputation, track, untracked, write } from "nsh-reactive";
+import { batch, Cell, computation, derive, lookup, memo, notify, onCleanup, provide, renderEffect, run as runComputation, settle, track, untracked, write } from "nsh-reactive";
 import type { Resource, ResourceInfo, ResourceState } from "nsh:decl.d.ts";
 import type { JSX } from "nsh:types";
 
@@ -165,22 +165,23 @@ export function resource(a: any, b?: any, c?: any): any {
  * the load's info, which a sync `fn` gets as `previous` instead of
  * `undefined` (temporary, docs/nsh-integration.md). What `fn` reads (an
  * async one: before its first `await`) is tracked either way. */
-export function computedOrResource(
-  fn: (arg: any) => any,
+export function computedOrResource<T>(
+  fn: (arg: any) => T | Promise<T>,
   options: any,
-  equals: ((a: any, b: any) => boolean) | null,
+  equals: ((a: T, b: T) => boolean) | null,
   always: boolean,
 ): any {
   const has = options !== undefined && options !== null && options.initialValue !== undefined;
   const loader = new Loader<unknown>(has ? options.initialValue : undefined, has);
-  const cell = new Cell<any>(undefined, null, always);
+  const cell = new Cell<T | undefined>(undefined, null, always);
   // 0: not run yet; 1: a memo; 2: a resource.
   let mode = 0;
-  const c = computation((): void => {
+  const c = derive(cell, (): void => {
     track(loader.trigger);
     if (mode === 1) {
-      const next = fn(cell.value);
-      const changed = always || (equals !== null ? !equals(cell.value, next) : cell.value !== next);
+      const next = fn(cell.value) as T;
+      const prev = cell.value as T;
+      const changed = always || (equals !== null ? !equals(prev, next) : prev !== next);
       if (changed) {
         cell.value = next;
         notify(cell);
@@ -191,18 +192,18 @@ export function computedOrResource(
     const result = fn(run.info);
     if (mode === 0 && !(result instanceof Promise)) {
       mode = 1;
-      cell.value = result;
+      cell.value = result as T;
       return;
     }
     mode = 2;
     loader.follow(result, run.current);
-  }, false);
+  });
   runComputation(c);
   if (mode === 1) {
-    return (): any => {
-      if (c.stale && !c.disposed) runComputation(c);
+    return (): T => {
+      settle(c);
       track(cell);
-      return cell.value;
+      return cell.value as T;
     };
   }
   loader.hold();
@@ -216,7 +217,7 @@ export function linkedSignal(fn: () => any, options?: any): any {
   const always = options !== undefined && options.equals === false;
   const cell = new Cell<any>(undefined, eq, always);
   let first = true;
-  renderEffect((): void => {
+  const c = derive(cell, (): void => {
     const v = fn();
     if (first) {
       first = false;
@@ -225,7 +226,9 @@ export function linkedSignal(fn: () => any, options?: any): any {
     }
     write(cell, v);
   });
+  runComputation(c);
   const read = (): any => {
+    settle(c);
     track(cell);
     return cell.value;
   };

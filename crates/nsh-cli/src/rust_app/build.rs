@@ -358,15 +358,7 @@ impl RustApp {
         let triple = crate::runtime::build_target(platform, None, None)?;
         let package = self.bin(dir);
         let release = RELEASE_HOSTS.load(std::sync::atomic::Ordering::Relaxed) && !self.shared;
-        self.build_profiled(
-            &self.workspace,
-            &package,
-            triple,
-            release,
-            None,
-            &[],
-            what,
-        )
+        self.build_profiled(&self.workspace, &package, triple, release, None, &[], what)
     }
 
     /// The development host `nsh test --target` runs the app in: a Rust

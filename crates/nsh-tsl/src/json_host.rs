@@ -274,7 +274,7 @@ impl JsHost for JsonHost {
         let mut warnings = Vec::new();
         // The same decoding as a host element's `style` (transform lists,
         // shadow layers, animated values).
-        let (_, patch) = crate::style::decode(&value, &mut |m| warnings.push(m));
+        let (_, patch) = crate::style::decode(&&value, &mut |m| warnings.push(m));
         for m in warnings {
             log::warn!("{m}");
         }

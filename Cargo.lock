@@ -4212,7 +4212,7 @@ dependencies = [
  "nsh-js",
  "oxc",
  "oxc_resolver",
- "oxc_sourcemap",
+ "oxc_sourcemap 9.0.0",
  "resvg",
  "rolldown",
  "rolldown_common",
@@ -4255,6 +4255,7 @@ dependencies = [
  "nsh-js",
  "nsh-package",
  "nsh-testing",
+ "nsh-tsl",
  "nsh-updater",
  "plist",
  "quick-xml",
@@ -4361,7 +4362,7 @@ dependencies = [
  "objc2-io-surface",
  "objc2-metal",
  "objc2-quartz-core",
- "oxc_sourcemap",
+ "oxc_sourcemap 9.0.0",
  "pollster",
  "post-editor-native",
  "rust-exports-native",
@@ -5231,18 +5232,18 @@ dependencies = [
  "oxc_allocator 0.153.0",
  "oxc_ast 0.153.0",
  "oxc_ast_visit 0.153.0",
- "oxc_codegen",
+ "oxc_codegen 0.153.0",
  "oxc_diagnostics 0.153.0",
  "oxc_isolated_declarations",
  "oxc_mangler",
  "oxc_minifier",
  "oxc_parser 0.153.0",
  "oxc_regular_expression 0.153.0",
- "oxc_semantic",
+ "oxc_semantic 0.153.0",
  "oxc_span 0.153.0",
  "oxc_str 0.153.0",
  "oxc_syntax 0.153.0",
- "oxc_transformer",
+ "oxc_transformer 0.153.0",
  "oxc_transformer_plugins",
 ]
 
@@ -5384,11 +5385,33 @@ dependencies = [
  "oxc_data_structures 0.153.0",
  "oxc_ecmascript 0.153.0",
  "oxc_index",
- "oxc_semantic",
- "oxc_sourcemap",
+ "oxc_semantic 0.153.0",
+ "oxc_sourcemap 9.0.0",
  "oxc_span 0.153.0",
  "oxc_str 0.153.0",
  "oxc_syntax 0.153.0",
+ "rustc-hash 2.1.3",
+ "smallvec",
+]
+
+[[package]]
+name = "oxc_codegen"
+version = "0.162.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32045f0bdd9cbb957f6d7f60046ae2eb92b374fdf07f13c9696b14d0062830b6"
+dependencies = [
+ "bitflags 2.13.2",
+ "cow-utils",
+ "oxc_allocator 0.162.0",
+ "oxc_ast 0.162.0",
+ "oxc_data_structures 0.162.0",
+ "oxc_ecmascript 0.162.0",
+ "oxc_index",
+ "oxc_semantic 0.162.0",
+ "oxc_sourcemap 11.0.0",
+ "oxc_span 0.162.0",
+ "oxc_str 0.162.0",
+ "oxc_syntax 0.162.0",
  "rustc-hash 2.1.3",
  "smallvec",
 ]
@@ -5407,6 +5430,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxc_compat"
+version = "0.162.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cbcb82395a72088e2d4bc74a04674729a2fd69a1956364f387161f0c73784e7a"
+dependencies = [
+ "cow-utils",
+ "oxc-browserslist",
+ "oxc_syntax 0.162.0",
+ "rustc-hash 2.1.3",
+ "serde",
+]
+
+[[package]]
 name = "oxc_data_structures"
 version = "0.153.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5420,6 +5456,9 @@ name = "oxc_data_structures"
 version = "0.162.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8c0621cfcad8fd57171fb1f7406e354a79057a031aebebb7a4c4fbcb24cd268"
+dependencies = [
+ "ropey",
+]
 
 [[package]]
 name = "oxc_diagnostics"
@@ -5470,7 +5509,7 @@ dependencies = [
  "num-traits",
  "oxc_allocator 0.153.0",
  "oxc_ast 0.153.0",
- "oxc_compat",
+ "oxc_compat 0.153.0",
  "oxc_data_structures 0.153.0",
  "oxc_regular_expression 0.153.0",
  "oxc_span 0.153.0",
@@ -5555,7 +5594,7 @@ dependencies = [
  "oxc_data_structures 0.153.0",
  "oxc_ecmascript 0.153.0",
  "oxc_index",
- "oxc_semantic",
+ "oxc_semantic 0.153.0",
  "oxc_span 0.153.0",
  "oxc_str 0.153.0",
  "oxc_syntax 0.153.0",
@@ -5574,17 +5613,17 @@ dependencies = [
  "oxc_allocator 0.153.0",
  "oxc_ast 0.153.0",
  "oxc_ast_visit 0.153.0",
- "oxc_compat",
+ "oxc_compat 0.153.0",
  "oxc_data_structures 0.153.0",
  "oxc_ecmascript 0.153.0",
  "oxc_index",
  "oxc_mangler",
  "oxc_parser 0.153.0",
- "oxc_semantic",
+ "oxc_semantic 0.153.0",
  "oxc_span 0.153.0",
  "oxc_str 0.153.0",
  "oxc_syntax 0.153.0",
- "oxc_traverse",
+ "oxc_traverse 0.153.0",
  "rustc-hash 2.1.3",
 ]
 
@@ -5724,10 +5763,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxc_semantic"
+version = "0.162.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "192102a5094f187ce5d09a64aed3f06aa1349cf10e3f39a5242a277e815de18e"
+dependencies = [
+ "itertools 0.15.0",
+ "memchr",
+ "oxc_allocator 0.162.0",
+ "oxc_ast 0.162.0",
+ "oxc_ast_visit 0.162.0",
+ "oxc_data_structures 0.162.0",
+ "oxc_diagnostics 0.162.0",
+ "oxc_ecmascript 0.162.0",
+ "oxc_index",
+ "oxc_span 0.162.0",
+ "oxc_str 0.162.0",
+ "oxc_syntax 0.162.0",
+ "rustc-hash 2.1.3",
+ "self_cell",
+ "smallvec",
+]
+
+[[package]]
 name = "oxc_sourcemap"
 version = "9.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1133371a5fadc14b9f66a8fec14be3564a77647c7ab21b1ef0ec973bd82613ce"
+dependencies = [
+ "base64-simd",
+ "json-escape-simd",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "oxc_sourcemap"
+version = "11.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7b84f2c93265466ba1945dc76bde5b54ebd14e160a8f483a84a740b06a8397f"
 dependencies = [
  "base64-simd",
  "json-escape-simd",
@@ -5844,19 +5919,50 @@ dependencies = [
  "oxc_allocator 0.153.0",
  "oxc_ast 0.153.0",
  "oxc_ast_visit 0.153.0",
- "oxc_compat",
+ "oxc_compat 0.153.0",
  "oxc_data_structures 0.153.0",
  "oxc_diagnostics 0.153.0",
  "oxc_ecmascript 0.153.0",
  "oxc_regular_expression 0.153.0",
- "oxc_semantic",
+ "oxc_semantic 0.153.0",
  "oxc_span 0.153.0",
  "oxc_str 0.153.0",
  "oxc_syntax 0.153.0",
- "oxc_traverse",
+ "oxc_traverse 0.153.0",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "oxc_transformer"
+version = "0.162.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "433cdc8500be27669e2d4df5fbf944c8dc077be3bbb390b3fb268037e67dc294"
+dependencies = [
+ "base64 0.23.1",
+ "compact_str 0.10.0",
+ "hmac-sha1-compact",
+ "indexmap",
+ "itoa",
+ "memchr",
+ "oxc_allocator 0.162.0",
+ "oxc_ast 0.162.0",
+ "oxc_ast_visit 0.162.0",
+ "oxc_compat 0.162.0",
+ "oxc_data_structures 0.162.0",
+ "oxc_diagnostics 0.162.0",
+ "oxc_ecmascript 0.162.0",
+ "oxc_regular_expression 0.162.0",
+ "oxc_semantic 0.162.0",
+ "oxc_span 0.162.0",
+ "oxc_str 0.162.0",
+ "oxc_syntax 0.162.0",
+ "oxc_traverse 0.162.0",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "smallvec",
 ]
 
 [[package]]
@@ -5873,12 +5979,12 @@ dependencies = [
  "oxc_diagnostics 0.153.0",
  "oxc_ecmascript 0.153.0",
  "oxc_parser 0.153.0",
- "oxc_semantic",
+ "oxc_semantic 0.153.0",
  "oxc_span 0.153.0",
  "oxc_str 0.153.0",
  "oxc_syntax 0.153.0",
- "oxc_transformer",
- "oxc_traverse",
+ "oxc_transformer 0.153.0",
+ "oxc_traverse 0.153.0",
  "rustc-hash 2.1.3",
 ]
 
@@ -5894,10 +6000,29 @@ dependencies = [
  "oxc_ast_visit 0.153.0",
  "oxc_data_structures 0.153.0",
  "oxc_ecmascript 0.153.0",
- "oxc_semantic",
+ "oxc_semantic 0.153.0",
  "oxc_span 0.153.0",
  "oxc_str 0.153.0",
  "oxc_syntax 0.153.0",
+ "rustc-hash 2.1.3",
+]
+
+[[package]]
+name = "oxc_traverse"
+version = "0.162.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b92e99a68ec61e51795372dceb9a93f139e1ebf1180154d9287c1ad215a921fc"
+dependencies = [
+ "itoa",
+ "oxc_allocator 0.162.0",
+ "oxc_ast 0.162.0",
+ "oxc_ast_visit 0.162.0",
+ "oxc_data_structures 0.162.0",
+ "oxc_ecmascript 0.162.0",
+ "oxc_semantic 0.162.0",
+ "oxc_span 0.162.0",
+ "oxc_str 0.162.0",
+ "oxc_syntax 0.162.0",
  "rustc-hash 2.1.3",
 ]
 
@@ -7203,7 +7328,7 @@ dependencies = [
  "oxc_ecmascript 0.153.0",
  "oxc_index",
  "oxc_str 0.153.0",
- "oxc_traverse",
+ "oxc_traverse 0.153.0",
  "petgraph",
  "rayon",
  "rolldown_common",
@@ -7267,7 +7392,7 @@ dependencies = [
  "oxc_ecmascript 0.153.0",
  "oxc_index",
  "oxc_resolver",
- "oxc_sourcemap",
+ "oxc_sourcemap 9.0.0",
  "oxc_str 0.153.0",
  "rolldown_ecmascript",
  "rolldown_error",
@@ -7330,7 +7455,7 @@ checksum = "26268a6f3668da7bcdbb7a652345c6b85b99f80e9022492a9bb9bf4393df9ad9"
 dependencies = [
  "arcstr",
  "oxc",
- "oxc_sourcemap",
+ "oxc_sourcemap 9.0.0",
  "oxc_str 0.153.0",
  "rolldown_error",
  "self_cell",
@@ -7549,7 +7674,7 @@ checksum = "e998eb25258160a7bf9630aa5a55b7c6de0c56dd09c740bcde8924d37463c3fa"
 dependencies = [
  "memchr",
  "oxc",
- "oxc_sourcemap",
+ "oxc_sourcemap 9.0.0",
 ]
 
 [[package]]
@@ -8479,7 +8604,7 @@ checksum = "be032557349e92cf53ba3bb2f1dbde98abf1b27c304e2bc1e9f941b564fc43af"
 dependencies = [
  "memchr",
  "oxc_index",
- "oxc_sourcemap",
+ "oxc_sourcemap 9.0.0",
  "regex",
  "rustc-hash 2.1.3",
  "serde",
@@ -9073,6 +9198,7 @@ dependencies = [
  "tsl-hir",
  "tsl-interp",
  "tsl-jit",
+ "tsl-js",
  "tsl-macros",
  "tsl-mir",
  "tsl-runtime",
@@ -9171,6 +9297,24 @@ dependencies = [
  "tsl-gc",
  "tsl-mir",
  "tsl-runtime",
+]
+
+[[package]]
+name = "tsl-js"
+version = "0.1.0"
+dependencies = [
+ "oxc_allocator 0.162.0",
+ "oxc_ast 0.162.0",
+ "oxc_ast_visit 0.162.0",
+ "oxc_codegen 0.162.0",
+ "oxc_diagnostics 0.162.0",
+ "oxc_parser 0.162.0",
+ "oxc_semantic 0.162.0",
+ "oxc_sourcemap 11.0.0",
+ "oxc_span 0.162.0",
+ "oxc_syntax 0.162.0",
+ "oxc_transformer 0.162.0",
+ "tsl-syntax",
 ]
 
 [[package]]

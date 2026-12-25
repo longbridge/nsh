@@ -2,8 +2,7 @@
 //!
 //! The context (`CanvasRenderingContext2D`, `Path2D`, gradients) records in
 //! TypeScript into a flat list of codes and arguments, as nsh-js's natives
-//! record into a Rust list; the list crosses as JSON (`drawCanvas`), is
-//! read into [`Rec`]s and decoded by the core's
+//! record into a Rust list; the list (`drawCanvas`) is read into [`Rec`]s and decoded by the core's
 //! [`nsh_core::js::canvas::decode`] into an [`Op::Draw`].
 //!
 //! The recording methods and properties that only push their code and
@@ -25,9 +24,12 @@ use nsh_core::{
         ops::JsOps,
     },
 };
-use ts_lite::{HostError, HostModule};
+use ts_lite::{AnyValue, HostCx, HostError, HostModule, ValueRef, ValueView};
 
-use crate::{App, Shared};
+use crate::{
+    App, Shared,
+    value::{Js, PropValue as _},
+};
 
 /// The runtime's `nsh:canvas` (`Canvas`, `Path2D`, the context and
 /// gradients).
@@ -60,8 +62,8 @@ impl App {
     }
 }
 
-/// A recorded value, as the core's decoder reads it (read once from the
-/// JSON, then shared).
+/// A recorded value, as the core's decoder reads it (read once, then
+/// shared).
 #[derive(Clone, Debug)]
 enum Rec {
     Null,
@@ -75,37 +77,23 @@ enum Rec {
 }
 
 impl Rec {
-    /// `value` as a record: `{ "nan": … }` is NaN (`drawImage`'s natural
-    /// size, which JSON has no number for); other objects read as nothing
+    /// `value` as a record; objects but animated values read as nothing
     /// (the decoder's default).
-    fn from_json(value: serde_json::Value) -> Rec {
-        use serde_json::Value;
-        match value {
-            Value::Null => Rec::Null,
-            Value::Bool(b) => Rec::Bool(b),
-            Value::Number(n) => Rec::Num(n.as_f64().unwrap_or(0.0)),
-            Value::String(s) => Rec::Str(s.into()),
-            Value::Array(items) => {
-                Rec::List(Rc::new(items.into_iter().map(Rec::from_json).collect()))
-            }
-            Value::Object(o) if o.contains_key("nan") => Rec::Num(f64::NAN),
-            Value::Object(o) if o.contains_key("__av") => {
-                Rec::Node(o["__av"].as_f64().unwrap_or(0.0) as nsh_core::animation::NodeId)
-            }
-            Value::Object(_) => Rec::Null,
+    fn read(value: ValueRef<'_>) -> Rec {
+        match value.view() {
+            ValueView::Undefined | ValueView::Null | ValueView::Other => Rec::Null,
+            ValueView::Bool(b) => Rec::Bool(b),
+            ValueView::Number(n) => Rec::Num(n),
+            ValueView::Str(s) => Rec::Str(s.into()),
+            ValueView::Array => Rec::List(Rec::list(value)),
+            ValueView::Object => Js(value).animated().map_or(Rec::Null, Rec::Node),
         }
     }
 
-    /// The recording `json` (a JSON array) as a list.
-    fn list(what: &str, json: &str) -> Result<Rc<Vec<Rec>>, HostError> {
-        let value = serde_json::from_str(json)
-            .map_err(|e| HostError::type_error(format!("nsh canvas: {what}: {e}")))?;
-        match Rec::from_json(value) {
-            Rec::List(list) => Ok(list),
-            _ => Err(HostError::type_error(format!(
-                "nsh canvas: {what} is not a list"
-            ))),
-        }
+    /// The items of the recording `value` (nothing for other values).
+    fn list(value: ValueRef<'_>) -> Rc<Vec<Rec>> {
+        let items = (0..value.len()).filter_map(|i| value.item(i));
+        Rc::new(items.map(Rec::read).collect())
     }
 }
 
@@ -199,18 +187,17 @@ fn font_of(font: &str, numeric: &str) -> CanvasFont {
 }
 
 /// `isPointInPath` / `isPointInStroke`: (`x`, `y`) against path `path`
-/// (a `Path2D`'s recording as JSON; empty: the current path) under what
-/// `recorded` (JSON) drew, as nsh-js answers.
-fn hit(recorded: &str, path: &str, x: f64, y: f64, evenodd: bool, stroke: bool) -> bool {
-    let Ok(recorded) = Rec::list("the drawing", recorded) else {
-        return false;
-    };
-    let path = if path.is_empty() {
-        None
-    } else {
-        let Ok(path) = Rec::list("the path", path) else {
-            return false;
-        };
+/// (a `Path2D`'s recording; `None`: the current path) under what
+/// `recorded` drew, as nsh-js answers.
+fn hit(
+    recorded: Rc<Vec<Rec>>,
+    path: Option<Rc<Vec<Rec>>>,
+    x: f64,
+    y: f64,
+    evenodd: bool,
+    stroke: bool,
+) -> bool {
+    let path = path.and_then(|path| {
         let list = RecList(Rc::new(vec![
             Rec::Num(f64::from(CV_STROKE)),
             Rec::List(path),
@@ -219,7 +206,7 @@ fn hit(recorded: &str, path: &str, x: f64, y: f64, evenodd: bool, stroke: bool) 
             Some(CanvasOp::Stroke(path)) => path,
             _ => None,
         }
-    };
+    });
     let len = recorded.len();
     let Ok(drawing) = decode(&RecList(recorded), 0, len) else {
         return false;
@@ -242,12 +229,12 @@ fn hit(recorded: &str, path: &str, x: f64, y: f64, evenodd: bool, stroke: bool) 
 /// `native:nsh-canvas`: what `runtime/canvas.ts` asks the host.
 pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     let module = HostModule::new("native:nsh-canvas");
-    // Drawing `json` (what a `draw` recorded) of canvas `id`.
+    // Drawing `recorded` (what a `draw` recorded) of canvas `id`.
     let s = shared.clone();
     let module = module.func(
         "drawCanvas",
-        move |id: f64, json: String| -> Result<(), HostError> {
-            let list = Rec::list("the drawing", &json)?;
+        move |cx: &mut HostCx, id: f64, recorded: AnyValue| -> Result<(), HostError> {
+            let list = Rec::list(recorded.read(cx));
             let len = list.len();
             let drawing = decode(&RecList(list), 0, len)
                 .map_err(|e| HostError::type_error(format!("nsh canvas: {e}")))?;
@@ -260,8 +247,17 @@ pub(crate) fn module(shared: &Rc<RefCell<Shared>>) -> HostModule {
     );
     let module = module.func(
         "canvasHit",
-        |recorded: String, path: String, x: f64, y: f64, evenodd: bool, stroke: bool| {
-            hit(&recorded, &path, x, y, evenodd, stroke)
+        |cx: &mut HostCx,
+         recorded: AnyValue,
+         path: AnyValue,
+         x: f64,
+         y: f64,
+         evenodd: bool,
+         stroke: bool| {
+            let recorded = Rec::list(recorded.read(cx));
+            let path = path.read(cx);
+            let path = matches!(path.view(), ValueView::Array).then(|| Rec::list(path));
+            hit(recorded, path, x, y, evenodd, stroke)
         },
     );
     let s = shared.clone();
