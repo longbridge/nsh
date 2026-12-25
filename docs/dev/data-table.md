@@ -46,7 +46,9 @@ The table is a body, a hit layer over it and a header (`view.rs`), from the bott
   move both, and what the table cannot take scrolls the page around it), and its box takes presses,
   hovers and the context menu. It draws nothing but its scroll bars (the platform's indicator, or the built-in
   `Scrollbar` of the app's theme, both the scroll view's own), which lie over the rows' backgrounds this way: with
-  the body above, a striped, hovered or selected row would cover the bar;
+  the body above, a striped, hovered or selected row would cover the bar.
+  On Android the body is a row group and the box no element, so that TalkBack reads the rows as the scroll view's
+  content (`rows_read_in_scroll`; [pitfalls](pitfalls.md));
 - the *header* above them is interactive: group labels, titles, resize handles and the drop line of a column being moved.
 
 A press on a cell `renderCell` draws is passed on into it first (`Dt::press_with`): the cell's view, registered by
