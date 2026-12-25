@@ -147,7 +147,8 @@ final class A11y extends View.AccessibilityDelegate {
                 || !Arrays.equals(actionLabels, before.actionLabels);
         String value = shownValueText();
         // The value before a key typed in a field was the text in it too, which is another by now: nothing to say.
-        String valueBefore = field != null && value == null ? null : before.shownValueText();
+        String valueBefore = field != null && hasValue && value == null ? null : before.shownValueText();
+        if (stepped(before) && v.isShown()) v.announceForAccessibility(valueText);
         // The state descriptions differ only if one of these does (the role picks on / off).
         boolean described = state != before.state || role != before.role || !Objects.equals(value, valueBefore);
         // Most updates change nothing of this: leave them without allocating.
@@ -362,10 +363,12 @@ final class A11y extends View.AccessibilityDelegate {
             }
         }
         if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD && has("increment")) {
+            stepping();
             report("increment");
             return true;
         }
         if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD && has("decrement")) {
+            stepping();
             report("decrement");
             return true;
         }
@@ -392,6 +395,24 @@ final class A11y extends View.AccessibilityDelegate {
     private void clickedBy(View host) {
         mounter.accessibilityClicked = host;
         mounter.accessibilityClickedAt = SystemClock.uptimeMillis();
+    }
+
+    /** Notes a service's step of a field's value ({@link #stepped}). */
+    private void stepping() {
+        if (field == null) return;
+        mounter.accessibilityStepped = id;
+        mounter.accessibilitySteppedAt = SystemClock.uptimeMillis();
+    }
+
+    /**
+     * Whether a service's step changed the value of this field, whose text it is: no state of the node changes with
+     * it, and a field without the input focus sends no event for its text, so the new value has to be said. Once a step.
+     */
+    private boolean stepped(A11y before) {
+        if (field == null || mounter.accessibilityStepped != id || !hasValue || valueText == null
+                || valueText.equals(before.valueText)) return false;
+        mounter.accessibilityStepped = 0;
+        return !field.isFocused() && SystemClock.uptimeMillis() - mounter.accessibilitySteppedAt <= A11yChanges.CLICK_MS;
     }
 
     /** The widget class the node and its events report: a toggle button's, or its role's. */

@@ -393,6 +393,9 @@ final class Mounter {
      */
     View accessibilityClicked;
     long accessibilityClickedAt;
+    /** The input whose value a service last stepped (0: none), and when. */
+    int accessibilityStepped;
+    long accessibilitySteppedAt;
     /** Layout animation of the batch being applied: create, update, delete. */
     private Transition[] layoutAnimation;
     /**
