@@ -199,6 +199,7 @@ public final class InputAccessibilityRegression extends Instrumentation {
         List<String> said = Collections.synchronizedList(new ArrayList<>());
         getUiAutomation().setOnAccessibilityEventListener(event -> {
             if (event.getEventType() == AccessibilityEvent.TYPE_ANNOUNCEMENT) said.add("say " + event.getText());
+            if (event.getEventType() == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) said.add("text " + event.getText());
             if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
                     && (event.getContentChangeTypes() & 64) != 0) said.add("state");
         });
@@ -212,20 +213,31 @@ public final class InputAccessibilityRegression extends Instrumentation {
         waitForIdleSync();
         SystemClock.sleep(500);
         said.clear();
+        // The core sends the value before the text.
         onMain(() -> {
             input[0].edit.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null);
-            input[0].edit.setText("6");
             last[0] = value(host, input[0], "6", last[0]);
+            input[0].setValue("6", 0);
         });
         SystemClock.sleep(500);
         check("[say [6]]", said.toString(), "what a step says");
+        onMain(() -> check(true, input[0].edit.requestFocus(), "the field took no focus"));
+        SystemClock.sleep(500);
         said.clear();
         onMain(() -> {
-            input[0].edit.setText("67");
-            last[0] = value(host, input[0], "67", last[0]);
+            input[0].edit.performAccessibilityAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, null);
+            last[0] = value(host, input[0], "7", last[0]);
+            input[0].setValue("7", 0);
         });
         SystemClock.sleep(500);
-        check("[]", said.toString(), "what a value typed says");
+        check("[say [7]]", said.toString(), "what a step of the focused field says");
+        said.clear();
+        onMain(() -> {
+            input[0].edit.append("1");
+            last[0] = value(host, input[0], "71", last[0]);
+        });
+        SystemClock.sleep(500);
+        check("[text [71]]", said.toString(), "what a value typed says");
         onMain(() -> {
             input[0].edit.setText("");
             last[0] = value(host, input[0], "Apple, Pear", last[0]);

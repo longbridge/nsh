@@ -148,7 +148,11 @@ final class A11y extends View.AccessibilityDelegate {
         String value = shownValueText();
         // The value before a key typed in a field was the text in it too, which is another by now: nothing to say.
         String valueBefore = field != null && hasValue && value == null ? null : before.shownValueText();
-        if (stepped(before) && v.isShown()) v.announceForAccessibility(valueText);
+        if (stepped(before)) {
+            if (v.isShown()) v.announceForAccessibility(valueText);
+            // Said: until the field has its text too, it would be a state of the node.
+            valueBefore = value;
+        }
         // The state descriptions differ only if one of these does (the role picks on / off).
         boolean described = state != before.state || role != before.role || !Objects.equals(value, valueBefore);
         // Most updates change nothing of this: leave them without allocating.
@@ -406,13 +410,14 @@ final class A11y extends View.AccessibilityDelegate {
 
     /**
      * Whether a service's step changed the value of this field, whose text it is: no state of the node changes with
-     * it, and a field without the input focus sends no event for its text, so the new value has to be said. Once a step.
+     * it, and a text the app sets, unlike one typed, sends no event a service speaks, so the new value has to be said.
+     * Once a step.
      */
     private boolean stepped(A11y before) {
         if (field == null || mounter.accessibilityStepped != id || !hasValue || valueText == null
                 || valueText.equals(before.valueText)) return false;
         mounter.accessibilityStepped = 0;
-        return !field.isFocused() && SystemClock.uptimeMillis() - mounter.accessibilitySteppedAt <= A11yChanges.CLICK_MS;
+        return SystemClock.uptimeMillis() - mounter.accessibilitySteppedAt <= A11yChanges.CLICK_MS;
     }
 
     /** The widget class the node and its events report: a toggle button's, or its role's. */
