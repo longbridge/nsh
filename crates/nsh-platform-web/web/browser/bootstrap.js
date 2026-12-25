@@ -4144,7 +4144,11 @@
 		};
 		const each = (source, render, key) => {
 			const id = call(310, []);
-			reactive.cleanup(() => call(312, [id]));
+			let gone = false;
+			reactive.cleanup(() => {
+				gone = true;
+				call(312, [id]);
+			});
 			const factory = (value, position) => {
 				const item = reactive.signal(value), index = reactive.signal(position);
 				return reactive.root((dispose) => {
@@ -4163,6 +4167,7 @@
 			};
 			return reactive.computed(() => {
 				const items = source();
+				if (gone) return [];
 				return reactive.untracked(() => call(311, [
 					id,
 					items,
