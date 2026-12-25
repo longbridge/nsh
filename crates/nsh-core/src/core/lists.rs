@@ -475,6 +475,7 @@ impl<M: TextEngine> Core<M> {
         // Not on the first layout: there is nothing to clamp yet.
         let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
         list.resized |= list.viewport > 0.0 && main != list.viewport;
+        list.grew |= grew;
         list.viewport = main;
         list.inset = inset;
         list.offset += anchor;
