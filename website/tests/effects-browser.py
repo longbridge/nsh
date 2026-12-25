@@ -97,6 +97,12 @@ class Site(http.server.SimpleHTTPRequestHandler):
             pass
 
 
+class Server(http.server.ThreadingHTTPServer):
+    # A page asks for more at once than the 5 that wait by default. The rest is cut off on macOS, and a page that did not
+    # come is loaded by the browser instead: not what is tested here.
+    request_queue_size = 128
+
+
 class Checks:
     def __init__(self, browser, dist, url):
         self.browser, self.dist, self.url, self.failed = browser, dist, url, 0
@@ -436,7 +442,7 @@ def main():
     options = parser.parse_args()
     if not (options.dist / "effects/index.html").exists():
         return print("The site was built without the Effects pages.")
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Site, directory=options.dist))
+    server = Server(("127.0.0.1", 0), functools.partial(Site, directory=options.dist))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with sync_playwright() as playwright:
         browser = getattr(playwright, options.browser).launch(channel=options.channel, executable_path=options.executable)
