@@ -776,6 +776,13 @@ define_class!(
             self.is_focus_stop() && crate::keyboard::shown(self)
         }
 
+        /// It edits no text: no software keyboard comes up for it
+        /// ([`crate::keyboard::no_software_keyboard`]).
+        #[unsafe(method_id(inputView))]
+        fn input_view(&self) -> Option<Retained<UIView>> {
+            crate::keyboard::no_software_keyboard(self)
+        }
+
         /// The same stop is a UIKit focus item, so the system's own Tab
         /// traversal reaches it from the window's initial focus (where
         /// available) and the focus engine follows the responder where it

@@ -535,6 +535,10 @@ Things that were found the hard way. Read the section of the area you change bef
   comes once (the text system repeats on its own), so a binding that repeats needs a timer of its own
   (`keymap.rs`). A press's `responder` is the first responder it went to: presses bubbling up to the root view from
   an input were matched there already.
+- **iOS 27, a system menu and the first responder**: an open menu selects its items by typing, and UIKit gives the
+  first responder the software keyboard for it, though that responder edits nothing (the root view, a focused view). A
+  responder that only takes hardware keys answers `inputView` with an empty view while it is the first responder
+  (`keyboard.rs`, `no_software_keyboard`); `tests/menu_keyboard` checks it (`nsh test --target ios`).
 
 - **iOS, the screen scale**: a `UIView` that draws nothing itself keeps a `contentScaleFactor` of 1 on a 3x screen, and a
   drawn one raises it while zoomed, so neither is the screen's scale. Images decoded at it came out at a third of their
