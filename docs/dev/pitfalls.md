@@ -876,6 +876,10 @@ Things that were found the hard way. Read the section of the area you change bef
   `Window.setBackgroundBlurRadius` is not used: it blurs the whole window rather than the view's shape, and the system
   turns cross-window blur off on some devices and in battery saver. `tests/dialog-backdrop/run.py` checks it on a
   device or emulator.
+- **Android, the bars over a dialog**: the system bars follow the window with the focus, so a modal's dialog window
+  brought back the ones a host had hidden. The dialog hides the navigation bar where the app's window does
+  (`SystemUi.matchNavigationBar`), and the status bar too until the app sets its own (`Mounter.dialogBarHidden`).
+  `tests/dialog-bars/run.py` checks both on a device or emulator.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive

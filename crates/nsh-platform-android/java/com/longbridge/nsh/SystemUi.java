@@ -1,5 +1,6 @@
 package com.longbridge.nsh;
 
+import android.annotation.TargetApi;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
@@ -75,6 +76,38 @@ final class SystemUi {
         } else {
             LegacySystemBars.statusBar(window.getDecorView(), darkIcons, hidden);
         }
+    }
+
+    /** Whether the status bar is hidden over the window {@code view} is in. */
+    static boolean statusBarHidden(View view) {
+        if (Build.VERSION.SDK_INT >= 30) return hides(view, WindowInsets.Type.statusBars());
+        return LegacySystemBars.statusBarHidden(view);
+    }
+
+    /**
+     * Whether {@code view}'s window hides the bar of {@code type} (API 30+): one the device does not have is not
+     * visible either.
+     */
+    @TargetApi(30)
+    private static boolean hides(View view, int type) {
+        WindowInsets insets = view.getRootWindowInsets();
+        return insets != null && !insets.isVisible(type)
+                && !insets.getInsetsIgnoringVisibility(type).equals(android.graphics.Insets.NONE);
+    }
+
+    /**
+     * Hides the navigation bar over {@code window} where the window {@code under} is in hides it, a swipe showing it
+     * the same way: the bars follow the window with the focus.
+     */
+    static void matchNavigationBar(View under, Window window) {
+        if (Build.VERSION.SDK_INT < 30) {
+            LegacySystemBars.matchNavigationBar(under, window.getDecorView());
+            return;
+        }
+        WindowInsetsController from = under.getWindowInsetsController(), to = window.getInsetsController();
+        if (from == null || to == null || !hides(under, WindowInsets.Type.navigationBars())) return;
+        to.setSystemBarsBehavior(from.getSystemBarsBehavior());
+        to.hide(WindowInsets.Type.navigationBars());
     }
 
     /**

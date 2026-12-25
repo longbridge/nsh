@@ -125,7 +125,15 @@ final class Mounter {
             DevActivity.systemBars(activity, night);
         }
         if (barStyle >= 0 || ownsSystemBars) SystemUi.statusBar(context, style, barHidden, night);
-        for (ModalHost m : shownModals) m.systemBars(style, barHidden, night);
+        for (ModalHost m : shownModals) m.systemBars(style, dialogBarHidden(), night);
+    }
+
+    /**
+     * Whether the status bar is hidden while a dialog is up: as the app asked, else as it is over the app's window,
+     * which the host may have hidden it over.
+     */
+    private boolean dialogBarHidden() {
+        return barStyle >= 0 ? barHidden : SystemUi.statusBarHidden(host);
     }
 
     /** Dark appearance as shown: the app's, else the system's. */
@@ -3168,7 +3176,7 @@ final class Mounter {
                 modal.show();
                 shownModals.remove(modal);
                 shownModals.add(modal);
-                modal.statusBar(Math.max(barStyle, 0), barHidden, night());
+                modal.statusBar(Math.max(barStyle, 0), dialogBarHidden(), night());
             } else {
                 modal.dismiss();
                 shownModals.remove(modal);
