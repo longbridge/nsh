@@ -9043,6 +9043,67 @@ test("mendTextSelection does not scan or measure all runs in a large area gap", 
   assert.equal(rectCalls, 0);
 });
 
+test("mendTextSelection latches drag anchor once and cleans up scroll listener", (t) => {
+  const saved = ["document", "getSelection", "window"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  let added = 0;
+  let removed = 0;
+  globalThis.window = {
+    addEventListener: (type) => { if (type === "scroll") added++; },
+    removeEventListener: (type) => { if (type === "scroll") removed++; },
+  };
+  const p1Text = { nodeType: 3, data: "Paragraph 1", isConnected: true };
+  const p2Text = { nodeType: 3, data: "Paragraph 2", isConnected: true };
+  const p1 = {
+    contains: (n) => n === p1 || n === p1Text,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    classList: { contains: () => false },
+  };
+  const p2 = {
+    contains: (n) => n === p2 || n === p2Text,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    classList: { contains: () => false },
+  };
+  let atFrom = p1Text;
+  let selState = { rangeCount: 1, anchorNode: p1Text, anchorOffset: 0, focusNode: p1Text, focusOffset: 4 };
+  selState.setBaseAndExtent = (a, ao, f, fo) => {
+    selState.anchorNode = a; selState.anchorOffset = ao;
+    selState.focusNode = f; selState.focusOffset = fo;
+  };
+  globalThis.getSelection = () => selState;
+  globalThis.document = {
+    elementFromPoint: (x, y) => (y < 50 ? atFrom : p2),
+  };
+  const { player } = fakePlayer();
+  player.root = { contains: (n) => [p1, p2, p1Text, p2Text].includes(n) };
+  player.editable = () => true;
+  player.selectableText = (el) => (el === p1Text || el === p1 ? p1 : el === p2Text || el === p2 ? p2 : null);
+  player.areaOf = () => null;
+  player.areaGap = () => false;
+  player.areaSelectionChanged = () => {};
+
+  player.textDragPointer({ pointerType: "mouse", type: "pointerdown", button: 0, clientX: 10, clientY: 10, target: p1 });
+  assert.equal(added, 1);
+  // First mend latches p1Text@0 even before scrolling replaces what is at drag.from.
+  player.mendTextSelection();
+  // Simulate scrolling Paragraph 2 into drag.from's viewport position.
+  atFrom = p2Text;
+  selState.anchorNode = p2Text;
+  selState.anchorOffset = 3;
+  player.textDrag.to = [10, 100];
+  player.mendTextSelection();
+  assert.equal(selState.anchorNode, p1Text);
+  assert.equal(selState.anchorOffset, 0);
+
+  player.textDragPointer({ pointerType: "mouse", type: "pointerup", button: 0, clientX: 10, clientY: 100, target: p2 });
+  assert.equal(removed, 1);
+  assert.equal(player.textDrag, null);
+});
+
 test("a selection's start counts the copy before it, with the break before its text", (t) => {
   const saved = ["getComputedStyle", "document", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
   t.after(() => {

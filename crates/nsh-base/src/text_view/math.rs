@@ -39,6 +39,11 @@ struct Formula {
 /// including negative (`None`) results for rejected TeX fragments.
 const CACHE_SIZE: usize = 512;
 
+/// Maximum number of `(tex, display) -> bool` validity entries retained by
+/// [`CACHE`] so large documents with more than [`CACHE_SIZE`] formulas do not
+/// repeat typesetting during selection matching.
+const VALID_CACHE_SIZE: usize = 8192;
+
 /// Maximum TeX source length eligible for caching so oversized or malformed
 /// inputs cannot pin large strings in cache slots.
 const MAX_CACHED_TEX_LEN: usize = 4096;
@@ -53,6 +58,8 @@ struct CachedFormula {
 struct FormulaCache {
     /// Separate maps for inline (`0`) and display (`1`) formulas.
     entries: [Option<HashMap<Box<str>, CachedFormula>>; 2],
+    /// Bounded validity cache for inline (`0`) and display (`1`) formulas.
+    valid: [Option<HashMap<Box<str>, bool>>; 2],
     tick: u64,
 }
 
@@ -60,8 +67,49 @@ impl FormulaCache {
     const fn new() -> Self {
         Self {
             entries: [None, None],
+            valid: [None, None],
             tick: 0,
         }
+    }
+
+    fn valid_len(&self) -> usize {
+        self.valid
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(HashMap::len)
+            .sum()
+    }
+
+    fn get_valid(&self, tex: &str, display: bool) -> Option<bool> {
+        let bucket = usize::from(display);
+        if let Some(&ok) = self.valid[bucket].as_ref()?.get(tex) {
+            return Some(ok);
+        }
+        self.entries[bucket]
+            .as_ref()?
+            .get(tex)
+            .map(|entry| entry.formula.is_some())
+    }
+
+    fn record_valid(&mut self, tex: &str, display: bool, ok: bool) {
+        if tex.len() > MAX_CACHED_TEX_LEN {
+            return;
+        }
+        let bucket = usize::from(display);
+        if self.valid[bucket]
+            .as_ref()
+            .is_some_and(|m| m.contains_key(tex))
+        {
+            return;
+        }
+        if self.valid_len() >= VALID_CACHE_SIZE
+            && let Some(map) = self.valid[bucket].as_mut()
+        {
+            map.clear();
+        }
+        self.valid[bucket]
+            .get_or_insert_with(HashMap::new)
+            .insert(Box::from(tex), ok);
     }
 
     fn len(&self) -> usize {
@@ -154,7 +202,9 @@ fn typeset(tex: &str, display: bool) -> Option<Arc<Formula>> {
     }
     // Release the cache lock while RaTeX parses and lays out the TeX.
     let formula = typeset_uncached(tex, display).map(Arc::new);
-    lock_cache().insert(tex, display, formula.clone());
+    let mut cache = lock_cache();
+    cache.record_valid(tex, display, formula.is_some());
+    cache.insert(tex, display, formula.clone());
     formula
 }
 
@@ -465,8 +515,12 @@ pub(super) fn formula(tex: &str, display: bool) -> Option<AnyElement> {
     Some(render(typeset(tex, display)?.as_ref(), display))
 }
 
-/// Whether `tex` can be typeset (cached in the LRU display-list cache).
+/// Whether `tex` can be typeset (cached in [`CACHE`]'s validity and
+/// display-list caches).
 pub(super) fn can_typeset(tex: &str, display: bool) -> bool {
+    if let Some(ok) = lock_cache().get_valid(tex, display) {
+        return ok;
+    }
     typeset(tex, display).is_some()
 }
 

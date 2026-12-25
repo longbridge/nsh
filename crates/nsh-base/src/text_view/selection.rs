@@ -89,11 +89,16 @@ pub(crate) fn selected(
     let has_block = atoms.iter().any(|(kind, _)| *kind == Atom::BlockMath);
     let has_math = has_inline || has_block;
     let has_both_math = has_inline && has_block;
+    let math_count = atoms
+        .iter()
+        .filter(|(kind, _)| matches!(kind, Atom::InlineMath | Atom::BlockMath))
+        .count();
     let plain_hay = shown(&plain);
     let find = |text: &str| {
+        let has_dollar = text.contains('$');
         locate(&plain, &plain_hay, text, reported.start)
             .or_else(|| {
-                has_math.then(|| {
+                (has_math && has_dollar).then(|| {
                     locate(
                         &plain,
                         &hay_for(&plain, &atoms, Some(1), Some(2), false),
@@ -107,11 +112,11 @@ pub(crate) fn selected(
                     .then(|| locate(&plain, &shown(&masked), text, reported.start))?
             })
             .or_else(|| {
-                has_math
+                (math_count >= 2 && has_dollar)
                     .then(|| {
                         locate(
                             &plain,
-                            &hay_for_typeset(&plain, &atoms)?,
+                            &hay_for_typeset(&plain, &atoms, text)?,
                             text,
                             reported.start,
                         )
@@ -119,7 +124,7 @@ pub(crate) fn selected(
                     .flatten()
             })
             .or_else(|| {
-                has_both_math.then(|| {
+                (has_both_math && has_dollar).then(|| {
                     locate(
                         &plain,
                         &hay_for(&plain, &atoms, Some(1), None, false),
@@ -129,7 +134,7 @@ pub(crate) fn selected(
                 })?
             })
             .or_else(|| {
-                has_both_math.then(|| {
+                (has_both_math && has_dollar).then(|| {
                     locate(
                         &plain,
                         &hay_for(&plain, &atoms, Some(1), Some(0), false),
@@ -139,7 +144,7 @@ pub(crate) fn selected(
                 })?
             })
             .or_else(|| {
-                has_both_math.then(|| {
+                (has_both_math && has_dollar).then(|| {
                     locate(
                         &plain,
                         &hay_for(&plain, &atoms, Some(0), Some(2), false),
@@ -470,18 +475,76 @@ fn hay_for(
 /// Builds a linear search sequence using the cached built-in formula
 /// typesetter so a selection mixing typeset (`$`/`$$`) and un-typesettable
 /// (plain TeX) formulas of the same kind matches in one KMP pass.
-fn hay_for_typeset(plain: &str, spans: &[(Atom, std::ops::Range<usize>)]) -> Option<Vec<Hay>> {
+///
+/// Formulas whose first and last non-whitespace characters do not appear in
+/// `text` cannot have their delimiter boundary crossed by `text`, so they
+/// skip `can_typeset` and keep their default delimiter width.
+fn hay_for_typeset(
+    plain: &str,
+    spans: &[(Atom, std::ops::Range<usize>)],
+    text: &str,
+) -> Option<Vec<Hay>> {
     super::formula::can_typeset("", false)?;
+    let mut needle = String::with_capacity(text.len());
+    let mut ascii = 0u128;
+    let mut has_non_ascii = false;
+    for c in text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '\u{FFFC}')
+    {
+        needle.push(c);
+        if c.is_ascii() {
+            ascii |= 1u128 << (c as u32);
+        } else {
+            has_non_ascii = true;
+        }
+    }
+    let in_text = |c: char| {
+        if c.is_ascii() {
+            (ascii & (1u128 << (c as u32))) != 0
+        } else {
+            has_non_ascii && needle.contains(c)
+        }
+    };
+    let mut compact = String::new();
     Some(hay_for_with(plain, spans, |kind, tex| match kind {
         Atom::Image => None,
-        Atom::InlineMath => Some(usize::from(
-            super::formula::can_typeset(tex, false) == Some(true),
-        )),
-        Atom::BlockMath => Some(if super::formula::can_typeset(tex, true) == Some(true) {
-            2
-        } else {
-            0
-        }),
+        Atom::InlineMath | Atom::BlockMath => {
+            let is_block = kind == Atom::BlockMath;
+            let default_wrap = if is_block { 2 } else { 1 };
+            let first = tex.chars().find(|c| !c.is_whitespace());
+            let last = tex.chars().rev().find(|c| !c.is_whitespace());
+            let first_hit = first.is_some_and(in_text);
+            let last_hit = last.is_some_and(in_text);
+            if !first_hit && !last_hit {
+                return Some(default_wrap);
+            }
+            compact.clear();
+            compact.extend(tex.chars().filter(|c| !c.is_whitespace()));
+            let overlaps = needle.contains(compact.as_str())
+                || (first_hit
+                    && compact
+                        .char_indices()
+                        .skip(1)
+                        .map(|(i, _)| i)
+                        .chain(std::iter::once(compact.len()))
+                        .take_while(|&p| p <= needle.len())
+                        .any(|p| needle.ends_with(&compact[..p])))
+                || (last_hit
+                    && compact
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .filter(|&s| compact.len() - s <= needle.len())
+                        .any(|s| needle.starts_with(&compact[s..])));
+            if !overlaps {
+                return Some(default_wrap);
+            }
+            if super::formula::can_typeset(tex, is_block) == Some(true) {
+                Some(default_wrap)
+            } else {
+                Some(0)
+            }
+        }
     }))
 }
 
@@ -2432,5 +2495,62 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(out.contains(&copied));
         eprintln!("bench 1 image + 40,000 '=' code block: {elapsed:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_selected_4000_formulas() {
+        let mut md = String::with_capacity(64_000);
+        for i in 0..4_000 {
+            let _ = write!(md, "$x_{{{i}}} + 1$ ");
+        }
+        md.push_str("\n\n$$\n\\unknowncmd\n$$");
+        let d = doc(&md);
+        let source = Source::Markdown(md);
+        for query in ["not_present", "$not_present$"] {
+            // Run twice to measure steady-state (second call should hit the
+            // validity cache / fast gates with zero repeated typesetting).
+            for run in 1..=2 {
+                let start = std::time::Instant::now();
+                let _ = selected(
+                    &d,
+                    &source,
+                    &Reported {
+                        text: query.into(),
+                        start: Some(0),
+                    },
+                    TextSelectionFormat::Markdown,
+                );
+                let elapsed = start.elapsed();
+                eprintln!("bench 4,000 formulas miss {query:?} run {run}: {elapsed:?}");
+                if run == 2 {
+                    assert!(
+                        elapsed < std::time::Duration::from_millis(25),
+                        "4,000 formulas miss {query:?} took {elapsed:?}"
+                    );
+                }
+            }
+        }
+        let near_end = d.plain_text().encode_utf16().count().saturating_sub(40) as u32;
+        let query = "$x_{3999} + 1$\n\n\\unknowncmd";
+        for run in 1..=2 {
+            let start = std::time::Instant::now();
+            let out = selected(
+                &d,
+                &source,
+                &Reported {
+                    text: query.into(),
+                    start: Some(near_end),
+                },
+                TextSelectionFormat::Markdown,
+            );
+            let elapsed = start.elapsed();
+            assert!(out.contains("$$\\n\\unknowncmd") || out.contains("$$\n\\unknowncmd\n$$"));
+            eprintln!("bench 4,000 formulas mixed tail hit run {run}: {elapsed:?}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(25),
+                "4,000 formulas mixed tail hit run {run} took {elapsed:?}"
+            );
+        }
     }
 }

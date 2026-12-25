@@ -864,7 +864,7 @@ test('three attachments on separate lines copy the exact two selected in Chromiu
         r.setEndAfter(p.view(5));
         sel.removeAllRanges();
         sel.addRange(r);
-        const got = p.selectedText();
+    const got = p.selectedText();
         check(got === 'onetwo', 'got ' + JSON.stringify(got));
         document.body.dataset.result = 'passed';
       } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
@@ -875,4 +875,206 @@ test('three attachments on separate lines copy the exact two selected in Chromiu
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('dragging across or from a formula keeps its start when the scroll view scrolls', { skip: !chromium }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'nsh-selection-scroll-cdp-'));
+  const profile = join(dir, 'profile');
+  let proc;
+  try {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8">
+    <style>
+      body { margin:0; font:16px/20px sans-serif; }
+      .nsh-root, .nsh-root div, .nsh-root canvas { position:absolute; }
+      .nsh-run { position:absolute; white-space:pre; }
+      .nsh-scroll { overflow:auto; }
+      .nsh-area, .nsh-area * { user-select:text; -webkit-user-select:text; }
+    </style>
+    <div id="app" class="nsh-root nsh-desktop" style="left:0;top:0;width:400px;height:400px"></div>
+    <script type="module">
+      import { Player } from '${module}';
+      const p = new Player(document.querySelector('#app'), { history: false });
+      p.size = [400, 400];
+      p.wasm = new Proxy({}, { get: () => () => -1 });
+      p.call = (f) => f(p.wasm);
+      p.event = () => {};
+      p.installInput();
+      Object.assign(p.root, { _id: 1, _kind: 'root', _events: new Set(), _animation: {} });
+      p.views.set(1, p.root);
+      const ops = [
+        ['c', 2, 'scroll'], ['i', 1, 2, null], ['f', 2, 0, 0, 400, 400],
+        ['c', 3, 'view'], ['i', 2, 3, null], ['f', 3, 0, 0, 400, 2600],
+        ['vp', 3, { pointerEvents: 'auto', hitSlop: [0, 0, 0, 0], role: 'none', selectableView: true }],
+      ];
+      let y = 10;
+      let id = 10;
+      const paraIds = [];
+      for (let i = 1; i <= 60; i++) {
+        const pid = id++;
+        paraIds.push(pid);
+        const text = 'Paragraph ' + i + ' sample text for scrolling selection checks across formulas.';
+        ops.push(['c', pid, 'view'], ['i', 3, pid, null], ['f', pid, 10, y, 360, 20]);
+        ops.push(['t', pid, 0, 0, 360, 20, [[0, 0, text, 0, 0, null]], [''], true, null, '#000']);
+        y += 36;
+        if (i === 3) {
+          const s = id++, w = id++, t = id++, a1 = id++, a2 = id++;
+          ops.push(['c', s, 'scroll'], ['i', 3, s, null], ['f', s, 0, y, 400, 48]);
+          ops.push(['c', w, 'view'], ['i', s, w, null], ['f', w, 0, 0, 400, 48]);
+          ops.push(['c', t, 'view'], ['i', w, t, null], ['f', t, 150, 4, 100, 40]);
+          ops.push(['c', a1, 'view'], ['i', t, a1, null], ['f', a1, 0, 0, 100, 40]);
+          ops.push(['c', a2, 'view'], ['i', a1, a2, null], ['f', a2, 0, 0, 100, 40]);
+          ops.push(['t', t, 0, 0, 100, 40, [], [''], true, null, '#000', [], [], [[0, '$$\\nx^2 + 1\\n$$', 0, 0, 0]]]);
+          y += 64;
+        }
+      }
+      p.apply(ops);
+      const canvasHost = p.view(paraIds[2] + 5);
+      const canvas = document.createElement('canvas');
+      canvas.width = 100; canvas.height = 40;
+      canvas.style.cssText = 'left:0;top:0;width:100px;height:40px';
+      canvasHost.append(canvas);
+      const scroller = p.view(2);
+      scroller.style.height = '400px';
+      scroller.style.width = '400px';
+      scroller.style.overflow = 'auto';
+      p.view(3).style.height = (y + 40) + 'px';
+      window.__test = {
+        p,
+        scroller,
+        canvas,
+        paraRect(i) {
+          const r = p.view(paraIds[i - 1]).getBoundingClientRect();
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        },
+        canvasRect() {
+          const r = canvas.getBoundingClientRect();
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        },
+        reset() {
+          scroller.scrollTop = 0;
+          getSelection()?.removeAllRanges();
+          p.clearTextDrag();
+        },
+        hit(x, y) {
+          const el = document.elementFromPoint(x, y);
+          return el ? el.className + ':' + el.tagName : null;
+        },
+        state() {
+          const text = p.selectedText() ?? '';
+          return { scrollTop: scroller.scrollTop, len: text.length, start: text.slice(0, 32), end: text.slice(-40), hasFormula: text.includes('$$\\nx^2 + 1\\n$$') };
+        },
+      };
+    </script>`);
+    proc = spawn(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--window-size=420,420',
+      '--remote-debugging-port=0', '--user-data-dir=' + profile, pathToFileURL(join(dir, 'index.html')).href],
+      { stdio: 'ignore' });
+    const port = await devToolsPort(proc, profile);
+    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    const ws = new WebSocket(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
+    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
+    let next = 0;
+    const waiting = new Map();
+    ws.onmessage = (m) => {
+      const d = JSON.parse(m.data);
+      if (d.id && waiting.has(d.id)) { waiting.get(d.id)(d); waiting.delete(d.id); }
+    };
+    const send = (method, params = {}) => new Promise((r) => {
+      const id = ++next;
+      waiting.set(id, r);
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    await send('Runtime.enable');
+    const evalJs = async (expression) => {
+      const r = await send('Runtime.evaluate', { expression, returnByValue: true });
+      if (r.result.exceptionDetails) throw Error(r.result.exceptionDetails.exception?.description ?? 'evaluate');
+      return r.result.result.value;
+    };
+    for (let i = 0; i < 50; i++) {
+      if (await evalJs('Boolean(window.__test)')) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    const waitTick = () => new Promise((r) => setTimeout(r, 40));
+
+    // 1. Drag from Paragraph 1 across the formula block, then scroll down
+    // while holding the mouse button (both scrollTop steps and wheel).
+    await evalJs('window.__test.reset()');
+    const p1 = await evalJs('window.__test.paraRect(1)');
+    const cBox = await evalJs('window.__test.canvasRect()');
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p1.left + 4, y: p1.top + 10, button: 'none', buttons: 0 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: p1.left + 4, y: p1.top + 10, button: 'left', buttons: 1, clickCount: 1 });
+    await waitTick();
+    // Pass over the empty horizontal space beside the formula first.
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 30, y: cBox.top + 20, button: 'left', buttons: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 200, y: cBox.top + 20, button: 'left', buttons: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 200, y: 380, button: 'left', buttons: 1 });
+    await waitTick();
+
+    let prevLen = 0;
+    for (const targetTop of [20, 250, 490, 720, 950]) {
+      await evalJs(`window.__test.scroller.scrollTop = ${targetTop}`);
+      await waitTick();
+      const s = await evalJs('window.__test.state()');
+      assert.ok(s.start.startsWith('Paragraph 1 '), `lost anchor at scrollTop=${targetTop}: ${JSON.stringify(s)}`);
+      assert.ok(s.hasFormula, `lost formula at scrollTop=${targetTop}: ${JSON.stringify(s)}`);
+      assert.ok(s.len > prevLen, `selection did not grow at scrollTop=${targetTop}: ${s.len} <= ${prevLen} (${JSON.stringify(s)})`);
+      prevLen = s.len;
+    }
+    // Also dispatch a wheel event while still holding the mouse button down.
+    await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: 200, y: 300, deltaX: 0, deltaY: 200, buttons: 1 });
+    await waitTick();
+    const afterWheel = await evalJs('window.__test.state()');
+    assert.ok(afterWheel.start.startsWith('Paragraph 1 '), JSON.stringify(afterWheel));
+    assert.ok(afterWheel.len >= prevLen, JSON.stringify({ afterWheel, prevLen }));
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 200, y: 380, button: 'left', buttons: 0, clickCount: 1 });
+    await waitTick();
+    const final1 = await evalJs('window.__test.state()');
+    assert.ok(final1.start.startsWith('Paragraph 1 '), JSON.stringify(final1));
+    assert.ok(final1.hasFormula, JSON.stringify(final1));
+
+    // 2. Drag starting directly on the formula canvas, scroll formula out of
+    // view, move onto a lower paragraph, and release.
+    await evalJs('window.__test.reset()');
+    const c2 = await evalJs('window.__test.canvasRect()');
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: c2.left + 50, y: c2.top + 20, button: 'none', buttons: 0 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: c2.left + 50, y: c2.top + 20, button: 'left', buttons: 1, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: c2.left + 50, y: c2.top + 30, button: 'left', buttons: 1 });
+    await evalJs('window.__test.scroller.scrollTop = 600');
+    await waitTick();
+    const targetP = await evalJs('window.__test.paraRect(25)');
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: targetP.left + 120, y: targetP.top + 10, button: 'left', buttons: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: targetP.left + 120, y: targetP.top + 10, button: 'left', buttons: 0, clickCount: 1 });
+    await waitTick();
+    const final2 = await evalJs('window.__test.state()');
+    assert.ok(final2.start.startsWith('$$\nx^2 + 1\n$$'), JSON.stringify(final2));
+    assert.ok(final2.end.includes('Paragraph 25') || (await evalJs('window.__test.p.selectedText()')).includes('Paragraph 25'), JSON.stringify(final2));
+
+    // 3. Drag starting on the formula canvas, scroll down, and release in the
+    // blank vertical gap between two lower paragraphs.
+    await evalJs('window.__test.reset()');
+    const c3 = await evalJs('window.__test.canvasRect()');
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: c3.left + 50, y: c3.top + 20, button: 'none', buttons: 0 });
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: c3.left + 50, y: c3.top + 20, button: 'left', buttons: 1, clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: c3.left + 50, y: c3.top + 30, button: 'left', buttons: 1 });
+    await evalJs('window.__test.scroller.scrollTop = 600');
+    await waitTick();
+    const p22 = await evalJs('window.__test.paraRect(22)');
+    const gapY = p22.bottom + 8;
+    const hitClass = await evalJs(`window.__test.hit(200, ${gapY})`);
+    assert.ok(hitClass && !hitClass.includes('nsh-run'), `expected gap, got ${hitClass}`);
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 200, y: gapY, button: 'left', buttons: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: 200, y: gapY, button: 'left', buttons: 0, clickCount: 1 });
+    await waitTick();
+    const final3 = await evalJs('window.__test.state()');
+    assert.ok(final3.len > 0, `expected non-empty selection on gap release: ${JSON.stringify(final3)}`);
+    assert.ok(final3.start.startsWith('$$\nx^2 + 1\n$$'), JSON.stringify(final3));
+
+    ws.close();
+  } finally {
+    proc?.kill();
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });
