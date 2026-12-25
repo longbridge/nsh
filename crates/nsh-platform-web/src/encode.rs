@@ -1716,7 +1716,10 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
             // A text a line limit cut is named by all of it, as iOS and
             // macOS name theirs, not by the lines left (`op_t`).
             let label = layout.spoken_label(text);
-            let label_sent = label.is_some();
+            // One with inline views is named by the words around them, which
+            // the page joins with theirs, and has them where they are read.
+            let views = layout.inline_views(text);
+            let label_sent = label.is_some() || !views.is_empty();
             if !layout.backgrounds.is_empty() || !text.links.is_empty() || copies_sent || label_sent
             {
                 // Span backgrounds: `[x, y, width, height, radius, color]`.
@@ -1780,7 +1783,40 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 }
                 out.s.push(']');
             }
-            if let Some(label) = &label {
+            if !views.is_empty() {
+                // The text before, between and after its inline views, then
+                // the views: `[x, y, run, side]`, where each is in the text's
+                // view (as its frame is) and among the runs (`RunSide`), or
+                // null for one cut off.
+                out.s.push_str(",[");
+                let spoken = text.visible_text();
+                let words = spoken.trim_end().split(nsh_core::ATTACHMENT_CHAR);
+                for (i, words) in words.enumerate() {
+                    if i > 0 {
+                        out.s.push(',');
+                    }
+                    push_str(&mut out.s, words);
+                }
+                out.s.push_str("],[");
+                for (i, view) in views.iter().enumerate() {
+                    if i > 0 {
+                        out.s.push(',');
+                    }
+                    let Some(v) = view else {
+                        out.s.push_str("null");
+                        continue;
+                    };
+                    let _ = write!(
+                        out.s,
+                        "[{},{},{},{}]",
+                        content.origin.x.0 + v.x,
+                        content.origin.y.0 + v.y,
+                        v.run,
+                        v.side as u8
+                    );
+                }
+                out.s.push(']');
+            } else if let Some(label) = &label {
                 out.s.push(',');
                 push_str(&mut out.s, label);
             }

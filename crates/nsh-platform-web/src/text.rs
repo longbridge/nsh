@@ -653,6 +653,58 @@ impl WebLayout {
         })
     }
 
+    /// The inline views of `text`, in text order: where the layout put each
+    /// (in the content box), and among the runs
+    /// (as [`attachment_place`](Self::attachment_place)); `None` for one cut off
+    /// with the lines after `numberOfLines`. The padding of spans is no view,
+    /// and hidden views are left out, as [`AttributedText::visible_text`]
+    /// leaves out both: the views stand for its placeholders one by one.
+    pub(crate) fn inline_views(&self, text: &AttributedText) -> Vec<Option<InlineView>> {
+        if text.attachments.is_empty() {
+            return Vec::new();
+        }
+        // Each attachment's run by its offset, line by line.
+        let mut beside = FxHashMap::default();
+        let mut waiting = Vec::new();
+        for line in &self.hit {
+            let mut before = None;
+            for part in &line.parts {
+                match (&part.text, before) {
+                    (Some(t), _) => {
+                        // Those before the first run of their line, or alone
+                        // on lines above.
+                        for at in waiting.drain(..) {
+                            beside.insert(at, (t.run, RunSide::Before));
+                        }
+                        before = Some(t.run);
+                    }
+                    (None, Some(run)) => {
+                        beside.insert(part.start, (run, RunSide::After));
+                    }
+                    (None, None) => waiting.push(part.start),
+                }
+            }
+        }
+        // Alone on the last lines: after the break that led to them.
+        for at in waiting {
+            let end = self.runs.len().checked_sub(1);
+            beside.insert(
+                at,
+                end.map_or((0, RunSide::Before), |run| (run, RunSide::AfterBreak)),
+            );
+        }
+        text.attachments
+            .iter()
+            .zip(&self.attachments)
+            .filter(|(a, _)| a.height > Points::ZERO && !text.hidden_at(a.index))
+            .map(|(a, at)| {
+                let (x, y) = (*at)?;
+                let &(run, side) = beside.get(&a.index).unwrap_or(&(0, RunSide::Before));
+                Some(InlineView { x, y, run, side })
+            })
+            .collect()
+    }
+
     /// Where a copy of the text puts the attachment at UTF-16 offset
     /// `index` among the runs, which hold no attachments: after the
     /// characters of run `r` (`false`: before the line's break after them)
@@ -688,6 +740,27 @@ impl WebLayout {
         }
         None
     }
+}
+
+/// Where an inline view of a text is: see [`WebLayout::inline_views`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InlineView {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    /// The run it is read beside, and on which side.
+    pub(crate) run: usize,
+    pub(crate) side: RunSide,
+}
+
+/// Where an inline view is beside a run; `nsh.js` (`placeInline`) reads the
+/// numbers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum RunSide {
+    /// After its characters, before its line's break.
+    After = 0,
+    Before = 1,
+    /// After its line's break.
+    AfterBreak = 2,
 }
 
 /// A line's drawn pieces, for hit testing, and where the caret can stand on
