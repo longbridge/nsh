@@ -863,6 +863,8 @@ Things that were found the hard way. Read the section of the area you change bef
   of a web page's field: `Mounter.releaseDisabledFocus` takes the focus from that, and from any other view a batch
   disabled, as the batch ends. It leaves inputs alone: one that mounts with `autoFocus` takes the focus only after the
   batch, and a blur before it makes the keyboard hide and come back.
+  A tap would focus a disabled field too, for the core to blur at once: its `EditText.requestFocus` refuses, by the
+  `disabled` prop of it and the views around it (`ViewProps::disabled`), not by an `accessibilityState` alone.
 - **Android, focusing a view that is not shown**: `requestFocus` fails on a view that is not shown, and a page's
   `focus()` (from a timer of the render, say) can arrive in the batch that pushes it, the engine merging a wake-up's
   commits into one batch, whose commands run before `finishNavigation` places the page (a transition shader also

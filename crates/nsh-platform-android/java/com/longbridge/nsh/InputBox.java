@@ -194,6 +194,15 @@ final class InputBox extends FrameLayout implements Node {
                 if (getLayout() != null) setBreakStrategy(getBreakStrategy());
             }
 
+            /**
+             * A disabled field refuses the focus of a tap too: the core would take it off again, but the app would
+             * hear both.
+             */
+            @Override
+            public boolean requestFocus(int direction, android.graphics.Rect from) {
+                return !mounter.disabled(InputBox.this) && super.requestFocus(direction, from);
+            }
+
             @Override
             public boolean onKeyUp(int code, android.view.KeyEvent event) {
                 // The up of an Enter whose down submitted another field (focus
