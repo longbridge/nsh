@@ -1369,7 +1369,7 @@ pub(crate) fn open_edit_menu(
     bounds: nsh_core::Bounds<Points>,
     actions: &[nsh_core::EditAction],
 ) {
-    close_edit_menu();
+    close_edit_menu(surface);
     let items = input_edit_menu_items(actions);
     if items.is_empty() {
         return;
@@ -1445,9 +1445,9 @@ pub(crate) fn in_edit_menu(focus: &gtk::Widget) -> bool {
 }
 
 /// Closes the edit menu an input opened (`Command::CloseEditMenu`).
-pub(crate) fn close_edit_menu() {
+pub(crate) fn close_edit_menu(surface: &Surface) {
     if let Some(menu) = INPUT_EDIT_MENU.with(|m| m.borrow_mut().take()) {
-        menu.popdown();
+        crate::popup::close_menu(surface, menu.upcast_ref());
     }
 }
 

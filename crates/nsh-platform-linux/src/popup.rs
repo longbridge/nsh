@@ -178,7 +178,7 @@ pub(crate) fn watch(surface: &Rc<Surface>, root: &NshView) {
                 popup.popover.popup();
             }
             for menu in menus {
-                menu.popup();
+                popup_menu(&surface, &menu);
             }
         });
         surface.popups.undrawn.borrow_mut().push(Undrawn {

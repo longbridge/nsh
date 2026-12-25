@@ -1049,7 +1049,7 @@ pub(crate) fn choose_open_menu(surface: &Rc<Surface>, path: &[String]) -> Result
     let (id, role) = chosen.ok_or("no item chosen")?;
     // What the item's action does.
     choose(surface, id, role);
-    menu.popdown();
+    crate::popup::close_menu(surface, menu.upcast_ref());
     Ok(())
 }
 
@@ -1062,7 +1062,7 @@ pub(crate) fn close_open_menu(surface: &Surface) -> Result<(), String> {
         .borrow()
         .clone()
         .ok_or("no context menu is open")?;
-    menu.popdown();
+    crate::popup::close_menu(surface, menu.upcast_ref());
     Ok(())
 }
 
