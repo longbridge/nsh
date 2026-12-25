@@ -910,12 +910,14 @@ impl Host {
                     grant_user_files(raw, event, payload_in);
                     // One batch per event, as for Rust listeners (a component
                     // method it calls runs the effects first, `call_method`).
-                    let called =
-                        if crate::reactive::call_listener(raw, f.as_raw(), payload.as_raw()) {
-                            Err(rquickjs::Error::Exception)
-                        } else {
-                            Ok(())
-                        };
+                    let threw = crate::keymap::in_event_of(raw, id, || {
+                        crate::reactive::call_listener(raw, f.as_raw(), payload.as_raw())
+                    });
+                    let called = if threw {
+                        Err(rquickjs::Error::Exception)
+                    } else {
+                        Ok(())
+                    };
                     // Its effects ran at the batch's end: what they threw
                     // reaches error boundaries (or this listener) now.
                     if crate::reactive::finish_listener(raw) && called.is_ok() {
