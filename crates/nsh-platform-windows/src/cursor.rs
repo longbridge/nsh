@@ -1,9 +1,10 @@
-//! `cursor: vertical-text`: Windows has no system cursor for vertical
-//! text, so the I-beam of the user's scheme is turned a quarter turn. Turning
-//! theirs, rather than shipping an image, keeps the color they chose. The system sizes its own cursors for each display and for the
-//! pointer size of the accessibility settings but shows an app's as it was
-//! made, so it is made at that size, from the image the system shows at that
-//! size. Made on first use, then kept for the thread.
+//! `cursor: vertical-text`: Windows has no system cursor for vertical text,
+//! so the I-beam of the user's scheme is turned a quarter turn. Turning
+//! theirs, rather than shipping an image, keeps the color they chose. The
+//! system sizes its own cursors for each display and for the pointer size of
+//! the accessibility settings but shows an app's as it was made, so it is
+//! made at that size, from the image the system shows at that size. Made on
+//! first use, then kept for the thread.
 
 use std::{cell::RefCell, ffi::c_void};
 
