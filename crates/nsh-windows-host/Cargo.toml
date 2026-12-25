@@ -17,13 +17,25 @@ workspace = true
 default = ["js"]
 # Apps' JS bundles on QuickJS, from the dev server (`--dev-server`) or a file
 # (`--bundle`).
-js = ["nsh-platform-windows/dev", "nsh-engine/js", "dep:nsh-dev"]
+js = [
+    "parts",
+    "nsh-platform-windows/js",
+    "nsh-platform-windows/zlib",
+    "nsh-platform-windows/crypto",
+    "nsh-platform-windows/websocket",
+    "nsh-platform-windows/updater",
+    "nsh-engine/js",
+]
 # Apps compiled from their TypeScript sources by ts-lite (`--ts-lite
-# <App.tsx>`) in place of QuickJS: build with `--no-default-features
-# --features tsl` (`nsh run --vm tsl`). The parts of `nsh/base` are those of
-# `dev`, without the ones only QuickJS has (`zlib`, `crypto`).
-tsl = [
-    "nsh-platform-windows/tsl",
+# <App.tsx>`, with `--dev-server` reloading on every build) in place of
+# QuickJS: build with `--no-default-features --features tsl` (`nsh run --vm
+# tsl`). Without the parts only QuickJS has (`zlib`, `crypto`, `websocket`,
+# `updater`).
+tsl = ["parts", "nsh-platform-windows/tsl"]
+# The development client and the parts of `nsh/base` either VM's host has.
+parts = [
+    "dep:nsh-dev",
+    "nsh-platform-windows/dev",
     "nsh-platform-windows/shader",
     "nsh-platform-windows/editor",
     "nsh-platform-windows/rich-editor",
@@ -37,7 +49,6 @@ tsl = [
     "nsh-platform-windows/webview",
     "nsh-platform-windows/media",
     "nsh-platform-windows/webp",
-    "dep:env_logger",
 ]
 
 [dependencies]
@@ -48,4 +59,3 @@ nsh-base.workspace = true
 nsh-platform-windows.workspace = true
 nsh-dev = { workspace = true, optional = true }
 nsh-engine.workspace = true
-env_logger = { workspace = true, optional = true }

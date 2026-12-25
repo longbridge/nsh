@@ -20,8 +20,11 @@ js = ["nsh-engine/js-core"]
 # Apps compiled from TypeScript by ts-lite (`nsh-tsl`, an experiment) in place
 # of QuickJS; turn `js` off with it (`examples/tsl_run.rs`).
 tsl = ["nsh-engine/tsl"]
-# Development support: dev server client, log forwarding, error overlay.
-dev = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "zlib", "crypto", "websocket", "updater", "dep:nsh-dev", "dep:nsh-testing", "svg", "net", "webview", "media", "webp"]
+# Development support: dev server client, log forwarding, error overlay,
+# the test agent. The VM and the parts of `nsh/base` are the host's
+# (`nsh-windows-host`'s `js` or `tsl`): with `tsl` the client makes each
+# build from the app's sources (`dev::set_ts_lite_entry`).
+dev = ["dep:nsh-dev", "dep:nsh-testing"]
 # Web views with WebView2 (webview2-com). Without it a web view fails at
 # once, as on a platform that shows none.
 webview = ["dep:webview2-com"]

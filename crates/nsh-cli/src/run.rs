@@ -231,11 +231,13 @@ pub(crate) enum Vm {
 }
 
 /// `nsh run --vm tsl`: the app on ts-lite in the Windows development host
-/// built for it ([`crate::runtime::ts_lite_host`]), given the entry's path.
-/// No dev server: the host compiles the sources it reads at start, logs to
-/// this terminal, and a change needs the app started again.
+/// built for it ([`crate::runtime::ts_lite_host`]), given the entry's path
+/// and the dev server: each build the server makes says when to compile
+/// the app again from its sources (and with which `nsh.json` options), its
+/// JS is not run; the host's log comes to this terminal through the server.
 pub(crate) fn run_ts_lite(
     entry: &Path,
+    listen: crate::dev::Listen,
     target: Target,
     flags: HostFlags,
     window: HostWindow<'_>,
@@ -253,13 +255,22 @@ pub(crate) fn run_ts_lite(
         bail!("--vm tsl takes neither --headless nor --name");
     }
     window.check(target, false)?;
+    if let Some(size) = window.size {
+        crate::package::set_window_size(size);
+    }
+    validate_listen(listen, target)?;
+    crate::package::note_hidden_main_window(entry);
     let entry = crate::entry::resolve(entry)?;
-    let entry = entry
-        .canonicalize()
-        .with_context(|| format!("{}", entry.display()))?;
+    let entry = dunce::canonicalize(&entry).with_context(|| format!("{}", entry.display()))?;
+    let work = nsh_bundler::app_dir::app_dir_of(&entry).join(".nsh");
     let host = crate::runtime::ts_lite_host()?;
+    let session = DevSession::start(&entry, listen, false, None, None)?;
     let mut command = Command::new(&host);
-    command.arg("--ts-lite").arg(&entry);
+    command.env("NSH_DEV_APP_DIR", work.parent().expect("source directory"));
+    command
+        .args(["--dev-server", &session.local_url()])
+        .arg("--ts-lite")
+        .arg(&entry);
     if flags.trace {
         command.arg("--trace");
     }
@@ -267,38 +278,7 @@ pub(crate) fn run_ts_lite(
         command.arg("--fps");
     }
     command.args(window.args()).arg("--").args(&flags.app_args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // Out of the console's Ctrl-C, as `run_local` starts a host: this
-        // command stops it, so a stop is not taken for the host failing.
-        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
-    }
-    // Its log goes to this terminal (no dev server to forward it).
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("launch {}", host.display()))?;
-    #[cfg(windows)]
-    let _job = KillOnClose::assign(&child);
-    let stoppable = ui::Stoppable::new();
-    let result = loop {
-        if let Some(status) = child.try_wait()? {
-            break if status.success() {
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!("the ts-lite host exited with {status}"))
-            };
-        }
-        if ui::stop_requested() {
-            break Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    };
-    let _ = child.kill();
-    let _ = child.wait();
-    drop(stoppable);
-    ui::exit_if_stopped();
-    result
+    run_local(&session, &mut command, "the Windows host with ts-lite")
 }
 
 fn validate_listen(listen: crate::dev::Listen, target: Target) -> anyhow::Result<()> {

@@ -1866,9 +1866,20 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
             auto_reload,
             vm,
         } => {
+            no_limits_for_rust(&entry, limits)?;
+            if target == run::Target::Ios {
+                ios_device::set_signing(sign.clone(), profile);
+            }
+            dev::set_auto_reload(auto_reload);
             if vm == run::Vm::Tsl {
+                if !extensions.is_empty() {
+                    anyhow::bail!(
+                        "--vm tsl runs no --extension (extension packages run on QuickJS)"
+                    );
+                }
                 return run::run_ts_lite(
                     &entry,
+                    dev_listen(port, target, false, None),
                     target,
                     run::HostFlags {
                         app_args,
@@ -1888,11 +1899,6 @@ fn dispatch(command: Command) -> anyhow::Result<ExitCode> {
                 )
                 .map(|()| ExitCode::SUCCESS);
             }
-            no_limits_for_rust(&entry, limits)?;
-            if target == run::Target::Ios {
-                ios_device::set_signing(sign.clone(), profile);
-            }
-            dev::set_auto_reload(auto_reload);
             extension::set_dev_entries(
                 extensions
                     .iter()

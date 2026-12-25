@@ -19,14 +19,7 @@ pub fn ts_lite_app(
     options: &mut AppOptions,
     title: Option<String>,
 ) -> Result<AppSource, String> {
-    let path = std::fs::canonicalize(entry).map_err(|e| format!("{}: {e}", entry.display()))?;
-    let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    // (Without the `\\?\` prefix `canonicalize` gives on Windows.)
-    let shown = path.display().to_string();
-    let shown = shown
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&shown)
-        .replace('\\', "/");
+    let (path, shown, source) = read_entry(entry)?;
     let dir: Option<PathBuf> = Path::new(&shown).parent().map(Path::to_path_buf);
     let manifest: Value = dir
         .as_ref()
@@ -72,4 +65,27 @@ pub fn ts_lite_app(
         .with_capabilities_json(json("capabilities").as_deref())
         .map_err(|e| format!("nsh.json capabilities: {e}"))?;
     Ok(AppSource::Bundle(bundle))
+}
+
+/// The entry module `entry` read from disk: its canonical path, that path
+/// as ts-lite names modules (forward slashes, no `\\?\` prefix), its
+/// source.
+fn read_entry(entry: &Path) -> Result<(PathBuf, String, String), String> {
+    let path = std::fs::canonicalize(entry).map_err(|e| format!("{}: {e}", entry.display()))?;
+    let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let shown = path.display().to_string();
+    let shown = shown
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&shown)
+        .replace('\\', "/");
+    Ok((path, shown, source))
+}
+
+/// The app whose entry module is `entry`, compiled when it loads, its
+/// imports read from disk then: what a development session loads for each
+/// build (`dev::set_ts_lite_entry`), `nsh.json`'s options coming with it.
+#[cfg(feature = "dev")]
+pub(crate) fn ts_lite_bundle(entry: &Path) -> Result<Bundle, String> {
+    let (_, shown, source) = read_entry(entry)?;
+    Ok(Bundle::ts_lite(shown, source))
 }

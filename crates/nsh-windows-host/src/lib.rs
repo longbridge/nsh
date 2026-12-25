@@ -28,10 +28,13 @@
 //!   answer input as shown ones do, with `--background`'s effects (`nsh test
 //!   --target windows --headless` passes it).
 //!
-//! - `nsh-windows-host --ts-lite <App.tsx>` (built with feature `tsl` and
-//!   without `js`: `nsh run --vm tsl`) compiles the app from its TypeScript
-//!   sources with ts-lite and runs it, `nsh.json` beside the entry giving
-//!   its window, id and capabilities, its assets read where they are.
+//! - `nsh-windows-host --ts-lite <App.tsx> [--dev-server <ws>]` (built with
+//!   feature `tsl` and without `js`: `nsh run --vm tsl`) compiles the app
+//!   from its TypeScript sources with ts-lite and runs it, `nsh.json`
+//!   beside the entry giving its window, id and capabilities. With a dev
+//!   server it is compiled again for every build the server sends (which
+//!   says when, and the options), the assets served by the server; without
+//!   one, once, the assets read where they are.
 //!
 //! Without arguments it connects to the dev server on this machine.
 //!
@@ -39,19 +42,19 @@
 //! `"rust"`) builds the development host with them: its `main` calls
 //! `nsh_platform_windows::set_ui_sets` and then [`main`].
 
+#[cfg(all(windows, not(any(feature = "js", feature = "tsl"))))]
+compile_error!("nsh-windows-host needs feature `js` or `tsl`");
+
 /// Runs the development host (until its window closes).
 #[cfg(windows)]
 pub fn main() -> std::process::ExitCode {
     use std::{env, path::PathBuf};
 
-    use nsh_platform_windows::{AppOptions, AppSource, Limits, run_app};
+    use nsh_platform_windows::{AppOptions, AppSource, Limits, dev, run_app};
     #[cfg(feature = "js")]
-    use nsh_platform_windows::{AssetBase, Bundle, dev};
+    use nsh_platform_windows::{AssetBase, Bundle};
 
-    #[cfg(feature = "js")]
     dev::init_logging();
-    #[cfg(not(feature = "js"))]
-    init_logging();
     let mut source: Option<AppSource> = None;
     #[cfg(feature = "tsl")]
     let mut entry: Option<PathBuf> = None;
@@ -65,7 +68,6 @@ pub fn main() -> std::process::ExitCode {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--" => break,
-            #[cfg(feature = "js")]
             "--dev-server" => source = args.next().map(AppSource::DevServer),
             #[cfg(feature = "tsl")]
             "--ts-lite" => entry = args.next().map(PathBuf::from),
@@ -117,41 +119,32 @@ pub fn main() -> std::process::ExitCode {
         }
     }
     let _launch = nsh_engine::dev_launch(args);
+    // ts-lite: the app from its entry and `nsh.json` (the window's title,
+    // size, the app's id); with a dev server, each build it sends is made
+    // from the entry again, the assets served by the server.
     #[cfg(feature = "tsl")]
     if let Some(entry) = entry {
-        match nsh_platform_windows::ts_lite_app(&entry, &mut options, name.take()) {
-            Ok(app) => source = Some(app),
+        let app = match nsh_platform_windows::ts_lite_app(&entry, &mut options, name.take()) {
+            Ok(app) => app,
             Err(err) => {
                 log::error!("{err}");
                 return std::process::ExitCode::FAILURE;
             }
+        };
+        if matches!(source, Some(AppSource::DevServer(_))) {
+            dev::set_ts_lite_entry(entry);
+        } else {
+            source = Some(app);
         }
     }
-    #[cfg(feature = "js")]
     let source = source.unwrap_or_else(|| {
         use nsh_dev::protocol::{DEFAULT_PORT, WS_PATH};
         AppSource::DevServer(format!("ws://127.0.0.1:{DEFAULT_PORT}{WS_PATH}"))
     });
-    #[cfg(not(feature = "js"))]
-    let Some(source) = source else {
-        log::error!("nothing to run: pass --ts-lite <App.tsx>");
-        return std::process::ExitCode::FAILURE;
-    };
     if let Some(name) = name {
         options.title = name;
     }
     run_app(source, options)
-}
-
-/// A logger printing to stderr (`RUST_LOG`; `console.*` is target
-/// `nsh::console`), without the dev server's forwarding.
-#[cfg(all(windows, not(feature = "js")))]
-fn init_logging() {
-    #[cfg(feature = "tsl")]
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,cranelift_jit=warn,cranelift=warn"),
-    )
-    .init();
 }
 
 /// `1200x800` → `(1200, 800)` (points; both positive).
