@@ -969,6 +969,8 @@ fn swap_entries(root: &Path, new: &Path, executable: &Path) -> Result<(), Error>
     let pid = std::process::id();
     #[cfg(windows)]
     let mut retried = false;
+    // Only Windows retries; elsewhere the first pass always returns or breaks.
+    #[cfg_attr(not(windows), allow(clippy::never_loop))]
     let (renames, remove_dirs) = loop {
         let mut renames = Vec::new();
         let mut remove_dirs = Vec::new();
