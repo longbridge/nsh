@@ -906,6 +906,8 @@ nsh-platform-android = { version = "0.6", default-features = false }
 
 宿主在创建每个视图时注册 crate 的组件，早于持有该视图的代码自己的注册：之后在视图上注册的同名组件（`AppView::register_component`）会替换 crate 的。
 
+如果 nshm 用到另一个 nshm 的原生组件，要在自己的 `nsh.json` 里列出那个 nshm，这样每个应用都会注册该组件（[依赖](./nshm.md#依赖)）。
+
 在[终端](./tui.md)里（`nsh run --target tui`、`nsh test --target tui`、`nsh package --target tui`），平台是 `tui`，组件来自
 `nsh_platform_tui`：`NativeComponent` 把一个 ratatui 组件绘制到它所在区域的 Cell 中。终端在 Linux、macOS 和 Windows 上运行，
 所以这个函数在这三个系统上都会编译，与该桌面平台自己的函数并存：请给它另起一个名字，并在这些系统上依赖 `nsh-platform-tui`：
