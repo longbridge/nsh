@@ -87,8 +87,13 @@ public final class DialogSecureRegression extends Instrumentation {
             // A popup of the app's window, whose surface it is under: the system leaves it out with that one.
             if (inScreenshot(top()) == secure) failures.append(at).append("the menu: screenshot\n");
         } finally {
-            runOnMainSync(host::finish);
-            waitForIdleSync();
+            // The menu first: its window is not the activity's to take.
+            runOnMainSync(() -> {
+                if (SystemMenus.open != null) SystemMenus.open.dismiss();
+                host.finish();
+            });
+            // The next case counts windows, and a phone takes these off a while later.
+            await(() -> windows().isEmpty(), at + "its windows stayed");
         }
     }
 
@@ -107,7 +112,7 @@ public final class DialogSecureRegression extends Instrumentation {
                 TestAgent.shownDialog.dismiss();
                 host.finish();
             });
-            waitForIdleSync();
+            await(() -> windows().isEmpty(), "early: its windows stayed");
         }
     }
 
