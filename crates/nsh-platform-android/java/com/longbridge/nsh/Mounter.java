@@ -557,6 +557,13 @@ final class Mounter {
         for (int i = 0; i < modals.size(); i++) modals.valueAt(i).densityChanged();
     }
 
+    /** Draws the canvases again, which find their text's fonts as they draw; the engine sends the texts and inputs. */
+    void fontsChanged() {
+        for (int i = 0; i < views.size(); i++) {
+            if (views.valueAt(i) instanceof CanvasBox) ((CanvasBox) views.valueAt(i)).fontsChanged();
+        }
+    }
+
     void apply(byte[] bytes, Object[] objects, long seq) {
         ByteBuffer b = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
         while (b.hasRemaining()) {
