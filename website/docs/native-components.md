@@ -660,6 +660,26 @@ changes. The full `bounds` and the clipped rectangle `visible` are in the parent
 client pixels. Divide by `scale` for points. The host rounds the corners by `radius` pixels.
 Pause the renderer on `None` and resume on `Some`. NSH moves and clips the window itself.
 
+A composed component (`composed()` / `visual()` / `placed(&mut self, at: Option<Placement>)`)
+receives `Placement::size`, `clip` and `radii` in physical pixels already, so no scale is
+needed to size a swap chain. When a composed component needs the window's points-to-pixels
+scale (for text, line widths or mapping `Pointer` positions from points to pixels), pass it
+as a prop from `currentWindow()` (or `current_window().state()` / `scale_factor` in Rust),
+or read `nsh_platform_windows::element_bounds(node)` inside `run_on_main_thread`:
+
+```tsx
+import { currentWindow } from "nsh/desktop";
+
+function Preview() {
+  const win = currentWindow(); // while rendering
+  return <MyComponent scale={win.state()?.scaleFactor ?? 1} />;
+}
+```
+
+`currentWindow()` follows the tree, so each window reports its own scale and `state()` updates
+when the window moves to a monitor with another scale. Because the prop can arrive a frame
+before or after `placed`, redraw when `set_prop("scale", ..)` changes.
+
 On Windows NSH draws every view itself with Direct2D, so a component either draws into its container with Direct2D
 (`draw`) or brings a window of its own (`window`: a map control, a third-party view), registered on the
 [`AppView`](./windows.md#embedding-in-a-win32-app) of `nsh-platform-windows`:

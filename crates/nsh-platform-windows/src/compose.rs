@@ -76,8 +76,7 @@ use windows_numerics::Matrix3x2;
 use crate::gfx::{self, Gfx};
 
 /// Where a frame put a composed item (a web view, a component's visual,
-/// [`crate::NativeComponent::placed`]): what its visuals are set to, plus
-/// the drawing window's [`Self::scale`].
+/// [`crate::NativeComponent::placed`]): what its visuals are set to.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct Placement {
@@ -94,8 +93,6 @@ pub struct Placement {
     pub(crate) continuous: bool,
     /// The opacity it is drawn with (its own and its ancestors').
     pub alpha: f32,
-    /// Physical pixels per point in the window this placement is in.
-    pub scale: f32,
 }
 
 impl Placement {
@@ -787,7 +784,6 @@ mod tests {
             radii: [8.0; 4],
             continuous: false,
             alpha: 1.0,
-            scale: 1.0,
         }
     }
 
@@ -927,11 +923,9 @@ mod tests {
             radii: [0.0; 4],
             continuous: false,
             alpha: 1.0,
-            scale: 1.5,
         };
         let b = p.bounds();
         assert_eq!((b.left, b.top, b.right, b.bottom), (10, 21, 110, 71));
-        assert_eq!(p.scale, 1.5);
     }
 
     #[test]

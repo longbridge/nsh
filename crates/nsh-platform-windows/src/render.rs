@@ -442,7 +442,6 @@ impl<'a> DrawCx<'a> {
             radii: radii.to_array().map(|r| r.0 * s),
             continuous: radii.continuous,
             alpha: self.alpha,
-            scale: s,
         })
     }
 
@@ -4076,54 +4075,6 @@ mod tests {
         assert_eq!((at.matrix.M31, at.matrix.M32), (10.0, 20.0));
         assert_eq!(at.radii, [12.0; 4]);
         assert_eq!(at.alpha, 1.0);
-        assert_eq!(at.scale, 1.0);
-    }
-
-    /// A composed placement carries the scale of the window that drew it, so
-    /// a component sizing a physical surface needs no window-enumeration guess.
-    #[test]
-    fn composed_placement_carries_the_drawing_windows_scale() {
-        let Ok(gfx) = gfx::get() else {
-            return;
-        };
-        struct ComposedProbe;
-        impl crate::view::Hosted for ComposedProbe {
-            fn draw(&self, _cx: &mut DrawCx<'_>, _size: (f32, f32)) {}
-            fn composed(&self) -> bool {
-                true
-            }
-        }
-        let scale = 1.5_f32;
-        let size = (300, 180);
-        let surface = Surface::new(Default::default());
-        surface.resized(size, scale);
-        let host = view(
-            Some(&surface.root),
-            2,
-            ViewKind::View,
-            rect(10.0, 20.0, 80.0, 40.0),
-        );
-        host.state_mut().natives.push(crate::view::Native {
-            item: Rc::new(ComposedProbe),
-            rect: rect(0.0, 0.0, 80.0, 40.0),
-        });
-        let back = target(&gfx, size);
-        let drawn = draw_into(
-            &surface,
-            &gfx,
-            &back,
-            surface.scale(),
-            false,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(drawn.composed.len(), 1);
-        let at = drawn.composed[0].at;
-        assert_eq!(at.scale, scale);
-        assert_eq!(at.size, (120, 60));
-        assert_eq!((at.matrix.M31, at.matrix.M32), (15.0, 30.0));
     }
 
     /// A see-through window's frames collect their backdrops' placements in
