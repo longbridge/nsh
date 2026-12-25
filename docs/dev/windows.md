@@ -187,15 +187,18 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
 - **Frames**: a ticker thread waits for each composition (`DwmFlush`) and posts `WM_NSH_TICK` (one at a time) while
   something animates: native animation values (`animation.rs` over `nsh_core::animation`), JS frame requests,
   transitions and keyframes (`transition.rs`; curves, interpolation and timing in `nsh_core::transition`), scroll
-  glides, navigation transitions (`Surface::on_frame`), video frames, shaders and fades (`Surface::on_draw_frame`).
+  glides, navigation and alert dialog transitions (`Surface::on_frame` / `Surface::on_frame_at`), GPU views, shaders,
+  video frames and image fades (`Surface::on_frame_at` / `Surface::on_draw_frame`).
   The ticker parks when nothing animates. While nothing composes (`DwmFlush` fails: a locked or remote session) it
   posts no ticks and asks the compositor again every 100 ms. Frame clients report what they have left (`Next`: done,
   drawing only, or a deadline), and `Surface::keep_deadline` keeps the earliest deadline (the graph's or a client's;
   batches never wait for a frame, `drain` applies them as they arrive) with one thread timer 50 ms past it: if no
   frame ran since it came due, it runs one, so animations end and report it on time without frames ("Deadlines" in
-  docs/dev/animation.md), and pauses the ticker once nothing is left. Drawing-only work (an endless animation, a
-  shader, a JS frame request) waits for the compositor. Caret blinking and animated GIF / WebP frames use thread
-  timers instead, so they cost no frames.
+  docs/dev/animation.md), and pauses the ticker once nothing is left. Drawing-only work (`Next::Frame`: an endless
+  animation, a shader, a GPU view, a video, an image fade, a JS frame request) waits for the compositor, and
+  `Surface::animating` ignores it once any GPU view or non-animating or compiling shader has its picture so `nsh test`
+  steps settle without waiting for continuous drawing. Caret blinking
+  and animated GIF / WebP frames use thread timers instead, so they cost no frames.
   When the animation graph and every remaining keyframe client request a rate, the UI thread gives the ticker
   the next slot at the highest requested rate or an earlier finite deadline. The ticker still waits on DWM but
   skips the intervening messages. A new animation, a scroll, a transition, a JS frame request or the FPS monitor
