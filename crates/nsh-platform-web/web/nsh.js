@@ -338,6 +338,23 @@ const NAVIGATED = new Set(["stack", "screen", "modal", "header", "accessory"]);
  * `CanvasImageStatus`): the image's bytes, or a message why there are none. */
 const CANVAS_IMAGE = { FAILED: 0, OK: 1, TOO_LARGE: 2 };
 
+// Only small icons are worth a PNG (`stillCanvas`). Bound readback at high zoom and pixel ratios too.
+const ICON_SIZE = 32;
+const ICON_PIXELS = (ICON_SIZE * 4) ** 2;
+const ICON_REST_MS = 500;
+const ICON_BATCH = 32;
+const ICON_BUDGET_MS = 4;
+
+/** A data URL without the synchronous registration of a blob URL. */
+function blobDataURL(blob) {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reader.onabort = () => resolve(null);
+    reader.readAsDataURL(blob);
+  });
+}
+
 /** An offscreen render over the browser's canvas size limit
  * (`CANVAS_IMAGE.TOO_LARGE`). */
 class CanvasTooLarge extends Error {}
@@ -3722,6 +3739,10 @@ class Player {
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
     clearTimeout(this.timer);
+    this.drawQueue?.clear();
+    clearTimeout(this.canvasStills?.timer);
+    if (this.canvasStills?.frame != null) cancelAnimationFrame(this.canvasStills.frame);
+    this.canvasStills = null;
     // Shaders that wait for the same callback still draw in it. The motions
     // that do are of this app's views, whose ids the next one uses again.
     this.frame = false;
@@ -4943,6 +4964,10 @@ class Player {
     this.wheelTracked.delete(id);
     if (el._kind === "scroll") this.scrolls?.delete(el);
     if (el._shader) this.dropShader(el);
+    if (el._canvas) {
+      this.drawQueue?.delete(el);
+      this.cancelStill(el);
+    }
     this.dropGpu(el, id);
     this.dropComponent(el);
     this.dropValue(el);
@@ -9525,7 +9550,7 @@ class Player {
   /** A zoom ended: back within the limits, and canvases drawn again at the new resolution. */
   zoomEnded(el, fx, fy) {
     const settled = () => {
-      for (const canvas of el._layer?.querySelectorAll("canvas") ?? []) {
+      for (const canvas of el._layer?.querySelectorAll("canvas, .nsh-canvas-still") ?? []) {
         const view = this.viewOf(canvas);
         if (view) this.drawSoon(view);
       }
@@ -9892,6 +9917,11 @@ class Player {
 
   draw(el, canvas = el._canvas) {
     if (!canvas || !el._frame || !el._ops) return;
+    this.cancelStill(el);
+    if (el._still) {
+      el._still.replaceWith(canvas);
+      el._still = null;
+    }
     // Zoomed in, drawn at the resolution it is shown at.
     const ratio = (devicePixelRatio || 1) * Math.min(4, this.zoomOf(el));
     const [, , w, h] = el._frame;
@@ -9921,6 +9951,83 @@ class Player {
       if (img && !this.paintable(img)) canvas._tainted = true;
       return img;
     });
+    // A canvas and an image can round a fractional edge differently.
+    if (w > 0 && h > 0 && w <= ICON_SIZE && h <= ICON_SIZE && pw * ph <= ICON_PIXELS &&
+        Number.isInteger(w) && Number.isInteger(h) && w * ratio === pw && h * ratio === ph &&
+        !el._slots.length && !canvas._tainted && el._ops.length && canvas.isConnected) this.queueStill(el);
+  }
+
+  cancelStill(el) {
+    this.canvasStills?.queue.delete(el);
+    if (el._settling) el._settling = null;
+  }
+
+  /**
+   * A redraw removes the old entry before adding the new one, so the
+   * earliest deadline comes first. Share one timer and spread the work
+   * of a long list over frames, even when all its icons rest at once.
+   */
+  queueStill(el) {
+    const pending = (this.canvasStills ??= { queue: new Map() });
+    pending.queue.set(el, performance.now() + ICON_REST_MS);
+    if (pending.timer != null || pending.frame != null) return;
+    const frame = () => {
+      pending.timer = null;
+      pending.frame = requestAnimationFrame(run);
+    };
+    const run = () => {
+      pending.frame = null;
+      const now = performance.now();
+      let count = 0;
+      for (const [icon, due] of pending.queue) {
+        if (due > now) {
+          pending.timer = setTimeout(frame, Math.ceil(due - now));
+          return;
+        }
+        // toBlob can read pixels back from the GPU before it returns.
+        // Always start one. Limit the count too when readback is cheap.
+        if (count > 0 && (count >= ICON_BATCH || performance.now() - now >= ICON_BUDGET_MS)) return frame();
+        pending.queue.delete(icon);
+        this.stillCanvas(icon);
+        count++;
+      }
+    };
+    pending.timer = setTimeout(frame, ICON_REST_MS);
+  }
+
+  /**
+   * Chromium can keep a compositor layer per canvas, even a small icon
+   * drawn just once. Let a decoded picture take its place until the next
+   * draw. Keep the canvas on screen throughout encoding and decoding.
+   */
+  async stillCanvas(el) {
+    // Only vector drawings. A font or image may still be loading.
+    if (el._ops.some(([op]) => op === "drawImage" || op === "fillText" || op === "strokeText")) return;
+    const canvas = el._canvas;
+    const pending = this.canvasStills;
+    const still = (el._settling = document.createElement("img"));
+    const current = () => this.canvasStills === pending && el._settling === still &&
+      !this.drawQueue?.has(el) && canvas.parentNode === el && canvas.isConnected && !el._slots.length;
+    try {
+      if (!current()) return;
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+      if (!blob || !current()) return;
+      const uri = await blobDataURL(blob);
+      if (!uri || !current()) return;
+      still.className = "nsh-fill nsh-canvas-still";
+      still.alt = "";
+      still.draggable = false;
+      still.src = uri;
+      await still.decode();
+      if (!current()) return;
+      canvas.replaceWith(still);
+      el._still = still;
+      canvas.width = 0; // Release the backing store. The next draw sets its size again.
+    } catch {
+      // Encoding failed or the page disallows data images. Keep the drawing.
+    } finally {
+      if (el._settling === still) el._settling = null;
+    }
   }
 
   /**
@@ -13683,12 +13790,7 @@ class Player {
       // Denied, or no clipboard access (an insecure context).
     }
     if (!blob || hasOnly) return answer({ has: !!blob });
-    const uri = await new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => resolve(null);
-      reader.readAsDataURL(blob);
-    });
+    const uri = await blobDataURL(blob);
     if (!uri) return answer({ has: true });
     const img = new Image();
     img.onload = () => answer({ has: true, uri, width: img.naturalWidth, height: img.naturalHeight });

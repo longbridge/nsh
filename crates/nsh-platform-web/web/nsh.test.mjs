@@ -6257,6 +6257,146 @@ test("paintTree draws CSS outlines and non-uniform per-side borders", () => {
   ]);
 });
 
+test("canvas icons share a timer and start only a batch per frame", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  panFrames(({ frame, pending }) => {
+    const { player } = fakePlayer();
+    const started = [];
+    player.stillCanvas = (el) => started.push(el);
+    const icons = Array.from({ length: 80 }, (_, id) => ({ id }));
+    for (const icon of icons) player.queueStill(icon);
+    const changing = icons[0];
+    const removed = icons[1];
+    now = 250;
+    player.cancelStill(changing);
+    player.queueStill(changing);
+    player.cancelStill(removed);
+    now = 500;
+    t.mock.timers.tick(500);
+    assert.equal(pending(), 1);
+    frame(now);
+    assert.ok(started.length > 0 && started.length < 78);
+    for (let i = 0; i < icons.length && pending(); i++) frame(now);
+    assert.deepEqual(started, icons.slice(2));
+    now = 750;
+    t.mock.timers.tick(250);
+    frame(now);
+    assert.equal(started.at(-1), changing, "the redrawn icon gets its full rest");
+
+    player.queueStill(changing);
+    t.mock.timers.tick(500);
+    assert.equal(pending(), 1);
+    player.stop();
+    assert.equal(pending(), 0);
+  });
+});
+
+test("a slow canvas readback leaves the remaining icons for another frame", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  panFrames(({ frame, pending }) => {
+    const { player } = fakePlayer();
+    const started = [];
+    player.stillCanvas = (icon) => {
+      started.push(icon.id);
+      now += icon.cost;
+    };
+    for (const [id, cost] of [2, 2, 9, 1].entries()) player.queueStill({ id, cost });
+    now = 500;
+    t.mock.timers.tick(500);
+    frame(now);
+    assert.deepEqual(started, [0, 1], "yield when the readbacks use up the frame budget");
+    frame(now);
+    assert.deepEqual(started, [0, 1, 2], "one expensive readback still makes progress");
+    frame(now);
+    assert.deepEqual(started, [0, 1, 2, 3]);
+    assert.equal(pending(), 0);
+  });
+});
+
+test("a canvas icon ignores a late read or decode and stays live on failure", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const { player } = fakePlayer();
+  const { document, devicePixelRatio, FileReader } = globalThis;
+  t.after(() => Object.assign(globalThis, { document, devicePixelRatio, FileReader }));
+  globalThis.devicePixelRatio = 2;
+  const reads = [], decodes = [];
+  globalThis.FileReader = class {
+    readAsDataURL() {
+      this.result = "data:image/png;base64,AAAA";
+      reads.push(this);
+    }
+  };
+  globalThis.document = {
+    createElement: () => ({ decode: () => new Promise((resolve, reject) => decodes.push({ resolve, reject })) }),
+  };
+  const cx = new Proxy({}, { get: () => () => {} });
+  const icon = { _slots: [], _ops: [["fillRect", 0, 0, 8, 8]], _frame: [0, 0, 16, 16] };
+  const canvas = icon._canvas = {
+    parentNode: icon, isConnected: true, getContext: () => cx,
+    toBlob: (done) => done(new Blob(["icon"])), replaceWith: t.mock.fn(),
+  };
+  const draw = async (ms = 500) => {
+    player.draw(icon);
+    now += ms;
+    panFrames(({ frame }) => {
+      t.mock.timers.tick(ms);
+      frame(now);
+    });
+    await Promise.resolve();
+  };
+  for (let i = 0; i < 4; i++) await draw(250);
+  assert.equal(reads.length, 0);
+  await draw();
+  await draw();
+  reads[0].onload();
+  await Promise.resolve();
+  assert.equal(decodes.length, 0, "a late read cannot start decoding");
+  reads[1].onload();
+  await Promise.resolve();
+  assert.equal(decodes.length, 1);
+  await draw();
+  reads[2].onload();
+  await Promise.resolve();
+  decodes[0].resolve();
+  await Promise.resolve();
+  assert.ok(icon._settling, "a late decode leaves the newer job alone");
+  decodes[1].reject(new Error("blocked image"));
+  await Promise.resolve();
+  assert.equal(icon._settling, null);
+  await draw();
+  reads[3].onerror();
+  await Promise.resolve();
+  assert.equal(icon._settling, null);
+  assert.equal(canvas.replaceWith.mock.callCount(), 0);
+  assert.equal(canvas.width, 32);
+
+  globalThis.devicePixelRatio = 1.5;
+  for (const width of [64, 14.3, 15]) {
+    icon._frame[2] = width;
+    await draw();
+  }
+  icon._frame[2] = 16;
+  icon._slots = [1];
+  await draw();
+  icon._slots = [];
+  icon._ops = [["fillText", "a", 0, 0]];
+  await draw();
+  assert.equal(reads.length, 4, "large, fractional, animated and text drawings stay live");
+
+  icon._ops = [["fillRect", 0, 0, 8, 8]];
+  await draw();
+  player.stop();
+  reads[4].onload();
+  await Promise.resolve();
+  assert.equal(decodes.length, 2, "a stopped player drops an unfinished picture");
+});
+
 test("a canvas that drew a cross-origin image is left out of shaders' pictures", () => {
   const { player } = fakePlayer();
   const image = (src, crossOrigin = null) => [src, { img: { src, currentSrc: src, crossOrigin }, ready: true, waiting: new Set() }];
