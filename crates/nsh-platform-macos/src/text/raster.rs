@@ -576,9 +576,13 @@ pub(crate) fn compact(scale: CGFloat, state: &mut State) -> Rasters {
 fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec<Move>) {
     let mut resized: FxHashSet<NodeId> = FxHashSet::default();
     let mut texts: FxHashMap<NodeId, usize> = FxHashMap::default();
+    let mut created: FxHashSet<NodeId> = FxHashSet::default();
     for (i, item) in batch.items.iter().enumerate() {
         match item {
             MountItem::Create { id, kind } => {
+                if *kind == ViewKind::Text {
+                    created.insert(*id);
+                }
                 state.frames.remove(id);
                 state.parents.remove(id);
                 state.transformed.remove(id);
@@ -716,6 +720,7 @@ fn jobs(batch: &MountBatch, scale: CGFloat, state: &mut State) -> (Vec<Job>, Vec
             };
             Some(Job {
                 id,
+                created: created.contains(&id),
                 text: text.clone(),
                 layout: layout.clone(),
                 content: *content,
@@ -748,12 +753,17 @@ fn paint(
     // commit pays per distinct picture a layer shows (about 15µs each), not
     // per pixel, so a page of 240 short texts commits a handful.
     let (mut atlases, mut jobs) = Atlas::pack(jobs, scale);
-    let new: usize = atlases.iter().map(|atlas| atlas.jobs.len()).sum();
+    let created = atlases
+        .iter()
+        .flat_map(|atlas| &atlas.jobs)
+        .filter(|(job, _)| job.created)
+        .count();
     // The texts that stay go to atlases of their own, which they fill.
     let moving: Vec<Job> = moves
         .iter()
         .map(|m| Job {
             id: m.id,
+            created: false,
             text: m.text.clone(),
             layout: m.layout.clone(),
             content: m.content,
@@ -807,7 +817,7 @@ fn paint(
             });
         }
     }
-    if new >= HAND_OVER {
+    if created >= HAND_OVER {
         // The long texts first: their surfaces are taken as they are painted.
         let alone: Vec<Target<'_>> = jobs.iter().map(|job| Target { job, atlas: None }).collect();
         let mut rasters = paint_all(alone, per_thread, scale);
@@ -836,10 +846,11 @@ fn paint(
     hand_over(Rasters(rasters, moved, None));
 }
 
-/// The fewest new texts in atlases for a batch to leave before they are
-/// painted: the main thread puts the page in meanwhile, and waits for the
-/// painting before the pictures can reach the screen ([`Painting`]). Fewer
-/// are painted in about a millisecond or less.
+/// The fewest texts with new views, in atlases, for a batch to leave before
+/// they are painted: the main thread makes the views meanwhile, and waits for
+/// the painting before the pictures can reach the screen ([`Painting`]). Texts
+/// that change in views they have give it too little to do meanwhile: a quotes
+/// feed handed over early costs the main thread a fifth more time.
 const HAND_OVER: usize = 64;
 
 /// The rasters of `moves`, taken out of `rasters`.
@@ -1230,6 +1241,8 @@ impl Target<'_> {
 /// A text of a batch to paint.
 struct Job {
     id: NodeId,
+    /// Its view is new in this batch.
+    created: bool,
     text: Arc<AttributedText>,
     layout: TextLayout,
     content: nsh_core::Bounds<Points>,
