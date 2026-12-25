@@ -267,7 +267,7 @@ const PART: usize = 16 * 1024;
 /// define any is parsed again as a whole.
 fn read_mdast(input: &str) -> Result<Vec<Mdast>, FormatError> {
     let parse = |text: &str| {
-        to_mdast(text, &markdown::ParseOptions::gfm())
+        to_mdast(text, markdown::ParseOptions::gfm())
             .map(Mdast)
             .map_err(FormatError::Markdown)
     };
