@@ -3254,15 +3254,19 @@ mod tests {
 
         /// An input method that composes in a window of its own: it takes
         /// Backspace and sends the field no preedit (Fcitx 5 with its
-        /// preedit off), counting the presses it sees.
+        /// preedit off), counting the presses it sees. [`Im::compose`] has it
+        /// compose letters too; it types the others itself, as GTK's own does.
         mod hidden_preedit {
-            use std::cell::Cell;
+            use std::cell::{Cell, RefCell};
 
-            use gtk4::{gdk, glib, subclass::prelude::*};
+            use gtk4::{gdk, glib, prelude::*, subclass::prelude::*};
 
             #[derive(Default)]
             pub(super) struct Imp {
                 pub(super) backspaces: Cell<u32>,
+                pub(super) letters: Cell<u32>,
+                /// The letters still to come of the composition, and its text.
+                composes: RefCell<(String, String)>,
             }
 
             #[glib::object_subclass]
@@ -3285,7 +3289,27 @@ mod tests {
                         self.backspaces.set(self.backspaces.get() + 1);
                         return true;
                     }
-                    false
+                    let (mut letters, text) = self.composes.borrow().clone();
+                    let letter = key.keyval().to_unicode().filter(|c| c.is_alphabetic());
+                    let Some(letter) = letter.filter(|_| {
+                        event.event_type() == gdk::EventType::KeyPress && !text.is_empty()
+                    }) else {
+                        return false;
+                    };
+                    self.letters.set(self.letters.get() + 1);
+                    let commit = |text: &str| {
+                        self.obj().emit_by_name::<()>("commit", &[&text]);
+                    };
+                    if letters.starts_with(letter) {
+                        letters.remove(0);
+                        if letters.is_empty() {
+                            commit(&text);
+                        }
+                        self.composes.borrow_mut().0 = letters;
+                    } else {
+                        commit(&letter.to_string());
+                    }
+                    true
                 }
             }
 
@@ -3297,7 +3321,121 @@ mod tests {
                 pub(super) fn backspaces(&self) -> u32 {
                     self.imp().backspaces.get()
                 }
+
+                pub(super) fn letters(&self) -> u32 {
+                    self.imp().letters.get()
+                }
+
+                /// Composes `text` from `letters`, once.
+                pub(super) fn compose(&self, letters: &str, text: &str) {
+                    *self.imp().composes.borrow_mut() = (letters.into(), text.into());
+                }
             }
+        }
+
+        /// A window whose field, an area when `multiline`, has the focus, and
+        /// its editor: `keys` are bound in every focus, their bindings
+        /// numbered from 1.
+        fn bound_field(
+            surface: &Rc<Surface>,
+            multiline: bool,
+            keys: &[&str],
+        ) -> (gtk::Window, gtk::Widget) {
+            let mut config = Box::<nsh_core::InputConfig>::default();
+            config.multiline = multiline;
+            apply(
+                surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 100.0, 30.0),
+                    },
+                    MountItem::Input { id: 2, config },
+                ],
+            );
+            let bindings = keys.iter().zip(1..).map(|(keys, id)| {
+                let stroke =
+                    nsh_core::keymap::Keystroke::parse(keys, nsh_core::platform::Os::Linux)
+                        .expect("a stroke");
+                nsh_core::keymap::KeyBinding::new(id, stroke, When::Always, false)
+            });
+            crate::keymap::set(
+                surface,
+                std::sync::Arc::new(nsh_core::keymap::Keymap::new(bindings.collect())),
+            );
+            let window = show(surface);
+            let field = view(surface, 2);
+            assert!(wait_until(|| field.is_mapped()));
+            crate::text_input::focus(&field);
+            let editor = crate::text_input::editor(&field).expect("an editor");
+            (window, editor)
+        }
+
+        /// Waits until the keys of `x` go to `editor`.
+        fn type_in(x: &crate::xtest::Xtest, window: &gtk::Window, editor: &gtk::Widget) {
+            x.focus(window);
+            assert!(wait_until(|| window.is_active()));
+            assert!(wait_until(|| GtkWindowExt::focus(window)
+                .is_some_and(|f| f == *editor || f.is_ancestor(editor))));
+        }
+
+        /// Has `editor` type through `im`.
+        fn set_im_context(editor: &gtk::Widget, im: &hidden_preedit::Im) {
+            for item in editor.observe_controllers().into_iter().flatten() {
+                if let Ok(keys) = item.downcast::<gtk::EventControllerKey>()
+                    && keys.im_context().is_some()
+                {
+                    keys.set_im_context(Some(im));
+                }
+            }
+        }
+
+        /// The text of a field's editor.
+        fn text(editor: &gtk::Widget) -> String {
+            if let Some(line) = editor.downcast_ref::<gtk::Text>() {
+                return line.text().into();
+            }
+            let area = editor.downcast_ref::<gtk::TextView>().expect("an area");
+            let buffer = area.buffer();
+            let (start, end) = buffer.bounds();
+            buffer.text(&start, &end, true).into()
+        }
+
+        /// Presses `key` with `modifiers` held and lets it go: the binding
+        /// that ran, `None` when the key went to the field.
+        fn runs(
+            surface: &Rc<Surface>,
+            x: &crate::xtest::Xtest,
+            modifiers: &[std::ffi::c_ulong],
+            key: char,
+        ) -> Option<u32> {
+            let keysym = crate::xtest::char_keysym(key);
+            let code = keycode(gdk::Key::from_name(key.to_string()).expect("a letter's key"));
+            for &modifier in modifiers {
+                assert!(x.key(modifier, true));
+            }
+            assert!(x.key(keysym, true));
+            let held = || crate::keyboard::held_key(surface, code);
+            assert!(wait_until(held), "the window hears the press of {key}");
+            let ran = crate::keymap::held_binding(surface);
+            assert!(x.key(keysym, false));
+            for &modifier in modifiers.iter().rev() {
+                assert!(x.key(modifier, false));
+            }
+            assert!(
+                wait_until(|| !held()),
+                "the window hears the release of {key}"
+            );
+            ran
         }
 
         /// #7330: the field's input method sees a key the app binds before
@@ -3309,63 +3447,13 @@ mod tests {
                     return;
                 }
                 let surface = surface();
-                apply(
-                    &surface,
-                    &[
-                        MountItem::Create {
-                            id: 2,
-                            kind: ViewKind::Input,
-                        },
-                        MountItem::Insert {
-                            parent: ROOT_ID,
-                            child: 2,
-                            before: None,
-                        },
-                        MountItem::Frame {
-                            id: 2,
-                            frame: frame(0.0, 0.0, 100.0, 30.0),
-                        },
-                        MountItem::Input {
-                            id: 2,
-                            config: Box::default(),
-                        },
-                    ],
-                );
                 // A binding of Backspace for every focus, as a `RichEditor`'s
                 // own keys are.
-                crate::keymap::set(
-                    &surface,
-                    std::sync::Arc::new(nsh_core::keymap::Keymap::new(vec![
-                        nsh_core::keymap::KeyBinding::new(
-                            1,
-                            nsh_core::keymap::Keystroke::parse(
-                                "backspace",
-                                nsh_core::platform::Os::Linux,
-                            )
-                            .expect("a stroke"),
-                            When::Always,
-                            false,
-                        ),
-                    ])),
-                );
-                let window = show(&surface);
-                let field = view(&surface, 2);
-                assert!(wait_until(|| field.is_mapped()));
-                crate::text_input::focus(&field);
-                let editor = crate::text_input::editor(&field).expect("an editor");
+                let (window, editor) = bound_field(&surface, false, &["backspace"]);
                 let im: hidden_preedit::Im = glib::Object::new();
-                for item in editor.observe_controllers().into_iter().flatten() {
-                    if let Ok(keys) = item.downcast::<gtk::EventControllerKey>()
-                        && keys.im_context().is_some()
-                    {
-                        keys.set_im_context(Some(&im));
-                    }
-                }
+                set_im_context(&editor, &im);
                 crate::xtest::Xtest::with(|x| {
-                    x.focus(&window);
-                    assert!(wait_until(|| window.is_active()));
-                    assert!(wait_until(|| GtkWindowExt::focus(&window)
-                        .is_some_and(|f| f == editor || f.is_ancestor(&editor))));
+                    type_in(x, &window, &editor);
                     let backspace = crate::xtest::key_keysym(nsh_core::keymap::Key::Backspace);
                     for n in 1..=2 {
                         assert!(x.stroke(&[], backspace));
@@ -3377,6 +3465,84 @@ mod tests {
                     // Settle, then check no press was offered twice.
                     frames();
                     assert_eq!(im.backspaces(), 2, "once per press");
+                })
+                .expect("real XTest is required");
+                window.destroy();
+            });
+        }
+
+        /// A letter the app binds runs its binding and types nothing, though
+        /// GTK's own input method takes every key that types: the letters no
+        /// binding takes are typed, and a dead key composes with a bound one.
+        #[test]
+        fn a_bound_letter_runs_instead_of_being_typed() {
+            run(|| {
+                if !x11() {
+                    return;
+                }
+                for multiline in [false, true] {
+                    let surface = surface();
+                    let (window, editor) = bound_field(&surface, multiline, &["k", "shift+k", "e"]);
+                    // Whatever input method the desktop runs.
+                    crate::text_input::im_context(&editor)
+                        .and_downcast::<gtk::IMMulticontext>()
+                        .expect("GTK's choice of an input method")
+                        .set_context_id(Some("gtk-im-context-simple"));
+                    crate::xtest::Xtest::with(|x| {
+                        type_in(x, &window, &editor);
+                        let shift = crate::xtest::SHIFT_L;
+                        assert_eq!(runs(&surface, x, &[], 'a'), None);
+                        assert!(wait_until(|| text(&editor) == "a"), "a letter is typed");
+                        assert_eq!(runs(&surface, x, &[], 'k'), Some(1));
+                        assert_eq!(runs(&surface, x, &[shift], 'k'), Some(2));
+                        assert_eq!(runs(&surface, x, &[], 'k'), Some(1));
+                        assert_eq!(text(&editor), "a", "a bound letter is not");
+                        assert_eq!(runs(&surface, x, &[], 'b'), None);
+                        assert!(wait_until(|| text(&editor) == "ab"), "the next one is");
+                        // `dead_acute`, on a spare key where the layout has none.
+                        assert!(x.stroke(&[], 0xfe51));
+                        assert!(wait_until(|| crate::text_input::is_composing(&view(
+                            &surface, 2
+                        ))));
+                        x.restore_mapping();
+                        assert_eq!(runs(&surface, x, &[], 'e'), None, "it composes");
+                        assert!(wait_until(|| text(&editor) == "ab\u{e9}"));
+                        assert_eq!(runs(&surface, x, &[], 'e'), Some(3));
+                        frames();
+                        assert_eq!(text(&editor), "ab\u{e9}");
+                    })
+                    .expect("real XTest is required");
+                    window.destroy();
+                }
+            });
+        }
+
+        /// A bound letter stays with an input method that composes from it
+        /// in a window of its own (#7330), and what it commits then is typed.
+        #[test]
+        fn a_bound_letter_joins_a_composition_the_field_does_not_show() {
+            run(|| {
+                if !x11() {
+                    return;
+                }
+                let surface = surface();
+                let (window, editor) = bound_field(&surface, false, &["n", "i"]);
+                let field = crate::text_input::im_context(&editor).expect("an input method");
+                let im: hidden_preedit::Im = glib::Object::new();
+                im.compose("ni", "\u{4f60}");
+                // Its commits reach the field as those of the field's own do.
+                im.connect_commit(move |_, text| field.emit_by_name::<()>("commit", &[&text]));
+                set_im_context(&editor, &im);
+                crate::xtest::Xtest::with(|x| {
+                    type_in(x, &window, &editor);
+                    assert_eq!(runs(&surface, x, &[], 'n'), None, "the composition starts");
+                    assert_eq!(text(&editor), "");
+                    assert_eq!(runs(&surface, x, &[], 'i'), None, "and ends");
+                    assert_eq!(text(&editor), "\u{4f60}", "typed once");
+                    assert_eq!(runs(&surface, x, &[], 'i'), Some(2), "typed as it is");
+                    frames();
+                    assert_eq!(text(&editor), "\u{4f60}");
+                    assert_eq!(im.letters(), 3, "once per press");
                 })
                 .expect("real XTest is required");
                 window.destroy();
