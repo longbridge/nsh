@@ -11390,7 +11390,10 @@ mod tests {
         };
 
         for multiline in [false, true] {
-            let surface = Surface::new(Default::default());
+            // A real window: without one, RichEdit drops the undo step of East Asian
+            // text inserted in a later clock tick than a preceding Backspace.
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface().clone();
             surface.record_events();
             let view = NshView::new(14, nsh_core::ViewKind::Input);
             create(&surface, &view);
