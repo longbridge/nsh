@@ -209,6 +209,7 @@ export function calm(rate: number) {
  * control on its top band, the content on the card's surface inside it, and
  * an optional line (`foot`) on the band below. `flush` content reaches the
  * surface's edges (rows, grids of cells); `head` replaces the title's row.
+ * While `grow` holds it takes the height left in its column.
  * In the terminal a hairline on a row of its own (all but the `first`), the
  * title on the row below it and the content right under the title.
  */
@@ -221,6 +222,7 @@ export function Block(props: {
   first?: boolean;
   flush?: boolean;
   gap?: number;
+  grow?: boolean;
   children: JSX.Element;
 }) {
   if (terminal) {
@@ -243,7 +245,7 @@ export function Block(props: {
     );
   }
   return (
-    <View style={{ borderRadius: FRAME, borderCurve: "continuous", borderWidth: 1, borderColor: colors.border, backgroundColor: alpha(colors.text, 0.025), padding: 3 }}>
+    <View style={{ flexGrow: props.grow ? 1 : 0, borderRadius: FRAME, borderCurve: "continuous", borderWidth: 1, borderColor: colors.border, backgroundColor: alpha(colors.text, 0.025), padding: 3 }}>
       <If when={props.title || props.head}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 40, paddingStart: 13, paddingEnd: 8, paddingVertical: 5 }}>
           <If when={props.head} else={
@@ -257,7 +259,7 @@ export function Block(props: {
           </If>
         </View>
       </If>
-      <View style={{ borderRadius: FRAME - 4, borderCurve: "continuous", borderWidth: 1, borderColor: colors.line, backgroundColor: colors.surface, overflow: "hidden", ...(props.flush ? {} : { padding: 13, gap: props.gap ?? 10 }) }}>
+      <View style={{ flexGrow: props.grow ? 1 : 0, borderRadius: FRAME - 4, borderCurve: "continuous", borderWidth: 1, borderColor: colors.line, backgroundColor: colors.surface, overflow: "hidden", ...(props.flush ? {} : { padding: 13, gap: props.gap ?? 10 }) }}>
         {props.children}
       </View>
       <If when={props.foot}>
