@@ -2667,6 +2667,7 @@ final class Mounter {
             panActivations.remove(id);
         }
         a.disabled = b.getInt() != 0;
+        boolean keepsEdgeSwipe = b.getInt() != 0;
         boolean selectableView = b.getInt() != 0;
         boolean continuesText = b.getInt() != 0;
         int selectionDocument = b.getInt();
@@ -2739,6 +2740,7 @@ final class Mounter {
             box.pointerEvents = pointerEvents;
             box.rowsLayer = pointerEvents == 1 && a.role == A11y.ROLE_ROW_GROUP;
             box.sheetScrollHandoff = sheetScrollHandoff;
+            box.setKeepsEdgeSwipe(keepsEdgeSwipe);
         }
         if (v instanceof InputBox) ((InputBox) v).pointerEvents = pointerEvents;
         if (v instanceof TextBox) ((TextBox) v).pointerEvents = pointerEvents;
