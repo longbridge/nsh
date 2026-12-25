@@ -3905,6 +3905,86 @@ fn padded_text_as_wide_as_its_content_keeps_its_line_at_fractional_ratios() {
     }
 }
 
+#[test]
+fn bordered_view_sized_by_its_label_keeps_one_line_at_fractional_ratios() {
+    // A label whose glyphs measure an exact number of device pixels and points
+    // (such as four 16 pt CJK characters: 64 pt = 112 px at 1.75) inside a
+    // self-sized bordered and padded View: Taffy adds the snapped fractional
+    // border and padding (`64.0 + 32.0 + 2.0 / 1.75`) and subtracts them back
+    // (`63.999996`), leaving the content box a few ULPs narrower than 64.0.
+    for ratio in [1.1, 1.25, 1.5, 1.75, 2.25, 2.625] {
+        for direction in ["column", "row"] {
+            for padding in [4.0, 8.0, 12.0, 16.0, 20.0] {
+                for width in [24.0, 32.0, 48.0, 64.0, 96.0, 128.0] {
+                    let mut c = Core::new(BorderlineEngine(width), size_pt(320.0, 480.0));
+                    at_ratio(&mut c, ratio);
+                    apply(
+                        &mut c,
+                        vec![
+                            Op::Create {
+                                id: 2,
+                                tag: Tag::View,
+                            },
+                            Op::Create {
+                                id: 3,
+                                tag: Tag::Text,
+                            },
+                            Op::CreateText {
+                                id: 4,
+                                text: "简体中文".into(),
+                            },
+                            Op::Insert {
+                                parent: 3,
+                                child: 4,
+                                before: None,
+                            },
+                            Op::Insert {
+                                parent: 2,
+                                child: 3,
+                                before: None,
+                            },
+                            style_op(
+                                2,
+                                &[
+                                    ("alignSelf", StyleValue::Str("flex-start")),
+                                    ("flexDirection", StyleValue::Str(direction)),
+                                    ("borderWidth", StyleValue::Number(1.0)),
+                                    ("paddingHorizontal", StyleValue::Number(padding)),
+                                ],
+                            ),
+                            Op::Insert {
+                                parent: ROOT_ID,
+                                child: 2,
+                                before: None,
+                            },
+                        ],
+                    );
+                    let batch = c.commit().unwrap();
+                    let text_frame = frame_of(&batch, 3).expect("text frame");
+                    assert_eq!(
+                        text_frame.size.height.0,
+                        round(16.0, ratio),
+                        "wrapped at ratio {ratio}, {direction}, pad {padding}, width {width}: {text_frame:?}"
+                    );
+                    let layout = batch
+                        .items
+                        .iter()
+                        .find_map(|i| match i {
+                            MountItem::Text { id: 3, layout, .. } => Some(layout),
+                            _ => None,
+                        })
+                        .expect("text layout");
+                    let typeset = *layout.downcast::<f32>().expect("typeset width");
+                    assert!(
+                        typeset >= width,
+                        "typeset narrower than measured at ratio {ratio}, {direction}, pad {padding}, width {width}: {typeset}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A `text-pretty` text whose lone last word moves down less than a pixel
 /// inside its box is typeset at the width it was narrowed to, with room to
 /// spare, not taken back to the box it was measured in, where the word
