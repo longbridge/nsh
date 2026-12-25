@@ -82,7 +82,8 @@ const OPT_PRESERVE_WS: u8 = 1;
 const OPT_PRESERVE_WS_FULL: u8 = 2;
 const OPT_OPEN_LEFT: u8 = 4;
 
-/// Deeper elements are dropped: the walk is recursive.
+/// Deeper elements are dropped, and a slice's context goes no deeper: the
+/// walks over both, and dropping them, are recursive.
 const MAX_DEPTH: usize = 256;
 
 fn is_ws(c: char) -> bool {
@@ -1853,7 +1854,7 @@ fn slice_data(data: &str) -> Option<(usize, usize, usize, &str)> {
 /// outermost first), each opening it one deeper (ProseMirror's
 /// `addContext`). Context that is no JSON array leaves the slice as it
 /// is; a type the schema lacks, or one with required attributes, stops
-/// the wrapping.
+/// the wrapping, as does [`MAX_DEPTH`].
 fn add_context(slice: Slice, context: &str, schema: &Schema) -> Slice {
     if slice.size() == 0 {
         return slice;
@@ -1868,7 +1869,7 @@ fn add_context(slice: Slice, context: &str, schema: &Schema) -> Slice {
     } = slice;
     // From the innermost pair out: `array.length - 2`, `- 4`, ...
     let mut i = array.len();
-    while i >= 2 {
+    while i >= 2 && open_start.max(open_end) < MAX_DEPTH {
         i -= 2;
         let Some(ty) = array[i].as_str().and_then(|name| schema.node_type(name)) else {
             break;
