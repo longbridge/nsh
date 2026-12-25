@@ -701,6 +701,14 @@ Things that were found the hard way. Read the section of the area you change bef
   they were every text's ancestor: touching a text focused the whole window and next-item reached no text (#6959).
   Both stay focusable but are not important for accessibility. A view that holds the focus without being a control
   must do the same; `tests/text-reach/run.py` checks it on a device or emulator.
+- **Android, an input and its field**: services go to the `EditText`, which has the focus and the text, not to the
+  `InputBox` around it, so an input's `A11y` is on the field (`A11y.element`) and the box is not important for
+  accessibility. TalkBack reads a field as its text and then its hint text, and passes over its content description:
+  the name, the placeholder (while the field is empty or has no name) and the hint all go in the hint text, which is
+  also an empty field's text. The class stays `EditText` whatever the role, and the app's value is exposed only where
+  it is not the field's text (what a `Combobox` with `multiple` has chosen). A finger exploring the box's padding finds
+  the field, as a touch there does (`InputBox.dispatchHoverEvent`). An editor's hidden input keeps its `A11y` on the box, as its value is the whole document,
+  which a service would say at every key. `tests/input-accessibility/run.py` checks it on a device or emulator.
 - **Android, a menu button and the views beside it**: a `Box` holding `MenuButton`'s native button gives a screen reader
   that button alone, so the content under it is not read twice (`Box.addChildrenForAccessibility`). It takes for
   granted that the button's siblings are its content: flattened away (`nsh-core` `flatten.rs`), a `MenuButton` that
