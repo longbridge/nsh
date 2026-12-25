@@ -366,7 +366,7 @@ Android 自己的权限（`android.permission.<NAME>`），带点的名字按原
 
 ### 硬件特性
 
-Google Play 会把一些权限视为对相应硬件的要求：声明了 `CAMERA` 的应用只提供给有相机的设备，除非 manifest 说明相机是可选的。`android.features` 用完整名称声明应用用到的特性（`<uses-feature>`）：
+Google Play 会把一些权限视为对相应硬件的要求：声明了 `CAMERA` 的应用只提供给有相机且支持自动对焦的设备，除非 manifest 说明这两项都是可选的。`android.features` 用完整名称声明应用用到的特性（`<uses-feature>`）：
 
 ```json
 {
@@ -374,6 +374,7 @@ Google Play 会把一些权限视为对相应硬件的要求：声明了 `CAMERA
     "permissions": ["CAMERA"],
     "features": [
       { "name": "android.hardware.camera", "required": false },
+      { "name": "android.hardware.camera.autofocus", "required": false },
       "android.hardware.nfc"
     ]
   }

@@ -438,7 +438,7 @@ declares the same extra permissions as the packaged app.
 ### Hardware features
 
 Google Play takes some permissions for a need of the hardware behind them: an app that declares `CAMERA` is offered only
-to devices with a camera, unless its manifest says the camera is optional. `android.features` declares what the app
+to devices with a camera that focuses by itself, unless its manifest says both are optional. `android.features` declares what the app
 uses (`<uses-feature>`), by its full name:
 
 ```json
@@ -447,6 +447,7 @@ uses (`<uses-feature>`), by its full name:
     "permissions": ["CAMERA"],
     "features": [
       { "name": "android.hardware.camera", "required": false },
+      { "name": "android.hardware.camera.autofocus", "required": false },
       "android.hardware.nfc"
     ]
   }

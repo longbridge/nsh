@@ -785,7 +785,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `macos.infoPlistStrings` | 这些键在其他语言下的文字，与 `ios.infoPlistStrings` 相同 |
 | `macos.entitlements` | macOS 应用的 entitlements |
 | `android.permissions` | `<uses-permission>` 元素，写法与 `nsh.json` 相同（`CAMERA` 即 `android.permission.CAMERA`），支持字符串或 `{ name, maxSdkVersion?, usesPermissionFlags? }` 对象（例如 `{ name = "BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" }`） |
-| `android.features` | `<uses-feature>` 元素，写完整名称，支持字符串（必需）或 `{ name, required? }` 对象。声明了 `CAMERA` 但没有相机也能工作的 nshm 加上 `{ name = "android.hardware.camera", required = false }`，Google Play 就会继续把应用提供给没有相机的设备（[硬件特性](./packaging.md#硬件特性)） |
+| `android.features` | `<uses-feature>` 元素，写完整名称，支持字符串（必需）或 `{ name, required? }` 对象。声明了 `CAMERA` 但没有相机也能工作的 nshm 加上 `{ name = "android.hardware.camera", required = false }`，并为 `CAMERA` 同时对应的 `android.hardware.camera.autofocus` 加上同样的一条，Google Play 就会继续把应用提供给没有相机的设备（[硬件特性](./packaging.md#硬件特性)） |
 | `android.queries` | manifest `<queries>` 里的 `<intent>`、`<package>`、`<provider>` 元素 |
 | `android.application` | `<application>` 里的 `<service>`、`<receiver>`、`<provider>`、`<activity>`、`<meta-data>` 元素；`${applicationId}` 是应用的包名，其他占位符取应用的 `android.manifestPlaceholders` |
 | `android.libraries` | Java 库：jar、Android 库（`.aar`）和 dex 文件，路径相对于 crate 的 `Cargo.toml`，打包方式与 `nsh.json` 的 `android.libraries` 相同（[Java 代码](./packaging.md#java-代码)） |
