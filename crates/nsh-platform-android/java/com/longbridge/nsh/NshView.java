@@ -1032,6 +1032,7 @@ public class NshView extends FrameLayout {
             mounter.destroyComponents();
             mounter.cancelAnimations();
             endShaders();
+            mounter.forgetViews();
         });
     }
 
