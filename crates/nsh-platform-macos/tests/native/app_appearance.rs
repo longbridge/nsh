@@ -3,7 +3,11 @@
 //! - in the standalone runner, the application takes it from launch on
 //!   (`NSApplication.appearance`, which the UI AppKit draws itself, as the
 //!   dimming behind an alert sheet, follows), and `"system"` clears it;
-//!   the app's views take it too;
+//!   the app's views take it too, and under `"system"` the environment
+//!   (`dark()`) has the application's effective one at once, whether the
+//!   app or the application changed it (the system's, or the one `nsh
+//!   test` gives the application), not when the host window that never
+//!   shows gets it, about 250 ms later;
 //! - an embedded `AppView` takes it from launch on, over its host window's,
 //!   and never changes its host app's (the application's stays unset); a
 //!   window the app opens takes it on the `NSWindow` itself (its frame,
@@ -22,7 +26,7 @@
 
 use std::{
     process::Command,
-    sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     time::{Duration, Instant},
 };
 
@@ -35,7 +39,8 @@ use nsh_platform_macos::{
     objc2::{MainThreadMarker, MainThreadOnly, Message},
     objc2_app_kit::{
         NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua,
-        NSApplication, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask,
+        NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSView, NSWindow,
+        NSWindowStyleMask,
     },
     objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize},
 };
@@ -209,9 +214,46 @@ fn later(stage: usize) {
         .unwrap();
 }
 
+/// Whether the system is dark, read while the standalone app followed it.
+static SYSTEM_DARK: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// When the app's `"system"` reached AppKit.
+    static CLEARED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Reads how soon the environment has the system's scheme after the app's
+/// `"system"` reached AppKit (the application's own is unset again), then
+/// goes on with stage 4. The root view, in the host window that never
+/// shows, gets the application's new appearance about 250 ms later.
+fn prompt() {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    let again = || {
+        dispatch2::DispatchQueue::main()
+            .after(dispatch2::DispatchTime::NOW.time(5_000_000), prompt)
+            .unwrap();
+    };
+    if app.appearance().is_some() {
+        return again();
+    }
+    let cleared = CLEARED.get().unwrap_or_else(Instant::now);
+    CLEARED.set(Some(cleared));
+    let content = content_view(&app).expect("the content view");
+    let environment = find(&content, "scheme-dark").is_some();
+    let waited = cleared.elapsed();
+    if environment != SYSTEM_DARK.load(SeqCst) && waited < Duration::from_secs(1) {
+        return again();
+    }
+    let prompt = waited < Duration::from_millis(150);
+    READINGS.with(|r| r.borrow_mut().push(format!("prompt {prompt}")));
+    later(4);
+}
+
 /// Reads the standalone app's appearance once the app set the scheme of
 /// the stage before: as it launched (0), under `"system"` (1), in light
-/// (2); then quits.
+/// (2), in the other scheme than the system's (3); then under `"system"`
+/// again at once (`prompt`), and once the application was given the other
+/// scheme, as `nsh test` gives it (5); then quits.
 fn drive(stage: usize) {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     // Not mounted yet, or the app has not taken the last change yet.
@@ -223,16 +265,48 @@ fn drive(stage: usize) {
     let reading = match stage {
         0 => format!("launch {application:?} {view}"),
         // Under "system" the content follows the system's.
-        1 => format!(
-            "system {application:?} {}",
-            view == dark(Some(&app.effectiveAppearance())).unwrap()
-        ),
-        _ => format!("light {application:?} {view}"),
+        1 => {
+            let system = dark(Some(&app.effectiveAppearance())).unwrap();
+            SYSTEM_DARK.store(system, SeqCst);
+            format!("system {application:?} {}", view == system)
+        }
+        2 => format!("light {application:?} {view}"),
+        3 => format!("forced {}", view != SYSTEM_DARK.load(SeqCst)),
+        4 => {
+            // The application's appearance changes under the app's
+            // "system": the content and the environment follow it.
+            let other = if SYSTEM_DARK.load(SeqCst) {
+                // SAFETY: an immutable AppKit constant.
+                unsafe { NSAppearanceNameAqua }
+            } else {
+                // SAFETY: an immutable AppKit constant.
+                unsafe { NSAppearanceNameDarkAqua }
+            };
+            app.setAppearance(NSAppearance::appearanceNamed(other).as_deref());
+            later(5);
+            return;
+        }
+        _ => {
+            let content = content_view(&app).expect("the content view");
+            let environment = find(&content, "scheme-dark").is_some();
+            format!(
+                "application {} {}",
+                Some(view) == application,
+                Some(environment) == application
+            )
+        }
     };
     READINGS.with(|r| r.borrow_mut().push(reading));
     match stage {
         0 => ACTION.store(1, SeqCst),
         1 => ACTION.store(2, SeqCst),
+        // The other scheme than the system's.
+        2 => ACTION.store(if SYSTEM_DARK.load(SeqCst) { 2 } else { 3 }, SeqCst),
+        3 => {
+            ACTION.store(1, SeqCst);
+            prompt();
+            return;
+        }
         _ => {
             println!("{}", READINGS.with(|r| r.borrow().join(" ")));
             platform::quit_app();
@@ -420,10 +494,16 @@ pub(super) fn run_case() {
 pub(super) fn run() {
     let cases: [(&str, &[&str]); 3] = [
         // The application is dark from launch, unset under "system" (the
-        // content then follows the system's), light in light.
+        // content then follows the system's), light in light. From the
+        // other scheme than the system's, "system" gives the environment
+        // the system's at once, and the content and the environment
+        // follow the application's from then on.
         (
             "standalone",
-            &["launch Some(true) true system None true light Some(false) false"],
+            &[
+                "launch Some(true) true system None true light Some(false) false \
+                 forced true prompt true application true true",
+            ],
         ),
         (
             "embedded",

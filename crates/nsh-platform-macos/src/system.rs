@@ -212,7 +212,8 @@ struct System {
     surfaces: Vec<Weak<Surface>>,
     /// Notification observers, kept for as long as the thread runs.
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
-    /// Observes `NSWorkspace.voiceOverEnabled`.
+    /// Observes `NSWorkspace.voiceOverEnabled` and
+    /// `NSApplication.effectiveAppearance`.
     voice_over: Option<Retained<Observer>>,
     /// Monitors OS memory pressure (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`).
     memory_pressure: Option<MemoryPressureWatcher>,
@@ -296,16 +297,18 @@ pub(crate) fn appearance(surface: &Surface) -> nsh_core::platform::Appearance {
 }
 
 /// The color scheme: the app's appearance, else the embedding app's, else
-/// the root view's.
+/// the root view's. In the standalone runner the root view's is the
+/// application's, and the application's is read: an app with windows of
+/// its own leaves the root in a host window that never shows, and AppKit
+/// gives a window that is not on screen the application's new appearance
+/// about 250 ms late.
 pub(crate) fn color_scheme(surface: &Surface) -> ColorScheme {
-    let system = if surface
-        .root
-        .ns()
-        .effectiveAppearance()
-        .name()
-        .to_string()
-        .contains("Dark")
-    {
+    let effective = if surface.standalone.get() {
+        NSApplication::sharedApplication(surface.mtm).effectiveAppearance()
+    } else {
+        surface.root.ns().effectiveAppearance()
+    };
+    let system = if effective.name().to_string().contains("Dark") {
         ColorScheme::Dark
     } else {
         ColorScheme::Light
@@ -471,6 +474,15 @@ fn install(mtm: MainThreadMarker) {
         workspace.addObserver_forKeyPath_options_context(
             &observer,
             ns_string!("voiceOverEnabled"),
+            NSKeyValueObservingOptions::New,
+            std::ptr::null_mut(),
+        );
+        // The application's effective appearance (the system's while it has
+        // none of its own) posts no notification either: the standalone
+        // runner's color scheme is read from it (`color_scheme`).
+        NSApplication::sharedApplication(mtm).addObserver_forKeyPath_options_context(
+            &observer,
+            ns_string!("effectiveAppearance"),
             NSKeyValueObservingOptions::New,
             std::ptr::null_mut(),
         );
