@@ -383,6 +383,7 @@ fn set_fade_stops(mask: &CAGradientLayer, stops: &[(f32, f32); 4]) {
 /// or the zoom view of a zoomable view (`zoom`) is masked; the bars and
 /// UIKit's indicators stay above, unfaded. A view whose edges are all zero
 /// has no holder and no mask.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_fade(
     view: &UIView,
     edge: FadingEdge,
@@ -391,6 +392,7 @@ pub(crate) fn set_fade(
     zoom: Option<&UIView>,
     container: &UIView,
     pinned: &[Retained<UIView>],
+    mtm: MainThreadMarker,
 ) {
     let Some(scroll) = view.downcast_ref::<NshScrollView>() else {
         return;
@@ -425,7 +427,7 @@ pub(crate) fn set_fade(
                 None => {
                     let holder: Retained<FadeView> =
                         // SAFETY: a plain view initializer.
-                        unsafe { msg_send![FadeView::alloc(view.mtm()), init] };
+                        unsafe { msg_send![FadeView::alloc(mtm), init] };
                     let holder = Retained::into_super(holder);
                     // Below everything: the node children move in, and
                     // UIKit's views (indicators, refresh control) stay where
@@ -738,7 +740,7 @@ define_class!(
 
         #[unsafe(method(accessibilityElementsHidden))]
         fn accessibility_elements_hidden(&self) -> bool {
-            self.ivars().props.borrow().accessibility.hidden
+            self.ivars().props.borrow().accessibility.hidden || self.cut_from_table()
         }
 
         #[unsafe(method_id(accessibilityIdentifier))]
@@ -774,6 +776,13 @@ define_class!(
         #[unsafe(method(canBecomeFirstResponder))]
         fn can_become_first_responder(&self) -> bool {
             self.is_focus_stop() && crate::keyboard::shown(self)
+        }
+
+        /// It edits no text: no software keyboard comes up for it
+        /// ([`crate::keyboard::no_software_keyboard`]).
+        #[unsafe(method_id(inputView))]
+        fn input_view(&self) -> Option<Retained<UIView>> {
+            crate::keyboard::no_software_keyboard(self)
         }
 
         /// The same stop is a UIKit focus item, so the system's own Tab
@@ -1091,7 +1100,19 @@ impl NshView {
         is_element(
             &self.ivars().props.borrow().accessibility,
             self.ivars().pressable.get(),
-        )
+            || holds_elements(self),
+        ) && !self.cut_from_table()
+    }
+
+    /// A row, a cell or a title a table keeps ready beyond its edges, all
+    /// of it clipped away: VoiceOver, which goes by frames and not by what
+    /// shows, would stop at it among what lies beside the table. Looked at
+    /// when VoiceOver asks, so scrolling a table costs nothing for it.
+    fn cut_from_table(&self) -> bool {
+        matches!(
+            self.ivars().props.borrow().accessibility.role,
+            AccessibilityRole::Row | AccessibilityRole::Cell | AccessibilityRole::ColumnHeader
+        ) && crate::sight::cut_off(self)
     }
 
     fn a11y_label(&self) -> Option<Retained<NSString>> {
@@ -1667,11 +1688,44 @@ fn steps(a: &Accessibility) -> bool {
 
 /// Whether a view is one element for VoiceOver, which then does not move
 /// into it. A container's label names the group VoiceOver enters, not one
-/// element that would hide what is inside it.
-fn is_element(a: &Accessibility, pressable: bool) -> bool {
+/// element that would hide what is inside it. An alert, a status, a table
+/// or a grid that `holds` no element is one itself: there is nothing to
+/// enter, and its label would not be read.
+fn is_element(a: &Accessibility, pressable: bool, holds: impl FnOnce() -> bool) -> bool {
     !a.hidden
-        && a.accessible
-            .unwrap_or_else(|| pressable || (a.label.is_some() && !is_container(a)))
+        && a.accessible.unwrap_or_else(|| {
+            pressable
+                || (a.label.is_some() && !(is_container(a) && (!may_be_leaf(a.role) || holds())))
+        })
+}
+
+/// Container roles whose view may hold nothing VoiceOver stops at: a
+/// status drawn as an icon, a table without rows.
+fn may_be_leaf(role: AccessibilityRole) -> bool {
+    matches!(
+        role,
+        AccessibilityRole::Alert
+            | AccessibilityRole::Status
+            | AccessibilityRole::Table
+            | AccessibilityRole::Grid
+    )
+}
+
+/// Whether VoiceOver has an element to stop at inside `view`.
+fn holds_elements(view: &UIView) -> bool {
+    view.subviews().iter().any(|v| {
+        // SAFETY: UIAccessibility's getters, which every view has.
+        let (element, hidden, parts): (bool, bool, Option<Retained<NSArray>>) = unsafe {
+            (
+                msg_send![&v, isAccessibilityElement],
+                msg_send![&v, accessibilityElementsHidden],
+                msg_send![&v, accessibilityElements],
+            )
+        };
+        !hidden
+            && !v.isHidden()
+            && (element || parts.is_some_and(|p| p.count() > 0) || holds_elements(&v))
+    })
 }
 
 /// Roles of groups whose elements stay VoiceOver's own: a semantic
@@ -1679,7 +1733,8 @@ fn is_element(a: &Accessibility, pressable: bool) -> bool {
 /// dialog is one (UIKit has no dialog trait): its title is said as the
 /// focus enters it, and its controls stay reachable, and so is a tab's
 /// panel (UIKit has no tab panel trait either). So is a list: a labelled
-/// list names its items, which are reached one by one.
+/// list names its items, which are reached one by one, and so are an
+/// alert (a toast with an action), a status, a table and a grid.
 fn is_container(a: &Accessibility) -> bool {
     matches!(
         a.role,
@@ -1695,6 +1750,10 @@ fn is_container(a: &Accessibility) -> bool {
             | AccessibilityRole::Dialog
             | AccessibilityRole::AlertDialog
             | AccessibilityRole::TabPanel
+            | AccessibilityRole::Alert
+            | AccessibilityRole::Status
+            | AccessibilityRole::Table
+            | AccessibilityRole::Grid
     )
 }
 
@@ -1977,12 +2036,12 @@ mod tests {
             props.accessibility
         };
         for role in [AccessibilityRole::List, AccessibilityRole::Listbox] {
-            assert!(!is_element(&labelled(role), false), "{role:?}");
+            assert!(!is_element(&labelled(role), false, || true), "{role:?}");
             // Made one element, or pressed as a whole, it stays one.
             let mut one = labelled(role);
             one.accessible = Some(true);
-            assert!(is_element(&one, false), "{role:?}");
-            assert!(is_element(&labelled(role), true), "{role:?}");
+            assert!(is_element(&one, false, || true), "{role:?}");
+            assert!(is_element(&labelled(role), true, || true), "{role:?}");
             assert_eq!(
                 container_type(&labelled(role)),
                 UIAccessibilityContainerType::List,
@@ -1990,7 +2049,11 @@ mod tests {
             );
         }
         // A labelled view that is not a container is still one element.
-        assert!(is_element(&labelled(AccessibilityRole::Image), false));
+        assert!(is_element(
+            &labelled(AccessibilityRole::Image),
+            false,
+            || true
+        ));
         assert_eq!(
             container_type(&labelled(AccessibilityRole::Group)),
             UIAccessibilityContainerType::SemanticGroup
@@ -1999,6 +2062,74 @@ mod tests {
             container_type(&labelled(AccessibilityRole::Button)),
             UIAccessibilityContainerType::None
         );
+    }
+
+    /// A labelled alert, status, table or grid names what is in it; one
+    /// that holds no element is read itself.
+    #[test]
+    fn a_labelled_alert_or_grid_keeps_its_content_reachable() {
+        // SAFETY: the views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        for role in [
+            AccessibilityRole::Alert,
+            AccessibilityRole::Status,
+            AccessibilityRole::Table,
+            AccessibilityRole::Grid,
+        ] {
+            let view = NshView::new(mtm);
+            {
+                let mut props = view.ivars().props.borrow_mut();
+                props.accessibility.role = role;
+                props.accessibility.label = Some(Arc::from("Bed saved"));
+            }
+            assert!(view.a11y_element(), "{role:?}: nothing in it");
+            let (holder, action) = (UIView::new(mtm), NshView::new(mtm));
+            holder.addSubview(&action);
+            view.addSubview(&holder);
+            assert!(view.a11y_element(), "{role:?}: no element in it");
+            action.ivars().pressable.set(true);
+            assert!(!view.a11y_element(), "{role:?}: its action is reached");
+            holder.setHidden(true);
+            assert!(view.a11y_element(), "{role:?}: its action is hidden");
+            holder.setHidden(false);
+            // Made one element, or pressed as a whole, it stays one.
+            view.ivars().pressable.set(true);
+            assert!(view.a11y_element(), "{role:?}: pressed");
+            view.ivars().pressable.set(false);
+            view.ivars().props.borrow_mut().accessibility.accessible = Some(true);
+            assert!(view.a11y_element(), "{role:?}: one element");
+        }
+    }
+
+    /// The rows a table keeps beyond its clipped edges are none of
+    /// VoiceOver's stops; those a scroll view was scrolled past are.
+    #[test]
+    fn a_row_clipped_away_is_hidden_unless_it_scrolls() {
+        // SAFETY: the views live on this test thread alone, in no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let at = |y, h| CGRect::new(CGPoint::new(0.0, y), CGSize::new(100.0, h));
+        let row = NshView::new(mtm);
+        row.ivars().props.borrow_mut().accessibility.role = AccessibilityRole::Row;
+        let hidden = || -> bool {
+            // SAFETY: UIAccessibility's getter, which every view has.
+            unsafe { msg_send![&row, accessibilityElementsHidden] }
+        };
+        let (table, rows) = (UIView::new(mtm), UIView::new(mtm));
+        table.setFrame(at(0.0, 64.0));
+        table.addSubview(&rows);
+        rows.addSubview(&row);
+        row.setFrame(at(80.0, 32.0));
+        assert!(!hidden(), "what overflows shows");
+        table.setClipsToBounds(true);
+        assert!(hidden(), "below the table's edge");
+        row.setFrame(at(48.0, 32.0));
+        assert!(!hidden(), "half of it shows");
+        let list = objc2_ui_kit::UIScrollView::new(mtm);
+        list.setFrame(at(0.0, 64.0));
+        list.setClipsToBounds(true);
+        list.addSubview(&row);
+        row.setFrame(at(80.0, 32.0));
+        assert!(!hidden(), "a list scrolls to it");
     }
 
     /// Fading edges fade the content alone, by the core's fades, as it
@@ -2066,6 +2197,7 @@ mod tests {
             None,
             &scroll,
             &pinned,
+            mtm,
         );
         let holder = fade_holder(&scroll).expect("a holder");
         assert!(content.superview().is_some_and(|s| s == holder));
@@ -2101,6 +2233,7 @@ mod tests {
             None,
             &scroll,
             &pinned,
+            mtm,
         );
         assert!(fade_holder(&scroll).is_none());
         assert!(in_scroll(&content));

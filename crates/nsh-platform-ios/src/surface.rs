@@ -382,6 +382,13 @@ define_class!(
             true
         }
 
+        /// It edits no text: no software keyboard comes up for it
+        /// ([`crate::keyboard::no_software_keyboard`]).
+        #[unsafe(method_id(inputView))]
+        fn input_view(&self) -> Option<Retained<UIView>> {
+            crate::keyboard::no_software_keyboard(self)
+        }
+
         /// Hardware keys no responder inside handled: the app's shortcuts
         /// (`nsh/keymap`) take those they bind, then Tab with no focused
         /// view moves to the first stop ([`crate::keyboard::root_tab`]).

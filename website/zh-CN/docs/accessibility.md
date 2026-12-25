@@ -344,7 +344,7 @@ view()
     .child(text("$120"))
 ```
 
-带标签的容器仍是容器：`"list"`、`"listbox"`、`"group"`、`"toolbar"`、`"radiogroup"`、`"tablist"`、`"navigation"`、`"region"` 或 `"dialog"` 的标签是读屏进入时念出的名字，里面的元素仍然一个个读到。VoiceOver 还会告诉用户列表从哪里开始、到哪里结束。只有要整体朗读时，才把容器设为无障碍元素。
+带标签的容器仍是容器：`"list"`、`"listbox"`、`"group"`、`"toolbar"`、`"radiogroup"`、`"tablist"`、`"navigation"`、`"region"`、`"dialog"`、`"table"`、`"grid"`、`"alert"` 或 `"status"` 的标签是读屏进入时念出的名字，里面的元素仍然一个个读到。带标签的 alert、status、table 或 grid 里没有可读的内容时，读屏念出它的标签。VoiceOver 还会告诉用户列表从哪里开始、到哪里结束。只有要整体朗读时，才把容器设为无障碍元素。
 
 按钮作为一个元素朗读，和网页一样，按钮里的内容只用于呈现。`"button"` 角色的视图（或可按压的视图）把里面的文字读作自己的名字；设置了 `accessibilityLabel` 时，名字就是这个标签，里面的文字不再朗读。嵌套在里面的按钮仍是各自独立的元素。所以在包含其他按钮的可点击卡片上，要么不设标签，让里面的文字作为名字，要么把用户需要听到的内容都写进标签。
 
