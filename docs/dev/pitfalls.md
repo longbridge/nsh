@@ -726,7 +726,9 @@ Things that were found the hard way. Read the section of the area you change bef
   Ids are unique within one app only: an app that replaces another in the same `NshView` (a reload, a package started in
   place) counts from the start again, and no delete follows for the old views. `Mounter.forgetViews` drops all entries
   as the app stops; before it, a view of the new app stood turned by the angle a spinner of the same id had stopped at.
-  So the removal of a new map goes in `Mounter.forget`, which both share; `tests/stopped-app/run.py` checks it.
+  So the removal of a new map goes in `Mounter.forget`, which both share. What is held outside those maps goes in
+  `forgetViews` itself: the sticky cells a list finds by id, the root's listeners, the dialogs' touch trackers, the
+  focus. The old page leaves the root with the new app's first views. `tests/stopped-app/run.py` checks these.
 - **Android, shadows moved by fractions of a pixel**: Skia caches a shadow's blurred mask keyed on the subpixel part
   of its position, so a view moved by a fractional offset each frame blurs its shadows again every frame (on the GPU,
   each into a new render target, slow on PowerVR). `StackBox`'s push / pop slides move by whole pixels; going back to

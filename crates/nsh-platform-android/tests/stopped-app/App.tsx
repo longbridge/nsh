@@ -1,7 +1,10 @@
-import { createMotion, host, mount, signal, Text, View } from "nsh";
+import { createMotion, host, List, mount, signal, Text, View } from "nsh";
+import { Dialog, Input } from "nsh/base";
+import { BackHandler } from "nsh/mobile";
 
-/** The app of `StoppedAppRegression`, twice: views that turn, fade and move, then a page where nothing does. */
-const moving = (host.params as { moving?: boolean } | undefined)?.moving === true;
+/** The apps of `StoppedAppRegression`: one that leaves something behind, then `still`, where nothing moves. */
+const page = (host.params as { page?: string } | undefined)?.page ?? "still";
+const moving = page === "moving";
 
 function Turning() {
   const turn = createMotion({
@@ -31,11 +34,43 @@ function Answer(props: { n: number }) {
   );
 }
 
+/** Sticky headers, and nothing that animates: only the list's own glide moves a view. */
+function Glide() {
+  const items = Array.from({ length: 3000 }, (_, i) => i);
+  return (
+    <List class="flex-1" each={items} keyExtractor={(n: number) => String(n)} stickyHeaderIndices={items.filter((n) => n % 5 === 0)}>
+      {(n: () => number) => <View class={n() % 5 ? "p-3" : "bg-blue-500 p-2"}><Text>{`Row ${n()}`}</Text></View>}
+    </List>
+  );
+}
+
+function Listening() {
+  BackHandler.on("press", () => true);
+  BackHandler.on("progress", () => {});
+  return <Text>Listening to the back button</Text>;
+}
+
+function Asking() {
+  return <Dialog open><Input autoFocus onBlur={() => {}} style={{ width: 200, height: 40 }} /></Dialog>;
+}
+
+/** The field has the same id in the app that has the focus in it and in the one after, which listens for its blur. */
+function Field() {
+  return <Input autoFocus={page === "focused"} onBlur={() => {}} style={{ height: 40 }} />;
+}
+
 const rows = Array.from({ length: 40 }, (_, i) => i);
 const shown = signal(true);
 
-mount(() => (
-  <View testID={moving ? "moving" : "still"} class="flex-1 flex-row flex-wrap gap-1 bg-white">
-    <If when={shown()}>{rows.map((n) => (moving ? n % 2 ? <Turning /> : <Fading /> : <Answer n={n} />))}</If>
-  </View>
-));
+const pages: Record<string, () => JSX.Element> = { glide: Glide, listening: Listening, asking: Asking, focused: Field, field: Field };
+const Page = pages[page];
+
+mount(() =>
+  Page ? (
+    <View testID={page} class="flex-1 bg-white"><Page /></View>
+  ) : (
+    <View testID={page} class="flex-1 flex-row flex-wrap gap-1 bg-white">
+      <If when={shown()}>{rows.map((n) => (moving ? n % 2 ? <Turning /> : <Fading /> : <Answer n={n} />))}</If>
+    </View>
+  ),
+);

@@ -989,6 +989,7 @@ final class Mounter {
                     throw new IllegalStateException("nsh: unknown mount opcode " + op);
             }
         }
+        if (!replaced.isEmpty()) dropReplaced();
         if (!dirtySticky.isEmpty()) {
             for (int i = 0; i < dirtySticky.size(); i++) {
                 ScrollBox box = dirtySticky.get(i);
@@ -1743,20 +1744,51 @@ final class Mounter {
     /**
      * Another app replaced the one that ran. No {@code DELETE} follows for its views, and the next app counts its ids
      * from the start again: a view of it would take over what the old one of the same id was bound to (the turn a
-     * spinner had stopped at, a faded view's alpha). The old views stay on screen until the new app draws.
+     * spinner had stopped at, a faded view's alpha). The old page stays on screen until the new app draws
+     * ({@link #dropReplaced}).
      */
     void forgetViews() {
-        // Nothing of the old app is left to close a dialog or to go back in a stack.
-        closeModals();
+        // The focus its views lose is no blur for the next app (`moving`).
+        boolean wasMoving = moving;
+        moving = true;
+        try {
+            // Nothing of the old app is left to close a dialog or to go back in a stack.
+            closeModals();
+            hideKeyboardIn(root);
+            if (root.hasFocus()) host.requestFocus();
+        } finally {
+            moving = wasMoving;
+        }
+        for (int i = 0; i < modals.size(); i++) touchTrackers.remove(modals.valueAt(i).touches());
         modals.clear();
         shownModals.clear();
         stacks.clear();
         for (int i = 0; i < selectableViews.size(); i++) selectableViews.valueAt(i).remove();
         selectableViews.clear();
         for (int i = views.size() - 1; i >= 0; i--) {
-            int id = views.keyAt(i);
-            if (views.valueAt(i) != root) forget(id);
+            View v = views.valueAt(i);
+            // A list still gliding finds its sticky cells by their ids.
+            if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
+            forget(views.keyAt(i));
         }
+        // The root is the next app's too, without what this one listened to.
+        views.put(1, root);
+        root.events = 0;
+        root.setClickable(false);
+        replaced.clear();
+        for (int i = 0; i < root.getChildCount(); i++) replaced.add(root.getChildAt(i));
+    }
+
+    /** The page of an app another one replaced, in the root until that one draws. */
+    private final java.util.ArrayList<View> replaced = new java.util.ArrayList<>();
+
+    /** As the new app shows a page or a dialog, the old one's page goes, in the same frame. */
+    private void dropReplaced() {
+        boolean shows = modals.size() > 0;
+        for (int i = 0; !shows && i < root.getChildCount(); i++) shows = !replaced.contains(root.getChildAt(i));
+        if (!shows) return;
+        for (View v : replaced) if (v.getParent() == root) root.removeView(v);
+        replaced.clear();
     }
 
     private void frame(int id, float x, float y, float w, float h) {
