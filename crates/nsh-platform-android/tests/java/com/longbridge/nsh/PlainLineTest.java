@@ -1,0 +1,248 @@
+package com.longbridge.nsh;
+
+import android.text.Layout;
+import android.text.StaticLayout;
+import java.util.Arrays;
+
+/**
+ * A text in one style that fits its box is a {@code PlainLine}, without spans or line breaking. It is the same text as
+ * the {@code StaticLayout} of its runs ({@code TextLayouts.prepareRuns}): its measured sizes, its line, carets, hits,
+ * ranges and ink, and its pixels. Where it does not fit, and for any other text, that layout is still made.
+ *
+ * <p>An instrumentation on a device or emulator, built and run as {@link SelectionGeometryTest} (package
+ * {@code com.longbridge.nsh.plainlinetest}). It prints {@code PASS} or {@code FAIL} per check and {@code ok} when all
+ * pass.
+ */
+public final class PlainLineTest extends android.app.Instrumentation {
+    private static final String[] PLAIN = {"+1,234.56", "A", "Two words", "AVATAR To. fi ffl", "腾讯控股 00700", "ＡＢＣ，１２３",
+            "naïve café", "e\u0301 a\u030a", "Привет, мир", "ไทย ภาษา", "नमस्ते", " led and trailed ", "   ", "a\u00a0b",
+            "so\u00adft", "3 < 4 && 5 > 2", "€ £ ¥ ₿ → ✓"};
+    private static final String[] RUNS = {"", "two\nlines", "a\tb", "مرحبا", "שלום 12", "OK 👍", "a\u200fb", "a\u2028b", "a\u200bb"};
+    private static final int[] ALIGNS = {TextLayouts.ALIGN_AUTO, TextLayouts.ALIGN_LEFT, TextLayouts.ALIGN_CENTER,
+            TextLayouts.ALIGN_RIGHT};
+
+    private final StringBuilder report = new StringBuilder();
+
+    @Override
+    public void onCreate(android.os.Bundle arguments) {
+        super.onCreate(arguments);
+        start();
+    }
+
+    @Override
+    public void onStart() {
+        super.onStart();
+        report.append("API ").append(android.os.Build.VERSION.SDK_INT).append('\n');
+        int failed = 0;
+        failed += run("a plain line is what its runs lay out to", PlainLineTest::sameAsRuns);
+        failed += run("its styles are its runs'", PlainLineTest::styles);
+        failed += run("a text that does not fit wraps and ellipsizes", PlainLineTest::doesNotFit);
+        failed += run("any other text is laid out from its runs", PlainLineTest::otherTexts);
+        report.append(failed == 0 ? "ok" : failed + " failed").append('\n');
+        android.os.Bundle result = new android.os.Bundle();
+        result.putString(android.app.Instrumentation.REPORT_KEY_STREAMRESULT, report.toString());
+        finish(failed == 0 ? android.app.Activity.RESULT_OK : android.app.Activity.RESULT_CANCELED, result);
+    }
+
+    private interface Check {
+        String run() throws Exception;
+    }
+
+    private int run(String what, Check check) {
+        String problem;
+        try {
+            problem = check.run();
+        } catch (Throwable t) {
+            problem = android.util.Log.getStackTraceString(t);
+        }
+        report.append(problem == null ? "PASS " : "FAIL ").append(what).append(problem == null ? "" : ": " + problem).append('\n');
+        return problem == null ? 0 : 1;
+    }
+
+    /** One text's arguments to {@code TextLayouts.prepare}. */
+    private static final class Text {
+        final String text;
+        float size = 15, lineHeight = 20, density = 2.625f, spacing, indent, shadow;
+        /** The paragraph's strut where it is not the run's own style. */
+        float strutSize;
+        int strutWeight = 400;
+        int weight = 400, flags, color = 0xff203040, align, maxLines, ellipsize;
+        String features, axes, family;
+
+        Text(String text) {
+            this.text = text;
+        }
+
+        Object prepare(boolean runs) {
+            java.util.ArrayList<String> strings = new java.util.ArrayList<>();
+            int[] ints = {0, text.length(), weight, flags, color, 0, index(strings, family), index(strings, features), 0, 0, 0,
+                    index(strings, axes)};
+            float[] floats = {size, lineHeight, spacing, 0, 0, 0, 0, 0, 0};
+            String[] names = strings.toArray(new String[0]);
+            int shade = shadow > 0 ? 0x80ff0000 : 0;
+            return runs
+                    ? TextLayouts.prepareRuns(text, ints, floats, names, align, maxLines, ellipsize, density, indent, shade,
+                            1, 2, shadow, new float[0], family,
+                            strutSize > 0 ? strutWeight : weight, (flags & 1) != 0, strutSize > 0 ? strutSize : size,
+                            lineHeight)
+                    : TextLayouts.prepare(text, ints, floats, names, align, maxLines, ellipsize, density, indent, shade,
+                            1, 2, shadow, new float[0], family,
+                            strutSize > 0 ? strutWeight : weight, (flags & 1) != 0, strutSize > 0 ? strutSize : size,
+                            lineHeight);
+        }
+
+        private static int index(java.util.List<String> strings, String s) {
+            if (s == null) return -1;
+            strings.add(s);
+            return strings.size() - 1;
+        }
+
+        @Override
+        public String toString() {
+            return "\"" + text + "\" " + size + "/" + lineHeight + " at " + density + ", weight " + weight + ", flags " + flags
+                    + ", align " + align + ", lines " + maxLines + ", ellipsis " + ellipsize;
+        }
+    }
+
+    private static float width(long size) {
+        return Float.intBitsToFloat((int) (size >>> 32));
+    }
+
+    /** What differs between {@code t} prepared plainly and from its runs, in a box {@code extra} dp wider than it. */
+    private static String compare(Text t, float extra, boolean pixels) {
+        Object plain = t.prepare(false), runs = t.prepare(true);
+        long size = TextLayouts.measure(plain, Float.NaN), expected = TextLayouts.measure(runs, Float.NaN);
+        if (size != expected) return t + ": measures " + size(size) + ", not " + size(expected);
+        float box = width(size) + extra;
+        size = TextLayouts.measure(plain, box);
+        expected = TextLayouts.measure(runs, box);
+        if (size != expected) return t + ": measures " + size(size) + " in " + box + ", not " + size(expected);
+        Layout a = (Layout) TextLayouts.layout(plain, box, 100), b = (Layout) TextLayouts.layout(runs, box, 100);
+        if (a instanceof StaticLayout) return t + ": is not a plain line";
+        float d = t.density;
+        float[] line = TextLayouts.lines(a, d), other = TextLayouts.lines(b, d);
+        if (!Arrays.equals(line, other)) return t + ": line " + Arrays.toString(line) + ", not " + Arrays.toString(other);
+        int length = t.text.length();
+        for (int i = 0; i <= length; i++) {
+            float[] x = TextLayouts.caretRect(a, i, false, d), y = TextLayouts.caretRect(b, i, false, d);
+            if (!near(x, y)) return t + ": caret " + i + " at " + Arrays.toString(x) + ", not " + Arrays.toString(y);
+        }
+        for (float x = -5; x < box + 5; x += 3.7f) {
+            long x1 = TextLayouts.hitTest(a, x, 8, d), x2 = TextLayouts.hitTest(b, x, 8, d);
+            if (x1 != x2) return t + ": " + x + " hits " + TextLayouts.hitOffset(x1) + ", not " + TextLayouts.hitOffset(x2);
+        }
+        float[] r1 = TextLayouts.rangeRects(a, 0, length, d), r2 = TextLayouts.rangeRects(b, 0, length, d);
+        if (!near(r1, r2)) return t + ": range " + Arrays.toString(r1) + ", not " + Arrays.toString(r2);
+        float[] k1 = TextBox.ink(a, TextLayouts.drawLayout(a), 1), k2 = TextBox.ink(b, TextLayouts.drawLayout(b), 1);
+        if (!Arrays.equals(k1, k2)) return t + ": ink " + Arrays.toString(k1) + ", not " + Arrays.toString(k2);
+        if (TextLayouts.shownLines(a) != TextLayouts.shownLines(b)) return t + ": shows " + TextLayouts.shownLines(a) + " lines";
+        if (!pixels) return null;
+        if (!draw(a, false).sameAs(draw(b, false))) return t + ": other pixels";
+        return draw(a, true).sameAs(draw(b, true)) ? null : t + ": covers other pixels";
+    }
+
+    private static boolean near(float[] a, float[] b) {
+        if (a.length != b.length) return false;
+        for (int i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 0.001f) return false;
+        return true;
+    }
+
+    private static String size(long size) {
+        return width(size) + "x" + Float.intBitsToFloat((int) size);
+    }
+
+    private static android.graphics.Bitmap draw(Layout l, boolean coverage) {
+        android.graphics.Bitmap b = android.graphics.Bitmap.createBitmap(700, 160, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas canvas = new android.graphics.Canvas(b);
+        canvas.translate(20, 30);
+        if (coverage) TextLayouts.drawCoverage(TextLayouts.drawLayout(l), canvas);
+        else TextLayouts.drawLayout(l).draw(canvas);
+        return b;
+    }
+
+    private static String sameAsRuns() {
+        for (String text : PLAIN) for (float density : new float[] {2, 2.625f, 2.75f, 3.5f}) {
+            for (float size : new float[] {9.5f, 12, 15, 17.3f, 28}) for (float height : new float[] {0, 0.8f, 1.2f, 1.47f}) {
+                for (int align : ALIGNS) {
+                    Text t = new Text(text);
+                    t.density = density;
+                    t.size = size;
+                    t.lineHeight = size * height;
+                    t.align = align;
+                    String problem = compare(t, 0, false);
+                    if (problem == null) problem = compare(t, 31.3f, density == 2.625f);
+                    if (problem != null) return problem;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String styles() {
+        for (String text : PLAIN) for (int weight : new int[] {100, 400, 500, 700, 900}) for (int italic = 0; italic < 2; italic++) {
+            for (int style = 0; style < 8; style++) {
+                Text t = new Text(text);
+                t.weight = weight;
+                t.flags = italic;
+                t.align = TextLayouts.ALIGN_RIGHT;
+                if (style == 1) t.shadow = 3;
+                if (style == 2) t.features = "'tnum' 1";
+                if (style == 3) t.family = "serif";
+                if (style == 4) t.color = 0x40ff0000;
+                if (style == 5) t.maxLines = 1;
+                if (style == 6) t.strutSize = 11.3f;
+                if (style == 7) {
+                    t.strutSize = 24;
+                    t.strutWeight = 700;
+                }
+                String problem = compare(t, 20, true);
+                if (problem != null) return "style " + style + ": " + problem;
+            }
+        }
+        return null;
+    }
+
+    private static String doesNotFit() {
+        for (String text : PLAIN) for (int maxLines = 0; maxLines < 3; maxLines++) for (int ellipsize = 0; ellipsize < 4; ellipsize++) {
+            for (int align : ALIGNS) for (float share : new float[] {0.98f, 0.7f, 0.4f, 0}) {
+                Text t = new Text(text);
+                t.maxLines = maxLines;
+                t.ellipsize = ellipsize;
+                t.align = align;
+                Object plain = t.prepare(false), runs = t.prepare(true);
+                float box = width(TextLayouts.measure(plain, Float.NaN)) * share;
+                TextLayouts.measure(runs, Float.NaN);
+                if (TextLayouts.measure(plain, box) != TextLayouts.measure(runs, box)) return t + ": measures otherwise in " + box;
+                Layout a = (Layout) TextLayouts.layout(plain, box, 100), b = (Layout) TextLayouts.layout(runs, box, 100);
+                // A box lands on whole pixels: one a hair narrower than the text holds it.
+                boolean holds = Math.ceil(box * t.density) >= width(TextLayouts.measure(plain, Float.NaN)) * t.density;
+                if (holds == a instanceof StaticLayout) return t + ": " + a.getClass() + " in " + box;
+                if (!holds && !Arrays.equals(TextLayouts.lines(a, t.density), TextLayouts.lines(b, t.density))) return t + ": other lines in " + box;
+                // And fits again.
+                if (TextLayouts.layout(plain, 300, 100) instanceof StaticLayout) return t + ": not a plain line again";
+            }
+        }
+        return null;
+    }
+
+    private static String otherTexts() {
+        for (String text : RUNS) if (!fromRuns(new Text(text))) return "\"" + text + "\" is a plain line";
+        for (int style = 0; style < 8; style++) {
+            Text t = new Text("Two words");
+            if (style == 0) t.spacing = 1;
+            if (style == 1) t.indent = 4;
+            if (style == 2) t.flags = 2;
+            if (style == 3) t.flags = 32;
+            if (style == 4) t.align = TextLayouts.ALIGN_JUSTIFY;
+            if (style == 5) t.align = 2 << 4;
+            if (style == 6) t.align = 0x100;
+            if (style == 7) t.axes = "'wdth' 80";
+            if (!fromRuns(t)) return "style " + style + " is a plain line";
+        }
+        return null;
+    }
+
+    private static boolean fromRuns(Text t) {
+        return t.prepare(false) instanceof TextLayouts.Prepared;
+    }
+}

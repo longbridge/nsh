@@ -675,6 +675,13 @@ Things that were found the hard way. Read the section of the area you change bef
   on, and a layout from such a builder breaks lines by the glyphs' ink, wider than the advances text is measured by
   ("Wor" / "k"): `TextLayouts` sets both to false on every builder (`examples/gallery/tests/text-bounds.test.tsx`, on a
   device with `--target android`).
+- **Android, plain lines**: a text in one style that fits its box on one line (most labels and numbers) is a
+  `TextLayouts.PlainLine`: a `Layout` over the `String` with the style in its paint, without spans, `PrecomputedText` or
+  line breaking. `TextLayouts.plain` says which texts can be one; `prepareRuns` lays out the others, and a plain text
+  once a box is narrower than it. What a layout's text says must therefore not depend on its spans being there: check
+  `instanceof Spanned`. A style that a run gets by a span needs its place in both; `PlainLineTest` compares the two.
+  Its paint has the size drawn, in whole pixels; `onTextLayout`'s cap and x heights are of the size asked for
+  (`fontSize`). Its glyph bounds (`TextBox.ink`) come with it from the engine's threads.
 - **Android, text hit testing**: `Layout.getOffsetForHorizontal` stops before the last cluster of a wrapped (non-last)
   line, so a hit past its end is snapped to the line's end (`TextLayouts.hitTest`, upstream); `getSelectionPath` adds
   margin rectangles when a range ends at a wrapped line's end, so range boxes come from the run's carets

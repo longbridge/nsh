@@ -787,13 +787,209 @@ final class TextLayouts {
                           float shadowDx, float shadowDy, float shadowRadius, float[] attachments,
                           String strutFamily, int strutWeight, boolean strutItalic, float strutSize,
                           float strutLineHeight) {
-        SpannableString s = new SpannableString(text);
+        java.util.function.Supplier<Prepared> runs = () -> prepareRuns(text, ints, floats, strings, align, maxLines,
+                ellipsize, density, indent, shadowColor, shadowDx, shadowDy, shadowRadius, attachments, strutFamily,
+                strutWeight, strutItalic, strutSize, strutLineHeight);
+        if (!plain(text, ints, floats, align, indent, attachments)) return runs.get();
+        TextPaint paint = paint(density, shadowColor, shadowDx, shadowDy, shadowRadius);
+        int sizePx = Math.round(floats[0] * density);
+        Typeface face = typeface(ints[6] >= 0 ? strings[ints[6]] : null, ints[2], (ints[3] & ITALIC) != 0);
+        paint.setTextSize(sizePx);
+        paint.setTypeface(face);
+        paint.setFontFeatureSettings(ints[7] >= 0 ? strings[ints[7]] : null);
+        paint.setColor(ints[4]);
+        // The line's height as `prepareRuns`' spans choose it, in their order.
+        Paint.FontMetricsInt line = paint.getFontMetricsInt();
+        int ascent = line.ascent, descent = line.descent;
+        if (floats[1] > 0) new ExactLineHeight(floats[1] * density).chooseHeight(text, 0, text.length(), 0, 0, line);
+        float strutHeight = strutLineHeight * density;
+        if (strutHeight > 0) {
+            int strutPx = Math.round(strutSize * density);
+            Typeface strutFace = typeface(strutFamily, strutWeight, strutItalic);
+            // The paragraph's own font, mostly.
+            if (strutFace != face || strutPx != sizePx) {
+                TextPaint measure = new TextPaint();
+                measure.setTypeface(strutFace);
+                measure.setTextSize(strutPx);
+                Paint.FontMetricsInt font = measure.getFontMetricsInt();
+                ascent = font.ascent;
+                descent = font.descent;
+            }
+            new Strut(ascent, descent, strutHeight, strutPx, 1, new int[] {0}, new int[] {text.length()},
+                    new int[] {sizePx}).chooseHeight(text, 0, text.length(), 0, 0, line);
+        }
+        int aligned = align & 15;
+        return new Plain(text, paint, floats[0] * density, aligned == ALIGN_CENTER ? Layout.Alignment.ALIGN_CENTER
+                : aligned == ALIGN_RIGHT ? Layout.Alignment.ALIGN_OPPOSITE : Layout.Alignment.ALIGN_NORMAL,
+                line.descent - line.ascent, line.descent, Math.max(0, strutHeight), density, runs);
+    }
+
+    /** Longer texts are paragraphs more often than lines: they are not measured as one first. */
+    private static final int PLAIN_CHARS = 64;
+
+    /**
+     * Whether a text can be a {@link PlainLine}: one run of a style a paint holds, left to right without looking
+     * (Android's own test, {@code TextUtils.couldAffectRtl}, which takes surrogates for right to left), and nothing
+     * that breaks or moves its line.
+     */
+    private static boolean plain(String text, int[] ints, float[] floats, int align, float indent,
+                                 float[] attachments) {
+        int length = text.length();
+        if (length == 0 || length > PLAIN_CHARS) return false;
+        if (ints.length != SPAN_INTS || ints[0] != 0 || ints[1] < length) return false;
+        // Italic is the typeface's. Variable font axes, letter spacing, a baseline shift.
+        if ((ints[3] & ~ITALIC) != 0 || ints[11] >= 0 || floats[2] != 0 || floats[8] != 0) return false;
+        // The writing direction, the layout's and `justify`.
+        if (indent > 0 || attachments.length > 0 || (align >> 4) > 1 || (align & 15) == ALIGN_JUSTIFY) return false;
+        for (int i = 0; i < length; i++) {
+            char c = text.charAt(i);
+            if (c < ' ' || c == 0x85 || (c >= 0x0590 && c <= 0x08ff) || (c >= 0x200b && c <= 0x200f)
+                    || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || (c >= 0xd800 && c <= 0xdfff)
+                    || (c >= 0xfb1d && c <= 0xfdff) || c >= 0xfe70) {
+                // Fullwidth forms are left to right.
+                if (c < 0xff00 || c > 0xffef) return false;
+            }
+        }
+        return true;
+    }
+
+    private static TextPaint paint(float density, int shadowColor, float shadowDx, float shadowDy,
+                                   float shadowRadius) {
         TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
         paint.density = density;
         if ((shadowColor >>> 24) != 0) {
             // A zero radius would remove the shadow layer.
             paint.setShadowLayer(Math.max(0.01f, shadowRadius * density), shadowDx * density, shadowDy * density, shadowColor);
         }
+        return paint;
+    }
+
+    /**
+     * A line of text in one style, which its paint holds: no spans, no {@code PrecomputedText} and no line breaking.
+     * {@code Layout} places the line by its width and draws it with one {@code Canvas.drawText}.
+     */
+    static final class PlainLine extends Layout {
+        /** The directions of a line all left to right, by which {@code Layout} draws it without looking for runs. */
+        private static final Directions LEFT_TO_RIGHT =
+                StaticLayout.Builder.obtain("a", 0, 1, new TextPaint(), 100).build().getLineDirections(0);
+
+        /** The font size asked for, in pixels: the paint's is whole, as {@code AbsoluteSizeSpan} draws ({@link #lines}). */
+        final float fontSize;
+        private final int height, descent;
+        /** Where its glyphs reach (left, top, right, bottom), in pixels ({@link TextBox#ink}). */
+        final float[] ink;
+        private PlainLine opaque;
+
+        PlainLine(CharSequence text, TextPaint paint, float fontSize, int width, Alignment alignment, int height,
+                  int descent, android.graphics.Rect bounds) {
+            super(text, paint, width, alignment, 1, 0);
+            this.fontSize = fontSize;
+            this.height = height;
+            this.descent = descent;
+            if (bounds.isEmpty()) {
+                ink = new float[4];
+            } else {
+                float x = alignment == Alignment.ALIGN_NORMAL ? 0 : getPrimaryHorizontal(0);
+                int y = height - descent;
+                ink = new float[] {x + bounds.left, y + bounds.top, x + bounds.right, y + bounds.bottom};
+            }
+        }
+
+        /** With {@link #drawCoverage}'s paint. */
+        PlainLine opaque() {
+            if (opaque == null) {
+                TextPaint paint = new TextPaint(getPaint());
+                paint.setColor(0xff000000);
+                paint.clearShadowLayer();
+                opaque = new PlainLine(getText(), paint, fontSize, getWidth(), getAlignment(), height, descent,
+                        new android.graphics.Rect());
+            }
+            return opaque;
+        }
+
+        @Override public int getLineCount() { return 1; }
+        @Override public int getLineTop(int line) { return line == 0 ? 0 : height; }
+        @Override public int getLineDescent(int line) { return descent; }
+        @Override public int getLineStart(int line) { return line == 0 ? 0 : getText().length(); }
+        @Override public int getParagraphDirection(int line) { return DIR_LEFT_TO_RIGHT; }
+        @Override public boolean getLineContainsTab(int line) { return false; }
+        @Override public Directions getLineDirections(int line) { return LEFT_TO_RIGHT; }
+        @Override public int getTopPadding() { return 0; }
+        @Override public int getBottomPadding() { return 0; }
+        @Override public int getEllipsisStart(int line) { return 0; }
+        @Override public int getEllipsisCount(int line) { return 0; }
+    }
+
+    /** A prepared text that is a {@link PlainLine} where it fits; its runs are prepared once it does not. */
+    private static final class Plain {
+        private final String text;
+        private final TextPaint paint;
+        private final float fontSize;
+        private final Layout.Alignment alignment;
+        private final int height, descent;
+        final float density;
+        /** The line's width in pixels, and its {@link #measure}. */
+        final int natural;
+        final long size;
+        private java.util.function.Supplier<Prepared> prepare;
+        private Prepared runs;
+        private PlainLine line;
+        /** The glyphs' reach from the start of the line on its baseline, once asked. */
+        private android.graphics.Rect bounds;
+
+        Plain(String text, TextPaint paint, float fontSize, Layout.Alignment alignment, int height, int descent,
+              float lineHeightPx, float density, java.util.function.Supplier<Prepared> prepare) {
+            this.text = text;
+            this.paint = paint;
+            this.fontSize = fontSize;
+            this.alignment = alignment;
+            this.height = height;
+            this.descent = descent;
+            this.density = density;
+            this.prepare = prepare;
+            natural = (int) Math.ceil(paint.measureText(text));
+            size = size(natural, height, 1, lineHeightPx, density);
+        }
+
+        /**
+         * Measures the glyphs' reach, which the view of the text needs, here rather than on the UI thread: a batch
+         * asks for it on the text workers.
+         */
+        android.graphics.Rect bounds() {
+            if (bounds == null) {
+                bounds = new android.graphics.Rect();
+                paint.getTextBounds(text, 0, text.length(), bounds);
+            }
+            return bounds;
+        }
+
+        /** Its line in a box at least {@link #natural} wide. */
+        PlainLine line(int widthPx) {
+            // At the left it draws the same in any.
+            int width = alignment == Layout.Alignment.ALIGN_NORMAL ? natural : widthPx;
+            if (line == null || line.getWidth() != width) {
+                line = new PlainLine(text, paint, fontSize, width, alignment, height, descent, bounds());
+            }
+            return line;
+        }
+
+        Prepared runs() {
+            if (runs == null) {
+                runs = prepare.get();
+                prepare = null;
+            }
+            return runs;
+        }
+    }
+
+    /** {@link #prepare} for any text: its runs as spans, measured for the line breaks of every width. */
+    static Prepared prepareRuns(String text, int[] ints, float[] floats, String[] strings, int align,
+                                int maxLines, int ellipsize, float density, float indent, int shadowColor,
+                                float shadowDx, float shadowDy, float shadowRadius, float[] attachments,
+                                String strutFamily, int strutWeight, boolean strutItalic, float strutSize,
+                                float strutLineHeight) {
+        SpannableString s = new SpannableString(text);
+        TextPaint paint = paint(density, shadowColor, shadowDx, shadowDy, shadowRadius);
         int spans = ints.length / SPAN_INTS;
         // The span background being extended over neighboring runs.
         Background background = null;
@@ -996,6 +1192,15 @@ final class TextLayouts {
 
     /** Size in dp, packed as two float bit patterns (width high). */
     static long measure(Object prepared, float maxWidthDp) {
+        if (prepared instanceof Plain) {
+            Plain plain = (Plain) prepared;
+            if (Float.isNaN(maxWidthDp)) {
+                plain.bounds();
+                return plain.size;
+            }
+            if (toPixels(maxWidthDp, plain.density, false) >= plain.natural) return plain.size;
+            prepared = plain.runs();
+        }
         Prepared p = (Prepared) prepared;
         int width = p.desired();
         if (!Float.isNaN(maxWidthDp)) {
@@ -1030,18 +1235,29 @@ final class TextLayouts {
         // The negative letter spacing `desired()` adds back is not in the
         // lines' widths: without it the box is too narrow for the line, and
         // the final layout breaks it.
-        float w = (float) Math.ceil(Math.min(max + p.negativeSpacing(), width)) / p.density;
-        int top = layout.getLineTop(lines);
+        int w = (int) Math.ceil(Math.min(max + p.negativeSpacing(), width));
+        return size(w, layout.getLineTop(lines), lines, p.lineHeightPx, p.density);
+    }
+
+    /** The size in dp of {@code lines} lines {@code widthPx} by {@code top} pixels, packed as {@link #measure}. */
+    private static long size(int widthPx, int top, int lines, float lineHeightPx, float density) {
+        float w = widthPx / density;
         // Lines all on the line height's grid (`linePixels`): the exact
         // height, as a view of `lines` times the line height, which the
         // layout lands on device pixels the same way.
-        float h = (p.lineHeightPx >= 1 && lines > 0 && top == Math.round(lines * p.lineHeightPx)
-                ? lines * p.lineHeightPx : top) / p.density;
+        float h = (lineHeightPx >= 1 && lines > 0 && top == Math.round(lines * lineHeightPx)
+                ? lines * lineHeightPx : top) / density;
         return ((long) Float.floatToRawIntBits(w) << 32) | (Float.floatToRawIntBits(h) & 0xffffffffL);
     }
 
     /** The final layout, in px, for a box of the given dp size. */
     static Object layout(Object prepared, float widthDp, float heightDp) {
+        if (prepared instanceof Plain) {
+            Plain plain = (Plain) prepared;
+            int width = toPixels(widthDp, plain.density, true);
+            if (width >= plain.natural) return plain.line(width);
+            prepared = plain.runs();
+        }
         Prepared p = (Prepared) prepared;
         int width = toPixels(widthDp, p.density, true);
         // Left-aligned LTR text that fits draws the same in a wider box: keep
@@ -1079,6 +1295,7 @@ final class TextLayouts {
         float[] out = new float[count * LINE_FLOATS];
         android.graphics.Rect bounds = new android.graphics.Rect();
         TextPaint paint = new TextPaint(l.getPaint());
+        if (l instanceof PlainLine) paint.setTextSize(((PlainLine) l).fontSize);
         paint.getTextBounds("H", 0, 1, bounds);
         float cap = bounds.height();
         paint.getTextBounds("x", 0, 1, bounds);
@@ -1412,6 +1629,7 @@ final class TextLayouts {
      * only the first text would get it.
      */
     static void drawCoverage(Layout layout, android.graphics.Canvas canvas) {
+        if (layout instanceof PlainLine) layout = ((PlainLine) layout).opaque();
         coverage = true;
         try {
             layout.draw(canvas);

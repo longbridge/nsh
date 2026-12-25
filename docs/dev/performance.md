@@ -2630,6 +2630,26 @@ cache. The native typesetting time saved is not measured here.
 cargo test -p nsh-core --release bench_ticking_labels -- --ignored --nocapture
 ```
 
+## Plain lines of text (Android)
+
+A text in one style that fits its box on one line is a `TextLayouts.PlainLine`: measured once and drawn with one
+`Canvas.drawText`, without spans, `PrecomputedText` or `StaticLayout`. Only Java changes: the ops and mount items of a
+commit are the same.
+
+Against `d5c9c3c45`, release runtime, an app that is not debuggable (a debuggable one takes about 1.9 times as long on
+the Redmi, in one run), the two builds in turn. Time from an update to Android's frame commit callback, after warming
+up, median of five runs:
+
+| | 16 rows (176 texts), before | after | 240 short texts, before | after |
+| --- | ---: | ---: | ---: | ---: |
+| Honor BKQ-AN00, Android 17 | 84 ms | 80 ms | 48 ms | 50 ms |
+| Redmi 26020RN1AC, Android 16 | 280 ms | 216 ms | 94 ms | 74 ms |
+| Huawei WLZ-AL10, Android 12 | 230 ms | 200 ms | 126 ms | 118 ms |
+
+CPU time (UI, engine, text and render threads) of an update that changes 200 numbers, ten updates a second, median of
+three runs: 51.5 → 40.0 ms on the Honor, 126.7 → 59.6 ms on the Redmi, 120.4 → 103.6 ms on the Huawei; of it on the UI
+thread 12.8 → 7.6, 44.0 → 10.6 and 30.4 → 25.5 ms.
+
 ## The engine's turn under a stream of messages
 
 The engine thread handles the message it woke for, then the messages already queued, then turns: timers, the commit,
