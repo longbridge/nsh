@@ -60,11 +60,31 @@ LOOP = """(id) => {
 class Site(http.server.SimpleHTTPRequestHandler):
     # What was asked for of the player, by a worker or a frame as well, and how long it takes to come.
     player, late = [], 0
+    # Pages that are not there.
+    missing = set()
+    # Pages come at once, as from `astro preview`; GitHub Pages leads to their address with a slash first.
+    direct = False
+
     def do_GET(self):
+        if Site.direct and not self.path.endswith("/") and pathlib.Path(self.translate_path(self.path)).is_dir():
+            self.path += "/"
+        if self.path.rstrip("/") in Site.missing:
+            return self.send_error(404)
         if ".wasm" in self.path:
             Site.player.append(self.path)
             time.sleep(Site.late)
         super().do_GET()
+
+    def send_error(self, code, *rest):
+        # As GitHub Pages does.
+        if code != 404:
+            return super().send_error(code, *rest)
+        page = (pathlib.Path(self.directory) / "404.html").read_bytes()
+        self.send_response(404)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
 
     def log_message(self, *_):
         pass
@@ -239,6 +259,35 @@ class Checks:
         self.say("  its bar is Chinese too", page.evaluate("document.documentElement.lang") != "zh-CN" and "it is not")
         self.close()
 
+        Site.direct = True
+        page = self.open("/zh-CN/effects")
+        page.evaluate("scrollTo(0, 1239)")
+        page.wait_for_timeout(200)
+        left = page.evaluate("scrollY")
+        self.press(".effect-tile")
+        page.wait_for_timeout(1200)
+        page.reload(wait_until="load")
+        page.evaluate("scrollTo(0, 150)")
+        page.wait_for_timeout(200)
+        self.travel(-1)
+        self.stands("the Chinese wall that was scrolled", "/zh-CN/effects")
+        at = page.evaluate("scrollY")
+        self.say("  at the place it was left", abs(at - left) > 1 and {"at": at, "left at": left})
+        Site.direct = False
+        self.close()
+
+    def missing(self):
+        """An effect's page that is not there: the site's own page says so, and Back leads to the wall."""
+        Site.missing.add(f"/effects/{self.ids[0]}")
+        page = self.open("/effects")
+        self.press(".effect-tile")
+        page.wait_for_timeout(1500)
+        self.say("an effect that is not there", page.locator(".effects, .effect").count() and "its page shows")
+        self.travel(-1)
+        self.stands("  Back to the wall", "/effects")
+        Site.missing.clear()
+        self.close()
+
     def bar(self):
         """What moves does not lie in the way of the bar, seen or not."""
         if len(self.ids) < 2:
@@ -396,6 +445,7 @@ def main():
             return print("The wall has no effects.")
         checks.on_its_way()
         checks.languages()
+        checks.missing()
         checks.bar()
         if options.browser != "firefox":
             checks.loads()
