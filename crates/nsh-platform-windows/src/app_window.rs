@@ -38,6 +38,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     rc::{Rc, Weak},
 };
 
@@ -45,7 +46,7 @@ use nsh_core::{
     Bounds, Color, EdgeInsets, EventKind, EventPayload, NodeId, Points, ROOT_ID, Size,
     desktop::{
         Backdrop, CloseReason, DesktopCommand, OpenWindow, WindowCloseCause, WindowEvent,
-        WindowKind, WindowPosition, WindowRequest, WindowState,
+        WindowKind, WindowMode, WindowPosition, WindowRequest, WindowState,
     },
     geometry::Edges,
 };
@@ -334,6 +335,12 @@ pub(crate) fn roots(surface: &Surface) -> Vec<NshView> {
         .collect()
 }
 
+/// Whether `view` is in `surface`'s root window (not a window of the
+/// app's own).
+pub(crate) fn is_root_window(surface: &Surface, view: &NshView) -> bool {
+    window_of(surface, view) == ROOT_ID
+}
+
 /// The window `view` shows in: the dialog root of the window of the app's
 /// own its tree is in, else `ROOT_ID` (the main window's tree, or none).
 pub(crate) fn window_of(surface: &Surface, view: &NshView) -> NodeId {
@@ -438,6 +445,12 @@ pub(crate) fn command(
         return log::debug!("window: no window for {id}");
     };
     let hwnd = window.hwnd;
+    if let DesktopCommand::Request(request) = command
+        && window.is_opened()
+        && deferred(surface, id, hwnd, request)
+    {
+        return;
+    }
     match command {
         DesktopCommand::SetAttributes(diff) => crate::shell::apply(surface, hwnd, diff),
         DesktopCommand::Request(request) => match request {
@@ -494,6 +507,68 @@ pub(crate) fn command(
         // The application menu, the tray and shortcuts are the host's.
         _ => {}
     }
+}
+
+/// Requests of windows that wait for the end of the drain that brought them.
+#[derive(Default)]
+pub(crate) struct Requests {
+    queue: RefCell<VecDeque<(NodeId, WindowRequest)>>,
+    running: Cell<bool>,
+}
+
+impl Requests {
+    pub(crate) fn any(&self) -> bool {
+        !self.queue.borrow().is_empty()
+    }
+
+    pub(crate) fn clear(&self) {
+        self.queue.borrow_mut().clear();
+    }
+}
+
+/// Whether `request` was put off until the drain is over ([`run_requests`]).
+/// Maximizing a window on screen waits for its layout at the new size
+/// ([`prepare_maximized`]), which nothing can do inside a drain
+/// ([`Surface::await_layout`]). What is asked of any window after that, or
+/// while it maximizes, is put off too: requests run in order (the last one
+/// focused has the focus), and none inside another.
+pub(crate) fn deferred(surface: &Surface, id: NodeId, hwnd: HWND, request: &WindowRequest) -> bool {
+    let requests = &surface.window_requests;
+    let maximizes = match request {
+        WindowRequest::SetMode(mode) => *mode == WindowMode::Maximized,
+        WindowRequest::SetPlacement(placement) => placement.mode == WindowMode::Maximized,
+        _ => false,
+    };
+    let defer = surface.is_draining()
+        && (requests.running.get()
+            || requests.any()
+            || (maximizes && id != ROOT_ID && crate::window::is_paintable(hwnd)));
+    if defer {
+        let entry = (id, request.clone());
+        requests.queue.borrow_mut().push_back(entry);
+    }
+    defer
+}
+
+/// Runs the requests put off during the drain, in order ([`deferred`]).
+pub(crate) fn run_requests(surface: &Rc<Surface>) {
+    let requests = &surface.window_requests;
+    if requests.running.replace(true) {
+        return;
+    }
+    loop {
+        let next = requests.queue.borrow_mut().pop_front();
+        let Some((id, request)) = next else {
+            break;
+        };
+        let request = DesktopCommand::Request(request);
+        if id == ROOT_ID {
+            crate::chrome::command(surface, &request);
+        } else {
+            command(surface, id, None, &request);
+        }
+    }
+    requests.running.set(false);
 }
 
 /// Shows dialog root `view` in a new window.
@@ -869,7 +944,8 @@ pub(crate) fn sync_visibility(surface: &Surface) {
         let may_have_swap = w.painting.get()
             || w.retry_armed.get()
             || w.swap.try_borrow().map_or(true, |s| s.is_some());
-        if !paintable && may_have_swap {
+        let has_composed = !w.closed.get() && w.composed.try_borrow().is_ok_and(|c| !c.is_empty());
+        if !paintable && (may_have_swap || has_composed) {
             to_release.push(w.clone());
         } else if paintable && !may_have_swap {
             to_invalidate.push(w.clone());
@@ -898,10 +974,11 @@ fn release_surface(window: &AppWindow) {
     };
     swap.take();
     drop(swap);
+    let web = window.web.borrow().upgrade();
     if let Some(c) = window.composition.as_ref() {
         c.release_surfaces();
     }
-    if let Some(web) = window.web.borrow().upgrade() {
+    if let Some(web) = web.as_ref() {
         web.release_surfaces();
     }
     crate::surface::cancel_retry(window.hwnd, &window.retry_count, &window.retry_armed);
@@ -909,6 +986,19 @@ fn release_surface(window: &AppWindow) {
     window.prepared_size.set(None);
     window.damage.whole();
     window.invalid.set(false);
+    // Notify composed items (native components, web views) last, after the
+    // window's own surfaces and flags are torn down, so a re-entrant show
+    // from `placed(None)` cannot have its new surfaces detached behind it.
+    // Closing a window does not call `placed(None)` (`NativeComponent::placed`).
+    if !window.closed.get() {
+        crate::surface::composed_placed(
+            window.hwnd,
+            &window.composed,
+            web.as_deref(),
+            Vec::new(),
+            &[],
+        );
+    }
 }
 
 /// Drops swap chains and compositions for secondary app windows after a device
@@ -1085,14 +1175,73 @@ pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, mut rect: RECT, 
         rect.right -= right;
         rect.bottom -= bottom;
     }
-    let pixels = rect_pixels(rect);
+    prepare(surface, &window, rect_pixels(rect));
+}
+
+/// Presents a frame of a window that is about to maximize, before it grows:
+/// `pos` is the frame it is given (`WM_WINDOWPOSCHANGING`, which every way to
+/// maximize sends). Its style says maximized by then.
+pub(crate) fn prepare_maximized(surface: &Rc<Surface>, id: NodeId, pos: &WINDOWPOS) {
+    if pos.flags.contains(SWP_NOSIZE) {
+        return;
+    }
+    let Some(window) = get(surface, id) else {
+        return;
+    };
+    let hwnd = window.hwnd;
+    // SAFETY: querying the mode of a live window.
+    if !unsafe { IsZoomed(hwnd) }.as_bool()
+        || !window.is_opened()
+        || !crate::window::is_paintable(hwnd)
+        || crate::window::is_full_screen(hwnd)
+        // Composed (web view) windows place their own content.
+        || window.web.borrow().upgrade().is_some()
+    {
+        return;
+    }
+    // The client area the window itself will answer for that frame.
+    let mut params = NCCALCSIZE_PARAMS::default();
+    params.rgrc[0] = RECT {
+        left: pos.x,
+        top: pos.y,
+        right: pos.x + pos.cx,
+        bottom: pos.y + pos.cy,
+    };
+    // SAFETY: a synchronous message to this thread's window, whose parameters
+    // outlive it.
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_NCCALCSIZE,
+            Some(WPARAM(1)),
+            Some(LPARAM(&raw mut params as isize)),
+        );
+    }
+    let pixels = rect_pixels(params.rgrc[0]);
+    if !grows(&window, pixels) {
+        return;
+    }
+    // Before its size, so that the frame shows what the app draws in this
+    // mode. The window's new place follows with its `WM_SIZE`.
+    report_now(surface, &window);
+    prepare(surface, &window, pixels);
+}
+
+/// Whether the client size `pixels` leaves no part of `window` smaller.
+fn grows(window: &AppWindow, pixels: (u32, u32)) -> bool {
     let current = window.pixels.get();
-    if pixels == current || pixels.0 < current.0 || pixels.1 < current.1 {
+    pixels != current && pixels.0 >= current.0 && pixels.1 >= current.1
+}
+
+/// Draws and presents `window` at the client size `pixels`, if that is a
+/// growth, which its next `WM_SIZE` then does not draw again.
+fn prepare(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
+    if !grows(window, pixels) {
         return;
     }
     window.prepared_size.set(None);
-    resize_to(surface, &window, pixels);
-    paint(surface, &window);
+    resize_to(surface, window, pixels);
+    paint(surface, window);
     let swap = window.swap.borrow();
     if swap
         .as_ref()
@@ -1137,21 +1286,7 @@ fn prepare_growth(
         rect.right -= right;
         rect.bottom -= bottom;
     }
-    let pixels = rect_pixels(rect);
-    let current = window.pixels.get();
-    if pixels == current || pixels.0 < current.0 || pixels.1 < current.1 {
-        return;
-    }
-    window.prepared_size.set(None);
-    resize_to(surface, window, pixels);
-    paint(surface, window);
-    let swap = window.swap.borrow();
-    if swap
-        .as_ref()
-        .is_some_and(|chain| chain.size == pixels && chain.shows_a_frame())
-    {
-        window.prepared_size.set(Some(pixels));
-    }
+    prepare(surface, window, rect_pixels(rect));
 }
 
 struct PaintingGuard<'a>(&'a Cell<bool>);
@@ -1534,6 +1669,9 @@ pub(crate) fn handle(
                     && window.scale.get() == crate::window::dpi(hwnd) as f32 / 96.0
                 {
                     surface.visibility_changed();
+                    if wparam.0 == SIZE_MAXIMIZED as usize {
+                        report_now(surface, window);
+                    }
                     return Some(Some(LRESULT(0)));
                 }
                 // What DWM shows past the last frame meanwhile, as the main
@@ -2770,6 +2908,55 @@ pub(crate) mod tests {
         // SAFETY: test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
         assert!(!visible, "Hide processed during drain must not show window");
+    }
+
+    /// Maximizing waits for the layout, so it runs once the drain is over,
+    /// and what is asked of a window after it runs after it.
+    #[test]
+    fn maximizing_waits_for_the_drain_and_keeps_the_order() {
+        use nsh_engine::MountSink as _;
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd = open_test_window(surface, 7, None);
+        first_show(surface, &get(surface, 7).unwrap());
+        let raw = hwnd.0 as usize;
+        let during = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let seen = during.clone();
+        surface.set_error_handler(Box::new(move |_| {
+            // SAFETY: a plain query on the live test window.
+            let zoomed = unsafe { IsZoomed(HWND(raw as *mut _)) }.as_bool();
+            seen.store(zoomed, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let sink = surface.queue_for_test();
+        let submit = |requests: Vec<WindowRequest>| {
+            let command = |request| nsh_core::MountItem::Command {
+                id: 7,
+                command: nsh_core::Command::Desktop(Box::new(DesktopCommand::Request(request))),
+            };
+            sink.submit(nsh_core::MountBatch {
+                items: requests.into_iter().map(command).collect(),
+            });
+            sink.report_error("probe");
+            surface.drain();
+        };
+        submit(vec![WindowRequest::SetMode(WindowMode::Maximized)]);
+        let during = during.load(std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: plain queries on the live test window, here and below.
+        let after = unsafe { IsZoomed(hwnd) }.as_bool();
+        submit(vec![WindowRequest::SetMode(WindowMode::Normal)]);
+        submit(vec![
+            WindowRequest::SetMode(WindowMode::Maximized),
+            WindowRequest::SetMode(WindowMode::Normal),
+        ]);
+        let last = unsafe { IsZoomed(hwnd) }.as_bool();
+        surface.set_error_handler(Box::new(|_| {}));
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert!(!during, "not inside the drain");
+        assert!(after, "it runs once the drain is over");
+        assert!(!last, "the last mode asked for stays");
     }
 
     /// A settings change reads the system again: `pixelRatio()` stays the
@@ -4652,5 +4839,106 @@ pub(crate) mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn release_surface_unplaces_composed_items_on_app_window() {
+        struct ComposedProbe {
+            calls: Rc<RefCell<Vec<(HWND, bool)>>>,
+        }
+        impl crate::view::Hosted for ComposedProbe {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn compose_at_in(
+                &self,
+                owner: HWND,
+                at: Option<&crate::compose::Placement>,
+                _clips: &[crate::compose::RoundedClip],
+            ) -> bool {
+                self.calls.borrow_mut().push((owner, at.is_some()));
+                false
+            }
+        }
+        struct Cleanup<'a>(&'a Surface, HWND);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                close_all(self.0);
+                // SAFETY: destroying the test app host window.
+                let _ = unsafe { DestroyWindow(self.1) };
+            }
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _cleanup = Cleanup(surface, app.hwnd());
+        let sec_hwnd = open_test_window(surface, 98, None);
+        let sec = get(surface, 98).expect("test app window");
+        sec.show_state.set(ShowState::Opened);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        sec.composed.borrow_mut().push(Rc::new(ComposedProbe {
+            calls: calls.clone(),
+        }));
+
+        // Even without a resident swap chain, hiding an opened app window
+        // unplaces its composed items once.
+        sync_visibility(surface);
+        assert_eq!(&*calls.borrow(), &[(sec_hwnd, false)]);
+        assert!(sec.composed.borrow().is_empty());
+
+        // Releasing again while hidden does not replay `placed(None)`.
+        release_surface(&sec);
+        assert_eq!(calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn closing_app_window_does_not_unplace_composed_items() {
+        struct ComposedProbe {
+            calls: Rc<RefCell<Vec<(HWND, bool)>>>,
+        }
+        impl crate::view::Hosted for ComposedProbe {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn compose_at_in(
+                &self,
+                owner: HWND,
+                at: Option<&crate::compose::Placement>,
+                _clips: &[crate::compose::RoundedClip],
+            ) -> bool {
+                self.calls.borrow_mut().push((owner, at.is_some()));
+                false
+            }
+        }
+        struct Cleanup<'a>(&'a Surface, HWND);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                close_all(self.0);
+                // SAFETY: destroying the test app host window.
+                let _ = unsafe { DestroyWindow(self.1) };
+            }
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _cleanup = Cleanup(surface, app.hwnd());
+        let _sec_hwnd = open_test_window(surface, 99, None);
+        let sec = get(surface, 99).expect("test app window");
+        sec.show_state.set(ShowState::Opened);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        sec.composed.borrow_mut().push(Rc::new(ComposedProbe {
+            calls: calls.clone(),
+        }));
+
+        // `closed` hides the window before the app removes its root; neither
+        // the synchronous hide nor subsequent surface release or destruction
+        // may call `placed(None)`.
+        closed(surface, 99, WindowCloseCause::ClosePress);
+        sync_visibility(surface);
+        release_surface(&sec);
+        close_all(surface);
+        assert!(calls.borrow().is_empty());
     }
 }

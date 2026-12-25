@@ -173,7 +173,7 @@ animation, press events and editor input. Its report does not claim exhaustive A
 `nsh-playground.wasm` (feature `compiler`, built in `target/web-playground` so the two builds keep their caches;
 huacnlee/cargo ignores the directory, keeps both builds apart itself and writes the file to `target/`),
 compiles each demo with `nsh build --release` into the ES module `website/public/play/demos/<name>.js` (generated,
-ignored by git), and publishes `examples/gallery` with `nsh package --target web` into `play/gallery/` (the website's
+ignored by git), the Effects pages' effects among them (`fx-<id>.js`, `website/README.md` "Effects"), and publishes `examples/gallery` with `nsh package --target web` into `play/gallery/` (the website's
 Gallery page frames it; packaging builds `nsh-browser.wasm`: `--target wasm32-unknown-unknown --profile web`, the release
 profile optimized for size). Check the crate with `cargo clippy -p nsh-platform-web --target wasm32-unknown-unknown`: off
 WebAssembly it is empty. `.cargo/config.toml` gives wasm32 an 8 MiB stack (deep component trees) and selects getrandom's custom entropy backend. The CLI passes that backend flag to generated Rust-app builds as well, retaining existing compiler flags.
@@ -719,6 +719,9 @@ measured against it frame by frame (`requestAnimationFrame` samplers of computed
   After a batch every bound value goes out, so what it inserted (again) gets its values; on a frame, a gesture or a
   scroll only the values that changed since they last went (`UiAnimation::outputs`), so values that hold still cost a
   frame nothing however many views hold them.
+  A motion binds both depth rotations even when it only slides. The inline value skips zero turns around X
+  and Y so a flat view can give up its compositor layer at rest. The compositor's keyframes keep the full
+  transform list so a rotation through zero has matching steps on both sides.
   A motion handed to the compositor covers the inline values, so whatever changes what it shows (an animation
   replacing it on the same value, a value or an offset set) has to take it back in the same batch.
 - **Without frames** (a hidden tab, and often an iframe out of view: browsers run no `requestAnimationFrame` there),
@@ -1195,7 +1198,9 @@ browsers' touches into what phones report:
   the app's first, in a new session, so this load's later entries count as earlier ones), come as `open` with the
   entry's address; an app that shows nothing for a forward goes back where it
   was (`syncHistory`). A back the app refused (`popOnBack={false}`, `onBackPress`) sends nothing: the entries come
-  again, and when no page went the top one gets the address it showed (`shownUrl`). `page` events are checked as
+  again, and when no page went the top one gets the address it showed (`shownUrl`). A page or dialog that is only asked
+  (`backRefused`) and is still there after its answer gets them in the `popstate` itself, so a pop the app makes a task
+  later goes back over them. `page` events are checked as
   `http(s)` URLs (`check_page_url`) instead of against the app's schemes, and every address the app sets by
   `check_address` (length, no whitespace), where it calls.
 - **Address moves the app did not make** (`UrlScheme.on("change")`): each entry's state also has its place among this

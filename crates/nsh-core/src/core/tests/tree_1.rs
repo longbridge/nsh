@@ -2112,15 +2112,18 @@ fn disabled_views_are_disabled_for_screen_readers() {
     };
     let state_of = |batch: &MountBatch| {
         batch.items.iter().rev().find_map(|i| match i {
-            MountItem::ViewProps { id: 2, props } => Some(props.accessibility.state.disabled),
+            MountItem::ViewProps { id: 2, props } => {
+                Some((props.disabled, props.accessibility.state.disabled))
+            }
             _ => None,
         })
     };
     apply(&mut c, vec![disabled(true)]);
-    assert_eq!(state_of(&c.commit().unwrap()), Some(true));
+    assert_eq!(state_of(&c.commit().unwrap()), Some((true, true)));
     apply(&mut c, vec![disabled(false)]);
-    assert_eq!(state_of(&c.commit().unwrap()), Some(false));
-    // The app's own state stays when `disabled` is off.
+    assert_eq!(state_of(&c.commit().unwrap()), Some((false, false)));
+    // The app's own state stays when `disabled` is off, and disables
+    // nothing itself.
     apply(
         &mut c,
         vec![Op::SetProp {
@@ -2131,7 +2134,7 @@ fn disabled_views_are_disabled_for_screen_readers() {
             })),
         }],
     );
-    assert_eq!(state_of(&c.commit().unwrap()), Some(true));
+    assert_eq!(state_of(&c.commit().unwrap()), Some((false, true)));
 }
 
 /// The new accessibility props go with the view's props, and nothing is

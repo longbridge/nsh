@@ -300,6 +300,9 @@ ignores `screenOrientation` and lets the app fill the window in any orientation 
 The back gesture and key already reach the app as Android 13's back callbacks, and the app already draws edge to edge,
 as API 35 asked.
 
+An app that targets less than API 33 gets the back gesture as a press of the back key, without the predictive back
+animation.
+
 ### Minimum API level
 
 Android packages run on API 26 (Android 8) or later, the level NSH's runtime runs on. An app whose
@@ -434,6 +437,32 @@ SDK when building). An entry in `nsh.json` takes precedence over crates and AAR 
 A normal permission such as `ACCESS_WIFI_STATE` is granted when the app is installed. A runtime permission
 (`ACCESS_FINE_LOCATION`, say) is only declared: the app's own code still asks the user for it. `nsh run --target android`
 declares the same extra permissions as the packaged app.
+
+### Hardware features
+
+Google Play takes some permissions for a need of the hardware behind them: an app that declares `CAMERA` is offered only
+to devices with a camera that focuses by itself, unless its manifest says both are optional. `android.features` declares what the app
+uses (`<uses-feature>`), by its full name:
+
+```json
+{
+  "android": {
+    "permissions": ["CAMERA"],
+    "features": [
+      { "name": "android.hardware.camera", "required": false },
+      { "name": "android.hardware.camera.autofocus", "required": false },
+      "android.hardware.nfc"
+    ]
+  }
+}
+```
+
+A string, or an object without `required`, is a feature the app requires: Google Play offers the app only to devices
+that have it. With `"required": false` the app is offered to devices without it as well, and its code asks whether
+the feature is there. Android's documentation lists the
+[features each permission stands for](https://developer.android.com/guide/topics/manifest/uses-feature-element#permissions).
+The app's crates and Java libraries declare theirs too: a feature is required when one of them requires it, and the
+app's own entry in `nsh.json` settles it either way.
 
 ### Java code
 

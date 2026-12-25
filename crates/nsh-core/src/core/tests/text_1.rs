@@ -1331,7 +1331,7 @@ fn wrapped_text_scroll_width() {
     }
 }
 
-/// `smoothWheel` and `wheelLineHeight` reach the scroll view's mounted
+/// `smoothWheel`, `wheelMomentum` and `wheelLineHeight` reach the scroll view's mounted
 /// behavior (the desktops scroll mouse wheels from it): off and the
 /// platform's line by default, set when the app says so (a negative height
 /// as none), and back to the defaults once the app drops them (the reset
@@ -1346,7 +1346,7 @@ fn smooth_wheel_and_wheel_line_height_reach_the_scroll_behavior() {
         })
     }
     let b = ScrollBehavior::default();
-    assert!(!b.smooth_wheel);
+    assert!(!b.smooth_wheel && !b.wheel_momentum);
     assert_eq!(b.wheel_line_height, Points::ZERO);
     // Props of every platform: their own names decode.
     let mut cx = HostCx::for_element(Tag::Scroll);
@@ -1354,6 +1354,11 @@ fn smooth_wheel_and_wheel_line_height_reach_the_scroll_behavior() {
         .expect("a scroll prop")
         .expect("a value");
     assert_eq!(smooth, Prop::Scroll(ScrollProp::SmoothWheel(true)));
+    let momentum =
+        <Prop as HostProps>::decode("wheelMomentum", &HostTestValue::Bool(true), &mut cx)
+            .expect("a scroll prop")
+            .expect("a value");
+    assert_eq!(momentum, Prop::Scroll(ScrollProp::WheelMomentum(true)));
     let line =
         <Prop as HostProps>::decode("wheelLineHeight", &HostTestValue::Number(40.0), &mut cx)
             .expect("a scroll prop")
@@ -1376,6 +1381,10 @@ fn smooth_wheel_and_wheel_line_height_reach_the_scroll_behavior() {
             },
             Op::SetProp {
                 id: 2,
+                prop: momentum.clone(),
+            },
+            Op::SetProp {
+                id: 2,
                 prop: line.clone(),
             },
             Op::Insert {
@@ -1386,7 +1395,7 @@ fn smooth_wheel_and_wheel_line_height_reach_the_scroll_behavior() {
         ],
     );
     let b = behavior(&c.commit().unwrap()).unwrap();
-    assert!(b.smooth_wheel);
+    assert!(b.smooth_wheel && b.wheel_momentum);
     assert_eq!(b.wheel_line_height, Points(40.0));
     apply(
         &mut c,
@@ -1410,12 +1419,16 @@ fn smooth_wheel_and_wheel_line_height_reach_the_scroll_behavior() {
             },
             Op::SetProp {
                 id: 2,
+                prop: <Prop as HostProps>::reset(&momentum).unwrap(),
+            },
+            Op::SetProp {
+                id: 2,
                 prop: <Prop as HostProps>::reset(&line).unwrap(),
             },
         ],
     );
     let b = behavior(&c.commit().unwrap()).unwrap();
-    assert!(!b.smooth_wheel);
+    assert!(!b.smooth_wheel && !b.wheel_momentum);
     assert_eq!(b.wheel_line_height, Points::ZERO);
 }
 
@@ -4186,6 +4199,86 @@ fn padded_text_as_wide_as_its_content_keeps_its_line_at_fractional_ratios() {
                 content.size.width.0 >= 24.0 - 1.0e-3,
                 "at {ratio}, left {left}: {content:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn bordered_view_sized_by_its_label_keeps_one_line_at_fractional_ratios() {
+    // A label whose glyphs measure an exact number of device pixels and points
+    // (such as four 16 pt CJK characters: 64 pt = 112 px at 1.75) inside a
+    // self-sized bordered and padded View: Taffy adds the snapped fractional
+    // border and padding (`64.0 + 32.0 + 2.0 / 1.75`) and subtracts them back
+    // (`63.999996`), leaving the content box a few ULPs narrower than 64.0.
+    for ratio in [1.1, 1.25, 1.5, 1.75, 2.25, 2.625] {
+        for direction in ["column", "row"] {
+            for padding in [4.0, 8.0, 12.0, 16.0, 20.0] {
+                for width in [24.0, 32.0, 48.0, 64.0, 96.0, 128.0] {
+                    let mut c = Core::new(BorderlineEngine(width), size_pt(320.0, 480.0));
+                    at_ratio(&mut c, ratio);
+                    apply(
+                        &mut c,
+                        vec![
+                            Op::Create {
+                                id: 2,
+                                tag: Tag::View,
+                            },
+                            Op::Create {
+                                id: 3,
+                                tag: Tag::Text,
+                            },
+                            Op::CreateText {
+                                id: 4,
+                                text: "简体中文".into(),
+                            },
+                            Op::Insert {
+                                parent: 3,
+                                child: 4,
+                                before: None,
+                            },
+                            Op::Insert {
+                                parent: 2,
+                                child: 3,
+                                before: None,
+                            },
+                            style_op(
+                                2,
+                                &[
+                                    ("alignSelf", StyleValue::Str("flex-start")),
+                                    ("flexDirection", StyleValue::Str(direction)),
+                                    ("borderWidth", StyleValue::Number(1.0)),
+                                    ("paddingHorizontal", StyleValue::Number(padding)),
+                                ],
+                            ),
+                            Op::Insert {
+                                parent: ROOT_ID,
+                                child: 2,
+                                before: None,
+                            },
+                        ],
+                    );
+                    let batch = c.commit().unwrap();
+                    let text_frame = frame_of(&batch, 3).expect("text frame");
+                    assert_eq!(
+                        text_frame.size.height.0,
+                        round(16.0, ratio),
+                        "wrapped at ratio {ratio}, {direction}, pad {padding}, width {width}: {text_frame:?}"
+                    );
+                    let layout = batch
+                        .items
+                        .iter()
+                        .find_map(|i| match i {
+                            MountItem::Text { id: 3, layout, .. } => Some(layout),
+                            _ => None,
+                        })
+                        .expect("text layout");
+                    let typeset = *layout.downcast::<f32>().expect("typeset width");
+                    assert!(
+                        typeset >= width,
+                        "typeset narrower than measured at ratio {ratio}, {direction}, pad {padding}, width {width}: {typeset}"
+                    );
+                }
+            }
         }
     }
 }
