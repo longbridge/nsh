@@ -5,19 +5,17 @@
 //! `nsh-js` hands a `blob:` URL over as a [`Prop::Source`] with its bytes,
 //! the URI being the URL followed by [`TYPE`] and the blob's media type.
 
-use std::{rc::Rc, sync::Arc};
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
 use super::{
     Core, Key, dirty,
-    temp_media::{self, Session, TempFile},
+    temp_media::{Bytes, TempFile, Written, is_data_uri},
 };
 use crate::{
     Command, EventKind, EventPayload, NativeProp, NativeProps, NodeId, PayloadValue, Prop,
-    WebSource,
-    element::task::{self, Action},
-    image::ImageData,
+    WebSource, element::task::Action,
 };
 
 /// Ends the URL in the URI of a blob's source.
@@ -25,7 +23,6 @@ const TYPE: &str = "#nsh-type=";
 
 #[derive(Default)]
 pub(super) struct Videos {
-    session: Option<Arc<Session>>,
     /// The last file asked for: a `NodeId` may be another node's by the
     /// time its file is written.
     serial: u64,
@@ -49,46 +46,11 @@ enum State {
     Failed,
 }
 
-/// The bytes a file is written from.
-enum Bytes {
-    Blob { data: ImageData, mime: String },
-    Data(Arc<str>),
-}
-
-/// Why a file was not written: the `onError`'s `message` and `code`.
-type Failure = (String, Option<&'static str>);
-
 /// A file written off the engine thread, or why not.
 pub(crate) struct VideoWritten {
     id: NodeId,
     serial: u64,
-    result: Result<TempFile, Failure>,
-}
-
-fn is_data_uri(uri: &str) -> bool {
-    uri.get(..5)
-        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
-}
-
-fn write(session: &Arc<Session>, bytes: Bytes) -> Result<TempFile, Failure> {
-    let decoded;
-    let (mime, data): (&str, &[u8]) = match &bytes {
-        Bytes::Blob { data, mime } => (mime, data.bytes()),
-        Bytes::Data(uri) => {
-            let (mime, data) = crate::image::decode_data(&uri[5..])
-                .map_err(|e| (format!("the video's source does not decode: {e}"), None))?;
-            decoded = data;
-            (mime, &decoded)
-        }
-    };
-    session
-        .write(temp_media::extension(mime, data), data)
-        .map_err(|e| {
-            (
-                format!("cannot write the video to a temporary file: {e}"),
-                crate::element::io_code(&e),
-            )
-        })
+    result: Written,
 }
 
 impl<M: crate::TextEngine> Core<M> {
@@ -141,44 +103,9 @@ impl<M: crate::TextEngine> Core<M> {
         let serial = self.videos.serial;
         let state = State::Writing { serial, seek: None };
         self.videos.nodes.insert(id, Video { origin, state });
-        let session = self
-            .videos
-            .session
-            .get_or_insert_with(|| Session::new(temp_media::root()))
-            .clone();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let job = move || {
-            let result = write(&session, bytes);
-            // Before the send: the core's drop then removes the session at once.
-            drop(session);
-            // A result nothing receives is dropped, and its file with it.
-            drop(sender.send(result));
-        };
-        match self.components.executor.runtime() {
-            Some(runtime) => drop(runtime.spawn_blocking(job)),
-            // A core driven without a runtime (tests).
-            None => {
-                if let Err(err) = std::thread::Builder::new()
-                    .name("nsh-media".into())
-                    .spawn(job)
-                {
-                    log::warn!("media: cannot start a thread: {err}");
-                }
-            }
-        }
-        let executor = Rc::downgrade(&self.components.executor);
-        task::spawn_raw(
-            &self.components.executor,
-            crate::ROOT_ID,
-            Box::pin(async move {
-                let result = receiver
-                    .await
-                    .unwrap_or_else(|_| Err(("the video was not written".into(), None)));
-                if let Some(executor) = executor.upgrade() {
-                    executor.act(Action::VideoWritten(VideoWritten { id, serial, result }));
-                }
-            }),
-        );
+        self.write_temp(bytes, move |result| {
+            Action::VideoWritten(VideoWritten { id, serial, result })
+        });
     }
 
     fn set_video_path(&mut self, key: Key, path: Option<Arc<str>>) {
@@ -210,11 +137,7 @@ impl<M: crate::TextEngine> Core<M> {
             return;
         }
         let seek = seek.take();
-        let result = result.and_then(|file| match file.path().to_str() {
-            Some(path) => Ok((Arc::<str>::from(path), file)),
-            None => Err(("the temporary file's path is not UTF-8".into(), None)),
-        });
-        match result {
+        match result.map_err(|e| (e.message("video"), e.code())) {
             Ok((path, file)) => {
                 video.state = State::Ready { _file: file };
                 self.set_video_path(key, Some(path));

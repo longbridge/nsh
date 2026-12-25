@@ -6500,6 +6500,7 @@ impl Mounter {
                 // over the selection's handles); it stays able to become
                 // the first responder and take typed text.
                 if let Native::Input(input) = &s.native {
+                    input.set_accessibility_help(&props.accessibility);
                     input.set_accessibility_value(mtm, props.accessibility.value.as_ref());
                 }
                 if matches!(s.native, Native::Input(_)) {
@@ -7481,6 +7482,7 @@ impl Mounter {
             zoom.as_deref(),
             s.decor.container(view),
             &pinned,
+            self.mtm,
         );
     }
 
@@ -7616,7 +7618,8 @@ impl Mounter {
     /// vertical bar) on the side the picture is nearest. A transform going
     /// back to the identity starts no layout pass, so the bar would stay
     /// there, and the stack's safe area with what it was measured through
-    /// the transform, until something else lays it out.
+    /// the transform, until something else lays it out. The scroll
+    /// indicators of its pages are left behind too ([`replace_indicators`]).
     fn lay_out_untransformed(&mut self) {
         if self.untransformed.is_empty() {
             return;
@@ -7629,17 +7632,30 @@ impl Mounter {
             nav.viewIfLoaded()
                 .is_some_and(|v| views.iter().any(|t| v.isDescendantOfView(t)))
         };
+        let mut stacks = Vec::new();
         for (_, slot) in self.views.iter() {
             if let Native::Stack(stack) = &slot.native
                 && inside(&stack.nav)
             {
                 crate::navigation::lay_out_in_place(&stack.nav);
+                stacks.extend(stack.nav.viewIfLoaded());
             }
         }
         // A collapsed split's pages are in its compact stack.
         for split in self.splits.values() {
             if inside(&split.compact.nav) {
                 crate::navigation::lay_out_in_place(&split.compact.nav);
+                stacks.extend(split.compact.nav.viewIfLoaded());
+            }
+        }
+        if stacks.is_empty() {
+            return;
+        }
+        for (_, slot) in self.views.iter() {
+            if let Native::Scroll(scroll) = &slot.native
+                && stacks.iter().any(|stack| scroll.isDescendantOfView(stack))
+            {
+                replace_indicators(scroll);
             }
         }
     }
@@ -7788,6 +7804,31 @@ pub(crate) fn first_scroll_view(view: &UIView) -> Option<Retained<UIScrollView>>
         queue = next;
     }
     None
+}
+
+/// Has UIKit work out again how far the indicators of `scroll` keep from its
+/// edges.
+///
+/// For a scroll view that fills a stack's page, UIKit takes that distance
+/// from where the transforms around the stack show it, and keeps it: while a
+/// push drawer has the stack aside, the part past the window's edge counts
+/// as covered, by as much as the stack was moved (`safeAreaInsets` stays as
+/// it was). The next change of traits, such as those for the app switcher's
+/// pictures, puts the indicators there. The transform going back does not
+/// take it away, nor does a layout pass or scrolling: a change of the
+/// indicators' own insets does.
+fn replace_indicators(scroll: &UIScrollView) {
+    let nudged = |mut insets: objc2_ui_kit::UIEdgeInsets| {
+        insets.right += 1.0;
+        insets.bottom += 1.0;
+        insets
+    };
+    let vertical = scroll.verticalScrollIndicatorInsets();
+    scroll.setVerticalScrollIndicatorInsets(nudged(vertical));
+    scroll.setVerticalScrollIndicatorInsets(vertical);
+    let horizontal = scroll.horizontalScrollIndicatorInsets();
+    scroll.setHorizontalScrollIndicatorInsets(nudged(horizontal));
+    scroll.setHorizontalScrollIndicatorInsets(horizontal);
 }
 
 /// Adds or removes a gesture recognizer.
@@ -9342,6 +9383,170 @@ mod tests {
         }
     }
 
+    /// VoiceOver reads an input's description, hint and `invalid` state
+    /// after its name and value (`accessibilityHint`), in the language the
+    /// app's text shows in; none of it goes in the value.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn an_input_answers_accessibility_with_its_description_hint_and_invalid() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{InputConfig, MountBatch, ViewProps, prelude::*};
+        use objc2::msg_send;
+        use objc2_foundation::NSString;
+        use objc2_ui_kit::UITextView;
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: as in the tests above, all on this thread, no window.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            UIView::new(mtm),
+            &engine,
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+
+        let props = |id, description: Option<&str>, hint: Option<&str>, invalid| {
+            let mut props = ViewProps::default();
+            props.accessibility.description = description.map(Into::into);
+            props.accessibility.hint = hint.map(Into::into);
+            props.accessibility.state.invalid = invalid;
+            MountItem::ViewProps {
+                id,
+                props: Box::new(props),
+            }
+        };
+        // The hint VoiceOver reads, the (empty) value staying free of it.
+        let read = |mounter: &Mounter, id| -> Option<String> {
+            let Some(super::Slot {
+                native: Native::Input(input),
+                ..
+            }) = mounter.slot(id)
+            else {
+                panic!("expected Native::Input");
+            };
+            let view = input.editor_view();
+            // SAFETY: UIAccessibility's getter.
+            let value: Option<Retained<NSString>> = unsafe { msg_send![view, accessibilityValue] };
+            assert_eq!(value.map(|s| s.to_string()).unwrap_or_default(), "");
+            // SAFETY: UIAccessibility's getter.
+            let hint: Option<Retained<NSString>> = unsafe { msg_send![view, accessibilityHint] };
+            hint.map(|s| s.to_string())
+        };
+
+        for (id, multiline) in [(10, false), (11, true)] {
+            let mut config = InputConfig::default();
+            config.multiline = multiline;
+            // The props come before the configuration, which swaps the
+            // single-line field for a text view: they carry over to it.
+            mounter.apply(MountBatch {
+                items: vec![
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: nsh_core::ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    props(id, Some("Enter an email."), Some("Work address"), true),
+                    MountItem::Input {
+                        id,
+                        config: Box::new(config.clone()),
+                    },
+                ],
+            });
+            let Some(super::Slot {
+                native: Native::Input(input),
+                ..
+            }) = mounter.slot(id)
+            else {
+                panic!("expected Native::Input");
+            };
+            assert_eq!(
+                input.editor_view().downcast_ref::<UITextView>().is_some(),
+                multiline
+            );
+
+            assert_eq!(
+                read(&mounter, id).as_deref(),
+                Some("invalid data. Enter an email. Work address")
+            );
+
+            // Read as VoiceOver asks: the words follow the app's language.
+            mounter
+                .target
+                .set_text_locale(nsh_core::platform::Locale::parse("zh-Hans").unwrap());
+            assert_eq!(
+                read(&mounter, id).as_deref(),
+                Some("数据无效. Enter an email. Work address")
+            );
+            mounter
+                .target
+                .set_text_locale(nsh_core::platform::Locale::parse("en").unwrap());
+
+            // The other kind of editor takes the hint over, both ways.
+            config.multiline = !multiline;
+            mounter.apply(MountBatch {
+                items: vec![MountItem::Input {
+                    id,
+                    config: Box::new(config),
+                }],
+            });
+            let Some(super::Slot {
+                native: Native::Input(input),
+                ..
+            }) = mounter.slot(id)
+            else {
+                panic!("expected Native::Input");
+            };
+            assert_eq!(
+                input.editor_view().downcast_ref::<UITextView>().is_some(),
+                !multiline
+            );
+            assert_eq!(
+                read(&mounter, id).as_deref(),
+                Some("invalid data. Enter an email. Work address")
+            );
+
+            mounter.apply(MountBatch {
+                items: vec![props(id, None, Some("Work address"), false)],
+            });
+            assert_eq!(read(&mounter, id).as_deref(), Some("Work address"));
+            mounter.apply(MountBatch {
+                items: vec![props(id, None, None, false)],
+            });
+            assert_eq!(read(&mounter, id), None);
+        }
+
+        drop(mounter);
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+    }
+
     /// Node ids only grow, so the views a screen replaces take ever higher
     /// ids. The table keeps about the views alive, not a slot for every id
     /// up to the highest one made.
@@ -9691,6 +9896,8 @@ mod tests {
         let at = |x: CGFloat, y: CGFloat| NSValue::new(CGPoint::new(x, y));
         let sized = |w: CGFloat, h: CGFloat| NSValue::new(CGSize::new(w, h));
         let layer = CALayer::new();
+        let tree = crate::test_tree::TestTree::new();
+        tree.hold(&layer);
         let add = |a: &CASpringAnimation, key: &str| {
             layer.addAnimation_forKey(a, Some(&NSString::from_str(key)));
         };

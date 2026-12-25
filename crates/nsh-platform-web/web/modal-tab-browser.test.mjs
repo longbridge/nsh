@@ -11,6 +11,22 @@ const chromium = [process.env.CHROME, 'chromium', 'chromium-browser', 'google-ch
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].filter(Boolean).find((name) => {
   try { execFileSync(name, ['--version'], { stdio: 'ignore' }); return true; } catch { return false; }
 });
+
+/** The port `proc` picked, from its profile once it is up: a browser not in the disk cache takes over 10 s on CI. */
+async function devToolsPort(proc, profile, timeout = 60000) {
+  let failed;
+  proc.once('error', (e) => { failed = e.message; });
+  proc.once('exit', (code, signal) => { failed = `exited with ${signal ?? code} as it started`; });
+  const file = join(profile, 'DevToolsActivePort');
+  for (const end = Date.now() + timeout; ;) {
+    const lines = existsSync(file) ? readFileSync(file, 'utf8').split('\n') : [];
+    if (lines.length > 1) return lines[0];
+    if (failed) throw Error(`${chromium} ${failed}`);
+    if (Date.now() > end) throw Error(`${chromium} did not start in ${timeout / 1000} s`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
 test('Tab wraps around inside the newest modal', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-modal-tab-browser-'));
   try {
@@ -196,10 +212,7 @@ test('a link with an href and focusable={false} is skipped by Tab and Shift+Tab,
   const exit = new Promise((resolve) => proc.once('exit', resolve));
   let ws;
   try {
-    const portFile = join(profile, 'DevToolsActivePort');
-    for (let i = 0; i < 200 && !existsSync(portFile); i++) await new Promise((r) => setTimeout(r, 50));
-    assert.ok(existsSync(portFile), 'DevToolsActivePort was not created');
-    const port = readFileSync(portFile, 'utf8').split('\n')[0];
+    const port = await devToolsPort(proc, profile);
     let target;
     for (let i = 0; i < 100 && !target; i++) {
       const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();

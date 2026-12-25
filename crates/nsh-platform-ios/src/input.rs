@@ -125,6 +125,9 @@ pub(crate) struct InputIvars {
     /// What a sink ([`is_sink`]) stands for to accessibility clients: its
     /// editor's text, selection and selection's rects ([`SinkText`]).
     sink_text: RefCell<Option<SinkText>>,
+    /// What VoiceOver's hint is made of when it is read ([`hint`]): the
+    /// description, the hint and `invalid` alone.
+    help: RefCell<nsh_core::Accessibility>,
 }
 
 /// A change of a text area's width that its text is not laid out for yet,
@@ -184,6 +187,7 @@ impl Default for InputIvars {
             resize: Cell::new(None),
             resizing: Cell::new(0),
             sink_text: RefCell::new(None),
+            help: RefCell::default(),
         }
     }
 }
@@ -225,6 +229,13 @@ define_class!(
         fn shown_caret_rect(&self, position: Option<&objc2::runtime::AnyObject>) -> CGRect {
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), caretRectForPosition: position] }
+        }
+
+        /// What is read after the name and the value ([`hint`]).
+        #[unsafe(method_id(accessibilityHint))]
+        fn accessibility_hint(&self) -> Option<Retained<NSString>> {
+            // SAFETY: calling the superclass implementation.
+            hint(self.ivars()).or_else(|| unsafe { msg_send![super(self), accessibilityHint] })
         }
 
         /// A sink's value is its editor's text ([`SinkText`]).
@@ -899,6 +910,13 @@ define_class!(
             unsafe { msg_send![super(self), caretRectForPosition: position] }
         }
 
+        /// What is read after the name and the value ([`hint`]).
+        #[unsafe(method_id(accessibilityHint))]
+        fn accessibility_hint(&self) -> Option<Retained<NSString>> {
+            // SAFETY: calling the superclass implementation.
+            hint(self.ivars()).or_else(|| unsafe { msg_send![super(self), accessibilityHint] })
+        }
+
         /// A sink's value is its editor's text ([`SinkText`]).
         #[unsafe(method_id(accessibilityValue))]
         fn sink_accessibility_value(&self) -> Option<Retained<NSString>> {
@@ -1504,6 +1522,21 @@ fn clipped_paste(view: &UIView, range: NSRange, text: Retained<NSString>) -> Ret
     } else {
         text
     }
+}
+
+/// What VoiceOver reads after an input's name and value: that it is invalid,
+/// its description and its hint. The value stays what the user typed, so the
+/// state is said here, in the language the app's text shows in by then.
+fn hint(ivars: &InputIvars) -> Option<Retained<NSString>> {
+    let help = ivars.help.borrow();
+    let words = ivars
+        .target
+        .borrow()
+        .load()
+        .map_or(crate::state_words::DEFAULT, |target| target.state_words());
+    help.help_text(help.state.invalid.then_some(words.invalid))
+        .as_deref()
+        .map(NSString::from_str)
 }
 
 /// The ivars of input view `view` (a field or a text area).
@@ -2633,6 +2666,9 @@ impl Input {
             // What a sink stands for to accessibility clients, which can
             // arrive (with the view's props) before this configuration.
             let sink_text = ivars_of(self.editor_view()).and_then(|i| i.sink_text.take());
+            let help = ivars_of(self.editor_view())
+                .map(|i| i.help.take())
+                .unwrap_or_default();
             self.editor_view().removeFromSuperview();
             self.editor = if config.multiline {
                 Editor::Area {
@@ -2652,6 +2688,7 @@ impl Input {
                 .setAccessibilityIdentifier(identifier.as_deref());
             if let Some(ivars) = ivars_of(self.editor_view()) {
                 ivars.sink_text.replace(sink_text);
+                ivars.help.replace(help);
             }
             self.set_text(&text);
             self.set_content(self.content);
@@ -3701,6 +3738,20 @@ fn sink_frame(ivars: &InputIvars) -> Option<CGRect> {
 }
 
 impl Input {
+    /// What the input's hint is made of ([`hint`]), from its accessibility
+    /// properties.
+    pub(crate) fn set_accessibility_help(&self, from: &nsh_core::Accessibility) {
+        if let Some(ivars) = ivars_of(self.editor_view()) {
+            let mut help = nsh_core::Accessibility {
+                description: from.description.clone(),
+                hint: from.hint.clone(),
+                ..Default::default()
+            };
+            help.state.invalid = from.state.invalid;
+            ivars.help.replace(help);
+        }
+    }
+
     /// What the sink stands for to accessibility clients, from the input's
     /// accessibility value ([`SinkText`]); `None` for any other input.
     pub(crate) fn set_accessibility_value(

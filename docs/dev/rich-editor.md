@@ -89,7 +89,11 @@ leaves its letter too. They are counted in the textblock's text before the caret
 text deleted, since the sink can start inside a cluster of it, and in the sink's text otherwise, as for
 a range iOS announces away from the caret; the last of them takes the rest of a cluster that goes whole.
 A text selection's head has an `Affinity` (upstream, downstream) that says on which side of a
-line wrap or a bidi boundary the caret shows. Positions shift with every change: anything that must outlive edits
+line wrap or a bidi boundary the caret shows. Left and Right (with
+Shift too) go through the text in its stored order, except on Linux in a textblock with right-to-left text:
+there the caret goes the way the key points on screen, as in `GtkTextView` (`Geometry::visual_step`, from the
+painted carets), and leaves a line at the side its paragraph reads to. Deleting and moving by words keep the
+stored order. Positions shift with every change: anything that must outlive edits
 (comments, anchors, collaboration) keeps an id in a node's attributes or a mark, never a position, or maps its
 positions through each transaction's `mapping`.
 

@@ -9120,7 +9120,11 @@ impl<M: TextEngine> Core<M> {
                 answer.borrow_mut().deliver(available);
                 return;
             }
-            AudioAction::Open { mut command, sink } => {
+            AudioAction::Open {
+                mut command,
+                sink,
+                blob,
+            } => {
                 debug_assert!(matches!(
                     command,
                     AudioCommand::Load { .. }
@@ -9174,6 +9178,13 @@ impl<M: TextEngine> Core<M> {
                     return;
                 }
                 self.components.audio.insert(command.id(), sink.clone());
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.open_from_file(&command, blob, &sink) {
+                    return;
+                }
+                // The browser fetches its own URLs.
+                #[cfg(target_arch = "wasm32")]
+                drop(blob);
                 (command, sink)
             }
             AudioAction::Command(command) => {
@@ -9190,11 +9201,30 @@ impl<M: TextEngine> Core<M> {
                 if command.ends() {
                     sink.close();
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.hold_audio(&command) {
+                    return;
+                }
                 (command, sink)
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let ended = command.ends().then(|| command.id());
+        self.send_audio(command, &sink);
+        // After the close left: its file goes.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = ended {
+            self.release_audio(id);
+        }
+    }
+
+    pub(super) fn send_audio(
+        &mut self,
+        command: crate::audio::AudioCommand,
+        sink: &crate::audio::AudioSink,
+    ) {
         match self.audio.clone() {
-            Some(backend) => backend.command(command, &sink),
+            Some(backend) => backend.command(command, sink),
             None => {
                 let _ = self.apply_op(Op::Command {
                     id: crate::ROOT_ID,
@@ -9289,6 +9319,8 @@ impl<M: TextEngine> Core<M> {
             Action::MainThread(task) => self.components.main_thread.push(task),
             #[cfg(not(target_arch = "wasm32"))]
             Action::VideoWritten(written) => self.video_written(written),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::AudioWritten(written) => self.audio_written(written),
             Action::BuiltInScrollbars(source, theme) => {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))
             }

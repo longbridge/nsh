@@ -328,6 +328,15 @@ impl ScrollBehavior {
         self.snap_interval.0 > 0.0 || !self.snap_offsets.is_empty()
     }
 
+    /// Whether a touchpad scroll can move the view together with one that
+    /// scrolls across it ([`crate::input::touchpad_target`]): it stays where
+    /// the scroll leaves it, unlike one that snaps or pages, and has one
+    /// axis, unlike one that zooms.
+    #[doc(hidden)]
+    pub fn pans_freely(&self) -> bool {
+        !self.snaps() && !self.paging && !self.zooms()
+    }
+
     /// The snap point a fling ends at, as in React Native: `offset` is
     /// where the drag ended, `projected` where the fling would glide to
     /// (both along the main axis, points) and `velocity` its speed (points

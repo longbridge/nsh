@@ -19,10 +19,10 @@ const A: &str = "data:video/mp4;base64,AAECAw==";
 const B: &str = "data:video/webm;base64,BAUG";
 
 /// An app cache directory of the test's own.
-struct Cache(PathBuf);
+pub(super) struct Cache(pub(super) PathBuf);
 
 impl Cache {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "nsh-videos-{}-{}",
@@ -34,7 +34,7 @@ impl Cache {
         Self(dir)
     }
 
-    fn context(&self) -> EngineContext {
+    pub(super) fn context(&self) -> EngineContext {
         EngineContext::default().with(AppDirs {
             cache_dir: Some(self.0.clone()),
             ..Default::default()
@@ -42,7 +42,7 @@ impl Cache {
     }
 
     /// The media files of every session.
-    fn files(&self) -> Vec<PathBuf> {
+    pub(super) fn files(&self) -> Vec<PathBuf> {
         let entries = |dir: &Path| {
             fs::read_dir(dir)
                 .into_iter()

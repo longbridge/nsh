@@ -325,10 +325,10 @@ impl OutlinePen for Outline {
     }
 }
 
-/// Draws `list` at `size` points per em, its top `top` points below the
-/// canvas's.
-fn draw(list: &DisplayList, size: f32, top: f32) -> Painter {
-    let mut p = Painter::new();
+/// Draws `list` at `size` points per em inside `view_box`, its top `top`
+/// points below the view box's.
+fn draw(list: &DisplayList, size: f32, top: f32, view_box: Bounds<Points>) -> Painter {
+    let mut p = Painter::new().fit_view_box(view_box);
     let pt = |v: f64| v as f32 * size;
     for item in &list.items {
         p = match item {
@@ -424,6 +424,9 @@ fn draw(list: &DisplayList, size: f32, top: f32) -> Painter {
     p
 }
 
+/// Reference points per em a formula's view box is drawn in.
+const REFERENCE_SIZE: f32 = 15.0;
+
 /// How far the math axis is above the baseline, in ems (TeX's
 /// `axis_height`, KaTeX's 0.25): where an inline formula's middle goes.
 const AXIS: f64 = 0.25;
@@ -433,10 +436,11 @@ const AXIS: f64 = 0.25;
 /// the baseline and cap height, and the canvas clips what leaves it.
 const OVERSHOOT: f64 = 0.05;
 
-/// `formula` drawn at `size` points per em. Inline (not `display`), the box
-/// is padded so its middle is the formula's math axis, which
+/// `formula` drawn in a view box at [`REFERENCE_SIZE`] points per em, scaled
+/// by the surrounding text's resolved font size. Inline (not `display`), the
+/// box is padded so its middle is the formula's math axis, which
 /// `align-middle` puts at the middle of the text's x height.
-fn render(formula: &Formula, size: f32, display: bool) -> AnyElement {
+fn render(formula: &Formula, display: bool) -> AnyElement {
     let list = &formula.list;
     let (above, below) = if display {
         (list.height + OVERSHOOT, list.depth + OVERSHOOT)
@@ -444,20 +448,21 @@ fn render(formula: &Formula, size: f32, display: bool) -> AnyElement {
         let half = (list.height - AXIS).max(list.depth + AXIS) + OVERSHOOT;
         (half + AXIS, half - AXIS)
     };
-    let top = ((above - list.height) as f32) * size;
-    let width = list.width as f32 * size;
-    let height = (above + below) as f32 * size;
-    let painter = draw(list, size, top);
+    let top = ((above - list.height) as f32) * REFERENCE_SIZE;
+    let width = (list.width.max(0.0) as f32) * REFERENCE_SIZE;
+    let height = ((above + below).max(0.0) as f32) * REFERENCE_SIZE;
+    let view_box = Bounds::new(Point::default(), size(px(width), px(height)));
+    let painter = draw(list, REFERENCE_SIZE, top, view_box);
     canvas(painter)
-        .w(px(width))
-        .h(px(height))
+        .scale_by_font_size(px(REFERENCE_SIZE))
+        .self_center()
         .flex_none()
         .into_element()
 }
 
-/// `tex` typeset and drawn at `size` points per em.
-pub(super) fn formula(tex: &str, display: bool, size: f32) -> Option<AnyElement> {
-    Some(render(typeset(tex, display)?.as_ref(), size, display))
+/// `tex` typeset and drawn at the surrounding text's font size.
+pub(super) fn formula(tex: &str, display: bool) -> Option<AnyElement> {
+    Some(render(typeset(tex, display)?.as_ref(), display))
 }
 
 #[cfg(test)]
