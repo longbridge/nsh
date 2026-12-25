@@ -1514,12 +1514,7 @@ impl AttributedText {
             && self.no_wrap == other.no_wrap
             && self.text == other.text
             && self.attachments == other.attachments
-            && self.spans.len() == other.spans.len()
-            && self
-                .spans
-                .iter()
-                .zip(&other.spans)
-                .all(|(a, b)| a.start == b.start && a.end == b.end && a.style.layout_eq(&b.style))
+            && spans_layout_eq(&self.spans, &other.spans)
     }
 
     /// A 64-bit hash of everything [`AttributedText::layout_eq`] compares.
@@ -1528,9 +1523,9 @@ impl AttributedText {
         let mut h = std::hash::DefaultHasher::new();
         self.text.hash(&mut h);
         let strut = self.paragraph_strut_or_first();
-        strut.line_height.0.to_bits().hash(&mut h);
+        points_bits(strut.line_height).hash(&mut h);
         (
-            strut.font_size.0.to_bits(),
+            points_bits(strut.font_size),
             strut.font_weight,
             strut.font_family,
             strut.italic,
@@ -1547,26 +1542,62 @@ impl AttributedText {
         )
             .hash(&mut h);
         (self.max_lines, self.ellipsize, self.no_wrap).hash(&mut h);
-        for s in &self.spans {
-            (s.start, s.end, s.style.font_weight).hash(&mut h);
+        for (start, end, style) in layout_runs(&self.spans) {
+            (start, end, style.font_weight).hash(&mut h);
             (
-                s.style.font_family,
-                s.style.italic,
-                s.style.font_variant,
-                s.style.font_feature_settings,
-                s.style.font_variation_settings,
+                style.font_family,
+                style.italic,
+                style.font_variant,
+                style.font_feature_settings,
+                style.font_variation_settings,
             )
                 .hash(&mut h);
-            s.style.font_size.0.to_bits().hash(&mut h);
-            s.style.line_height.0.to_bits().hash(&mut h);
-            s.style.letter_spacing.0.to_bits().hash(&mut h);
-            s.style.baseline_shift.0.to_bits().hash(&mut h);
+            points_bits(style.font_size).hash(&mut h);
+            points_bits(style.line_height).hash(&mut h);
+            points_bits(style.letter_spacing).hash(&mut h);
+            points_bits(style.baseline_shift).hash(&mut h);
         }
         for a in &self.attachments {
-            (a.index, a.width.0.to_bits(), a.height.0.to_bits()).hash(&mut h);
+            (a.index, points_bits(a.width), points_bits(a.height)).hash(&mut h);
         }
         h.finish()
     }
+}
+
+/// Maximal contiguous runs of `spans` with the same layout metrics
+/// ([`ResolvedTextStyle::layout_eq`]), skipping empty spans: runs split
+/// only by colors, decorations, backgrounds or `hidden` coalesce.
+fn layout_runs(spans: &[TextSpan]) -> impl Iterator<Item = (u32, u32, &ResolvedTextStyle)> {
+    let mut iter = spans.iter().filter(|s| s.start < s.end).peekable();
+    std::iter::from_fn(move || {
+        let first = iter.next()?;
+        let mut end = first.end;
+        while let Some(next) = iter.next_if(|s| s.start == end && first.style.layout_eq(&s.style)) {
+            end = next.end;
+        }
+        Some((first.start, end, &first.style))
+    })
+}
+
+/// Whether two span lists cover the same characters with the same layout
+/// metrics ([`layout_runs`]).
+fn spans_layout_eq(a: &[TextSpan], b: &[TextSpan]) -> bool {
+    let (mut a, mut b) = (layout_runs(a), layout_runs(b));
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (Some((a_start, a_end, a_style)), Some((b_start, b_end, b_style)))
+                if a_start == b_start && a_end == b_end && a_style.layout_eq(b_style) => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Bits of `v` for [`AttributedText::layout_hash`], collapsing `-0.0` and
+/// `+0.0` as `Points`'s `PartialEq` does.
+#[inline]
+fn points_bits(v: Points) -> u32 {
+    if v.0 == 0.0 { 0 } else { v.0.to_bits() }
 }
 
 /// An immutable, fully laid out text produced by a [`TextEngine`] on the
@@ -3463,6 +3494,254 @@ mod tests {
         c.spans[0].style.font_size = px(15.0);
         assert!(!a.layout_eq(&c));
         assert_ne!(a.layout_hash(), c.layout_hash());
+    }
+
+    #[test]
+    fn layout_identity_coalesces_decorative_and_hidden_spans() {
+        let base = ResolvedTextStyle::default();
+        let mut whole = AttributedText {
+            paragraph_strut: Some(base),
+            ..Default::default()
+        };
+        whole.push("hello", base);
+        assert_eq!(whole.spans.len(), 1);
+
+        let mut split = AttributedText {
+            paragraph_strut: Some(base),
+            ..Default::default()
+        };
+        split.push(
+            "h",
+            ResolvedTextStyle {
+                color: Color(0xff00_00ff),
+                ..base
+            },
+        );
+        split.push("e", base.hide());
+        split.push(
+            "l",
+            ResolvedTextStyle {
+                decoration: TextDecoration {
+                    underline: true,
+                    line_through: false,
+                },
+                decoration_color: Some(Color(0x00ff_00ff)),
+                decoration_style: DecorationStyle::Dashed,
+                decoration_thickness: Some(px(2.0)),
+                underline_offset: Some(px(1.5)),
+                ..base
+            },
+        );
+        split.push(
+            "l",
+            ResolvedTextStyle {
+                decoration: TextDecoration {
+                    underline: false,
+                    line_through: true,
+                },
+                background: Some(TextBackground {
+                    color: Color(0x1122_33ff),
+                    radius: px(3.0),
+                    node: 7,
+                    top: px(1.0),
+                    bottom: px(1.0),
+                }),
+                ..base
+            },
+        );
+        split.push(
+            "o",
+            ResolvedTextStyle {
+                font_smoothing: Some(FontSmoothing::Antialiased),
+                ..base.hide()
+            },
+        );
+        assert_eq!(split.spans.len(), 5);
+        assert!(whole.layout_eq(&split));
+        assert!(split.layout_eq(&whole));
+        assert_eq!(whole.layout_hash(), split.layout_hash());
+
+        // Revealing hidden letters one by one moves and merges span joints
+        // without changing layout identity or hash.
+        for revealed in 0..=5 {
+            let mut step = AttributedText {
+                paragraph_strut: Some(base),
+                ..Default::default()
+            };
+            step.push(&"hello"[..revealed], base);
+            step.push(&"hello"[revealed..], base.hide());
+            assert!(whole.layout_eq(&step));
+            assert_eq!(whole.layout_hash(), step.layout_hash());
+        }
+
+        // Empty spans in a directly constructed text are skipped, and `-0.0`
+        // hashes identically to `+0.0`.
+        let neg_zero = ResolvedTextStyle {
+            font_size: px(14.0),
+            line_height: Points(-0.0),
+            letter_spacing: Points(-0.0),
+            baseline_shift: Points(-0.0),
+            ..base
+        };
+        let with_empty = AttributedText {
+            text: "hello".into(),
+            paragraph_strut: Some(ResolvedTextStyle {
+                line_height: Points(-0.0),
+                ..base
+            }),
+            spans: vec![
+                TextSpan {
+                    start: 0,
+                    end: 0,
+                    style: ResolvedTextStyle {
+                        font_weight: 700,
+                        ..base
+                    },
+                },
+                TextSpan {
+                    start: 0,
+                    end: 2,
+                    style: neg_zero,
+                },
+                TextSpan {
+                    start: 2,
+                    end: 2,
+                    style: ResolvedTextStyle {
+                        font_size: px(24.0),
+                        ..base
+                    },
+                },
+                TextSpan {
+                    start: 2,
+                    end: 5,
+                    style: neg_zero.hide(),
+                },
+                TextSpan {
+                    start: 5,
+                    end: 5,
+                    style: base,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(whole.layout_eq(&with_empty));
+        assert_eq!(whole.layout_hash(), with_empty.layout_hash());
+
+        let mut att_pos = whole.clone();
+        att_pos.attachments.push(TextAttachment {
+            index: 1,
+            width: Points::ZERO,
+            height: px(4.0),
+        });
+        let mut att_neg = whole.clone();
+        att_neg.attachments.push(TextAttachment {
+            index: 1,
+            width: Points(-0.0),
+            height: px(4.0),
+        });
+        assert!(att_pos.layout_eq(&att_neg));
+        assert_eq!(att_pos.layout_hash(), att_neg.layout_hash());
+    }
+
+    #[test]
+    fn layout_identity_distinguishes_metric_runs_and_gaps() {
+        let base = ResolvedTextStyle::default();
+        let mut whole = AttributedText {
+            paragraph_strut: Some(base),
+            ..Default::default()
+        };
+        whole.push("hello", base);
+
+        let variants = [
+            ResolvedTextStyle {
+                font_size: px(16.0),
+                ..base
+            },
+            ResolvedTextStyle {
+                font_weight: 700,
+                ..base
+            },
+            ResolvedTextStyle {
+                line_height: px(22.0),
+                ..base
+            },
+            ResolvedTextStyle {
+                font_family: Some(FontFamily::new("Mono")),
+                ..base
+            },
+            ResolvedTextStyle {
+                italic: true,
+                ..base
+            },
+            ResolvedTextStyle {
+                letter_spacing: px(1.0),
+                ..base
+            },
+            ResolvedTextStyle {
+                font_variant: FontVariant(FontVariant::SMALL_CAPS),
+                ..base
+            },
+            ResolvedTextStyle {
+                font_feature_settings: FontFeatureSettings::parse("'tnum'").unwrap(),
+                ..base
+            },
+            ResolvedTextStyle {
+                font_variation_settings: FontVariationSettings::parse("'wdth' 75").unwrap(),
+                ..base
+            },
+            ResolvedTextStyle {
+                baseline_shift: px(2.0),
+                ..base
+            },
+        ];
+        for changed in variants {
+            let mut mixed = AttributedText {
+                paragraph_strut: Some(base),
+                ..Default::default()
+            };
+            mixed.push("he", base);
+            mixed.push("llo", changed);
+            assert!(!whole.layout_eq(&mixed), "metric change must not coalesce");
+            assert!(!mixed.layout_eq(&whole), "symmetric");
+            assert_ne!(whole.layout_hash(), mixed.layout_hash());
+        }
+
+        // Non-contiguous spans with a gap never coalesce across the gap.
+        let gapped = AttributedText {
+            text: "hello".into(),
+            paragraph_strut: Some(base),
+            spans: vec![
+                TextSpan {
+                    start: 0,
+                    end: 2,
+                    style: base,
+                },
+                TextSpan {
+                    start: 3,
+                    end: 5,
+                    style: base,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!whole.layout_eq(&gapped));
+        assert!(!gapped.layout_eq(&whole));
+        assert_ne!(whole.layout_hash(), gapped.layout_hash());
+
+        // A shorter span list never matches a longer one sharing its prefix.
+        let short = AttributedText {
+            text: "hello".into(),
+            paragraph_strut: Some(base),
+            spans: vec![TextSpan {
+                start: 0,
+                end: 2,
+                style: base,
+            }],
+            ..Default::default()
+        };
+        assert!(!short.layout_eq(&gapped));
+        assert!(!gapped.layout_eq(&short));
+        assert_ne!(short.layout_hash(), gapped.layout_hash());
     }
 
     #[test]

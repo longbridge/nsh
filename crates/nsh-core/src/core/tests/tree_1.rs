@@ -427,16 +427,175 @@ fn hidden_words_are_typeset_again_where_colors_are_typeset() {
         false,
         vec![style_op(14, &[("visibility", StyleValue::Str("hidden"))])],
     );
-    let (_, first, _) = mounted_words(&c.commit().unwrap()).expect("mounted");
+    let (_, first, content) = mounted_words(&c.commit().unwrap()).expect("mounted");
     let before = engine_counts(&c);
     apply(
         &mut c,
         vec![style_op(14, &[("visibility", StyleValue::Str("visible"))])],
     );
-    let (text, layout, _) = mounted_words(&c.commit().unwrap()).expect("the new text mounted");
+    let batch = c.commit().unwrap();
+    assert_eq!(batch.items.len(), 1, "only the text: {:?}", batch.items);
+    let (text, layout, moved) = mounted_words(&batch).expect("the new text mounted");
     assert!(!text.has_hidden());
     assert!(!Arc::ptr_eq(&layout.0, &first.0));
-    assert!(engine_counts(&c).0 > before.0, "typeset again");
+    assert_eq!(moved, content);
+    assert_eq!(
+        engine_counts(&c),
+        (before.0 + 1, before.1, before.2 + 1),
+        "typeset again without measuring again"
+    );
+}
+
+#[test]
+fn typewriter_letters_keep_measurements_where_colors_are_typeset() {
+    let mut c = Core::new(
+        FakeEngine {
+            colors_at_draw: false,
+            ..FakeEngine::default()
+        },
+        size_pt(320.0, 480.0),
+    );
+    let letters = ["h", "e", "l", "l", "o"];
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(2, &[("alignItems", StyleValue::Str("flex-start"))]),
+        Op::Create {
+            id: 10,
+            tag: Tag::Text,
+        },
+    ];
+    for (i, ch) in letters.into_iter().enumerate() {
+        let (span, raw) = (12 + i as u32 * 2, 13 + i as u32 * 2);
+        ops.extend([
+            Op::Create {
+                id: span,
+                tag: Tag::Text,
+            },
+            style_op(span, &[("visibility", StyleValue::Str("hidden"))]),
+            Op::CreateText {
+                id: raw,
+                text: ch.into(),
+            },
+            Op::Insert {
+                parent: span,
+                child: raw,
+                before: None,
+            },
+            Op::Insert {
+                parent: 10,
+                child: span,
+                before: None,
+            },
+        ]);
+    }
+    ops.extend([
+        Op::Insert {
+            parent: 2,
+            child: 10,
+            before: None,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ]);
+    apply(&mut c, ops);
+    let (initial_text, mut prev_layout, content) =
+        mounted_words(&c.commit().unwrap()).expect("mounted");
+    assert_eq!(initial_text.visible_text(), "");
+    assert_eq!(initial_text.spans.len(), 1);
+    let initial = engine_counts(&c);
+
+    for i in 0..letters.len() {
+        let span = 12 + i as u32 * 2;
+        apply(
+            &mut c,
+            vec![style_op(
+                span,
+                &[("visibility", StyleValue::Str("visible"))],
+            )],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(batch.items.len(), 1, "only the text: {:?}", batch.items);
+        let (text, layout, moved) = mounted_words(&batch).expect("the new text mounted");
+        assert_eq!(text.visible_text(), &"hello"[..=i]);
+        assert_eq!(text.spans.len(), if i + 1 < letters.len() { 2 } else { 1 });
+        assert!(!Arc::ptr_eq(&layout.0, &prev_layout.0));
+        assert_eq!(moved, content);
+        let step = i as u32 + 1;
+        assert_eq!(
+            engine_counts(&c),
+            (initial.0 + step, initial.1, initial.2 + step),
+            "step {step}: re-typesets without re-measuring"
+        );
+        prev_layout = layout;
+    }
+
+    // Another block with the same characters split across colored/hidden runs
+    // hits `MeasureCache` under the same `layout_hash` without measuring.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 30,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 32,
+                tag: Tag::Text,
+            },
+            style_op(32, &[("color", StyleValue::Str("#ff0000"))]),
+            Op::CreateText {
+                id: 33,
+                text: "he".into(),
+            },
+            Op::Create {
+                id: 34,
+                tag: Tag::Text,
+            },
+            style_op(34, &[("visibility", StyleValue::Str("hidden"))]),
+            Op::CreateText {
+                id: 35,
+                text: "llo".into(),
+            },
+            Op::Insert {
+                parent: 32,
+                child: 33,
+                before: None,
+            },
+            Op::Insert {
+                parent: 34,
+                child: 35,
+                before: None,
+            },
+            Op::Insert {
+                parent: 30,
+                child: 32,
+                before: None,
+            },
+            Op::Insert {
+                parent: 30,
+                child: 34,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 30,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let step = letters.len() as u32 + 1;
+    assert_eq!(
+        engine_counts(&c),
+        (initial.0 + step, initial.1, initial.2 + step),
+        "cached measurements shared across span splits"
+    );
 }
 
 /// A GPU view named from JS gets its registered renderer's source with its
