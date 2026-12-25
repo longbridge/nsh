@@ -1335,7 +1335,7 @@ says what to set instead:
 | `CFBundleShortVersionString`, `CFBundleVersion` | `version`, `build` |
 | `CFBundleURLTypes` | `schemes` |
 | `CFBundleDocumentTypes` | `fileTypes` ([Opening files](../modules/nsh-desktop.md#opening-files)) |
-| iOS: `CFBundleIcons`, `CFBundleIcons~ipad`, `CFBundleIconName`; macOS: `CFBundleIconFile` | `icon` |
+| iOS: `CFBundleIcons`, `CFBundleIcons~ipad`, `CFBundleIconName`; macOS: `CFBundleIconFile` | `icon`; on iOS also `ios/Assets.xcassets` ([Alternate icons](#ios-assets-and-alternate-icons)) |
 | iOS: `UIUserInterfaceStyle` | `appearance` |
 | iOS: `UIStatusBarStyle`, `UIStatusBarHidden` | `statusBar` |
 | iOS: `UILaunchScreen`, when `ios.launchScreen` is set | `ios.launchScreen` ([Launch screen](#launch-screen)) |
@@ -1510,6 +1510,41 @@ suite. If compilation fails, the CLI warns and the host keeps its default icon.
 ```json
 { "icon": { "ios": "Notes.icon", "macos": "Notes.icon", "android": "icon.png" } }
 ```
+
+### iOS assets and alternate icons
+
+An app's own iOS asset catalog goes in an `ios/Assets.xcassets` folder next to `nsh.json`. Packages and the iOS
+development host compile it into `Assets.car` together with the app's icon and launch screen.
+
+Each icon set (`.appiconset`) in it is an alternate icon under its own name, for an app that lets the user pick its
+icon:
+
+```text
+nsh.json
+icon.png
+ios/Assets.xcassets/
+  Sunset.appiconset/
+    Contents.json
+    sunset.png
+```
+
+`Contents.json` names one 1024×1024 PNG, from which Xcode makes every size:
+
+```json
+{
+  "images": [
+    { "filename": "sunset.png", "idiom": "universal", "platform": "ios", "size": "1024x1024" }
+  ],
+  "info": { "author": "xcode", "version": 1 }
+}
+```
+
+Rust code ([an nshm](./nshm.md) or the app's own) changes the icon with `UIApplication`'s `setAlternateIconName`,
+here `"Sunset"`; `nil` gives the app's own back. The app's own icon still comes from `icon`, which alternates need.
+The names `AppIcon` (or that of the `.icon` document), `LaunchBackground` and `LaunchImage` are for the sets NSH
+writes from `icon` and `ios.launchScreen`.
+
+### Android adaptive icons
 
 `icon.android` also takes an adaptive icon, whose layers the launcher masks to its own shape (circle, squircle, ...).
 Each layer is 108×108dp; the inner 72×72dp appears within the mask, and the outer 18dp on each side is left for the

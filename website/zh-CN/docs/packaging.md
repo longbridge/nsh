@@ -1100,7 +1100,7 @@ NSH 根据 `nsh.json` 其他键设置的键、以及打包后的应用所依赖�
 | `CFBundleShortVersionString`、`CFBundleVersion` | `version`、`build` |
 | `CFBundleURLTypes` | `schemes` |
 | `CFBundleDocumentTypes` | `fileTypes`（见[打开文件](../modules/nsh-desktop.md#打开文件)） |
-| iOS：`CFBundleIcons`、`CFBundleIcons~ipad`、`CFBundleIconName`；macOS：`CFBundleIconFile` | `icon` |
+| iOS：`CFBundleIcons`、`CFBundleIcons~ipad`、`CFBundleIconName`；macOS：`CFBundleIconFile` | `icon`；iOS 上还有 `ios/Assets.xcassets`（[备用图标](#ios-资源与备用图标)） |
 | iOS：`UIUserInterfaceStyle` | `appearance` |
 | iOS：`UIStatusBarStyle`、`UIStatusBarHidden` | `statusBar` |
 | iOS：`UILaunchScreen`（设置了 `ios.launchScreen` 时） | `ios.launchScreen`（[启动画面](#启动画面)） |
@@ -1248,6 +1248,36 @@ iOS 开发宿主会打包编译后的资源目录，整套测试共用项目的�
 ```json
 { "icon": { "ios": "Notes.icon", "macos": "Notes.icon", "android": "icon.png" } }
 ```
+
+### iOS 资源与备用图标
+
+应用自己的 iOS 资源目录放在 `nsh.json` 旁的 `ios/Assets.xcassets` 文件夹里。打包和 iOS 开发宿主会把它和应用的图标、启动画面一起编译进 `Assets.car`。
+
+其中每个图标集（`.appiconset`）都是一个备用图标，名字就是图标集的名字，供允许用户更换图标的应用使用：
+
+```text
+nsh.json
+icon.png
+ios/Assets.xcassets/
+  Sunset.appiconset/
+    Contents.json
+    sunset.png
+```
+
+`Contents.json` 指定一张 1024×1024 的 PNG，Xcode 由它生成各种尺寸：
+
+```json
+{
+  "images": [
+    { "filename": "sunset.png", "idiom": "universal", "platform": "ios", "size": "1024x1024" }
+  ],
+  "info": { "author": "xcode", "version": 1 }
+}
+```
+
+Rust 代码（[nshm](./nshm.md) 或应用自己的代码）调用 `UIApplication` 的 `setAlternateIconName` 更换图标，这里传 `"Sunset"`；传 `nil` 恢复应用自己的图标。应用自己的图标仍由 `icon` 指定，有备用图标时必须设置它。`AppIcon`（或 `.icon` 文档的名字）、`LaunchBackground` 和 `LaunchImage` 这几个名字留给 NSH 根据 `icon` 和 `ios.launchScreen` 写入的资源。
+
+### Android 自适应图标
 
 `icon.android` 也可以是自适应图标，启动器会把它的各层裁成自己的形状（圆形、圆角方形等）。每层 108×108dp，中间 72×72dp 显示在遮罩内，四周各 18dp 留给启动器做视觉效果。图案放在中心直径 66dp 的圆内：约为宽度的 61%，432 像素的图层上是 264 像素。
 
