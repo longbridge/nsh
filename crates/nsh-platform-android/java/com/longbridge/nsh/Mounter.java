@@ -439,6 +439,8 @@ final class Mounter {
 
     /** Views created by the batch being applied. */
     private final java.util.HashSet<Integer> created = new java.util.HashSet<>();
+    /** Those placed without an animation first, where their move starts: a shared element at its pair's frame. */
+    private final java.util.HashSet<Integer> placed = new java.util.HashSet<>();
     /**
      * Images set on a box with no size yet. Their frame may still come later in the batch, so they load once it ends,
      * at their natural size ({@link Images#UNSIZED}) if the box still has none: an app may size the box from
@@ -1031,6 +1033,7 @@ final class Mounter {
             frameContentId = -1;
         }
         created.clear();
+        placed.clear();
         carried.clear();
         staleValues.clear();
         if (!unsizedImages.isEmpty()) loadUnsizedImages();
@@ -1790,7 +1793,10 @@ final class Mounter {
         Transition t = layoutAnimation != null ? layoutAnimation[1] : null;
         // A view never placed has no frame to move from; one placed zero
         // high (a collapsed reveal) or zero wide grows from it, as on iOS.
-        boolean moves = t != null && !created.contains(id) && (f.right > f.left || f.bottom > f.top);
+        // A view of this batch appears in its place, unless the core put it where its move starts.
+        boolean fresh = created.contains(id);
+        if (fresh && t == null) placed.add(id);
+        boolean moves = t != null && (!fresh || placed.contains(id)) && (f.right > f.left || f.bottom > f.top);
         int[] to = {px(x), px(y), px(x + w), px(y + h)};
         // It takes the place of a view on its way: it starts where that one shows, and moves on from there.
         Carried taken = carried.get(id);
