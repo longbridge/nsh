@@ -722,6 +722,7 @@ impl<H: Host> Graph<H> {
     }
 
     /// Node `id`'s function, if it has one.
+    #[doc(hidden)]
     pub fn func(&self, id: u32) -> Option<&H::Func> {
         self.slot(id)?.func.as_ref()
     }
@@ -2085,12 +2086,17 @@ pub fn dispose<H: Host>(h: H, id: u32) {
 ///
 /// A memo that made a computation or a cleanup of its own goes on: they
 /// would end with it, and may be in use although nothing follows the memo.
+///
+/// Nothing is parked while a computation runs: the memo may be the one
+/// running, and what it reads next would link it to its sources again.
+#[doc(hidden)]
 pub fn park<H: Host>(h: H, id: u32) -> bool {
     let graph = g(h);
     let Some(n) = graph.slot(id) else {
         return false;
     };
-    let idle = n.kind == Kind::Memo
+    let idle = graph.running == NONE
+        && n.kind == Kind::Memo
         && n.is_live()
         && !n.parked
         && n.observers.is_empty()

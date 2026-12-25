@@ -562,6 +562,10 @@ Things that were found the hard way. Read the section of the area you change bef
   it and show: a view that only places absolute children (`DataTable`'s row origins) needs the size of what it holds;
   1 × 1 works only until it is scrolled away. It also stops at views an ancestor clips away
   (`native_view.rs` `cut_from_table` leaves out the rows a table keeps beyond its edges).
+- **iOS, VoiceOver's three-finger swipe asks each view up from the element** (`accessibilityScroll:`). A `DataTable`'s cells
+  are beside its scroll views, not in them, so UIKit finds nothing to scroll: a `grid` or `table` pages the scroll view
+  inside it (`native_view.rs` `page_inside`). A state is said only on an element, so what a selected row or cell holds
+  carries the selected trait (`in_selected`), except controls, which say their own.
 - **iOS, VoiceOver's increment / decrement**: VoiceOver calls `accessibilityIncrement` / `accessibilityDecrement`
   (swipe up / down) only on elements with `UIAccessibilityTraitAdjustable`, so an element with those actions gets the
   trait on top of its role's (`native_view.rs` `traits`; an image with them is announced as an adjustable image). It
@@ -859,6 +863,8 @@ Things that were found the hard way. Read the section of the area you change bef
   of a web page's field: `Mounter.releaseDisabledFocus` takes the focus from that, and from any other view a batch
   disabled, as the batch ends. It leaves inputs alone: one that mounts with `autoFocus` takes the focus only after the
   batch, and a blur before it makes the keyboard hide and come back.
+  A tap would focus a disabled field too, for the core to blur at once: its `EditText.requestFocus` refuses, by the
+  `disabled` prop of it and the views around it (`ViewProps::disabled`), not by an `accessibilityState` alone.
 - **Android, focusing a view that is not shown**: `requestFocus` fails on a view that is not shown, and a page's
   `focus()` (from a timer of the render, say) can arrive in the batch that pushes it, the engine merging a wake-up's
   commits into one batch, whose commands run before `finishNavigation` places the page (a transition shader also
@@ -1526,7 +1532,8 @@ Things that were found the hard way. Read the section of the area you change bef
 - **Child windows cover everything a window draws** (the "airspace" limit): web views are WebView2 composition
   controllers in the window's DirectComposition tree for this reason (`compose.rs`); native components that bring an
   `HWND` of their own still cover NSH content (one that brings a composition visual instead,
-  `NativeComponent::visual`, is stacked in order). Offscreen drawings of the window have no web views or composed
+  `NativeComponent::visual`, is stacked in order; an embedded `AppView` returned from `window()` likewise stacks in the
+  host's composition while its window keeps input, passing the pointer to the host where host content covers it). Offscreen drawings of the window have no web views or composed
   components: the test agent's screenshots capture them (`PrintWindow` with `PW_RENDERFULLCONTENT`). A window has one
   composition target below its child windows and one above them; a `Windows.UI.Composition` brush (the host backdrop
   of `windows={{ backdrop }}`) needs a target of its own, so NSH's tree moves above the child windows while one

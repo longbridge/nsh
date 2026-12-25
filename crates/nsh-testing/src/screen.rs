@@ -399,6 +399,9 @@ struct View {
     /// soft-wrapped line's later parts): a copy joins them with nothing
     /// between.
     continues_text: bool,
+    /// Horizontal auto margins expanding a text view's selection hit box
+    /// (`ViewProps::selection_margins`).
+    selection_margins: (Points, Points),
     /// Every line a selectable view shows (`ViewProps::selection_document`).
     selection_document: Option<nsh_core::selection::SelectionDocument>,
     /// The line of it a text shows (`ViewProps::document_line`).
@@ -984,6 +987,7 @@ impl Screen {
                 view.long_press_delay = props.long_press_delay;
                 view.selectable_view = props.selectable_view;
                 view.continues_text = props.continues_text;
+                view.selection_margins = props.selection_margins;
                 view.selection_document
                     .clone_from(&props.selection_document);
                 view.document_line = props.document_line;
@@ -3047,7 +3051,7 @@ impl Screen {
     pub(crate) fn area_texts(&self, area: NodeId) -> Vec<AreaText> {
         nsh_core::selection::list_texts(&AreaViews(self), &area)
             .into_iter()
-            .map(|t| (t.view, t.text, t.frame, t.marker))
+            .map(|t| (t.view, t.text, t.frame, t.hit_frame, t.marker))
             .collect()
     }
 
@@ -4971,6 +4975,7 @@ pub(crate) type AreaText = (
     NodeId,
     Arc<nsh_core::AttributedText>,
     Bounds<Points>,
+    Bounds<Points>,
     Option<String>,
 );
 
@@ -5000,6 +5005,13 @@ impl nsh_core::selection::TextTree for AreaViews<'_> {
                 out.push((child, Bounds::new(b.origin - origin, b.size)));
             }
         }
+    }
+
+    fn selection_margins(&self, id: &NodeId) -> (Points, Points) {
+        self.0
+            .nodes
+            .get(id)
+            .map_or((Points::ZERO, Points::ZERO), |v| v.selection_margins)
     }
 }
 

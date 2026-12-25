@@ -221,8 +221,13 @@ bubble back up. What NSH adds:
   `KeyCommand` and stops the key, else lets GTK go on. The window key path dispatches application-menu shortcuts
   (`chrome.rs`) after app bindings and a custom view's capture decision, before native defaults. Exact layout
   matches precede Latin-group fallbacks. Ctrl+Q, Alt+F4 and F11 cannot be bound; built with `dev`,
-  Ctrl+R gets no shortcut (the dev host reloads). GDK does not mark auto-repeats: a binding without `repeat` fires
-  once until the window's capture-phase key controller sees a release.
+  Ctrl+R gets no shortcut (the dev host reloads). In a field, the key a binding takes goes to the field's input method
+  first (`text_input::input_method_takes`): one that composes in a window of its own shows the field nothing, and its
+  keys are not the app's. That it reports a key as taken is not enough: GTK's own input method commits every letter
+  itself, and the Fcitx and IBus modules hand it what theirs leave. A key that is only typed as its own character runs
+  the binding, and the character is kept from the field; in a masked field it is typed and the binding does not run.
+  GDK does not mark auto-repeats: a binding without `repeat` fires once until the window's capture-phase key
+  controller sees a release.
 - **Focus**: Tab / Shift+Tab is GTK's, in screen order (GTK sorts a container's children by position); hidden screens
   are not child visible, and the views under the newest dialog cannot take the focus. Closing or releasing a dialog
   restores the prior keyboard focus inside its window when no other control has taken it and no newer modal remains

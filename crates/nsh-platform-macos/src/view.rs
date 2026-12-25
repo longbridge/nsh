@@ -5703,10 +5703,15 @@ impl NshView {
             return false;
         }
         let s = self.state();
+        let props_ok = s.props.is_none() || *s.props() == *ViewState::default_props() || {
+            let mut props = s.props().clone();
+            props.selection_margins = Default::default();
+            props == *ViewState::default_props()
+        };
         // Shown by its content layer alone, it has no layer to decorate.
         crate::decor::bare(&s)
             && leaf_events(s.events)
-            && (s.props.is_none() || *s.props() == *ViewState::default_props())
+            && props_ok
             && s.tracked == 0
             && s.natives().is_empty()
             && s.input_count == 0

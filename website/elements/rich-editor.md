@@ -707,6 +707,8 @@ const paste = new RichEditorPlugin("paste")
 - `handlePaste(slice, clipboard)` returning `true` means the app handled the paste and the editor inserts nothing.
   `clipboard` is `{ text, html }`, what the clipboard held: an app that reads Word or Google Docs HTML, Markdown or a
   link in its own way inserts the result itself (`editor.run(insertContent(...))`) and returns `true`.
+  It is also asked about a paste with nothing to insert: `slice` then has no `content`, and `transformPasted` does not
+  run. Some terminals send such a paste, with `text` and `html` empty, when the clipboard has only an image.
 
 An app that cleans up the clipboard's HTML itself (Word's lists, Google Docs' wrapper, Markdown turned into HTML)
 hands the result on with `editor.pasteHTML(html)` and returns `true`; plain text goes on with `editor.pasteText(text)`.

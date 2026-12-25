@@ -598,6 +598,12 @@ pub(crate) struct AndroidConfig {
     /// and AAR libraries.
     #[serde(skip)]
     pub(crate) crate_permission_owners: std::collections::BTreeMap<String, String>,
+    /// Hardware and software features the manifest declares
+    /// (`<uses-feature>`): each entry is either a feature's full name, which
+    /// the app then requires, or an object `{ name, required? }`. The app's
+    /// crates add theirs after the app's ([`crate::module_meta`]).
+    #[serde(default)]
+    pub(crate) features: Vec<AndroidFeature>,
     /// Elements of the manifest's `<queries>`: `<intent>`, `<package>` and
     /// `<provider>`, one balanced element each. The app's crates add theirs
     /// after the app's ([`crate::module_meta`]).
@@ -650,6 +656,16 @@ impl AndroidConfig {
             } else {
                 out.push(perm);
             }
+        }
+        Ok(out)
+    }
+
+    /// `features`, checked, each name once: required when any entry of it is.
+    pub(crate) fn features(&self) -> anyhow::Result<Vec<AndroidFeature>> {
+        let mut out = Vec::with_capacity(self.features.len());
+        for entry in &self.features {
+            entry.check("nsh.json android.features")?;
+            merge_android_feature(&mut out, entry.clone());
         }
         Ok(out)
     }
@@ -920,6 +936,120 @@ impl<'de> Deserialize<'de> for AndroidPermission {
                     name,
                     max_sdk_version: max_sdk_version.flatten(),
                     uses_permission_flags: uses_permission_flags.flatten(),
+                })
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// One `<uses-feature>` entry of `android.features` (`nsh.json` or
+/// `[package.metadata.nsh.android]`): a plain name
+/// (`"android.hardware.camera.any"`), which is required, or
+/// `{ "name": "android.hardware.camera.any", "required": false }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AndroidFeature {
+    /// The full name.
+    pub(crate) name: String,
+    /// `android:required`: stores offer the app only to devices with the
+    /// feature. `true` when the entry leaves it out, as in a manifest.
+    pub(crate) required: bool,
+    /// The crate that declared it; `None` for the app's own `nsh.json`,
+    /// whose word on a feature is final.
+    pub(crate) owner: Option<String>,
+}
+
+impl AndroidFeature {
+    /// Refuses a name that is not a feature's full one. Unlike a
+    /// permission's, a bare name has no one meaning: Android's features are
+    /// under `android.hardware` and `android.software` both.
+    pub(crate) fn check(&self, at: &str) -> anyhow::Result<()> {
+        let part = |part: &str| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        };
+        if !self.name.contains('.') || !self.name.split('.').all(part) {
+            bail!(
+                "{at}: `{}` is not a feature's full name (`android.hardware.camera.any`)",
+                self.name
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Adds `incoming` to `list`: a feature that is there already becomes
+/// required when `incoming` requires it, as Android's manifest merger has it.
+pub(crate) fn merge_android_feature(list: &mut Vec<AndroidFeature>, incoming: AndroidFeature) {
+    match list.iter_mut().find(|have| have.name == incoming.name) {
+        Some(have) if incoming.required && !have.required => *have = incoming,
+        Some(_) => {}
+        None => list.push(incoming),
+    }
+}
+
+impl<'de> Deserialize<'de> for AndroidFeature {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        /// The fields as they are written: one of a wrong type fails the
+        /// entry, not the field alone, which would turn an optional feature
+        /// into a required one.
+        #[derive(Deserialize)]
+        struct Entry {
+            #[serde(default)]
+            name: serde_json::Value,
+            #[serde(default)]
+            required: serde_json::Value,
+        }
+
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = AndroidFeature;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a feature name string or an object with `name`")
+            }
+
+            fn visit_str<E>(self, name: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(AndroidFeature {
+                    name: name.to_owned(),
+                    required: true,
+                    owner: None,
+                })
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                use serde::de::Error;
+                let entry = Entry::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                let name = entry
+                    .name
+                    .as_str()
+                    .ok_or_else(|| A::Error::custom("a feature has a string `name`"))?;
+                let required = match entry.required {
+                    serde_json::Value::Null => true,
+                    serde_json::Value::Bool(required) => required,
+                    _ => {
+                        return Err(A::Error::custom(format!(
+                            "`{name}`: `required` is `true` or `false`"
+                        )));
+                    }
+                };
+                Ok(AndroidFeature {
+                    name: name.to_owned(),
+                    required,
+                    owner: None,
                 })
             }
         }
@@ -2996,6 +3126,7 @@ fn package_android(
     let min_sdk = config.android.min_sdk()?;
     let screen_orientation = config.android.screen_orientation()?;
     let permissions = config.android.permissions()?;
+    let features = config.android.features()?;
     let apk_path = android_output_path(options.out, name, options.format.extension());
     let version = config.version.as_deref().unwrap_or("1.0.0");
     // `android/res/` next to `nsh.json`: the app's own resources.
@@ -3035,6 +3166,7 @@ fn package_android(
             manifest_placeholders: Some(&config.android.manifest_placeholders),
             permissions: &permissions,
             permission_owners: Some(&config.android.crate_permission_owners),
+            features: &features,
             queries: &config.android.queries,
             application: &config.android.application,
             schemes: &config.schemes,
@@ -6489,6 +6621,68 @@ mod tests {
                 AndroidPermission::new("android.permission.BLUETOOTH_CONNECT"),
             ]
         );
+    }
+
+    #[test]
+    fn android_features_are_required_unless_an_entry_says_otherwise() {
+        let feature = |name: &str, required| AndroidFeature {
+            name: name.into(),
+            required,
+            owner: None,
+        };
+        // A malformed entry goes whole: without its `required`, an optional
+        // feature would become a required one.
+        let (config, ignored) = parse_config(
+            r#"{ "android": { "features": [
+                "android.hardware.nfc",
+                { "name": "android.hardware.camera.any", "required": false, "version": 3 },
+                { "name": "android.hardware.camera", "required": "false" },
+                { "name": "android.hardware.bluetooth_le", "required": null },
+                { "required": false },
+                7,
+                { "name": "android.hardware.location", "required": false },
+                "android.hardware.location"
+            ] } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.android.features().unwrap(),
+            [
+                feature("android.hardware.nfc", true),
+                feature("android.hardware.camera.any", false),
+                feature("android.hardware.bluetooth_le", true),
+                // Declared twice: required by one of them.
+                feature("android.hardware.location", true),
+            ]
+        );
+        for part in [
+            "unknown key `android.features.1.version`",
+            "`android.hardware.camera`: `required` is `true` or `false`",
+            "a feature has a string `name`",
+            "expected a feature name string or an object with `name`",
+        ] {
+            assert!(
+                ignored.iter().any(|w| w.contains(part)),
+                "{part}: {ignored:?}"
+            );
+        }
+        assert_eq!(ignored.len(), 4, "{ignored:?}");
+
+        // Only a full name reaches the manifest.
+        for bad in [
+            "",
+            "camera",
+            "android..camera",
+            "android.hardware.camera ",
+            "android.hardware.camera\"/><application",
+        ] {
+            let config = crate::package::AndroidConfig {
+                features: vec![feature(bad, true)],
+                ..Default::default()
+            };
+            let err = config.features().unwrap_err().to_string();
+            assert!(err.contains("nsh.json android.features"), "{bad:?}: {err}");
+        }
     }
 
     #[test]

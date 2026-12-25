@@ -387,6 +387,10 @@ pub(crate) struct Apk<'a> {
     /// mapped to their owning crate. Entries absent from this map have
     /// explicit app provenance and take precedence over AAR libraries.
     pub(crate) permission_owners: Option<&'a BTreeMap<String, String>>,
+    /// The features the app and its crates declare (`android.features`),
+    /// each once: the app's own word on one overrides crates and AAR
+    /// libraries.
+    pub(crate) features: &'a [crate::package::AndroidFeature],
     /// Elements the app's crates add to the manifest's `<queries>`
     /// ([`crate::module_meta`]): the other apps they start.
     pub(crate) queries: &'a [String],
@@ -1354,9 +1358,28 @@ fn manifest_xml(
             xml
         })
         .collect();
+    // With libraries they are in `additions.top`, merged with theirs.
+    let features: String = if additions.merged_crate_permissions {
+        String::new()
+    } else {
+        apk.features
+            .iter()
+            .map(|feature| {
+                let required = if feature.required {
+                    ""
+                } else {
+                    " android:required=\"false\""
+                };
+                format!(
+                    "\n    <uses-feature android:name=\"{}\"{required} />",
+                    xml_attribute(&feature.name)
+                )
+            })
+            .collect()
+    };
     let receiver = receiver_permission(apk.package);
     let permissions = format!(
-        "\n    <!-- Keeps the receivers registered at run time to the app before\n        Android 13, as `RECEIVER_NOT_EXPORTED` does from 13. -->\n    <permission android:name=\"{receiver}\" android:protectionLevel=\"signature\" />\n    <uses-permission android:name=\"{receiver}\" />{permissions}{}",
+        "\n    <!-- Keeps the receivers registered at run time to the app before\n        Android 13, as `RECEIVER_NOT_EXPORTED` does from 13. -->\n    <permission android:name=\"{receiver}\" android:protectionLevel=\"signature\" />\n    <uses-permission android:name=\"{receiver}\" />{permissions}{features}{}",
         additions.top
     );
     // A link opens the running app (`onNewIntent`), not another activity in
@@ -2857,6 +2880,7 @@ mod tests {
             manifest_placeholders: Some(&NO_PLACEHOLDERS),
             permissions: &[],
             permission_owners: None,
+            features: &[],
             queries: &[],
             application: &[],
             schemes: &[],
