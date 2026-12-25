@@ -326,6 +326,12 @@ final class TextBox extends android.view.ViewGroup implements Node {
     @Override
     public boolean performClick() {
         super.performClick();
+        if (keyClick && focusedLink != 0) {
+            for (int kind : new int[] {Native.PRESS_IN, Native.PRESS_OUT, Native.PRESS}) {
+                if (linkWants(focusedLink, kind)) mounter.event(focusedLink, kind);
+            }
+            return true;
+        }
         int link = mounter.wants(id, Native.PRESS) ? -1 : onlyLink();
         if (link >= 0) pressLink(link);
         else if (press != null) press.click();
@@ -434,16 +440,95 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /** Pressable spans: (start, end, node) triples in UTF-16 offsets, and their events. */
     private int[] links = new int[0];
     private long[] linkEvents = new long[0];
+    /** Which of them Tab stops at ({@code TextLink::focus_stop}). */
+    private boolean[] linkStops = new boolean[0];
+    /**
+     * The link (its node) that has the keyboard focus while this text has Android's, 0 for the text itself: a link has
+     * no view to take it ({@link Mounter#moveFocus}).
+     */
+    int focusedLink;
 
-    void setLinks(int[] links, long[] events) {
+    void setLinks(int[] links, long[] events, boolean[] stops) {
         this.links = links;
         this.linkEvents = events;
-        if (spokenLinks != null) spokenLinks.removeIf(link -> !hasLink(link.node));
+        this.linkStops = stops;
+        if (spokenLinks != null) spokenLinks.removeIf(link -> linkIndex(link.node) < 0);
     }
 
-    private boolean hasLink(int node) {
-        for (int i = 0; i < linkEvents.length; i++) if (linkNode(i) == node) return true;
-        return false;
+    /** The link with the focus is {@code link}: drawn highlighted, as Android's own texts draw a link with the focus. */
+    void focusLink(int link) {
+        if (focusedLink == link) return;
+        focusedLink = link;
+        invalidate();
+    }
+
+    private int linkIndex(int node) {
+        for (int i = 0; i < linkEvents.length; i++) {
+            if (linkNode(i) == node) return i;
+        }
+        return -1;
+    }
+
+    boolean linkWants(int node, int kind) {
+        int i = linkIndex(node);
+        return i >= 0 && (linkEvents[i] & (1L << kind)) != 0;
+    }
+
+    /** Whether Tab stops at the link: some of its characters show, which {@code numberOfLines} can cut away. */
+    boolean linkStop(int node) {
+        int i = linkIndex(node);
+        return i >= 0 && linkStops[i] && linkBounds(node) != null;
+    }
+
+    /** The links Tab stops at (their nodes) in text order, one inside another after the one around it. */
+    int[] linkStops() {
+        int count = 0;
+        int[] nodes = new int[linkStops.length];
+        for (int i = 0; i < linkStops.length; i++) {
+            if (!linkStop(linkNode(i))) continue;
+            int at = count++;
+            // The core lists a link after those inside it.
+            for (; at > 0; at--) {
+                int before = linkIndex(nodes[at - 1]);
+                int order = Integer.compare(links[before * 3], links[i * 3]);
+                if (order == 0) order = Integer.compare(links[i * 3 + 1], links[before * 3 + 1]);
+                if (order <= 0) break;
+                nodes[at] = nodes[at - 1];
+            }
+            nodes[at] = linkNode(i);
+        }
+        return java.util.Arrays.copyOf(nodes, count);
+    }
+
+    /** The bounds (view pixels) of the link's characters that show, or null when none does. */
+    android.graphics.Rect linkBounds(int node) {
+        int i = linkIndex(node);
+        if (i < 0 || layout == null) return null;
+        float[] boxes = TextLayouts.rangeRects(layout, links[i * 3], links[i * 3 + 1], 1f);
+        android.graphics.RectF all = new android.graphics.RectF();
+        for (int b = 0; b + 3 < boxes.length; b += 4) {
+            if (boxes[b + 1] < shownHeight) {
+                all.union(boxes[b], boxes[b + 1], boxes[b] + boxes[b + 2], Math.min(boxes[b + 1] + boxes[b + 3], shownHeight));
+            }
+        }
+        if (all.isEmpty()) return null;
+        all.offset(contentX, contentY);
+        android.graphics.Rect bounds = new android.graphics.Rect();
+        all.roundOut(bounds);
+        return bounds;
+    }
+
+    /** Whether a key's release presses now: Return and Space press the link with the focus, a screen reader the text. */
+    private boolean keyClick;
+
+    @Override
+    public boolean onKeyUp(int code, android.view.KeyEvent e) {
+        keyClick = true;
+        try {
+            return super.onKeyUp(code, e);
+        } finally {
+            keyClick = false;
+        }
     }
 
     boolean hasLinks() {
@@ -657,6 +742,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
         drawBackgrounds(canvas);
         if (areaStart >= 0) highlight(canvas, Math.min(areaStart, layout.getText().length()),
                 Math.min(areaEnd, layout.getText().length()));
+        int focused = focusedLink != 0 ? linkIndex(focusedLink) : -1;
+        if (focused >= 0) highlight(canvas, links[focused * 3], Math.min(links[focused * 3 + 1], layout.getText().length()));
         canvas.restoreToCount(clipped);
         if (decor.clipsBackgroundToText()) {
             // `backgroundClip: "text"`: the glyphs drawn into a layer, then the

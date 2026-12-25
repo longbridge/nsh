@@ -250,13 +250,14 @@ pub(crate) fn encode(
                     e.float(v);
                 }
                 // Pressable spans: start, end, node, events (four ints,
-                // lowest first).
+                // lowest first), whether it is a stop of Tab.
                 e.int(text.links.len() as i32);
                 for l in &text.links {
                     e.int(l.start as i32);
                     e.int(l.end as i32);
                     e.int(l.node as i32);
                     mask(&mut e, l.events);
+                    e.bool(l.focus_stop);
                 }
                 // `selectable`: 1 asked for, 0 refused (`false`: out of
                 // selectable views too), 2 unset.
