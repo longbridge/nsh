@@ -3788,6 +3788,88 @@ fn offset_now(app: &mut Headless) -> f32 {
         .expect("the offset reads")
 }
 
+/// An editor of `lines` long lines in a page that scrolls. The text says how
+/// far the page and the editor are.
+#[derive(Clone, PartialEq, Props)]
+struct InPageProps {
+    lines: usize,
+}
+
+#[component]
+fn InPage(props: InPageProps) -> impl IntoElement {
+    let (page, at) = (signal(0.0), signal((0.0, 0.0)));
+    let lines: Vec<String> = (0..props.lines)
+        .map(|i| format!("line {i} {}", "word ".repeat(40)))
+        .collect();
+    view()
+        .h(px(300.0))
+        .child(text(move || {
+            let (x, y) = at.get();
+            format!("Page {} editor {x}, {y};", page.get())
+        }))
+        .child(
+            scroll()
+                .flex_1()
+                .on_scroll(move |e: &ScrollEvent| page.set(e.offset.y.0))
+                .child(
+                    editor()
+                        .test_id("editor")
+                        .h(px(200.0))
+                        .default_value(lines.join("\n"))
+                        .scroll_beyond_last_line(false)
+                        .on_scroll(move |e: &EditorEvent| {
+                            if let EditorEvent::Scroll(offset, ..) = e {
+                                at.set((offset.x.0, offset.y.0));
+                            }
+                        }),
+                )
+                .child(view().test_id("below").h(px(900.0))),
+        )
+}
+
+/// The page's offset and the editor's.
+fn offsets_in_page(app: &mut Headless) -> (f32, f32, f32) {
+    app.wait(Duration::from_millis(50)).unwrap();
+    let texts = app.screen().texts();
+    let said = texts.iter().find(|t| t.starts_with("Page ")).unwrap();
+    let n: Vec<f32> = said
+        .split([' ', ',', ';'])
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    (n[0], n[1], n[2])
+}
+
+/// A diagonal wheel moves the text both ways; at the last line, or where
+/// all the lines show, the page around the editor scrolls instead.
+#[test]
+fn wheels_over_an_editor_move_both_axes_and_pass_on_to_the_page() {
+    let shown = |app: &mut Headless| {
+        app.wait_for("Page 0 editor 0, 0;").unwrap();
+        app.wait_for("text:1").unwrap();
+    };
+    let mut app = start_sized::<InPage>(InPageProps { lines: 80 }, 600.0, 300.0);
+    shown(&mut app);
+    assert_eq!(offsets_in_page(&mut app), (0.0, 0.0, 0.0));
+    app.wheel("id:editor", point(px(100.0), px(120.0))).unwrap();
+    assert_eq!(offsets_in_page(&mut app), (0.0, 100.0, 120.0));
+    app.wheel("id:editor", point(px(0.0), px(9000.0))).unwrap();
+    let (page, x, end) = offsets_in_page(&mut app);
+    assert!(
+        page == 0.0 && x == 100.0 && end > 1000.0,
+        "{page} {x} {end}"
+    );
+    app.wheel("id:editor", point(px(30.0), px(40.0))).unwrap();
+    assert_eq!(offsets_in_page(&mut app), (40.0, 130.0, end));
+    // A drift to the side leaves the text where it is.
+    app.wheel("id:editor", point(px(5.0), px(40.0))).unwrap();
+    assert_eq!(offsets_in_page(&mut app), (80.0, 130.0, end));
+
+    let mut app = start_sized::<InPage>(InPageProps { lines: 2 }, 600.0, 300.0);
+    shown(&mut app);
+    app.wheel("id:editor", point(px(0.0), px(40.0))).unwrap();
+    assert_eq!(offsets_in_page(&mut app), (40.0, 0.0, 0.0));
+}
+
 /// The line at the top stays there while the rows wrap to a new width,
 /// until the reader scrolls or the app edits the text.
 #[test]

@@ -26,7 +26,7 @@ Every tag is a component in scope (`native-pipeline.md`): the primitives `View`,
 
 On Android the same elements map to `Box` (ViewGroup), `TextBox`, `ImageBox`, `ScrollBox` (ScrollView), `InputBox` (EditText),
 `StackBox` (pages with a Toolbar, predictive back, a flight layer for a `shared` page's heroes), `ModalHost` (a Dialog),
-`WebBox` (android.webkit.WebView) and `VideoBox` (MediaPlayer on a TextureView, MediaController); both are `WidgetBox`es.
+`WebBox` (android.webkit.WebView) and `VideoBox` (MediaPlayer on a TextureView, `VideoControls` in it); both are `WidgetBox`es.
 Every host element and `nsh/base` component is typed in `.nsh/types/nsh/types.d.ts` and the declarations of the runtime's
 modules and `nsh/base` (made from the Rust tables: `tooling.md`).
 
@@ -334,7 +334,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   chart, a slider, a list that moves its selection) sets it on a view that takes no presses, so a pressable around it
   (a card that opens a page) keeps its presses; it must not listen to `onPress` just to be focusable, which would
   swallow them. `focusable={false}` keeps a pressable out: a backdrop that closes a popover, rows a list moves between
-  with the arrow keys. A disabled view is never a stop; inputs that edit always are. A stop hears `onFocus` /
+  with the arrow keys. A disabled view is never a stop; inputs that edit always are. A
+  focused input that is disabled, itself or by a view around it, is blurred by the core (`Core::blur_disabled_input`):
+  UIKit, Android and AppKit leave its field editing. A stop hears `onFocus` /
   `onBlur` (`EventKind::Focus` / `Blur`, as inputs do) when the keyboard focus reaches and leaves it: AppKit's first
   responder, the browser's `:focus-visible`; the headless driver's Tab moves it the same way there. Any view hears `onFocusIn` / `onFocusOut` (`EventKind::FocusIn` / `FocusOut`, raised by the core as the view enters and leaves `focus-within`; Rust's `ElementRef::on_focus_in` / `on_focus_out`) when the focus comes into it from outside and leaves it, not as it moves between the views inside: a panel notes where its focus was and puts it back later with `ref.focus()`. Return and Space
   press the focused stop only when it takes presses; a stop that takes none hears its keys through the keymap (`on_key`
@@ -557,7 +559,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   answers itself (`view.rs`); iOS a pressed toggle carries the selected trait (UIKit's toggle
   trait is iOS 17's), mixed, `current` and `invalid` are spoken in the value (an input's `invalid` in the hint, its value
   being its text: with VoiceOver's hints turned off it is not spoken), `group` / `region` / `navigation` / `tree` /
-  `toolbar` are semantic-group containers named by their label (never one element hiding their content), no level; Android a toggle
+  `toolbar` are semantic-group containers named by their label (never one element hiding their content), and so are
+  `alert` / `status` / `table` / `grid` unless they hold no element, when a labelled one is an element itself
+  (`native_view.rs` `is_element`), no level; Android a toggle
   is a checkable `ToggleButton`, `current` and mixed go in the state description, `invalid` there too and in
   `setContentInvalid`, roles without a widget class in the
   role description, no level, an input's on its `EditText` with its name in the hint text; Windows a toggle has the Toggle pattern (and "toggle button"), landmarks

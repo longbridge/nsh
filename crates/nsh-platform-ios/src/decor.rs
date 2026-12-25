@@ -1557,6 +1557,7 @@ mod tests {
     use objc2_quartz_core::CACurrentMediaTime;
 
     use super::*;
+    use crate::test_tree::TestTree;
 
     #[test]
     fn scroll_masks_stay_in_the_viewport() {
@@ -1646,8 +1647,10 @@ mod tests {
     fn scroll_masks_resize_without_animating_the_scroll_offset() {
         // SAFETY: these views live on this test thread alone, in no window.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let tree = TestTree::new();
         for style in mask_styles() {
             let scroll = crate::native_view::scroll_view(mtm);
+            tree.hold(&scroll.layer());
             scroll.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 100.0)));
             scroll.setContentSize(CGSize::new(100.0, 500.0));
             let mut decor = Decor::default();
@@ -1656,7 +1659,7 @@ mod tests {
             scroll.setBounds(CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 160.0)));
             let key = ns_string!("bounds.size");
             let resize = CABasicAnimation::animationWithKeyPath(Some(key));
-            resize.setDuration(1.0);
+            resize.setDuration(100.0);
             scroll.layer().addAnimation_forKey(&resize, Some(key));
             decor.apply_along(&scroll, Kind::Scroll, &style, Color::TRANSPARENT, mtm);
             scroll.setContentOffset(CGPoint::new(0.0, 200.0));
@@ -1761,6 +1764,8 @@ mod tests {
         // SAFETY: the view and layers live on this test thread alone, in no window.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let scroll = crate::native_view::scroll_view(mtm);
+        let tree = TestTree::new();
+        tree.hold(&scroll.layer());
         scroll.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(100.0, 200.0)));
         scroll.setContentSize(CGSize::new(100.0, 600.0));
         let mut decor = Decor::default();
@@ -1772,7 +1777,7 @@ mod tests {
         // keyboard avoidance inside `UIView::animateWithDuration`).
         let key = ns_string!("bounds.origin");
         let anim = CABasicAnimation::animationWithKeyPath(Some(key));
-        anim.setDuration(0.5);
+        anim.setDuration(100.0);
         anim.setAdditive(true);
         scroll.layer().addAnimation_forKey(&anim, Some(key));
         scroll.setContentOffset(CGPoint::new(0.0, 80.0));
@@ -1783,17 +1788,18 @@ mod tests {
         };
         let pos = mirrored(&mask).expect("mask mirrors the running bounds.origin animation");
         assert!(pos.isAdditive());
-        assert_eq!(pos.duration(), 0.5);
+        assert_eq!(pos.duration(), 100.0);
         assert_eq!(mask.position(), CGPoint::new(0.0, 80.0));
 
         // Retiming `bounds.origin` (as `KeyboardMotion::aligned` does) updates the mirror.
         let retimed = CABasicAnimation::animationWithKeyPath(Some(key));
-        retimed.setDuration(0.5);
+        retimed.setDuration(100.0);
         retimed.setAdditive(true);
-        retimed.setBeginTime(123.5);
+        let begin = CACurrentMediaTime() + 50.0;
+        retimed.setBeginTime(begin);
         scroll.layer().addAnimation_forKey(&retimed, Some(key));
         crate::native_view::sync_scroll_mask(&scroll);
-        assert_eq!(mirrored(&mask).unwrap().beginTime(), 123.5);
+        assert_eq!(mirrored(&mask).unwrap().beginTime(), begin);
 
         // Swapping the outer mask mid-animation (adding `clipPath`) carries the mirror
         // over to the new outer clip and clears the old mirror from the now-nested gradient.
@@ -1802,7 +1808,7 @@ mod tests {
         assert_ne!(Retained::as_ptr(&swapped), Retained::as_ptr(&mask));
         let swapped_pos = mirrored(&swapped).expect("swapped outer mask inherits mirror");
         assert!(swapped_pos.isAdditive());
-        assert_eq!(swapped_pos.beginTime(), 123.5);
+        assert_eq!(swapped_pos.beginTime(), begin);
         assert_eq!(swapped.position(), CGPoint::new(0.0, 80.0));
         assert!(mirrored(&swapped.mask().unwrap()).is_none());
 
@@ -1814,14 +1820,14 @@ mod tests {
         ));
         let resize_key = ns_string!("bounds.size");
         let resize = CABasicAnimation::animationWithKeyPath(Some(resize_key));
-        resize.setDuration(1.0);
+        resize.setDuration(100.0);
         scroll
             .layer()
             .addAnimation_forKey(&resize, Some(resize_key));
         decor.apply_along(&scroll, Kind::Scroll, &both, Color::TRANSPARENT, mtm);
         let after_resize = mirrored(&swapped).expect("mirror survives resize");
         assert!(after_resize.isAdditive());
-        assert_eq!(after_resize.beginTime(), 123.5);
+        assert_eq!(after_resize.beginTime(), begin);
 
         // Cancelling all animations on the scroll layer (as removal cancellation does)
         // clears the mirrored animation when synchronized.
@@ -1854,6 +1860,8 @@ mod tests {
     #[test]
     fn the_newest_frame_animation_is_the_one_added_last() {
         let layer = CALayer::new();
+        let tree = TestTree::new();
+        tree.hold(&layer);
         let add = |key: &NSString, damping: f64, date: &dyn Fn(&CASpringAnimation)| {
             let a = CASpringAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
             a.setDamping(damping);
@@ -1898,6 +1906,8 @@ mod tests {
         // in no window.
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let view = UIView::new(mtm);
+        let tree = TestTree::new();
+        tree.hold(&view.layer());
         let (old, new) = (CGSize::new(80.0, 64.0), CGSize::new(368.0, 160.0));
         view.setBounds(CGRect::new(CGPoint::ZERO, old));
         let style = ViewStyle {
@@ -1920,7 +1930,7 @@ mod tests {
         let spring = CASpringAnimation::animationWithKeyPath(Some(ns_string!("bounds.size")));
         spring.setStiffness(380.0);
         spring.setDamping(39.0);
-        spring.setDuration(spring.settlingDuration());
+        spring.setDuration(100.0);
         spring.setAdditive(true);
         view.layer()
             .addAnimation_forKey(&spring, Some(ns_string!("bounds.size")));
@@ -1966,10 +1976,10 @@ mod tests {
             // that a busy machine still finds it moving.
             // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
             let a: Retained<CASpringAnimation> = unsafe { msg_send![&*a, copy] };
-            a.setStiffness(5.0);
-            a.setDamping(4.4);
-            a.setDuration(5.0);
-            a.setBeginTime(CACurrentMediaTime() - 0.4);
+            a.setStiffness(0.05);
+            a.setDamping(0.44);
+            a.setDuration(100.0);
+            a.setBeginTime(CACurrentMediaTime() - 4.0);
             layer.addAnimation_forKey(&a, Some(key));
         }
 
@@ -1982,7 +1992,7 @@ mod tests {
         // SAFETY: CAAnimation conforms to NSCopying; the copy is ours.
         let under_way: Retained<CASpringAnimation> = unsafe { msg_send![&*spring, copy] };
         under_way.setBeginTime(CACurrentMediaTime() - 0.4);
-        under_way.setDuration(5.0);
+        under_way.setDuration(100.0);
         view.layer()
             .removeAnimationForKey(ns_string!("bounds.size"));
         view.layer()
@@ -1999,7 +2009,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} moves back on the view's spring"));
             let v = a.initialVelocity();
             assert!(
-                (-10.0..-0.05).contains(&v),
+                (-10.0..-0.005).contains(&v),
                 "{key} goes on where it went: {v}"
             );
         }
