@@ -119,11 +119,66 @@ fn wide_cells_intact(row: &[Cell]) -> bool {
     })
 }
 
+/// The character sets printing uses: G0 and G1, each ASCII or DEC's line
+/// drawing set, and which of them is in use (SI and SO choose it).
+#[derive(Debug, Clone, Copy, Default)]
+struct Charsets {
+    /// Whether G0 and G1 are the line drawing set.
+    drawing: [bool; 2],
+    g1: bool,
+}
+
+impl Charsets {
+    /// The character `ch` prints: a line or a symbol for the letters of
+    /// DEC's special graphics, which programs draw their boxes with.
+    fn map(self, ch: char) -> char {
+        if !self.drawing[usize::from(self.g1)] {
+            return ch;
+        }
+        match ch {
+            '_' => ' ',
+            '`' => '◆',
+            'a' => '▒',
+            'b' => '␉',
+            'c' => '␌',
+            'd' => '␍',
+            'e' => '␊',
+            'f' => '°',
+            'g' => '±',
+            'h' => '␤',
+            'i' => '␋',
+            'j' => '┘',
+            'k' => '┐',
+            'l' => '┌',
+            'm' => '└',
+            'n' => '┼',
+            'o' => '⎺',
+            'p' => '⎻',
+            'q' => '─',
+            'r' => '⎼',
+            's' => '⎽',
+            't' => '├',
+            'u' => '┤',
+            'v' => '┴',
+            'w' => '┬',
+            'x' => '│',
+            'y' => '≤',
+            'z' => '≥',
+            '{' => 'π',
+            '|' => '≠',
+            '}' => '£',
+            '~' => '·',
+            ch => ch,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Saved {
     x: usize,
     y: usize,
     style: TerminalStyle,
+    charsets: Charsets,
 }
 
 struct State {
@@ -139,6 +194,7 @@ struct State {
     /// The last column was printed: the next character wraps first.
     wrap_pending: bool,
     style: TerminalStyle,
+    charsets: Charsets,
     saved: Saved,
     top: usize,
     bottom: usize,
@@ -171,6 +227,7 @@ impl VtEmulator {
                 y: 0,
                 wrap_pending: false,
                 style: TerminalStyle::default(),
+                charsets: Charsets::default(),
                 saved: Saved::default(),
                 top: 0,
                 bottom: rows - 1,
@@ -468,6 +525,7 @@ impl State {
             x: self.x,
             y: self.y,
             style: self.style,
+            charsets: self.charsets,
         };
         match (on, self.primary.take()) {
             (true, None) => {
@@ -482,6 +540,7 @@ impl State {
                 if save_cursor {
                     self.goto(saved.x, saved.y);
                     self.style = saved.style;
+                    self.charsets = saved.charsets;
                 }
             }
             (_, primary) => {
@@ -528,6 +587,7 @@ fn arg(params: &Params, i: usize, default: usize) -> usize {
 
 impl Perform for State {
     fn print(&mut self, ch: char) {
+        let ch = self.charsets.map(ch);
         let width = ch.width().unwrap_or(0);
         if width == 0 {
             return;
@@ -604,6 +664,8 @@ impl Perform for State {
                 self.x = 0;
                 self.wrap_pending = false;
             }
+            0x0e => self.charsets.g1 = true,
+            0x0f => self.charsets.g1 = false,
             _ => {}
         }
     }
@@ -759,6 +821,8 @@ impl Perform for State {
                     self.y = self.y.saturating_sub(1);
                 }
             }
+            ([b'('], set) => self.charsets.drawing[0] = set == b'0',
+            ([b')'], set) => self.charsets.drawing[1] = set == b'0',
             ([], b'c') => {
                 let (cols, rows, max) = (self.cols, self.rows, self.max_scrollback);
                 let events = std::mem::take(&mut self.events);
@@ -787,6 +851,7 @@ impl State {
             x: self.x,
             y: self.y,
             style: self.style,
+            charsets: self.charsets,
         };
     }
 
@@ -794,6 +859,7 @@ impl State {
         let saved = self.saved;
         self.goto(saved.x, saved.y);
         self.style = saved.style;
+        self.charsets = saved.charsets;
     }
 }
 
@@ -870,6 +936,27 @@ mod tests {
         assert_eq!(runs[1].style.fg, Some(TerminalColor::Indexed(200)));
         assert_eq!(runs[2].style.fg, Some(TerminalColor::Rgb(1, 2, 3)));
         assert_eq!(runs[3].style, TerminalStyle::default());
+    }
+
+    #[test]
+    fn line_drawing_characters_draw_lines() {
+        // The top of a box as ncurses sends it with `TERM=xterm-256color`.
+        let mut t = term(8, 3);
+        t.feed(b"\x1b(0lqwqk\x1b(B lq\r\n\x1b(0x~`x\x1b(B|");
+        assert_eq!(screen(&t), ["┌─┬─┐ lq", "│·◆│|", ""]);
+        // As G1, between SO and SI (`TERM=screen` and `TERM=linux`).
+        t.feed(b"\r\n\x1b)0q\x0eqA\x0fq");
+        assert_eq!(screen(&t)[2], "q─Aq");
+        // A saved cursor keeps the character set, and a reset drops it.
+        t.feed(b"\x1b[3;1H\x1b(0\x1b7\x1b(Bq\x1b8q\x1bcq");
+        assert_eq!(screen(&t), ["q", "", ""]);
+    }
+
+    #[test]
+    fn a_saved_cursor_keeps_its_character_set() {
+        let mut t = term(4, 1);
+        t.feed(b"\x1b(0\x1b7\x1b(Bq\x1b8qq");
+        assert_eq!(screen(&t), ["──"]);
     }
 
     #[test]
