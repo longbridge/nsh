@@ -287,6 +287,12 @@ pub(crate) struct AppConfig {
     /// The app's nshm, resolved and linked by `nshm/`.
     #[serde(default, rename = "dependencies")]
     _dependencies: Option<serde_json::Value>,
+    /// An nshm's TSX entry points (`nshm/manifest.rs`).
+    #[serde(default, rename = "exports")]
+    _exports: Option<serde_json::Value>,
+    /// A platform nshm's target name (`nshm/manifest.rs`).
+    #[serde(default, rename = "platform")]
+    _platform: Option<serde_json::Value>,
     /// A Rust app's root component in its crate (`rust_app::RootConfig`).
     #[serde(default, rename = "root")]
     _root: Option<serde_json::Value>,
@@ -7648,6 +7654,27 @@ mod tests {
                 "unknown key `web.futureWebKey`",
             ]
         );
+    }
+
+    #[test]
+    fn nsh_json_accepts_nshm_exports_and_platform_keys() {
+        for manifest in [
+            r#"{
+                "name": "acme-ui",
+                "version": "1.4.0",
+                "nsh": "^0.11",
+                "exports": { "acme-ui": "src/index.tsx" },
+                "dependencies": { "acme-icons": { "github": "acme/icons", "version": "^2" } }
+            }"#,
+            r#"{
+                "name": "nsh-harmony",
+                "version": "0.1.0",
+                "platform": "harmony"
+            }"#,
+        ] {
+            let (_, unknown) = parse_config(manifest).unwrap();
+            assert!(unknown.is_empty(), "{manifest}: {unknown:?}");
+        }
     }
 
     #[test]

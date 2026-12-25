@@ -304,20 +304,24 @@ define_class!(
         /// so this is how a VoiceOver user leaves it.
         #[unsafe(method(accessibilityPerformEscape))]
         fn accessibility_perform_escape(&self) -> bool {
-            let shared = self
-                .ivars()
-                .running
-                .borrow()
-                .as_ref()
-                .map(|r| r.mounter.clone());
-            let taken = shared.is_some_and(|shared| {
-                shared
-                    .get(self.mtm())
-                    .try_borrow()
-                    .is_ok_and(|m| m.as_ref().is_some_and(Mounter::escape))
-            });
-            // SAFETY: calling the superclass implementation.
-            taken || unsafe { msg_send![super(self), accessibilityPerformEscape] }
+            if crate::navigation::escape_modal(self) {
+                true
+            } else {
+                let shared = self
+                    .ivars()
+                    .running
+                    .borrow()
+                    .as_ref()
+                    .map(|r| r.mounter.clone());
+                let taken = shared.is_some_and(|shared| {
+                    shared
+                        .get(self.mtm())
+                        .try_borrow()
+                        .is_ok_and(|m| m.as_ref().is_some_and(Mounter::escape))
+                });
+                // SAFETY: calling the superclass implementation.
+                taken || unsafe { msg_send![super(self), accessibilityPerformEscape] }
+            }
         }
 
         #[unsafe(method(didMoveToWindow))]

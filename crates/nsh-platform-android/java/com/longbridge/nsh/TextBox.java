@@ -8,6 +8,8 @@ import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.style.ClickableSpan;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -66,6 +68,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 || decor.hasAnyDecoration()
                 || getChildCount() > 0
                 || areaStart >= 0
+                || focusedLink != 0
                 || colored
                 || transitioning
                 || getForeground() != null
@@ -326,6 +329,12 @@ final class TextBox extends android.view.ViewGroup implements Node {
     @Override
     public boolean performClick() {
         super.performClick();
+        if (keyClick && focusedLink != 0) {
+            for (int kind : new int[] {Native.PRESS_IN, Native.PRESS_OUT, Native.PRESS}) {
+                if (linkWants(focusedLink, kind)) mounter.event(focusedLink, kind);
+            }
+            return true;
+        }
         int link = mounter.wants(id, Native.PRESS) ? -1 : onlyLink();
         if (link >= 0) pressLink(link);
         else if (press != null) press.click();
@@ -351,21 +360,60 @@ final class TextBox extends android.view.ViewGroup implements Node {
     }
 
     /**
-     * The text as a screen reader takes it: without its hidden runs, and with its links as {@link ClickableSpan}s, which
+     * The text as a screen reader takes it: without its hidden runs, with the words of its inline views in their places
+     * (they are elements of their own beside it), and with its links as {@link ClickableSpan}s, which
      * TalkBack goes through one by one (its Links reading control) and opens.
      */
     private CharSequence spoken() {
         CharSequence text = layout.getText();
-        String shown = TextLayouts.shown(text, 0, text.length());
+        int[] at = inlineAt(text);
+        String[] words = new String[at.length];
+        for (int i = 0; i < at.length; i++) words[i] = words(getChildAt(i));
+        String shown = TextLayouts.copied(text, 0, text.length(), at, words);
         if (!hasLinks()) return shown;
         SpannableString spoken = new SpannableString(shown);
         for (int i = 0; i < linkEvents.length; i++) {
             if (!pressable(i)) continue;
-            int start = TextLayouts.shown(text, 0, links[i * 3]).length();
-            int end = TextLayouts.shown(text, 0, links[i * 3 + 1]).length();
+            int start = TextLayouts.copied(text, 0, links[i * 3], at, words).length();
+            int end = TextLayouts.copied(text, 0, links[i * 3 + 1], at, words).length();
             if (start < end) spoken.setSpan(spokenLink(linkNode(i)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         return spoken;
+    }
+
+    /** Where the inline views are in {@code text}, in their order: none when they are not all there. */
+    private int[] inlineAt(CharSequence text) {
+        int views = getChildCount();
+        if (views == 0 || !(text instanceof Spanned)) return TextLayouts.NO_COPIES;
+        Spanned spanned = (Spanned) text;
+        int[] at = new int[views];
+        int found = 0;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) != '\uFFFC') continue;
+            TextLayouts.Attachment[] here = spanned.getSpans(i, i + 1, TextLayouts.Attachment.class);
+            // One without a height is a span's padding.
+            if (here.length == 0 || here[0].height <= 0) continue;
+            if (found == views) return TextLayouts.NO_COPIES;
+            at[found++] = i;
+        }
+        return found == views ? at : TextLayouts.NO_COPIES;
+    }
+
+    /** What a screen reader says of {@code v} and the views in it. */
+    private static String words(View v) {
+        int important = v.getImportantForAccessibility();
+        if (v.getVisibility() != VISIBLE || important == IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) return "";
+        if (v.getContentDescription() != null) return v.getContentDescription().toString();
+        if (v instanceof TextBox) return ((TextBox) v).layout == null ? "" : ((TextBox) v).spoken().toString();
+        if (!(v instanceof ViewGroup)) return "";
+        StringBuilder all = new StringBuilder();
+        for (int i = 0; i < ((ViewGroup) v).getChildCount(); i++) {
+            String words = words(((ViewGroup) v).getChildAt(i));
+            if (words.isEmpty()) continue;
+            if (all.length() > 0) all.append(' ');
+            all.append(words);
+        }
+        return all.toString();
     }
 
     /** The {@link Link}s a screen reader got, for as long as the text has them. */
@@ -434,16 +482,113 @@ final class TextBox extends android.view.ViewGroup implements Node {
     /** Pressable spans: (start, end, node) triples in UTF-16 offsets, and their events. */
     private int[] links = new int[0];
     private long[] linkEvents = new long[0];
+    /** Which of them Tab stops at ({@code TextLink::focus_stop}). */
+    private boolean[] linkStops = new boolean[0];
+    /**
+     * The link (its node) that has the keyboard focus while this text has Android's, 0 for the text itself: a link has
+     * no view to take it ({@link Mounter#moveFocus}).
+     */
+    int focusedLink;
 
-    void setLinks(int[] links, long[] events) {
+    void setLinks(int[] links, long[] events, boolean[] stops) {
         this.links = links;
         this.linkEvents = events;
-        if (spokenLinks != null) spokenLinks.removeIf(link -> !hasLink(link.node));
+        this.linkStops = stops;
+        if (spokenLinks != null) spokenLinks.removeIf(link -> linkIndex(link.node) < 0);
     }
 
-    private boolean hasLink(int node) {
-        for (int i = 0; i < linkEvents.length; i++) if (linkNode(i) == node) return true;
-        return false;
+    /** The link with the focus is {@code link}: drawn highlighted, as Android's own texts draw a link with the focus. */
+    void focusLink(int link) {
+        if (focusedLink == link) return;
+        focusedLink = link;
+        invalidate();
+    }
+
+    private int linkIndex(int node) {
+        for (int i = 0; i < linkEvents.length; i++) {
+            if (linkNode(i) == node) return i;
+        }
+        return -1;
+    }
+
+    boolean linkWants(int node, int kind) {
+        int i = linkIndex(node);
+        return i >= 0 && (linkEvents[i] & (1L << kind)) != 0;
+    }
+
+    /** Whether Tab stops at the link: some of its characters show, which {@code numberOfLines} can cut away. */
+    boolean linkStop(int node) {
+        int i = linkIndex(node);
+        return i >= 0 && linkStops[i] && linkShows(i);
+    }
+
+    /**
+     * Whether some of link {@code i}'s characters show. Tab asks this of every link in the window, so where nothing
+     * cuts the link's lines, the lines say so: its boxes take far longer.
+     */
+    private boolean linkShows(int i) {
+        int start = links[i * 3], end = links[i * 3 + 1];
+        if (layout == null || start >= end) return false;
+        int last = layout.getLineForOffset(end - 1);
+        boolean whole = layout.getLineBottom(last) <= shownHeight;
+        for (int line = last; whole && line >= 0; line--) {
+            whole = layout.getEllipsisCount(line) == 0;
+            if (layout.getLineStart(line) <= start) break;
+        }
+        return whole || linkBounds(linkNode(i)) != null;
+    }
+
+    /** The links Tab stops at (their nodes) in text order, one inside another after the one around it. */
+    int[] linkStops() {
+        int count = 0;
+        int[] stops = new int[linkStops.length];
+        for (int i = 0; i < linkStops.length; i++) {
+            if (!linkStops[i] || !linkShows(i)) continue;
+            int at = count++;
+            // The core lists a link after those inside it.
+            for (; at > 0; at--) {
+                int before = stops[at - 1];
+                int order = Integer.compare(links[before * 3], links[i * 3]);
+                if (order == 0) order = Integer.compare(links[i * 3 + 1], links[before * 3 + 1]);
+                if (order <= 0) break;
+                stops[at] = before;
+            }
+            stops[at] = i;
+        }
+        int[] nodes = new int[count];
+        for (int i = 0; i < count; i++) nodes[i] = linkNode(stops[i]);
+        return nodes;
+    }
+
+    /** The bounds (view pixels) of the link's characters that show, or null when none does. */
+    android.graphics.Rect linkBounds(int node) {
+        int i = linkIndex(node);
+        if (i < 0 || layout == null) return null;
+        float[] boxes = TextLayouts.rangeRects(layout, links[i * 3], links[i * 3 + 1], 1f);
+        android.graphics.RectF all = new android.graphics.RectF();
+        for (int b = 0; b + 3 < boxes.length; b += 4) {
+            if (boxes[b + 1] < shownHeight) {
+                all.union(boxes[b], boxes[b + 1], boxes[b] + boxes[b + 2], Math.min(boxes[b + 1] + boxes[b + 3], shownHeight));
+            }
+        }
+        if (all.isEmpty()) return null;
+        all.offset(contentX, contentY);
+        android.graphics.Rect bounds = new android.graphics.Rect();
+        all.roundOut(bounds);
+        return bounds;
+    }
+
+    /** Whether a key's release presses now: Return and Space press the link with the focus, a screen reader the text. */
+    private boolean keyClick;
+
+    @Override
+    public boolean onKeyUp(int code, android.view.KeyEvent e) {
+        keyClick = true;
+        try {
+            return super.onKeyUp(code, e);
+        } finally {
+            keyClick = false;
+        }
     }
 
     boolean hasLinks() {
@@ -533,6 +678,13 @@ final class TextBox extends android.view.ViewGroup implements Node {
             // The framework merges these, at most one every 100 ms.
             getParent().notifySubtreeAccessibilityStateChanged(this, this, AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT);
         }
+        // A text around it is read with these words in it.
+        for (ViewParent at = getParent(); at instanceof View; at = at.getParent()) {
+            if (at instanceof TextBox) {
+                ((TextBox) at).reportText();
+                return;
+            }
+        }
     }
 
     /**
@@ -618,11 +770,11 @@ final class TextBox extends android.view.ViewGroup implements Node {
 
     /**
      * Whether all it draws stays inside its bounds ({@code Box.drawsInside}): its glyphs as measured
-     * ({@link #ink}), its decor, no attachment, selection or highlighted area.
+     * ({@link #ink}), its decor, no attachment, selection, highlighted area or link with the focus.
      */
     boolean drawsInside() {
         float[] k = ink;
-        if (k == null || getChildCount() > 0 || areaStart >= 0 || !decor.drawsInside()) return false;
+        if (k == null || getChildCount() > 0 || areaStart >= 0 || focusedLink != 0 || !decor.drawsInside()) return false;
         return k[0] >= 0 && k[1] >= 0 && k[2] <= getWidth() && k[3] <= getHeight();
     }
 
@@ -657,6 +809,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
         drawBackgrounds(canvas);
         if (areaStart >= 0) highlight(canvas, Math.min(areaStart, layout.getText().length()),
                 Math.min(areaEnd, layout.getText().length()));
+        int focused = focusedLink != 0 ? linkIndex(focusedLink) : -1;
+        if (focused >= 0) highlight(canvas, links[focused * 3], Math.min(links[focused * 3 + 1], layout.getText().length()));
         canvas.restoreToCount(clipped);
         if (decor.clipsBackgroundToText()) {
             // `backgroundClip: "text"`: the glyphs drawn into a layer, then the

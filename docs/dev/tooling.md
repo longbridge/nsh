@@ -316,7 +316,8 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   bytecode does not compile, the patch went out already: the build's error is shown and the next build's patch
   applies to it. The runtime runs the changed modules again, plus the importers of modules
   that do not accept their own updates, up to the entry. The bundler's hot transform (`crates/nsh-bundler/src/hot.rs`,
-  before the JSX is compiled) wraps top-level components (capitalized functions whose body has JSX) in stable proxies
+  before the JSX is compiled) wraps top-level components (capitalized functions with JSX, other than factories that
+  only return functions) in stable proxies
   keyed by module and name, with a signature of their code plus the module's other code: a proxy is a memo over a
   version signal, so instances render again only when their signature changed (or a dependency module changed) and the
   rest of the app keeps its state. Top-level `context()` results keep their identity (taking the new default), and
