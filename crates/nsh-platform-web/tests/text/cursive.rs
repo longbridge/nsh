@@ -143,3 +143,31 @@ fn slice_join_tracks_outer_and_internal_edges() {
     assert_eq!(slice_join(piece, JOIN_START, 0..2), JOIN_START | JOIN_END);
     assert_eq!(slice_join(piece, JOIN_END, 2..4), JOIN_START | JOIN_END);
 }
+
+#[test]
+fn cjk_fast_exit_ranges_contain_only_non_joining_scalars() {
+    for range in [
+        0x3040u32..=0x3098,
+        0x30A0..=0xA66E,
+        0xAC00..=0xFB1D,
+        0xFF00..=0xFFFF,
+    ] {
+        for cp in range {
+            if let Some(c) = char::from_u32(cp) {
+                assert_eq!(
+                    joining_type(c),
+                    JoiningType::NonJoining,
+                    "U+{cp:04X} must be NonJoining"
+                );
+            }
+        }
+    }
+    assert!(!cut("中", "文"));
+    assert!(!cut("あ", "い"));
+    assert!(!cut("한", "글"));
+    assert!(!cut("ال", "中"));
+    assert!(!cut("中", "قطار"));
+    // Combining marks adjacent to the fast-exit ranges remain Transparent.
+    assert!(cut("ال\u{3099}", "قطار"));
+    assert!(cut("ال\u{309A}", "قطار"));
+}

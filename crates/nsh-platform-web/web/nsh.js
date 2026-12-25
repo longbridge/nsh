@@ -7432,6 +7432,8 @@ class Player {
     if (cs.spacing) cx.letterSpacing = `${cs.spacing}px`;
     // The spaces of a justified line, as wide as on the page.
     cx.wordSpacing = run.style.wordSpacing || "0px";
+    cx.direction = run.classList.contains("nsh-rtl") ? "rtl" : "ltr";
+    cx.textAlign = "left";
     const text = run.textContent;
     // Its baseline as the DOM lays it out, which canvas rounds otherwise (`fontMetrics`).
     let ascent = this.metricsCache?.get(cs.measured)?.[0];

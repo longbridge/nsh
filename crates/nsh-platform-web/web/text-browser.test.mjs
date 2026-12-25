@@ -926,6 +926,44 @@ test('cursive runs joined with synthetic U+200D match whole-word widths, cluster
         const copiedEmoji = player.selectedText(el);
         if (copiedEmoji !== '👨‍👩‍👧‍👦 القطار') throw Error('copiedEmoji: ' + JSON.stringify(copiedEmoji));
 
+        // Canvas copy (paintRun) draws RTL runs with direction = "rtl" and textAlign = "left"
+        // so Chromium keeps trailing synthetic U+200D joined at x.
+        const runSpan = document.createElement('span');
+        runSpan.className = 'nsh-run nsh-rtl nsh-c0';
+        runSpan.textContent = 'ال\\u200d';
+        document.body.append(runSpan);
+        const paintPixels = (fn) => {
+          const c = document.createElement('canvas');
+          c.width = 120;
+          c.height = 80;
+          const cx = c.getContext('2d');
+          fn(cx);
+          return cx.getImageData(0, 0, 120, 80).data.join(',');
+        };
+        const painted = paintPixels((cx) => {
+          player.paintRun(cx, runSpan, { font, color: 'rgb(17, 24, 39)', measured: font }, 10, 10, leftW);
+        });
+        const expectedJoined = paintPixels((cx) => {
+          cx.font = font;
+          cx.fillStyle = 'rgb(17, 24, 39)';
+          cx.textBaseline = 'alphabetic';
+          cx.direction = 'rtl';
+          cx.textAlign = 'left';
+          const m = cx.measureText('ال\\u200d');
+          cx.fillText('ال\\u200d', 10, 10 + (m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent));
+        });
+        const unjoinedLtr = paintPixels((cx) => {
+          cx.font = font;
+          cx.fillStyle = 'rgb(17, 24, 39)';
+          cx.textBaseline = 'alphabetic';
+          cx.direction = 'ltr';
+          cx.textAlign = 'left';
+          const m = cx.measureText('ال\\u200d');
+          cx.fillText('ال\\u200d', 10, 10 + (m.fontBoundingBoxAscent ?? m.actualBoundingBoxAscent));
+        });
+        if (painted !== expectedJoined) throw Error('paintRun did not match RTL canvas shaping');
+        if (painted === unjoinedLtr) throw Error('paintRun drew unjoined LTR glyphs for RTL run');
+
         document.body.dataset.result = 'passed';
       } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
     </script>`);

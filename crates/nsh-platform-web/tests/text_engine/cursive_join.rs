@@ -355,3 +355,116 @@ fn incremental_long_text_edits_update_boundary_join_flags_across_spans_and_marks
     let fresh_left = WebTextEngine::default().prepare(&after_left);
     assert_eq!(edited_left.atoms_debug(), fresh_left.atoms_debug());
 }
+
+#[test]
+fn wrapped_and_clamped_arabic_words_never_overflow_with_unjoined_line_edges() {
+    let _guard = CursiveShapingGuard::new();
+    let engine = WebTextEngine::default();
+    let words = [
+        vec![("التطبيقات", 0x1111_11ff)],
+        vec![("المكتبات", 0x1111_11ff)],
+        vec![("والاستقلال", 0x1111_11ff)],
+        vec![("القطار", 0x1111_11ff)],
+        vec![("التط", 0x1111_11ff), ("بيقات", 0xdc26_26ff)],
+        vec![
+            ("ال", 0x1111_11ff),
+            ("مكت", 0xdc26_26ff),
+            ("بات", 0x2563_ebff),
+        ],
+        vec![
+            ("نص ", 0x1111_11ff),
+            ("والاستقلال", 0xdc26_26ff),
+            (" طويل", 0x2563_ebff),
+        ],
+    ];
+    for parts in &words {
+        // Wrap single-style and multi-style words across narrow widths.
+        let text = styled_rtl(parts);
+        let full_w = lay(&engine, &text, None).0.width.0;
+        let mut box_w = 12.0;
+        while box_w <= full_w + 1.0 {
+            let (_, layout) = lay(&engine, &text, Some(box_w));
+            let web = layout.downcast::<WebLayout>().unwrap();
+            let lines = engine.lines(&layout);
+            for line in &lines {
+                let cluster_count = line.text.chars().count();
+                if cluster_count > 1 || line.width.0 <= box_w {
+                    assert!(
+                        line.width.0 <= box_w + 0.02,
+                        "wrap {parts:?} box={box_w}: line width {} > {box_w} ({line:?})",
+                        line.width.0
+                    );
+                }
+            }
+            // Group runs by line y and verify outer line edges drop joiners.
+            let mut ys: Vec<f32> = web.runs.iter().map(|r| r.y).collect();
+            ys.sort_by(f32::total_cmp);
+            ys.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+            for y in ys {
+                let mut row: Vec<_> = web.runs.iter().filter(|r| (r.y - y).abs() < 0.01).collect();
+                row.sort_by(|a, b| a.x.total_cmp(&b.x));
+                let leftmost = row.first().unwrap();
+                let rightmost = row.last().unwrap();
+                assert_eq!(
+                    leftmost.join & JOIN_END,
+                    0,
+                    "leftmost RTL run kept JOIN_END: {row:?}"
+                );
+                assert_eq!(
+                    rightmost.join & JOIN_START,
+                    0,
+                    "rightmost RTL run kept JOIN_START: {row:?}"
+                );
+                assert!(!row.iter().any(|r| r.text.contains('\u{200d}')));
+            }
+            box_w += 1.0;
+        }
+
+        // Single-line clamp in Tail, Middle, and Head modes.
+        for mode in [
+            EllipsizeMode::Tail,
+            EllipsizeMode::Middle,
+            EllipsizeMode::Head,
+        ] {
+            let mut clamped = styled_rtl(parts);
+            clamped.max_lines = 1;
+            clamped.ellipsize = mode;
+            let mut box_w = 18.0;
+            while box_w <= full_w + 1.0 {
+                let (_, layout) = lay(&engine, &clamped, Some(box_w));
+                let web = layout.downcast::<WebLayout>().unwrap();
+                let line = &engine.lines(&layout)[0];
+                assert!(
+                    line.width.0 <= box_w + 0.02,
+                    "clamp {mode:?} {parts:?} box={box_w}: line width {} > {box_w} ({web:?})",
+                    line.width.0
+                );
+                assert!(!web.runs.iter().any(|r| r.text.contains('\u{200d}')));
+                if let Some(ellipsis_idx) = web.runs.iter().position(|r| r.text.contains('…')) {
+                    let ellipsis_run = &web.runs[ellipsis_idx];
+                    assert_eq!(
+                        ellipsis_run.join & JOIN_END,
+                        0,
+                        "run carrying ellipsis kept JOIN_END: {web:?}"
+                    );
+                    if ellipsis_run.text == "…" && ellipsis_idx > 0 {
+                        let prev = &web.runs[ellipsis_idx - 1];
+                        assert_eq!(
+                            prev.join & JOIN_END,
+                            0,
+                            "run before ellipsis kept JOIN_END: {web:?}"
+                        );
+                    }
+                    if let Some(next) = web.runs.get(ellipsis_idx + 1) {
+                        assert_eq!(
+                            next.join & JOIN_START,
+                            0,
+                            "run after ellipsis kept JOIN_START: {web:?}"
+                        );
+                    }
+                }
+                box_w += 1.0;
+            }
+        }
+    }
+}

@@ -441,6 +441,22 @@ fn is_transparent(cp: u32) -> bool {
         .is_ok()
 }
 
+/// Fast non-joining check for BMP UTF-16 code units, excluding surrogates
+/// (`0xD800..=0xDFFF`), CJK/Kana/Hangul transparent marks (`0x302A..=0x302D`,
+/// `0x3099..=0x309A`), `0xA66F..=0xA872`, `0xFB1E`, and `0xFE00..=0xFEFF`.
+#[inline]
+fn is_fast_non_joining_u16(u: u16) -> bool {
+    u < 0x00AD
+        || matches!(
+            u,
+            0x3040..=0x3098
+                | 0x30A0..=0xA66E
+                | 0xAC00..=0xD7FF
+                | 0xE000..=0xFB1D
+                | 0xFF00..=0xFFFF
+        )
+}
+
 /// The Unicode cursive [`JoiningType`] of `c`.
 pub(crate) fn joining_type(c: char) -> JoiningType {
     let cp = c as u32;
@@ -450,6 +466,16 @@ pub(crate) fn joining_type(c: char) -> JoiningType {
         } else {
             JoiningType::NonJoining
         };
+    }
+    if matches!(
+        cp,
+        0x3040..=0x3098
+            | 0x30A0..=0xA66E
+            | 0xAC00..=0xFB1D
+            | 0xFF00..=0xFFFF
+            | 0x20000..=0x3FFFF
+    ) {
+        return JoiningType::NonJoining;
     }
     match cp {
         // Join_Causing (C): Arabic tatweel, N'Ko lajanyalan, Mongolian nirugu, ZWJ.
@@ -665,7 +691,11 @@ pub(crate) fn next_char(units: &[u16], at: usize) -> Option<(usize, char)> {
 /// cursively join across `at` after skipping [`JoiningType::Transparent`]
 /// characters in both directions.
 pub(crate) fn joins_across(units: &[u16], at: usize) -> bool {
-    if at == 0 || at >= units.len() || units[at - 1] < 0x00AD || units[at] < 0x00AD {
+    if at == 0
+        || at >= units.len()
+        || is_fast_non_joining_u16(units[at - 1])
+        || is_fast_non_joining_u16(units[at])
+    {
         return false;
     }
     let mut back = at;

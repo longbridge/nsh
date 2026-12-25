@@ -1630,33 +1630,58 @@ impl WebTextEngine {
         let mut used = 0.0;
         let mut left: usize = 0;
         let mut prefix_bytes = 0;
+        let edge_part = |atom: &Atom, clear: u8| -> Part {
+            let mut part = Part::from(atom);
+            if part.kind == AtomKind::Text && part.join & clear != 0 {
+                part.join &= !clear;
+                part.width = self.run_width(&p.styles[part.style as usize], &part.text, part.join);
+            }
+            part
+        };
         if p.ellipsize != EllipsizeMode::Head {
             let limit = if p.ellipsize == EllipsizeMode::Middle {
                 budget / 2.0
             } else {
                 budget
             };
-            for atom in atoms {
-                if used + atom.width > limit + 0.01 {
-                    if let Some(part) =
-                        self.fit_edge(atom, &p.styles[atom.style as usize], limit - used, None)
-                    {
+            let mut prefix_atoms: Vec<usize> = Vec::new();
+            for (i, atom) in atoms.iter().enumerate() {
+                let first_on_line = pieces.is_empty();
+                let candidate = if first_on_line {
+                    edge_part(atom, JOIN_START)
+                } else {
+                    Part::from(atom)
+                };
+                if used + candidate.width > limit + 0.01 {
+                    let mut edge_atom = atom.clone();
+                    if first_on_line {
+                        edge_atom.join &= !JOIN_START;
+                    }
+                    if let Some(part) = self.fit_edge(
+                        &edge_atom,
+                        &p.styles[edge_atom.style as usize],
+                        limit - used,
+                        None,
+                    ) {
                         used += part.width;
                         prefix_bytes = part.text.len();
                         pieces.push(part);
+                        prefix_atoms.push(i);
                     }
                     break;
                 }
-                used += atom.width;
-                pieces.push(Part::from(atom));
-                left += 1;
+                used += candidate.width;
+                pieces.push(candidate);
+                prefix_atoms.push(i);
+                left = i + 1;
             }
             while let Some(space) = pieces.pop_if(|p| p.kind == AtomKind::Space) {
                 used -= space.width;
+                prefix_atoms.pop();
             }
             // Nothing follows the prefix before `…`: drop any trailing joiner,
-            // trimming the atom if its unjoined final form grows past `limit`.
-            if let Some(last) = pieces.last_mut()
+            // trimming atoms until the unjoined final form fits in `limit`.
+            while let Some(last) = pieces.last_mut()
                 && last.join & JOIN_END != 0
             {
                 let unjoined = last.join & !JOIN_END;
@@ -1665,19 +1690,35 @@ impl WebTextEngine {
                     used = used - last.width + w;
                     last.join = unjoined;
                     last.width = w;
-                } else {
-                    let popped = pieces.pop().unwrap();
-                    used -= popped.width;
-                    left = left.saturating_sub(1);
-                    let atom = &atoms[left];
-                    if let Some(part) =
-                        self.fit_edge(atom, &p.styles[atom.style as usize], limit - used, None)
-                    {
-                        used += part.width;
-                        prefix_bytes = part.text.len();
-                        pieces.push(part);
-                    }
+                    break;
                 }
+                let popped = pieces.pop().unwrap();
+                used -= popped.width;
+                let atom_idx = prefix_atoms.pop().unwrap();
+                left = atom_idx;
+                let mut edge_atom = atoms[atom_idx].clone();
+                if pieces.is_empty() {
+                    edge_atom.join &= !JOIN_START;
+                }
+                if let Some(part) = self.fit_edge(
+                    &edge_atom,
+                    &p.styles[edge_atom.style as usize],
+                    limit - used,
+                    None,
+                ) {
+                    used += part.width;
+                    prefix_bytes = part.text.len();
+                    pieces.push(part);
+                    prefix_atoms.push(atom_idx);
+                    break;
+                }
+                while let Some(space) = pieces.pop_if(|p| p.kind == AtomKind::Space) {
+                    used -= space.width;
+                    prefix_atoms.pop();
+                }
+            }
+            if pieces.is_empty() {
+                prefix_bytes = 0;
             }
         }
         pieces.push(Part {
@@ -1693,31 +1734,47 @@ impl WebTextEngine {
         });
         if p.ellipsize != EllipsizeMode::Tail {
             let first = pieces.len();
-            let mut first_suffix: Option<(usize, usize)> = None;
+            let mut suffix_atoms: Vec<(usize, usize)> = Vec::new();
             for (i, atom) in atoms[left..].iter().enumerate().rev() {
                 // The two cuts can fall inside the same word. Never repeat
                 // its prefix, even when only a hard break forced the clamp.
                 let from = if i == 0 { prefix_bytes } else { 0 };
-                if from > 0 || used + atom.width > budget + 0.01 {
+                let last_on_line = pieces.len() == first;
+                let candidate = if last_on_line {
+                    edge_part(atom, JOIN_END)
+                } else {
+                    Part::from(atom)
+                };
+                if from > 0 || used + candidate.width > budget + 0.01 {
+                    let mut edge_atom = atom.clone();
+                    if last_on_line {
+                        edge_atom.join &= !JOIN_END;
+                    }
                     if let Some(part) = self.fit_edge(
-                        atom,
-                        &p.styles[atom.style as usize],
+                        &edge_atom,
+                        &p.styles[edge_atom.style as usize],
                         budget - used,
                         Some(from),
                     ) {
-                        first_suffix = Some((left + i, from));
+                        used += part.width;
+                        suffix_atoms.push((left + i, from));
                         pieces.push(part);
                     }
                     break;
                 }
-                used += atom.width;
-                first_suffix = Some((left + i, from));
-                pieces.push(Part::from(atom));
+                used += candidate.width;
+                suffix_atoms.push((left + i, from));
+                pieces.push(candidate);
             }
-            while pieces.pop_if(|p| p.kind == AtomKind::Space).is_some() {}
+            while let Some(space) = pieces.pop_if(|p| p.kind == AtomKind::Space) {
+                used -= space.width;
+                suffix_atoms.pop();
+            }
             pieces[first..].reverse();
-            // Nothing precedes the suffix after `…`: drop any leading joiner.
-            if let Some(head) = pieces.get_mut(first)
+            suffix_atoms.reverse();
+            // Nothing precedes the suffix after `…`: drop any leading joiner,
+            // trimming atoms until the unjoined initial form fits in `budget`.
+            while let Some(head) = pieces.get_mut(first)
                 && head.join & JOIN_START != 0
             {
                 let unjoined = head.join & !JOIN_START;
@@ -1725,24 +1782,166 @@ impl WebTextEngine {
                 if used - head.width + w <= budget + 0.01 {
                     head.join = unjoined;
                     head.width = w;
-                } else {
-                    let removed = pieces.remove(first);
-                    let remaining = budget - (used - removed.width);
-                    if let Some((atom_idx, from)) = first_suffix {
-                        let atom = &atoms[atom_idx];
-                        if let Some(part) = self.fit_edge(
-                            atom,
-                            &p.styles[atom.style as usize],
-                            remaining,
-                            Some(from),
-                        ) {
-                            pieces.insert(first, part);
-                        }
-                    }
+                    break;
+                }
+                let removed = pieces.remove(first);
+                used -= removed.width;
+                let (atom_idx, from) = suffix_atoms.remove(0);
+                let mut edge_atom = atoms[atom_idx].clone();
+                if pieces.len() == first {
+                    edge_atom.join &= !JOIN_END;
+                }
+                if let Some(part) = self.fit_edge(
+                    &edge_atom,
+                    &p.styles[edge_atom.style as usize],
+                    budget - used,
+                    Some(from),
+                ) {
+                    pieces.insert(first, part);
+                    suffix_atoms.insert(0, (atom_idx, from));
+                    break;
+                }
+                while pieces.get(first).is_some_and(|p| p.kind == AtomKind::Space) {
+                    let space = pieces.remove(first);
+                    used -= space.width;
+                    suffix_atoms.remove(0);
                 }
             }
         }
         pieces
+    }
+
+    /// Greedy line filling for split wide words that contain cursive edge
+    /// joiners: line breaks account for the unjoined width of the first and
+    /// last pieces once `layout` strips edge joiners at line boundaries.
+    fn fill_joined_lines(&self, p: &Prepared, atoms: &[Atom], max: f32) -> wrap::Filled {
+        let edge_width = |idx: usize, clear: u8| -> f32 {
+            let atom = &atoms[idx];
+            if atom.kind != AtomKind::Text || atom.join & clear == 0 {
+                atom.width
+            } else {
+                self.run_width(
+                    &p.styles[atom.style as usize],
+                    &atom.text,
+                    atom.join & !clear,
+                )
+            }
+        };
+        let drawn_line_width = |start: usize, end: usize| -> f32 {
+            let Some(rel) = atoms[start..end]
+                .iter()
+                .rposition(|a| a.kind != AtomKind::Space)
+            else {
+                return 0.0;
+            };
+            let last = start + rel;
+            if last == start {
+                edge_width(start, JOIN_START | JOIN_END)
+            } else {
+                let middle: f32 = atoms[start + 1..last].iter().map(|a| a.width).sum();
+                edge_width(start, JOIN_START) + middle + edge_width(last, JOIN_END)
+            }
+        };
+        let line_indent = |start: usize| -> f32 {
+            let first = start == 0
+                || atoms
+                    .get(start - 1)
+                    .is_some_and(|a| a.kind == AtomKind::Newline);
+            if first { p.indent } else { 0.0 }
+        };
+        let mut filled = wrap::Filled {
+            lines: Vec::new(),
+            next: Vec::new(),
+            stopped: None,
+        };
+        let mut start = 0;
+        let mut interior_advance = 0.0f32;
+        let mut indent = line_indent(start);
+        let mut limit = (max - indent).max(0.0);
+        let mut i = 0;
+        while i < atoms.len() {
+            let atom = &atoms[i];
+            match atom.kind {
+                AtomKind::Newline => {
+                    filled.lines.push(wrap::Line {
+                        start,
+                        end: i,
+                        width: drawn_line_width(start, i),
+                        indent,
+                    });
+                    filled.next.push(i);
+                    start = i + 1;
+                    interior_advance = 0.0;
+                    indent = line_indent(start);
+                    limit = (max - indent).max(0.0);
+                }
+                AtomKind::Space => {
+                    interior_advance += if i == start {
+                        edge_width(start, JOIN_START)
+                    } else {
+                        atom.width
+                    };
+                }
+                AtomKind::Text | AtomKind::Attachment(..) => {
+                    let cand = if i == start {
+                        edge_width(start, JOIN_START | JOIN_END)
+                    } else {
+                        interior_advance + edge_width(i, JOIN_END)
+                    };
+                    if start < i && cand > limit + 0.01 {
+                        let pick = (start + 1..=i)
+                            .rev()
+                            .find(|&j| {
+                                wrap::breaks_between(&atoms[j - 1], &atoms[j])
+                                    && drawn_line_width(start, j) <= limit + 0.01
+                            })
+                            .or_else(|| {
+                                (start + 1..=i).rev().find(|&j| {
+                                    wrap::cut_between(&atoms[j - 1], &atoms[j])
+                                        && drawn_line_width(start, j) <= limit + 0.01
+                                })
+                            })
+                            .or_else(|| {
+                                (start + 1..=i)
+                                    .find(|&j| wrap::breaks_between(&atoms[j - 1], &atoms[j]))
+                            })
+                            .or_else(|| {
+                                (start + 1..=i)
+                                    .find(|&j| wrap::cut_between(&atoms[j - 1], &atoms[j]))
+                            });
+                        if let Some(at) = pick {
+                            filled.lines.push(wrap::Line {
+                                start,
+                                end: at,
+                                width: drawn_line_width(start, at),
+                                indent,
+                            });
+                            filled.next.push(i);
+                            start = at;
+                            interior_advance = 0.0;
+                            indent = line_indent(start);
+                            limit = (max - indent).max(0.0);
+                            i = at;
+                            continue;
+                        }
+                    }
+                    interior_advance += if i == start {
+                        edge_width(start, JOIN_START)
+                    } else {
+                        atom.width
+                    };
+                }
+            }
+            i += 1;
+        }
+        filled.lines.push(wrap::Line {
+            start,
+            end: atoms.len(),
+            width: drawn_line_width(start, atoms.len()),
+            indent,
+        });
+        filled.next.push(atoms.len());
+        filled
     }
 
     /// The lines of `p` with its words wider than a line (`wide`, ranges
@@ -1796,7 +1995,12 @@ impl WebTextEngine {
             }
         }
         self.measure_atoms_subset(&p.styles, &mut atoms, Some(&split_indices));
-        let filled = wrap::fill_from(&atoms, max, p.indent, 0, |_| false);
+        let filled = match max {
+            Some(max) if atoms.iter().any(|a| a.join != 0) => {
+                self.fill_joined_lines(p, &atoms, max)
+            }
+            _ => wrap::fill_from(&atoms, max, p.indent, 0, |_| false),
+        };
         let lines = Self::line_boxes(p, &atoms, &filled);
         Broken {
             key,
