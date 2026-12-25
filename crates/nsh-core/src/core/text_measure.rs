@@ -570,8 +570,9 @@ pub(super) fn text_lines<M: TextEngine>(
 /// to its full size.
 const FIT_STEPS: u32 = 128;
 
-/// A first scale estimated below this step gives way to the smallest: with
-/// CoreText, the estimate of a text that wraps was up to 22 steps too large.
+/// A text estimated to fit only below this step is tried at the smallest
+/// scale first. A choice: with CoreText and a minimum of 0.5, the texts that
+/// fit somewhere were estimated up to 22 steps too large.
 const NEAR_SMALLEST: u32 = 24;
 
 /// The scale at `step` of the [`FIT_STEPS`] from `min` up to the full size
@@ -606,9 +607,12 @@ const FIT_SLACK: Points = Points(0.5);
 /// A text on one line then goes by the widths it had at the last two: fonts
 /// are not quite as wide as their size says (San Francisco is spaced by its
 /// size). Lines that wrap tell less, and their heights are rounded, so
-/// others look around the last scale, further each time. When the first
-/// would be close to `min`, `min` itself goes before it, as many of these
-/// texts fit at no scale.
+/// others look around the last scale, further each time.
+///
+/// A text that fits at no scale is to cost no more than `min`, which alone
+/// tells: `min` goes first where that is likely, by the whole lines there is
+/// room for ([`whole_lines_scale`]), and with hard line breaks, as the size
+/// of the text does not tell how its paragraphs wrap.
 pub(super) fn fitted<M: TextEngine>(
     engine: &M,
     cache: &mut MeasureCache<M::Prepared>,
@@ -683,16 +687,26 @@ pub(super) fn fitted<M: TextEngine>(
     let line = engine.measure(&all, None);
     let one_line = text.no_wrap || text.max_lines == 1;
     // A text on one line, in a box as tall as it: its width alone decides.
-    let by_width = text.max_lines == 1 && in_box(Size::new(Points::ZERO, line.height));
+    let by_width =
+        text.max_lines == 1 && breaks == 0 && in_box(Size::new(Points::ZERO, line.height));
 
     // The steps not known to fit or not to, and the largest that fits.
     let mut open = 0..FIT_STEPS;
     let mut best = None;
     let mut step = step_of(fitting_scale(line, size, text.max_lines, one_line));
-    // Estimated this close to the smallest, a text often fits at none: that
-    // is known at once from the smallest, and the estimate comes after it.
-    let mut estimate = (!by_width && (1..NEAR_SMALLEST).contains(&step)).then_some(step);
-    if estimate.is_some() {
+    let whole = if one_line {
+        step
+    } else {
+        step_of(whole_lines_scale(line, size, text.max_lines, breaks))
+    };
+    if breaks > 0 {
+        step = whole;
+    }
+    // The estimate comes after the smallest then.
+    let mut estimate = None;
+    if step > 0 && (breaks > 0 || whole < NEAR_SMALLEST) {
+        // A text on one line goes by its widths instead.
+        estimate = (!by_width).then_some(step);
         step = 0;
     }
     // The scale tried last and the text's width on one line there.
@@ -706,27 +720,28 @@ pub(super) fn fitted<M: TextEngine>(
         let all = prepare(&t);
         t.max_lines = text.max_lines;
         let full = engine.measure(&all, Some(size.width));
-        // One too large for the box needs no comparison with its limited
-        // self.
-        let own = if !in_box(full) {
-            None
-        } else if limited {
+        // What is drawn at this scale. One too large for the box needs no
+        // comparison with its limited self, which is not typeset then.
+        let (own, fits) = if !limited {
+            (Some(all.clone()), in_box(full))
+        } else if in_box(full) {
             let own = prepare(&t);
             let height = engine.measure(&own, Some(size.width)).height;
-            (full.height <= height + FIT_SLACK).then_some(own)
+            (Some(own), full.height <= height + FIT_SLACK)
         } else {
-            Some(all.clone())
+            (None, false)
         };
-        let fits = own.is_some();
-        match own {
-            Some(own) => {
-                best = Some((t, own));
-                open.start = step + 1;
+        if fits {
+            best = own.map(|own| (t, own));
+            open.start = step + 1;
+            if open.is_empty() {
+                break None;
             }
-            None => open.end = step,
-        }
-        if open.is_empty() {
-            break all;
+        } else {
+            open.end = step;
+            if open.is_empty() {
+                break own;
+            }
         }
         tries += 1;
         step = if by_width && tries < 4 {
@@ -753,20 +768,21 @@ pub(super) fn fitted<M: TextEngine>(
         };
     };
     let (text, prepared) = best.unwrap_or_else(|| {
-        // Not even the smallest fits, which was typeset last: cut at that
+        // Not even the smallest fits, which was tried last: cut at that
         // size.
         let t = scaled(text, min);
-        let prepared = if limited { prepare(&t) } else { smallest };
+        let prepared = smallest.unwrap_or_else(|| prepare(&t));
         (t, prepared)
     });
     (Arc::new(text), prepared)
 }
 
+/// How much of their width lines broken between words fill.
+const FILLED: f32 = 0.93;
+
 /// About how much a text has to be scaled to fit `room` in `max_lines`
 /// (0: any number), from its size on one line at full scale.
 fn fitting_scale(line: Size<Points>, room: Size<Points>, max_lines: u32, one_line: bool) -> f32 {
-    /// How much of their width lines broken between words fill.
-    const FILLED: f32 = 0.93;
     let (width, height) = (
         room.width.0 / line.width.0,
         (room.height + FIT_SLACK).0 / line.height.0,
@@ -781,6 +797,39 @@ fn fitting_scale(line: Size<Points>, room: Size<Points>, max_lines: u32, one_lin
     } else {
         wrapped
     }
+}
+
+/// [`fitting_scale`] of a text that wraps, by the number of whole lines in
+/// `room` rather than by its area, which has room for parts of lines too.
+/// `breaks` of the lines go to its other paragraphs, and the rest to the
+/// longest, whose width `line` has.
+fn whole_lines_scale(
+    line: Size<Points>,
+    room: Size<Points>,
+    max_lines: u32,
+    breaks: usize,
+) -> f32 {
+    let breaks = breaks as f32;
+    let (width, height) = (
+        room.width.0 / line.width.0,
+        (room.height + FIT_SLACK).0 / line.height.0 * (breaks + 1.0),
+    );
+    let at = |lines: f32| {
+        let filled = if lines > 1.0 { FILLED } else { 1.0 };
+        (lines * width * filled).min(height / (lines + breaks))
+    };
+    let most = if max_lines > 0 {
+        max_lines as f32 - breaks
+    } else {
+        f32::INFINITY
+    };
+    // More lines have room for a wider text and only a lower one: the largest
+    // scale is where the two meet, at a whole number of lines next to it.
+    let meet = (breaks * breaks + 4.0 * height / (width * FILLED)).sqrt() - breaks;
+    let lines = (meet / 2.0).floor();
+    at(1.0)
+        .max(at(lines.min(most).max(1.0)))
+        .max(at((lines + 1.0).min(most).max(1.0)))
 }
 
 /// Min-content keeps every unbreakable segment intact. Measure the styled

@@ -2933,9 +2933,9 @@ fn fitted_as_bisected(engine: SpacedEngine) {
         ("Shares\nheld\n", 1.0),
     ] {
         for lines in [0, 1, 2, 3] {
-            for width in [12, 40, 75, 130, 300] {
+            for width in [0, 12, 40, 75, 130, 300] {
                 for height in [None, Some(10), Some(24), Some(50)] {
-                    for min in [0.1, 0.4, 0.5, 0.9] {
+                    for min in [0.1, 0.4, 0.5, 0.7, 0.8, 0.9] {
                         let mut class = format!("leading-[{leading}px] w-[{width}px]");
                         if lines > 0 {
                             class += &format!(" line-clamp-{lines}");
@@ -2979,6 +2979,15 @@ fn fitted_as_bisected(engine: SpacedEngine) {
                             }
                         }
                         let (scale, prepares) = fitted_scale_in(engine, words, &class, min);
+                        // One that fits at no scale costs no more than to find
+                        // that out at the smallest, as the bisection does.
+                        if !fits(min) {
+                            let most = if lines > 0 { 4 } else { 2 };
+                            assert!(
+                                prepares <= most,
+                                "{prepares} prepares: {words:?}, {class}, from {min}, {engine:?}"
+                            );
+                        }
                         // Lines lower than the slack are only here for their size.
                         if scale < 1.0 && leading > 1.0 {
                             (texts, total) = (texts + 1, total + prepares);
@@ -2995,8 +3004,8 @@ fn fitted_as_bisected(engine: SpacedEngine) {
             }
         }
     }
-    // 5.8 on average and 22 at most as this was written; a bisection takes
-    // up to 19.
+    // 4.7 on average and 22 at most as this was written; a bisection takes
+    // up to 20.
     assert!(
         most <= 22 && total <= texts * 7,
         "{total} prepares for {texts} shrunk texts, {most} for one, {engine:?}"
@@ -3021,7 +3030,7 @@ fn a_fitted_text_is_typeset_a_few_times() {
     // little larger would.
     let words = "Shares held in this account are valued at the last price";
     let class = "leading-[24px] w-[196px] line-clamp-2";
-    assert_eq!(fitted_scale_in(SPACED[1], words, class, 0.5), (0.5, 5));
+    assert_eq!(fitted_scale_in(SPACED[1], words, class, 0.5), (0.5, 4));
     // A box lower than its line.
     assert!(prepares("w-[200px] h-[14px]") <= 6);
     // More paragraphs than lines never fit.
