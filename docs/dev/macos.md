@@ -955,8 +955,9 @@ application lifecycle. `WindowRef::close()` (TS `WindowRef.close()`) remains a w
 request; an Exit or restart uses `quit_app()` from the host, or the app's
 `quit()` (TS: `Application.quit()`), which takes the same path. `restart()` (TS: `Application.restart()`) takes it
 too (`app.rs` `restart_app`) and marks the run; once `app.run()` returns, `run_app` calls
-`nsh_core::restart::spawn_after_exit`, whose shell waits for the process to exit before `open -n` starts the bundle
-again (the executable itself outside a bundle). A development host (feature `dev`) only quits: `nsh run` ends with
+`nsh_core::restart::spawn_after_exit`, whose shell waits for the process to exit and for Launch Services to drop it
+(an instance started before that gets a second Dock icon) before `open -n` starts the bundle again (the executable
+itself outside a bundle). A development host (feature `dev`) only quits: `nsh run` ends with
 its host and stops the dev server, so a host started again would be cut off from both.
 
 Acceptance requires visible/hidden/minimized close, Dock reopen preserving
