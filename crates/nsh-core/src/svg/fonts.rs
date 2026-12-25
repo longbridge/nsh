@@ -15,7 +15,8 @@
 //! fonts.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
+    panic,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
 };
@@ -26,10 +27,17 @@ use resvg::usvg::{
 };
 use skrifa::{FontRef, charmap::Charmap};
 
-/// How often the faces may be gone through for single characters before
-/// [`Coverage`] is made. Making it takes as long as about five times, which a
-/// document with an emoji or an arrow in it should not pay.
+/// How often the faces are gone through for single characters before
+/// [`Coverage`] is made. Making it takes as long as about five times, too much
+/// work for a document with an emoji or an arrow in it.
 const SEARCHES: usize = 4;
+
+/// How often they may be gone through until what is found is no longer
+/// remembered, should [`Coverage`] take that long.
+const REMEMBERED_SEARCHES: usize = 64;
+
+/// The thread that makes [`Coverage`].
+const INDEX_THREAD: &str = "nsh-svg-fonts";
 
 /// How many bytes of font files a document may hold beside its largest one,
 /// and still ask for another: seven weights of a Chinese font. The largest
@@ -41,6 +49,11 @@ const MAX_BYTES: usize = 128 << 20;
 /// usvg does not tell what is missing, so any of the fonts with that first
 /// character may be the one.
 const MAX_CLUSTER_BYTES: usize = 160 << 20;
+
+/// The size of a file that may be read up to [`MAX_CLUSTER_BYTES`] too: most
+/// fonts without Chinese, Japanese or Korean. Text in one would otherwise be
+/// drawn with the Latin letters of a Chinese font.
+const SMALL_FILE: u64 = 2 << 20;
 
 /// How many more fonts a document may try where [`USUAL_TRIES`] did not help.
 ///
@@ -59,9 +72,7 @@ pub(super) struct Fonts {
     load: fn() -> Arc<Database>,
     /// Picks the face of a font description.
     usvg: FontdbResolver,
-    searches: Mutex<Searches>,
-    /// Which characters each face has, once the searches are used up.
-    coverage: OnceLock<Coverage>,
+    known: Arc<Known>,
     /// The font files some document holds. Nothing here keeps one in memory.
     files: Mutex<HashMap<PathBuf, Arc<Mutex<Weak<FontFile>>>>>,
 }
@@ -69,13 +80,36 @@ pub(super) struct Fonts {
 /// The bytes of a font file.
 type FontFile = Vec<u8>;
 
+/// What is known of the characters of the faces.
+#[derive(Default)]
+struct Known {
+    searches: Mutex<Searches>,
+    coverage: OnceLock<Coverage>,
+}
+
 /// The first fallbacks, looked for one at a time.
 #[derive(Default)]
 struct Searches {
     /// The character, the faces already used and the face found.
-    known: Vec<(char, Vec<FontKey>, Option<FontKey>)>,
-    /// The faces read and remembered so far, which bounds `known`.
+    found: Vec<(char, Vec<FontKey>, Option<FontKey>)>,
+    /// The faces read and remembered so far, which bounds `found`.
     spent: usize,
+    /// Whether a thread fills the [`Coverage`], and whether it is done.
+    indexing: bool,
+    indexed: bool,
+}
+
+impl Known {
+    fn coverage(&self, db: &Database) -> &Coverage {
+        self.coverage.get_or_init(|| Coverage::new(db.len()))
+    }
+
+    fn index(&self, db: &Database) {
+        self.coverage(db).fill(db);
+        let mut searches = lock(&self.searches);
+        searches.indexed = true;
+        searches.found = Vec::new();
+    }
 }
 
 impl Fonts {
@@ -85,8 +119,7 @@ impl Fonts {
         Self {
             load,
             usvg: FontdbResolver::new(load),
-            searches: Mutex::default(),
-            coverage: OnceLock::new(),
+            known: Arc::default(),
             files: Mutex::default(),
         }
     }
@@ -109,63 +142,65 @@ impl Fonts {
         Some(data)
     }
 
-    /// The faces' characters, read now if they are not known yet.
-    fn coverage(&self, db: &Database) -> &Coverage {
-        self.coverage.get_or_init(|| Coverage::new(db))
-    }
-
-    /// The faces' characters, or the fallback for `c` while it may still be
-    /// searched for.
-    fn coverage_or_search(
-        &self,
-        db: &Database,
-        c: char,
-        used: &[FontKey],
-    ) -> Result<&Coverage, Option<FontKey>> {
-        if let Some(coverage) = self.coverage.get() {
-            return Ok(coverage);
+    /// Has a thread fill the [`Coverage`], once. It takes tens of
+    /// milliseconds, and the caller may be the UI thread, which asks an inline
+    /// SVG for its size.
+    fn index(&self) {
+        if std::mem::replace(&mut lock(&self.known.searches).indexing, true) {
+            return;
         }
-        // Held while searching: another thread most likely asks the same.
-        let mut searches = lock(&self.searches);
-        if let Some(&(.., found)) = searches.known.iter().find(|k| k.0 == c && k.1 == used)
-            && found.is_none_or(|key| {
-                face(db, key).is_some_and(|face| has_char(db, face.id, c) == Some(true))
-            })
-        {
-            return Err(found);
+        let (load, known) = (self.load, self.known.clone());
+        let thread = std::thread::Builder::new().name(INDEX_THREAD.into());
+        if thread.spawn(move || known.index(&load())).is_err() {
+            // Without a thread it is better late than never: a document may
+            // look for thousands of characters.
+            self.known.index(&(self.load)());
         }
-        if self.coverage.get().is_none() && searches.spent < SEARCHES * db.len() {
-            searches.spent += used.len();
-            let mut all_read = true;
-            let found = candidates(db, used).find(|(_, face)| {
-                searches.spent += 1;
-                let has = has_char(db, face.id, c);
-                all_read &= has.is_some();
-                has == Some(true)
-            });
-            let found = found.map(|(key, _)| key);
-            // A file that cannot be read now may be readable later.
-            if all_read {
-                searches.known.push((c, used.to_vec(), found));
-            }
-            return Err(found);
-        }
-        let coverage = self.coverage(db);
-        searches.known = Vec::new();
-        Ok(coverage)
     }
 
     /// The face usvg falls back to for `c`, which those in `used` lack.
     fn fallback(&self, db: &Database, c: char, used: &[FontKey]) -> Option<FontKey> {
-        match self.coverage_or_search(db, c, used) {
-            // The file is read again: it may be another one, or gone.
-            Ok(coverage) => candidates(db, used)
-                .find(|(key, face)| {
-                    coverage.may_have(*key, c) && has_char(db, face.id, c) == Some(true)
-                })
-                .map(|(key, _)| key),
-            Err(found) => found,
+        // No lock is held while reading faces: that may take milliseconds.
+        let known = lock(&self.known.searches)
+            .found
+            .iter()
+            .find(|search| search.0 == c && search.1 == used)
+            .map(|search| search.2);
+        // The file is read again: it may be another one, or gone.
+        if let Some(found) = known
+            && found.is_none_or(|key| {
+                face(db, key).is_some_and(|face| has_char(db, face.id, c) == Some(true))
+            })
+        {
+            return found;
         }
+        let coverage = self.known.coverage(db);
+        let mut read = used.len();
+        let mut all_read = true;
+        let found = candidates(db, used).find(|(key, face)| {
+            if !coverage.may_have(*key, c) {
+                return false;
+            }
+            read += 1;
+            let has = has_char(db, face.id, c);
+            all_read &= has.is_some();
+            has == Some(true)
+        });
+        let found = found.map(|(key, _)| key);
+        let mut searches = lock(&self.known.searches);
+        if !searches.indexed {
+            searches.spent += read;
+            // A file that cannot be read now may be readable later.
+            if all_read && searches.spent <= REMEMBERED_SEARCHES * db.len() {
+                searches.found.push((c, used.to_vec(), found));
+            }
+            let index = searches.spent >= SEARCHES * db.len();
+            drop(searches);
+            if index {
+                self.index();
+            }
+        }
+        found
     }
 }
 
@@ -173,11 +208,13 @@ impl Fonts {
 ///
 /// Once they take [`MAX_BYTES`], text is drawn with the faces of the files
 /// already there. Another one is read only for a character none of them has,
-/// or, up to [`MAX_CLUSTER_BYTES`], for a cluster none of them has whole.
+/// or, up to [`MAX_CLUSTER_BYTES`], if it is small or for a cluster none of
+/// them has whole.
 pub(super) struct DocumentFonts<'a> {
     fonts: &'a Fonts,
     max_bytes: usize,
     max_cluster_bytes: usize,
+    small_file: u64,
     max_tries: usize,
     held: Mutex<Held>,
 }
@@ -248,6 +285,7 @@ impl<'a> DocumentFonts<'a> {
             fonts,
             max_bytes: MAX_BYTES,
             max_cluster_bytes: MAX_CLUSTER_BYTES,
+            small_file: SMALL_FILE,
             max_tries: MAX_TRIES,
             held: Mutex::default(),
         }
@@ -256,9 +294,15 @@ impl<'a> DocumentFonts<'a> {
     /// Whether the document may use a face: its file is in memory, or there
     /// is room for it.
     fn may_load(&self, held: &Held, face: &FaceInfo) -> bool {
-        held.beside_largest() < self.max_bytes
+        let bytes = held.beside_largest();
+        bytes < self.max_bytes
             || match &face.source {
-                Source::File(path) => held.files.contains_key(path),
+                Source::File(path) => {
+                    held.files.contains_key(path)
+                        || bytes < self.max_cluster_bytes
+                            && std::fs::metadata(path)
+                                .is_ok_and(|file| file.len() <= self.small_file)
+                }
                 _ => true,
             }
     }
@@ -308,7 +352,8 @@ impl FontResolver for DocumentFonts<'_> {
         if self.may_load(&held, face(db, key)?) {
             return Some(key);
         }
-        let coverage = self.fonts.coverage(db);
+        self.fonts.index();
+        let coverage = self.fonts.known.coverage(db);
         let having = |tried| {
             held.faces.iter().find(|face| {
                 used.contains(&face.key) == tried && coverage.may_have(face.key, c) && face.has(c)
@@ -405,39 +450,41 @@ fn charmap(file: &[u8], index: u32) -> Option<Charmap<'_>> {
 /// It lists what a font's character map does in order and for glyphs the font
 /// has. A malformed map may answer for more, which text then does without.
 struct Coverage {
-    /// The index in `sets` of each face, in the database's order. `None`: its
-    /// file could not be read, so it is tried each time.
-    faces: Vec<Option<u32>>,
-    sets: Vec<CharSet>,
+    /// In the database's order. A face not reached yet, or whose file could
+    /// not be read, has none and is read each time.
+    faces: Box<[OnceLock<CharSet>]>,
 }
 
 /// Characters as the 256-character pages that have some, in order, a bit for
 /// each character.
-type CharSet = Box<[(u32, [u32; 8])]>;
+type CharSet = Arc<[(u32, [u32; 8])]>;
 
 impl Coverage {
-    fn new(db: &Database) -> Self {
-        let mut indices = HashMap::<CharSet, u32>::new();
-        let faces = db
-            .faces()
-            .map(|face| {
-                let set = with_charmap(db, face.id, char_set)?;
-                let next = indices.len() as u32;
-                Some(*indices.entry(set).or_insert(next))
-            })
-            .collect();
-        let mut sets = vec![CharSet::default(); indices.len()];
-        for (set, index) in indices {
-            sets[index as usize] = set;
+    fn new(faces: usize) -> Self {
+        Self {
+            faces: (0..faces).map(|_| OnceLock::new()).collect(),
         }
-        Self { faces, sets }
+    }
+
+    /// Reads all faces. Searches use each as soon as it is known.
+    fn fill(&self, db: &Database) {
+        let mut sets = HashSet::<CharSet>::new();
+        for (known, face) in self.faces.iter().zip(db.faces()) {
+            // A font that makes the reading panic is one that cannot be read.
+            let set = || with_charmap(db, face.id, char_set);
+            if let Ok(Some(set)) = panic::catch_unwind(panic::AssertUnwindSafe(set)) {
+                let set = sets.get(&set).cloned().unwrap_or(set);
+                sets.insert(set.clone());
+                known.get_or_init(|| set);
+            }
+        }
     }
 
     fn may_have(&self, face: FontKey, c: char) -> bool {
-        let Some(set) = self.faces[face.0 as usize] else {
+        let Some(set) = self.faces[face.0 as usize].get() else {
             return true;
         };
-        let (c, set) = (c as u32, &self.sets[set as usize]);
+        let c = c as u32;
         set.binary_search_by_key(&(c >> 8), |(page, _)| *page)
             .is_ok_and(|i| set[i].1[(c >> 5 & 7) as usize] & 1 << (c & 31) != 0)
     }
@@ -551,6 +598,12 @@ mod tests {
         font.expect("the text asks for a font")
     }
 
+    fn wait_for_index(fonts: &Fonts) {
+        while !lock(&fonts.known.searches).indexed {
+            std::thread::yield_now();
+        }
+    }
+
     fn random(state: &mut u32) -> u32 {
         *state ^= *state << 13;
         *state ^= *state >> 17;
@@ -643,13 +696,74 @@ mod tests {
         // One has it: later it alone is read, in case its file is gone.
         assert_eq!(reads(last), (Some(FontKey(49)), FACES - 1));
         assert_eq!(reads(last), (Some(FontKey(49)), 1));
-        // Whatever comes next, the other faces are read a few times in all.
+        // After a few searches, all faces are read once more for an index.
         let before = READS.load(Relaxed);
-        for c in '\u{F0000}'..'\u{F4000}' {
+        for c in ('\u{F0000}'..).take(SEARCHES - 2) {
             assert_eq!(reads(c).0, None);
         }
-        assert!(READS.load(Relaxed) - before <= (SEARCHES + 1) * FACES);
+        wait_for_index(&fonts);
+        let searches = (SEARCHES - 2) * (FACES - 1);
+        assert_eq!(READS.load(Relaxed) - before, searches + FACES);
+        // Whatever comes next, no other face is read.
+        for c in '\u{F0000}'..'\u{F4000}' {
+            assert_eq!(reads(c), (None, 0));
+        }
         assert_eq!(reads(last), (Some(FontKey(49)), 1));
+        assert!(lock(&fonts.known.searches).found.is_empty());
+    }
+
+    /// The UI thread sizes inline SVGs: it must not wait for the index.
+    #[test]
+    fn svg_font_fallback_does_not_wait_for_the_index() {
+        static GATE: Mutex<()> = Mutex::new(());
+        static WAITING: AtomicUsize = AtomicUsize::new(0);
+        struct Gated(Vec<u8>);
+        impl AsRef<[u8]> for Gated {
+            fn as_ref(&self) -> &[u8] {
+                if std::thread::current().name() == Some(INDEX_THREAD) {
+                    let first = WAITING.fetch_add(1, Relaxed) == 0;
+                    drop(lock(&GATE));
+                    // One of the fonts cannot be read there.
+                    if first {
+                        panic::resume_unwind(Box::new(()));
+                    }
+                }
+                &self.0
+            }
+        }
+        static DB: LazyLock<Arc<Database>> = LazyLock::new(|| {
+            let mut db = Database::new();
+            for range in [(0x20, 0x7E), (0x4E00, 0x9FFF)] {
+                add_face(
+                    &mut db,
+                    Source::Binary(Arc::new(Gated(font_file(false, &[range])))),
+                    Style::Normal,
+                    Weight::NORMAL,
+                    Stretch::Normal,
+                );
+            }
+            Arc::new(db)
+        });
+        let fonts = Fonts::new(|| DB.clone());
+        let find = |c| fonts.fallback(&DB, c, &[FontKey(0)]);
+        let gate = lock(&GATE);
+        for c in ('\u{4E00}'..).take(1000) {
+            assert_eq!(find(c), Some(FontKey(1)));
+        }
+        while WAITING.load(Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(find('中'), Some(FontKey(1)));
+        assert_eq!(find('\u{E000}'), None);
+        let searches = lock(&fonts.known.searches).found.len();
+        assert!(searches <= REMEMBERED_SEARCHES, "{searches} are remembered");
+        assert!(!lock(&fonts.known.searches).indexed);
+        drop(gate);
+        wait_for_index(&fonts);
+        let known = fonts.known.coverage(&DB).faces.iter();
+        assert_eq!(known.filter(|set| set.get().is_some()).count(), 1);
+        assert_eq!(find('中'), Some(FontKey(1)));
+        assert_eq!(find('\u{E000}'), None);
     }
 
     #[test]
@@ -684,7 +798,8 @@ mod tests {
         for c in ('\u{4E00}'..).take(20) {
             assert_eq!(find(&many, c), Some(FontKey(1)));
         }
-        assert!(few.coverage.get().is_none() && many.coverage.get().is_some());
+        wait_for_index(&many);
+        assert!(!lock(&few.known.searches).indexing);
         std::fs::remove_file(&*FILE).unwrap();
         assert_eq!(find(&few, '中'), Some(FontKey(2)));
         assert_eq!(find(&many, '中'), Some(FontKey(2)));
@@ -694,7 +809,8 @@ mod tests {
         for c in ('\u{E000}'..).take(20).chain(['中']) {
             find(&many_late, c);
         }
-        assert!(few_late.coverage.get().is_none() && many_late.coverage.get().is_some());
+        wait_for_index(&many_late);
+        assert!(!lock(&few_late.known.searches).indexing);
         std::fs::write(&*FILE, font_file(false, &[(0x4E00, 0x9FFF)])).unwrap();
         for fonts in [&few, &many, &few_late, &many_late] {
             assert_eq!(find(fonts, '中'), Some(FontKey(1)));
@@ -804,6 +920,7 @@ mod tests {
         let document = || DocumentFonts {
             max_bytes: 4 * SIZE,
             max_cluster_bytes: 5 * SIZE,
+            small_file: 0,
             max_tries: 5,
             ..DocumentFonts::new(&fonts)
         };
@@ -863,6 +980,8 @@ mod tests {
         assert_eq!(in_memory(&fonts), (6, 6 * SIZE));
         there.push(18);
         assert_eq!(fall_back(&doc, 'a', &normal, &there), None);
+        // One that none has does not vanish, whatever is there.
+        assert_eq!(fall_back(&doc, '\u{4E05}', &normal, &[0]), Some(10));
 
         // The tries after the usual ones are bounded: two were above.
         let many: Vec<_> = (0..=USUAL_TRIES as u64).map(|i| 6 + i).collect();
@@ -871,6 +990,15 @@ mod tests {
         }
         assert_eq!(fall_back(&doc, '\u{4E09}', &normal, &many), None);
         assert_eq!(fall_back(&doc, '\u{4E09}', &normal, &many[1..]), Some(18));
+        // A small file is read for a description up to the later limit.
+        drop(doc);
+        let mut doc = document();
+        doc.small_file = SIZE as u64;
+        for (key, black_face) in [(0, 26), (2, 26), (4, 26), (6, 26), (8, 26), (10, 0)] {
+            assert_eq!(pick(&doc, &normal), 0);
+            load(&doc, key);
+            assert_eq!(pick(&doc, &black), black_face, "after {key}");
+        }
         // A face that came as a fallback stands in too, once it was asked for.
         drop(doc);
         let doc = document();
