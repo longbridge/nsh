@@ -26,6 +26,10 @@ prop id:keys autoCapitalize none
 prop id:plain autoCapitalize sentences
 prop id:keys autoCorrect false
 prop id:plain autoCorrect true
+prop id:spell spellCheck true
+prop id:spell autoCorrect false
+prop id:spell-off spellCheck false
+noprop id:plain spellCheck
 prop id:complete autoComplete one-time-code
 prop id:content-type ios.textContentType email
 prop id:plain autoComplete default
@@ -55,6 +59,7 @@ covers [props] keyboardType
 covers [props] returnKeyType
 covers [props] autoCapitalize
 covers [props] autoCorrect
+covers [props] spellCheck
 covers [props] autoComplete
 covers [props] ios.textContentType
 covers [props] maxLength
