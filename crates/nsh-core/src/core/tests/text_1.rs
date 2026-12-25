@@ -2982,7 +2982,7 @@ fn fitted_as_bisected(engine: SpacedEngine) {
             }
         }
     }
-    // 5.6 on average and 20 at most as this was written; a bisection takes
+    // 5.8 on average and 22 at most as this was written; a bisection takes
     // up to 19.
     assert!(
         most <= 22 && total <= texts * 7,
@@ -3004,6 +3004,11 @@ fn a_fitted_text_is_typeset_a_few_times() {
     // The minimum does not fit, and is what is drawn.
     assert_eq!(prepares("w-[20px] line-clamp-1"), 4);
     assert_eq!(prepares("w-[20px]"), 1);
+    // Nor does it here, though the text's size at full scale says that one a
+    // little larger would.
+    let words = "Shares held in this account are valued at the last price";
+    let class = "leading-[24px] w-[196px] line-clamp-2";
+    assert_eq!(fitted_scale_in(SPACED[1], words, class, 0.5), (0.5, 5));
     // A box lower than its line.
     assert!(prepares("w-[200px] h-[14px]") <= 6);
     // More paragraphs than lines never fit.

@@ -549,6 +549,10 @@ pub(super) fn text_lines<M: TextEngine>(
 /// to its full size.
 const FIT_STEPS: u32 = 128;
 
+/// A first scale estimated below this step gives way to the smallest: with
+/// CoreText, the estimate of a text that wraps was up to 22 steps too large.
+const NEAR_SMALLEST: u32 = 24;
+
 /// The scale at `step` of the [`FIT_STEPS`] from `min` up to the full size
 /// (not included), by halving the range as a bisection does. Its rounding
 /// matters: near the size of its box, a scale of the same step worked out
@@ -581,7 +585,9 @@ const FIT_SLACK: Points = Points(0.5);
 /// A text on one line then goes by the widths it had at the last two: fonts
 /// are not quite as wide as their size says (San Francisco is spaced by its
 /// size). Lines that wrap tell less, and their heights are rounded, so
-/// others look around the last scale, further each time.
+/// others look around the last scale, further each time. When the first
+/// would be close to `min`, `min` itself goes before it, as many of these
+/// texts fit at no scale.
 pub(super) fn fitted<M: TextEngine>(
     engine: &M,
     cache: &mut MeasureCache<M::Prepared>,
@@ -662,6 +668,12 @@ pub(super) fn fitted<M: TextEngine>(
     let mut open = 0..FIT_STEPS;
     let mut best = None;
     let mut step = step_of(fitting_scale(line, size, text.max_lines, one_line));
+    // Estimated this close to the smallest, a text often fits at none: that
+    // is known at once from the smallest, and the estimate comes after it.
+    let mut estimate = (!by_width && (1..NEAR_SMALLEST).contains(&step)).then_some(step);
+    if estimate.is_some() {
+        step = 0;
+    }
     // The scale tried last and the text's width on one line there.
     let mut last = (1.0, line.width.0);
     let (mut tries, mut stride) = (0, 8);
@@ -706,6 +718,8 @@ pub(super) fn fitted<M: TextEngine>(
             let per_scale = (width - last.1) / (scale - last.0);
             last = (scale, width);
             step_of(scale + (size.width.0 - width) / per_scale)
+        } else if let Some(estimate) = estimate.take() {
+            estimate
         } else {
             let half = (open.end - open.start) / 2;
             let next = match (fits, &best) {

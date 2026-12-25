@@ -10,19 +10,20 @@ starts at the scale the text's size suggests now, on the same 128 steps, and the
 is only part of the cost: measuring a typeset text in another width takes CoreText over half as long.
 
 `cargo test --release -p nsh-platform-macos --lib bench_shrink_to_fit -- --ignored --nocapture` (600 different texts in one
-commit, the time per text, median of three runs' medians of 9, before and after in turn; the counts include the one
+commit, the time per text, median of five runs' medians of 9, before and after in turn; the counts include the one
 typesetting every text has):
 
 | Text | Before | After | Typesettings before | After |
 |---|---:|---:|---:|---:|
-| One line, fits | 23.5 µs | 15.2 µs | 4 | 2 |
-| One line, shrinks | 167.0 µs | 65.1 µs | 20 | 6.6 |
-| One line, too long at the minimum | 68.8 µs | 53.6 µs | 6 | 4 |
-| Two lines, shrinks | 522.0 µs | 265.2 µs | 20 | 9.7 |
-| Two lines, most too long at the minimum | 196.7 µs | 258.1 µs | 7.1 | 8.6 |
-| A box of a fixed height, shrinks | 284.9 µs | 219.4 µs | 11 | 8 |
+| One line, fits | 26.0 µs | 15.5 µs | 4 | 2 |
+| One line, shrinks | 169.6 µs | 67.1 µs | 20 | 6.6 |
+| One line, too long at the minimum | 65.7 µs | 56.7 µs | 6 | 4 |
+| Two lines, shrinks | 523.6 µs | 265.3 µs | 20 | 9.7 |
+| Two lines, most too long at the minimum | 198.7 µs | 181.7 µs | 7.1 | 5.7 |
+| A box of a fixed height, shrinks | 286.6 µs | 229.5 µs | 11 | 8 |
 
-Two lines, most of them too long even at the minimum, take 31% longer: the bisection tried the minimum next.
+A scale estimated within 24 steps of the minimum gives way to the minimum (`NEAR_SMALLEST`): without that, the two lines
+too long at the minimum took 263.8 µs, since the estimate and the scales below it were tried first.
 
 On Android phones, against `d5c9c3c45`, release runtime, in an app that is not debuggable, the two builds in turn: a screen
 of 16 rows (176 texts, 48 of them with `adjustsFontSizeToFit`) from its update to Android's frame commit callback, median of

@@ -29,7 +29,8 @@
   also inherit the setting.
   macOS inputs follow it too, for their text and placeholders ([macOS](macos.md)). `adjustsFontSizeToFit` shrinks
   the fonts (down to `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`): the core
-  tries the scale the text's size at full scale gives and a few around it (`text_measure.rs` `fitted`). Fonts are not as wide as
+  tries the scale the text's size at full scale gives and a few around it (`text_measure.rs` `fitted`), the smallest first
+  when that scale is close to it, since many such texts fit at none. Fonts are not as wide as
   their size says and line heights are rounded, so a size measured at one scale only suggests that of another.
   On iOS and macOS, a positive fixed-height box keeps its first line even when that line is taller than the box
   (Dynamic Type on iOS; on both, a box a fraction of a point shorter than the line's measured height).
