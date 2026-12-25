@@ -509,6 +509,9 @@ impl Drop for SlotMeasure {
     }
 }
 
+/// A key the editor binds that fires once while held, and its binding.
+type OnceKey = (Rc<KeyEvent>, KeyBindingHandle);
+
 #[derive(Clone)]
 pub(crate) struct Rv {
     pub(crate) session: EditorSession,
@@ -617,8 +620,10 @@ pub(crate) struct Rv {
     pub(super) window_settled: Signal<u64>,
     blink_task: Rc<RefCell<Option<Spawned<()>>>>,
     base_keymap: Rc<Keymap>,
-    /// The plain Escape binding while it is bound, to pass its key on.
-    escape: Rc<RefCell<Option<KeyBindingHandle>>>,
+    /// The bindings of the keys that fire once, while they are bound, to pass
+    /// on those the editor has no use for. A held key's repeats would fire
+    /// the app's binding again.
+    once_keys: Rc<RefCell<Vec<OnceKey>>>,
     /// A press on a table's handle or grip being dragged.
     pub(crate) table_gesture: Rc<RefCell<Option<TableGesture>>>,
     /// What that drag shows: a column's or row's new size, a drop line.
@@ -732,7 +737,7 @@ impl Rv {
             window_resize: Rc::default(),
             window_settled: signal(0),
             blink_task: Rc::default(),
-            escape: Rc::default(),
+            once_keys: Rc::default(),
             base_keymap: Rc::new(base_keymap),
             table_gesture: Rc::default(),
             table_preview: signal(None),
@@ -826,12 +831,12 @@ impl Rv {
             if !rv.focused.get() || rv.composition.get().is_some() {
                 return;
             }
-            let escape = rv.escape.clone();
-            cleanup(move || drop(escape.borrow_mut().take()));
+            let once_keys = rv.once_keys.clone();
+            cleanup(move || once_keys.borrow_mut().clear());
             for spec in keys::key_table().into_iter().filter(|spec| !spec.copy) {
                 let rv = rv.clone();
-                let event = spec.event.clone();
-                let escape = (spec.keystroke == "escape").then(|| rv.escape.clone());
+                let event = Rc::new(spec.event);
+                let once = (!spec.repeat).then(|| (rv.once_keys.clone(), event.clone()));
                 let handle = nsh_core::element::on_key_with_handle(
                     &spec.keystroke,
                     KeyOptions {
@@ -842,8 +847,8 @@ impl Rv {
                     },
                     move |_| rv.key(&event),
                 );
-                if let Some(escape) = escape {
-                    *escape.borrow_mut() = Some(handle);
+                if let Some((once_keys, event)) = once {
+                    once_keys.borrow_mut().push((event, handle));
                 }
             }
         });
@@ -2280,7 +2285,7 @@ impl Rv {
 
     /// What the view does with a key no node view or plugin handled: the
     /// base keymap, the clipboard keys, deleting, Escape, then the caret
-    /// movement. A key a JS plugin captured and handed back comes here
+    /// movement; what is left goes on to the app's bindings. A key a JS plugin captured and handed back comes here
     /// ([`Self::hand_back_later`]).
     fn key_default(&self, event: &KeyEvent) {
         let state = self.session.state();
@@ -2328,8 +2333,8 @@ impl Rv {
             if sel.empty() {
                 if crate::terminal::is_terminal() {
                     self.blur();
-                } else if let Some(escape) = self.escape.borrow().as_ref() {
-                    escape.pass_on();
+                } else {
+                    self.pass_on(event);
                 }
             } else if let Ok(p) = state.doc().resolve(sel.head()) {
                 self.set_selection(Selection::near(&p, 1), false);
@@ -2345,6 +2350,17 @@ impl Rv {
         }
         if let Some(m) = keys::movement(event) {
             self.move_caret(m);
+        } else {
+            self.pass_on(event);
+        }
+    }
+
+    /// A key the editor has no use for goes on to the app's bindings (its
+    /// Command+S): the editor binds every key a plugin may take.
+    fn pass_on(&self, event: &KeyEvent) {
+        let keys = self.once_keys.borrow();
+        if let Some((_, binding)) = keys.iter().find(|(key, _)| **key == *event) {
+            binding.pass_on();
         }
     }
 
