@@ -135,6 +135,14 @@ impl<'a> Line<'a> {
                 .all(|b| b == first || b == b' ' || b == b'\t')
             && self.rest.bytes().filter(|&b| b == first).count() >= 3
     }
+
+    /// Whether the line is a heading that starts with `#`s.
+    fn is_atx_heading(self, options: &ParseOptions) -> bool {
+        let level = self.rest.bytes().take_while(|&b| b == b'#').count();
+        options.constructs.heading_atx
+            && (1..=6).contains(&level)
+            && matches!(self.rest.as_bytes().get(level), None | Some(b' ' | b'\t'))
+    }
 }
 
 /// The marker of a footnote's definition, which holds blocks as an item does.
@@ -255,7 +263,11 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
         }
         let after = std::mem::replace(&mut apart, false) || ended;
         certain |= after && now.column == 0;
-        if !certain && !html && now.column == 0 && Open::new(now.rest, options).is_some() {
+        if !html
+            && now.column == 0
+            && !(certain && items.is_empty())
+            && (now.is_atx_heading(options) || Open::new(now.rest, options).is_some())
+        {
             // It ends every paragraph and item.
             items.clear();
             certain = true;
@@ -300,6 +312,8 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
                     open = Open::new(now.rest, options).map(|block| (block, base));
                     html = open.is_none() && now.rest.starts_with('<');
                     certain = !html;
+                    // No paragraph goes on after a heading.
+                    apart |= now.is_atx_heading(options);
                 }
                 if certain {
                     continue;
@@ -307,9 +321,11 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
             }
             items.clear();
         }
-        if open.is_none() && Open::new(strip_containers(line), options).is_some() {
+        let content = strip_containers(line);
+        if open.is_none() && Open::new(content, options).is_some() {
             break;
         }
+        html |= content.starts_with('<');
     }
     breaks
 }
@@ -460,9 +476,41 @@ mod tests {
             "a\n2. b\n   ```\n- z",
             "- a\nlazy\n  ```\n- z",
             "- - -\n  ```\n1. a",
+            "#a\n2. ```\n- z",
+            "####### a\n2. ```\n- z",
+            "    # a\n```\n2. ```\n- z\n```",
+            "- a\n<div>\n# b\n- ```\n2. z",
+            "- a\n<div>\n```\n```\n- ```\n2. z",
         ] {
             assert!(list_breaks(text, &options()).is_empty(), "{text:?}");
         }
+    }
+
+    /// No paragraph goes on after a heading, nor a list at a line that starts
+    /// a heading or a fence.
+    #[test]
+    fn a_list_right_after_a_heading_or_code() {
+        for before in [
+            "# a\n",
+            "#\n",
+            "###### a #\n",
+            "a\n# b\n",
+            "- a\n# b\n",
+            "- a\n```\nx\n```\n",
+            "# a\n[^1]: b\n```\nx\n```\n",
+        ] {
+            let text = format!("{before}2. ```\n- z");
+            assert_eq!(list_breaks(&text, &options()), [text.len() - 3], "{text:?}");
+        }
+        assert_eq!(
+            blocks("- # a\n  2. ```\n- b\n# c\n2. ```\n- z"),
+            [
+                ("bullets", "- # a\n  2. ```\n- b"),
+                ("other", "# c"),
+                ("ordered", "2. ```"),
+                ("bullets", "- z"),
+            ]
+        );
     }
 
     /// Blocks before that end leave the search going.
