@@ -1,12 +1,11 @@
 //! `cursor: vertical-text`: Windows has no system cursor for vertical
-//! text, so the I-beam in use is turned a quarter turn. Turning the user's
-//! own, rather than shipping an image, keeps the color and scheme they
-//! chose. The system sizes its own cursors for each display and for the
+//! text, so the I-beam of the user's scheme is turned a quarter turn. Turning
+//! theirs, rather than shipping an image, keeps the color they chose. The system sizes its own cursors for each display and for the
 //! pointer size of the accessibility settings but shows an app's as it was
-//! made, so it is made at that size. Made on first use, then kept for the
-//! thread.
+//! made, so it is made at that size, from the image the system shows at that
+//! size. Made on first use, then kept for the thread.
 
-use std::{cell::Cell, ffi::c_void};
+use std::{cell::RefCell, ffi::c_void};
 
 use windows::{
     Win32::{
@@ -16,82 +15,174 @@ use windows::{
             CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
             HBITMAP, HGDIOBJ,
         },
-        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
-        UI::WindowsAndMessaging::{
-            CopyImage, CreateIconIndirect, DestroyCursor, GetIconInfo, HCURSOR, HICON, ICONINFO,
-            IDC_IBEAM, IMAGE_CURSOR, LR_COPYFROMRESOURCE, LoadCursorW, SetCursor,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW},
+        },
+        UI::{
+            HiDpi::GetSystemMetricsForDpi,
+            WindowsAndMessaging::{
+                CopyImage, CreateIconIndirect, DestroyCursor, GetIconInfo, HCURSOR, HICON,
+                ICONINFO, IDC_IBEAM, IMAGE_CURSOR, LR_DEFAULTCOLOR, LR_LOADFROMFILE, LoadCursorW,
+                LoadImageW, SM_CXCURSOR, SetCursor,
+            },
         },
     },
-    core::w,
+    core::{PCWSTR, w},
 };
 
+/// What a cursor is made from.
+#[derive(PartialEq)]
+struct Source {
+    /// The DPI of the window it is shown over.
+    dpi: u32,
+    /// The user's pointer size ([`base_size`]).
+    base: u32,
+    /// The user's I-beam ([`beam_file`]).
+    file: Option<Vec<u16>>,
+}
+
 /// The turned I-beam of a thread.
-#[derive(Clone, Copy)]
 struct Turned {
     /// `None` when it could not be made. Not made again until it is out of
     /// date: the window asks on every mouse move.
     cursor: Option<HCURSOR>,
-    /// The DPI it was made for.
-    dpi: u32,
-    /// The user's cursors may have changed since. Kept until the next one
-    /// replaces it: a cursor on show must not be destroyed.
+    from: Source,
+    /// The image in the user's file may have changed since. The cursor is
+    /// kept until the next one replaces it: one on show must not be destroyed.
     stale: bool,
 }
 
 thread_local! {
-    static TURNED: Cell<Option<Turned>> = const { Cell::new(None) };
+    static TURNED: RefCell<Option<Turned>> = const { RefCell::new(None) };
 }
 
 /// Shows the I-beam for vertical text at `dpi`. False when it could not be
 /// made.
 pub(crate) fn set_vertical_text(dpi: u32) -> bool {
-    let last = TURNED.get();
-    let kept = last.filter(|t| t.dpi == dpi && !t.stale);
-    let cursor = match kept {
-        Some(turned) => turned.cursor,
-        None => make(dpi),
+    // Read each time, which takes microseconds: Windows sends no
+    // `WM_SETTINGCHANGE` when the pointer goes back to its default size or
+    // to a scheme that comes with Windows.
+    let from = Source {
+        dpi,
+        base: base_size(),
+        file: beam_file(),
     };
-    if cursor.is_some() || kept.is_none() {
-        // SAFETY: a cursor of this thread's, destroyed only once replaced.
-        // Without one the caller shows a system cursor instead.
+    TURNED.with_borrow_mut(|last| {
+        if let Some(kept) = last.as_ref().filter(|t| t.from == from && !t.stale) {
+            if kept.cursor.is_some() {
+                // SAFETY: a cursor of this thread's, destroyed only once replaced.
+                unsafe { SetCursor(kept.cursor) };
+            }
+            return kept.cursor.is_some();
+        }
+        let cursor = make(&from);
+        // SAFETY: as above. Without one the caller shows a system cursor
+        // instead.
         unsafe { SetCursor(cursor) };
-    }
-    if kept.is_none() {
-        TURNED.set(Some(Turned {
+        let old = last.replace(Turned {
             cursor,
-            dpi,
+            from,
             stale: false,
-        }));
-        if let Some(old) = last.and_then(|t| t.cursor) {
+        });
+        if let Some(old) = old.and_then(|t| t.cursor) {
             // SAFETY: made by `turned`, and no longer on show.
             let _ = unsafe { DestroyCursor(old) };
         }
-    }
-    cursor.is_some()
+        cursor.is_some()
+    })
 }
 
-/// The user's cursors may have changed (`WM_SETTINGCHANGE`): the next
-/// [`set_vertical_text`] turns the I-beam again.
+/// The user's cursors may have changed (`WM_SETTINGCHANGE`), in the same file
+/// too: the next [`set_vertical_text`] turns the I-beam again.
 pub(crate) fn scheme_changed() {
-    TURNED.set(TURNED.get().map(|t| Turned { stale: true, ..t }));
+    TURNED.with_borrow_mut(|turned| {
+        if let Some(turned) = turned {
+            turned.stale = true;
+        }
+    });
 }
 
-fn make(dpi: u32) -> Option<HCURSOR> {
-    // SAFETY: a shared system cursor, only read.
-    unsafe { LoadCursorW(None, IDC_IBEAM) }
+fn make(from: &Source) -> Option<HCURSOR> {
+    beam(from.file.as_deref(), shown_size(from.base, from.dpi))
         .and_then(|beam| {
-            let sized = sized(beam, shown_size(base_size(), dpi))?;
-            let turned = turned(sized);
-            // SAFETY: the copy made above, never shown.
-            let _ = unsafe { DestroyCursor(sized) };
+            let turned = turned(beam);
+            // SAFETY: made above, never shown.
+            let _ = unsafe { DestroyCursor(beam) };
             turned
         })
         .inspect_err(|e| log::warn!("the cursor for vertical text could not be made: {e}"))
         .ok()
 }
 
+/// The user's I-beam as the system shows it `side` pixels wide and high. The
+/// caller owns it.
+///
+/// `LoadCursorW` answers with the 32-pixel image only, and `CopyImage`
+/// stretches that one, while the system shows the other images it has. So
+/// they are loaded from where the system has them: `file`, the null-terminated
+/// path of the user's own, else user32.
+fn beam(file: Option<&[u16]>, side: i32) -> windows::core::Result<HCURSOR> {
+    /// The I-beam's images in user32, which has no name for them. Without
+    /// them the 32-pixel image is stretched.
+    const IBEAM_IMAGES: PCWSTR = PCWSTR(101 as *const u16);
+
+    // SAFETY: a valid path or a resource of a module that stays loaded.
+    let loaded = unsafe {
+        match file {
+            Some(path) => LoadImageW(
+                None,
+                PCWSTR(path.as_ptr()),
+                IMAGE_CURSOR,
+                side,
+                side,
+                LR_LOADFROMFILE,
+            ),
+            None => GetModuleHandleW(w!("user32.dll")).and_then(|user32| {
+                LoadImageW(
+                    Some(user32.into()),
+                    IBEAM_IMAGES,
+                    IMAGE_CURSOR,
+                    side,
+                    side,
+                    LR_DEFAULTCOLOR,
+                )
+            }),
+        }
+    };
+    let image = loaded.or_else(|_| {
+        // SAFETY: a shared system cursor, only read.
+        unsafe {
+            let shared = LoadCursorW(None, IDC_IBEAM)?;
+            CopyImage(HANDLE(shared.0), IMAGE_CURSOR, side, side, LR_DEFAULTCOLOR)
+        }
+    })?;
+    Ok(HCURSOR(image.0))
+}
+
+/// The null-terminated path of the I-beam in the user's scheme or pointer
+/// settings, `None` for the system's.
+fn beam_file() -> Option<Vec<u16>> {
+    let mut path = [0u16; 1024];
+    let mut bytes = size_of_val(&path) as u32;
+    // SAFETY: valid strings; the output holds the `bytes` given.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Control Panel\\Cursors"),
+            w!("IBeam"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(path.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    (read.is_ok() && path[0] != 0).then(|| path[..bytes as usize / 2].to_vec())
+}
+
 /// The side of the system's cursors at 100 %, in pixels: 32, or the size
-/// chosen in the accessibility settings, which no documented call reports.
+/// chosen in the accessibility settings, which no documented call reports
+/// (`SM_CXCURSOR` stays the same).
 fn base_size() -> u32 {
     let mut size = 0u32;
     let mut bytes = size_of::<u32>() as u32;
@@ -115,25 +206,12 @@ fn base_size() -> u32 {
     }
 }
 
-/// The side in pixels of a cursor of `base` at `dpi`.
+/// The side in pixels at which the system shows a cursor of `base` at `dpi`.
+/// It grows in steps, not with the DPI: 32 pixels at 125 %, 64 at 250 %.
 fn shown_size(base: u32, dpi: u32) -> i32 {
-    (base * dpi).div_ceil(96) as i32
-}
-
-/// A copy of the shared `cursor`, `side` pixels wide and high, from the
-/// closest image its file has. The caller owns it.
-fn sized(cursor: HCURSOR, side: i32) -> windows::core::Result<HCURSOR> {
-    // SAFETY: a live cursor, only read.
-    let copy = unsafe {
-        CopyImage(
-            HANDLE(cursor.0),
-            IMAGE_CURSOR,
-            side,
-            side,
-            LR_COPYFROMRESOURCE,
-        )
-    }?;
-    Ok(HCURSOR(copy.0))
+    // SAFETY: plain call.
+    let side = unsafe { GetSystemMetricsForDpi(SM_CXCURSOR, dpi) };
+    side * base as i32 / 32
 }
 
 /// A bitmap of ours, deleted with it.
@@ -355,10 +433,8 @@ mod tests {
 
     #[test]
     fn vertical_text_is_the_system_beam_turned() {
-        // SAFETY: a shared system cursor.
-        let beam = unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap();
-        for side in [32, 48, 64] {
-            let beam = sized(beam, side).unwrap();
+        for side in [32, 48, 64, 72, 128] {
+            let beam = beam(beam_file().as_deref(), side).unwrap();
             let cursor = turned(beam).unwrap();
             let images = read(cursor).unwrap();
             assert_turned(&read(beam).unwrap(), &images);
@@ -375,10 +451,12 @@ mod tests {
 
     #[test]
     fn sizes_follow_the_display_and_the_settings() {
-        assert_eq!(shown_size(32, 96), 32);
-        assert_eq!(shown_size(32, 144), 48);
-        assert_eq!(shown_size(32, 192), 64);
-        assert_eq!(shown_size(64, 120), 80);
+        // What Windows 11 showed for its own I-beam.
+        let sizes = [96, 120, 144, 168, 192, 240, 288].map(|dpi| shown_size(32, dpi));
+        assert_eq!(sizes, [32, 32, 48, 48, 64, 64, 96]);
+        assert_eq!(shown_size(48, 144), 72);
+        assert_eq!(shown_size(64, 96), 64);
+        assert_eq!(shown_size(64, 192), 128);
     }
 
     #[test]
@@ -436,11 +514,16 @@ mod tests {
         scheme_changed();
         assert_eq!(shown(), second, "the one on show stays until replaced");
         assert!(set_vertical_text(192));
-        assert!(
-            TURNED
-                .get()
+        assert!(TURNED.with_borrow(|t| {
+            t.as_ref()
                 .is_some_and(|t| !t.stale && t.cursor == Some(shown()))
-        );
+        }));
         assert!(gone(second), "the replaced cursor leaked");
+
+        // Another size or scheme, which Windows may not tell.
+        TURNED.with_borrow_mut(|t| t.as_mut().unwrap().from.base += 16);
+        let third = shown();
+        assert!(set_vertical_text(192));
+        assert!(gone(third), "kept for the old size");
     }
 }

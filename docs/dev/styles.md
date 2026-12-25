@@ -243,8 +243,8 @@
   iPad and Mac Catalyst use UIKit's pointer effects. The terminal treats every horizontal or vertical resize
   cursor as a divider. `vertical-text` is `text`'s I-beam on its side (#8022): AppKit, GTK, Android, GPUI (except on
   Windows, where its style shows the upright one) and the web have one, UIKit's beam takes the horizontal axis, and
-  Windows, whose system cursors lack it, turns the user's own I-beam a quarter turn at the window's DPI and the
-  user's pointer size (`cursor.rs`), again when either changes.
+  Windows, whose system cursors lack it, turns the user's own I-beam a quarter turn, from the image and at the size
+  Windows shows it for the window's DPI and the user's pointer settings (`cursor.rs`), again when any changes.
 - **`pointerEvents`** (the style key and the `pointer-events-*` classes) inherits `none` as CSS's `pointer-events`;
   `box-none` and `box-only`, React Native's, apply to the view alone (the views in it inherit `auto`): a view that is
   `none` by its own value or the nearest one above mounts `box-none` when a view inside it that sets another value is a
