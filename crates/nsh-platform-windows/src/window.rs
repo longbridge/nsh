@@ -157,6 +157,11 @@ struct WindowData {
     /// shows: Windows can keep a hidden placement's visible borders out of
     /// the rectangle it gives the window.
     held_placement: Cell<Option<nsh_core::desktop::WindowPlacement>>,
+    /// The content size (`width`, `height`) a hidden window was asked for via
+    /// `WindowRequest::SetContentSize`, applied again on show after any held
+    /// placement so a menu bar or frame change that arrived meanwhile cannot
+    /// cut into the content area.
+    held_content_size: Cell<(Option<nsh_core::Points>, Option<nsh_core::Points>)>,
     /// What it holds of the app's window API ([`crate::shell`]).
     shell: crate::shell::Shell,
     /// The embedding app's root window an embedded surface's window
@@ -275,6 +280,7 @@ pub(crate) fn create(
         windowed_style: Cell::new(0),
         held_mode: Cell::new(None),
         held_placement: Cell::new(None),
+        held_content_size: Cell::new((None, None)),
         shell: crate::shell::Shell::new(nsh_core::desktop::WindowKind::Normal),
         root: Cell::new(None),
         window: None,
@@ -413,6 +419,7 @@ pub(crate) fn create_app_window(
         windowed_style: Cell::new(0),
         held_mode: Cell::new(None),
         held_placement: Cell::new(None),
+        held_content_size: Cell::new((None, None)),
         shell,
         root: Cell::new(None),
         window: Some(id),
@@ -567,6 +574,41 @@ pub(crate) fn hold_placement(hwnd: HWND, placement: Option<nsh_core::desktop::Wi
 /// The placement `hwnd` takes again when it shows, if one is held.
 pub(crate) fn held_placement(hwnd: HWND) -> Option<nsh_core::desktop::WindowPlacement> {
     data(hwnd).and_then(|d| d.held_placement.get())
+}
+
+/// Records requested content-size axes for a hidden window, merging with any
+/// axis already held so sequential width/height requests both survive show.
+pub(crate) fn hold_content_size(
+    hwnd: HWND,
+    width: Option<nsh_core::Points>,
+    height: Option<nsh_core::Points>,
+) {
+    if let Some(data) = data(hwnd) {
+        let (prev_w, prev_h) = data.held_content_size.get();
+        data.held_content_size
+            .set((width.or(prev_w), height.or(prev_h)));
+    }
+}
+
+/// Clears held content-size axes for `hwnd` (`clear_w`, `clear_h`).
+pub(crate) fn clear_held_content_size(hwnd: HWND, clear_w: bool, clear_h: bool) {
+    if let Some(data) = data(hwnd) {
+        let (prev_w, prev_h) = data.held_content_size.get();
+        data.held_content_size.set((
+            if clear_w { None } else { prev_w },
+            if clear_h { None } else { prev_h },
+        ));
+    }
+}
+
+/// Returns the content size currently held for a hidden window, if any.
+#[cfg(test)]
+pub(crate) fn held_content_size(
+    hwnd: HWND,
+) -> (Option<nsh_core::Points>, Option<nsh_core::Points>) {
+    data(hwnd)
+        .map(|d| d.held_content_size.get())
+        .unwrap_or((None, None))
 }
 
 /// Reports the state of top-level window `hwnd` to its app, after a change
@@ -760,8 +802,16 @@ pub(crate) fn show_as_it_is(hwnd: HWND) {
             },
         );
     }
-    if let Some(placement) = data(hwnd).and_then(|d| d.held_placement.get()) {
+    let content_size = data(hwnd)
+        .map(|d| d.held_content_size.replace((None, None)))
+        .unwrap_or((None, None));
+    let placement = data(hwnd).and_then(|d| d.held_placement.get());
+    let mode_locked = placement.is_some_and(|p| p.mode != nsh_core::desktop::WindowMode::Normal);
+    if let Some(placement) = placement {
         crate::window_state::set_placement(hwnd, placement);
+    }
+    if (content_size.0.is_some() || content_size.1.is_some()) && !mode_locked {
+        crate::shell::set_content_size(hwnd, content_size.0, content_size.1);
     }
     // SAFETY: a plain call on a live window.
     unsafe {
