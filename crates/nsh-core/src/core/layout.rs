@@ -1163,7 +1163,10 @@ impl<M: TextEngine> Core<M> {
             let Some(node) = self.nodes.get_mut(key as usize) else {
                 continue;
             };
-            node.text_queued = false;
+            // One held here may be gone, its key another node's now.
+            if !std::mem::take(&mut node.text_queued) {
+                continue;
+            }
             if self.in_held_cell(key) {
                 // Laid out with its cell, in a later frame.
                 held.push(key);

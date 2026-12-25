@@ -226,5 +226,6 @@ impl<M: TextEngine> Core<M> {
             }
         }
         self.needs_layout = true;
+        self.held.remounts = true;
     }
 }

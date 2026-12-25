@@ -445,11 +445,12 @@ impl<M: TextEngine> Core<M> {
         });
         // An inverted list that loads at its start keeps its rows in
         // place when scrolled away from it (`keeps_visible_rows`).
-        self.nodes[key as usize]
-            .list
-            .as_mut()
-            .expect("list")
-            .loads_at_start = events.contains(EventKind::LoadMoreAtStart);
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
+        list.loads_at_start = events.contains(EventKind::LoadMoreAtStart);
+        // Laid out by now, those bound since the last time too.
+        for slot in &mut list.slots {
+            slot.fresh = false;
+        }
         let mut anchor = 0.0;
         // Extras first: a footer that shrank moves the content's end, and
         // rows measured after it are judged against the offset the

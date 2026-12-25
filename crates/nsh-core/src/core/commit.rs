@@ -87,6 +87,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.commit_round(&mut commit_anchors);
         }
+        self.held.remounts = false;
         // Rounds that never settled stop here. A measure watch still
         // moving its own element (its placing moves it again) takes this
         // layout as seen, or every later commit would run the rounds again.

@@ -302,5 +302,9 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   cells whose item moved); the rest of the overscan is bound by the engine over the following turns and frames
   within a budget. Cells assigned but not bound yet are moved out of sight like unassigned ones. Rust components'
   lists bind in the core, unpaced.
+- **Changed rows out of sight** (the runtime's lists, `core/held.rs`): when the data changes, JS runs for every cell, but
+  only the rows that show (or that a scroll shows in its next frames, sticky and focused ones) are laid out in that
+  commit. The others wait for the next display frame, hidden, nearest the viewport first; one that comes into sight
+  before is laid out in the commit that brings it there. A measurement, a reveal or a test driver waits for nothing.
 - **Rust components**: the same props are `Scrollable`'s methods (`scroll()`, `list(..)`) and
   `List`'s (header, footer, empty view, separators, sticky rows, viewability); `docs/dev/components.md`.

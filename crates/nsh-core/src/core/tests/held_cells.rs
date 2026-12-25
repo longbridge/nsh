@@ -79,13 +79,13 @@ fn a_change_lays_out_what_shows_and_the_rest_a_frame_later() {
     let tap = c.work_counts().layouts - before;
     assert_covered(&c, 0.0, 60.0);
     let held = waiting(&c);
-    assert!(held >= 16, "{held}");
-    assert!(tap <= 8 * 2, "{tap} layouts");
-    // Hidden, as cells whose bind waits.
+    assert!(held > cells.len() / 2, "{held} of {}", cells.len());
+    assert!(tap <= 2 * (cells.len() - held) as u64, "{tap} layouts");
+    // Hidden, as cells whose bind waits, and those the taller rows free.
     let hidden = (cells.iter())
         .filter(|&&cell| hidden_in(&batch, cell) == (Some(true), Some(true)))
         .count();
-    assert_eq!(hidden, held);
+    assert!(hidden >= held, "{hidden} of {held}");
     // The turn that changed them, and those between two frames, leave them.
     c.commit();
     c.begin_mount_turn();
@@ -121,6 +121,7 @@ fn a_scroll_right_after_the_change_shows_the_new_rows() {
     c.begin_mount_turn();
     change(&mut c, &cells, 60.0);
     c.commit();
+    assert!(waiting(&c) > 0);
     // A slow step, then flings, within the turn that holds the rest.
     for y in [20.0, 90.0, 300.0, 560.0] {
         scroll(&mut c, y);
@@ -132,9 +133,10 @@ fn a_scroll_right_after_the_change_shows_the_new_rows() {
 fn rows_that_came_out_shorter_are_filled_in_the_same_commit() {
     let (mut c, cells, _) = list(vec![]);
     c.begin_mount_turn();
-    change(&mut c, &cells, 20.0);
+    change(&mut c, &cells, 40.0);
     c.commit();
-    assert_covered(&c, 0.0, 20.0);
+    assert_covered(&c, 0.0, 40.0);
+    assert!(waiting(&c) > 0);
 }
 
 #[test]
@@ -145,6 +147,7 @@ fn a_scroll_command_with_the_change_lays_out_where_it_lands() {
         change(&mut c, &cells, 60.0);
         if apart {
             c.commit();
+            assert!(waiting(&c) > 0);
         }
         c.apply(Op::Command {
             id: 2,
@@ -182,6 +185,7 @@ fn the_rows_in_view_stay_as_held_rows_above_are_measured() {
         }
         assert_eq!(row_laid_out_at(&c, platform.y), at, "frame {frame}");
         assert_covered(&c, platform.y, 60.0);
+        assert_eq!(waiting(&c) > 0, frame == 0);
         c.begin_mount_turn();
     }
     assert_eq!(waiting(&c), 0);
@@ -258,4 +262,68 @@ fn a_measurement_and_a_test_driver_wait_for_nothing() {
     change(&mut c, &cells, 70.0);
     c.commit();
     assert_eq!(waiting(&c), 0);
+}
+
+#[test]
+fn a_focus_with_the_change_finds_its_row_shown() {
+    let (mut c, cells, _) = list(vec![]);
+    let row = cell_showing(&c, 2, 9);
+    c.begin_mount_turn();
+    change(&mut c, &cells, 60.0);
+    c.apply(Op::Command {
+        id: row,
+        command: Command::Focus,
+    })
+    .unwrap();
+    c.commit();
+    assert_eq!(waiting(&c), 0);
+    assert!(!c.nodes[c.key(row).unwrap() as usize].spare);
+}
+
+#[test]
+fn a_held_text_leaves_nothing_to_the_node_that_takes_its_key() {
+    let (mut c, cells, _) = list(vec![]);
+    let cell = cell_showing(&c, 2, 12);
+    let text = 9000;
+    c.apply(Op::Create {
+        id: text,
+        tag: Tag::Text,
+    })
+    .unwrap();
+    c.apply(Op::Insert {
+        parent: cell,
+        child: text,
+        before: None,
+    })
+    .unwrap();
+    c.commit();
+    c.begin_mount_turn();
+    change(&mut c, &cells, 60.0);
+    c.apply(style_op(text, &[("fontSize", Number(20.0))]))
+        .unwrap();
+    c.commit();
+    assert!(waiting(&c) > 0);
+    let key = c.key(text).unwrap();
+    assert!(c.pending_text.contains(&key));
+    // The text goes, and an input in sight takes its key.
+    c.apply(Op::Remove {
+        parent: cell,
+        child: text,
+    })
+    .unwrap();
+    c.apply(Op::Release { id: text }).unwrap();
+    c.apply(Op::Create {
+        id: 9001,
+        tag: Tag::Input,
+    })
+    .unwrap();
+    assert_eq!(c.key(9001).unwrap(), key);
+    c.apply(Op::Insert {
+        parent: ROOT_ID,
+        child: 9001,
+        before: None,
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert!(!(batch.items.iter()).any(|i| matches!(i, MountItem::Text { id: 9001, .. })));
 }

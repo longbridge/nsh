@@ -19,9 +19,10 @@
 //! viewport first, within `pace.rs`'s time. One turn takes them all when it
 //! can: each further commit has a cost of its own (T-15732).
 //!
-//! Nothing waits when the row's place is asked for now (a measurement, a
-//! reveal), moves under a layout animation, or is on a terminal's grid,
-//! nor under a test driver, whose steps reach every row
+//! Nothing waits when a command comes with the change that may need the row
+//! now (a measurement, a reveal, a focus, which a hidden view does not
+//! take: any but a scroll), when the rows move under a layout animation or
+//! are on a terminal's grid, nor under a test driver, whose steps reach every row
 //! ([`Core::set_content_culling`]).
 
 use super::{Command, Core, Key, NO_KEY, pace};
@@ -38,6 +39,9 @@ pub(super) struct Held {
     lists: Vec<Key>,
     /// One came into sight in this round: another round lays it out.
     pub(super) shown: bool,
+    /// The next commit sends every view again ([`Core::remount`]): none
+    /// waits.
+    pub(super) remounts: bool,
     /// This turn lays out those that waited when it began.
     due: bool,
     /// When the turn began laying them out.
@@ -88,19 +92,19 @@ impl<M: TextEngine> Core<M> {
 
     /// Whether the layout of changed cells out of sight may wait.
     fn may_hold(&self) -> bool {
-        !*NOHOLD // TEMP-AB
+        !self.held.remounts
             && self.culls_content
             && self.layout.grid().is_none()
             && !self.list_motion.active()
             && self.scoped_layout.is_empty()
             && self.measure_cache.resizing.is_none()
             && self.components.measures.is_empty()
-            && !(self.commands.iter()).any(|(_, c)| {
+            && (self.commands.iter()).all(|(_, c)| {
                 matches!(
                     c,
-                    Command::Measure { .. }
-                        | Command::MeasureScrollPosition { .. }
-                        | Command::Reveal(_)
+                    Command::ScrollTo { .. }
+                        | Command::ScrollToIndex { .. }
+                        | Command::ScrollToEnd { .. }
                 )
             })
     }
@@ -124,20 +128,23 @@ impl<M: TextEngine> Core<M> {
             return Vec::new();
         }
         let list = self.nodes[key as usize].list.as_ref().expect("list");
-        let mut cells = Vec::new();
-        let mut holding = false;
-        for slot in list.out_of_sight() {
-            let s = &list.slots[slot as usize];
-            let dirty = (self.nodes.get(s.cell as usize))
+        let dirty = |cell: Key| {
+            (self.nodes.get(cell as usize))
                 .and_then(|n| n.layout)
-                .is_some_and(|layout| self.layout.dirty(layout));
-            if dirty {
-                holding |= s.held;
-                cells.push((s.cell, s.waits_for_layout()));
-            }
+                .is_some_and(|layout| self.layout.dirty(layout))
+        };
+        let changed = list.slots.iter().filter(|s| dirty(s.cell)).count();
+        let holding = self.held.lists.contains(&key);
+        if changed == 0 || (!holding && changed < HOLD_AFTER) {
+            return Vec::new();
         }
+        let cells: Vec<_> = (list.out_of_sight().into_iter())
+            .map(|slot| &list.slots[slot as usize])
+            .filter(|s| dirty(s.cell))
+            .map(|s| (s.cell, s.waits_for_layout()))
+            .collect();
         if !holding && cells.len() < HOLD_AFTER {
-            cells.clear();
+            return Vec::new();
         }
         cells
     }
@@ -179,6 +186,3 @@ impl<M: TextEngine> Core<M> {
         false
     }
 }
-
-static NOHOLD: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("NOHOLD").is_some()); // TEMP-AB
