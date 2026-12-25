@@ -1173,7 +1173,7 @@ pub(crate) fn controls_scheme(controls: &gtk::WindowControls, dark: bool) {
 
 /// Whether the app's content is dark (its appearance).
 pub(crate) fn main_dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == nsh_core::platform::ColorScheme::Dark
+    crate::system::dark(surface)
 }
 
 /// The app's appearance changed: every window of its own follows.

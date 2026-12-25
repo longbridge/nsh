@@ -755,7 +755,8 @@ it changes, and they are resolved again when the tokens change (`Components::app
   appearance (`Decl::Adaptive`): the platform's appearance switch restyles natively, without a binding, and the app's
   plain classes still win over it. The appearance is the app's own when it set one (`nsh.json` `"appearance"`, TS
   `setColorScheme`, `set_color_scheme`): the core keeps the system's and resolves `dark` for classes and `dark()`
-  from both (`Core::set_appearance`), and tells the platform (`MountItem::Appearance`: iOS
+  from both (`Core::set_appearance`), so a platform reports the system's in its environment while the app forces another
+  (reporting the forced one, following the system again would show it until the platform reports once more, #7999); it tells the platform (`MountItem::Appearance`: iOS
   `overrideUserInterfaceStyle` on the root view, presented modals and alerts, the status bar's default style; Android
   the status bar's default style and alert themes; native widgets elsewhere keep the system's).
 - `.active(|s| ..)`, `.hover(..)`, `.focus(..)`, `.disabled_style(..)`, `.selected(..)`, `.checked(..)` lower into

@@ -38,7 +38,7 @@ use objc2_ui_kit::{
     UIKeyboardWillChangeFrameNotification, UIKeyboardWillHideNotification, UIPress, UIPressesEvent,
     UIResponder, UISceneActivationState, UISceneDidActivateNotification,
     UISceneDidEnterBackgroundNotification, UISceneWillDeactivateNotification,
-    UISceneWillEnterForegroundNotification, UITraitCollection, UITraitEnvironment,
+    UISceneWillEnterForegroundNotification, UIScreen, UITraitCollection, UITraitEnvironment,
     UIUserInterfaceIdiom, UIUserInterfaceStyle, UIView, UIViewLayoutRegion,
     UIViewLayoutRegionAdaptivityAxis, UIWindowScene,
 };
@@ -205,6 +205,10 @@ pub(crate) struct RootViewIvars {
     lifecycle: Cell<Lifecycle>,
     /// Last environment sent to the engine.
     environment: Cell<Option<Environment>>,
+    /// Whether the running app set its appearance. Until then one an app
+    /// before it left on the view is the system's to the engine, which does
+    /// not know of it.
+    appearance_set: Cell<bool>,
     /// Its pixel ratio, for the text engine, which puts baselines on its
     /// device pixels. Set before the core hears of a new one: the core then
     /// prepares every text again.
@@ -481,6 +485,7 @@ impl RootView {
             keyboard_guide_tracked: Cell::new(false),
             lifecycle: Cell::new(lifecycle(mtm)),
             environment: Cell::new(None),
+            appearance_set: Cell::new(false),
             text_scale: DeviceScale::default(),
             host: Cell::default(),
             host_tokens: RefCell::new(None),
@@ -621,6 +626,45 @@ impl RootView {
         let () = unsafe { msg_send![&**this, addInteraction: &*interaction] };
     }
 
+    /// The system's color scheme as the surface follows it, under any
+    /// appearance the app forces, which the core resolves over it: an
+    /// embedded view's superview's (its host app's), a standalone app's
+    /// scene's, as [`crate::system::set_appearance`] forces its window and
+    /// controller too.
+    fn system_scheme(&self) -> ColorScheme {
+        let forced = self.ivars().appearance_set.get()
+            && self.overrideUserInterfaceStyle() != UIUserInterfaceStyle::Unspecified;
+        let traits = if !forced {
+            self.traitCollection()
+        } else if crate::app::RootController::for_surface(self).is_some() {
+            match self.window().and_then(|w| w.windowScene()) {
+                Some(scene) => UITraitEnvironment::traitCollection(&*scene),
+                None => UITraitEnvironment::traitCollection(&*UIScreen::mainScreen(self.mtm())),
+            }
+        } else {
+            match self.superview() {
+                Some(around) => around.traitCollection(),
+                None => self.traitCollection(),
+            }
+        };
+        // SAFETY: a plain getter.
+        if unsafe { traits.userInterfaceStyle() } == UIUserInterfaceStyle::Dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }
+    }
+
+    /// The app sets its appearance, which `apply` gives the view: the
+    /// engine hears the system's from now on. UIKit tells a view that forces
+    /// a style of no change around it, so what changed meanwhile is read
+    /// again.
+    pub(crate) fn with_app_appearance(&self, apply: impl FnOnce()) {
+        self.ivars().appearance_set.set(true);
+        apply();
+        self.publish_environment();
+    }
+
     /// What JS sees through `windowSize()`, `safeArea()`, `keyboard()`...
     fn environment(&self) -> Environment {
         // Chinese and Japanese words for long presses (once per process).
@@ -628,10 +672,9 @@ impl RootView {
         let size = self.bounds().size;
         let (keyboard, keyboard_duration) = self.ivars().keyboard.get();
         // SAFETY: plain getters.
-        let (style, body, scale, horizontal, vertical) = unsafe {
+        let (body, scale, horizontal, vertical) = unsafe {
             let traits = self.traitCollection();
             (
-                traits.userInterfaceStyle(),
                 UIFont::preferredFontForTextStyle(UIFontTextStyleBody).pointSize(),
                 traits.displayScale(),
                 traits.horizontalSizeClass(),
@@ -657,11 +700,7 @@ impl RootView {
             title_bar: Edges::default(),
             keyboard_height: Points(keyboard.inset()),
             keyboard_duration,
-            color_scheme: if style == UIUserInterfaceStyle::Dark {
-                ColorScheme::Dark
-            } else {
-                ColorScheme::Light
-            },
+            color_scheme: self.system_scheme(),
             // The body text style is 17pt at the default size.
             font_scale: (body / 17.0) as f32,
             rtl: preferred_language_rtl(),
@@ -1230,6 +1269,7 @@ impl RootView {
         });
         let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
         crate::system::observe_shaders(&mounter);
+        self.ivars().appearance_set.set(false);
         #[allow(unused_mut)]
         let mut config = EngineConfig {
             app,
@@ -1654,6 +1694,18 @@ impl Surface {
     pub fn set_host_environment(&self, host: nsh_engine::HostEnvironment) {
         self.view.ivars().host.set(host);
         self.view.publish_environment();
+    }
+
+    /// The embedding app's appearance changed: a surface whose app forces its
+    /// own hears of no trait change, though the system's the app sees did.
+    pub(crate) fn host_appearance_changed(&self) {
+        self.view.publish_environment();
+    }
+
+    /// The color scheme the engine hears ([`RootView::system_scheme`]).
+    #[cfg(test)]
+    pub(crate) fn system_scheme(&self) -> ColorScheme {
+        self.view.system_scheme()
     }
 
     /// The embedding app's theme overrides (`nsh_base::theme_overrides`),
