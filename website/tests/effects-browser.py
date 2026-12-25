@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error, TimeoutError, sync_playwright
 
 # The pages the site's script fetches come when the test says so, or never.
 HOLD = """if (self === top) {
@@ -155,12 +155,24 @@ class Checks:
         want = {"path": path, "title": text("title"), "name": text("h1"), "wall": str(wall).lower(), "faded": 0, "moved": 0}
         for _ in range(20):
             # A slow machine is still on its way.
-            state = self.page.evaluate(STATE)
-            wrong = {key: (state[key], value) for key, value in want.items() if state[key] != value}
+            try:
+                state = self.page.evaluate(STATE)
+            except Error as error:
+                if "context was destroyed" not in str(error):
+                    raise
+                state = {}  # It is being loaded.
+            wrong = {key: (state.get(key), value) for key, value in want.items() if state.get(key) != value}
             if not wrong:
                 break
             self.page.wait_for_timeout(300)
         self.say(name, wrong)
+
+    def becomes(self, there, arg=None):
+        """Waits for `there`, which a slow machine gets to later, also in a page that is still being loaded."""
+        try:
+            self.page.wait_for_function(there, arg=arg, timeout=15000)
+        except TimeoutError:
+            pass
 
     def on_its_way(self):
         """A press, Back or Forward while a page is on its way: the last one counts."""
@@ -282,6 +294,8 @@ class Checks:
         page.wait_for_timeout(200)
         self.travel(-1)
         self.stands("the Chinese wall that was scrolled", "/zh-CN/effects")
+        # The page shows before its script puts it there.
+        self.becomes("(left) => Math.abs(scrollY - left) <= 1", left)
         at = page.evaluate("scrollY")
         self.say("  at the place it was left", abs(at - left) > 1 and {"at": at, "left at": left})
         Site.direct = False
@@ -388,6 +402,7 @@ class Checks:
         page = self.open("/effects", **phone)
         page.wait_for_timeout(6000)
         self.say("the wall alone loads no player", list(Site.player))
+        self.becomes("!document.querySelector('.effects-rehearsal')")
         self.say("  nor does the rehearsal leave anything", page.locator(".effects-rehearsal").count())
         page.locator("#main > .effects h1").evaluate(touch)
         page.wait_for_timeout(1500)
