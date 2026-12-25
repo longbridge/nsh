@@ -843,8 +843,10 @@ Things that were found the hard way. Read the section of the area you change bef
   screen draws no frame.
 - **Android, a disabled view and the focus**: an `EditText` knows nothing of NSH's `disabled`, and a view that is made
   not focusable lets go only of its own focus. A field disabled while the user typed in it, or inside a view that was,
-  kept the focus and the text went on (#7828). `Mounter.releaseDisabledFocus` takes the focus from what a batch
-  disabled, as the batch ends: a field the batch focuses instead has it by then, and the keyboard stays up for it.
+  kept the focus and the text went on (#7828). The core blurs an input (`Core::blur_disabled_input`), but does not know
+  of a web page's field: `Mounter.releaseDisabledFocus` takes the focus from that, and from any other view a batch
+  disabled, as the batch ends. It leaves inputs alone: one that mounts with `autoFocus` takes the focus only after the
+  batch, and a blur before it makes the keyboard hide and come back.
 - **Android, focusing a view that is not shown**: `requestFocus` fails on a view that is not shown, and a page's
   `focus()` (from a timer of the render, say) can arrive in the batch that pushes it, the engine merging a wake-up's
   commits into one batch, whose commands run before `finishNavigation` places the page (a transition shader also
