@@ -1373,6 +1373,10 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   macOS backends' alerts (up to three buttons in a row, the last regular one the default), otherwise as iOS's alert
   and action sheet, an alert's `input` an `<input>` above its buttons; their keys and focus are under Input. Only clicks pressed inside the dialog count: a tap's
   compatibility click, which lands after the press that opened it, must not dismiss it.
+- **Canvas icons** (`stillCanvas` in `nsh.js`) can keep a compositor layer each in Chromium. A small vector
+  drawing that has stopped changing gives its place to a decoded PNG and releases its backing store. The
+  next draw, including after zoom, puts the canvas back at the current resolution. A redraw or removal
+  invalidates a pending picture. Drawings with animated slots, text or images keep their canvas.
 - **Offscreen canvases** (`renderCanvas`, `docs/dev/canvas.md`): a size over the browser's canvas limit (iOS WebKit's
   is 16777216 pixels in all; the probe of `offscreenCanvas` finds any browser's) answers `CANVAS_IMAGE.TOO_LARGE`,
   which the app gets as `ERR_NSH_QUOTA_EXCEEDED`; the sizes that failed are remembered, so a size at least as large

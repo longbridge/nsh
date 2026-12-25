@@ -6257,6 +6257,51 @@ test("paintTree draws CSS outlines and non-uniform per-side borders", () => {
   ]);
 });
 
+test("a canvas icon keeps drawing during decode and ignores an outdated picture", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { player } = fakePlayer();
+  const saved = [globalThis.document, globalThis.devicePixelRatio];
+  t.after(() => { [globalThis.document, globalThis.devicePixelRatio] = saved; });
+  globalThis.devicePixelRatio = 2;
+  const decodes = [];
+  globalThis.document = {
+    createElement: () => ({ decode: () => new Promise((resolve, reject) => decodes.push({ resolve, reject })) }),
+  };
+  const cx = new Proxy({}, { get: () => () => {} });
+  const icon = { _slots: [], _ops: [["fillRect", 0, 0, 8, 8]], _frame: [0, 0, 16, 16] };
+  const canvas = icon._canvas = {
+    parentNode: icon, isConnected: true, getContext: () => cx,
+    toBlob: (done) => done(new Blob(["icon"])), replaceWith: t.mock.fn(),
+  };
+  const draw = async () => {
+    player.draw(icon);
+    t.mock.timers.tick(250);
+    await Promise.resolve();
+  };
+  await draw();
+  assert.equal(decodes.length, 1);
+  assert.equal(canvas.replaceWith.mock.callCount(), 0);
+  await draw();
+  decodes[0].resolve();
+  await Promise.resolve();
+  assert.equal(player.canvasStills.size, 1, "a late decode leaves the newer job alone");
+  decodes[1].reject(new Error("blocked image"));
+  await Promise.resolve();
+  assert.equal(player.canvasStills.size, 0);
+  assert.equal(canvas.replaceWith.mock.callCount(), 0);
+  assert.equal(canvas.width, 32);
+
+  icon._frame[2] = 64;
+  await draw();
+  icon._frame[2] = 16;
+  icon._slots = [1];
+  await draw();
+  icon._slots = [];
+  icon._ops = [["fillText", "a", 0, 0]];
+  await draw();
+  assert.equal(decodes.length, 2, "large, animated and text drawings stay live");
+});
+
 test("a canvas that drew a cross-origin image is left out of shaders' pictures", () => {
   const { player } = fakePlayer();
   const image = (src, crossOrigin = null) => [src, { img: { src, currentSrc: src, crossOrigin }, ready: true, waiting: new Set() }];

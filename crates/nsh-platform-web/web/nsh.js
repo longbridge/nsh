@@ -338,6 +338,12 @@ const NAVIGATED = new Set(["stack", "screen", "modal", "header", "accessory"]);
  * `CanvasImageStatus`): the image's bytes, or a message why there are none. */
 const CANVAS_IMAGE = { FAILED: 0, OK: 1, TOO_LARGE: 2 };
 
+// Only icon-sized drawings at rest are worth a trip through PNG (see
+// `stillCanvas`). Bound the readback at high zoom and pixel ratios too.
+const ICON_SIZE = 32;
+const ICON_PIXELS = (ICON_SIZE * 4) ** 2;
+const ICON_REST_MS = 200;
+
 /** An offscreen render over the browser's canvas size limit
  * (`CANVAS_IMAGE.TOO_LARGE`). */
 class CanvasTooLarge extends Error {}
@@ -3424,6 +3430,8 @@ class Player {
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
     clearTimeout(this.timer);
+    for (const timer of this.canvasStills?.values() ?? []) clearTimeout(timer);
+    this.canvasStills?.clear();
     // Shaders that wait for the same callback still draw in it. The motions
     // that do are of this app's views, whose ids the next one uses again.
     this.frame = false;
@@ -4558,6 +4566,10 @@ class Player {
     this.wheelTracked.delete(id);
     if (el._kind === "scroll") this.scrolls?.delete(el);
     if (el._shader) this.dropShader(el);
+    if (el._canvas) {
+      this.drawQueue?.delete(el);
+      this.cancelStill(el);
+    }
     this.dropGpu(el, id);
     this.dropComponent(el);
     this.dropValue(el);
@@ -9027,7 +9039,7 @@ class Player {
   /** A zoom ended: back within the limits, and canvases drawn again at the new resolution. */
   zoomEnded(el, fx, fy) {
     const settled = () => {
-      for (const canvas of el._layer?.querySelectorAll("canvas") ?? []) {
+      for (const canvas of el._layer?.querySelectorAll("canvas, .nsh-canvas-still") ?? []) {
         const view = this.viewOf(canvas);
         if (view) this.drawSoon(view);
       }
@@ -9394,6 +9406,11 @@ class Player {
   draw(el) {
     const canvas = el._canvas;
     if (!canvas || !el._frame || !el._ops) return;
+    this.cancelStill(el);
+    if (el._still) {
+      el._still.replaceWith(canvas);
+      el._still = null;
+    }
     // Zoomed in, drawn at the resolution it is shown at.
     const ratio = (devicePixelRatio || 1) * Math.min(4, this.zoomOf(el));
     const [, , w, h] = el._frame;
@@ -9414,6 +9431,54 @@ class Player {
       if (img && !this.paintable(img)) canvas._tainted = true;
       return img;
     });
+    if (w > 0 && h > 0 && w <= ICON_SIZE && h <= ICON_SIZE && pw * ph <= ICON_PIXELS &&
+        !el._slots.length && !canvas._tainted && el._ops.length) this.stillCanvas(el);
+  }
+
+  cancelStill(el) {
+    const timer = this.canvasStills?.get(el);
+    if (timer == null) return;
+    clearTimeout(timer);
+    this.canvasStills.delete(el);
+  }
+
+  /**
+   * Chromium can keep a compositor layer per canvas, even a small icon
+   * drawn just once. Let a decoded picture take its place until the next
+   * draw. Keep the canvas on screen throughout encoding and decoding.
+   */
+  stillCanvas(el) {
+    const canvas = el._canvas;
+    const pending = (this.canvasStills ??= new Map());
+    const current = () => pending.get(el) === timer && !this.drawQueue?.has(el) &&
+      canvas.parentNode === el && canvas.isConnected && !el._slots.length;
+    const timer = setTimeout(async () => {
+      let url;
+      try {
+        // Only vector drawings. A font or image may still be loading.
+        if (!current() || el._ops.some(([op]) =>
+          op === "drawImage" || op === "fillText" || op === "strokeText")) return;
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+        if (!blob || !current()) return;
+        const still = document.createElement("img");
+        still.className = "nsh-fill nsh-canvas-still";
+        still.alt = "";
+        still.draggable = false;
+        url = URL.createObjectURL(blob);
+        still.src = url;
+        await still.decode();
+        if (!current()) return;
+        canvas.replaceWith(still);
+        el._still = still;
+        canvas.width = 0; // Release the backing store. The next draw sets its size again.
+      } catch {
+        // Encoding failed or the page disallows blob images. Keep the drawing.
+      } finally {
+        if (url) URL.revokeObjectURL(url);
+        if (pending.get(el) === timer) pending.delete(el);
+      }
+    }, ICON_REST_MS);
+    pending.set(el, timer);
   }
 
   /**
