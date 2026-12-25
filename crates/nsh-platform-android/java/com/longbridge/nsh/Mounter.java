@@ -1678,8 +1678,6 @@ final class Mounter {
             area.remove();
             selectableViews.remove(id);
         }
-        screenOptions.remove(id);
-        scrollFollowScreens.remove(id);
         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).detachScroll();
         navShaders.delete(id);
         boolean fades = leaving.containsKey(v);
@@ -1687,10 +1685,6 @@ final class Mounter {
         // Its removal goes on without the app.
         if (running != null && !fades) running.cancel();
         stopEffects(id);
-        // Ids are never reused, so nothing overwrites these entries later (#6028).
-        effects.remove(id);
-        stickyHosts.remove(id);
-        forgetStickyOffset(id);
         if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
         if (fades) retire(v);
         if (keep(v)) {
@@ -1710,7 +1704,22 @@ final class Mounter {
             unkeyScroll((ScrollBox) v);
         }
         if (v == focused) focused = null;
+        forget(id);
+        if (accessibilityClicked == v) accessibilityClicked = null;
+    }
+
+    /**
+     * Drops what is kept by the id of a view that is gone. An app never uses an id twice, so nothing overwrites these
+     * entries later (#6028).
+     */
+    private void forget(int id) {
         views.remove(id);
+        effects.remove(id);
+        stickyHosts.remove(id);
+        forgetStickyOffset(id);
+        hosts.delete(id);
+        screenOptions.remove(id);
+        scrollFollowScreens.remove(id);
         headerItems.remove(id);
         headerSizes.remove(id);
         statics.remove(id);
@@ -1726,7 +1735,28 @@ final class Mounter {
         a11y.remove(id);
         held.remove(id);
         looks.remove(id);
-        if (accessibilityClicked == v) accessibilityClicked = null;
+        trackedStates.delete(id);
+        currentStates.delete(id);
+        panActivations.remove(id);
+    }
+
+    /**
+     * Another app replaced the one that ran. No {@code DELETE} follows for its views, and the next app counts its ids
+     * from the start again: a view of it would take over what the old one of the same id was bound to (the turn a
+     * spinner had stopped at, a faded view's alpha). The old views stay on screen until the new app draws.
+     */
+    void forgetViews() {
+        // Nothing of the old app is left to close a dialog or to go back in a stack.
+        closeModals();
+        modals.clear();
+        shownModals.clear();
+        stacks.clear();
+        for (int i = 0; i < selectableViews.size(); i++) selectableViews.valueAt(i).remove();
+        selectableViews.clear();
+        for (int i = views.size() - 1; i >= 0; i--) {
+            int id = views.keyAt(i);
+            if (views.valueAt(i) != root) forget(id);
+        }
     }
 
     private void frame(int id, float x, float y, float w, float h) {
