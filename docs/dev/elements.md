@@ -532,6 +532,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   values, `onPanStart`) starts when its activation activates (Rust: `.pan_activation(..)`), so a drawer's edge pan
   and its one-way content pan need no hot zone of their own. iOS uses the system's screen edge recognizer and lets
   a navigation stack's swipe back go first; Android leaves the edges the system's back gesture takes to it.
+  The exception is the thumb of a horizontal `Slider` (an enabled `Adjustable` with a horizontal orientation), which
+  keeps the gesture off itself as a `SeekBar`'s does (`Box.java` `keepsEdgeSwipe`): the system decides as the finger
+  goes down, before a responder is granted. `tests/slider-back-gesture/run.py` checks it under gesture navigation.
   `PanEvent::origin` is where the drag's finger went down, in the surface.
 - **Accessibility**: `accessible`, `role`, `accessibilityLabel` / `Hint` / `Description` / `State` / `Value` / `Actions` / `Level` +
   `onAccessibilityAction`, `accessibilityElementsHidden`, `importantForAccessibility`, `accessibilityLiveRegion`, `testID`
