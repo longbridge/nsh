@@ -414,14 +414,14 @@ pub(crate) fn settled_outside(window: &gtk::Window, view: &NshView) -> bool {
 }
 
 /// Shows `menu`, which gives the focus back as it closes.
-pub(crate) fn popup_menu(menu: &gtk::PopoverMenu) {
+pub(crate) fn popup_menu(surface: &Surface, menu: &gtk::PopoverMenu) {
     let previous = glib::WeakRef::new();
     previous.set(menu.root().and_then(|root| root.focus()).as_ref());
     // Not once the menu is taken down (from an idle callback): GTK moves the
     // focus out of a hidden popover as it draws the next frame, to whatever
     // widget comes first, and which of the two is first is timing.
     menu.connect_closed(move |menu| give_back(menu.upcast_ref(), previous.upgrade()));
-    menu.popup();
+    crate::popup::popup_menu(surface, menu.upcast_ref());
 }
 
 /// `from`, a closing menu or alert, gives the focus back to `previous`,
@@ -1662,7 +1662,7 @@ mod tests {
                 model.append(Some("Copy"), Some("clipboard.copy"));
                 let menu = gtk::PopoverMenu::from_model(Some(&model));
                 menu.set_parent(if on_area { &area } else { &surface.root });
-                popup_menu(&menu);
+                popup_menu(&surface, &menu);
                 let in_menu =
                     || GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&menu));
                 let opened = wait_until(in_menu);
@@ -1759,7 +1759,7 @@ mod tests {
                 model.append(Some("Copy"), Some("clipboard.copy"));
                 let menu = gtk::PopoverMenu::from_model(Some(&model));
                 menu.set_parent(&surface.root);
-                popup_menu(&menu);
+                popup_menu(&surface, &menu);
                 let opened = wait_until(|| {
                     GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(&menu))
                 });

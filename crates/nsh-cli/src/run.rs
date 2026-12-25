@@ -1344,6 +1344,7 @@ fn android_host_manifest(
 ) -> anyhow::Result<crate::package::AndroidConfig> {
     let mut android = app.cloned().unwrap_or_default();
     android.permissions = android.permissions()?;
+    android.features = android.features()?;
     meta.apply_android(&mut android)?;
     Ok(android)
 }
@@ -1371,6 +1372,9 @@ fn android_host_version(
     if !android.permissions.is_empty() {
         let permissions: Vec<String> = android.permissions.iter().map(|p| p.stamp()).collect();
         version.push_str(&format!("\npermissions {permissions:?}"));
+    }
+    if !android.features.is_empty() {
+        version.push_str(&format!("\nfeatures {:?}", android.features));
     }
     // When libraries are present, app vs crate provenance changes how AAR
     // `<uses-permission>` entries merge (app wins; crates widen/clash).
@@ -1548,6 +1552,7 @@ pub(crate) fn install_android_host(
                 manifest_placeholders: placeholders,
                 permissions: &manifest.permissions,
                 permission_owners: Some(&manifest.crate_permission_owners),
+                features: &manifest.features,
                 queries: &manifest.queries,
                 application: &manifest.application,
                 schemes,
@@ -4188,7 +4193,17 @@ mod tests {
         assert_ne!(permissions, queries);
         app.application
             .push(r#"<receiver android:name=".Widget"/>"#.into());
-        assert_ne!(queries, stamp(&app));
+        let application = stamp(&app);
+        assert_ne!(queries, application);
+        app.features.push(crate::package::AndroidFeature {
+            name: "android.hardware.camera".into(),
+            required: true,
+            owner: None,
+        });
+        let features = stamp(&app);
+        assert_ne!(application, features);
+        app.features[0].required = false;
+        assert_ne!(features, stamp(&app));
         let merged = super::android_host_manifest(Some(&app), &meta).unwrap();
         assert_eq!(
             merged.permissions,
