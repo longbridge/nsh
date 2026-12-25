@@ -395,7 +395,7 @@ browser builds. It walks the tree in block or inline context (runs of inline con
 paragraphs), collapses whitespace as a browser does except in `<pre>`, skips what a reader does not show (`DROPPED`:
 metadata, scripts, styles, form controls, embedded media; elements `hidden`, `aria-hidden="true"` or inline
 `display: none`, such as KaTeX's HTML beside its MathML), and reads GitHub's own markup back (alerts, task list
-checkboxes, `<math>` with a TeX annotation, `language-*` classes of code). Depth is bounded (256) and `colspan` too
+checkboxes, `<math>` with a TeX annotation or LaTeXML `alttext`, `language-*` classes of code). Depth is bounded (256) and `colspan` too
 (64): the input is untrusted.
 
 Text colors are read where rich text editors write them (Tiptap's `textStyle`, which `RichEditor` writes too): a

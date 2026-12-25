@@ -1219,24 +1219,39 @@ fn language(node: &Handle) -> Option<String> {
         })
 }
 
-/// The TeX of MathML `node`, from its annotation (as KaTeX and MathJax
-/// write it).
+/// The TeX of MathML `node`, from its annotation (as KaTeX, MathJax and
+/// Pandoc write it) or a LaTeXML `<math class="ltx_Math">`'s `alttext`.
 fn tex_annotation(node: &Handle) -> Option<String> {
-    fn find(node: &Handle, depth: usize) -> Option<Handle> {
+    fn is_tex_encoding(encoding: &str) -> bool {
+        let media = encoding.split(';').next().unwrap_or_default().trim();
+        media.eq_ignore_ascii_case("application/x-tex")
+            || media.eq_ignore_ascii_case("application/x-latex")
+            || media.eq_ignore_ascii_case("text/x-tex")
+            || media.eq_ignore_ascii_case("text/x-latex")
+    }
+    fn find(node: &Handle, depth: usize) -> Option<String> {
         if depth >= MAX_DEPTH {
             return None;
         }
         children(node).into_iter().find_map(|c| {
             if element_name(&c) == Some("annotation")
-                && attr(&c, "encoding").is_some_and(|e| e.eq_ignore_ascii_case("application/x-tex"))
+                && attr(&c, "encoding").is_some_and(|e| is_tex_encoding(&e))
             {
-                Some(c)
-            } else {
-                find(&c, depth + 1)
+                let tex = text_content(&c).trim().to_owned();
+                if !tex.is_empty() {
+                    return Some(tex);
+                }
             }
+            find(&c, depth + 1)
         })
     }
-    Some(text_content(&find(node, 0)?).trim().to_owned())
+    find(node, 0).or_else(|| {
+        if !has_class(node, "ltx_Math") {
+            return None;
+        }
+        let tex = attr(node, "alttext")?.trim().to_owned();
+        (!tex.is_empty()).then_some(tex)
+    })
 }
 
 /// The size `<img>` `node` asks for: its `width` and `height`

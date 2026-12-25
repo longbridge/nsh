@@ -630,6 +630,106 @@ fn math() {
             }
         ])]
     );
+
+    // Other common TeX/LaTeX MIME types (with optional parameters and casing).
+    for (encoding, tex) in [
+        ("application/x-latex", "a^2 + b^2 = c^2"),
+        ("text/x-tex; charset=utf-8", "\\alpha + \\beta"),
+        ("TEXT/X-LATEX", "\\sum_i x_i"),
+    ] {
+        assert_eq!(
+            doc(&format!(
+                "<p><math><semantics><mi>x</mi><annotation encoding=\"{encoding}\">{tex}</annotation></semantics></math></p>"
+            )),
+            vec![p(vec![Inline::Math { tex: tex.into() }])],
+            "inline encoding: {encoding}"
+        );
+        assert_eq!(
+            doc(&format!(
+                "<math display=\"block\"><semantics><mi>x</mi><annotation encoding=\"{encoding}\">{tex}</annotation></semantics></math>"
+            )),
+            vec![Block::Math { tex: tex.into() }],
+            "block encoding: {encoding}"
+        );
+    }
+
+    // LaTeXML (`class="ltx_Math"`) `alttext` fallback.
+    assert_eq!(
+        doc(
+            "<math class=\"ltx_Math\" display=\"block\" alttext=\"  x^2 + y^2 = z^2  \"><mrow><msup><mi>x</mi><mn>2</mn></msup></mrow></math>"
+        ),
+        vec![Block::Math {
+            tex: "x^2 + y^2 = z^2".into()
+        }]
+    );
+
+    // Ordinary MathML `alttext` (accessible prose without `ltx_Math`) keeps the formula's text.
+    assert_eq!(
+        doc(concat!(
+            "<p><math alttext=\"x squared plus 5% of y\">",
+            "<mrow><msup><mi>x</mi><mn>2</mn></msup><mo>+</mo><mn>5</mn><mo>%</mo><mtext> of </mtext><mi>y</mi></mrow>",
+            "</math></p>"
+        )),
+        vec![p(vec![t("x2+5% of y")])]
+    );
+    assert_eq!(
+        doc(
+            "<math display=\"block\" alttext=\"Equation 3\"><mrow><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></mrow></math>"
+        ),
+        vec![p(vec![t("E=mc2")])]
+    );
+    assert_eq!(
+        doc(concat!(
+            "<p><math alttext=\"x plus y\"><semantics>",
+            "<mrow><mi>x</mi><mo>+</mo><mi>y</mi></mrow>",
+            "<annotation encoding=\"application/x-tex\">   </annotation>",
+            "</semantics></math></p>"
+        )),
+        vec![p(vec![t("x+y")])]
+    );
+
+    // Non-empty TeX annotation takes precedence over `alttext`.
+    assert_eq!(
+        doc(concat!(
+            "<p><math class=\"ltx_Math\" alttext=\"fallback\"><semantics><mi>x</mi>",
+            "<annotation encoding=\"application/x-latex\">\\frac{1}{2}</annotation>",
+            "</semantics></math></p>"
+        )),
+        vec![p(vec![Inline::Math {
+            tex: "\\frac{1}{2}".into()
+        }])]
+    );
+
+    // Empty / whitespace annotations are skipped rather than emitting empty math.
+    assert_eq!(
+        doc(concat!(
+            "<p><math class=\"ltx_Math ltx_eqn_inline\" alttext=\"a + b\"><semantics><mi>x</mi>",
+            "<annotation encoding=\"application/x-tex\">   </annotation>",
+            "</semantics></math></p>"
+        )),
+        vec![p(vec![Inline::Math {
+            tex: "a + b".into()
+        }])]
+    );
+    assert_eq!(
+        doc(concat!(
+            "<p><math><semantics><mi>r</mi>",
+            "<annotation encoding=\"application/x-tex\">   </annotation>",
+            "<annotation encoding=\"text/x-latex\">E = mc^2</annotation>",
+            "</semantics></math></p>"
+        )),
+        vec![p(vec![Inline::Math {
+            tex: "E = mc^2".into()
+        }])]
+    );
+    assert_eq!(
+        doc(concat!(
+            "<p><math class=\"ltx_Math\" alttext=\"   \"><semantics><mi>r</mi>",
+            "<annotation encoding=\"application/x-tex\">   </annotation>",
+            "</semantics></math></p>"
+        )),
+        vec![p(vec![t("r")])]
+    );
 }
 
 #[test]
