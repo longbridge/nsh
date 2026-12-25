@@ -25,7 +25,8 @@ import java.util.function.LongSupplier;
  * cached in memory, with concurrent requests for the same image coalesced
  * (one download per URI, reporting progress) and downloads nobody waits
  * for cancelled. `Image.prefetch` / `getSize` keep the bytes they fetched
- * for the views that show them next. SVG images are drawn by the shared
+ * for the views that show them next, but not a file's, which may be written
+ * again ({@link #check}). SVG images are drawn by the shared
  * rasterizer ({@link Native#svg}) at the requested size; their size is their
  * intrinsic size in points. A decode that runs out of memory fails like one
  * of bytes that are no image. A pixel buffer ({@code ImageSrc::rgba}) is no
@@ -882,8 +883,8 @@ final class Images {
         } finally {
             if (image != null) image.release();
         }
-        // One that joined a load already running may have done so after the file was written again.
-        if (image != null && request.stamp != null && request.waiters.size() > 1) {
+        // The file may have been written since it was looked at: while it was read, or before a view joined the load.
+        if (image != null && request.stamp != null) {
             check(request.uri, request.stamp, request.waiters);
         }
     }
