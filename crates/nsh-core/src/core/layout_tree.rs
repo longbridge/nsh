@@ -2560,6 +2560,10 @@ where
                 (Display::Flex, true) => compute_flex_layout(view, node, inputs, around),
                 (Display::Grid, true) => compute_grid_layout(view, node, inputs),
                 (_, false) => view.measure_leaf(node, inputs, false),
+                // `grid-lanes` (taffy's `grid_lanes` feature, which another
+                // crate of the build may turn on): nsh's styles never set it.
+                #[allow(unreachable_patterns)]
+                _ => compute_grid_layout(view, node, inputs),
             };
             // The out-of-flow nodes this one is the containing block of, in
             // full layout passes only, as Taffy's tree does.
@@ -3153,6 +3157,9 @@ fn hash_taffy_style(s: &Style) -> u64 {
         Display::Flex => 2,
         Display::Grid => 3,
         Display::None => 4,
+        // `grid-lanes`: see the layout match above.
+        #[allow(unreachable_patterns)]
+        _ => 5,
     };
     let box_sizing = match s.box_sizing {
         taffy::BoxSizing::BorderBox => 0u64,
@@ -3187,6 +3194,11 @@ fn hash_taffy_style(s: &Style) -> u64 {
         FlexWrap::NoWrap => 0u64,
         FlexWrap::Wrap => 1,
         FlexWrap::WrapReverse => 2,
+        // `balance` / `balance-reverse` (taffy's `flexbox_balance` feature,
+        // which another crate of the build may turn on): nsh's styles never
+        // set them.
+        #[allow(unreachable_patterns)]
+        _ => 3,
     };
     let grid_auto_flow = match s.grid_auto_flow {
         taffy::GridAutoFlow::Row => 0u64,
