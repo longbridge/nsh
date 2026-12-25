@@ -38,6 +38,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     rc::{Rc, Weak},
 };
 
@@ -45,7 +46,7 @@ use nsh_core::{
     Bounds, Color, EdgeInsets, EventKind, EventPayload, NodeId, Points, ROOT_ID, Size,
     desktop::{
         Backdrop, CloseReason, DesktopCommand, OpenWindow, WindowCloseCause, WindowEvent,
-        WindowKind, WindowPosition, WindowRequest, WindowState,
+        WindowKind, WindowMode, WindowPosition, WindowRequest, WindowState,
     },
     geometry::Edges,
 };
@@ -438,6 +439,12 @@ pub(crate) fn command(
         return log::debug!("window: no window for {id}");
     };
     let hwnd = window.hwnd;
+    if let DesktopCommand::Request(request) = command
+        && window.is_opened()
+        && deferred(surface, id, hwnd, request)
+    {
+        return;
+    }
     match command {
         DesktopCommand::SetAttributes(diff) => crate::shell::apply(surface, hwnd, diff),
         DesktopCommand::Request(request) => match request {
@@ -494,6 +501,68 @@ pub(crate) fn command(
         // The application menu, the tray and shortcuts are the host's.
         _ => {}
     }
+}
+
+/// Requests of windows that wait for the end of the drain that brought them.
+#[derive(Default)]
+pub(crate) struct Requests {
+    queue: RefCell<VecDeque<(NodeId, WindowRequest)>>,
+    running: Cell<bool>,
+}
+
+impl Requests {
+    pub(crate) fn any(&self) -> bool {
+        !self.queue.borrow().is_empty()
+    }
+
+    pub(crate) fn clear(&self) {
+        self.queue.borrow_mut().clear();
+    }
+}
+
+/// Whether `request` was put off until the drain is over ([`run_requests`]).
+/// Maximizing a window on screen waits for its layout at the new size
+/// ([`prepare_maximized`]), which nothing can do inside a drain
+/// ([`Surface::await_layout`]). What is asked of any window after that, or
+/// while it maximizes, is put off too: requests run in order (the last one
+/// focused has the focus), and none inside another.
+pub(crate) fn deferred(surface: &Surface, id: NodeId, hwnd: HWND, request: &WindowRequest) -> bool {
+    let requests = &surface.window_requests;
+    let maximizes = match request {
+        WindowRequest::SetMode(mode) => *mode == WindowMode::Maximized,
+        WindowRequest::SetPlacement(placement) => placement.mode == WindowMode::Maximized,
+        _ => false,
+    };
+    let defer = surface.is_draining()
+        && (requests.running.get()
+            || requests.any()
+            || (maximizes && id != ROOT_ID && crate::window::is_paintable(hwnd)));
+    if defer {
+        let entry = (id, request.clone());
+        requests.queue.borrow_mut().push_back(entry);
+    }
+    defer
+}
+
+/// Runs the requests put off during the drain, in order ([`deferred`]).
+pub(crate) fn run_requests(surface: &Rc<Surface>) {
+    let requests = &surface.window_requests;
+    if requests.running.replace(true) {
+        return;
+    }
+    loop {
+        let next = requests.queue.borrow_mut().pop_front();
+        let Some((id, request)) = next else {
+            break;
+        };
+        let request = DesktopCommand::Request(request);
+        if id == ROOT_ID {
+            crate::chrome::command(surface, &request);
+        } else {
+            command(surface, id, None, &request);
+        }
+    }
+    requests.running.set(false);
 }
 
 /// Shows dialog root `view` in a new window.
@@ -2818,6 +2887,55 @@ pub(crate) mod tests {
         // SAFETY: test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
         assert!(!visible, "Hide processed during drain must not show window");
+    }
+
+    /// Maximizing waits for the layout, so it runs once the drain is over,
+    /// and what is asked of a window after it runs after it.
+    #[test]
+    fn maximizing_waits_for_the_drain_and_keeps_the_order() {
+        use nsh_engine::MountSink as _;
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let hwnd = open_test_window(surface, 7, None);
+        first_show(surface, &get(surface, 7).unwrap());
+        let raw = hwnd.0 as usize;
+        let during = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let seen = during.clone();
+        surface.set_error_handler(Box::new(move |_| {
+            // SAFETY: a plain query on the live test window.
+            let zoomed = unsafe { IsZoomed(HWND(raw as *mut _)) }.as_bool();
+            seen.store(zoomed, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let sink = surface.queue_for_test();
+        let submit = |requests: Vec<WindowRequest>| {
+            let command = |request| nsh_core::MountItem::Command {
+                id: 7,
+                command: nsh_core::Command::Desktop(Box::new(DesktopCommand::Request(request))),
+            };
+            sink.submit(nsh_core::MountBatch {
+                items: requests.into_iter().map(command).collect(),
+            });
+            sink.report_error("probe");
+            surface.drain();
+        };
+        submit(vec![WindowRequest::SetMode(WindowMode::Maximized)]);
+        let during = during.load(std::sync::atomic::Ordering::SeqCst);
+        // SAFETY: plain queries on the live test window, here and below.
+        let after = unsafe { IsZoomed(hwnd) }.as_bool();
+        submit(vec![WindowRequest::SetMode(WindowMode::Normal)]);
+        submit(vec![
+            WindowRequest::SetMode(WindowMode::Maximized),
+            WindowRequest::SetMode(WindowMode::Normal),
+        ]);
+        let last = unsafe { IsZoomed(hwnd) }.as_bool();
+        surface.set_error_handler(Box::new(|_| {}));
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert!(!during, "not inside the drain");
+        assert!(after, "it runs once the drain is over");
+        assert!(!last, "the last mode asked for stays");
     }
 
     /// A settings change reads the system again: `pixelRatio()` stays the
