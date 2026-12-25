@@ -1729,41 +1729,41 @@ function nearestLineRuns(text, y) {
     pivot = found;
   }
 
-  // Expand left and right from `pivot` to include all runs on the winning line
-  // and any equidistant / touching-edge sibling line.
+  // Expand left and right from `pivot` across full line bands so a short run
+  // on a mixed-font-size line never stops the scan before a taller run of the
+  // same line (or a touching / equidistant sibling line) is seen.
   const pivotBox = children[pivot].getBoundingClientRect();
   let bestAway = away(pivotBox);
-  let bandTop = pivotBox.top;
-  let bandBottom = pivotBox.bottom;
-  const absorb = (box) => {
-    const d = away(box);
-    if (d < bestAway) {
-      bestAway = d;
-      bandTop = box.top;
-      bandBottom = box.bottom;
-    } else if (d === bestAway || (box.top < bandBottom && bandTop < box.bottom)) {
-      if (box.top < bandTop) bandTop = box.top;
-      if (box.bottom > bandBottom) bandBottom = box.bottom;
+  const expand = (start, step, limit) => {
+    const out = [];
+    let curTop = pivotBox.top;
+    let curBottom = pivotBox.bottom;
+    let crossed = 0;
+    for (let i = start; step > 0 ? i <= limit : i >= limit; i += step) {
+      if (!isRun(i)) continue;
+      const box = children[i].getBoundingClientRect();
+      if (step < 0 ? box.top > curBottom + 1 : box.bottom < curTop - 1) return null;
+      const d = away(box);
+      const nextBand = step < 0 ? box.bottom <= curTop : box.top >= curBottom;
+      if (nextBand) {
+        const pastY = step < 0 ? box.bottom <= y : box.top >= y;
+        if (crossed >= 2 && pastY && d > bestAway) break;
+        crossed = d < bestAway ? 0 : crossed + 1;
+        curTop = box.top;
+        curBottom = box.bottom;
+      } else {
+        if (box.top < curTop) curTop = box.top;
+        if (box.bottom > curBottom) curBottom = box.bottom;
+      }
+      if (d < bestAway) bestAway = d;
+      out.push([children[i], box]);
     }
+    return out;
   };
-  const left = [];
-  for (let i = pivot - 1; i >= first; i--) {
-    if (!isRun(i)) continue;
-    const box = children[i].getBoundingClientRect();
-    if (box.bottom > bandBottom + 1 && box.top > bandBottom + 1) return fullScan();
-    if (box.bottom <= bandTop && away(box) > bestAway) break;
-    absorb(box);
-    left.push([children[i], box]);
-  }
-  const right = [];
-  for (let i = pivot + 1; i <= last; i++) {
-    if (!isRun(i)) continue;
-    const box = children[i].getBoundingClientRect();
-    if (box.top < bandTop - 1 && box.bottom < bandTop - 1) return fullScan();
-    if (box.top >= bandBottom && away(box) > bestAway) break;
-    absorb(box);
-    right.push([children[i], box]);
-  }
+  const left = expand(pivot - 1, -1, first);
+  if (!left) return fullScan();
+  const right = expand(pivot + 1, 1, last);
+  if (!right) return fullScan();
   left.reverse();
   left.push([children[pivot], pivotBox], ...right);
   return pickLine(left);

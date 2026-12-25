@@ -899,9 +899,13 @@ test('a drag held beside a short line keeps extending selection while scrolling 
     const nearBottomY = Math.round(boxes.sb.bottom - 12);
 
     // 1. Drag from line 0 to blank space beside a short line near the bottom
-    // edge of the 400px scroll container and hold pointer still.
+    // edge of the 400px scroll container and hold pointer still. First nudge the
+    // pointer across text so Chromium starts a drag selection (and autoscroll)
+    // before entering `.nsh-mending` blank space.
     await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: startX, y: startY, button: 'left', buttons: 1, clickCount: 1 });
     await new Promise((r) => setTimeout(r, 20));
+    await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: startX + 8, y: startY + 4, button: 'left', buttons: 1 });
+    await new Promise((r) => setTimeout(r, 15));
     await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: blankX, y: nearBottomY, button: 'left', buttons: 1 });
     await new Promise((r) => setTimeout(r, 30));
 
@@ -1073,6 +1077,48 @@ test('a drag held beside a short line keeps extending selection while scrolling 
       if (!gotCol || !wantCol || gotCol[0] !== wantCol[0] || gotCol[1] !== wantCol[1]) {
         return 'mismatch on non-monotonic two-column layout';
       }
+      // 4c. >64 runs with mixed font sizes on the same line (short and tall
+      // runs alternating, separated by explicit line gaps): probe every pixel
+      // across multiple lines and gaps to verify 100% equivalence with full scan.
+      const mixed = document.createElement('div');
+      mixed.className = 'nsh-selectable';
+      mixed.style.cssText = 'position:absolute;left:0;top:0;width:600px;height:2000px;';
+      // 24 lines * 5 runs/line = 120 runs (>64), alternating tall (28-36px) and
+      // short (8-14px) runs including touching vertical sub-bands, with a 14px gap.
+      const patterns = [
+        [[0, 28], [8, 12], [6, 14], [10, 10], [12, 8]],
+        [[10, 10], [8, 12], [0, 28], [6, 14], [14, 8]],
+        [[0, 32], [8, 10], [4, 12], [20, 10], [12, 8]],
+        [[8, 12], [10, 10], [6, 14], [0, 28], [16, 10]],
+      ];
+      for (let line = 0; line < 24; line++) {
+        const baseTop = line * 42;
+        const pat = patterns[line % patterns.length];
+        for (let j = 0; j < pat.length; j++) {
+          const [dy, h] = pat[j];
+          const r = document.createElement('span');
+          r.className = 'nsh-run';
+          r.style.cssText = 'left:' + (j * 90) + 'px;top:' + (baseTop + dy) + 'px;font-size:' + h + 'px;line-height:' + h + 'px;';
+          r.textContent = 'L' + line + 'R' + j;
+          mixed.append(r);
+        }
+      }
+      document.body.append(mixed);
+      const mRect = mixed.getBoundingClientRect();
+      // Probe every 1px across lines 8..16 (including all gaps and edges),
+      // both past the right end and before the left edge.
+      for (let dy = 8 * 42 - 10; dy <= 16 * 42 + 38; dy++) {
+        const py = mRect.top + dy;
+        for (const px of [mRect.left - 10, mRect.left + 580]) {
+          const gotM = textCaretAt(mixed, px, py);
+          const wantM = bruteCaret(mixed, px, py);
+          if (!gotM || !wantM || gotM[0] !== wantM[0] || gotM[1] !== wantM[1]) {
+            mixed.remove();
+            return 'mismatch on mixed-font line at dy=' + dy + ' px=' + px;
+          }
+        }
+      }
+      mixed.remove();
       return 'ok';
     })()`);
     assert.equal(eq, 'ok');
