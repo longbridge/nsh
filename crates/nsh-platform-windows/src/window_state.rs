@@ -355,13 +355,19 @@ pub(crate) fn report_main(surface: &Surface) {
     }
 }
 
-/// The displays changed (or may have): tells the engine, and reports the
-/// main window again.
-pub(crate) fn displays_changed(surface: &Surface) {
+/// Re-reads the monitors and sends any display change to the engine without
+/// reporting the main window's state yet.
+pub(crate) fn refresh_displays(surface: &Surface) {
     if refresh() {
         let displays = displays();
         surface.control(|c| c.set_displays(displays));
     }
+}
+
+/// The displays changed (or may have): tells the engine, and reports the
+/// main window again.
+pub(crate) fn displays_changed(surface: &Surface) {
+    refresh_displays(surface);
     report_main(surface);
 }
 
@@ -991,6 +997,74 @@ mod tests {
             system, suggested,
             "a move of the system's takes the suggestion"
         );
+    }
+
+    #[test]
+    fn dpi_changed_reports_main_window_state_once_after_resize() {
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Default::default());
+        let hwnd =
+            window::create(&surface, "NSH dpi report test", (400, 300), None, false).unwrap();
+        let before = window_rect(hwnd).unwrap();
+        let real = Screens::read();
+        let seed_stale = || {
+            let mut stale = real.clone();
+            for screen in &mut stale.0 {
+                screen.scale *= 1.5;
+            }
+            SCREENS.with(|s| *s.borrow_mut() = Some(stale));
+            report_main(&surface);
+        };
+        let suggested = RECT {
+            left: before.left,
+            top: before.top,
+            right: before.left + (before.right - before.left) * 3 / 2,
+            bottom: before.top + (before.bottom - before.top) * 3 / 2,
+        };
+        let send = |rect: &RECT| {
+            // SAFETY: the test's own window; lparam points at a live RECT.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_DPICHANGED,
+                    Some(windows::Win32::Foundation::WPARAM(96 | (96 << 16))),
+                    Some(windows::Win32::Foundation::LPARAM(
+                        rect as *const RECT as isize,
+                    )),
+                )
+            };
+        };
+
+        // Moving to a new scale with SetWindowPos must report once, at the new
+        // rectangle and refreshed scale (never an intermediate old-rect report).
+        seed_stale();
+        surface.record_environments();
+        send(&suggested);
+        let reports = surface.take_environments();
+        let expected_after_resize = state(hwnd);
+        assert_eq!(reports.len(), 1, "expected one report, got {reports:?}");
+        assert_eq!(reports[0].window_state, expected_after_resize);
+
+        // When SetWindowPos is skipped (PLACING), WM_DPICHANGED still reports once.
+        seed_stale();
+        surface.take_environments();
+        PLACING.with(|p| p.set(hwnd.0 as isize));
+        send(&before);
+        PLACING.with(|p| p.set(0));
+        let skipped_reports = surface.take_environments();
+        let expected_skipped = state(hwnd);
+        assert_eq!(
+            skipped_reports.len(),
+            1,
+            "expected one report when resize is skipped, got {skipped_reports:?}"
+        );
+        assert_eq!(skipped_reports[0].window_state, expected_skipped);
+
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        refresh();
     }
 
     /// An unshown window's compositor frame is its whole rectangle, not
