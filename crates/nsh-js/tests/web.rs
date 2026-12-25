@@ -84,8 +84,6 @@ fn text_encoding_round_trips() {
     assert_eq!(out, r#"[11,"héllo 👋","�",true]"#);
 }
 
-#[test]
-fn urls_follow_whatwg() {
 /// `encodeInto` writes within the view it is given, and nothing into an
 /// empty or a detached one.
 #[test]
@@ -109,6 +107,8 @@ fn encode_into_writes_only_the_view() {
     );
 }
 
+#[test]
+fn urls_follow_whatwg() {
     let host = Host::new().unwrap();
     let out = run(
         &host,
@@ -1010,6 +1010,79 @@ fn byte_streams_fill_byob_reads() {
         out,
         r#"["10,20",8,false,"Uint16Array",1,"12,22",true,0,"1,2,3","4,5",true,0,"7,8","7,8",true]"#
     );
+}
+
+/// The sizes a byte stream takes are `[EnforceRange]`: one out of range is a
+/// `TypeError`, and a buffer that cannot be allocated rejects the read.
+#[test]
+fn byte_streams_refuse_sizes_out_of_range() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const log = [];
+        for (const autoAllocateChunkSize of [1e20, Infinity, NaN, -1, 0, 2 ** 40]) {
+            try {
+                await new ReadableStream({ type: "bytes", autoAllocateChunkSize }).getReader().read();
+                log.push("read");
+            } catch (e) { log.push(e.name); }
+        }
+        // `respond` with a byte already written: the sum must not wrap.
+        let pulls = 0;
+        const s = new ReadableStream({
+            type: "bytes",
+            pull(c) {
+                if (++pulls === 2) {
+                    for (const n of [2 ** 64, 2 ** 53 - 1, 4]) {
+                        try { c.byobRequest.respond(n); log.push("responded"); } catch (e) { log.push(e.name); }
+                    }
+                }
+                c.byobRequest.view[0] = pulls;
+                c.byobRequest.respond(1);
+            },
+        });
+        const res = await s.getReader({ mode: "byob" }).read(new Uint8Array(4), { min: 2 });
+        log.push(res.value.join());
+        return log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["TypeError","TypeError","TypeError","TypeError","TypeError","RangeError","TypeError","RangeError","RangeError","1,2"]"#
+    );
+}
+
+/// A DataView's buffer, offset and length are the engine's, whatever
+/// properties of those names the app defines.
+#[test]
+fn byte_streams_read_views_as_the_engine_has_them() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const log = [];
+        const far = { get: () => 2 ** 60, configurable: true };
+        const real = new DataView(new Uint8Array([9, 1, 2, 9]).buffer, 1, 2);
+        Object.defineProperty(real, "byteLength", far);
+        Object.defineProperty(real.buffer, "detached", { value: true });
+        Object.defineProperty(DataView.prototype, "byteOffset", far);
+        const fake = Object.create(DataView.prototype, {
+            buffer: { value: new ArrayBuffer(8) }, byteLength: { value: 2 ** 60 },
+        });
+        const s = new ReadableStream({
+            type: "bytes",
+            start(c) {
+                try { c.enqueue(fake); log.push("enqueued"); } catch (e) { log.push(e.name); }
+                c.enqueue(real);
+                c.close();
+            },
+        });
+        const res = await s.getReader().read();
+        log.push(res.value.join());
+        return log;
+        "#,
+    );
+    assert_eq!(out, r#"["TypeError","1,2"]"#);
 }
 
 #[test]
