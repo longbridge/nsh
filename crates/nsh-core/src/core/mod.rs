@@ -1473,7 +1473,8 @@ impl Node {
         if props.pointer_events == crate::props::PointerEvents::Auto {
             props.pointer_events = self.class_pointer;
         }
-        if self.states & crate::tailwind::state::DISABLED != 0 {
+        props.disabled = self.states & crate::tailwind::state::DISABLED != 0;
+        if props.disabled {
             props.accessibility.state.disabled = true;
         }
         if self.spare || self.hidden_in_text || self.left_behind {
@@ -2490,6 +2491,10 @@ pub struct Core<M: TextEngine> {
     /// between them, is one change of `focus-within`, not a leave and a
     /// new enter.
     blur_held: bool,
+    /// A view was disabled, or the focus or a view around it moved, since
+    /// the last commit round: the focus may be on a disabled input
+    /// (`focus::blur_disabled_input`).
+    disabled_focus: bool,
     /// The view the core blurred as it left the window, until it takes the
     /// focus again (`classes::blur_detached_focus`).
     blur_told: Option<NodeId>,

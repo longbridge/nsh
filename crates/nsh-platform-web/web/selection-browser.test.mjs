@@ -133,7 +133,7 @@ test('a drag beside a text\'s lines and a triple click select as on a page', { s
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -352,7 +352,7 @@ test('a list\'s recycled cells in a selectable view are selected and copied in t
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -467,7 +467,7 @@ test('a press in a selectable view puts its lists\' cells in order, but for a se
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -510,7 +510,7 @@ test('an input\'s selectionColor is its selection\'s background', { skip: !chrom
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -609,7 +609,7 @@ test('an attachment-only formula block copies alone and between paragraphs', { s
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -819,7 +819,7 @@ test('two texts inside an inline view of an outer text still copy', { skip: !chr
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
@@ -872,7 +872,7 @@ test('three attachments on separate lines copy the exact two selected in Chromiu
     const html = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage',
       '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--virtual-time-budget=1000',
       '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 8 * 1024 * 1024 });
     assert.equal(html.match(/data-result="([^"]*)"/)?.[1], 'passed');
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });

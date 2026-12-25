@@ -1347,6 +1347,59 @@ function layoutBox(el) {
   return [el.offsetLeft - parent.offsetLeft - parent.clientLeft, el.offsetTop - parent.offsetTop - parent.clientTop, w, h];
 }
 
+/**
+ * How long a picture with letters stays as it is before it is painted again
+ * in main memory (`letterCanvas`), in ms.
+ */
+const LETTERS_REST_MS = 200;
+/** The time between the two steps of that, painting it and putting it to use, in ms: about two frames, so that no frame does both (`settleLetters`). */
+const LETTERS_STEP_MS = 32;
+
+/**
+ * A canvas in main memory for letters a shader samples. On the GPU, Chrome
+ * draws a letter damaged now and then, and a picture that does not change
+ * keeps it; in main memory it does not, but everything on the canvas is
+ * drawn slower, too slow for every frame. So a picture is painted on the
+ * GPU while it changes, and once more on such a canvas when it holds
+ * letters and has come to rest (`settleLetters`).
+ */
+function letterCanvas() {
+  // The first operation on an element in main memory waits for the GPU's
+  // process (12 to 18 ms in Chrome), one on a canvas without an element does not.
+  const canvas = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(1, 1) : document.createElement("canvas");
+  // The first call decides, later ones give the same context.
+  const cx = canvas.getContext("2d", { willReadFrequently: true });
+  // Chrome's `save` forgets the language, by which it picks the shapes of Chinese characters.
+  cx.save = () => {
+    const { lang } = cx;
+    Object.getPrototypeOf(cx).save.call(cx);
+    cx.lang = lang;
+  };
+  canvas._steady = true;
+  return canvas;
+}
+
+/** Frees the pixels of a canvas nothing shows any more now, not when it is collected. */
+function freeCanvas(canvas) {
+  canvas.width = canvas.height = 0;
+}
+
+/**
+ * Whether a box in `cx`'s points is on its canvas, at least in part: on the
+ * part in use (`_part`) of a shared one. What clips the box is not asked, so
+ * one scrolled out of a view inside the picture counts too.
+ */
+function reaches(cx, x, y, w, h) {
+  const { width, height } = cx.canvas._part ?? cx.canvas;
+  const m = cx.getTransform();
+  const xs = [], ys = [];
+  for (const [px, py] of [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]) {
+    xs.push(m.a * px + m.c * py + m.e);
+    ys.push(m.b * px + m.d * py + m.f);
+  }
+  return Math.max(...xs) > 0 && Math.min(...xs) < width && Math.max(...ys) > 0 && Math.min(...ys) < height;
+}
+
 /** Where the content of `el` starts (inside its border, as scrolled), its box at `x`, `y`. */
 function contentOrigin(el, x, y) {
   return [x + el.clientLeft - el.scrollLeft, y + el.clientTop - el.scrollTop];
@@ -6570,6 +6623,8 @@ class Player {
       fresh: kept0?.fresh ?? [false, false, false, false],
       textures: kept0?.textures ?? [null, null, null, null],
       stale: 0,
+      // Bits of the pictures with letters painted on the GPU, as in `reads` (`settleLetters`).
+      loose: 0,
     };
     // Animated values that arrived before the shader did (a lazily loaded
     // `feature:shader` mounts it later) were kept in `_slots`: write them
@@ -7102,26 +7157,123 @@ class Player {
   }
 
   /** The canvas of a view's picture `input`, covering its box and the overflow around it; its context in points from the view's top-left. */
-  pictureCanvas(el, input, [w, h, m]) {
+  pictureCanvas(el, input, box) {
     const s = el._shader;
-    const ratio = this.pictureRatio(s);
     const c = (s.pictures[input] ??= document.createElement("canvas"));
+    s.fresh[input] = true;
+    c._paintedAt = performance.now();
+    return { canvas: c, cx: this.clearPicture(s, c, box) };
+  }
+
+  /** Has `canvas` the size of a view's pictures and empty; its context as `pictureCanvas` gives it. */
+  clearPicture(s, canvas, [w, h, m]) {
+    const ratio = this.pictureRatio(s);
     const pw = Math.max(1, Math.round((w + 2 * m) * ratio));
     const ph = Math.max(1, Math.round((h + 2 * m) * ratio));
-    const cx = c.getContext("2d");
+    const cx = canvas.getContext("2d");
     // Setting a canvas's size reallocates it: only when the size changes,
     // else the picture is cleared and drawn again in place.
-    if (c.width !== pw || c.height !== ph) {
-      c.width = pw;
-      c.height = ph;
+    if (canvas.width !== pw || canvas.height !== ph) {
+      canvas.width = pw;
+      canvas.height = ph;
     } else {
       cx.setTransform(1, 0, 0, 1, 0, 0);
       cx.clearRect(0, 0, pw, ph);
     }
     cx.setTransform(ratio, 0, 0, ratio, m * ratio, m * ratio);
-    s.fresh[input] = true;
-    c._paintedAt = performance.now();
-    return { canvas: c, cx };
+    return cx;
+  }
+
+  /**
+   * Paints a view's content (`input` 0) or its backdrop (1): the surface up
+   * to the view (what draws after it is above it), as it shows without a
+   * screen effect.
+   */
+  paintPicture(el, input, cx) {
+    cx.canvas._letters = false;
+    if (input) this.paintHost(cx, this.root, el, this.root, el);
+    else {
+      const host = this.shaderHost(el);
+      this.paintHost(cx, host, null, host);
+    }
+  }
+
+  /**
+   * Has the pictures with letters that did not change for `LETTERS_REST_MS`
+   * painted in main memory (`letterCanvas`), without a frame that takes
+   * long: one after the other, the oldest first (one that shows another
+   * was painted after it), and each in two steps, as painting and uploading
+   * it take about as long: it is painted beside the one in use, and copied
+   * onto that some frames later, if it did not change until then. Copying
+   * does no harm to a letter, and a canvas on the GPU is uploaded faster.
+   */
+  settleLetters() {
+    this.settleTimer = null;
+    const ready = this._settled;
+    this._settled = null;
+    let el = null;
+    let input = 0;
+    let at = Infinity;
+    for (const view of this.shaderViews) {
+      const s = view._shader;
+      // One out of sight waits until a frame draws it again (`shaderFrame`).
+      if (!s || !view.isConnected || !view._shaderVisible) continue;
+      for (const n of [0, 1]) {
+        // One that is due for painting is not at rest; the canvas of one
+        // unchanged for long may be gone (`dropStillPictures`).
+        const painted = s.pictures[n]?._paintedAt ?? 0;
+        if (s.loose & ~s.stale & (1 << n) && painted < at) [el, input, at] = [view, n, painted];
+      }
+    }
+    const s = el?._shader;
+    const box = el && this.shaderBox(el);
+    const use = ready && box && ready.s === s && ready.input === input && ready.at === at;
+    if (use) {
+      const { cx } = this.pictureCanvas(el, input, box);
+      cx.setTransform(1, 0, 0, 1, 0, 0);
+      cx.drawImage(ready.canvas, 0, 0);
+      s.loose &= ~(1 << input);
+      this.shaderDirty(el);
+      this.settleLater(LETTERS_STEP_MS);
+    }
+    if (ready) freeCanvas(ready.canvas);
+    if (!el || use) return;
+    const left = at + LETTERS_REST_MS - performance.now();
+    if (left > 0) {
+      this.settleLater(left);
+      return;
+    }
+    if (!box) {
+      s.loose &= ~(1 << input);
+      this.settleLater(LETTERS_STEP_MS);
+      return;
+    }
+    const canvas = letterCanvas();
+    this.moving = undefined;
+    const cx = this.clearPicture(s, canvas, box);
+    // As on the picture in use, an element outside the page: an
+    // `OffscreenCanvas` would write as the document does (its `dir`, `lang`).
+    cx.direction = "ltr";
+    cx.lang = "";
+    this.paintPicture(el, input, cx);
+    // Holds no view until the next frame.
+    this.moving = undefined;
+    try {
+      // The browser keeps the operations and draws them when the pixels are
+      // asked for: now, not in the frame that uploads them.
+      canvas.getContext("2d").getImageData(0, 0, 1, 1);
+      this._settled = { s, input, at, canvas };
+    } catch {
+      // Tainted, so WebGL would refuse it (`renderShader`): the one in use stays.
+      freeCanvas(canvas);
+      s.loose &= ~(1 << input);
+    }
+    this.settleLater(LETTERS_STEP_MS);
+  }
+
+  /** Has `settleLetters` run in `ms`, unless it is to run already. */
+  settleLater(ms) {
+    this.settleTimer ??= setTimeout(() => this.settleLetters(), Math.ceil(ms));
   }
 
   /** Watches what a view's shader pictures: its children (or the surface for a screen's) and what is behind it. */
@@ -7239,6 +7391,8 @@ class Player {
       const { x, y, w, h, at, ratio } = set;
       const c = (this._sharedBackdrop ??= document.createElement("canvas"));
       const cx = c.getContext("2d");
+      c._letters = false;
+      c._part = { width: w, height: h };
       const limit = 4 * w * h;
       if (c.width >= w && c.height >= h && c.width * c.height <= limit) {
         cx.setTransform(1, 0, 0, 1, 0, 0);
@@ -7259,12 +7413,14 @@ class Player {
         };
         stops.set(d.el, snap);
         d.el._shader.stale &= ~2;
+        d.el._shader.loose &= ~2;
       }
       // The surface up to each view, as it shows without a screen effect.
       this.paintHost(cx, this.root, stops, this.root, { left: x, top: y });
       // Views painting never reached (in a subtree that does not show) have
       // the whole surface, as painting up to them gives.
       for (const snap of stops.values()) snap();
+      if (c._letters) for (const [d] of at) d.el._shader.loose |= 2;
     }
   }
 
@@ -7327,17 +7483,15 @@ class Player {
     const box = this.shaderBox(el);
     if (!stale || !box || s.nav) return;
     const transition = role === 2 || role === 4;
-    const host = this.shaderHost(el);
-    const children = transition ? (s.running && !s.running.held ? stale & 8 : 0) : role !== 0 ? stale & 1 : 0;
-    if (children) {
-      const { cx } = this.pictureCanvas(el, transition ? 3 : 0, box);
-      this.paintHost(cx, host, null, host);
+    if (transition && stale & 8 && s.running && !s.running.held) {
+      const host = this.shaderHost(el);
+      this.paintHost(this.pictureCanvas(el, 3, box).cx, host, null, host);
     }
-    if (stale & 2) {
-      const { cx } = this.pictureCanvas(el, 1, box);
-      // The surface up to the view (what draws after it is above it), as
-      // it shows without a screen effect.
-      this.paintHost(cx, this.root, el, this.root, el);
+    for (const input of [0, 1]) {
+      if (!(stale & (1 << input)) || (input === 0 && (transition || role === 0))) continue;
+      const { canvas, cx } = this.pictureCanvas(el, input, box);
+      this.paintPicture(el, input, cx);
+      s.loose = canvas._letters ? s.loose | (1 << input) : s.loose & ~(1 << input);
     }
   }
 
@@ -7472,18 +7626,28 @@ class Player {
       if (child.tagName === "IMG") {
         if (child.complete && child.naturalWidth && this.paintable(child)) this.paintImage(cx, child, cs, x, y, w, h, radii);
       } else if (child.tagName === "CANVAS") {
+        const letters = node._canvas === child && node._letters && cx.canvas._letters !== undefined && reaches(cx, x, y, w, h);
+        if (letters) cx.canvas._letters = true;
+        // Its drawing once more, for this picture alone: the page's own
+        // canvas stays on the GPU, where it is redrawn fast.
+        const drawn = letters && cx.canvas._steady ? this.steadyDrawing(node) : child;
         // One a cross-origin image tainted (`draw`) would taint the
         // picture, which WebGL then refuses to upload.
-        if (child.width && child.height && !child._tainted) {
+        if (drawn.width && drawn.height && !drawn._tainted) {
           // A fill's canvas inherits its view's rounded corners.
           cx.save();
           shape();
           cx.clip();
-          cx.drawImage(child, x, y, w, h);
+          cx.drawImage(drawn, x, y, w, h);
           cx.restore();
         }
+        if (drawn !== child) freeCanvas(drawn);
       } else if (child.classList.contains("nsh-run")) {
-        if (child.textContent) this.paintRun(cx, child, cs, x, y, w);
+        // A run that only carries an attachment's copy text has no letters to paint.
+        if (child.textContent) {
+          if (cx.canvas._letters === false) cx.canvas._letters = reaches(cx, x, y, w, h);
+          this.paintRun(cx, child, cs, x, y, w);
+        }
       }
       // A view that clips its content (a scroll view among them) clips it here too.
       if (cs.clips) {
@@ -7685,6 +7849,7 @@ class Player {
       // One that cannot draw paints no pictures and takes no frames.
       if (s.failed || !this.shaderDraws(s.layer, el)) continue;
       if (s.stale) this.paintInputs(el);
+      if (s.loose) this.settleLater(LETTERS_REST_MS);
       if (!this.renderShader(el, now)) {
         this.shaderFailed(el);
         continue;
@@ -9432,6 +9597,7 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     el._ops = ops;
+    el._letters = ops.some(([name]) => name === "fillText" || name === "strokeText");
     // An image whose download failed is asked for again when the app draws
     // it again, not on every frame an animated value redraws the canvas.
     for (const [name, uri] of ops) {
@@ -9473,8 +9639,7 @@ class Player {
     for (const el of queue) this.draw(el);
   }
 
-  draw(el) {
-    const canvas = el._canvas;
+  draw(el, canvas = el._canvas) {
     if (!canvas || !el._frame || !el._ops) return;
     // Zoomed in, drawn at the resolution it is shown at.
     const ratio = (devicePixelRatio || 1) * Math.min(4, this.zoomOf(el));
@@ -9488,6 +9653,15 @@ class Player {
     const cx = canvas.getContext("2d");
     cx.setTransform(ratio, 0, 0, ratio, 0, 0);
     cx.clearRect(0, 0, w, h);
+    // What text takes from the page's canvas, as another one is not in its
+    // place (after the size, which resets a context).
+    if (canvas !== el._canvas) {
+      const cs = getComputedStyle(el._canvas);
+      cx.direction = cs.direction;
+      cx.lang = (el._canvas.closest("[lang]") ?? document.documentElement).lang;
+      cx.letterSpacing = cs.letterSpacing === "normal" ? "0px" : cs.letterSpacing;
+      cx.wordSpacing = cs.wordSpacing;
+    }
     this.replayCanvas(cx, el._ops, el._slots, (uri) => {
       const img = this.canvasImage(uri, el);
       // A cross-origin image without CORS taints the canvas for good
@@ -9496,6 +9670,22 @@ class Player {
       if (img && !this.paintable(img)) canvas._tainted = true;
       return img;
     });
+  }
+
+  /**
+   * Canvas view `el`'s drawing on a canvas in main memory (`letterCanvas`),
+   * for the caller to free; the page's own where its text takes something
+   * from the page that a context cannot be given: it would look different.
+   */
+  steadyDrawing(el) {
+    const cs = getComputedStyle(el._canvas);
+    const plain = (v, none) => !v || v === none;
+    if (!plain(cs.webkitFontSmoothing, "auto") || !plain(cs.fontFeatureSettings, "normal") || !plain(cs.fontVariantLigatures, "normal")) {
+      return el._canvas;
+    }
+    const canvas = letterCanvas();
+    this.draw(el, canvas);
+    return canvas;
   }
 
   /**

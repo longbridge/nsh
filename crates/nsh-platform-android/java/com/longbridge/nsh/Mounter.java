@@ -393,6 +393,9 @@ final class Mounter {
      */
     View accessibilityClicked;
     long accessibilityClickedAt;
+    /** The input whose value a service last stepped (0: none), and when. */
+    int accessibilityStepped;
+    long accessibilitySteppedAt;
     /** Layout animation of the batch being applied: create, update, delete. */
     private Transition[] layoutAnimation;
     /**
@@ -825,6 +828,7 @@ final class Mounter {
                     if (v == null || a == null) break;
                     a.label = label;
                     a.apply(v);
+                    a.labelChanged(v);
                     break;
                 }
                 case SCREEN_CONFIG: screenConfig(b, objects); break;
@@ -1012,6 +1016,7 @@ final class Mounter {
         if (pendingFocus.id() != 0) retryFocus();
         if (!disabledNow.isEmpty()) releaseDisabledFocus();
         settleKeyboardLeaving();
+        reportCells();
         reportMoves();
         outputs(Native.afterBatch(handle(), seq));
     }
@@ -2661,6 +2666,7 @@ final class Mounter {
         } else {
             panActivations.remove(id);
         }
+        a.disabled = b.getInt() != 0;
         boolean selectableView = b.getInt() != 0;
         boolean continuesText = b.getInt() != 0;
         int selectionDocument = b.getInt();
@@ -2731,6 +2737,7 @@ final class Mounter {
         if (v instanceof Box) {
             Box box = (Box) v;
             box.pointerEvents = pointerEvents;
+            box.rowsLayer = pointerEvents == 1 && a.role == A11y.ROLE_ROW_GROUP;
             box.sheetScrollHandoff = sheetScrollHandoff;
         }
         if (v instanceof InputBox) ((InputBox) v).pointerEvents = pointerEvents;
@@ -2739,6 +2746,10 @@ final class Mounter {
         if (v instanceof TextBox) ((TextBox) v).a11y = a;
         A11y before = a11y.get(id);
         a11y.put(id, a);
+        if (before != null && before.hidden && !a.hidden && host.accessibility() != null
+                && host.accessibility().isEnabled() && isCell(v)) {
+            cellsShown.add(v);
+        }
         if ((a.state & 1) != 0 && (before == null || (before.state & 1) == 0)) disabledNow.add(v);
         a.apply(v);
         updateFocusable(id, v);
@@ -2869,6 +2880,38 @@ final class Mounter {
         if (animating == null) return false;
         moved.add(source);
         return true;
+    }
+
+    /**
+     * The list cells this batch shows to accessibility services again: the core hides a cell that lost its row, and
+     * shows it before it sends the next row's texts.
+     */
+    private final java.util.ArrayList<View> cellsShown = new java.util.ArrayList<>();
+
+    /** Whether {@code v} is laid in a scroll view's content, as a list's cells are. */
+    private boolean isCell(View v) {
+        return v.getParent() instanceof Box && views.get(((Box) v.getParent()).id) instanceof ScrollBox;
+    }
+
+    /** Has services read the cells with another row again: from the cell, over any live region in it. */
+    private void reportCells() {
+        if (cellsShown.isEmpty()) return;
+        for (View cell : cellsShown) {
+            if (cell.getParent() != null && cell.isShown()) {
+                cell.getParent().notifySubtreeAccessibilityStateChanged(cell, cell,
+                        android.view.accessibility.AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+            }
+        }
+        cellsShown.clear();
+    }
+
+    /** Whether {@code v} is in a cell that this batch gives another row. */
+    boolean inCellShown(View v) {
+        if (cellsShown.isEmpty()) return false;
+        for (ViewParent at = v.getParent(); at instanceof View; at = at.getParent()) {
+            if (cellsShown.contains(at)) return true;
+        }
+        return false;
     }
 
     /** Sends the subtree changes the animated frames held, which also clears them on the views. */
@@ -4529,7 +4572,9 @@ final class Mounter {
             }
             case 18: {
                 if (v != null) {
-                    v.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);
+                    A11y a = a11y.get(id);
+                    (a != null ? a.element(v) : v).performAccessibilityAction(
+                            android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);
                 }
                 break;
             }
@@ -5060,19 +5105,15 @@ final class Mounter {
     private final java.util.ArrayList<View> disabledNow = new java.util.ArrayList<>();
 
     /**
-     * A view that was disabled does not keep the keyboard focus, nor does a field or a view in it: what the user types
-     * next would still go there. At the end of the batch, where a field the batch focused has the focus already and
-     * the keyboard stays up for it.
+     * A view that was disabled does not keep the keyboard focus, nor does a web view or a view in it: what the user
+     * types next would still go there. At the end of the batch, where a field the batch focused has the focus already
+     * and the keyboard stays up for it. Not an input: the core blurs those, and leaves the blur out when another input
+     * takes the focus, which one mounted with `autoFocus` does only after the batch.
      */
     private void releaseDisabledFocus() {
         for (View v : disabledNow) {
             View f = v.findFocus();
-            if (f == null) continue;
-            InputBox input = inputOf(f);
-            if (input != null) {
-                input.blur();
-                continue;
-            }
+            if (f == null || inputOf(f) != null) continue;
             // A web view's page may have the keyboard.
             if (f.onCheckIsTextEditor()) {
                 InputMethodManager imm = (InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);
@@ -5083,10 +5124,13 @@ final class Mounter {
         disabledNow.clear();
     }
 
-    /** Whether `v` or a view around it is disabled. */
+    /** Whether `v` or a view around it has the `disabled` prop. */
     boolean disabled(View v) {
         for (View cur = v; cur != null; ) {
-            if (cur instanceof Node && !keyEnabled(((Node) cur).nodeId())) return true;
+            if (cur instanceof Node) {
+                A11y a = a11y.get(((Node) cur).nodeId());
+                if (a != null && a.disabled) return true;
+            }
             ViewParent parent = cur.getParent();
             cur = parent instanceof View ? (View) parent : null;
         }

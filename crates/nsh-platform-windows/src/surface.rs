@@ -30,7 +30,10 @@ use nsh_engine::{
     shader::{PixelFormat, Renderer},
 };
 use rustc_hash::FxHashMap;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::{
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::ScreenToClient,
+};
 
 use crate::{
     animation::UiAnimation,
@@ -370,6 +373,9 @@ pub(crate) struct Surface {
     /// A wake-up came while the queue was drained or a batch applied
     /// ([`Surface::drain`]): the queue is drained again once it is done.
     drain_deferred: Cell<bool>,
+    /// What the app asked of its windows that runs once the drain is over
+    /// ([`crate::app_window::run_requests`]).
+    pub(crate) window_requests: crate::app_window::Requests,
     /// A [`Surface::stop`] arrived while `mounter` or `nav` was borrowed and
     /// was deferred to [`Self::ui_thread`].
     stop_deferred: Cell<bool>,
@@ -506,10 +512,46 @@ pub(crate) struct Surface {
     placed: RefCell<Vec<(Rc<dyn Hosted>, RECT)>>,
     /// The window's composition while it has web views (each holds it).
     composition: RefCell<Weak<crate::compose::Composition>>,
-    /// A transparent window's composition, made with the window and kept
-    /// with it: its swap chain is a visual at the bottom of the tree
-    /// ([`AppOptions::transparent`](crate::AppOptions::transparent)).
+    /// The composition this surface's tree hangs on: a transparent
+    /// window's own, made with the window and kept with it
+    /// ([`AppOptions::transparent`](crate::AppOptions::transparent)); the
+    /// host's nested composition while embedded; a fresh own
+    /// composition after leaving an embedding. `None`: the HWND swap
+    /// chain.
     pub(crate) base: RefCell<Option<Rc<crate::compose::Composition>>>,
+    /// The host surface and component view this surface is shown in,
+    /// set only while its tree is nested in that host's composition
+    /// ([`Surface::embed_under`], cleared by [`Surface::leave_embedded`]
+    /// and [`Surface::detach_embedded`]): its window then takes no
+    /// pointer where the host draws over its view. Written by those
+    /// transitions (and cleared by them when not embedded), on this
+    /// surface's UI thread.
+    pub(crate) embedded_in: RefCell<Option<(Weak<Surface>, NodeId)>>,
+    /// The window was made composition-shown (`base` at creation, a
+    /// transparent top-level window or an NSH host's child): leaving an
+    /// embedding puts its own composition back as `base` (installed as
+    /// `composition()` only when it had one at embed time or hosted
+    /// items need one now). A plain Win32 parent's child has none and
+    /// keeps its HWND swap chain.
+    pub(crate) own_composition: Cell<bool>,
+    /// The surface had a composition (`composition()` was `Some`) when
+    /// it was embedded: leaving restores one only then (or when hosted
+    /// items need one), so a surface that drew partial frames before
+    /// embedding draws them again after.
+    had_composition: Cell<bool>,
+    /// Host surfaces waiting for this surface to let go (see
+    /// `note_host_waiting`): woken by the next transplant of it.
+    waiting_hosts: RefCell<Vec<Weak<Surface>>>,
+    /// `composition` was installed by a transplant restore (the surface
+    /// had one before embedding, or hosted items need one at leave)
+    /// rather than by [`Surface::compose`] for a hosted item: only the
+    /// latter is released when its last hosted item closes
+    /// ([`Surface::note_host_closed`]), so partial frames resume.
+    composition_restored: Cell<bool>,
+    /// Surfaces nested in this surface's composition
+    /// ([`Surface::embed_under`]), kept by `transplant` as they nest
+    /// and leave.
+    nested: RefCell<Vec<Weak<Surface>>>,
     /// Composed items (web views) drawn by the last frame.
     composed: RefCell<Vec<Rc<dyn Hosted>>>,
     /// The window's chrome: title bar, menus ([`crate::chrome`]).
@@ -543,6 +585,25 @@ pub(crate) struct Surface {
     pub(crate) input_root: RefCell<Option<NshView>>,
 }
 
+/// Why a surface could not be nested (see [`Surface::embed_under`]).
+pub(crate) enum EmbedRefusal {
+    /// A frame owns the surface: retry at the next frame.
+    Busy,
+    /// Another view holds the surface: nest when it lets go.
+    HeldByOther,
+    /// The host chain cycles back to this surface: never.
+    Cycle,
+    /// Nesting could not be made: no portal or nested composition, or
+    /// the surface is not composition-shown.
+    Failed(windows::core::Error),
+}
+
+impl From<windows::core::Error> for EmbedRefusal {
+    fn from(err: windows::core::Error) -> Self {
+        EmbedRefusal::Failed(err)
+    }
+}
+
 impl Surface {
     /// A surface with no app and no window yet.
     pub(crate) fn new(environment: Environment) -> Rc<Surface> {
@@ -569,6 +630,7 @@ impl Surface {
             pending: RefCell::new(Arc::new(AtomicBool::new(false))),
             draining: Cell::new(false),
             drain_deferred: Cell::new(false),
+            window_requests: Default::default(),
             stop_deferred: Cell::new(false),
             hwnd: Arc::new(std::sync::atomic::AtomicIsize::new(0)),
             scale: Cell::new(1.0),
@@ -627,6 +689,12 @@ impl Surface {
             placed: RefCell::default(),
             composition: RefCell::default(),
             base: RefCell::default(),
+            embedded_in: RefCell::default(),
+            own_composition: Cell::new(false),
+            had_composition: Cell::new(false),
+            waiting_hosts: RefCell::default(),
+            composition_restored: Cell::new(false),
+            nested: RefCell::default(),
             composed: RefCell::default(),
             on_resized: RefCell::default(),
             resize_late: Cell::new(false),
@@ -1134,6 +1202,20 @@ impl Surface {
         self.rx.borrow_mut().take();
         self.mounter.borrow_mut().clear();
         self.native.clear();
+        // Closing/stopping the surface drops composed items with their views
+        // rather than calling `placed(None)` during teardown (`close_all`
+        // notifies `lifecycle_changed` -> `visibility_changed`). If the window
+        // keeps its own composition tree (`base`, e.g. on reload or stop),
+        // also detach any composed visuals from the tree so the old app's last
+        // frame cannot linger over the next screen. Take the list before
+        // dropping it so `self.composed` is not borrowed if a dropped item
+        // re-enters.
+        let old_composed = self.composed.take();
+        let had_composed = !old_composed.is_empty();
+        drop(old_composed);
+        if had_composed && let Some(c) = self.composition().or_else(|| self.base.borrow().clone()) {
+            c.arrange(&[], &[]);
+        }
         crate::gpu_view::clear(self);
         crate::system::clear(self);
         self.media_session.clear();
@@ -1149,6 +1231,7 @@ impl Surface {
         self.resize_late.set(false);
         self.frame_clients.borrow_mut().clear();
         crate::app_window::close_all(self);
+        self.window_requests.clear();
         self.invalidate();
     }
 
@@ -1396,6 +1479,10 @@ impl Surface {
             return;
         };
         self.as_the_drain(|| self.apply_until_resized(&rx, id, size));
+        // Put off meanwhile: not run inside the resize that waits here.
+        if self.window_requests.any() {
+            self.wake();
+        }
     }
 
     /// Applies what the engine sends until it laid root `id` out at `size`,
@@ -1533,10 +1620,16 @@ impl Surface {
         };
         swap.take();
         drop(swap);
-        if let Some(base) = self.base.borrow().as_ref() {
+        // `base` and `composition` are the same tree while nested: release
+        // its surfaces once.
+        let base = self.base.borrow().clone();
+        let composition = self.composition();
+        if let Some(base) = &base {
             base.release_surfaces();
         }
-        if let Some(c) = self.composition() {
+        if let Some(c) = composition.as_ref()
+            && base.as_ref().is_none_or(|b| !Rc::ptr_eq(b, c))
+        {
             c.release_surfaces();
         }
         cancel_retry(self.hwnd(), &self.retry_count, &self.retry_armed);
@@ -1544,6 +1637,16 @@ impl Surface {
         self.damage.whole();
         self.invalid.set(false);
         self.repaint.set(false);
+        // Trees nested in this surface's composition release with it,
+        // however their own windows hear of the hide.
+        for child in self.nested_children() {
+            child.release_surface();
+        }
+        // Notify composed items (native components, web views) last, after the
+        // window's own surfaces, flags, and nested trees are torn down, so a
+        // re-entrant show from `placed(None)` cannot have its new surfaces
+        // detached behind it.
+        self.composed_placed(composition.as_deref(), Vec::new(), &[]);
     }
 
     /// Whether any window of this surface is currently shown and composited
@@ -1575,7 +1678,8 @@ impl Surface {
         let may_have_swap = self.painting.get()
             || self.retry_armed.get()
             || self.swap.try_borrow().map_or(true, |s| s.is_some());
-        if !paintable && may_have_swap {
+        let has_composed = self.composed.try_borrow().is_ok_and(|c| !c.is_empty());
+        if !paintable && (may_have_swap || has_composed) {
             self.release_surface();
         } else if paintable && !may_have_swap {
             self.request_paint();
@@ -1766,6 +1870,7 @@ impl Surface {
         // A transparent window's own: its swap chain is already a visual.
         if let Some(c) = self.base.borrow().clone() {
             *self.composition.borrow_mut() = Rc::downgrade(&c);
+            self.composition_restored.set(false);
             return Ok(c);
         }
         let hwnd = self.hwnd();
@@ -1776,7 +1881,315 @@ impl Surface {
         }
         let c = crate::compose::Composition::new(hwnd)?;
         *self.composition.borrow_mut() = Rc::downgrade(&c);
+        self.composition_restored.set(false);
         Ok(c)
+    }
+
+    /// A hosted item closed: if none in the root window needs a
+    /// composition anymore and `composition` was installed by
+    /// [`Surface::compose`] for one (not restored by a transplant),
+    /// release it, so the window draws partial frames again instead of
+    /// whole ones for the rest of its life.
+    pub(crate) fn note_host_closed(&self) {
+        if !self.composition_restored.get() && !crate::native::has_composed_hosts(self) {
+            // A window with a `base` keeps its tree after the release:
+            // draw whole once, so the next frame takes the arranged
+            // layers out of it (see `composed_placed`'s base fallback).
+            // Arranging them out here instead would commit the empty
+            // tree before that frame redraws, blanking them for a frame.
+            if self.composition().is_some() && self.base.borrow().is_some() {
+                self.invalidate_main();
+            }
+            *self.composition.borrow_mut() = Default::default();
+        }
+    }
+
+    /// The one predicate both transplant directions restore by.
+    fn needs_composition(&self) -> bool {
+        self.composition().is_some() || crate::native::has_composed_hosts(self)
+    }
+
+    pub(crate) fn embedded_in(&self) -> Option<(Weak<Surface>, NodeId)> {
+        self.embedded_in.borrow().clone()
+    }
+
+    /// The surfaces nested in this surface's composition
+    /// ([`Surface::embed_under`]): their trees hang on this surface's
+    /// composition device, so its device loss and surface release reach
+    /// them too.
+    pub(crate) fn nested_children(&self) -> Vec<Rc<Surface>> {
+        let mut list = self.nested.borrow_mut();
+        list.retain(|weak| weak.upgrade().is_some());
+        list.iter()
+            .filter_map(|weak| weak.upgrade())
+            .filter(|child| child.is_embedded())
+            .collect()
+    }
+
+    /// The device this surface draws on was lost while it is nested in
+    /// a host surface: its nested composition's swap chains are on the
+    /// lost device, and its own windows' likewise.
+    pub(crate) fn note_nested_device_lost(self: &Rc<Self>) {
+        crate::navigation::device_lost(self);
+        if let Ok(mut swap) = self.swap.try_borrow_mut() {
+            *swap = None;
+        }
+        if let Some(base) = self.base.borrow().clone() {
+            base.device_lost();
+        }
+        crate::popup::device_lost(self);
+        crate::render::clear_surface_motion_caches(self.key());
+        self.invalidate_after_device_lost();
+        crate::app_window::device_lost(self, None);
+        for child in self.nested_children() {
+            child.note_nested_device_lost();
+        }
+    }
+
+    /// Whether `screen` (screen coordinates) is covered for this
+    /// surface's view in its host surface, so this surface's window
+    /// lets the pointer pass (`WM_NCHITTEST`'s `HTTRANSPARENT`).
+    /// `false` also when the host or its view cannot be found: the
+    /// pointer then stays here.
+    pub(crate) fn embedded_covered(&self, screen: POINT) -> bool {
+        let Some((host, id)) = self
+            .embedded_in()
+            .and_then(|(host, id)| host.upgrade().map(|host| (host, id)))
+        else {
+            return false;
+        };
+        let Some(view) = host.view(id) else {
+            return false;
+        };
+        let owner = crate::app_window::hwnd_showing(&host, &view);
+        if owner.is_invalid() {
+            return false;
+        }
+        let mut at = screen;
+        // SAFETY: a plain call on a live window (`owner` checked).
+        let _ = unsafe { ScreenToClient(owner, &mut at) };
+        let scale = crate::window::dpi(owner) as f32 / 96.0;
+        let window = crate::app_window::window_of(&host, &view);
+        let root = if window == ROOT_ID {
+            Some(host.root.clone())
+        } else {
+            crate::app_window::root_view(&host, window)
+        };
+        root.is_some_and(|root| {
+            crate::input::is_covered(&root, &view, at.x as f32 / scale, at.y as f32 / scale)
+        })
+    }
+
+    /// Whether this surface's tree is nested in a host surface's
+    /// composition ([`Surface::embed_under`]). `embedded_in` is set by
+    /// the same transition that installs the nested composition, with
+    /// no call between the two assignments.
+    pub(crate) fn is_embedded(&self) -> bool {
+        self.embedded_in.borrow().is_some()
+    }
+
+    /// Shows this surface in `host`'s composition, under `portal`: its
+    /// tree is detached from its own window and nested under the panel
+    /// portal, its hosted items are rebound to the nested composition
+    /// ([`crate::native::composition_rebound`]), and it draws again into
+    /// the nested tree. Its window stays for input alone. On the
+    /// surface's UI thread, not while it paints: a failure leaves the
+    /// current tree untouched and draws nothing.
+    pub(crate) fn embed_under(
+        self: &Rc<Self>,
+        host_surface: &Rc<Surface>,
+        view: NodeId,
+        host: &Rc<crate::compose::Composition>,
+        portal: &crate::compose::Portal,
+    ) -> Result<(), EmbedRefusal> {
+        // One host view per embedded surface, rechecked here: two views
+        // mounting the same child in one batch both pass registration.
+        if let Some((current, current_view)) = self.embedded_in()
+            && let Some(current) = current.upgrade()
+            && !(current_view == view && Rc::ptr_eq(&current, host_surface))
+        {
+            return Err(EmbedRefusal::HeldByOther);
+        }
+        // One host chain per surface: nesting under a surface that is
+        // itself nested in this one would cycle the release recursion.
+        let mut chain = Some(host_surface.clone());
+        while let Some(current) = chain {
+            if current.key() == self.key() {
+                return Err(EmbedRefusal::Cycle);
+            }
+            chain = current.embedded_in().and_then(|(h, _)| h.upgrade());
+        }
+        // Only a surface made composition-shown can nest: a plain Win32
+        // parent's child keeps its HWND swap chain (the recognition in
+        // `window::embedded_surface` already filters it; refused here
+        // too so the invariant holds at this seam itself).
+        if !self.own_composition.get() {
+            return Err(EmbedRefusal::Failed(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_INVALIDARG,
+            )));
+        }
+        if self.painting.get() {
+            return Err(EmbedRefusal::Busy);
+        }
+        let nested = crate::compose::Composition::new_nested(host, portal.target())?;
+        let had = self.needs_composition();
+        if !self.transplant(
+            Some(nested.clone()),
+            Some((Rc::downgrade(host_surface), view)),
+            had,
+        ) {
+            nested.detach();
+            return Err(EmbedRefusal::Busy);
+        }
+        self.had_composition.set(had);
+        crate::native::composition_rebound(self, &nested);
+        self.paint();
+        Ok(())
+    }
+
+    /// Undoes [`Surface::embed_under`]: the tree goes back onto this
+    /// surface's own window and its own composition (only a surface
+    /// made composition-shown can be nested), its hosted items are
+    /// rebound, and it draws again there. `false` while a frame owns
+    /// the surface, or when its own composition cannot be made: the
+    /// nested tree stays (logged), so no caller proceeds as if detached.
+    pub(crate) fn leave_embedded(self: &Rc<Self>) -> bool {
+        if !self.is_embedded() {
+            *self.embedded_in.borrow_mut() = None;
+            self.had_composition.set(false);
+            return true;
+        }
+        // Its own composition becomes the base again.
+        let own = match crate::compose::Composition::new(self.hwnd()) {
+            Ok(c) => c,
+            Err(err) => {
+                log::warn!("surface: cannot leave the host composition: {err}");
+                return false;
+            }
+        };
+        // Only a surface that had a composition before embedding (or
+        // has root-window hosted items needing one now) gets one back:
+        // setting it unconditionally would force whole frames on a
+        // surface that drew partial ones.
+        let install = self.had_composition.get() || self.needs_composition();
+        if !self.transplant(Some(own.clone()), None, install) {
+            log::warn!("surface: cannot leave the host composition while painting");
+            return false;
+        }
+        self.had_composition.set(false);
+        crate::native::composition_rebound(self, &own);
+        self.paint();
+        true
+    }
+
+    /// Takes this surface's tree out of its host composition without
+    /// drawing there or on its own window and without making a new
+    /// composition: its next frame chooses again (its own composition
+    /// when it was made composition-shown is remade by the next bind or
+    /// left to the HWND swap chain while unbound). For
+    /// [`crate::native`]'s window closing path, where the window is
+    /// about to be hidden or destroyed and a frame drawn into the dying
+    /// host would only flash.
+    pub(crate) fn detach_embedded(self: &Rc<Self>) {
+        if !self.is_embedded() {
+            *self.embedded_in.borrow_mut() = None;
+            self.had_composition.set(false);
+            return;
+        }
+        if !self.transplant(None, None, false) {
+            log::warn!("surface: cannot detach from the host composition while painting");
+        } else {
+            self.had_composition.set(false);
+        }
+    }
+
+    /// Registers `host` as waiting for this surface to let go: the next
+    /// transplant of this surface wakes it ([`Surface::invalidate`],
+    /// all its windows), so its bind is retried without polling.
+    pub(crate) fn note_host_waiting(&self, host: &Rc<Surface>) {
+        let mut waiting = self.waiting_hosts.borrow_mut();
+        waiting.retain(|weak| weak.upgrade().is_some());
+        if !waiting
+            .iter()
+            .any(|weak| weak.upgrade().is_some_and(|s| Rc::ptr_eq(&s, host)))
+        {
+            waiting.push(Rc::downgrade(host));
+        }
+    }
+
+    /// Swaps the composition this surface's tree hangs on (`next` is the
+    /// base: the nested composition while embedded, this window's own
+    /// or `None` otherwise), releasing its swap chains and detaching
+    /// the old tree first. `restore_composition` also installs `next`
+    /// as the surface's composition (`composition()`), which every
+    /// frame with one draws whole: callers pass it only when the
+    /// surface had a composition before embedding or has hosted items
+    /// needing one now. `false` while a frame owns the surface or its
+    /// swap chain is borrowed: nothing is detached or released, and
+    /// the caller keeps the current tree (logged there).
+    fn transplant(
+        self: &Rc<Self>,
+        next: Option<Rc<crate::compose::Composition>>,
+        embedded: Option<(Weak<Surface>, NodeId)>,
+        restore_composition: bool,
+    ) -> bool {
+        debug_assert!(
+            !restore_composition || next.is_some(),
+            "a restored composition needs the base it installs"
+        );
+        if self.painting.get() || self.swap.try_borrow_mut().is_err() {
+            return false;
+        }
+        self.release_surface();
+        if let Some(old) = self.base.borrow_mut().take() {
+            old.detach();
+        }
+        *self.composition.borrow_mut() = Default::default();
+        *self.base.borrow_mut() = next.clone();
+        // Pinned against release only when no hosted item needs it
+        // right now: restored for one, it releases with that item.
+        self.composition_restored
+            .set(restore_composition && next.is_some() && !crate::native::has_composed_hosts(self));
+        if restore_composition && let Some(next) = &next {
+            *self.composition.borrow_mut() = Rc::downgrade(next);
+        }
+        let previous = self.embedded_in.borrow_mut().take();
+        *self.embedded_in.borrow_mut() = embedded.clone();
+        if let Some((prev_host, _)) = &previous
+            && let Some(prev_host) = prev_host.upgrade()
+        {
+            prev_host
+                .nested
+                .borrow_mut()
+                .retain(|weak| weak.upgrade().is_none_or(|s| s.key() != self.key()));
+            // A view waiting to take this surface over nests at its next
+            // frame: ask its host (all its windows) to draw one. A
+            // re-nest under the same host draws one anyway.
+            let re_nested_here = matches!(&embedded, Some((new_host, _))
+                if new_host
+                    .upgrade()
+                    .is_some_and(|h| Rc::ptr_eq(&h, &prev_host)));
+            if !re_nested_here {
+                prev_host.invalidate();
+            }
+        }
+        for waiting in std::mem::take(&mut *self.waiting_hosts.borrow_mut()) {
+            if let Some(host) = waiting.upgrade() {
+                host.invalidate();
+            }
+        }
+        if let Some((host, _)) = &embedded
+            && let Some(host) = host.upgrade()
+        {
+            let mut list = host.nested.borrow_mut();
+            if !list
+                .iter()
+                .any(|weak| weak.upgrade().is_some_and(|s| Rc::ptr_eq(&s, self)))
+            {
+                list.push(Rc::downgrade(self));
+            }
+        }
+        true
     }
 
     /// The composed items the frame just shown drew, where they go, and
@@ -1788,6 +2201,11 @@ impl Surface {
         composed: Vec<crate::render::Composed>,
         layers: &[usize],
     ) {
+        // Released (`note_host_closed`): fall back to the kept `base`
+        // tree so this frame's arrange takes its leftover layers out,
+        // in the same commit as the frame that redraws without them.
+        let base = self.base.borrow().clone();
+        let composition = composition.or(base.as_deref());
         composed_placed(self.hwnd(), &self.composed, composition, composed, layers);
     }
 
@@ -1807,6 +2225,13 @@ impl Surface {
             return;
         }
         self.as_the_drain(|| self.drain_queued());
+        crate::app_window::run_requests(self);
+    }
+
+    /// Whether what the engine sent is being applied
+    /// ([`Surface::as_the_drain`]).
+    pub(crate) fn is_draining(&self) -> bool {
+        self.draining.get()
     }
 
     /// Runs `f`, which applies what the engine sent, as the queue's one
@@ -2487,12 +2912,12 @@ pub(crate) fn composed_placed(
     }
     for item in &old {
         if !composed.iter().any(|c| Rc::ptr_eq(&c.item, item)) {
-            item.compose_at_in(owner, None);
+            item.compose_at_in(owner, None, &[]);
         }
     }
     let mut visuals = Vec::with_capacity(composed.len());
     for c in &composed {
-        let accepted = c.item.compose_at_in(owner, Some(&c.at));
+        let accepted = c.item.compose_at_in(owner, Some(&c.at), &c.clips);
         visuals.push(accepted.then(|| c.item.visual()).flatten());
     }
     if let Some(composition) = composition {
@@ -4449,6 +4874,37 @@ mod tests {
         }
     }
 
+    /// A composition installed by `compose` for a hosted item is
+    /// released when the last such item closes (partial frames
+    /// resume); one restored by a transplant stays.
+    #[test]
+    fn a_host_installed_composition_is_released_when_no_host_remains() {
+        let surface = Surface::new(Environment::default());
+        let _window = TestWindow(
+            crate::window::create(&surface, "test/host-closed", (120, 80), None, false).unwrap(),
+        );
+        pump();
+
+        // Kept alive as a hosted item would keep it, dropped as one
+        // would be when it closes.
+        let hosted = surface.compose().expect("window composition");
+        assert!(surface.composition().is_some());
+        surface.note_host_closed();
+        assert!(
+            surface.composition().is_none(),
+            "no hosted item remains: partial frames resume"
+        );
+        drop(hosted);
+
+        let restored = surface.compose().expect("window composition");
+        assert!(surface.transplant(Some(restored), None, true));
+        surface.note_host_closed();
+        assert!(
+            surface.composition().is_some(),
+            "a transplant-restored composition stays"
+        );
+    }
+
     #[test]
     fn dropping_last_surface_releases_thread_gfx_resources() {
         // Run on a fresh thread so other tests' surfaces on this thread do not
@@ -5606,5 +6062,154 @@ mod tests {
         })
         .join()
         .expect("re-entrant borrow thread panicked");
+    }
+
+    #[test]
+    fn release_surface_unplaces_composed_items_once() {
+        struct ComposedProbe {
+            calls: Rc<RefCell<Vec<(HWND, bool)>>>,
+        }
+        impl crate::view::Hosted for ComposedProbe {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn compose_at_in(
+                &self,
+                owner: HWND,
+                at: Option<&crate::compose::Placement>,
+                _clips: &[crate::compose::RoundedClip],
+            ) -> bool {
+                self.calls.borrow_mut().push((owner, at.is_some()));
+                false
+            }
+        }
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroying the test app host window.
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+            }
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let _cleanup = DestroyOnDrop(app.hwnd());
+        let surface = app.surface().clone();
+        let hwnd = surface.hwnd();
+        assert!(!hwnd.is_invalid());
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        surface.composed.borrow_mut().push(Rc::new(ComposedProbe {
+            calls: calls.clone(),
+        }));
+
+        // Even with no resident swap chain (e.g. after device loss), a hidden
+        // window's visibility sync still unplaces its composed items.
+        surface.visibility_changed();
+        assert_eq!(&*calls.borrow(), &[(hwnd, false)]);
+        assert!(surface.composed.borrow().is_empty());
+
+        // Releasing again while hidden does not replay `placed(None)`.
+        surface.release_surface();
+        assert_eq!(calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn stop_clears_composed_without_calling_placed_none() {
+        struct ComposedProbe {
+            calls: Rc<RefCell<Vec<(HWND, bool)>>>,
+        }
+        impl crate::view::Hosted for ComposedProbe {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn compose_at_in(
+                &self,
+                owner: HWND,
+                at: Option<&crate::compose::Placement>,
+                _clips: &[crate::compose::RoundedClip],
+            ) -> bool {
+                self.calls.borrow_mut().push((owner, at.is_some()));
+                false
+            }
+        }
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroying the test app host window.
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+            }
+        }
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let _cleanup = DestroyOnDrop(app.hwnd());
+        let surface = app.surface().clone();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        surface.composed.borrow_mut().push(Rc::new(ComposedProbe {
+            calls: calls.clone(),
+        }));
+
+        surface.stop();
+        surface.release_surface();
+        assert!(calls.borrow().is_empty());
+        assert!(surface.composed.borrow().is_empty());
+    }
+
+    #[test]
+    fn stop_clears_composed_visuals_from_base_composition() {
+        struct ComposedProbe {
+            calls: Rc<RefCell<Vec<(HWND, bool)>>>,
+        }
+        impl crate::view::Hosted for ComposedProbe {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn compose_at_in(
+                &self,
+                owner: HWND,
+                at: Option<&crate::compose::Placement>,
+                _clips: &[crate::compose::RoundedClip],
+            ) -> bool {
+                self.calls.borrow_mut().push((owner, at.is_some()));
+                false
+            }
+        }
+        struct DestroyOnDrop(HWND);
+        impl Drop for DestroyOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: destroying the test window.
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+            }
+        }
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Environment::default());
+        let Ok(hwnd) = crate::window::create(&surface, "NSH stop composed", (120, 80), None, true)
+        else {
+            return;
+        };
+        let _cleanup = DestroyOnDrop(hwnd);
+        let Ok(composition) = surface.compose() else {
+            return;
+        };
+        // SAFETY: creating a visual on the live DirectComposition device.
+        let Ok(visual) = (unsafe { composition.device().CreateVisual() }) else {
+            return;
+        };
+        composition.arrange(&[Some(visual)], &[]);
+        assert_eq!(composition.order_len_for_test(), 1);
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        surface.composed.borrow_mut().push(Rc::new(ComposedProbe {
+            calls: calls.clone(),
+        }));
+
+        surface.stop();
+        assert!(calls.borrow().is_empty());
+        assert!(surface.composed.borrow().is_empty());
+        assert_eq!(composition.order_len_for_test(), 0);
     }
 }

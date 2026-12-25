@@ -13,6 +13,7 @@ import android.text.TextWatcher;
 import android.text.method.ArrowKeyMovementMethod;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.inputmethod.BaseInputConnection;
@@ -150,6 +151,23 @@ final class InputBox extends FrameLayout implements Node {
         return handled;
     }
 
+    /**
+     * A finger that explores the padding for a screen reader finds the field, as a touch there does: the box is no
+     * element of its own ({@link A11y#element}).
+     */
+    @Override
+    protected boolean dispatchHoverEvent(MotionEvent e) {
+        boolean explores = e.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+                && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
+        if (!explores || pointerEvents == 1 || pointerEvents == 2) return super.dispatchHoverEvent(e);
+        MotionEvent inside = MotionEvent.obtain(e);
+        inside.offsetLocation(clamp(e.getX(), edit.getLeft(), edit.getRight() - 1) - e.getX(),
+                clamp(e.getY(), edit.getTop(), edit.getBottom() - 1) - e.getY());
+        boolean handled = super.dispatchHoverEvent(inside);
+        inside.recycle();
+        return handled;
+    }
+
     /** Whether ({@code x}, {@code y}) is on the field, not on the padding around it. */
     private boolean onField(float x, float y) {
         return x >= edit.getLeft() && x < edit.getRight() && y >= edit.getTop() && y < edit.getBottom();
@@ -174,6 +192,15 @@ final class InputBox extends FrameLayout implements Node {
                 // next measure refreshes the controllers under the attached window,
                 // without replacing editable text or changing textIsSelectable.
                 if (getLayout() != null) setBreakStrategy(getBreakStrategy());
+            }
+
+            /**
+             * A disabled field refuses the focus of a tap too: the core would take it off again, but the app would
+             * hear both.
+             */
+            @Override
+            public boolean requestFocus(int direction, android.graphics.Rect from) {
+                return !mounter.disabled(InputBox.this) && super.requestFocus(direction, from);
             }
 
             @Override

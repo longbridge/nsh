@@ -328,7 +328,8 @@ export function Detail(props: { market: Market; account: Account; stock: Stock }
  * watchlist) heads it with the code,
  * draws the chart taller and, while `split` holds, puts the book, the
  * tape and depth in a column right of the quote, chart, ranges and flow;
- * while `pair` holds, the depth over the ranges and the book share a row.
+ * while `pair` holds, those sections make two columns under the chart.
+ * Columns side by side end together: a section of the shorter one grows.
  */
 export function StockView(props: { market: Market; account: Account; stock: Stock; wide?: boolean; split?: () => boolean; pair?: () => boolean }) {
   props.market.focus(props.stock);
@@ -408,7 +409,7 @@ export function StockView(props: { market: Market; account: Account; stock: Stoc
         }
       >
         <Scroll style={{ flex: 1 }}>
-          <View style={{ flexDirection: split() ? "row" : "column", alignItems: split() ? "flex-start" : "stretch", ...(terminal ? {} : { paddingHorizontal: 20, paddingTop: 16, gap: 14 }) }}>
+          <View style={{ flexDirection: split() ? "row" : "column", ...(terminal ? {} : { paddingHorizontal: 20, paddingTop: 16, gap: 14 }) }}>
             <View style={{ flex: split() ? 1 : undefined, minWidth: 0, gap }}>
               <Quote market={props.market} stock={props.stock} code onTrade={terminal ? undefined : trade} />
               {chart(340)}
@@ -417,7 +418,7 @@ export function StockView(props: { market: Market; account: Account; stock: Stoc
                 <Ranges market={props.market} stock={props.stock} />
               </If>
               <If when={split()}>
-                <Flow market={props.market} />
+                <Flow market={props.market} grow />
               </If>
             </View>
             <View style={{ width: split() ? 360 : undefined, gap }}>
@@ -427,23 +428,24 @@ export function StockView(props: { market: Market; account: Account; stock: Stoc
                   <>
                     {/* Beside the quote it starts under the title bar's line. */}
                     <OrderBook market={props.market} stock={props.stock} first={split()} />
-                    <Tape market={props.market} stock={props.stock} />
+                    <Tape market={props.market} stock={props.stock} grow={split()} />
                     <Depth market={props.market} stock={props.stock} />
                   </>
                 }
               >
-                <View style={{ flexDirection: "row", alignItems: "flex-start", gap }}>
+                <View style={{ flexDirection: "row", gap }}>
                   <View style={{ flex: 1, minWidth: 0, gap }}>
-                    <Depth market={props.market} stock={props.stock} />
+                    <Depth market={props.market} stock={props.stock} grow />
                     <Ranges market={props.market} stock={props.stock} />
+                    <Flow market={props.market} />
                   </View>
-                  <View style={{ flex: 1, minWidth: 0 }}>
+                  <View style={{ flex: 1, minWidth: 0, gap }}>
                     <OrderBook market={props.market} stock={props.stock} />
+                    <Tape market={props.market} stock={props.stock} grow />
                   </View>
                 </View>
-                <Tape market={props.market} stock={props.stock} />
               </If>
-              <If when={!split()}>
+              <If when={!split() && !pair()}>
                 <Flow market={props.market} />
               </If>
             </View>

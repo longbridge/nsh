@@ -347,7 +347,7 @@ view()
     .child(text("$120"))
 ```
 
-A labelled container stays a container: the label of a `"list"`, `"listbox"`, `"group"`, `"toolbar"`, `"radiogroup"`, `"tablist"`, `"navigation"`, `"region"` or `"dialog"` names what the screen reader moves into, and the elements inside are still reached one by one. VoiceOver also says where a list starts and ends. Make the container accessible only when it should be read as a whole.
+A labelled container stays a container: the label of a `"list"`, `"listbox"`, `"group"`, `"toolbar"`, `"radiogroup"`, `"tablist"`, `"navigation"`, `"region"`, `"dialog"`, `"table"`, `"grid"`, `"alert"` or `"status"` names what the screen reader moves into, and the elements inside are still reached one by one. A labelled alert, status, table or grid with nothing inside to read is read by its label. VoiceOver also says where a list starts and ends. Make the container accessible only when it should be read as a whole.
 
 A button is read as one element, as on the web, where a button's content is presentational. A view with the `"button"` role (or one that takes presses) reads the texts inside it as its name; with an `accessibilityLabel`, the label is its name and those texts are not read at all. Buttons nested inside it stay elements of their own. So in a clickable card that holds other buttons, either leave out the label, so its texts name it, or put everything the user needs to hear in the label.
 
