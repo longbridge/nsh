@@ -1448,8 +1448,22 @@ fn styles_that_read_the_keyboard_height_move_with_the_keyboard() {
     let batch = c.commit().unwrap();
     assert!(!keyboard_curve(&batch), "{:?}", batch.items);
 
-    // An animation the app configured for the commit wins.
-    c.set_environment(env_with_keyboard(0.0, 250.0));
+    // The app's own layout animation for the commit in which the keyboard's
+    // height changes.
+    let commit_with = |c: &mut Core<FakeEngine>, own, keyboard: f32| {
+        c.set_environment(env_with_keyboard(keyboard, 250.0));
+        apply(
+            c,
+            vec![
+                Op::Command {
+                    id: ROOT_ID,
+                    command: Command::LayoutAnimation(own),
+                },
+                style_op(2, &[("height", StyleValue::Number(100.0 - keyboard))]),
+            ],
+        );
+        c.commit().unwrap()
+    };
     let spring = crate::LayoutAnimation {
         create: None,
         update: Some(crate::LayoutTransition {
@@ -1460,40 +1474,22 @@ fn styles_that_read_the_keyboard_height_move_with_the_keyboard() {
         }),
         delete: None,
     };
-    apply(
-        &mut c,
-        vec![
-            Op::Command {
-                id: ROOT_ID,
-                command: Command::LayoutAnimation(spring),
-            },
-            style_op(2, &[("height", StyleValue::Number(100.0))]),
-        ],
-    );
-    let batch = c.commit().unwrap();
-    assert!(
-        matches!(&batch.items[0], MountItem::LayoutAnimation(a) if *a == spring),
-        "{:?}",
-        batch.items
-    );
+    // It wins, one that animates nothing too.
+    for (own, keyboard) in [(spring, 0.0), (crate::LayoutAnimation::default(), 40.0)] {
+        let batch = commit_with(&mut c, own, keyboard);
+        assert!(
+            matches!(&batch.items[0], MountItem::LayoutAnimation(a) if *a == own),
+            "{:?}",
+            batch.items
+        );
+    }
 
     // With reduced motion it does not play: the change follows the keyboard.
     c.set_class_environment(crate::tailwind::ClassEnvironment {
         reduce_motion: true,
         ..Default::default()
     });
-    c.set_environment(env_with_keyboard(40.0, 250.0));
-    apply(
-        &mut c,
-        vec![
-            Op::Command {
-                id: ROOT_ID,
-                command: Command::LayoutAnimation(spring),
-            },
-            style_op(2, &[("height", StyleValue::Number(60.0))]),
-        ],
-    );
-    let batch = c.commit().unwrap();
+    let batch = commit_with(&mut c, spring, 0.0);
     assert!(keyboard_curve(&batch), "{:?}", batch.items);
 }
 
