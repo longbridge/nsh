@@ -1037,6 +1037,38 @@ test('one scroll stays on the view that took it, and a scroll going on is only o
   assert.equal(over.prevented, false, 'the scroll view kept scrolling');
 });
 
+test('one scroll stays on the listener that observes its start', (t) => {
+  t.mock.method(performance, 'now', () => clock);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { p, el } = scroller();
+  const heard = [];
+  p.event = (id) => heard.push(id);
+  p.point = (e) => [e.clientX, e.clientY];
+  // Rows of the list, scroll views themselves: they only observe.
+  const [first, second] = [4, 5].map((id) => ({
+    _id: id, _kind: 'scroll', _behavior: { enabled: false }, _events: new Set(['onWheel']),
+    parentNode: el, isConnected: true, getBoundingClientRect: () => ({ left: 0, top: 0 }),
+  }));
+  p.views.set(4, first);
+  p.views.set(5, second);
+  p.wheelTracked = new Set([4, 5]);
+  const wheelOver = (target) => {
+    const e = { ...tracked(target, 20), clientX: 0, clientY: 0 };
+    p.wheel(e);
+    assert.equal(e.prevented, false, 'the list scrolls');
+    clock += 50;
+  };
+  // The list scrolls the second row under the pointer.
+  wheelOver(first);
+  wheelOver(second);
+  assert.deepEqual(heard, [4, 4]);
+  // The first one is gone: the row under the pointer hears the rest.
+  first.isConnected = false;
+  wheelOver(second);
+  wheelOver(el);
+  assert.deepEqual(heard, [4, 4, 5, 5]);
+});
+
 test('a wheel the browser would scroll the same way is its own', (t) => {
   t.mock.method(performance, 'now', () => clock);
   t.mock.timers.enable({ apis: ['setTimeout'] });

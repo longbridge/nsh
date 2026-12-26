@@ -1128,7 +1128,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
     {
         input.latch.borrow_mut().take();
     }
-    if input.wheel_listener.borrow().taker().is_some_and(inside) {
+    if input.wheel_listener.borrow().listener().is_some_and(inside) {
         input.wheel_listener.borrow_mut().clear();
     }
     if input.hover_item.borrow().as_ref().is_some_and(item_inside) {
@@ -2044,9 +2044,9 @@ fn raw_wheel(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
 /// under the pointer that listens hears it ([`input::wheel_listener`]),
 /// in lines of 16 points for notches (`WM_MOUSEWHEEL`'s default), in
 /// points for precise deltas, and one scroll stays where it went
-/// ([`WheelLatch`]: a view that took it keeps it while it keeps coming; a
-/// scroll going on in a scroll view is only observed). Returns whether
-/// that view takes the wheel, so nothing scrolls or zooms natively.
+/// ([`WheelLatch`]: the view that heard it first hears it while it keeps
+/// coming; a scroll going on in a scroll view is only observed). Returns
+/// whether that view takes the wheel, so nothing scrolls or zooms natively.
 fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
     let (x, y) = (event.x, event.y);
     if event.dx == 0.0 && event.dy == 0.0 {

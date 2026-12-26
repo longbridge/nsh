@@ -16325,30 +16325,31 @@ class Player {
    * `onWheel` of the nearest view around `e`'s target that listens; true
    * when it takes the wheel: no scroll view is nearer, nor is it one
    * (`input::wheel_listener`). One scroll stays where it went
-   * (`input::WheelLatch`): a view that took it keeps it while it keeps
-   * coming (events 200 ms apart, whichever way it turns, as `wheelLock`
-   * keeps a scroll view's), and a scroll going on in a scroll view
-   * (`wheelLock`) is only observed. Deltas are lines for
+   * (`input::WheelLatch`): the view that heard it first hears it while it
+   * keeps coming (events 200 ms apart, whichever way it turns, as
+   * `wheelLock` keeps a scroll view's), and a scroll going on in a scroll
+   * view (`wheelLock`) is only observed. Deltas are lines for
    * `DOM_DELTA_LINE`, points otherwise (a page is the viewport's height).
    */
   wheelEvent(e) {
     if (!this.wheelTracked?.size) return false;
     const now = performance.now();
-    const held = this.wheelTaker;
-    let el = null;
-    let takes = false;
-    if (held && now - held.t < 200
-      && held.el.isConnected && held.el._events?.has("onWheel")) {
-      el = held.el;
-      takes = true;
-    } else {
-      [el, takes] = this.wheelListenerOf(e.target) ?? [null, false];
+    const lock = this.wheelLock;
+    const scrolling = !!lock && now - lock.t <= 200 && lock.el.isConnected;
+    let heard = this.wheelHeard;
+    if (heard && (now - heard.t >= 200
+      || !heard.el.isConnected || !heard.el._events?.has("onWheel"))) heard = null;
+    // One that nothing scrolls by may still find a taker.
+    if (!heard || (!heard.takes && !scrolling)) {
+      let [el, takes] = this.wheelListenerOf(e.target) ?? [null, false];
       if (takes && !e.ctrlKey) takes = this.wheelAlong(el, e);
-      const lock = this.wheelLock;
-      if (takes && lock && now - lock.t <= 200 && lock.el.isConnected) takes = false;
+      takes &&= !scrolling;
+      if (el && (takes || !heard)) heard = { el, takes };
     }
-    this.wheelTaker = takes ? { el, t: now } : null;
-    if (!el) return false;
+    this.wheelHeard = heard;
+    if (!heard) return false;
+    heard.t = now;
+    const { el, takes } = heard;
     const r = el.getBoundingClientRect();
     const z = this.cssZoom(el);
     const [pageX, pageY] = this.point(e);

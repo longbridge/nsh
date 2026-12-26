@@ -1119,10 +1119,10 @@ fn context_menu_hop(state: &crate::view::ViewState) -> input::ContextMenuHop {
 /// A wheel by `(dx, dy)` (`lines`: notches, else points) at `(x, y)` (root
 /// coordinates), `step` of its scroll: the nearest view around the one
 /// under it that listens to `onWheel` hears it ([`input::wheel_listener`]),
-/// and one scroll stays where it went ([`WheelLatch`]: a view that took it
-/// keeps it while it keeps coming, a touchpad scroll until it stops; a
-/// scroll going on in a scroll view is only observed). Returns whether
-/// that view takes the wheel, so nothing scrolls natively.
+/// and one scroll stays where it went ([`WheelLatch`]: the view that heard
+/// it first hears it while it keeps coming, a touchpad scroll until it
+/// stops; a scroll going on in a scroll view is only observed). Returns
+/// whether that view takes the wheel, so nothing scrolls natively.
 #[allow(clippy::too_many_arguments)]
 fn wheel_event(
     surface: &Rc<Surface>,
@@ -3633,10 +3633,10 @@ pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
     {
         input.latch.borrow_mut().take();
     }
-    if input.wheel_listener.borrow().taker().is_some_and(inside) {
+    if input.wheel_listener.borrow().listener().is_some_and(inside) {
         input.wheel_listener.borrow_mut().clear();
     }
-    if input.pinch_listener.borrow().taker().is_some_and(inside) {
+    if input.pinch_listener.borrow().listener().is_some_and(inside) {
         input.pinch_listener.borrow_mut().clear();
     }
     let keys: Vec<Key> = input

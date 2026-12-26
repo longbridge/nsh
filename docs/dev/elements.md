@@ -242,11 +242,13 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   when no scroll view (nor a multiline field on Windows / GPUI, nor a hosted widget scrolling itself on Linux / macOS)
   is nearer or is the listener itself, and, when its `panActivation` names one axis (`PanActivation::axis`), the
   wheel goes along that axis or Ctrl is held (`input::wheel_along`); otherwise the scroll views around it take it. A listening scroll view, or a listener around one, only observes. One scroll
-  stays where it went, as a scroll view's does (`input::WheelLatch`, every backend's `wheel_event`): a view that took
-  it keeps the rest of it wherever the pointer goes, a trackpad gesture from its first move through the system's
-  momentum (macOS, GPUI), steps while they keep coming (`WHEEL_LATCH`; mouse notches along their axis, a touchpad's
-  whichever way they turn; Linux until the touchpad scroll stops); and a scroll a scroll view has started is not
-  taken over by a listener that comes under the pointer meanwhile, which only observes it. There is no
+  stays where it went, as a scroll view's does (`input::WheelLatch`, every backend's `wheel_event`): the view that
+  hears its first move, whether it takes the scroll or observes it, hears the rest of it wherever the pointer goes and
+  whatever moves under it (rows of the list it scrolls), a trackpad gesture through the system's momentum (macOS,
+  GPUI), steps while they keep coming (`WHEEL_LATCH`; mouse notches along their axis, a touchpad's whichever way they
+  turn; Linux until the touchpad scroll stops). A scroll a scroll view has started is not taken over by a listener that
+  comes under the pointer meanwhile, which observes it only if no view heard it before; steps nothing scrolls by may
+  still find a taker. There is no
   `preventDefault`: events reach JS after the fact, so the rule is what is mounted, as with `onContextMenu`. Linux
   `scroll_event`, macOS `scroll_event` (momentum included; a gesture going on still ends), Windows `input::wheel`
   (`WM_MOUSEWHEEL` notches as lines of 16 points), GPUI `events.rs` (GPUI's `ScrollDelta` unit), the web `nsh.js`

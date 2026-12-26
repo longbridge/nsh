@@ -1474,12 +1474,14 @@ pub enum WheelStep {
 }
 
 /// One scroll of the wheel or the touchpad stays where it went, as a
-/// scroll view's does: a view that took it as `onWheel`
-/// ([`wheel_listener`]) keeps the rest of it wherever the pointer goes,
-/// and a scroll a scroll view has started is not taken over by a listener
-/// that comes under the pointer meanwhile (which then only observes). The
-/// backends keep one per surface and decide each event with it before
-/// their scroll views do. Plumbing of the backends, not an API for apps.
+/// scroll view's does: the view that hears its first move as `onWheel`
+/// ([`wheel_listener`]), whether it takes the scroll or only observes it,
+/// hears the rest of it wherever the pointer goes and whatever moves under
+/// it, and a scroll a scroll view has started is not taken over by a
+/// listener that comes under the pointer meanwhile (which only observes,
+/// where no other heard the scroll before). The backends keep one per
+/// surface and decide each event with it before their scroll views do.
+/// Plumbing of the backends, not an API for apps.
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct WheelLatch<V> {
@@ -1490,14 +1492,12 @@ pub struct WheelLatch<V> {
 enum Latched<V> {
     /// A gesture began and has not moved yet.
     Undecided,
-    /// A gesture the scroll views have.
-    Declined,
-    /// A gesture a listener took.
-    Gesture(V),
-    /// Discrete steps a listener took, along `horizontal`, the last at
-    /// `last` (ms).
+    /// A gesture, with the listener that hears it and whether it takes it.
+    Gesture(Option<(V, bool)>),
+    /// Discrete steps `heard` by a listener as a gesture is, along
+    /// `horizontal`, the last at `last` (ms).
     Steps {
-        view: V,
+        heard: (V, bool),
         horizontal: bool,
         last: f64,
     },
@@ -1512,14 +1512,15 @@ impl<V> Default for WheelLatch<V> {
 impl<V: Clone> WheelLatch<V> {
     /// The view `step` goes to as `onWheel`, and whether it takes it
     /// (nothing scrolls), as [`wheel_listener`] answers but for the scroll
-    /// it is part of: `find` is that answer where the pointer is now,
-    /// asked only when the scroll is not decided yet or a listener may
-    /// only observe it. A gesture goes where its first event that `moved`
-    /// found a taker; discrete steps stay on their taker while they keep
-    /// coming; while `scrolling` (a scroll view's scroll is going on:
-    /// notches latched to it, a touchpad gesture or its glide) a listener
-    /// only observes. `alive`: the view still shows and still listens (a
-    /// taker that stopped listening lets the rest of the scroll go).
+    /// it is part of: `find` is that answer where the pointer is now. A
+    /// gesture goes to the listener its first event that `moved` found,
+    /// discrete steps to theirs while they keep coming. Whether it takes a
+    /// gesture is decided then; steps nothing scrolls by may still find a
+    /// taker. While `scrolling` (a scroll view's scroll is going on: notches
+    /// latched to it, a touchpad gesture or its glide) a listener only
+    /// observes. `alive`: the view still shows and still listens (one that
+    /// does not lets the rest of the scroll go, which the next one found
+    /// observes).
     pub fn route(
         &mut self,
         step: WheelStep,
@@ -1529,35 +1530,32 @@ impl<V: Clone> WheelLatch<V> {
         find: impl FnOnce() -> Option<(V, bool)>,
     ) -> Option<(V, bool)> {
         let observe = |found: Option<(V, bool)>| found.map(|(view, _)| (view, false));
+        let alive = |heard: &(V, bool)| alive(&heard.0);
         match (step, self.state.take()) {
             (WheelStep::Begin, _) | (WheelStep::Continue, Some(Latched::Undecided)) => {
                 if !moved {
                     self.state = Some(Latched::Undecided);
                     return None;
                 }
-                let found = find();
-                self.state = Some(match &found {
-                    Some((view, true)) => Latched::Gesture(view.clone()),
-                    _ => Latched::Declined,
-                });
-                found
+                let heard = find();
+                self.state = Some(Latched::Gesture(heard.clone()));
+                heard
             }
-            (WheelStep::Continue, Some(Latched::Gesture(view))) if alive(&view) => {
-                self.state = Some(Latched::Gesture(view.clone()));
-                Some((view, true))
+            (WheelStep::Continue, Some(Latched::Gesture(heard))) => {
+                let heard = heard.filter(alive).or_else(|| observe(find()));
+                self.state = Some(Latched::Gesture(heard.clone()));
+                heard
             }
-            (WheelStep::Continue, Some(Latched::Declined)) => {
-                self.state = Some(Latched::Declined);
-                observe(find())
-            }
-            // A gesture's events without its begin, or a listener gone.
+            // A gesture's events without its begin.
             (WheelStep::Continue, _) => observe(find()),
-            (WheelStep::End, Some(Latched::Gesture(view) | Latched::Steps { view, .. }))
-                if alive(&view) =>
-            {
-                Some((view, true))
+            (WheelStep::End, state) => {
+                let heard = match state {
+                    Some(Latched::Gesture(heard)) => heard,
+                    Some(Latched::Steps { heard, .. }) => Some(heard),
+                    Some(Latched::Undecided) | None => None,
+                };
+                heard.filter(alive).or_else(|| observe(find()))
             }
-            (WheelStep::End, _) => observe(find()),
             (
                 WheelStep::Discrete {
                     horizontal,
@@ -1571,33 +1569,30 @@ impl<V: Clone> WheelLatch<V> {
                     self.state = state;
                     return None;
                 }
-                if let Some(Latched::Steps {
-                    view,
-                    horizontal: h,
-                    last,
-                }) = state
-                    && latch_holds(if precise { horizontal } else { h }, last, horizontal, time)
-                    && alive(&view)
-                {
-                    self.state = Some(Latched::Steps {
-                        view: view.clone(),
-                        horizontal,
-                        last: time,
-                    });
-                    return Some((view, true));
-                }
-                let found = find();
-                if scrolling {
-                    return observe(found);
-                }
-                if let Some((view, true)) = &found {
-                    self.state = Some(Latched::Steps {
-                        view: view.clone(),
-                        horizontal,
-                        last: time,
-                    });
-                }
-                found
+                let held = match state {
+                    Some(Latched::Steps {
+                        heard,
+                        horizontal: h,
+                        last,
+                    }) => {
+                        let along = if precise { horizontal } else { h };
+                        latch_holds(along, last, horizontal, time).then_some(heard)
+                    }
+                    _ => None,
+                };
+                let heard = match held.filter(alive) {
+                    Some(heard) if heard.1 || scrolling => heard,
+                    observer => match find() {
+                        Some(taker) if taker.1 && !scrolling => taker,
+                        found => observer.or(observe(found))?,
+                    },
+                };
+                self.state = Some(Latched::Steps {
+                    heard: heard.clone(),
+                    horizontal,
+                    last: time,
+                });
+                Some(heard)
             }
         }
     }
@@ -1606,17 +1601,24 @@ impl<V: Clone> WheelLatch<V> {
     /// has it: its later events are [`WheelStep::Continue`]s (GPUI sends a
     /// touchpad's events without phases as moves of no gesture).
     pub fn in_gesture(&self) -> bool {
-        matches!(
-            self.state,
-            Some(Latched::Undecided | Latched::Declined | Latched::Gesture(_))
-        )
+        matches!(self.state, Some(Latched::Undecided | Latched::Gesture(_)))
+    }
+
+    /// The view that hears the scroll going on, if a listener does.
+    pub fn listener(&self) -> Option<&V> {
+        self.heard().map(|(view, _)| view)
     }
 
     /// The view that took the scroll going on, if a listener did.
     pub fn taker(&self) -> Option<&V> {
+        self.heard().and_then(|(view, takes)| takes.then_some(view))
+    }
+
+    fn heard(&self) -> Option<&(V, bool)> {
         match &self.state {
-            Some(Latched::Gesture(view) | Latched::Steps { view, .. }) => Some(view),
-            _ => None,
+            Some(Latched::Gesture(heard)) => heard.as_ref(),
+            Some(Latched::Steps { heard, .. }) => Some(heard),
+            Some(Latched::Undecided) | None => None,
         }
     }
 
@@ -2709,22 +2711,39 @@ mod tests {
             Some((7, true))
         );
         assert_eq!(latch.taker(), None);
-        // A gesture a scroll view has: a taker the pointer comes over only
-        // observes it.
+        // A gesture a scroll view has, observed by the listener its first
+        // move found: that one hears the rest of it too.
         let observer = latch.route(WheelStep::Begin, true, false, alive, || Some((1, false)));
         assert_eq!(observer, Some((1, false)));
+        assert_eq!(latch.taker(), None);
+        assert_eq!(latch.listener(), Some(&1));
+        for step in [WheelStep::Continue, WheelStep::End] {
+            let rest = latch.route(step, true, false, alive, decided);
+            assert_eq!(rest, Some((1, false)));
+        }
+        // Nobody heard it begin: a taker the pointer comes over only
+        // observes it, from there on.
+        let unheard = latch.route(WheelStep::Begin, true, false, alive, || None);
+        assert_eq!(unheard, None);
         let passing = latch.route(WheelStep::Continue, true, false, alive, || Some((7, true)));
         assert_eq!(passing, Some((7, false)));
-        // A taker that went away hears no more of its gesture.
+        let kept = latch.route(WheelStep::Continue, true, false, alive, decided);
+        assert_eq!(kept, Some((7, false)));
+        // A listener that went away hears no more of its gesture: the next
+        // one found observes the rest.
         latch.route(WheelStep::Begin, true, false, alive, || Some((7, true)));
-        let gone = latch.route(WheelStep::Continue, true, false, |_| false, || None);
-        assert_eq!(gone, None);
+        let gone = |v: &u32| *v != 7;
+        let next = latch.route(WheelStep::Continue, true, false, gone, || Some((8, true)));
+        assert_eq!(next, Some((8, false)));
+        let kept = latch.route(WheelStep::Continue, true, false, gone, decided);
+        assert_eq!(kept, Some((8, false)));
     }
 
     #[test]
-    fn notches_stay_on_their_taker_and_never_take_over_a_scroll() {
+    fn notches_stay_on_their_listener_and_never_take_over_a_scroll() {
         let mut latch = WheelLatch::default();
         let alive = |_: &u32| true;
+        let decided = || -> Option<(u32, bool)> { panic!("latched notches do not look again") };
         let notch = |time| WheelStep::Discrete {
             horizontal: false,
             precise: false,
@@ -2749,9 +2768,20 @@ mod tests {
         let later = 50.0 + WHEEL_LATCH + 1.0;
         assert_eq!(latch.route(notch(later), true, false, alive, || None), None);
         // Notches latched to a scroll view: a taker under the pointer only
-        // observes them, and the scroll view keeps scrolling.
+        // observes them, also the next ones, and the scroll view keeps
+        // scrolling.
         let scrolling = latch.route(notch(later + 10.0), true, true, alive, || Some((7, true)));
         assert_eq!(scrolling, Some((7, false)));
+        let next = latch.route(notch(later + 60.0), true, true, alive, decided);
+        assert_eq!(next, Some((7, false)));
+        // Nothing scrolls by them: they stay on their observer, until a
+        // taker comes under the pointer.
+        let idle = latch.route(notch(later + 110.0), true, false, alive, || {
+            Some((1, false))
+        });
+        assert_eq!(idle, Some((7, false)));
+        let taken = latch.route(notch(later + 160.0), true, false, alive, || Some((8, true)));
+        assert_eq!(taken, Some((8, true)));
         // A notch along the other axis is another scroll; a touchpad's
         // steps stay whichever way they turn.
         latch.route(notch(1000.0), true, false, alive, || Some((7, true)));
