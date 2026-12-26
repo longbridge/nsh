@@ -153,6 +153,40 @@ const detent = signal<SheetDetent>("medium");
 像页面避让键盘那样）不会被抬第二次。手机上以 sheet 呈现的菜单、选择器和日期选择器保留各自的上限，
 它们的 `popupStyle` 或 `popupClass` 中的 `maxHeight` 会取代这一上限，更矮的上限要自行扣除键盘超出安全区的高度（`keyboardFrame().height - safeArea().bottom`）。
 
+<a id="the-window-buttons"></a>
+
+## 窗口按钮
+
+左侧、右侧和顶部的面板会一直到窗口上沿。窗口隐藏了标题栏时，系统的窗口按钮画在面板上面：macOS 的红绿灯在左边，Windows 和多数 Linux 桌面的按钮在右边。
+面板角上的关闭按钮就会被窗口自己的按钮压住。用 [`titleBar()`](../modules/nsh-desktop.md#titlebar) 判断，面板所在的一侧有窗口按钮时，让它从标题栏下方开始：
+
+```tsx tabs
+import { Sheet } from "nsh/base";
+import { titleBar } from "nsh/desktop";
+
+<Sheet
+  side="right"
+  popupClass="w-96 bg-white"
+  popupStyle={{ top: titleBar().right > 0 ? titleBar().height : 0 }}
+>
+  {/* … */}
+</Sheet>
+```
+
+```rust tabs
+use nsh_base::sheet;
+use nsh_core::{element::desktop::title_bar, prelude::*};
+
+sheet().side(Placement::Right).popup_style(move |s| {
+    let bar = title_bar();
+    s.w(px(384.0))
+        .top(if bar.right.0 > 0.0 { bar.top } else { px(0.0) })
+})
+```
+
+不要加 `h-full`：面板本来就占满可用的高度，再写满高会把底部推出窗口。需要一直到上沿的面板（例如侧边栏抽屉），第一行改用
+[`TitleBar`](./title-bar.md)，它的内容会自动避开窗口按钮。
+
 <a id="screen-readers-and-keyboard-focus"></a>
 
 ## 读屏与键盘焦点
