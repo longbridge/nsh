@@ -485,21 +485,7 @@ fn parse_tree(
 /// not at each visit, and every step of the walk counts against [`MAX_STEPS`],
 /// so its time is bounded whatever the document says.
 fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
-    // `<use>` and `<tref>` resolve an id to the first element that carries
-    // it; every other link (`clip-path`, `mask`, `filter`, markers, paints,
-    // `feImage` and resource `href`s) goes through svgtree's link table,
-    // where the last one wins.
-    let mut ids: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
-    let mut links: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
-    for node in doc.descendants().filter(roxmltree::Node::is_element) {
-        if let Some(id) = node.attribute("id") {
-            ids.entry(id).or_insert(node);
-        }
-        if let Some(id) = attribute(node, "id") {
-            links.insert(id, node);
-        }
-    }
-    let references = References::of(doc, &ids, &links);
+    let references = References::of(doc);
     let resources = references.resources.len();
     let mut scan = TextScan {
         references,

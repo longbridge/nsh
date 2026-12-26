@@ -60,7 +60,7 @@ impl ResourceKind {
 }
 
 /// A property that names resources.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Property {
     ClipPath,
     Mask,
@@ -73,9 +73,16 @@ enum Property {
 }
 
 impl Property {
-    /// How many properties, the first ones, [`Values`] holds. An inherited
+    /// How many properties, the first ones, [`Known`] holds. An inherited
     /// marker is counted by the ancestor that sets it, over its whole subtree.
-    const INHERITED: usize = 5;
+    const INHERITED: usize = Self::INHERITABLE.len();
+    const INHERITABLE: [Self; 5] = [
+        Self::ClipPath,
+        Self::Mask,
+        Self::Filter,
+        Self::Fill,
+        Self::Stroke,
+    ];
 
     /// usvg reads names with their case, in a style too: `MASK` is nothing.
     fn of(name: &str) -> Option<Self> {
@@ -121,11 +128,11 @@ pub(super) struct Link {
     pub(super) middle: bool,
 }
 
-/// The values usvg keeps of an element's first properties: what a child that
-/// says `inherit` gets. `clip-path`, `mask` and `filter` are not inherited
-/// otherwise: a child gets the value of its parent only, which may say
-/// `inherit` itself.
-type Values = [Value; Property::INHERITED];
+/// The values a child that says `inherit` gets, those usvg keeps: sorted by the
+/// parent and the property, to search them. `clip-path`, `mask` and `filter` are
+/// not inherited otherwise: a child gets the value of its parent only, which may
+/// say `inherit` itself. A value that is as if the element had none is left out.
+type Known = Vec<((u32, Property), Value)>;
 
 #[derive(Clone, Copy, Default)]
 struct Value {
@@ -133,6 +140,25 @@ struct Value {
     /// Whether a later declaration does not take its place. A value that is
     /// inherited brings this along.
     important: bool,
+}
+
+impl Value {
+    /// Whether a child that inherits it is as one that has no value.
+    fn is_none(&self) -> bool {
+        !self.important && self.links.range().is_empty()
+    }
+}
+
+/// The elements that have one id. usvg looks for the target of a `<use>` in the
+/// document, and for others in the table of ids it makes, where the last wins.
+#[derive(Default)]
+struct Named<'a, 'input> {
+    /// What a `<use>` or `<tref>` takes.
+    first: Option<Node<'a, 'input>>,
+    /// What every other reference takes.
+    last: Option<Node<'a, 'input>>,
+    /// Its place in [`References::resources`], if the last one is a resource.
+    resource: Option<(u32, ResourceKind)>,
 }
 
 /// A range of a list. A document of [`MAX_BYTES`](super::MAX_BYTES) has fewer
@@ -176,27 +202,68 @@ pub(super) struct References<'a, 'input> {
 }
 
 impl<'a, 'input> References<'a, 'input> {
-    /// Reads `doc`. `first` and `last` have the first and the last element of
-    /// each id: `<use>` and `<tref>` take the first one, every other reference
-    /// the last.
-    pub(super) fn of(
-        doc: &'a Document<'input>,
-        first: &HashMap<&'a str, Node<'a, 'input>>,
-        last: &HashMap<&'a str, Node<'a, 'input>>,
-    ) -> Self {
+    /// Reads `doc`.
+    pub(super) fn of(doc: &'a Document<'input>) -> Self {
         let mut this = Self::default();
-        let mut resources: Vec<(&str, ResourceKind, Node<'a, 'input>)> = last
-            .iter()
-            .filter_map(|(&id, &node)| Some((id, ResourceKind::of(node.tag_name().name())?, node)))
-            .collect();
-        resources.sort_unstable_by_key(|(_, _, node)| node.id().get_usize());
-        let by_id: HashMap<&str, (u32, ResourceKind)> = resources
-            .iter()
-            .enumerate()
-            .map(|(index, &(id, kind, _))| (id, (index as u32, kind)))
-            .collect();
+        // Many documents have an id on each element and refer to few, so the
+        // table holds only the ids of resources and those an `href` names.
+        let mut ids: Vec<(&str, Node<'a, 'input>)> = Vec::new();
+        let mut resources: Vec<(&str, ResourceKind, Node<'a, 'input>)> = Vec::new();
+        let mut hrefs: Vec<(&str, Node<'a, 'input>)> = Vec::new();
+        for node in doc.descendants().filter(Node::is_element) {
+            for attribute in node.attributes() {
+                if attribute.name() == "id" {
+                    ids.push((attribute.value(), node));
+                }
+            }
+            let tag = node.tag_name().name();
+            if matches!(tag, "use" | "tref" | "feImage") {
+                hrefs.extend(href(node).map(|id| (id, node)));
+            } else if let Some(kind) = ResourceKind::of(tag)
+                && let Some(id) = attribute(node, "id")
+            {
+                resources.push((id, kind, node));
+            }
+        }
+        let mut names: HashMap<&str, Named<'a, 'input>> =
+            HashMap::with_capacity(resources.len() + hrefs.len());
+        let of_resources = resources.iter().map(|&(id, ..)| id);
+        for id in of_resources.chain(hrefs.iter().map(|&(id, _)| id)) {
+            names.entry(id).or_default();
+        }
+        if names.is_empty() {
+            return this;
+        }
+        for (id, node) in ids {
+            if let Some(named) = names.get_mut(id) {
+                if named.first.is_none() && node.attribute("id") == Some(id) {
+                    named.first = Some(node);
+                }
+                if attribute(node, "id") == Some(id) {
+                    named.last = Some(node);
+                }
+            }
+        }
+        for (id, node) in hrefs {
+            let named = &names[id];
+            let target = match node.tag_name().name() {
+                "feImage" => named.last,
+                _ => named.first,
+            };
+            this.targets.insert(node.id(), target);
+        }
+        // The last element of an id is the one that counts.
+        resources.retain(|&(id, _, node)| names[id].last == Some(node));
+        for (index, &(id, kind, _)) in resources.iter().enumerate() {
+            if let Some(named) = names.get_mut(id) {
+                named.resource = Some((index as u32, kind));
+            }
+        }
+        if resources.is_empty() {
+            return this;
+        }
         let named = |id: &str, kind| {
-            let &(index, of) = by_id.get(id)?;
+            let (index, of) = names.get(id)?.resource?;
             (of == kind).then_some(index)
         };
         this.resources = resources
@@ -211,34 +278,12 @@ impl<'a, 'input> References<'a, 'input> {
         let markers = resources
             .iter()
             .any(|&(_, kind, _)| kind == ResourceKind::Marker);
-
-        // The values of the elements read so far, without those that are as if
-        // the element had none.
-        let mut known: Vec<(usize, Values)> = Vec::new();
+        let mut known = Known::new();
         for node in doc.descendants().filter(Node::is_element) {
-            let elements = match node.tag_name().name() {
-                "use" | "tref" => Some(first),
-                "feImage" => Some(last),
-                _ => None,
-            };
-            if let Some(elements) = elements
-                && let Some(id) = href(node)
-            {
-                this.targets.insert(node.id(), elements.get(id).copied());
-            }
             if markers && let Some(vertices) = vertex_bound(node) {
                 set(&mut this.vertices, node, vertices);
             }
-            if by_id.is_empty() {
-                continue;
-            }
-            let values = this.read(node, &known, named);
-            if values
-                .iter()
-                .any(|value| value.important || !value.links.range().is_empty())
-            {
-                known.push((node.id().get_usize(), values));
-            }
+            this.read(node, &mut known, named);
         }
         this
     }
@@ -256,19 +301,19 @@ impl<'a, 'input> References<'a, 'input> {
         values.copied().unwrap_or_default().range()
     }
 
-    /// Reads the values of `node` and returns those its children inherit.
-    /// `known` has the values of the elements before it, by [`NodeId`].
+    /// Reads the values of `node`, and adds those its children inherit to
+    /// `known`, which has those of the elements before it.
     fn read(
         &mut self,
         node: Node<'a, 'input>,
-        known: &[(usize, Values)],
+        known: &mut Known,
         named: impl Fn(&str, ResourceKind) -> Option<u32>,
-    ) -> Values {
+    ) {
         let start = self.value_links.len();
         let inherited = |property: Property| {
-            let parent = node.parent_element()?.id().get_usize();
-            let index = known.binary_search_by_key(&parent, |(id, _)| *id).ok()?;
-            known[index].1.get(property as usize).copied()
+            let key = (node.parent_element()?.id().get(), property);
+            let index = known.binary_search_by_key(&key, |(key, _)| *key).ok()?;
+            Some(known[index].1)
         };
         let mut value = |property: Property, text: &str, important: bool| {
             let value = if text == "inherit" {
@@ -304,8 +349,11 @@ impl<'a, 'input> References<'a, 'input> {
         // first attribute, then the declarations of the first `style`, each in
         // place of the one before unless that is important.
         let mut own: [Option<Value>; Property::INHERITED] = Default::default();
+        let mut styled = false;
         for attribute in node.attributes() {
-            if let Some(property) = Property::of(attribute.name())
+            if attribute.name() == "style" {
+                styled = true;
+            } else if let Some(property) = Property::of(attribute.name())
                 && is_read(&attribute)
             {
                 let value = value(property, attribute.value(), false);
@@ -316,8 +364,12 @@ impl<'a, 'input> References<'a, 'input> {
         }
         let styles = node
             .attributes()
-            .filter(|attribute| attribute.name() == "style");
+            .filter(|attribute| styled && attribute.name() == "style");
         for (index, style) in styles.enumerate() {
+            // Most styles neither name anything nor change what is inherited.
+            if own.iter().flatten().all(Value::is_none) && !may_refer(style.value()) {
+                continue;
+            }
             // As usvg does, with simplecss: comments before a name are
             // skipped, a leading `*` is dropped, and `marker` expands to the
             // three marker properties.
@@ -348,7 +400,13 @@ impl<'a, 'input> References<'a, 'input> {
                 Span::since(start, &self.value_links),
             );
         }
-        own.map(Option::unwrap_or_default)
+        for (property, value) in Property::INHERITABLE.into_iter().zip(own) {
+            if let Some(value) = value
+                && !value.is_none()
+            {
+                known.push(((node.id().get(), property), value));
+            }
+        }
     }
 }
 
@@ -390,10 +448,25 @@ fn vertex_bound(node: Node<'_, '_>) -> Option<u32> {
     })
 }
 
+/// Whether a declaration in `style` may name a resource, `inherit` a value or
+/// be important, by an `l(`, an `nh` or a `!`: what is cheap to look for.
+fn may_refer(style: &str) -> bool {
+    let mut pairs = style.as_bytes().windows(2);
+    pairs.any(|pair| matches!(pair, b"l(" | b"nh" | [_, b'!']))
+}
+
+/// The text after the first `url(`. Most values are a color or a keyword, for
+/// which [`str::find`] takes longer.
+fn after_url(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    let is_url = |&at: &usize| bytes[at] == b'(' && bytes[..at].ends_with(b"url");
+    let at = (0..bytes.len()).find(is_url)?;
+    Some(&value[at + 1..])
+}
+
 /// The id in a `url(#id)` value, ignoring surrounding quotes and spaces.
 fn func_iri(value: &str) -> Option<&str> {
-    let start = value.find("url(")? + "url(".len();
-    let rest = value[start..].trim_start();
+    let rest = after_url(value)?.trim_start();
     let (rest, quote) = match rest.chars().next() {
         Some(quote @ ('\'' | '"')) => (&rest[quote.len_utf8()..], Some(quote)),
         _ => (rest, None),
@@ -438,15 +511,7 @@ mod tests {
     fn read<T>(body: &str, f: impl FnOnce(&References<'_, '_>) -> T) -> T {
         let text = format!("{OPEN}{body}</svg>");
         let doc = xml(&text).unwrap();
-        let mut first = HashMap::new();
-        let mut last = HashMap::new();
-        for node in doc.descendants() {
-            if let Some(id) = node.attribute("id") {
-                first.entry(id).or_insert(node);
-                last.insert(id, node);
-            }
-        }
-        f(&References::of(&doc, &first, &last))
+        f(&References::of(&doc))
     }
 
     /// The ids `node` with the id `x` refers to.
@@ -540,6 +605,24 @@ mod tests {
             |references| {
                 assert!(!references.resources[0].cached);
                 assert!(references.resources[1].cached);
+            },
+        );
+    }
+
+    #[test]
+    fn svg_references_read_ids_as_usvg_does() {
+        // A `<use>` takes the first element with the `id`, whatever it is, and
+        // does not read an `xml:id`; a property takes the last one of either.
+        read(
+            r##"<mask id="a" xml:id="b"/><g xml:id="a"/><use href="#a"/><use href="#b"/><path mask="url(#a)"/>"##,
+            |references| {
+                let mut targets: Vec<_> = references.targets.iter().collect();
+                targets.sort_by_key(|(id, _)| id.get());
+                let names = targets
+                    .iter()
+                    .map(|(_, target)| target.map(|node| node.tag_name().name()));
+                assert_eq!(names.collect::<Vec<_>>(), [Some("mask"), None]);
+                assert!(references.links.is_empty());
             },
         );
     }
