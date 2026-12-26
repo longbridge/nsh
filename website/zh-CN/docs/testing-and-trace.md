@@ -89,6 +89,7 @@ cargo test adds_a_todo        # 名称包含 "adds_a_todo" 的测试
 ```sh
 nsh test                      # 当前目录中应用的所有测试文件，Git 忽略的除外
 nsh test App.test.tsx         # 一个文件
+nsh test src/cart             # 应用中某个目录下的测试文件
 nsh test --filter "adds"      # 名称包含 "adds" 的测试
 ```
 
