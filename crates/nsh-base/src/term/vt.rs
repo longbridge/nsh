@@ -421,6 +421,11 @@ impl State {
             Some(x) => x,
             None => return,
         };
+        // A variation selector for emoji or a keycap can turn one column
+        // into a two-column glyph. Keep the width the program printed.
+        if row[x].width == Width::Narrow && matches!(mark, '\u{fe0f}' | '\u{20e3}') {
+            return;
+        }
         if let Some(ch) = self.clusters.with_mark(row[x].ch, mark) {
             row[x].ch = ch;
         }
@@ -722,7 +727,8 @@ impl Perform for State {
             ([], 'H' | 'f') => self.goto(arg(params, 1, 1) - 1, n - 1),
             ([], 'J') => {
                 let (x, y) = (self.x, self.y);
-                match arg(params, 0, 0) {
+                let mode = arg(params, 0, 0);
+                match mode {
                     0 => {
                         self.erase(y, x, self.cols);
                         for r in y + 1..self.rows {
@@ -742,6 +748,22 @@ impl Perform for State {
                     }
                     3 => self.scrollback.clear(),
                     _ => {}
+                }
+                // Once the screen and history no longer refer to any cluster,
+                // a full table can take new marks again. The saved primary
+                // screen also owns cells while the alternate screen is active.
+                if matches!(mode, 2 | 3)
+                    && !self.clusters.texts.is_empty()
+                    && self.primary.is_none()
+                    && self.scrollback.is_empty()
+                    && (mode == 2
+                        || self
+                            .screen
+                            .iter()
+                            .flatten()
+                            .all(|c| c.ch.0 < Glyph::FIRST_CLUSTER))
+                {
+                    self.clusters = Clusters::default();
                 }
             }
             ([], 'K') => {
@@ -1198,6 +1220,30 @@ mod tests {
         t.feed("中文".as_bytes());
         assert_eq!(t.line(0).text(), "中文");
         assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
+    }
+
+    #[test]
+    fn emoji_marks_do_not_widen_a_single_column() {
+        let mut t = term(12, 1);
+        t.feed("ab⚠\u{fe0f}cd1\u{fe0f}\u{20e3}e".as_bytes());
+        assert_eq!(screen(&t), ["ab⚠cd1e"]);
+        let mut t = term(1, 1);
+        t.feed("⚠\u{fe0f}".as_bytes());
+        assert_eq!(screen(&t), ["⚠"]);
+    }
+
+    #[test]
+    fn clearing_only_discards_unused_clusters() {
+        let mut t = term(4, 1);
+        t.feed("e\u{301}".as_bytes());
+        t.feed(b"\x1b[3J");
+        assert_eq!(screen(&t), ["e\u{301}"]);
+        t.feed(b"\x1b[?1049h\x1b[2J\x1b[?1049l");
+        assert_eq!(screen(&t), ["e\u{301}"]);
+        t.feed(b"\r\nx\x1b[2J");
+        assert_eq!(t.line(0).text(), "e\u{301}");
+        t.feed(b"\x1b[3J");
+        assert!(t.state.clusters.texts.is_empty());
     }
 
     #[test]
