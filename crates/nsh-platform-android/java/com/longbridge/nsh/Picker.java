@@ -1,10 +1,13 @@
 package com.longbridge.nsh;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ProviderInfo;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -22,6 +25,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /**
  * {@code Picker.pickImages}: the system's Photo Picker ({@code
@@ -180,14 +184,18 @@ final class Picker {
             if (result == Activity.RESULT_OK && data != null) {
                 ClipData clip = data.getClipData();
                 if (clip != null) {
-                    for (int i = 0; i < clip.getItemCount(); i++) uris.add(clip.getItemAt(i).getUri());
+                    for (int i = 0; i < clip.getItemCount(); i++) {
+                        Uri uri = clip.getItemAt(i).getUri();
+                        if (uri != null) uris.add(uri);
+                    }
                 } else if (data.getData() != null) {
                     uris.add(data.getData());
                 }
             }
             if (uris.size() > request.limit) uris = uris.subList(0, request.limit);
+            Context context = getActivity().getApplicationContext();
             ContentResolver resolver = getActivity().getContentResolver();
-            List<Uri> picked = uris;
+            List<Uri> answered = uris;
             Log.i(TAG, "picked " + uris.size() + (request.files ? " file(s)" : " image(s)"));
             java.io.File cache = getActivity().getCacheDir();
             // The thread hands the files to the engine with a handle of its own, taken here on the UI thread: the
@@ -195,6 +203,7 @@ final class Picker {
             long handle = request.paths != null ? 0 : Native.retain(request.view.handle);
             new Thread(() -> {
                 try {
+                    List<Uri> picked = picked(context, answered);
                     if (request.paths != null) copyPaths(resolver, picked, request, cache);
                     else if (request.files) answerFiles(request, handle, open(resolver, picked));
                     else answer(request, handle, read(resolver, picked));
@@ -203,6 +212,44 @@ final class Picker {
                 }
             }, "nsh-picker").start();
         }
+    }
+
+    /**
+     * Those of {@code uris} the picker could hand over ({@link #pickable}). It is whichever app took the intent, and
+     * what it answers with is read with this app's access. Not on the UI thread: it asks the system about each.
+     */
+    private static List<Uri> picked(Context context, List<Uri> uris) {
+        if (uris.isEmpty()) return uris;
+        Set<String> own = ShareReceiver.ownAuthorities(context);
+        List<Uri> picked = new ArrayList<>();
+        for (Uri uri : uris) {
+            if (pickable(context, uri, own)) picked.add(uri);
+        }
+        int left = uris.size() - picked.size();
+        if (left > 0) Log.w(TAG, "left out " + left + " file(s) the picker did not grant");
+        return picked;
+    }
+
+    /**
+     * Whether {@code uri} is content of another app the picker granted ({@link ShareReceiver#canRead}), or may have:
+     * the system records no grant for what this app can read without one, which is content open to every app and, on
+     * older Android versions, the photos once the user let the app read them. Content this app reads by another
+     * permission it holds is left out, as the system does not say whether it was granted. Never a {@code file:} path
+     * or this app's own provider.
+     */
+    private static boolean pickable(Context context, Uri uri, Set<String> own) {
+        if (ShareReceiver.canRead(context, uri, own)) return true;
+        if (!ShareReceiver.foreign(uri, own)) return false;
+        String authority = uri.getAuthority();
+        // Without the user id it may be qualified by.
+        authority = authority.substring(authority.lastIndexOf('@') + 1);
+        if (authority.equals(MediaStore.AUTHORITY)) {
+            return context.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    == PackageManager.PERMISSION_GRANTED;
+        }
+        ProviderInfo provider = context.getPackageManager().resolveContentProvider(authority, 0);
+        return provider != null && provider.exported && provider.readPermission == null
+                && (provider.pathPermissions == null || provider.pathPermissions.length == 0);
     }
 
     /** Answers {@code request} with nothing: the picker was not shown ({@code why}). */
