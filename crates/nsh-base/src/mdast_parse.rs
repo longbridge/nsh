@@ -320,7 +320,7 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
                     // No paragraph goes on after a rule or a heading's `---`.
                     apart = now.is_thematic_break();
                     open = Open::new(now.rest, options).map(|block| (block, base));
-                    html = open.is_none() && now.rest.starts_with('<');
+                    html = open.is_none() && starts_html(now.rest);
                     certain = !html;
                     // No paragraph goes on after a heading.
                     apart |= now.is_atx_heading(options);
@@ -335,7 +335,7 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
         if open.is_none() && Open::new(content, options).is_some() {
             break;
         }
-        html |= content.starts_with('<');
+        html |= starts_html(content);
     }
     breaks
 }
@@ -389,6 +389,112 @@ pub(crate) fn html_end(line: &str) -> Option<&'static str> {
         None
     }
 }
+
+/// Whether `line` may start an HTML block: one of [`html_end`]'s, a tag of
+/// [`HTML_BLOCKS`], or a tag alone on its line (CommonMark's kinds 6 and 7).
+/// Another line that starts with `<` is text: an inline tag, an autolink.
+fn starts_html(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix('<') else {
+        return false;
+    };
+    if html_end(&line.to_ascii_lowercase()).is_some() {
+        return true;
+    }
+    let tag = rest.strip_prefix('/').unwrap_or(rest);
+    if !tag.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let name = tag
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        .count();
+    let (name, after) = tag.split_at(name);
+    if !(after.is_empty() || after.starts_with([' ', '\t', '/', '>'])) {
+        return false;
+    }
+    if HTML_BLOCKS.iter().any(|tag| name.eq_ignore_ascii_case(tag)) {
+        return !after.starts_with('/') || after.starts_with("/>");
+    }
+    // The tag's `>` is the first that no attribute's value holds.
+    let mut quote = None;
+    let end = after.bytes().position(|b| {
+        match quote {
+            Some(open) if b == open => quote = None,
+            Some(_) => {}
+            None if matches!(b, b'"' | b'\'') => quote = Some(b),
+            None => return b == b'>',
+        }
+        false
+    });
+    end.is_some_and(|end| after[end + 1..].trim_matches([' ', '\t']).is_empty())
+}
+
+/// The tags that start an HTML block whatever follows them on the line
+/// (CommonMark's kind 6, as `markdown-rs` has them).
+const HTML_BLOCKS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "base",
+    "basefont",
+    "blockquote",
+    "body",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "dd",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hr",
+    "html",
+    "iframe",
+    "legend",
+    "li",
+    "link",
+    "main",
+    "menu",
+    "menuitem",
+    "nav",
+    "noframes",
+    "ol",
+    "optgroup",
+    "option",
+    "p",
+    "param",
+    "search",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "ul",
+];
 
 #[cfg(test)]
 mod tests {
@@ -492,6 +598,7 @@ mod tests {
             "    # a\n```\n2. ```\n- z\n```",
             "- a\n<div>\n# b\n- ```\n2. z",
             "- a\n<div>\n```\n```\n- ```\n2. z",
+            "- a\n<b>\n# b\n- ```\n2. z",
         ] {
             assert!(list_breaks(text, &options()).is_empty(), "{text:?}");
         }
@@ -522,6 +629,78 @@ mod tests {
                 ("bullets", "- z"),
             ]
         );
+    }
+
+    /// A line that starts with an inline tag or an autolink starts no HTML
+    /// block: what follows it is read as after any paragraph.
+    #[test]
+    fn a_list_after_a_line_that_starts_with_an_inline_tag() {
+        for line in [
+            "<b>Note</b>",
+            "<https://x.y> b",
+            "<https://x.y>",
+            "<a@b.c>",
+            "<a href=\"u\">b</a> c",
+            "< b",
+            "</ b",
+        ] {
+            for before in ["- a\n", "a\n", ""] {
+                let head = format!("{before}{line}\n```\nx\n```\n- ```");
+                let text = format!("{head}\n1. z");
+                assert_eq!(list_breaks(&text, &options()), [head.len() + 1], "{text:?}");
+                let blocks = blocks(&text);
+                assert_eq!(
+                    blocks[blocks.len() - 3..],
+                    [
+                        ("code", "```\nx\n```"),
+                        ("bullets", "- ```"),
+                        ("ordered", "1. z")
+                    ],
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lines_that_may_start_html() {
+        for line in [
+            "<div>",
+            "<DIV class=\"a\">b</div> c",
+            "<div",
+            "</p>",
+            "<hr/>",
+            "<details open>",
+            "<h1\tid=a",
+            "<!-- c -->",
+            "<!doctype html>",
+            "<script src=a></script>",
+            "</script>",
+            "<b>",
+            "</b >\t",
+            "<br/>",
+            "<x-y a='>' b=\">\">",
+        ] {
+            assert!(starts_html(line), "{line:?}");
+        }
+        for line in [
+            "a",
+            "<",
+            "<>",
+            "<1>",
+            "< div>",
+            "<b>a</b>",
+            "<b> a",
+            "<b",
+            "<b a='>'",
+            "<divs>a",
+            "<div:a>",
+            "<https://x.y>",
+            "<a@b.c>",
+            "<é>",
+        ] {
+            assert!(!starts_html(line), "{line:?}");
+        }
     }
 
     /// Blocks before that end leave the search going.
