@@ -26,6 +26,13 @@ the drag of another app in split screen or a freeform window, or the app's own
 selected text, which `TextView` drags when held. It reads only the text the drag
 carries (an item's text, or its HTML as text), never a content URI.
 
+On Android an app may read a dropped file from then on, so another app's drag, like the clipboard
+(`ClipboardReads.java`, `InputBox.pasted`), gives only that app's own content: `file:` paths and URIs of
+this app's own providers are left out (`ShareReceiver.foreign`), except for the image it copied with
+`Clipboard.writeImage` and in a drag that started in the same window with a local state
+(`DragEvent.getLocalState`, null for every other drag). A text input leaves them out of a paste and a drop
+too, where `TextView` would insert their text (`ClipboardReads.textIfRefused`).
+
 The web backend hands over contents instead of paths, and also delivers web
 links from `text/uri-list` when a drop carries no `Files`. A browser gives a
 page only each item's kind and MIME type while a drag hovers (names, contents
