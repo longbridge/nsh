@@ -172,7 +172,7 @@ before each redirect and cancels one the grant does not allow, reporting it to t
 - **One view per node, with pure-leaf `CALayer` boxing.** Each node is an `NshView` (`view.rs`, a flipped,
   layer-backed `NSView` subclass holding the node's `ViewState`), except plain non-interactive leaf `Text`s and
   default-prop plain `View`s inside a parent that holds only leaf children (`takes_leaves`: a plain
-  `View`, or a scroll view without sticky cells that has held no views yet), which render directly as
+  `View`, or a scroll view without sticky cells that has held no views yet and is no list's), which render directly as
   sublayers (`cell_box`) without inserting an `NSView` (deferring both backing layers and
   `setTranslatesAutoresizingMaskIntoConstraints(false)` / `_NSViewLayoutAux` until a view is actually attached;
   mixing with a non-leaf sibling materializes them together in z-order). A box draws a solid background, one corner

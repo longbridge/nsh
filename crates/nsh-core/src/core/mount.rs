@@ -617,6 +617,7 @@ impl<M: TextEngine> Core<M> {
                         pull_value: scroll.pull_value,
                         keyboard_dismiss: scroll.keyboard_dismiss,
                         mirrored: node.kind == Kind::List && scroll.horizontal && node.rtl,
+                        list: node.kind == Kind::List,
                     });
                 }
                 if flags & dirty::SCROLL_BEHAVIOR != 0 {

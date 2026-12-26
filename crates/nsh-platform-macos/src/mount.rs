@@ -55,6 +55,9 @@ pub(crate) struct Mounter {
     /// The views the batch being applied deletes
     /// ([`Mounter::begin_batch`]).
     deleting: FxHashSet<NodeId>,
+    /// The lists of the batch being applied: their cells go in before their
+    /// configuration comes.
+    lists: FxHashSet<NodeId>,
     /// The views the batch being applied removed and has not put back: one
     /// JS still refers to is deleted later.
     removed: FxHashSet<NodeId>,
@@ -155,6 +158,7 @@ impl Mounter {
             sights: RefCell::default(),
             planned_sights: RefCell::default(),
             deleting: FxHashSet::default(),
+            lists: FxHashSet::default(),
             removed: FxHashSet::default(),
             batching: Cell::new(false),
             drawn: RefCell::default(),
@@ -499,6 +503,12 @@ impl Mounter {
                 MountItem::Delete { id } => Some(*id),
                 _ => None,
             }));
+        self.lists.clear();
+        self.lists
+            .extend(items.iter().filter_map(|item| match item {
+                MountItem::ScrollConfig { id, list: true, .. } => Some(*id),
+                _ => None,
+            }));
     }
 
     /// Shows the texts `rasters` painted again out of sparse atlases
@@ -650,6 +660,7 @@ impl Mounter {
                 match kind {
                     ViewKind::Input => crate::text_input::create(surface, &view),
                     ViewKind::Canvas => crate::canvas::create(&view),
+                    ViewKind::Scroll if self.lists.contains(id) => view.hold_views(),
                     ViewKind::Image => crate::image::create(&view),
                     ViewKind::WebView | ViewKind::Video | ViewKind::Native => {
                         crate::native::create(surface, &view)

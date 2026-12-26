@@ -922,6 +922,7 @@ mod tests {
             pull_value: None,
             keyboard_dismiss: Default::default(),
             mirrored: false,
+            list: false,
         }
     }
 
@@ -966,6 +967,7 @@ mod tests {
             pull_value: None,
             keyboard_dismiss: Default::default(),
             mirrored: false,
+            list: false,
         });
         assert_eq!(anim.graph.value(3), Some(120.0));
     }

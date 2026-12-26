@@ -51,6 +51,7 @@ fn scroll_reports_content_size() {
         MountItem::ScrollConfig {
             id: 2,
             horizontal: false,
+            list: false,
             ..
         }
     )));

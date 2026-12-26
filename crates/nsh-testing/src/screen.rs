@@ -5523,6 +5523,7 @@ mod tests {
                 pull_value: None,
                 keyboard_dismiss: Default::default(),
                 mirrored: false,
+                list: false,
             },
             MountItem::ScrollBehavior {
                 id: 2,
