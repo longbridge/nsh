@@ -860,37 +860,73 @@ fn segment_end(s: &str, at: usize) -> usize {
 
 /// The start of the cluster ending at `at`.
 pub fn prev_cluster(s: &str, at: usize) -> usize {
-    // Two ordinary characters have a boundary between them. Check both
-    // sides: even an ASCII letter can follow a joiner. Leave out the CJK
-    // tone marks and the voicing marks of fullwidth and halfwidth kana.
-    fn ordinary(c: char) -> bool {
-        matches!(c as u32,
-            0x20..=0x02FF | 0x3000..=0x3029 | 0x3030..=0x3098
-            | 0x309B..=0x9FFF | 0xAC00..=0xD7A3 | 0xFF01..=0xFF9D)
+    let mut chars = s[..at].chars();
+    let Some(last) = chars.next_back() else {
+        return 0;
+    };
+    let start = chars.as_str().len();
+    if plain(last) && chars.next_back().is_none_or(plain) {
+        return start;
     }
+    cluster_start(s, at)
+}
 
-    let mut chars = s[..at].char_indices().rev();
-    if let Some((last, c)) = chars.next()
-        && ordinary(c)
-        && chars.next().is_some_and(|(_, left)| ordinary(left))
-    {
-        return last;
+/// [`prev_cluster`] where a mark, a joiner, an emoji or a flag is near: back
+/// from character to character only to where a cluster surely starts, not to
+/// the line's start.
+#[inline(never)]
+fn cluster_start(s: &str, at: usize) -> usize {
+    let mut chars = s[..at].chars();
+    let Some(last) = chars.next_back() else {
+        return 0;
+    };
+    let mut start = chars.as_str().len();
+    if start == 0 || last.is_control() {
+        return start;
     }
-
-    // Clusters are found forward from the line's start: flags pair up from
-    // there.
-    let start = s[..at].rfind('\n').map_or(0, |i| i + 1);
-    let mut pos = start;
-    if at == start {
-        return prev_char(s, at);
-    }
+    let mut c = last;
+    let mut kind = join(c);
+    let mut joined = false;
     loop {
-        let next = next_cluster(s, pos);
-        if next >= at {
-            return pos;
+        if kind == Join::Region {
+            // Flags pair up from the first of a run of halves.
+            let halves = s.as_bytes()[..start]
+                .rchunks(4)
+                .take_while(|half| matches!(half, [0xF0, 0x9F, 0x87, 0xA6..=0xBF]))
+                .count();
+            start -= 4 * (halves % 2);
+            chars = s[..start].chars();
         }
-        pos = next;
+        let Some(left) = chars.next_back() else {
+            break;
+        };
+        let before = if left.is_control() {
+            Join::Control
+        } else {
+            join(left)
+        };
+        match (before, kind) {
+            (Join::Control, _) | (_, Join::Control) => break,
+            (Join::Ask, _) | (_, Join::Ask) => {
+                let last = s[..at].graphemes(true).next_back();
+                return at - last.map_or(0, str::len);
+            }
+            (Join::Joiner, Join::Plain) if maybe_emoji(c) => joined = true,
+            (_, Join::Plain | Join::Region) => break,
+            (_, Join::Extend | Join::Spacing | Join::Joiner) => {}
+        }
+        (c, kind) = (left, before);
+        start = chars.as_str().len();
     }
+    // What a joiner joins shows from the first character on.
+    while joined {
+        let end = next_cluster(s, start);
+        if end >= at {
+            break;
+        }
+        start = end;
+    }
+    start
 }
 
 /// What a character counts as, for word boundaries.
@@ -1282,6 +1318,10 @@ mod tests {
             "👨\u{200d}👩\u{200d}👧!❤️x",
             "a\u{200d}bक्\u{200d}ष가\u{11a8}",
             "\u{600}0x ｶ\u{ff9e} あ\u{3099}",
+            "🇨🇳🇯🇵\u{301}🇨",
+            "\u{600}🇨🇳🇯🇵",
+            "a\u{200d}👩\u{200d}👧\u{fe0f}\u{200d}❤️",
+            "น้ำ हिन्दी है",
         ] {
             let mut at = 0;
             assert_eq!(prev_cluster(s, at), 0);
