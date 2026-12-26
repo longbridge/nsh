@@ -446,6 +446,12 @@ impl<M: TextEngine> Core<M> {
         })
     }
 
+    /// The listener of `area` comes or goes: one that comes later heard
+    /// nothing.
+    pub(super) fn forget_whole_selection(&mut self, area: NodeId) {
+        self.whole_selection.take_if(|w| w.area == area);
+    }
+
     /// Something of `key` or in it changed that a copy of it may show: its
     /// characters, whether it shows, its children, or how high it is.
     #[inline]
