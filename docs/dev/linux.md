@@ -72,6 +72,8 @@ carries bubblewrap's reason, as when WebKitGTK is not installed.
   then the outline. As in CSS, a child placed over the border covers it. A view that clips (`overflow: hidden`, a scroll
   view, an image) clips its children to its rounded border box, and a web view, video or native component is filled by its
   widget: their border is drawn after the children and the widget (`ViewState::border_over_children`).
+  A view's own content is clipped to its box even when its children are not; a text's shadow goes past that clip, which
+  is inside the shadow's node, around the glyphs (`text::draw`).
 - **One hop per commit.** The engine runs on its own thread (`nsh_engine::Engine`); its sink queues each commit and wakes
   the main loop once (`MainContext::invoke_with_priority`), and the main thread applies every queued batch in order
   (`surface.rs`, `mount.rs`). The wake-up runs at `G_PRIORITY_HIGH_IDLE` (`DRAIN_PRIORITY`): after input, before the

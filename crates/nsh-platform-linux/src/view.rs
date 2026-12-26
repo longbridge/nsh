@@ -279,22 +279,23 @@ impl ViewState {
     /// node: GTK damages the bounds of the nodes that differ between frames
     /// and of the subtrees that moved, and this node is in both whenever
     /// the text is (`phase` flips in the first snapshot after a
-    /// [`NshView::changed`]).
-    fn draw_overhang(&self, snapshot: &gtk::Snapshot, phase: bool) {
+    /// [`NshView::changed`]). Glyphs in a tight line and underlines reach
+    /// past the frame by `above` and `below`.
+    fn draw_overhang(&self, snapshot: &gtk::Snapshot, phase: bool, (above, below): (f32, f32)) {
         if self.text.is_none() && self.input.is_none() {
             return;
         }
         // Any change of its bounds damages the old and the new ones.
         let m = TEXT_OVERHANG + if phase { 1.0 / 64.0 } else { 0.0 };
-        // Glyphs in a tight line and underlines reach past the frame.
-        let (above, below) = crate::text::vertical_overflow(self);
+        // A text's shadow reaches past it on every side.
+        let [top, right, bottom, left] = crate::text::shadow_overflow(self).unwrap_or_default();
         snapshot.append_color(
             &gtk::gdk::RGBA::TRANSPARENT,
             &graphene::Rect::new(
-                -m,
-                -m - above,
-                self.frame.size.width.0 + 2.0 * m,
-                self.frame.size.height.0 + 2.0 * m + above + below,
+                -m - left,
+                -m - above - top,
+                self.frame.size.width.0 + 2.0 * m + left + right,
+                self.frame.size.height.0 + 2.0 * m + above + below + top + bottom,
             ),
         );
     }
@@ -384,8 +385,8 @@ impl ViewState {
         })
     }
 
-    /// Extra points this view's own text, outset shadows, outline or filters
-    /// may paint outside its frame.
+    /// Extra points this view's own text and its shadow, outset shadows,
+    /// outline or filters may paint outside its frame.
     fn outer_paint_margin(&self) -> f32 {
         let (above, below) = crate::text::vertical_overflow(self);
         let mut m = TEXT_OVERHANG.max(above).max(below);
@@ -422,6 +423,10 @@ impl ViewState {
                     _ => {}
                 }
             }
+        }
+        // The filters go over the shadow: they reach past it.
+        if let Some(shadow) = crate::text::shadow_overflow(self) {
+            m += shadow.into_iter().fold(0.0, f32::max);
         }
         m
     }
@@ -861,7 +866,8 @@ mod imp {
             if !crate::shader::tracing() {
                 self.damage.set((phase, false));
             }
-            state.draw_overhang(snapshot, phase);
+            let (above, below) = crate::text::vertical_overflow(&state);
+            state.draw_overhang(snapshot, phase, (above, below));
             let soft = crate::decor::soft_shadows(obj.upcast_ref(), &state);
             crate::decor::draw_background(snapshot, &state, soft, obj.upcast_ref());
             let clip = state.clips();
@@ -882,20 +888,22 @@ mod imp {
             // The view's own content stays inside it, as a UIKit view's
             // drawing stays in its backing store: a cell the core has not
             // placed yet (no frame) draws nothing.
-            if !clip {
+            let cut = (!clip).then(|| {
                 // Glyphs in a tight line and underlines may reach past it.
-                let (above, below) = crate::text::vertical_overflow(&state);
-                snapshot.push_clip(&graphene::Rect::new(
+                graphene::Rect::new(
                     0.0,
                     -above,
                     state.frame.size.width.0,
                     state.frame.size.height.0 + above + below,
-                ));
+                )
+            });
+            if let Some(cut) = &cut {
+                snapshot.push_clip(cut);
             }
             crate::shader::draw(snapshot, &state);
             crate::gpu::draw(snapshot, &state);
             crate::decor::draw_text_background(snapshot, &state);
-            crate::text::draw(snapshot, &state);
+            crate::text::draw(snapshot, &state, cut.as_ref());
             // The surface's own scale, fractional ones included.
             let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;
             crate::image::draw(snapshot, &state, scale as f32);
@@ -2400,6 +2408,42 @@ mod tests {
             ));
             let (_, culled) = child_clip_rect(&offscreen, clip, 0.0, 0.0, None);
             assert!(!culled);
+        });
+    }
+
+    /// An offscreen text whose shadow reaches back into the viewport is kept.
+    #[test]
+    fn viewport_culling_keeps_a_text_whose_shadow_shows() {
+        use std::sync::Arc;
+
+        use nsh_core::{AttributedText, Color, ResolvedTextStyle, TextEngine, TextShadow};
+
+        use super::{ClipRect, child_clip_rect};
+        use crate::text::PangoTextEngine;
+
+        crate::gtk_test::run(|| {
+            let clip = ClipRect::new(0.0, 0.0, 300.0, 400.0);
+            let engine = PangoTextEngine::new("sans-serif".into());
+            let culled = |shadow: Option<TextShadow>| {
+                let mut text = AttributedText::default();
+                text.push("shadow", ResolvedTextStyle::default());
+                text.shadow = shadow;
+                let prepared = engine.prepare(&text);
+                let size = engine.measure(&prepared, None);
+                let layout = engine.layout(&prepared, size);
+                let view = NshView::new(2, ViewKind::Text);
+                let content = bounds(point(px(0.0), px(0.0)), size);
+                crate::text::set(&view, &Arc::new(text), &layout, content);
+                view.state_mut().frame = bounds(point(px(0.0), px(600.0)), size);
+                child_clip_rect(&view, clip, 0.0, 0.0, None).1
+            };
+            assert!(culled(None));
+            assert!(!culled(Some(TextShadow {
+                color: Color(0x000000ff),
+                offset_x: px(0.0),
+                offset_y: px(-300.0),
+                radius: px(0.0),
+            })));
         });
     }
 
