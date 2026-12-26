@@ -2791,3 +2791,103 @@ fn fetch_still_cancels_collected_unread_response_when_weakref_is_deleted() {
     host.fetch_event(id, FetchEvent::Data(b"chunk".to_vec()));
     assert_eq!(take(&host), vec![(id, FetchOp::Cancel)]);
 }
+
+#[test]
+fn writable_stream_and_abort_signal_any_cannot_forge_abort_via_globals() {
+    for harden in [false, true] {
+        let host = Host::with_options(nsh_js::HostOptions {
+            harden,
+            ..Default::default()
+        })
+        .unwrap();
+        let out = run(
+            &host,
+            r#"
+            // Vector 1: overriding globalThis.AbortController / AbortController.prototype.signal
+            const v1 = AbortSignal.timeout(60000);
+            let acCtorCalls = 0;
+            let acProtoSignalCalls = 0;
+            const OrigAC = globalThis.AbortController;
+            const origSignalDesc = Object.getOwnPropertyDescriptor(OrigAC.prototype, "signal");
+            Object.defineProperty(OrigAC.prototype, "signal", {
+                configurable: true,
+                get() {
+                    acProtoSignalCalls++;
+                    return v1;
+                },
+            });
+            globalThis.AbortController = class {
+                constructor() { acCtorCalls++; }
+                get signal() { return v1; }
+            };
+            let wsCtrl;
+            const ws = new WritableStream({ start(c) { wsCtrl = c; } });
+            const wsSignal = wsCtrl.signal;
+            const wsSignalStable = wsCtrl.signal === wsSignal;
+            const wsSignalIsAbortSignal = wsSignal instanceof AbortSignal;
+            ws.abort("forged-ac");
+
+            // Deleting globalThis.AbortController also must not break WritableStream.
+            delete globalThis.AbortController;
+            let ws2Ctrl;
+            const ws2 = new WritableStream({ start(c) { ws2Ctrl = c; } });
+            ws2.abort("ws2-abort");
+            Object.defineProperty(OrigAC.prototype, "signal", origSignalDesc);
+
+            // Vector 2: overriding globalThis.WeakRef and WeakRef.prototype.deref
+            const v2 = AbortSignal.timeout(60000);
+            const own = new OrigAC();
+            let wrCtorCalls = 0;
+            let wrDerefCalls = 0;
+            let wrProtoDerefCalls = 0;
+            const OrigWR = globalThis.WeakRef;
+            OrigWR.prototype.deref = function () {
+                wrProtoDerefCalls++;
+                return v2;
+            };
+            globalThis.WeakRef = class {
+                constructor() { wrCtorCalls++; }
+                deref() {
+                    wrDerefCalls++;
+                    return v2;
+                }
+            };
+            const dep = AbortSignal.any([own.signal]);
+            own.abort("forged-wr");
+
+            // Exercise prune() (> 32 dependents) with WeakRef deleted and prototype poisoned.
+            delete globalThis.WeakRef;
+            const own2 = new OrigAC();
+            let lastDep;
+            for (let i = 0; i < 40; i++) {
+                lastDep = AbortSignal.any([own2.signal]);
+            }
+            own2.abort("pruned-ok");
+
+            globalThis.out = {
+                v1Aborted: v1.aborted,
+                wsAborted: wsSignal.aborted,
+                wsReason: wsSignal.reason,
+                wsSignalStable,
+                wsSignalIsAbortSignal,
+                ws2Aborted: ws2Ctrl.signal.aborted,
+                ws2Reason: ws2Ctrl.signal.reason,
+                acCtorCalls,
+                acProtoSignalCalls,
+                v2Aborted: v2.aborted,
+                depAborted: dep.aborted,
+                depReason: dep.reason,
+                wrCtorCalls,
+                wrDerefCalls,
+                wrProtoDerefCalls,
+                lastDepAborted: lastDep.aborted,
+                lastDepReason: lastDep.reason,
+            };
+            "#,
+        );
+        assert_eq!(
+            out,
+            r#"{"v1Aborted":false,"wsAborted":true,"wsReason":"forged-ac","wsSignalStable":true,"wsSignalIsAbortSignal":true,"ws2Aborted":true,"ws2Reason":"ws2-abort","acCtorCalls":0,"acProtoSignalCalls":0,"v2Aborted":false,"depAborted":true,"depReason":"forged-wr","wrCtorCalls":0,"wrDerefCalls":0,"wrProtoDerefCalls":0,"lastDepAborted":true,"lastDepReason":"pruned-ok"}"#
+        );
+    }
+}

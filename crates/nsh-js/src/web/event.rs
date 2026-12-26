@@ -649,7 +649,7 @@ pub(crate) fn abort(cx: Ctx, s: Raw, reason: Raw) -> R<()> {
             continue;
         }
         let mut dep = signal(cx, d.raw())?;
-        if !dep.aborted {
+        if dep.dependent && !dep.aborted {
             dep.aborted = true;
             dep.reason = reason.clone_ref();
             drop(dep);
