@@ -114,9 +114,8 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
             xvfb xauth at-spi2-core python3 libxtst6 fonts-noto-color-emoji
-          # A headless Wayland compositor and a virtual keyboard for it,
-          # for the tests that need Wayland.
-          sudo apt-get install -y --no-install-recommends sway wtype
+          # A headless Wayland compositor, for the tests that need Wayland.
+          sudo apt-get install -y --no-install-recommends sway
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -202,7 +201,8 @@ jobs:
           # the window's focus.
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_the_compositor -- --nocapture
           # An overlay or menu opened while its window is in sway's
-          # scratchpad blocks nothing and shows with the window.
+          # scratchpad blocks nothing and shows with the window. Ubuntu
+          # 24.04's sway 1.9 places these popups; 1.10 and later do not.
           dbus-run-session -- xvfb-run -a cargo test -p nsh-platform-linux --no-default-features --features dev --lib popup::tests::a_popup_opened -- --ignored --nocapture
 
       # The tests above linked it already, for the ones that run it

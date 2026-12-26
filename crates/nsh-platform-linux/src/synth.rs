@@ -75,7 +75,7 @@ pub(crate) fn shot(window: &gtk::Window) -> Result<Vec<u8>, String> {
         .compute_point(window, &gtk::graphene::Point::zero())
         .unwrap_or_else(gtk::graphene::Point::zero);
     snapshot.translate(&gtk::graphene::Point::new(-origin.x(), -origin.y()));
-    crate::popup::draw_aside(|| window.snapshot_child(&child, &snapshot));
+    window.snapshot_child(&child, &snapshot);
     let (pw, ph) = ((f64::from(w) * scale) as f32, (f64::from(h) * scale) as f32);
     // An empty surface renders no node: a blank picture all the same.
     let node = snapshot.to_node().unwrap_or_else(|| {
