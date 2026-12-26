@@ -166,6 +166,13 @@
   draws the whole text in over its runs (`Live::text_color`, `transition::recolor`: when the text is one color before
   and after), the way it draws an animated `color`, so no frame typesets the text again; `nsh_core::animation::Animator` holds the graph with its bindings to views, gestures and scroll views
   and hands each bound view its `AnimValues`.
+- **Transform lists of different steps** (desktops, `mix_transform` in `transition.rs`): a list that lacks some of the
+  other's steps stands at their identity, so a class with a `translate-*` or a `scale-*` moves a view that also has
+  steps bound to animated values (`Toast`'s swipe, `bind_translate_x`). A step the new style lacks is lent to the list
+  until the transition ends (`Transform::push_lent`). `AnimationProp::Transform(i)` counts the style's own steps only:
+  a backend that goes through the list reads it with `Transform::animated_ops` or `Transform::matrix`, never the
+  animated value at a step's position in `ops()`. Lists that swap steps only `transform` has (a skew, a 3D rotation)
+  change at once.
 - **Style transitions on a spring** (`Transition::spring`: `transitionTimingFunction: "spring(k, c, m)"`, the class
   `ease-spring-[k,c,m]`, `Styled::ease_spring`): the same `Spring` a layout spring takes, released at rest (but see
   the next item), lasting

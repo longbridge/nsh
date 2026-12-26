@@ -467,3 +467,98 @@ fn hovering_a_later_toast_after_dismissing_the_last_hovered_toast_pauses_it() {
     app.wait_for_gone("text:Second", Duration::from_secs(2))
         .unwrap();
 }
+
+#[component]
+fn Moving() -> impl IntoElement {
+    let shown = signal(false);
+    let status = signal(ToastTransitionStatus::Starting);
+    let button = |label: &'static str| view().child(text(label));
+    view()
+        .child(button("Show").on_press(move || shown.set(true)))
+        .child(button("Dismiss").on_press(move || status.set(ToastTransitionStatus::Ending)))
+        .child(when(shown, move || {
+            toast()
+                .transition_status(status)
+                .transition_all()
+                .duration(200.0)
+                .ease_linear()
+                .starting_class("opacity-0 translate-y-4")
+                .ending_class("opacity-0 scale-50")
+                .child(text("Hello"))
+        }))
+}
+
+#[test]
+fn the_state_classes_move_and_scale_a_toast_over_its_transition() {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use nsh_core::{
+        MAX_TRANSFORMS, MountItem, TransformKind,
+        transition::{Live, restyle},
+    };
+
+    // Each change of the toast's style (the one view with a transition), as
+    // a desktop backend shows it halfway, its swipe standing at 3 and 5.
+    let halfway = Arc::new(Mutex::new(Vec::new()));
+    let seen = halfway.clone();
+    let mut styles = HashMap::new();
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<Moving>())).unwrap();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            let MountItem::ViewStyle { id, style } = item else {
+                continue;
+            };
+            let old = styles.insert(*id, style.clone());
+            let (Some(old), true) = (old, style.transition.is_some()) else {
+                continue;
+            };
+            let mut shown = style.clone();
+            let Some(change) = restyle(&old, &mut shown, false) else {
+                continue;
+            };
+            let (mut live, mut frame) = (Live::default(), Bounds::default());
+            live.restyle(change);
+            live.step(0.0, &mut frame, &mut shown);
+            live.step(100.0, &mut frame, &mut shown);
+            // The swipe's steps are the last two of the toast's own list.
+            let swipe = style.transform.ops().len() - 2;
+            let mut animated = [None; MAX_TRANSFORMS];
+            (animated[swipe], animated[swipe + 1]) = (Some(3.0), Some(5.0));
+            let steps: Vec<_> = shown
+                .transform
+                .animated_ops(&animated)
+                .map(|op| (op.kind, op.value))
+                .collect();
+            seen.lock().unwrap().push((shown.opacity, steps));
+        }
+    });
+    let changed = |app: &mut Headless, times: usize| {
+        app.wait_until("the toast to change", Duration::from_secs(10), |_| {
+            halfway.lock().unwrap().len() >= times
+        })
+        .unwrap();
+    };
+    app.wait_for("Show").unwrap();
+    app.press("Show").unwrap();
+    changed(&mut app, 1);
+    app.press("Dismiss").unwrap();
+    changed(&mut app, 2);
+
+    let swipe = [
+        (TransformKind::TranslateX, 3.0),
+        (TransformKind::TranslateY, 5.0),
+    ];
+    let with = |step| [step, swipe[0], swipe[1]].to_vec();
+    assert_eq!(
+        *halfway.lock().unwrap(),
+        [
+            (0.5, with((TransformKind::TranslateY, 8.0))),
+            (0.5, with((TransformKind::Scale, 0.75))),
+        ]
+    );
+}

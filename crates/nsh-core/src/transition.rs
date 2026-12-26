@@ -51,7 +51,8 @@ use rustc_hash::FxHashMap;
 use crate::{
     AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, FrameCarry,
     Gradient, KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, NodeId,
-    Points, SharedResize, Transform, TransformKind, Transition, TransitionProps, ViewStyle,
+    Points, SharedResize, Transform, TransformKind, TransformOp, Transition, TransitionProps,
+    ViewStyle,
     animation::first_frame_stall,
     element::spring_carry,
     geometry::{Percentage, Point, Radians, Size, deg},
@@ -365,6 +366,7 @@ impl Live {
             new.timing.take_over(&old.timing, |mix| {
                 mix_style(&mut old.to.clone(), &old.from, &old.to, old.props, mix);
             });
+            new.realign_speeds();
         }
         self.style = restyle.track;
         if let Some(animation) = restyle.keyframes {
@@ -1204,6 +1206,34 @@ struct StyleTrack {
     timing: Timing,
 }
 
+impl StyleTrack {
+    /// The speeds it took over ([`Timing::take_over`]) are those of the
+    /// numbers of the list it starts from: a transform list with other
+    /// entries around them moves them to their new places.
+    fn realign_speeds(&mut self) {
+        let (from, to) = (self.from.transform.ops(), self.to.transform.ops());
+        if self.timing.speeds.is_empty() || pair_by_position(from, to) {
+            return;
+        }
+        let Some(pairs) = align_transforms(from, to) else {
+            return;
+        };
+        let mut places = (0u16..)
+            .zip(pairs.iter().flatten())
+            .filter(|(_, (a, _))| a.is_some())
+            .map(|(place, _)| place)
+            .enumerate();
+        // Both in order: one pass moves them all, and keeps them in order.
+        for ((group, i), _) in &mut self.timing.speeds {
+            if *group == TransitionProps::TRANSFORM
+                && let Some((_, place)) = places.find(|(at, _)| at == &usize::from(*i))
+            {
+                *i = place;
+            }
+        }
+    }
+}
+
 struct ColorTrack {
     from: Color,
     to: Color,
@@ -1498,28 +1528,143 @@ fn mix_perspective(a: f32, b: f32, mix: &mut Mix) -> f32 {
     }
 }
 
-/// Interpolates transform lists entry by entry when their kinds match (an
-/// empty list stands for the identity of the other); `None` when they
-/// cannot be interpolated and the new list applies at once.
+/// Interpolates transform lists entry by entry, an empty list or one that
+/// lacks some of the other's entries ([`align_transforms`]) standing at
+/// their identity; `None` when they cannot be interpolated and the new list
+/// applies at once.
 fn mix_transform(a: &Transform, b: &Transform, mix: &mut Mix) -> Option<Transform> {
     let (ao, bo) = (a.ops(), b.ops());
-    let same_kinds = ao.iter().map(|o| o.kind).eq(bo.iter().map(|o| o.kind));
-    if !(ao.is_empty() || bo.is_empty() || same_kinds) {
-        return None;
+    if !pair_by_position(ao, bo) {
+        return mix_unlike_transforms(ao, bo, mix);
     }
     let kinds = if ao.is_empty() { bo } else { ao };
     let mut out = Transform::IDENTITY;
     for (i, op) in kinds.iter().enumerate() {
         let va = ao.get(i).map_or(op.kind.identity(), |o| o.value);
         let vb = bo.get(i).map_or(op.kind.identity(), |o| o.value);
-        let v = if op.kind == TransformKind::Perspective {
-            mix_perspective(va, vb, mix)
-        } else {
-            mix.number(va, vb)
-        };
-        out.push(op.kind, v);
+        out.push(op.kind, mix_step(op.kind, va, vb, mix));
     }
     Some(out)
+}
+
+/// Whether entry `i` of one list goes with entry `i` of the other: they
+/// have the same kinds, or one has no entries.
+#[inline]
+fn pair_by_position(a: &[TransformOp], b: &[TransformOp]) -> bool {
+    let same_kinds = a.iter().map(|o| o.kind).eq(b.iter().map(|o| o.kind));
+    a.is_empty() || b.is_empty() || same_kinds
+}
+
+/// Interpolates the amount of one transform entry.
+#[inline]
+fn mix_step(kind: TransformKind, a: f32, b: f32, mix: &mut Mix) -> f32 {
+    if kind == TransformKind::Perspective {
+        mix_perspective(a, b, mix)
+    } else {
+        mix.number(a, b)
+    }
+}
+
+/// [`mix_transform`] for lists of different kinds. Those of `a` that `b`
+/// lacks are lent to the result ([`Transform::push_lent`]): the animated
+/// values bound to the view are the new style's, by their positions in `b`.
+#[inline(never)]
+fn mix_unlike_transforms(a: &[TransformOp], b: &[TransformOp], mix: &mut Mix) -> Option<Transform> {
+    let mut out = Transform::IDENTITY;
+    for (a, b) in align_transforms(a, b)?.into_iter().flatten() {
+        match (a, b) {
+            (a, Some(b)) => {
+                let from = a.map_or(b.kind.identity(), |a| a.value);
+                out.push(b.kind, mix_step(b.kind, from, b.value, mix))
+            }
+            (Some(a), None) => {
+                out.push_lent(a.kind, mix_step(a.kind, a.value, a.kind.identity(), mix))
+            }
+            (None, None) => unreachable!("an entry of one list or both"),
+        };
+    }
+    Some(out)
+}
+
+/// The entries of two transform lists that go together, `None` where a list
+/// has none of the other's.
+type AlignedTransforms =
+    [Option<(Option<TransformOp>, Option<TransformOp>)>; crate::MAX_TRANSFORMS];
+
+/// Pairs the entries of lists of different kinds, both in their order: what
+/// they end with first (the steps a component binds to animated values end
+/// both), then what they start with. Between those, one list's entries go
+/// in where the other has none, or both lists' do in the order CSS applies
+/// `translate`, `rotate` and `scale`, each a property of its own there. In
+/// another order, or past [`crate::MAX_TRANSFORMS`], they do not pair.
+fn align_transforms(a: &[TransformOp], b: &[TransformOp]) -> Option<AlignedTransforms> {
+    let paired = |(a, b): &(&TransformOp, &TransformOp)| a.kind == b.kind;
+    let end = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(paired)
+        .count();
+    let (a, a_end) = a.split_at(a.len() - end);
+    let (b, b_end) = b.split_at(b.len() - end);
+    let start = a.iter().zip(b).take_while(paired).count();
+    let (a_start, mut a) = a.split_at(start);
+    let (b_start, mut b) = b.split_at(start);
+
+    let mut out = [None; crate::MAX_TRANSFORMS];
+    let mut len = 0;
+    let mut push = |a: Option<&TransformOp>, b: Option<&TransformOp>| {
+        *out.get_mut(len)? = Some((a.copied(), b.copied()));
+        len += 1;
+        Some(())
+    };
+    for (a, b) in a_start.iter().zip(b_start) {
+        push(Some(a), Some(b))?;
+    }
+    if !(a.is_empty() || b.is_empty()) && !(in_css_order(a) && in_css_order(b)) {
+        return None;
+    }
+    loop {
+        let (x, y) = (a.first(), b.first());
+        let place = |op: Option<&TransformOp>| op.map(|op| css_place(op.kind));
+        let (x, y) = match (x, y) {
+            (None, None) => break,
+            (Some(_), Some(_)) if place(x) < place(y) => (x, None),
+            (Some(_), Some(_)) if place(x) > place(y) => (None, y),
+            pair => pair,
+        };
+        push(x, y)?;
+        a = &a[usize::from(x.is_some())..];
+        b = &b[usize::from(y.is_some())..];
+    }
+    for (a, b) in a_end.iter().zip(b_end) {
+        push(Some(a), Some(b))?;
+    }
+    Some(out)
+}
+
+/// Whether the entries are in the order CSS applies `translate`, `rotate`
+/// and `scale`, at most one of each kind.
+fn in_css_order(ops: &[TransformOp]) -> bool {
+    ops.iter().all(|op| css_place(op.kind).is_some())
+        && ops.is_sorted_by(|a, b| css_place(a.kind) < css_place(b.kind))
+}
+
+/// Where a step of `translate`, `rotate` or `scale` goes among them; `None`
+/// for one only `transform` has.
+fn css_place(kind: TransformKind) -> Option<u8> {
+    use TransformKind::*;
+    Some(match kind {
+        TranslateX => 0,
+        TranslateXFraction => 1,
+        TranslateY => 2,
+        TranslateYFraction => 3,
+        Rotate => 4,
+        Scale => 5,
+        ScaleX => 6,
+        ScaleY => 7,
+        _ => return None,
+    })
 }
 
 /// A shadow that draws nothing, to interpolate against `s`.
@@ -2615,8 +2760,83 @@ mod tests {
         assert_eq!(m.ops()[0].value, 15.0);
         assert_eq!(m.ops()[1].value, 1.5);
         let mut c = Transform::IDENTITY;
-        c.push(TransformKind::Rotate, 90.0);
+        c.push(TransformKind::SkewX, 30.0);
         assert!(lerp_transform(&a, &c, 0.5).is_none());
+    }
+
+    fn list(ops: &[(TransformKind, f32)]) -> Transform {
+        let mut list = Transform::IDENTITY;
+        for &(kind, value) in ops {
+            list.push(kind, value).expect("room for it");
+        }
+        list
+    }
+
+    fn entries(t: &Transform) -> Vec<(TransformKind, f32)> {
+        t.ops().iter().map(|op| (op.kind, op.value)).collect()
+    }
+
+    #[test]
+    fn a_transform_list_lacking_entries_stands_at_their_identity() {
+        use TransformKind::*;
+        let bound = [(TranslateX, 0.0), (TranslateY, 0.0)];
+        let mid = |a: &Transform, b: &Transform| entries(&lerp_transform(a, b, 0.5).unwrap());
+        // A class ahead of the steps a component binds, coming and going.
+        let raised = list(&[(TranslateY, 16.0), bound[0], bound[1]]);
+        let rest = list(&bound);
+        let halfway = [(TranslateY, 8.0), bound[0], bound[1]];
+        assert_eq!(mid(&raised, &rest), halfway);
+        assert_eq!(mid(&rest, &raised), halfway);
+        // From one class to another: CSS's order of the properties.
+        let small = list(&[(Scale, 0.5), bound[0], bound[1]]);
+        let both = [(TranslateY, 8.0), (Scale, 0.75), bound[0], bound[1]];
+        assert_eq!(mid(&raised, &small), both);
+        assert_eq!(mid(&small, &raised), both);
+        // One entry more, first, between and last.
+        let moved = list(&[(TranslateX, 10.0), (Scale, 1.0)]);
+        for (at, kind) in [(0, Rotate), (1, SkewX), (2, RotateY)] {
+            let mut more = vec![(TranslateX, 30.0), (Scale, 3.0)];
+            more.insert(at, (kind, 40.0));
+            let mut halfway = vec![(TranslateX, 20.0), (Scale, 2.0)];
+            halfway.insert(at, (kind, 20.0));
+            assert_eq!(mid(&moved, &list(&more)), halfway, "{kind:?}");
+            assert_eq!(mid(&list(&more), &moved), halfway, "{kind:?}");
+        }
+        // Entries only `transform` has, in place of others: at once.
+        let skewed = list(&[(SkewX, 10.0), bound[0], bound[1]]);
+        assert!(lerp_transform(&raised, &skewed, 0.5).is_none());
+        // Two lists that need more room together than there is: at once.
+        let full = |kind| {
+            let mut ops = vec![(SkewX, 1.0); crate::MAX_TRANSFORMS - 1];
+            ops.push((kind, 1.0));
+            list(&ops)
+        };
+        assert!(lerp_transform(&full(Rotate), &full(Scale), 0.5).is_none());
+        let (_, almost) = full(Scale).ops().split_first().unwrap();
+        let almost: Vec<_> = almost.iter().map(|op| (op.kind, op.value)).collect();
+        assert!(lerp_transform(&list(&almost), &full(Scale), 0.5).is_some());
+    }
+
+    #[test]
+    fn animated_values_drive_their_entries_through_a_transition() {
+        use TransformKind::*;
+        let mut animated = [None; crate::MAX_TRANSFORMS];
+        (animated[0], animated[1]) = (Some(30.0), Some(4.0));
+        let rest = list(&[(TranslateX, 0.0), (TranslateY, 0.0)]);
+        let raised = list(&[(TranslateY, 16.0), (TranslateX, 0.0), (TranslateY, 0.0)]);
+        // On the way to `rest`, whose first two entries they are.
+        let mid = lerp_transform(&raised, &rest, 0.5).unwrap();
+        let now: Vec<_> = mid.animated_ops(&animated).map(|op| op.value).collect();
+        assert_eq!(now, [8.0, 30.0, 4.0]);
+        let at = crate::Matrix::of(TranslateX, 30.0).mul(&crate::Matrix::of(TranslateY, 12.0));
+        assert_eq!(mid.matrix(|i| animated[i]), at);
+        // A change on the way: to a list with an entry of its own first.
+        let small = list(&[(Scale, 0.5), (TranslateX, 0.0), (TranslateY, 0.0)]);
+        (animated[0], animated[1], animated[2]) = (None, Some(30.0), Some(4.0));
+        let next = lerp_transform(&mid, &small, 0.0).unwrap();
+        let now: Vec<_> = next.animated_ops(&animated).map(|op| op.value).collect();
+        assert_eq!(now, [8.0, 1.0, 30.0, 4.0]);
+        assert_eq!(next.matrix(|i| animated[i]), at);
     }
 
     #[test]
