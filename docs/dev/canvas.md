@@ -239,7 +239,8 @@ at its device pixels and an icon is sharp at any size and scale (an image of an 
 its view's size bucket, Windows and GPUI one at `svg::OVERSAMPLE` per point and scale it). Its bytes come through the
 shared image loader (`images.md` "Loading and memory": dedup, L3, the disk cache for remote ones; the engine gives the
 core its assets, access policy and disk cache with `Core::set_image_context`), and the document is parsed once per
-source key on a decode thread (`svg/drawings.rs`) and kept in the image budget, costed by its operations, leased while
+source key on a decode thread (`svg/drawings.rs`) and kept in the image budget, costed by its operations and the path
+data they hold (shared data once), leased while
 an element shows it and shared by every size. Inline markup, and a drawing in memory, show in the first frame; another
 source draws nothing until it loads (an `svg()` of a static source re-renders nothing: its drawing is a signal the
 canvas reads). `currentColor` is the canvas view's text color (`color`, inherited), so
@@ -253,6 +254,10 @@ image of its size) and sends such a drawing after the round's layout, and again 
 another size (`Core::send_fitted`). The canvas lays out as an image: at the SVG's `width` × `height` (else its
 `viewBox`'s size) where its style sets no size, keeping that ratio where it sets one side (`LeafContext::Image`).
 A component canvas recorded with `Painter::fit_view_box` and `CanvasView::scale_by_font_size` (`Prop::CanvasFontSize`, used by `TextView` formulas) scales that natural size by the canvas's resolved font size and its enclosing text's font scale (`Core::sync_font_sized_canvases`).
+A clip path that several groups use is recorded once and shared. A drawing stores at most `MAX_STORED` path operations
+(shared ones once), or as many as the document has bytes if that is more, and replays at most `MAX_REPLAYED` (shared
+ones each time): a small document that copies a long path many times is refused with `Error::TooManyNodes`, a large one
+that writes its paths out is drawn.
 What a canvas has no operation for is drawn as near as it can be: a group's opacity multiplies its shapes' (exact
 where they do not overlap), a clip path of several shapes clips to them as one path, gradients pad
 (`spreadMethod` aside) and a gradient stop of `currentColor` is black; masks and filters are left out (what they
