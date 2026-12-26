@@ -20,7 +20,7 @@ use std::{
 
 use roxmltree::{Document, Node, NodeId};
 
-use super::limits;
+use super::limits::{self, has_word};
 
 /// The levels a reference takes, for the calls that convert and draw what it
 /// refers to: more than a nested element's.
@@ -124,25 +124,6 @@ fn references(text: &str) -> impl Iterator<Item = &str> {
 /// filter's may have a space before the parenthesis.
 fn has_url(text: &str) -> bool {
     text.contains("url")
-}
-
-/// Whether `text` holds `word`, in any case. The word is in lower case.
-fn has_word(text: &str, word: &str) -> bool {
-    /// The places looked at at once, which the compiler makes a few
-    /// instructions of. A stylesheet may hold a whole font.
-    const PLACES: usize = 32;
-
-    let (text, word) = (text.as_bytes(), word.as_bytes());
-    let places = (text.len() + 1).saturating_sub(word.len());
-    (0..places).step_by(PLACES).any(|start| {
-        let end = places.min(start + PLACES);
-        // Whether the first two letters may be there.
-        let pairs = text[start..end].iter().zip(&text[start + 1..=end]);
-        let found = pairs.fold(false, |found, (first, second)| {
-            found | ((first | 0x20 == word[0]) & (second | 0x20 == word[1]))
-        });
-        found && (start..end).any(|at| text[at..at + word.len()].eq_ignore_ascii_case(word))
-    })
 }
 
 /// Whether `text` holds a paint that a marker takes from the shape it is on.
@@ -406,7 +387,9 @@ impl<'a> Graph<'a> {
             let is_container =
                 LazyCell::new(|| is_use || node.children().any(|child| child.is_element()));
             let mut refer = |graph: &mut Self, name: &str, value: &'a str| -> Option<()> {
-                inherit |= is_own(name) && value.trim().eq_ignore_ascii_case("inherit");
+                inherit |= value.len() >= "inherit".len()
+                    && is_own(name)
+                    && value.trim().eq_ignore_ascii_case("inherit");
                 if !value.contains('#') || (name != "href" && !has_url(value)) {
                     return Some(());
                 }

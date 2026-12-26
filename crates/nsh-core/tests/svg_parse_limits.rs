@@ -287,6 +287,31 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
             ),
         ),
         (
+            "many selectors for one long value",
+            format!(
+                "<style>{}*{{fill:{}}}</style>{shape}",
+                "*,".repeat(40_000),
+                "a".repeat(300_000)
+            ),
+        ),
+        (
+            "many selectors for many declarations in a short text",
+            format!(
+                "<style>{}*{{{}}}</style>{}",
+                "*,".repeat(400),
+                "font:9px a;".repeat(300),
+                "<g/>".repeat(60)
+            ),
+        ),
+        (
+            "elements far from the one before",
+            format!(
+                "<style>{}</style><g/>{}<g/>",
+                "*+*{x:y}".repeat(3_000),
+                "<!---->".repeat(150_000)
+            ),
+        ),
+        (
             "rules for what a use copies",
             format!(
                 "<style>{}</style><g id='a'>{}</g>{}",

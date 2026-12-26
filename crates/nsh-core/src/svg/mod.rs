@@ -477,19 +477,24 @@ fn parse_tree(
 /// overflow the stack. Every visited element also counts against
 /// [`layers::MAX_VISITS`], the bound usvg itself lays a document out under.
 fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
-    matching::check(doc)?;
     // `<use>` and `<tref>` resolve an id to the first element that carries
     // it; every other link (`clip-path`, `mask`, `filter`, markers, paints,
     // `feImage` and resource `href`s) goes through svgtree's link table,
     // where the last one wins.
     let mut ids: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
     let mut links: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
+    let mut sheets = matching::Sheets::default();
+    let mut styles = Vec::new();
     for node in doc.descendants().filter(roxmltree::Node::is_element) {
-        if let Some(id) = node.attribute("id") {
+        if node.tag_name().name() == "style" {
+            styles.push(node);
+        }
+        if let Some(id) = sheets.add(node) {
             ids.entry(id).or_insert(node);
             links.insert(id, node);
         }
     }
+    matching::check(doc, &sheets)?;
     let mut resources = HashMap::new();
     for (&id, &node) in &links {
         if let Some(kind) = ResourceKind::of(node.tag_name().name()) {
@@ -512,7 +517,7 @@ fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
     for child in doc.root().children() {
         total.add(scan.expand(child, false, false, 0, &mut visiting)?)?;
     }
-    scan.stylesheet_references(doc, &mut total, &mut visiting)?;
+    scan.stylesheet_references(&styles, &mut total, &mut visiting)?;
     Ok(total.has_text)
 }
 
@@ -948,6 +953,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
         visiting: &mut Vec<&'a str>,
     ) -> Result<Expansion, Error> {
         let mut out = Expansion::default();
+        // Most are colors, and this is a search for a byte.
+        if !value.contains('(') {
+            return Ok(out);
+        }
         // A `filter` value is a list: `url(#a) url(#b)` converts and lays
         // out both.
         if kind == ResourceKind::Filter {
@@ -1065,20 +1074,17 @@ impl<'a, 'input> TextScan<'a, 'input> {
         Ok(body)
     }
 
-    /// Text in a resource named by a `<style>` element can be laid out for
-    /// every element the rule matches; charge it as if it matched every
-    /// element, and a marker once per vertex of every shape.
+    /// Text in a resource named by one of the `<style>` elements `styles` can
+    /// be laid out for every element the rule matches; charge it as if it
+    /// matched every element, and a marker once per vertex of every shape.
     fn stylesheet_references(
         &mut self,
-        doc: &roxmltree::Document<'_>,
+        styles: &[roxmltree::Node<'_, '_>],
         total: &mut Expansion,
         visiting: &mut Vec<&'a str>,
     ) -> Result<(), Error> {
         let mut mentioned: HashSet<&str> = HashSet::new();
-        for style in doc
-            .descendants()
-            .filter(|node| node.is_element() && node.tag_name().name() == "style")
-        {
+        for style in styles {
             let Some(text) = style.text() else {
                 continue;
             };

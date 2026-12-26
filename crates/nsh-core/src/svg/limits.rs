@@ -37,6 +37,12 @@ const MAX_LOOKUPS: usize = 1 << 30;
 /// parser has copied a rule's declarations for each of its selectors.
 const MAX_RULES: u64 = 256 << 20;
 
+/// What a selector takes of them at least, a byte of one at most, and a
+/// declaration.
+const SELECTOR: u64 = 512;
+const BYTE: u64 = 128;
+const DECLARATION: u64 = 48;
+
 /// The most bytes the CSS parser may read again, about five seconds of a
 /// desktop core. simplecss 0.2 ends each declaration with an error that says
 /// where it is, for which it counts the lines from the start of the text.
@@ -57,14 +63,31 @@ pub(super) fn is_short(text: &str) -> bool {
     text.len() <= SHORT && !text.contains("<!ENTITY") && !text.contains("use")
 }
 
+/// Whether `text` holds `word`, in any case. The word is in lower case.
+pub(super) fn has_word(text: &str, word: &str) -> bool {
+    /// The places looked at at once, which the compiler makes a few
+    /// instructions of. A stylesheet may hold a whole font.
+    const PLACES: usize = 32;
+
+    let (text, word) = (text.as_bytes(), word.as_bytes());
+    let places = (text.len() + 1).saturating_sub(word.len());
+    (0..places).step_by(PLACES).any(|start| {
+        let end = places.min(start + PLACES);
+        // Whether the first two letters may be there.
+        let pairs = text[start..end].iter().zip(&text[start + 1..=end]);
+        let found = pairs.fold(false, |found, (first, second)| {
+            found | ((first | 0x20 == word[0]) & (second | 0x20 == word[1]))
+        });
+        found && (start..end).any(|at| text[at..at + word.len()].eq_ignore_ascii_case(word))
+    })
+}
+
 /// Refuses XML the parser takes far more than its length for: entities that
 /// repeat much text, elements of many attributes, and many namespaces.
 pub(super) fn check_xml(text: &str) -> Result<(), Error> {
     let (root, longest) = prolog(text);
-    let declared = text
-        .find("<!ENTITY")
-        .and_then(|start| text.get(start..root));
-    let declared = declared.unwrap_or_default();
+    let start = text[..root].find("<!ENTITY");
+    let declared = start.map_or("", |start| &text[start..root]);
     // How often a reference may read a declaration: one leads to 255 more.
     let nested = if references(declared) > 0 { 256 } else { 1 };
     let repeats = if declared.is_empty() {
@@ -89,11 +112,17 @@ pub(super) fn check_xml(text: &str) -> Result<(), Error> {
         rest = &rest[at + 1..];
         // What looks like a tag in these is none.
         let hidden = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")];
-        if let Some((start, end)) = hidden.iter().find(|(start, _)| rest.starts_with(start)) {
+        let is_hidden = rest.starts_with(['!', '?']);
+        let mut hidden = hidden.iter().filter(|_| is_hidden);
+        if let Some((start, end)) = hidden.find(|(start, _)| rest.starts_with(start)) {
             rest = &rest[start.len()..];
             rest = rest.find(end).map_or("", |at| &rest[at..]);
-        } else if crowded(&rest[..rest.find('<').unwrap_or(rest.len())]) {
-            return Err(Error::TooManyNodes);
+        } else {
+            let (tag, after) = rest.split_at(rest.find('<').unwrap_or(rest.len()));
+            if crowded(tag) {
+                return Err(Error::TooManyNodes);
+            }
+            rest = after;
         }
     }
     let repeated = repeats.saturating_mul(declared.matches("xmlns").count());
@@ -227,19 +256,13 @@ fn references(text: &str) -> usize {
 
 /// Refuses the styles of a document that the CSS parser takes too much for.
 pub(super) fn check_css(doc: &Document<'_>) -> Result<(), Error> {
-    let (mut rules, mut again, mut longest) = (0u64, 0u64, 0u64);
-    let mut uses = false;
+    let (mut again, mut longest) = (0u64, 0u64);
+    let (mut uses, mut sheets) = (false, Vec::new());
     for node in doc.descendants().filter(Node::is_element) {
         match node.tag_name().name() {
             "use" => uses = true,
             // usvg puts the texts of one together so.
-            "style" => {
-                let text = style_text(node);
-                let mut css = Css::new(&text);
-                css.stylesheet();
-                rules = rules.saturating_add(css.rules);
-                again = again.saturating_add(css.reread);
-            }
+            "style" => sheets.push(style_text(node)),
             _ => {}
         }
         if let Some(style) = node.attribute("style") {
@@ -254,15 +277,62 @@ pub(super) fn check_css(doc: &Document<'_>) -> Result<(), Error> {
             longest = longest.max(cost);
             again = again.saturating_add(cost);
         }
-        if rules > MAX_RULES || again > MAX_REREAD {
+        if again > MAX_REREAD {
             return Err(Error::TooManyNodes);
         }
+    }
+    // Reading them takes longer than to tell what they take at most.
+    if sheets_cost(&sheets, most_cost, again).is_err() {
+        sheets_cost(&sheets, sheet_cost, again)?;
     }
     // usvg makes no more elements than this.
     if uses && longest.saturating_mul(u64::from(layers::MAX_VISITS)) > MAX_REREAD {
         check_copies(doc)?;
     }
     Ok(())
+}
+
+/// Refuses stylesheets whose rules take too many bytes, or that are read again
+/// too much with `again`, by the `cost` of each.
+fn sheets_cost(
+    sheets: &[Cow<'_, str>],
+    cost: impl Fn(&str) -> (u64, u64),
+    mut again: u64,
+) -> Result<(), Error> {
+    let mut rules = 0u64;
+    for sheet in sheets {
+        let (bytes, reread) = cost(sheet);
+        rules = rules.saturating_add(bytes);
+        again = again.saturating_add(reread);
+        if rules > MAX_RULES || again > MAX_REREAD {
+            return Err(Error::TooManyNodes);
+        }
+    }
+    Ok(())
+}
+
+/// The bytes that the rules of a stylesheet take, and those read again.
+fn sheet_cost(sheet: &str) -> (u64, u64) {
+    let mut css = Css::new(sheet);
+    css.stylesheet();
+    (css.rules, css.reread)
+}
+
+/// The most that [`sheet_cost`] may be.
+fn most_cost(sheet: &str) -> (u64, u64) {
+    let length = sheet.len() as u64;
+    // No byte makes more than one error.
+    let reread = length.saturating_mul(length);
+    if reread > MAX_REREAD {
+        return (0, reread);
+    }
+    // Each selector but the last ends so, and a declaration takes two bytes.
+    let ends = sheet.bytes().filter(|byte| matches!(byte, b',' | b'{'));
+    let selectors = ends.count() as u64 + 1;
+    let rules = (SELECTOR * selectors)
+        .saturating_add(BYTE * length)
+        .saturating_add((DECLARATION * (length / 2 + 1)).saturating_mul(selectors + 2));
+    (rules, reread)
 }
 
 /// The text of a `<style>`. A comment splits it; usvg joins it.
@@ -482,9 +552,10 @@ pub(super) struct Css<'a> {
     pub(super) first: u64,
     /// The most descendant combinators of a selector.
     pub(super) ancestors: u32,
-    /// Whether a selector asks for more than a name, a class, an id and what
-    /// the element is in.
-    pub(super) looks_around: bool,
+    /// Whether a selector asks for an attribute that is no class or id.
+    pub(super) attributes: bool,
+    /// Whether one asks for the element before.
+    pub(super) before: bool,
     /// The class that the element for a selector has to have.
     class: Option<&'a str>,
     /// The properties its declarations set.
@@ -510,6 +581,14 @@ impl Set {
         self.properties = self.properties.saturating_add(other.properties);
         self.bytes = self.bytes.saturating_add(other.bytes);
     }
+
+    pub(super) fn add_times(&mut self, other: Self, times: u64) {
+        self.add(Self {
+            parts: other.parts.saturating_mul(times),
+            properties: other.properties.saturating_mul(times),
+            bytes: other.bytes.saturating_mul(times),
+        });
+    }
 }
 
 impl<'a> Css<'a> {
@@ -523,7 +602,8 @@ impl<'a> Css<'a> {
             parts: 0,
             first: 0,
             ancestors: 0,
-            looks_around: false,
+            attributes: false,
+            before: false,
             class: None,
             properties: 0,
             sets: None,
@@ -763,7 +843,8 @@ impl<'a> Css<'a> {
         // Whether a name may come next.
         let mut open = true;
         while let Some(byte) = self.peek() {
-            self.looks_around |= matches!(byte, b'[' | b'+');
+            self.attributes |= byte == b'[';
+            self.before |= byte == b'+';
             let read = match byte {
                 b'*' if open => {
                     self.at += 1;
@@ -851,7 +932,7 @@ impl<'a> Css<'a> {
         }
         match &self.text[start..self.at] {
             "first-child" => {
-                self.looks_around = true;
+                self.before = true;
                 true
             }
             "link" | "visited" | "hover" | "active" | "focus" => true,
@@ -867,12 +948,6 @@ impl<'a> Css<'a> {
 
     /// Reads a list of selectors and its block.
     fn rule(&mut self) {
-        /// What a selector takes at least, a byte of one at most, and a
-        /// declaration.
-        const SELECTOR: u64 = 512;
-        const BYTE: u64 = 128;
-        const DECLARATION: u64 = 48;
-
         let start = self.at;
         let mut selectors = 0;
         let first = self.sets.as_ref().map_or(0, Vec::len);
@@ -885,7 +960,8 @@ impl<'a> Css<'a> {
             self.parts += selector.parts;
             self.first += selector.first;
             self.ancestors = self.ancestors.max(selector.ancestors);
-            self.looks_around |= selector.looks_around;
+            self.attributes |= selector.attributes;
+            self.before |= selector.before;
             if let Some(sets) = &mut self.sets {
                 let parts = selector.parts;
                 let set = Set {
