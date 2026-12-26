@@ -764,6 +764,7 @@ fn svg_safety_text_reference_spelling_matches_usvg() {
     for uses in [
         r##"<use href=" #t"/>"##.repeat(100),
         r##"<use href="#t "/>"##.repeat(100),
+        r##"<use href="#t" xlink:href="#e"/>"##.repeat(100),
         r##"<use xlink:href="#e" href="#t"/>"##.repeat(100),
         r##"<text><tref href="#e" xlink:href="#t"/></text>"##.repeat(100),
         r##"<text><tref x:href="#t"/></text>"##.repeat(100),
@@ -787,6 +788,48 @@ fn svg_safety_text_tref_does_not_stop_at_a_cycle() {
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><g id="A">{text}<text x="0" y="9"><tref href="#A"/></text></g></defs>{uses}</svg>"##
     );
     assert_eq!(size(doc.as_bytes()), Err(Error::TooMuchText));
+}
+
+#[test]
+fn svg_safety_text_in_a_cycle_is_bounded() {
+    // `a` leads to `b` and `b` back to `a`. What is counted for `b` inside `a`
+    // stops at `a`; that is not what `b` lays out where it is used itself.
+    let text = format!(r#"<text y="9">{}</text>"#, "a".repeat(1000));
+    let b = r##"<g id="b"><use href="#a"/></g>"##;
+    for a in [
+        format!(
+            r##"<filter id="f"><feImage href="#b"/></filter><g id="a">{text}<rect filter="url(#f)"/></g>"##
+        ),
+        format!(
+            r##"<mask id="m"><use href="#b"/></mask><g id="a">{text}<rect mask="url(#m)"/></g>"##
+        ),
+        format!(
+            r##"<clipPath id="c"><use href="#b"/></clipPath><g id="a">{text}<rect clip-path="url(#c)"/></g>"##
+        ),
+    ] {
+        let doc = format!(
+            r##"{OPEN}<defs>{a}{b}</defs><use href="#a"/>{}</svg>"##,
+            r##"<use href="#b"/>"##.repeat(100)
+        );
+        assert_eq!(check(&doc), Err(Error::TooMuchText), "{a}");
+    }
+}
+
+#[test]
+fn svg_safety_long_resource_links_in_a_cycle_are_bounded() {
+    // `f0` leads through 240 `href`s back to the filter it is used in, so its
+    // expansion is not kept and every use follows the links again. Each link
+    // is a step, or 18 KB take 15 million of them uncounted.
+    let links: String = (0..240)
+        .map(|i| format!(r##"<filter id="f{i}" href="#f{}"/>"##, i + 1))
+        .collect();
+    let uses = "url(#f0)".repeat(1000);
+    let a = r##"<feImage href="#a"/>"##.repeat(60);
+    let b = r##"<feImage href="#b"/>"##.repeat(66);
+    let doc = format!(
+        r##"{OPEN}{links}<filter id="f240" filter="url(#R)"/><filter id="R"><g id="a" filter="{uses}"/><g id="b">{a}</g>{b}</filter><g filter="url(#R)"/></svg>"##
+    );
+    assert_eq!(check(&doc), Err(Error::TooManyNodes));
 }
 
 #[test]
