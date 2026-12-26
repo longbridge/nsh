@@ -17,7 +17,7 @@ before.
 | Platform | What OTA does |
 | --- | --- |
 | macOS, Windows, Linux | Checks and downloads; `restartToPackage()` restarts the app into the package, or it runs from the next start |
-| iOS, Android | Checks and downloads; the package runs from the app's next cold start, and `restartToPackage()` rejects |
+| iOS, Android | Checks and downloads; `restartToPackage()` runs the package in the app's place, or it runs from the next cold start |
 | Web | Nothing to do: a deploy updates the app, and `checkForPackage()` resolves `null` |
 
 ## OTA or a new app build
@@ -311,7 +311,6 @@ rejects. This module checks for a package first, and for a new app only when the
 ```tsx
 // updates.ts
 import { openUrl, signal } from "nsh";
-import { isAvailable as canRestart } from "nsh/desktop";
 import {
   checkForPackage,
   checkForUpdate,
@@ -322,7 +321,7 @@ import {
   type AppUpdate,
 } from "nsh/updater";
 
-/** A package is downloaded and the app can restart into it (the desktops). */
+/** A package is downloaded and the app can restart into it. */
 export const packageReady = signal(false);
 /** A new app, for a change a package cannot carry. */
 export const appUpdate = signal<AppUpdate | null>(null);
@@ -331,8 +330,7 @@ export async function checkForUpdates() {
   try {
     if (await checkForPackage()) {
       await downloadPackage();
-      // iOS and Android: nothing to show, the package runs from the next cold start.
-      packageReady.set(canRestart);
+      packageReady.set(true);
     }
     // `shell`: the code is current, only the installed app is behind; offer it quietly.
     appUpdate.set(await checkForUpdate());
@@ -352,8 +350,8 @@ export async function installApp() {
 }
 ```
 
-Call `checkForUpdates()` once the app has started, and again now and then if it stays open for long. On the desktop,
-offer the restart:
+Call `checkForUpdates()` once the app has started, and again now and then if it stays open for long. Then offer the
+restart:
 
 ```tsx
 import { Text, View } from "nsh";
@@ -374,8 +372,11 @@ export function UpdateBanner() {
 }
 ```
 
-`restartToPackage()` restarts the app as `Application.restart()` does: this run quits as when the user quits it, and
-the app starts again into the package. A user who does not restart gets the package the next time they open the app.
+`restartToPackage()` ends this run as when the user quits the app and starts the package. On the desktop the app starts
+again, as with `Application.restart()`. On iOS and Android, where an app cannot start itself, the package takes its place
+in the same process: the app begins at its first screen, with everything it stored and nothing it only had in memory, so
+save an unsent draft first and restart when the user asks for it. A user who does not restart gets the package the next
+time they open the app.
 
 `runningPackage()` says what this run's code is, and `shellInfo()` what runs it: the installed app's own version and
 build and its NSH runtime. Both are for an About screen or error reports:

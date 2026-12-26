@@ -12,7 +12,7 @@ OTA（over-the-air，空中下发）更新把打包应用的 TSX 作为[签名�
 | 平台 | OTA 的行为 |
 | --- | --- |
 | macOS、Windows、Linux | 检查并下载；`restartToPackage()` 重启应用进入新包，或在下次启动时运行 |
-| iOS、Android | 检查并下载；包在应用下次冷启动时运行，`restartToPackage()` 会拒绝 |
+| iOS、Android | 检查并下载；`restartToPackage()` 让新包就地接替应用运行，或在下次冷启动时运行 |
 | Web | 无需处理：部署即更新应用，`checkForPackage()` 返回 `null` |
 
 ## OTA 还是新的应用构建
@@ -251,7 +251,6 @@ jobs:
 ```tsx
 // updates.ts
 import { openUrl, signal } from "nsh";
-import { isAvailable as canRestart } from "nsh/desktop";
 import {
   checkForPackage,
   checkForUpdate,
@@ -262,7 +261,7 @@ import {
   type AppUpdate,
 } from "nsh/updater";
 
-/** 包已下载，应用可以重启进入它（桌面端）。 */
+/** 包已下载，应用可以重启进入它。 */
 export const packageReady = signal(false);
 /** 新应用，用于包无法承载的改动。 */
 export const appUpdate = signal<AppUpdate | null>(null);
@@ -271,8 +270,7 @@ export async function checkForUpdates() {
   try {
     if (await checkForPackage()) {
       await downloadPackage();
-      // iOS 和 Android：无需提示，包在下次冷启动时运行。
-      packageReady.set(canRestart);
+      packageReady.set(true);
     }
     // `shell`: the code is current, only the installed app is behind; offer it quietly.
     appUpdate.set(await checkForUpdate());
@@ -292,7 +290,7 @@ export async function installApp() {
 }
 ```
 
-应用启动后调用一次 `checkForUpdates()`；如果应用会长时间开着，隔一段时间再调用。在桌面端提示用户重启：
+应用启动后调用一次 `checkForUpdates()`；如果应用会长时间开着，隔一段时间再调用。然后提示用户重启：
 
 ```tsx
 import { Text, View } from "nsh";
@@ -313,7 +311,7 @@ export function UpdateBanner() {
 }
 ```
 
-`restartToPackage()` 像 `Application.restart()` 一样重启应用：本次运行像用户退出时那样结束，应用再次启动并进入新包。用户不重启的话，下次打开应用时就会运行新包。
+`restartToPackage()` 像用户退出应用时那样结束本次运行，然后启动新包。在桌面端，应用会像调用 `Application.restart()` 一样重新启动。iOS 和 Android 上的应用无法自己重新启动，新包会在同一个进程中接替它：应用从第一个页面开始，已保存的数据都在，只存在于内存中的内容会丢失，所以请先保存未发送的草稿，并在用户要求时再重启。用户不重启的话，下次打开应用时就会运行新包。
 
 `runningPackage()` 说明本次运行的是哪份代码，`shellInfo()` 说明由什么来运行它：已安装应用自己的版本、构建号和 NSH 运行时。两者都可用于“关于”页面或错误报告：
 
