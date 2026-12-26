@@ -1025,8 +1025,26 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
     match block {
         Block::Paragraph { content, .. } => {
             let from = out.len();
+            // A bare <img> on a line of its own starts an HTML block. Keep
+            // it inline so it cannot consume a following nested list or fence.
+            let standalone = !indent.is_empty()
+                && matches!(content.as_slice(),
+                [Inline::Image(image)] if image.width.is_some() || image.height.is_some());
+            if standalone {
+                out.push_str("<span>");
+            }
             md_inlines(content, out);
+            if standalone {
+                out.push_str("</span>");
+            }
             escape_block_start(out, from);
+            // A hard break keeps the rest of the paragraph inside the item
+            // or quote, even when the following line starts with an HTML tag.
+            if !indent.is_empty() && out[from..].contains('\n') {
+                let lines = out[from..].replace('\n', &format!("\n{indent}"));
+                out.truncate(from);
+                out.push_str(&lines);
+            }
         }
         Block::Heading { level, content, .. } => {
             out.push_str(&"#".repeat((*level).clamp(1, 6) as usize));
@@ -1263,7 +1281,14 @@ fn md_inline(inline: &Inline, out: &mut String) {
         }
         // Markdown's own image has no size.
         Inline::Image(image) if image.width.is_some() || image.height.is_some() => {
+            let from = out.len();
             html_image(image, out);
+            // A table's backslash escape would stay in the HTML attribute.
+            if out[from..].contains('|') {
+                let escaped = out[from..].replace('|', "&#124;");
+                out.truncate(from);
+                out.push_str(&escaped);
+            }
         }
         Inline::Image(image) => {
             let _ = write!(
@@ -1611,7 +1636,8 @@ fn html_image(image: &Image, out: &mut String) {
         let _ = match length {
             Some(ImageLength::Points(points)) => write!(out, " {name}=\"{}\"", points.0),
             Some(ImageLength::Fraction(fraction)) => {
-                write!(out, " {name}=\"{}%\"", fraction.0 * 100.0)
+                let percent = (f64::from(fraction.0) * 1_000_000.).round() / 10_000.;
+                write!(out, " {name}=\"{percent}%\"")
             }
             None => Ok(()),
         };
@@ -1700,6 +1726,45 @@ mod tests {
             sel(md, "is red pa", TextSelectionFormat::Html),
             r#"<p><span style="color: #e54545">is <strong>red</strong></span> pa</p>"#
         );
+    }
+
+    #[test]
+    fn sized_images_after_a_break_stay_in_their_list_or_quote() {
+        for html in [
+            r#"<ul><li>Logo<br><img src="a.png" width="20"></li><li>next</li></ul>"#,
+            r#"<blockquote>Logo<br><img src="a.png" width="20"></blockquote><p>next</p>"#,
+        ] {
+            let source = Parser::new().html(html);
+            let copied = to_markdown(&source);
+            assert_eq!(doc(&copied), source, "{copied}");
+        }
+    }
+
+    #[test]
+    fn a_sized_image_leaves_the_following_block_intact() {
+        for next in [
+            "<ul><li>nested</li></ul>",
+            "<h2>Heading</h2>",
+            "<pre>code</pre>",
+        ] {
+            let html = format!(r#"<ul><li><img src="a.png" width="20">{next}</li></ul>"#);
+            let source = Parser::new().html(&html);
+            let copied = to_markdown(&source);
+            assert_eq!(doc(&copied).plain_text(), source.plain_text(), "{copied}");
+        }
+    }
+
+    #[test]
+    fn sized_images_keep_percentages_and_pipes_in_a_table() {
+        let source = Parser::new().html(
+            r#"<table><tr><th><img src="a.png" alt="x|y" title="A|B" width="30%" height="15%"></th></tr></table>"#,
+        );
+        let copied = to_markdown(&source);
+        assert!(
+            copied.contains(r#"alt="x&#124;y" title="A&#124;B" width="30%" height="15%""#),
+            "{copied}"
+        );
+        assert_eq!(to_markdown(&doc(&copied)), copied);
     }
 
     #[test]
