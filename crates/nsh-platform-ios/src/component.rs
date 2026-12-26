@@ -97,6 +97,12 @@ impl std::fmt::Debug for ComponentContext {
 }
 
 impl ComponentContext {
+    /// The surface's engine handle, for routing internal native events to
+    /// another node (such as a `TextView` link menu inside a `ContextMenu`).
+    pub(crate) fn control(&self) -> &EngineControl {
+        &self.control
+    }
+
     /// Emits event `name` with `data`: the handler `on<Name>` gets it.
     pub fn emit(&self, name: &str, data: JsonValue) {
         self.control.dispatch_event(

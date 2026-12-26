@@ -371,7 +371,7 @@ text_view().markdown(doc).links(TextViewLinks::Open)
 
 ## 右键菜单
 
-在桌面平台上，右键点击链接会打开一个菜单，用来打开链接或复制它的 URL：**Open Link** 与点击链接的效果相同（`onLinkPress`，设为 `links="open"` 时还会打开它），**Copy Link** 把 URL 放到剪贴板。`contextMenu` 按顺序列出菜单项，也接受应用自己的项：应用的项在视图内每次右键点击时都会显示，无论是否在链接上；选择任意一项都会报告它的 `id`，在链接上打开时还会报告链接的 `url`（`onContextMenuSelect`）。内置项有 `openLink`、`copyLink`（在链接上显示）和 `copy`（平台对选区的复制）；`label` 可替换它们自带的文字。`linkSchemes` 让菜单项只在链接的 URI scheme 属于所列之一时显示，`"path"` 匹配路径（包括 Windows 盘符路径）；带它的项只在匹配的链接上显示，不带时在任意链接上显示（内置的链接项）或始终显示（应用的项和 `copy`）。
+在桌面平台上右键点击链接，或在 iOS 和 Android 上长按链接（文本链接或链接图片），都会打开一个菜单来打开链接或复制它的 URL：**Open Link** 与点击链接的效果相同（`onLinkPress`，设为 `links="open"` 时还会打开它），**Copy Link** 把 URL 放到剪贴板。`contextMenu` 按顺序列出菜单项，也接受应用自己的项：在桌面平台上应用的项在视图内每次右键点击时都会显示（无论是否在链接上），在 iOS 和 Android 上只在链接上显示；选择任意一项都会报告它的 `id`，在链接上打开时还会报告链接的 `url`（`onContextMenuSelect`）。内置项有 `openLink`、`copyLink`（在链接上显示）和 `copy`（平台对选区的复制，仅桌面平台）；`label` 可替换它们自带的文字。`linkSchemes` 让菜单项只在链接的 URI scheme 属于所列之一时显示，`"path"` 匹配路径（包括 Windows 盘符路径）；带它的项只在匹配的链接上显示，不带时在任意链接上显示（在桌面平台上对应用的项和 `copy` 始终显示）。
 
 ```tsx tabs
 <TextView
@@ -408,7 +408,7 @@ text_view()
     })
 ```
 
-默认只有链接的两项，因此在链接之外右键点击仍显示平台自己的菜单（有选区时为 Copy 和 Select All）。`contextMenu={[]}` 把所有右键点击都交给平台。链接之外的文字是否监听右键（应用的项或 `copy` 会让它监听）在视图创建时读取；菜单项本身会跟随变化。菜单是系统菜单（`nsh/desktop` 的 `Menu.popup`），外观与各桌面平台的菜单一致。在 Web 上，指向网页的链接是 `<a href>`，由浏览器显示它自己的链接菜单。在 iOS 和 Android 上，长按仍保留平台自己的文字手势。
+默认只有链接的两项，因此在链接之外右键点击仍显示平台自己的菜单（有选区时为 Copy 和 Select All）。`contextMenu={[]}` 把所有右键点击和长按都交给平台。在桌面平台上，链接之外的文字是否监听右键（应用的项或 `copy` 会让它监听）在视图创建时读取；菜单项本身会跟随变化。菜单采用各平台的系统菜单（桌面端为 `nsh/desktop` 的 `Menu.popup`，iOS 为 `UIContextMenuInteraction`，Android 为系统弹出菜单）。在 iOS 和 Android 上，长按匹配到菜单项的链接会打开链接菜单而非选中文字（iOS 抬起链接自身文本或图片、永不加载网页，并为带主机的 URL 显示仅含源站的标题）；而在链接之外、`contextMenu={[]}` 或链接未匹配到任何项时长按仍像以往一样选择文字。在 Web 上，指向网页的链接是 `<a href>`，由浏览器显示它自己的链接菜单。
 
 <a id="render-functions"></a>
 
@@ -875,7 +875,7 @@ impl Abbreviations {
 | `searchMatches` | `.search_matches(..)` | `TextViewRange[]` | `[]` | `TextView.plainText(document)` 中以 UTF-16 码元计的范围 `{ start, end }`，作为搜索匹配项绘制在字形后面（[查找文字](#查找文字)）。 |
 | `currentSearchMatch` | `.current_search_match(..)` | `number \| null` | `null` | `searchMatches` 中哪一项（从 0 开始）是当前匹配项，绘制得更醒目。 |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | 按下链接时的行为：报告它（`onLinkPress`），设为 `"open"` 时还会在应用之外打开指向其他网站或应用的链接（[链接](#链接)）。 |
-| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]`（`{ id, label?, linkSchemes? }`） | `[{ id: "openLink" }, { id: "copyLink" }]` | 桌面平台上右键点击打开的菜单项：内置的 `openLink`、`copyLink`（在链接上）和 `copy`，以及应用自己的项（[右键菜单](#右键菜单)）。 |
+| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]`（`{ id, label?, linkSchemes? }`） | `[{ id: "openLink" }, { id: "copyLink" }]` | 桌面平台右键点击或 iOS/Android 长按链接打开的菜单项：内置的 `openLink`、`copyLink`（在链接上）和 `copy`（仅桌面），以及应用自己的项（[右键菜单](#右键菜单)）。 |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | 代码块显示其水平滚动指示器。 |
 | `codeBlockLanguageLabel` | `.code_block_language_label(..)` | `boolean` | `true` | 在终端里，代码块在代码上方标出它的语言。应用在视图外自己画了写有语言的表头时关掉它；代码仍按语言高亮。 |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | 表格显示其水平滚动指示器。 |

@@ -37,6 +37,7 @@ pub(crate) fn same_kind(a: &Prop, b: &Prop) -> bool {
         (Prop::ComponentProp(a, _), Prop::ComponentProp(b, _)) => a == b,
         (Prop::ComponentPropBinding(a, _), Prop::ComponentPropBinding(b, _)) => a == b,
         (Prop::RustProp(a, _), Prop::RustProp(b, _)) => a == b,
+        (Prop::Href(_), Prop::Href(_)) | (Prop::LinkMenu(_), Prop::LinkMenu(_)) => true,
         _ => HostProps::same_kind(a, b),
     }
 }
@@ -48,6 +49,8 @@ pub(crate) fn reset(prop: &Prop) -> Option<Prop> {
         Prop::ComponentProp(name, _) => Some(Prop::ComponentProp(name.clone(), None)),
         Prop::ComponentPropBinding(name, _) => Some(Prop::ComponentPropBinding(name.clone(), None)),
         Prop::RustProp(name, _) => Some(Prop::RustProp(name, None)),
+        Prop::Href(_) => Some(Prop::Href(None)),
+        Prop::LinkMenu(_) => Some(Prop::LinkMenu(None)),
         _ => HostProps::reset(prop),
     }
 }

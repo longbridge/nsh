@@ -25,6 +25,9 @@ use crate::{
 /// A menu item's handler.
 pub(crate) type MenuHandler = Rc<dyn Fn()>;
 
+/// A `TextView` link menu selection handler: receives `(item_id, url)`.
+pub(crate) type LinkMenuHandler = Rc<dyn Fn(&str, &str)>;
+
 /// The first id of a view's menu item.
 pub(crate) const FIRST_ID: u32 = 1 << 31;
 
@@ -63,6 +66,8 @@ pub(crate) struct ViewMenus {
     pub(crate) globals: Vec<Global>,
     /// The application menu, made on first use (under the core's runtime).
     pub(crate) app_menu: Option<super::Signal<AppMenu>>,
+    /// Lazily registered iOS `TextView` link menu handlers, keyed by menu id.
+    pub(crate) link_menus: rustc_hash::FxHashMap<u32, LinkMenuHandler>,
 }
 
 /// The application menu as the core last sent it, with the labels of the
@@ -109,6 +114,11 @@ impl ViewMenus {
                     .find(|g| g.id == id)
                     .map(|g| g.on_press.clone())
             })
+    }
+
+    /// The link menu handler registered under `id`.
+    pub(crate) fn link_menu(&self, id: u32) -> Option<LinkMenuHandler> {
+        self.link_menus.get(&id).cloned()
     }
 
     /// The tray click's handler, when `id` is its.

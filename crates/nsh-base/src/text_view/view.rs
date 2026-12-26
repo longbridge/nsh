@@ -1,17 +1,18 @@
 //! The `TextView` component: a [`Document`] shown with the primitives.
 
-use std::rc::Rc;
+use std::{cell::OnceCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
-    ResizeMode,
+    LinkMenu, PointerEvents, ResizeMode, TouchEvent,
     color::Hsla,
     desktop::MenuRole,
     element::{
         InContext, Reactive, Renderer, StyleRefinement,
-        desktop::{MenuItem, popup_menu_at},
+        desktop::{__register_link_menu, __touch_popup_menu_at, MenuItem, popup_menu_at},
     },
     geometry::{DefiniteLength, Edges, Length},
     keymap::Modifiers,
+    platform::Os,
     prelude::*,
 };
 
@@ -83,17 +84,20 @@ pub struct TextViewProps {
     /// it), while anchors in the document (`#…`) are only reported.
     #[prop(default)]
     pub links: Prop<TextViewLinks>,
-    /// The items of the menu a right click opens on the desktops, in
-    /// order. Built in: `{ id: "openLink" }` (does what a press on the link
-    /// does) and `{ id: "copyLink" }` (copies its URL), shown over a link;
-    /// `{ id: "copy" }`, the platform's Copy of the selection. Other ids are
-    /// the app's, shown everywhere in the view. Every choice is reported
+    /// The items of the menu opened by a right click on desktops or a long
+    /// press on a link on iOS and Android, in order. Built in:
+    /// `{ id: "openLink" }` (does what a press on the link does) and
+    /// `{ id: "copyLink" }` (copies its URL), shown over a link;
+    /// `{ id: "copy" }`, the platform's Copy of the selection (desktops
+    /// only). Other ids are the app's, shown everywhere in the view on
+    /// desktops and over links on iOS and Android. Every choice is reported
     /// (`onContextMenuSelect`). A `label` replaces a built-in item's own;
     /// `linkSchemes` restricts an item to links with one of those schemes,
     /// `"path"` matching paths.
     /// The default is the link's two items; `[]` leaves every right click
-    /// to the platform. Whether the text outside links listens (an item
-    /// that is not a link's) is read when the view is made.
+    /// and long press to the platform. On desktops, whether the text outside
+    /// links listens (an item that is not a link's) is read when the view is
+    /// made.
     #[prop(default = default_context_menu())]
     pub context_menu: Prop<Vec<TextViewMenuItem>>,
     /// Whether code blocks show the scroll indicator of their horizontal
@@ -231,29 +235,7 @@ impl TextViewMenuItem {
         let Some(schemes) = &self.link_schemes else {
             return url.is_some() || (self.id != Self::OPEN_LINK && self.id != Self::COPY_LINK);
         };
-        let Some(url) = url.map(str::trim) else {
-            return false;
-        };
-        if url.is_empty() || url.starts_with(['#', '?']) {
-            return false;
-        }
-        // `None`: a path (no scheme), matched by `"path"`.
-        let scheme = match url.split_once(':') {
-            Some((drive, tail)) if drive.len() == 1 && tail.starts_with(['/', '\\']) => None,
-            Some((name, _))
-                if name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
-            {
-                Some(name)
-            }
-            _ => None,
-        };
-        schemes.iter().any(|s| match scheme {
-            Some(scheme) => s.as_ref() != "path" && s.eq_ignore_ascii_case(scheme),
-            None => s.as_ref() == "path",
-        })
+        url.is_some_and(|url| link_url_matches_schemes(url, Some(schemes.as_slice())))
     }
 }
 
@@ -371,7 +353,7 @@ impl TextViewApi {
                     && m.end > range.start
             };
             let held = matches.with_untracked(|matches| {
-                let found = found.borrow();
+                let found = found.matches.borrow();
                 matches
                     .iter()
                     .enumerate()
@@ -389,9 +371,15 @@ impl TextViewApi {
     }
 }
 
-/// The texts holding each search match a view draws, by the match's place:
-/// what `revealRange` brings into view.
-type Found = Rc<std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>>;
+/// Per-`TextView` shared interior state (search match targets and the lazily
+/// registered iOS link-menu handler id) without adding an extra allocation.
+#[derive(Default)]
+struct FoundState {
+    matches: std::cell::RefCell<std::collections::HashMap<u32, ElementRef>>,
+    ios_menu_id: std::cell::Cell<Option<u32>>,
+}
+
+type Found = Rc<FoundState>;
 
 /// The rows a view shows, by their block's place: what `revealRange`
 /// brings into view for a range outside the search matches.
@@ -673,8 +661,14 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         found: found.clone(),
         blocks: blocks.clone(),
     });
+    let platform_os = os();
+    let touch_link_menu = matches!(platform_os, Os::Ios | Os::Android);
+    let touch_owner = touch_link_menu.then(Owner::current);
+    let in_context_menu = touch_link_menu && use_context::<crate::menu::InContextMenu>().is_some();
     // The text outside links listens only when the items have some for it:
-    // without a listener the platform's own menu shows there.
+    // without a listener the platform's own menu shows there. On iOS and
+    // Android `onContextMenu` is secondary-button / indirect-pointer only, so
+    // it does not interfere with touch long-press selection.
     let text_menu = context_menu(
         &props.context_menu.get_untracked(),
         None,
@@ -798,7 +792,16 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     .__pass_position(true)
                     .element_ref(&root)
                     .child(dynamic(move || {
-                        let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
+                        let cx = Cx::read(
+                            &props,
+                            cx,
+                            plugins.clone(),
+                            math_loaded,
+                            found.clone(),
+                            platform_os,
+                            touch_owner,
+                            in_context_menu,
+                        );
                         if !is_terminal()
                             && props.options.get().streaming
                             && cx.render_table_actions.is_none()
@@ -830,7 +833,16 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             if notes.is_empty() {
                 return None;
             }
-            let cx = Cx::read(&props, cx, plugins.clone(), math_loaded, found.clone());
+            let cx = Cx::read(
+                &props,
+                cx,
+                plugins.clone(),
+                math_loaded,
+                found.clone(),
+                platform_os,
+                touch_owner,
+                in_context_menu,
+            );
             cx.task.set(tasks.get());
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
@@ -963,20 +975,83 @@ struct Cx {
     link: std::cell::RefCell<Option<LinkTo>>,
     highlighter: Option<CodeHighlighter>,
     links: TextViewLinks,
+    links_prop: Prop<TextViewLinks>,
     context_menu: Vec<TextViewMenuItem>,
+    context_menu_prop: Prop<Vec<TextViewMenuItem>>,
     scope: Scope<TextViewEvent>,
-    /// The texts holding search matches (`revealRange`).
+    /// The texts holding search matches (`revealRange`) and lazy iOS menu id.
     found: Found,
+    /// Precomputed link menu strategy for this render (avoids per-link `os()`
+    /// and `context_menu` scans).
+    link_menu_mode: LinkMenuMode,
+    /// Cached `LinkMenu` shared across links in this render when no
+    /// `contextMenu` item filters by `linkSchemes`.
+    ios_shared_menu: OnceCell<Arc<LinkMenu>>,
+    /// `TextView` component owner on iOS/Android so menu handlers and popups
+    /// survive document recycles and clean up when the `TextView` unmounts.
+    touch_owner: Option<Owner>,
+    /// Whether this `TextView` sits inside a `ContextMenu` trigger on a touch
+    /// platform, where links must claim touch holds.
+    in_context_menu: bool,
+}
+
+#[derive(Clone, Copy)]
+enum LinkMenuMode {
+    Desktop,
+    Ios(TouchMenuKind),
+    Android(TouchMenuKind),
+}
+
+#[derive(Clone, Copy)]
+enum TouchMenuKind {
+    None,
+    Default,
+    Static,
+    ByScheme,
+}
+
+fn touch_menu_kind(items: &[TextViewMenuItem]) -> TouchMenuKind {
+    if is_default_touch_link_menu(items) {
+        return TouchMenuKind::Default;
+    }
+    let mut any_item = false;
+    let mut any_scheme = false;
+    for item in items {
+        if item.id == TextViewMenuItem::COPY {
+            continue;
+        }
+        any_item = true;
+        if item.link_schemes.is_some() {
+            any_scheme = true;
+        }
+    }
+    if !any_item {
+        TouchMenuKind::None
+    } else if any_scheme {
+        TouchMenuKind::ByScheme
+    } else {
+        TouchMenuKind::Static
+    }
 }
 
 impl Cx {
+    #[allow(clippy::too_many_arguments)]
     fn read(
         props: &TextViewProps,
         scope: Scope<TextViewEvent>,
         plugins: Rc<MarkdownPlugins>,
         math_loaded: Signal<bool>,
         found: Found,
+        platform_os: Os,
+        touch_owner: Option<Owner>,
+        in_context_menu: bool,
     ) -> Self {
+        let context_menu = props.context_menu.get();
+        let link_menu_mode = match platform_os {
+            Os::Ios => LinkMenuMode::Ios(touch_menu_kind(&context_menu)),
+            Os::Android => LinkMenuMode::Android(touch_menu_kind(&context_menu)),
+            _ => LinkMenuMode::Desktop,
+        };
         Self {
             classes: props.classes.get(),
             styles: props.styles.get(),
@@ -1003,9 +1078,15 @@ impl Cx {
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
             links: props.links.get(),
-            context_menu: props.context_menu.get(),
+            links_prop: props.links,
+            context_menu,
+            context_menu_prop: props.context_menu,
             scope,
             found,
+            link_menu_mode,
+            ios_shared_menu: OnceCell::new(),
+            touch_owner,
+            in_context_menu,
         }
     }
 
@@ -1024,18 +1105,166 @@ impl Cx {
         move |press: &PressEvent| press_link(scope, links, &url, press.modifiers)
     }
 
-    /// The context menu of a link to `url` (none outside links), when its
-    /// items have any for it.
-    fn link_menu(
-        &self,
-        url: Option<SharedString>,
-    ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
-        if let Some(ref href) = url
-            && !has_link_url(href)
-        {
+    /// Lazily registers the `TextView`'s iOS link-menu handler on first eligible
+    /// link so link-free `TextView`s allocate and attach nothing.
+    fn ios_menu_owner(&self) -> u32 {
+        if let Some(id) = self.found.ios_menu_id.get() {
+            return id;
+        }
+        let tv_owner = self.touch_owner.expect("iOS TextView owner");
+        let (scope, links) = (self.scope, self.links_prop);
+        let id = __register_link_menu(tv_owner, move |item, url| {
+            select_context_menu_item(
+                scope,
+                links.get_untracked(),
+                SharedString::from(item.to_owned()),
+                Some(SharedString::from(url.to_owned())),
+            );
+        });
+        self.found.ios_menu_id.set(Some(id));
+        id
+    }
+
+    /// Link menu metadata carried on eligible links for iOS's root-level
+    /// `UIContextMenuInteraction`.
+    fn ios_link_menu(&self, kind: TouchMenuKind, url: &str) -> Option<Arc<LinkMenu>> {
+        if matches!(kind, TouchMenuKind::None) || !has_link_url(url) {
             return None;
         }
-        context_menu(&self.context_menu, url, self.scope, self.links)
+        if matches!(kind, TouchMenuKind::Default | TouchMenuKind::Static) {
+            if let Some(menu) = self.ios_shared_menu.get() {
+                return Some(menu.clone());
+            }
+            let items = if matches!(kind, TouchMenuKind::Default) {
+                None
+            } else {
+                let items = touch_link_items(&self.context_menu, url);
+                if items.is_empty() {
+                    return None;
+                }
+                Some(
+                    items
+                        .into_iter()
+                        .map(|(id, label)| {
+                            (
+                                Arc::<str>::from(id.as_ref()),
+                                Arc::<str>::from(label.as_ref()),
+                            )
+                        })
+                        .collect(),
+                )
+            };
+            let owner = self.ios_menu_owner();
+            return Some(
+                self.ios_shared_menu
+                    .get_or_init(|| Arc::new(LinkMenu { owner, items }))
+                    .clone(),
+            );
+        }
+        let items = touch_link_items(&self.context_menu, url);
+        if items.is_empty() {
+            return None;
+        }
+        let owner = self.ios_menu_owner();
+        Some(Arc::new(LinkMenu {
+            owner,
+            items: Some(
+                items
+                    .into_iter()
+                    .map(|(id, label)| {
+                        (
+                            Arc::<str>::from(id.as_ref()),
+                            Arc::<str>::from(label.as_ref()),
+                        )
+                    })
+                    .collect(),
+            ),
+        }))
+    }
+
+    fn touch_link_eligible(&self, kind: TouchMenuKind, url: &str) -> bool {
+        match kind {
+            TouchMenuKind::None => false,
+            TouchMenuKind::Default | TouchMenuKind::Static => has_link_url(url),
+            TouchMenuKind::ByScheme => has_touch_link_items(&self.context_menu, url),
+        }
+    }
+
+    fn attach_touch_claim<E: Interactive>(&self, el: E) -> E {
+        if !self.in_context_menu {
+            return el;
+        }
+        let link_ref = element_ref();
+        el.element_ref(&link_ref).on_touch(move |e: &TouchEvent| {
+            crate::menu::claim_touch_hold(e, link_ref.node());
+        })
+    }
+
+    /// Attaches the platform-appropriate link context menu to an inline text
+    /// link (`for_image == false`) or a linked image view (`for_image == true`)
+    /// with a single mode check and no redundant URL copies or item scans.
+    fn attach_link_menu<E: Interactive>(&self, el: E, url: &SharedString, for_image: bool) -> E {
+        match self.link_menu_mode {
+            LinkMenuMode::Desktop => {
+                if !has_link_url(url) {
+                    return el;
+                }
+                el.when_some(
+                    context_menu(
+                        &self.context_menu,
+                        Some(url.clone()),
+                        self.scope,
+                        self.links,
+                    ),
+                    |el, menu| el.on_context_menu(menu),
+                )
+            }
+            LinkMenuMode::Ios(kind) => {
+                let Some(menu) = self.ios_link_menu(kind, url) else {
+                    return el;
+                };
+                let el = if for_image {
+                    el.__link_href(Reactive::Static(Some(url.clone())))
+                } else {
+                    el
+                };
+                self.attach_touch_claim(el.__link_menu(Some(menu)))
+            }
+            LinkMenuMode::Android(kind) => {
+                let Some(owner) = self.touch_owner else {
+                    return el;
+                };
+                if !self.touch_link_eligible(kind, url) {
+                    return el;
+                }
+                let el = self.attach_touch_claim(el);
+                let (context_menu, scope, links) = (self.context_menu_prop, self.scope, self.links);
+                let url = url.clone();
+                if for_image {
+                    // Linked image Views on Android share one handler across long
+                    // press and secondary-click/keyboard context menu (and let
+                    // Mounter.isLinkMenuBox identify TextView linked images).
+                    let open: Rc<dyn Fn(Point<Points>)> = Rc::new(move |at| {
+                        open_android_link_menu(owner, context_menu, scope, links, &url, at);
+                    });
+                    let open_ctx = open.clone();
+                    el.on_long_press(move |e: &PressEvent| open(e.page_position))
+                        .on_context_menu(move |e: &ContextMenuEvent| open_ctx(e.page_position))
+                } else {
+                    // Inline link spans on Android only receive LONG_PRESS from TextBox.
+                    el.on_long_press(move |e: &PressEvent| {
+                        open_android_link_menu(
+                            owner,
+                            context_menu,
+                            scope,
+                            links,
+                            &url,
+                            e.page_position,
+                        );
+                    })
+                }
+            }
+        }
     }
 
     /// Marks generated document chrome (list markers, task boxes, alert
@@ -1128,9 +1357,13 @@ impl Cx {
         }
         let target = element_ref();
         let found = self.found.clone();
-        found.borrow_mut().extend(held.iter().map(|&i| (i, target)));
+        found
+            .matches
+            .borrow_mut()
+            .extend(held.iter().map(|&i| (i, target)));
         cleanup(move || {
             found
+                .matches
                 .borrow_mut()
                 .retain(|i, t| !(held.contains(i) && *t == target));
         });
@@ -2853,13 +3086,12 @@ impl Cx {
                     .role(AccessibilityRole::Link)
                     .when_some(title.clone(), |t, title| t.hint(title))
                     .when_some(hint, |t, hint| t.child(hint))
-                    // Where it goes, as data for the platform (the web
-                    // draws its characters as an `<a href>`), as a `Link`
-                    // carries its `href`.
-                    .__link_href(Reactive::Static(Some(url.clone())))
-                    .when_some(self.link_menu(Some(url.clone())), |t, menu| {
-                        t.on_context_menu(menu)
-                    })
+                    // Where it goes, as data for the platform (the web draws
+                    // its characters as an `<a href>`, iOS lifts eligible link
+                    // menus via `__link_menu`).
+                    .__link_href(Reactive::Static(Some(url.clone())));
+                let el = self
+                    .attach_link_menu(el, &url, false)
                     .on_press(self.link_press(url));
                 self.part(el, Part::Link).into_element()
             }
@@ -2994,9 +3226,7 @@ impl Cx {
                 HintAt::Link,
             ))
         });
-        let link_menu = link
-            .as_ref()
-            .and_then(|(url, _)| self.link_menu(Some(url.clone())));
+        let link_url = link.as_ref().map(|(url, _)| url.clone());
         let link = link.map(|(url, _)| self.link_press(url));
         // In a link it is the link's; else a press reports the image.
         let press = Some(move |e: &PressEvent| match &link {
@@ -3031,7 +3261,7 @@ impl Cx {
                     };
                     wrapper
                         .on_press(press)
-                        .when_some(link_menu, |v, menu| v.on_context_menu(menu))
+                        .when_some(link_url, |v, url| self.attach_link_menu(v, &url, true))
                         .child(el)
                         // The view taking the press is the image's anchor.
                         .when_some(hint, |v, hint| v.child(hint.0))
@@ -3119,7 +3349,7 @@ impl Cx {
                     None => el.role(AccessibilityRole::Image),
                 };
                 let el = el
-                    .when_some(link_menu, |el, menu| el.on_context_menu(menu))
+                    .when_some(link_url, |el, url| self.attach_link_menu(el, &url, true))
                     .when_some(hint, |el, hint| el.tooltip(hint));
                 let alt = image.alt.clone();
                 return view()
@@ -3146,7 +3376,7 @@ impl Cx {
             None => el.role(AccessibilityRole::Image),
         };
         let el = el
-            .when_some(link_menu, |el, menu| el.on_context_menu(menu))
+            .when_some(link_url, |el, url| self.attach_link_menu(el, &url, true))
             .when_some(hint, |el, hint| el.tooltip(hint));
         let alt = image.alt.clone();
         view()
@@ -3217,6 +3447,185 @@ fn has_link_url(url: &str) -> bool {
     !url.trim().is_empty()
 }
 
+/// Opens the Android touch popup menu for a link under the TextView's owner.
+fn open_android_link_menu(
+    owner: Owner,
+    context_menu: Prop<Vec<TextViewMenuItem>>,
+    scope: Scope<TextViewEvent>,
+    links: TextViewLinks,
+    url: &SharedString,
+    at: Point<Points>,
+) {
+    let items = context_menu.with_untracked(|items| touch_link_items(items, url));
+    if items.is_empty() {
+        return;
+    }
+    let entries: Vec<MenuItem> = items
+        .into_iter()
+        .map(|(item_id, label)| {
+            let url = url.clone();
+            MenuItem::new(label.to_string()).on_select(move || {
+                select_context_menu_item(scope, links, item_id.clone(), Some(url.clone()));
+            })
+        })
+        .collect();
+    let menu = match link_menu_origin(url) {
+        Some(origin) => vec![MenuItem::submenu(origin, entries).inline(true)],
+        None => entries,
+    };
+    // Run under the `TextView`'s owner so the popup stays open across document
+    // edits or row recycles and closes if the `TextView` itself unmounts.
+    owner.run(|| {
+        drop(__touch_popup_menu_at(menu, at));
+    });
+}
+
+fn select_context_menu_item(
+    scope: Scope<TextViewEvent>,
+    links: TextViewLinks,
+    id: SharedString,
+    url: Option<SharedString>,
+) {
+    match (&*id, &url) {
+        (TextViewMenuItem::OPEN_LINK, Some(url)) if has_link_url(url) => {
+            press_link(scope, links, url, Modifiers::default());
+        }
+        (TextViewMenuItem::COPY_LINK, Some(url)) if has_link_url(url) => {
+            drop(set_clipboard_text(url.to_string()));
+        }
+        _ => {}
+    }
+    scope.emit(TextViewEvent::ContextMenuSelect(
+        TextViewContextMenuSelectEvent { id, url },
+    ));
+}
+
+fn menu_item_label(item: &TextViewMenuItem) -> SharedString {
+    if let Some(label) = &item.label {
+        return label.clone();
+    }
+    match item.id.as_ref() {
+        TextViewMenuItem::OPEN_LINK => SharedString::from("Open Link"),
+        TextViewMenuItem::COPY_LINK => SharedString::from("Copy Link"),
+        _ => item.id.clone(),
+    }
+}
+
+/// Whether a non-blank link `url` satisfies an item's `linkSchemes` filter
+/// (`None` matches any non-blank URL; `Some(schemes)` matches the parsed
+/// scheme case-insensitively or `"path"` for relative/drive paths, rejecting
+/// `#fragment` and `?query`).
+fn link_url_matches_schemes<S: AsRef<str>>(url: &str, schemes: Option<&[S]>) -> bool {
+    let url = url.trim();
+    if url.is_empty() {
+        return false;
+    }
+    let Some(schemes) = schemes else {
+        return true;
+    };
+    if url.starts_with(['#', '?']) {
+        return false;
+    }
+    // `None`: a path (no scheme), matched by `"path"`.
+    let scheme = match url.split_once(':') {
+        Some((drive, tail)) if drive.len() == 1 && tail.starts_with(['/', '\\']) => None,
+        Some((name, _))
+            if name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) =>
+        {
+            Some(name)
+        }
+        _ => None,
+    };
+    schemes.iter().any(|s| match scheme {
+        Some(scheme) => s.as_ref() != "path" && s.as_ref().eq_ignore_ascii_case(scheme),
+        None => s.as_ref() == "path",
+    })
+}
+
+fn is_default_touch_link_menu(items: &[TextViewMenuItem]) -> bool {
+    let mut iter = items
+        .iter()
+        .filter(|item| item.id != TextViewMenuItem::COPY);
+    matches!(
+        (iter.next(), iter.next(), iter.next()),
+        (Some(a), Some(b), None)
+            if a.id == TextViewMenuItem::OPEN_LINK
+                && a.label.is_none()
+                && a.link_schemes.is_none()
+                && b.id == TextViewMenuItem::COPY_LINK
+                && b.label.is_none()
+                && b.link_schemes.is_none()
+    )
+}
+
+fn has_touch_link_items(items: &[TextViewMenuItem], url: &str) -> bool {
+    has_link_url(url)
+        && items
+            .iter()
+            .any(|item| item.id != TextViewMenuItem::COPY && item.visible_for(Some(url)))
+}
+
+/// Items of `items` that apply to a link `url` on touch screens: selection
+/// `copy` is excluded and `linkSchemes` filters as on desktop.
+fn touch_link_items(items: &[TextViewMenuItem], url: &str) -> Vec<(SharedString, SharedString)> {
+    if !has_link_url(url) {
+        return Vec::new();
+    }
+    items
+        .iter()
+        .filter(|item| item.id != TextViewMenuItem::COPY && item.visible_for(Some(url)))
+        .map(|item| (item.id.clone(), menu_item_label(item)))
+        .collect()
+}
+
+/// Origin-only destination header for a mobile link context menu:
+/// `hint_url`'s authority head with any `user:password@` stripped, or `None`
+/// for URLs without a host (such as `mailto:`, `file:///...`, paths, or
+/// document `#anchors`).
+#[doc(hidden)]
+pub fn link_menu_origin(url: &str) -> Option<String> {
+    let (head, _) = nsh_core::open_url::hint_url(url, 128)?;
+    let sep = head.find("//")?;
+    let prefix = &head[..sep + 2];
+    let authority = &head[sep + 2..];
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, after)| after);
+    (!host_port.is_empty()).then(|| format!("{prefix}{host_port}"))
+}
+
+fn open_desktop_context_menu(
+    items: &[(SharedString, Option<SharedString>)],
+    url: &Option<SharedString>,
+    scope: Scope<TextViewEvent>,
+    links: TextViewLinks,
+    at: Point<Points>,
+) {
+    let menu = items
+        .iter()
+        .map(|(item_id, label)| {
+            let id = item_id.clone();
+            let url = url.clone();
+            let chosen = move || select_context_menu_item(scope, links, id.clone(), url.clone());
+            let entry = match item_id.as_ref() {
+                TextViewMenuItem::OPEN_LINK => MenuItem::new("Open Link"),
+                TextViewMenuItem::COPY_LINK => MenuItem::new("Copy Link"),
+                TextViewMenuItem::COPY => MenuItem::role(MenuRole::Copy),
+                other => MenuItem::new(other),
+            };
+            let entry = match label {
+                Some(label) => entry.label(label.to_string()),
+                None => entry,
+            };
+            entry.on_select(chosen)
+        })
+        .collect();
+    drop(popup_menu_at(menu, at));
+}
+
 /// None when no items apply, so the platform's own menu shows.
 fn context_menu(
     items: &[TextViewMenuItem],
@@ -3233,42 +3642,7 @@ fn context_menu(
         return None;
     }
     Some(move |e: &ContextMenuEvent| {
-        let menu = items
-            .iter()
-            .map(|(item_id, label)| {
-                let id = item_id.clone();
-                let url = url.clone();
-                let chosen = move || {
-                    match (&*id, &url) {
-                        (TextViewMenuItem::OPEN_LINK, Some(url)) if has_link_url(url) => {
-                            press_link(scope, links, url, Modifiers::default())
-                        }
-                        (TextViewMenuItem::COPY_LINK, Some(url)) if has_link_url(url) => {
-                            drop(set_clipboard_text(url.to_string()))
-                        }
-                        _ => {}
-                    }
-                    scope.emit(TextViewEvent::ContextMenuSelect(
-                        TextViewContextMenuSelectEvent {
-                            id: id.clone(),
-                            url: url.clone(),
-                        },
-                    ));
-                };
-                let entry = match item_id.as_ref() {
-                    TextViewMenuItem::OPEN_LINK => MenuItem::new("Open Link"),
-                    TextViewMenuItem::COPY_LINK => MenuItem::new("Copy Link"),
-                    TextViewMenuItem::COPY => MenuItem::role(MenuRole::Copy),
-                    other => MenuItem::new(other),
-                };
-                let entry = match label {
-                    Some(label) => entry.label(label.to_string()),
-                    None => entry,
-                };
-                entry.on_select(chosen)
-            })
-            .collect();
-        drop(popup_menu_at(menu, e.page_position));
+        open_desktop_context_menu(&items, &url, scope, links, e.page_position);
     })
 }
 
@@ -4472,5 +4846,69 @@ mod tests {
         // distinct from the built-in block variant so row state is never shared.
         let custom_table = Block::Custom(CustomNode::new("table"));
         assert_ne!(BlockKey::of(0, &blocks[6]), BlockKey::of(0, &custom_table));
+    }
+
+    #[test]
+    fn link_menu_origin_and_scheme_filter_cover_edge_cases() {
+        assert_eq!(
+            link_menu_origin("https://user:secret@example.com:8443/docs?token=1#top").as_deref(),
+            Some("https://example.com:8443")
+        );
+        assert_eq!(
+            link_menu_origin("https://very_long_username:very_long_password@example.com/x")
+                .as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            link_menu_origin("//user:pass@cdn.example.com:443/a").as_deref(),
+            Some("//cdn.example.com:443")
+        );
+        assert_eq!(link_menu_origin("mailto:ada@example.com"), None);
+        assert_eq!(link_menu_origin("file:///tmp/secret.txt"), None);
+        assert_eq!(link_menu_origin("docs/intro"), None);
+        assert_eq!(link_menu_origin("#section"), None);
+
+        let none: Option<&[&str]> = None;
+        assert!(link_url_matches_schemes("https://example.com", none));
+        assert!(!link_url_matches_schemes("   ", none));
+        assert!(link_url_matches_schemes(
+            "HTTPS://example.com",
+            Some(&["https"])
+        ));
+        assert!(link_url_matches_schemes("docs/guide.md", Some(&["path"])));
+        assert!(link_url_matches_schemes("C:/docs/a.md", Some(&["path"])));
+        assert!(!link_url_matches_schemes("#anchor", Some(&["path"])));
+        assert!(!link_url_matches_schemes("?q=1", Some(&["path"])));
+        assert!(!link_url_matches_schemes(
+            "https://example.com",
+            Some(&[] as &[&str])
+        ));
+    }
+
+    #[test]
+    fn default_touch_link_menu_and_scheme_filtering() {
+        let defaults = default_context_menu();
+        assert!(is_default_touch_link_menu(&defaults));
+        assert!(!is_default_touch_link_menu(&[]));
+        assert!(!is_default_touch_link_menu(&[TextViewMenuItem::new(
+            TextViewMenuItem::COPY,
+        )]));
+        let mut renamed = defaults.clone();
+        renamed[0].label = Some("Visit".into());
+        assert!(!is_default_touch_link_menu(&renamed));
+        let mut scoped = defaults.clone();
+        scoped[0].link_schemes = Some(vec!["https".into()]);
+        assert!(!is_default_touch_link_menu(&scoped));
+        assert_eq!(
+            touch_link_items(&scoped, "mailto:ada@example.com"),
+            vec![("copyLink".into(), "Copy Link".into())]
+        );
+        assert_eq!(
+            touch_link_items(&scoped, "https://example.com"),
+            vec![
+                ("openLink".into(), "Open Link".into()),
+                ("copyLink".into(), "Copy Link".into()),
+            ]
+        );
     }
 }

@@ -10718,6 +10718,25 @@ impl<M: TextEngine> Core<M> {
                     }
                     return true;
                 }
+                let link_menu = menus.borrow().link_menu(item);
+                if let Some(link_menu) = link_menu {
+                    let str_field = |key: &str| match payload {
+                        EventPayload::Map(entries) => entries.iter().find_map(|(k, v)| match v {
+                            crate::PayloadValue::Str(s) if *k == key => Some(s.as_str()),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    if let (Some(chosen), Some(url)) = (str_field("item"), str_field("url")) {
+                        let result = caught(|| link_menu(chosen, url));
+                        self.apply_actions();
+                        if let Err(message) = result {
+                            log::error!(target: "js", "the link menu failed: {message}");
+                        }
+                        return true;
+                    }
+                    return false;
+                }
                 let handler = menus.borrow().handler(item);
                 // An item of a menu replaced since the platform showed it.
                 if let Some(handler) = handler {

@@ -2019,6 +2019,24 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
+            Prop::LinkMenu(value) => {
+                let props = node.props.get_or_insert_default();
+                let same = match (&props.link_menu, &value) {
+                    (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a == b,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    props.link_menu = value;
+                    // Inline spans carry link menus inside their block's
+                    // `AttributedText::link_hrefs` rather than as mounted views.
+                    if node.kind == Kind::Text && node.inline {
+                        rebuild_span = true;
+                    } else {
+                        flags |= dirty::VIEW_PROPS;
+                    }
+                }
+            }
             Prop::PanActivation(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.pan_activation != value {

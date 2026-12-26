@@ -493,7 +493,24 @@ final class TouchTracker {
         for (View v = target; v != null; ) {
             if (v instanceof Node) {
                 int id = ((Node) v).nodeId();
-                if (node == null) node = v;
+                if (node == null) {
+                    node = v;
+                    if (v instanceof TextBox) {
+                        TextBox tb = (TextBox) v;
+                        if (tb.hasLinks()) {
+                            toView.reset();
+                            if (toRoot(tb, toView) && toView.invert(toView)) {
+                                point[0] = x;
+                                point[1] = y;
+                                toView.mapPoints(point);
+                                int link = tb.linkAt(point[0], point[1]);
+                                if (link >= 0 && (tb.linkEvents(link) & (1L << Native.TOUCH)) != 0) {
+                                    path.add(tb.linkNode(link));
+                                }
+                            }
+                        }
+                    }
+                }
                 if (mounter.wants(id, Native.TOUCH)) path.add(id);
             }
             if (v == root) break;

@@ -24,6 +24,8 @@ mod view;
 #[doc(hidden)]
 pub use self::formula::install as install_math;
 pub(crate) use self::parts::{merge_styles, state_part_style};
+#[doc(hidden)]
+pub use self::view::link_menu_origin;
 pub use self::{
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,

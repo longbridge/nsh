@@ -2728,6 +2728,14 @@ pub trait Interactive: Element {
         self
     }
 
+    /// Internal: attaches touch link context menu metadata ([`Prop::LinkMenu`])
+    /// to a `TextView` link for iOS's root `UIContextMenuInteraction`.
+    #[doc(hidden)]
+    fn __link_menu(mut self, menu: Option<std::sync::Arc<crate::props::LinkMenu>>) -> Self {
+        super::host::set(self.node(), Prop::LinkMenu(menu));
+        self
+    }
+
     /// How long a press must last to be a long press, in milliseconds.
     fn long_press_delay(mut self, ms: f32) -> Self {
         super::host::set(self.node(), Prop::LongPressDelay(Some(ms)));

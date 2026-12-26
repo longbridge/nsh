@@ -453,14 +453,16 @@ reported on every click with its modifier keys.
 
 ## Context menu
 
-On the desktops, a right click on a link opens a menu to open it or copy its URL: **Open Link** does what a press on
-the link does (`onLinkPress`, and opening it with `links="open"`), **Copy Link** puts its URL on the clipboard.
-`contextMenu` lists the menu's items, in order, and takes the app's own: an item of the app's shows on every right click
-in the view, over a link and outside, and a choice of any item reports its `id` and, when the menu was opened on a
+On the desktops a right click on a link — and on iOS and Android a long press on a link (text or linked image) — opens
+a menu to open it or copy its URL: **Open Link** does what a press on the link does (`onLinkPress`, and opening it with
+`links="open"`), **Copy Link** puts its URL on the clipboard. `contextMenu` lists the menu's items, in order, and takes
+the app's own: on desktops an item of the app's shows on every right click in the view, over a link and outside, while
+on iOS and Android it shows only over links; a choice of any item reports its `id` and, when the menu was opened on a
 link, its `url` (`onContextMenuSelect`). The built-in items are `openLink`, `copyLink` (shown over links) and
-`copy`, the platform's Copy of the selection; a `label` replaces their own. `linkSchemes` restricts an item to links
-with one of those URI schemes, `"path"` matching paths (including Windows drive paths); an item with it shows
-only over a matching link, and without it over every link (the built-in link items) or everywhere (the app's and `copy`).
+`copy`, the platform's Copy of the selection (desktops only); a `label` replaces their own. `linkSchemes` restricts an
+item to links with one of those URI schemes, `"path"` matching paths (including Windows drive paths); an item with it
+shows only over a matching link, and without it over every link (or everywhere on desktops for the app's items and
+`copy`).
 
 ```tsx tabs
 <TextView
@@ -498,11 +500,14 @@ text_view()
 ```
 
 The default is the link's two items, so a right click outside links keeps the platform's own menu (Copy and Select
-All over a selection). `contextMenu={[]}` leaves every right click to the platform. Whether the text outside links
-listens, which an item of the app's or `copy` asks for, is read when the view is made; the items themselves follow
-changes. The menu is the system's (`Menu.popup` of `nsh/desktop`), so it looks as each desktop's menus do. On the web,
-a link to a page is an `<a href>` and the browser shows its own menu for links. On iOS and Android a held finger keeps
-the platform's own text gestures.
+All over a selection). `contextMenu={[]}` leaves every right click and long press to the platform. On desktops, whether
+the text outside links listens, which an item of the app's or `copy` asks for, is read when the view is made; the items
+themselves follow changes. The menu is the system's (`Menu.popup` of `nsh/desktop` on desktops, `UIContextMenuInteraction`
+on iOS, and the system popup menu on Android). On iOS and Android, a long press on a link with applicable items opens
+the link menu instead of selecting its text (lifting the link's own text or image on iOS without loading the page, with
+an origin-only header for URLs with a host), while a long press outside links, with `contextMenu={[]}`, or on a link
+where no items match still selects text as usual. On the web, a link to a page is an `<a href>` and the browser shows
+its own menu for links.
 
 ## Render functions
 
@@ -1003,7 +1008,7 @@ impl Abbreviations {
 | `searchMatches` | `.search_matches(..)` | `TextViewRange[]` | `[]` | Ranges `{ start, end }` of `TextView.plainText(document)` in UTF-16 code units, drawn as search matches behind their glyphs ([Finding text](#finding-text)). |
 | `currentSearchMatch` | `.current_search_match(..)` | `number \| null` | `null` | Which of `searchMatches` (from 0) is the current one, drawn stronger. |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | What a press on a link does: reports it (`onLinkPress`), and with `"open"` also opens a link to another site or app outside the app ([Links](#links)). |
-| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]` (`{ id, label?, linkSchemes? }`) | `[{ id: "openLink" }, { id: "copyLink" }]` | The items of the menu a right click opens on the desktops: the built-in `openLink`, `copyLink` (over links) and `copy`, and the app's ([Context menu](#context-menu)). |
+| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]` (`{ id, label?, linkSchemes? }`) | `[{ id: "openLink" }, { id: "copyLink" }]` | The items of the menu opened by a right click on desktops or a long press on a link on iOS and Android: the built-in `openLink`, `copyLink` (over links) and `copy` (desktops), and the app's ([Context menu](#context-menu)). |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | Code blocks show their horizontal scroll indicator. |
 | `codeBlockLanguageLabel` | `.code_block_language_label(..)` | `boolean` | `true` | Code blocks name their language above the code in a terminal. Turn it off when the app shows the language itself, in a header of its own around the view; the code is still highlighted by its language. |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | Tables show their horizontal scroll indicator. |

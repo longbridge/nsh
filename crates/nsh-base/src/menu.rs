@@ -130,6 +130,27 @@ fn held_inside(e: &TouchEvent, me: Option<nsh_core::NodeId>) -> bool {
             .zip(point.path.iter().position(|&n| n == me))
             .is_some_and(|(inner, outer)| inner < outer)
 }
+
+/// Marker provided by [`ContextMenu`] around its trigger on touch platforms
+/// so `TextView` links only attach touch-hold claiming inside a `ContextMenu`.
+#[derive(Clone, Copy)]
+pub(crate) struct InContextMenu;
+
+/// Claims the starting finger `e` for `me` so an enclosing `ContextMenu`
+/// does not also arm its touch-hold timer on the same finger.
+pub(crate) fn claim_touch_hold(e: &TouchEvent, me: Option<nsh_core::NodeId>) {
+    if e.phase != TouchPhase::Start {
+        return;
+    }
+    let takes = e.points.len() == 1
+        && e.points[0].pointer_type != PointerType::Mouse
+        && !held_inside(e, me);
+    match (takes, me, e.points.first()) {
+        (true, Some(me), Some(p)) => HELD.set(Some((p.id, me))),
+        _ if HELD.get().is_some_and(|(_, by)| Some(by) == me) => HELD.set(None),
+        _ => {}
+    }
+}
 const SLOP: f32 = 10.0;
 /// iOS's system menu: how long a `ContextMenu`'s preview stays made after
 /// the finger lifted or was taken over without the menu coming up (a tap,
@@ -2992,6 +3013,9 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
     // The armed hold: its timer, where the finger went down, and the
     // Start's timestamp (ms on the touch's own clock).
     let hold = stored(None::<(Spawned<()>, Point<Points>, f64)>);
+    if matches!(os(), Os::Ios | Os::Android) {
+        provide_context(InContextMenu);
+    }
     let opener = change.clone();
     let disabled = props.disabled;
     view()
