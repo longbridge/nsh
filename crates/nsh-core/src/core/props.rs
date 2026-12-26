@@ -1981,6 +1981,16 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
+            Prop::LinkMenu(value) => {
+                let props = node.props.get_or_insert_default();
+                if props.link_menu != value {
+                    props.link_menu = value;
+                    flags |= dirty::VIEW_PROPS;
+                    if node.kind == Kind::Text && node.inline {
+                        rebuild_span = true;
+                    }
+                }
+            }
             Prop::PanActivation(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.pan_activation != value {

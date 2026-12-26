@@ -285,7 +285,10 @@ final class SelectableView implements SelectionHandle.Owner {
                 // A long press makes a new selection; a tap ends this one
                 // (`Mounter.touchUp`), a scroll keeps it.
                 view.removeCallbacks(longPress);
-                view.postDelayed(longPress, android.view.ViewConfiguration.getLongPressTimeout());
+                if (!text.linkWantsAt(e.getX(), e.getY(), Native.LONG_PRESS)
+                        && !text.tapsLinkMenu()) {
+                    view.postDelayed(longPress, android.view.ViewConfiguration.getLongPressTimeout());
+                }
                 break;
             case MotionEvent.ACTION_MOVE: {
                 if (extending) {

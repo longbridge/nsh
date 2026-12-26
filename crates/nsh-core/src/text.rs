@@ -804,6 +804,9 @@ pub struct LinkHref {
     pub link: u32,
     /// Its span's `href`: a URL or a path of the app's, as a `Link`'s.
     pub href: Arc<str>,
+    /// Internal: touch link context menu metadata for iOS's root link menu.
+    #[doc(hidden)]
+    pub menu: Option<Arc<crate::props::LinkMenu>>,
 }
 
 impl LinkHref {
@@ -812,7 +815,14 @@ impl LinkHref {
         Self {
             link,
             href: href.into(),
+            menu: None,
         }
+    }
+
+    /// Attaches touch link context menu metadata to this link entry.
+    pub(crate) fn with_menu(mut self, menu: Option<Arc<crate::props::LinkMenu>>) -> Self {
+        self.menu = menu;
+        self
     }
 }
 

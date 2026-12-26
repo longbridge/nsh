@@ -72,12 +72,14 @@ final class Pressable {
 
     boolean onTouchEvent(MotionEvent e) {
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            longPressed = false;
             int link = !feedbackOnly && view instanceof TextBox ? ((TextBox) view).linkAt(e.getX(), e.getY()) : -1;
             span = link >= 0;
             if (span) {
                 node = ((TextBox) view).linkNode(link);
                 nodeEvents = ((TextBox) view).linkEvents(link);
             } else {
+                nodeEvents = 0L;
                 if (!feedbackOnly && !ownWanted()) return false;
                 node = id;
             }
@@ -103,6 +105,7 @@ final class Pressable {
                 boolean inside = e.getX() >= -margin && e.getY() >= -margin
                         && e.getX() <= view.getWidth() + margin && e.getY() <= view.getHeight() + margin;
                 double moved = Math.hypot(e.getX() - downX, e.getY() - downY);
+                if (!longPressed && moved > slop) view.removeCallbacks(longPress);
                 boolean dragged = field ? moved > slop : !pressedIn && moved > slop * 4;
                 if (tracking && (!inside || dragged)) {
                     tracking = false;
@@ -125,6 +128,16 @@ final class Pressable {
                 return true;
         }
         return true;
+    }
+
+    /** Whether the current touch's hit span listens to tap events ({@code PRESS}/{@code PRESS_IN}/{@code PRESS_OUT}). */
+    boolean spanHandlesTap() {
+        return span && (wants(Native.PRESS) || wants(Native.PRESS_IN) || wants(Native.PRESS_OUT));
+    }
+
+    /** Whether a long press fired in the current touch sequence. */
+    boolean isLongPressed() {
+        return longPressed;
     }
 
     /** A responder inside took the touch: the press ends with no long press or press (`Box.cancelPress`). */
@@ -161,6 +174,7 @@ final class Pressable {
         if (!pressedIn) pressIn();
         longPressed = true;
         longOnly.longPressed();
+        if (span && view instanceof TextBox) ((TextBox) view).spanLongPressed();
         event(Native.LONG_PRESS);
     }
 

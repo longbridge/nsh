@@ -59,6 +59,16 @@ pub(crate) struct Entry {
     single_selection: bool,
 }
 
+impl Entry {
+    pub(crate) fn action(id: String, label: String) -> Self {
+        Self {
+            id,
+            label,
+            ..Self::default()
+        }
+    }
+}
+
 /// How deep submenus nest: past it, an entry's `items` are dropped, so a
 /// prop nested without end cannot exhaust the main thread's stack while the
 /// menu is parsed and made.

@@ -259,8 +259,23 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private final Box.LongOnly taps = new Box.LongOnly(this);
 
     private void forwardTaps(android.view.MotionEvent e, boolean selecting) {
-        if (selecting) taps.longPressed();
-        else taps.forward(e, press != null && mounter.handlesTap(id), mounter);
+        boolean handled = press != null && (mounter.handlesTap(id) || press.spanHandlesTap());
+        if (selecting || (press != null && press.isLongPressed())) taps.longPressed();
+        else taps.forward(e, handled, mounter);
+    }
+
+    /** A link span's long press fired: cancel any enclosing tap box forwarded by {@link #taps}. */
+    void spanLongPressed() {
+        taps.longPressed();
+    }
+
+    /**
+     * Whether {@link #taps} forwarded the current touch to a link-menu wrapper {@link Box}
+     * (a linked custom {@code renderImage} whose {@code contextMenu} matches this link).
+     */
+    boolean tapsLinkMenu() {
+        Box to = taps.target();
+        return to != null && mounter.isLinkMenuBox(to.id);
     }
 
     /** Hands the touch to the press listeners, or cancels their press once a selection took over. */
@@ -514,6 +529,12 @@ final class TextBox extends android.view.ViewGroup implements Node {
     boolean linkWants(int node, int kind) {
         int i = linkIndex(node);
         return i >= 0 && (linkEvents[i] & (1L << kind)) != 0;
+    }
+
+    /** Whether a link span under {@code (x, y)} (view coordinates) listens to {@code kind}. */
+    boolean linkWantsAt(float x, float y, int kind) {
+        int link = linkAt(x, y);
+        return link >= 0 && (linkEvents[link] & (1L << kind)) != 0;
     }
 
     /** Whether Tab stops at the link: some of its characters show, which {@code numberOfLines} can cut away. */

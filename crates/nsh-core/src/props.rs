@@ -535,6 +535,10 @@ pub struct ViewProps {
     /// span's (`TextView`'s links) goes into its block's text instead
     /// (`AttributedText::link_hrefs`).
     pub href: Option<Arc<str>>,
+    /// Internal ([`Prop::LinkMenu`]): touch link context menu metadata carried on
+    /// a `TextView` link for iOS's root `UIContextMenuInteraction`.
+    #[doc(hidden)]
+    pub link_menu: Option<Arc<LinkMenu>>,
     /// `panActivation`: the view's touch responder waits for a pan the
     /// platform recognizes.
     pub pan_activation: Option<PanActivation>,
@@ -646,6 +650,23 @@ pub struct ScrollEdgeElement {
     pub scroll_view: crate::NodeId,
     /// The edge of it the view sits at.
     pub edge: ScrollEdge,
+}
+
+/// Internal `(id, label)` entry inside [`LinkMenu`].
+#[doc(hidden)]
+pub type LinkMenuItem = (Arc<str>, Arc<str>);
+
+/// Internal: touch link context menu metadata carried on a `TextView` link
+/// (inline span or linked image) for iOS's root `UIContextMenuInteraction`.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkMenu {
+    /// Owning `TextView` root node receiving `"select"` `NativeEvent`s
+    /// (`{ id, url }`), surviving document edits/recycles while the menu is open.
+    pub owner: crate::NodeId,
+    /// Filtered `(id, label)` entries for this link, or `None` for the default
+    /// Open Link / Copy Link entries.
+    pub items: Option<Arc<[LinkMenuItem]>>,
 }
 
 impl ViewProps {
