@@ -1310,7 +1310,8 @@ impl std::fmt::Display for WebOrigin {
 /// granted by the app's capabilities, and an empty list refuses every web
 /// page. URLs of other schemes (`about:blank`, the app's own `file://`
 /// page and URL schemes) are left to the app's rules. The check runs where
-/// the platform decides a navigation, before its request is made.
+/// the platform decides a navigation, before its request is made (WebView2
+/// on Windows may have sent its `GET` by then).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WebHosts(Vec<HostPattern>);
 
