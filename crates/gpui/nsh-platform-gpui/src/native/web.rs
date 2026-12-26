@@ -34,7 +34,8 @@
 //! defines `window.nsh.postMessage(data)` (`onMessage`) in the page, not in
 //! its frames, and `postMessage()` dispatches a `message` event on the
 //! page's `window`.
-//! Top-level navigations stay within the app's `webview` capability.
+//! Top-level navigations stay within the app's `webview` capability, and so
+//! do a page's camera and microphone on macOS (`macos_media`).
 //! Events are the iOS ones: `onLoadStart` and `onNavigationStateChange`
 //! when a page starts loading, `onLoad` and `onNavigationStateChange` when
 //! it finished, `onError` when a navigation is refused (and, on Linux, when
@@ -178,6 +179,9 @@ fn always_allowed(url: &str) -> bool {
     url.starts_with("data:") || url.starts_with("about:")
 }
 
+#[cfg(all(feature = "webview", target_os = "macos"))]
+mod macos_media;
+
 #[cfg(not(feature = "webview"))]
 mod placeholder {
     use std::rc::Rc;
@@ -298,6 +302,10 @@ mod imp {
         /// Its composition surface (Linux).
         #[cfg(target_os = "linux")]
         surface: Option<linux::NativeSurface>,
+        /// Answers the page's capture requests (macOS), which WebKit asks
+        /// while this is kept.
+        #[cfg(target_os = "macos")]
+        _media: Option<objc2::rc::Retained<super::macos_media::UiDelegate>>,
         /// The geometry applied, `None` while hidden.
         shown: Cell<Option<Geometry>>,
     }
@@ -600,6 +608,8 @@ mod imp {
                     #[cfg(target_os = "linux")]
                     linux::report_failures(&webview, self.emitter.clone());
                     *self.built.borrow_mut() = Some(Built {
+                        #[cfg(target_os = "macos")]
+                        _media: self.answer_media(&webview),
                         webview: Rc::new(webview),
                         key,
                         source: p.source.clone(),
@@ -641,6 +651,28 @@ mod imp {
                     self.queued.borrow_mut().clear();
                 }
             }
+        }
+
+        /// Holds the page's `getUserMedia` to the app's `webview.media`
+        /// capability.
+        #[cfg(target_os = "macos")]
+        fn answer_media(
+            &self,
+            webview: &wry::WebView,
+        ) -> Option<objc2::rc::Retained<super::macos_media::UiDelegate>> {
+            use wry::WebViewExtMacOS as _;
+            let mtm = objc2::MainThreadMarker::new()?;
+            let surface = self.surface.clone();
+            Some(super::macos_media::answer(
+                mtm,
+                &webview.webview(),
+                move |media| {
+                    surface
+                        .upgrade()
+                        .and_then(|s| s.native.access.borrow().clone())
+                        .is_some_and(|access| access.allows_web_media(media))
+                },
+            ))
         }
 
         /// Reports the web view's navigations, loads and messages (those
