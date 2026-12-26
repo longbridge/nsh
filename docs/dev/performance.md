@@ -4,39 +4,42 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
-Typeset a text shrunk to fit at fewer scales (`nsh-core` `core/text_measure.rs` `fitted`, 2026-12-24, Apple silicon,
-release, against `c5d18c50c`): `adjustsFontSizeToFit` found a scale by bisection, typesetting the text twice at each. It
-starts at the scale the text's size suggests now, on the same 128 steps, and the fonts drawn are the same. A new typesetting
-is only part of the cost: measuring a typeset text in another width takes CoreText over half as long.
+Typeset a text shrunk to fit at fewer scales (`nsh-core` `core/text_measure.rs` `fitted`, 2026-12-26, against
+`84839165c`): `adjustsFontSizeToFit` found a scale by bisection, typesetting the text twice at each. It starts at the
+scale the text's size suggests now, on the same 128 steps, and tries the smallest as soon as an estimate does not fit,
+so that a text that fits at no scale is typeset no more often than before.
 
-`cargo test --release -p nsh-platform-macos --lib bench_shrink_to_fit -- --ignored --nocapture` (600 different texts in one
-commit, the time per text, median of five runs' medians of 9, before and after in turn; the counts include the one
-typesetting every text has):
+`cargo test --release -p nsh-platform-macos --lib bench_shrink_to_fit -- --ignored --nocapture` (Apple M4, 600 different
+texts in one commit, time per text, median of five runs' medians of 9, before and after in turn; the counts include the
+one typesetting every text has):
 
 | Text | Before | After | Typesettings before | After |
 |---|---:|---:|---:|---:|
-| One line, fits | 26.0 µs | 15.5 µs | 4 | 2 |
-| One line, shrinks | 169.6 µs | 67.1 µs | 20 | 6.6 |
-| One line, too long at the minimum | 65.7 µs | 56.7 µs | 6 | 4 |
-| Two lines, shrinks | 523.6 µs | 265.3 µs | 20 | 9.7 |
-| Two lines, most too long at the minimum | 198.7 µs | 181.7 µs | 7.1 | 5.7 |
-| A box of a fixed height, shrinks | 286.6 µs | 229.5 µs | 11 | 8 |
+| One line, fits | 21.2 µs | 11.9 µs (−44%) | 4 | 2 |
+| One line, shrinks | 162.2 µs | 62.6 µs (−61%) | 20 | 6.5 |
+| One line, too long at the minimum | 65.4 µs | 51.2 µs (−22%) | 6 | 4 |
+| Two lines, shrinks | 503.6 µs | 297.1 µs (−41%) | 20 | 11.6 |
+| Two lines, most too long at the minimum | 188.9 µs | 147.3 µs (−22%) | 7.1 | 4.8 |
+| A box of a fixed height, shrinks | 269.1 µs | 259.2 µs (−4%) | 11 | 9.9 |
+| A box of a fixed height, too long at a minimum of 0.8 | 93.7 µs | 60.8 µs (−35%) | 4 | 2 |
+| Line breaks, too long at the minimum | 188.9 µs | 158.0 µs (−16%) | 6 | 4 |
 
-A scale estimated within 24 steps of the minimum gives way to the minimum (`NEAR_SMALLEST`): without that, the two lines
-too long at the minimum took 263.8 µs, since the estimate and the scales below it were tried first.
+On Android phones, release runtime, in an app that is not debuggable and is compiled ahead of time (`cmd package
+compile`), in turn with two packages of `main` (`4e741f256`), before `84839165c` was merged: ms from an update to
+Android's frame commit callback, with 95% intervals, 20 runs, each page opened from a native one in a new `NshView`. The
+16 rows are 176 texts, 48 of them with `adjustsFontSizeToFit`; the other page is 120 texts of two lines that are cut off
+at the smallest scale:
 
-On Android phones, against `d5c9c3c45`, release runtime, in an app that is not debuggable, the two builds in turn: a screen
-of 16 rows (176 texts, 48 of them with `adjustsFontSizeToFit`) from its update to Android's frame commit callback, median of
-five runs of six, and the CPU time (UI, engine, text and render threads) of changing 120 such figures, median of three runs.
+| | 16 rows: before | Change | 95% | Too long: before | Change | 95% |
+|---|---:|---:|---:|---:|---:|---:|
+| Honor BKQ-AN00, Android 17 | 59.9 | −10.4 (−17%) | −11.0 to −9.8 | 72.6 | −11.7 (−16%) | −13.2 to −10.3 |
+| Redmi 26020RN1AC, Android 16 | 223.6 | −73.4 (−33%) | −75.8 to −71.1 | 242.1 | −60.5 (−25%) | −63.8 to −57.3 |
+| Huawei WLZ-AL10, Android 12 | 208.2 | −40.9 (−20%) | −45.3 to −36.5 | 226.5 | −28.8 (−13%) | −33.2 to −24.5 |
 
-| | 16 rows, before | after | 120 figures, before | after |
-|---|---:|---:|---:|---:|
-| Honor BKQ-AN00, Android 17 | 84 ms | 74 ms | 131 ms | 94 ms |
-| Redmi 26020RN1AC, Android 16 | 280 ms | 188 ms | 432 ms | 224 ms |
-| Huawei WLZ-AL10, Android 12 | 230 ms | 171 ms | 314 ms | 227 ms |
-
-The app `nsh test --target android` installs is debuggable, where the same took about 1.9 times as long on the Redmi (one
-run): compare its times only with each other.
+Measure a page opened on its own as well as pages in turn in one view: on the Honor the 16 rows took 6.4 ms longer after
+pages of 120 fitted texts (one batch, with an earlier revision that typesets them as often). They took 31% fewer CPU
+cycles, but at half the frequency. The app `nsh test --target android` installs is debuggable, where changing 120 such
+texts took about 1.9 times as much CPU time on the Redmi, in one run: compare its times only with each other.
 
 Prepare a paragraph of many spans in linear time (`nsh-platform-linux` `text.rs`, 2026-12-24, Linux x86_64, this crate
 optimized, against `f8eb299a8`): `natural_line_heights` walked every span, placeholder and fallback run for each run and span,
