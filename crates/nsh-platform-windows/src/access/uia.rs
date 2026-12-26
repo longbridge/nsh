@@ -4153,7 +4153,7 @@ mod tests {
             SafeArrayGetElement(sel_arr, &0, (&raw mut sel_unk).cast()).unwrap();
             let sel_range: ITextRangeProvider = sel_unk.unwrap().cast().unwrap();
             assert_eq!(sel_range.GetText(-1).unwrap().to_string(), "Report");
-            let _ = SafeArrayDestroy(sel_arr);
+            let _ = windows::Win32::System::Ole::SafeArrayDestroy(sel_arr);
 
             // Clearing the required input while Rename has focus disables Rename
             // and moves UIA focus back to the input.

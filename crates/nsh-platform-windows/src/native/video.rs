@@ -1608,7 +1608,7 @@ mod tests {
             _ => panic!("no video {id}"),
         };
         let press = |item: &VideoItem, kind| {
-            let (start, end) = bar_layout(400.0, 0.0, 0.0).scrubber.expect("scrubber");
+            let (start, end) = scrubber(400.0);
             assert!(item.pointer(&ItemPointer {
                 kind,
                 x: (start + end) / 2.0,
