@@ -62,11 +62,13 @@ impl<M: TextEngine> Core<M> {
                     self.layout.mark_dirty(layout);
                     self.needs_layout = true;
                 }
-                self.windows
-                    .entry(id)
-                    .or_default()
-                    .pending
-                    .merge(&attributes);
+                let record = self.windows.entry(id).or_default();
+                let smooth = record.smooth_wheel();
+                record.pending.merge(&attributes);
+                if record.smooth_wheel() != smooth {
+                    self.smooth_windows = true;
+                    self.smooth_stale = true;
+                }
             }
             DesktopCommand::SetQuitMode(mode) => {
                 self.quit_mode = Some(mode);
@@ -184,6 +186,9 @@ impl<M: TextEngine> Core<M> {
                 {
                     options.default_size = Some(viewport);
                 }
+                // An implicit window opens around content made already.
+                self.smooth_windows |= options.attributes.smooth_wheel == Some(true);
+                self.smooth_stale |= self.smooth_windows;
                 let size = open
                     .placement
                     .map(|p| p.bounds.size)
@@ -391,6 +396,49 @@ impl<M: TextEngine> Core<M> {
             k = n.parent;
         }
         crate::ROOT_ID
+    }
+
+    /// Gives scroll view `key` its window's `smoothWheel` where it does not
+    /// set its own; whether that changed its behavior. A view out of the
+    /// tree keeps what it has until it is put back.
+    pub(super) fn follow_smooth_wheel(&mut self, key: Key) -> bool {
+        let node = &self.nodes[key as usize];
+        // A list in its parent's viewport scrolls with the view around it.
+        if node.scroll.as_ref().is_none_or(|s| s.smooth_wheel.is_some())
+            || node.list.as_ref().is_some_and(|l| l.parent)
+        {
+            return false;
+        }
+        let window = self.window_of(key);
+        if window == crate::ROOT_ID {
+            let mut top = key;
+            while self.nodes[top as usize].parent != NO_KEY {
+                top = self.nodes[top as usize].parent;
+            }
+            if top != self.root {
+                return false;
+            }
+        }
+        let smooth = self.windows.get(&window).is_some_and(|w| w.smooth_wheel());
+        let scroll = self.nodes[key as usize].scroll.as_mut();
+        let behavior = &mut scroll.expect("a scroll view").behavior;
+        std::mem::replace(&mut behavior.smooth_wheel, smooth) != smooth
+    }
+
+    /// Gives every scroll view its window's `smoothWheel` again: a window's
+    /// changed, one opened around its content, or views moved.
+    pub(super) fn sync_smooth_wheel(&mut self) {
+        let views: Vec<Key> = self
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.scroll.is_some())
+            .map(|(key, _)| key as Key)
+            .collect();
+        for key in views {
+            if self.follow_smooth_wheel(key) && self.nodes[key as usize].created {
+                self.mark(key, dirty::SCROLL_BEHAVIOR);
+            }
+        }
     }
 
     /// The surface is in a window whose attributes its platform applies: a

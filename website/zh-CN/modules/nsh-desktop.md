@@ -205,6 +205,7 @@ let Some(doc) = open_window(
 | 行为 | `resizable`、`movable`、`minimizable`、`maximizable`、`closable` | 用户能对它做什么。应用的请求不受它们限制。 |
 | | `focusable` | 它接受键盘焦点。 |
 | | `activate` | 它打开或显示时激活应用并获得焦点。在 macOS 上，弹出窗口像 Spotlight 一样只获得焦点，不激活应用。 |
+| | `smoothWheel` | 窗口里的滚动视图随鼠标滚轮平滑滑动，包括 `Tree`、`Editor`、`Select` 等组件内部的滚动视图（默认 `false`）。自己设置了 [`smoothWheel`](../docs/scrolling.md#行为属性) 的 `Scroll` 或列表以自己的为准，设置了 `wheelMomentum` 的改为惯性滚动。 |
 | 关闭 | `closeOnPress` | 按下关闭按钮或关闭快捷键时立即关闭（`true`，默认）；`false`：应用收到 `closePress`，由应用决定何时关闭（[关闭](#关闭)）。 |
 | | `closeOnEscape`、`closeOnBlur` | 按 Escape 或失去焦点时关闭。 |
 | 层级 | `level` | `"normal"`、`"floating"`（在普通窗口之上）、`"aboveDock"`（在 Dock 和任务栏之上）、`"desktopIcon"`（macOS 上位于所有空间的桌面图标层级，Windows 上移到 z 序底部）或 `"screenSaver"`（在 macOS 弹出菜单之上）。 |

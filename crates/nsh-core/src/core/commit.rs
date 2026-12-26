@@ -326,7 +326,15 @@ impl<M: TextEngine> Core<M> {
         if !self.relators.is_empty() {
             self.sync_relations();
         }
+        if std::mem::take(&mut self.smooth_stale) {
+            self.sync_smooth_wheel();
+        }
         self.flush_dirty();
+        // The views of a text's attachments are put back as it is flushed.
+        if std::mem::take(&mut self.smooth_stale) {
+            self.sync_smooth_wheel();
+            self.flush_dirty();
+        }
         self.lap(Phase::Flush);
         let relayout = self.needs_layout;
         if relayout {

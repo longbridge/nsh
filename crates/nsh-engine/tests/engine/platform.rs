@@ -2188,3 +2188,93 @@ mount(() => <Window id="main"><App /></Window>);
         "both hear their window"
     );
 }
+
+/// `<Window smoothWheel>` and `WindowRef.set` reach the scroll views that
+/// do not set their own, one whose own goes back to `undefined` included.
+#[test]
+fn scroll_views_follow_the_smooth_wheel_of_their_window() {
+    let (_engine, rx) = crate::components::start_with(
+        r#"import { mount, Scroll, signal, View } from "nsh";
+import { currentWindow, Window } from "nsh/desktop";
+
+const smooth = signal(true);
+const own = signal<boolean | undefined>(true);
+
+function Content() {
+  const win = currentWindow();
+  const steps = [() => smooth.set(false), () => own.set(undefined), () => win.set({ smoothWheel: true })];
+  const next = () => {
+    steps.shift()?.();
+    if (steps.length) setTimeout(next, 30);
+  };
+  setTimeout(next, 30);
+  return (
+    <View>
+      <Scroll wheelLineHeight={1} />
+      <Scroll wheelLineHeight={2} smoothWheel={false} />
+      <Scroll wheelLineHeight={3} smoothWheel={own()} />
+    </View>
+  );
+}
+
+mount(() => <Window id="main" smoothWheel={smooth()}><Content /></Window>);
+"#,
+        Environment {
+            os: Os::Linux,
+            idiom: Idiom::Desktop,
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    // What each view, told by its `wheelLineHeight`, was mounted with.
+    let mut glides: [Vec<bool>; 3] = Default::default();
+    let done = |glides: &[Vec<bool>; 3]| glides[0].len() == 3 && glides[2].len() == 3;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !done(&glides)
+        && let Ok(batch) = rx.recv_deadline(deadline)
+    {
+        for item in batch.items {
+            if let MountItem::ScrollBehavior { behavior, .. } = item {
+                let of = &mut glides[behavior.wheel_line_height.0 as usize - 1];
+                if of.last() != Some(&behavior.smooth_wheel) {
+                    of.push(behavior.smooth_wheel);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        glides,
+        [
+            vec![true, false, true],
+            vec![false],
+            vec![true, false, true]
+        ]
+    );
+}
+
+/// A plain root's window opens once its content is made, which follows it.
+#[test]
+fn the_views_of_a_plain_root_follow_its_smooth_wheel() {
+    let (_engine, rx) = crate::components::start_with(
+        r#"import { mount, Scroll, View } from "nsh";
+import { currentWindow } from "nsh/desktop";
+
+mount(() => {
+  currentWindow().set({ smoothWheel: true });
+  return <View><Scroll /></View>;
+});
+"#,
+        Environment {
+            os: Os::Linux,
+            idiom: Idiom::Desktop,
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    let batch = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(batch.items.iter().any(
+        |i| matches!(i, MountItem::ScrollBehavior { behavior, .. } if behavior.smooth_wheel)
+    ));
+}

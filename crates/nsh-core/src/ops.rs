@@ -2360,13 +2360,14 @@ pub enum ScrollProp {
     ScrollsToTop(bool),
     /// `smoothWheel`: a mouse wheel's notches glide to where they point,
     /// eased in and out over 100–200 ms as Chromium's do, a run of notches
-    /// one motion (default false: the platform's own, which lands at once
-    /// on macOS and Linux and glides briefly on Windows). The desktops
+    /// one motion; false is the platform's own, which lands at once on
+    /// macOS and glides on Windows and Linux. Unset, the view
+    /// follows its window's `smoothWheel` (default false). The desktops
     /// (macOS, Windows, Linux, GPUI); iOS and Android scroll with the
     /// system's views, the web with the browser's (both ignore it), as
     /// they do when the system reduces motion.
     #[prop(js = "smoothWheel", on = SCROLLING)]
-    SmoothWheel(bool),
+    SmoothWheel(Option<bool>),
     /// `wheelMomentum`: a mouse wheel scrolls with momentum: a notch moves
     /// at once and eases to rest, a fast run goes farther by the notch and
     /// coasts on a little once it stops, and turning back stops it (default

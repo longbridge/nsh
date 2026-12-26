@@ -136,7 +136,7 @@ interface ViewabilityConfig {
 | `scrollbar` | `boolean \| ScrollbarTheme` | `true` | The scroll indicator shows: the platform's, or the app's [built-in bar](../elements/scrollbar.md#built-in-bars); an object is a theme of the view's own. |
 | `scrollable` | `boolean` | `true` | The user can scroll it. |
 | `bounces` | `boolean` | `true` | Overscroll past the edges. |
-| `smoothWheel` | `boolean` | `false` | A mouse wheel's notches glide, eased as in Chrome (the desktops). |
+| `smoothWheel` | `boolean` | the window's | A mouse wheel's notches glide, eased as in Chrome (the desktops). A list that does not set it follows its window's [`smoothWheel`](./nsh-desktop.md#attributes). |
 | `wheelMomentum` | `boolean` | `false` | A mouse wheel scrolls with momentum, coasting on after a fast run (the desktops). |
 | `wheelLineHeight` | `number` | `0` | Points a mouse wheel's line scrolls; 0 is the platform's (the desktops). |
 | `pagingEnabled` | `boolean` | `false` | Stops at multiples of the viewport. |

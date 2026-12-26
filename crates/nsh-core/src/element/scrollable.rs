@@ -112,10 +112,12 @@ pub trait Scrollable: Element {
     }
 
     /// A mouse wheel's notches glide, eased as Chromium's do, instead of the
-    /// platform's own step (default no; the desktops; TS: `smoothWheel`).
+    /// platform's own step (the desktops; TS: `smoothWheel`). Unset, it
+    /// follows its window's
+    /// ([`smooth_wheel`](crate::desktop::WindowAttributes::smooth_wheel)).
     fn smooth_wheel(mut self, on: impl IntoReactive<bool>) -> Self {
         host::bind_prop(self.node(), on, |on| {
-            Prop::Scroll(ScrollProp::SmoothWheel(on))
+            Prop::Scroll(ScrollProp::SmoothWheel(Some(on)))
         });
         self
     }
