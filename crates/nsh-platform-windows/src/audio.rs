@@ -742,9 +742,10 @@ impl Speaker {
         };
         voice.kept().push_back(samples);
         // SAFETY: calls on a live voice. The buffer points into `samples`,
-        // which the voice keeps for as long as XAudio2 may read it.
+        // which the voice keeps for as long as XAudio2 may read it. Nothing
+        // else is queued: the voice is new, its buffer ended, or `halt`
+        // flushed it.
         let started = unsafe {
-            let _ = voice.source.FlushSourceBuffers();
             let _ = voice.source.SetVolume(volume, 0);
             let _ = voice.source.SetFrequencyRatio(rate, 0);
             voice
