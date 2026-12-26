@@ -229,6 +229,8 @@ pub(crate) enum Cursor {
     Hand,
     /// The I-beam (text).
     Text,
+    /// The I-beam on its side (vertical text).
+    VerticalText,
     /// A crosshair.
     Crosshair,
     /// Four arrows.
@@ -731,6 +733,7 @@ fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::Default => Cursor::Arrow,
         C::Pointer => Cursor::Hand,
         C::Text => Cursor::Text,
+        C::VerticalText => Cursor::VerticalText,
         C::Wait => Cursor::Wait,
         C::Progress => Cursor::Progress,
         C::Help => Cursor::Help,
@@ -4477,6 +4480,7 @@ mod tests {
         assert_eq!(css_cursor(C::None), Some(Cursor::Hidden));
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));
         assert_eq!(css_cursor(C::NeswResize), Some(Cursor::ResizeNesw));
+        assert_eq!(css_cursor(C::VerticalText), Some(Cursor::VerticalText));
         // Dividers keep their barred cursors; edges get plain arrows (#4535).
         assert_eq!(css_cursor(C::ColResize), Some(Cursor::ResizeColumn));
         assert_eq!(css_cursor(C::RowResize), Some(Cursor::ResizeRow));
