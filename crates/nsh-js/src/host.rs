@@ -3333,6 +3333,61 @@ const report = (v) => text(String(v));
     }
 
     #[test]
+    fn gpu_view_keeps_a_renderers_own_error_events_and_props() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { gpuView } from "nsh";
+            globalThis.seen = [];
+            globalThis.views = [
+                gpuView("scene", { props: [] })({ onError: e => seen.push(e.message) }),
+                ...["error", "Error"].map(name =>
+                    gpuView("scene", { props: [], events: [name] })({ onError: e => seen.push(e.code) })
+                ),
+                gpuView("scene", { props: ["onError"] })({ onError: "retry" })
+            ];"#,
+        )
+        .unwrap();
+        let ops = ops(&host);
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::SetProp { prop: nsh_core::Prop::ComponentProp(name, Some(value)), .. }
+                if &**name == "onError" && value == "retry"
+        )));
+        let views: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::GpuView,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(views.len(), 4);
+        for &id in &views {
+            host.dispatch_event(
+                id,
+                EventKind::Error,
+                &EventPayload::Error {
+                    message: "GPU unavailable".into(),
+                },
+            );
+        }
+        for (&id, name) in views[1..3].iter().zip(["error", "Error"]) {
+            host.dispatch_event(
+                id,
+                EventKind::NativeEvent,
+                &EventPayload::Native {
+                    name: name.into(),
+                    data: serde_json::json!({ "code": name }),
+                },
+            );
+        }
+        let seen: Vec<String> = host.cx.with(|cx| cx.globals().get("seen").unwrap());
+        assert_eq!(seen, ["GPU unavailable", "error", "Error"]);
+    }
+
+    #[test]
     fn a_pointerless_press_has_no_clicks() {
         // A keyboard or assistive technology activation (#2506) must not
         // read as a click at the origin: `clickCount` 0, as the DOM's

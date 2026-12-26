@@ -3868,13 +3868,18 @@ nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry(), trading]);
 
 `gpuView` gives you a component whose box your own Rust code draws with [wgpu](https://wgpu.rs), on every frame it needs one: a drawing of hundreds of thousands of lines, a 3D model, a simulation, at the display's rate. The renderer runs on a render thread, never in JS and never on the main thread, and its frames are shown under the view's children like a background, clipped to its rounded corners, scrolled and overlapped like any view.
 
+Use `onError={({ message }) => …}` to show a fallback if the renderer name is not registered or the GPU cannot start. On native platforms it also reports a renderer panic. In Rust, use `.on_error(|event: &GpuViewErrorEvent| …)`. If `spec.props` lists `onError` or `spec.events` lists `error` or `Error`, `onError` belongs to the renderer and receives no framework errors.
+
+On Android, if a window cannot accept frames, the view waits for a replacement and resumes drawing without calling `onError`. Losing the GPU device after startup does not trigger `onError` either. GPUI does not draw GPU views or report rendering errors.
+
 ```ts
 function gpuView<P extends object = {}, E extends object = {}>(
   name: string,
   spec: NativeComponentSpec<P, E>,
 ): (props: GpuViewProps<P, E>) => JSX.Element;
 
-type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
+type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E> &
+  Omit<{ onError?: (e: { message: string }) => void }, keyof P | keyof NativeEventHandlers<E>>;
 ```
 
 `name` is a renderer your app's Rust crate registers; `spec` lists its props and events as [`nativeComponent`](#nativecomponent)'s does. Each prop is sent to the renderer when it changes, and a prop bound to an animated value moves it on every frame without JS. Children are drawn over the renderer's frame.

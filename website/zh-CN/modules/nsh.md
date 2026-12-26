@@ -3669,13 +3669,18 @@ nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry(), trading]);
 
 `gpuView` 给你一个组件，它的区域由你自己的 Rust 代码用 [wgpu](https://wgpu.rs) 绘制，需要出帧时每帧绘制一次：几十万条线段的图纸、3D 模型、仿真，都能跟上显示器的刷新率。渲染器运行在渲染线程上，不经过 JS，也不占用主线程；它的帧像背景一样显示在视图的子元素下面，按圆角裁剪，像其他视图一样滚动和层叠。
 
+如果渲染器名称未注册或 GPU 无法初始化，可以在 `onError={({ message }) => …}` 中切换到备用画面。原生平台上的渲染器发生 panic 时也会触发这个回调。Rust 中使用 `.on_error(|event: &GpuViewErrorEvent| …)`。如果 `spec.props` 包含 `onError`，或 `spec.events` 包含 `error` 或 `Error`，`onError` 仍由渲染器使用，不接收框架错误。
+
+在 Android 上，如果当前窗口无法显示渲染结果，视图会等新窗口就绪后恢复绘制，不触发 `onError`。运行中丢失 GPU 设备也不会触发 `onError`。GPUI 不绘制 GPU 视图，也不报告渲染错误。
+
 ```ts
 function gpuView<P extends object = {}, E extends object = {}>(
   name: string,
   spec: NativeComponentSpec<P, E>,
 ): (props: GpuViewProps<P, E>) => JSX.Element;
 
-type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E>;
+type GpuViewProps<P, E> = ViewProps & P & NativeEventHandlers<E> &
+  Omit<{ onError?: (e: { message: string }) => void }, keyof P | keyof NativeEventHandlers<E>>;
 ```
 
 `name` 是应用的 Rust crate 注册的渲染器；`spec` 列出它的属性和事件，与 [`nativeComponent`](#nativecomponent) 相同。每个属性在变化时发送给渲染器；绑定到动画值的属性每帧更新，不经过 JS。子元素绘制在渲染器的帧之上。

@@ -796,7 +796,7 @@ pub(crate) const NATIVE_EXPORTS: &[Item] = &[
         "gpuView",
         Export::Function(gpu_view, 2),
         Ts::function(
-            "A component for the GPU views drawn by the renderer a UI set registered as\n`name` (Rust `gpu_renderer(\"gallery/scene\", …)` of `nsh-gpu` in the app's\n`#[native_module]` function): its renderer draws the box with the GPU on a\nthread of its own, every frame it needs, under the view's children. It\ntakes every prop of a `View`, its own props `P` (sent to the renderer;\nan animated value reaches it on every frame it changes, without JS) and\nhandlers of the events `E` it emits. Where nothing is registered under\n`name`, or the device has no GPU, it draws nothing of its own.",
+            "A component for the GPU views drawn by the renderer a UI set registered as\n`name` (Rust `gpu_renderer(\"gallery/scene\", …)` of `nsh-gpu` in the app's\n`#[native_module]` function): its renderer draws the box with the GPU on a\nthread of its own, every frame it needs, under the view's children. It\ntakes every prop of a `View`, its own props `P` (sent to the renderer;\nan animated value reaches it on every frame it changes, without JS) and\nhandlers of the events `E` it emits. Where nothing is registered under\n`name`, or the device has no GPU, it draws nothing of its own.\nUse `onError` to show a fallback.",
             &[
                 "<P extends object = {}, E extends object = {}>(name: string, spec: NativeComponentSpec<P, E>): (props: GpuViewProps<P, E>) => JSX.Element",
             ],
@@ -826,8 +826,15 @@ export type NativeComponentProps<P, E> = Omit<ViewProps, "children" | "ref"> & {
 /** The props of a GPU view (`gpuView`): a view's, with its children over
  * what the renderer draws, the renderer's own props `P` (numbers and
  * colors may be animated values, which reach it without JS) and handlers
- * of its events `E`. */
-export type GpuViewProps<P, E> = Omit<ViewProps, "ref"> & { ref?: ViewRef | ((node: ViewRef) => void) } & { [K in keyof P]: NonNullable<P[K]> extends number | string ? P[K] | AnimatedNode : P[K] } & NativeEventHandlers<E>;
+ * of its events `E`. A renderer's own `onError` prop or event takes
+ * precedence over the framework handler. */
+export type GpuViewProps<P, E> = Omit<ViewProps, "ref"> & { ref?: ViewRef | ((node: ViewRef) => void) } & { [K in keyof P]: NonNullable<P[K]> extends number | string ? P[K] | AnimatedNode : P[K] } & NativeEventHandlers<E> & Omit<{
+  /** No renderer was registered under this name, the GPU could not start,
+   * or the renderer panicked on a native platform. Losing a running device
+   * does not trigger this callback. GPUI does not draw GPU views or report
+   * rendering errors. */
+  onError?: (e: { message: string }) => void;
+}, keyof P | keyof NativeEventHandlers<E>>;
 
 /** What a native component takes and emits. */
 export interface NativeComponentSpec<P, E> {

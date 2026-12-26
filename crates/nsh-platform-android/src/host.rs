@@ -3157,12 +3157,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     if !gpu_events.is_empty()
         && let Some(control) = host.control()
     {
-        for (id, name, data) in gpu_events {
-            control.dispatch_event(
-                id,
-                EventKind::NativeEvent,
-                EventPayload::Native { name, data },
-            );
+        for (id, kind, payload) in gpu_events {
+            control.dispatch_event(id, kind, payload);
         }
     }
     if !refusals.is_empty()
