@@ -1318,7 +1318,10 @@ impl Host {
             for rejection in rejections {
                 let mut text = String::new();
                 if let Ok(reason) = rejection.reason(&cx) {
-                    console::format_value(&reason, &mut text);
+                    // Stopped by the VM: what there is of it is reported.
+                    if console::format_value(&reason, &mut text).is_err() {
+                        cx.catch();
+                    }
                 }
                 // An error without a stack ends with its empty line.
                 text.truncate(text.trim_end().len());
@@ -5675,6 +5678,29 @@ source.set(2);"#,
         host.collect_garbage();
         assert!(logs::take().is_empty());
         assert_eq!(host.pending_rejections(), 0);
+    }
+
+    /// Describing a value that is not JSON throws inside the VM: left pending,
+    /// the exception was the result of the next `import()`.
+    #[test]
+    fn what_a_log_throws_does_not_reach_the_next_import() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"const loop = {};
+            loop.self = loop;
+            console.error(loop);
+            import("os").then(() => { globalThis.loaded = true; });"#,
+        )
+        .unwrap();
+        assert!(host.eval_script("t", "loaded").unwrap());
+        assert_eq!(logs::take(), ["[object Object]"]);
+
+        host.eval_source("const loop = {}; loop.self = loop; Promise.reject(loop);")
+            .unwrap();
+        assert_eq!(logs::take(), ["unhandled rejection: [object Object]"]);
+        assert!(!host.has_exception());
+        host.eval_source(r#"import "zlib";"#).unwrap();
     }
 
     #[test]
