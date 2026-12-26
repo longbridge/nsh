@@ -527,8 +527,18 @@ impl Ctx {
         }
     }
 
+    /// AppKit changed what the editor shows: the shader pictures holding it
+    /// are taken again. A blinking caret does not come here, so an input at
+    /// rest costs an effect around it nothing.
+    fn shows_anew(&self) {
+        if let Some((_, view, _)) = self.get() {
+            crate::shader::editor_changed(&view);
+        }
+    }
+
     /// A text view's text scrolled, or its size or the viewport's changed.
     fn scrolled(&self) {
+        self.shows_anew();
         if let Some((surface, view, input)) = self.get() {
             report_scroll(&surface, &view, &input);
         }
@@ -606,6 +616,7 @@ impl Ctx {
     /// (unmarking leaves the text as it is: the selection or the commands
     /// that unmark come here too).
     fn composition_changed(&self) {
+        self.shows_anew();
         let Some(input) = self.input.upgrade() else {
             return;
         };
@@ -694,6 +705,7 @@ impl Ctx {
 
     /// The caret or selection may have moved.
     fn selection_changed(&self) {
+        self.shows_anew();
         let Some((surface, view, input)) = self.get() else {
             return;
         };
@@ -856,6 +868,7 @@ impl Ctx {
 
     /// Focus entered or left the editor.
     fn focus_changed(&self, focused: bool) {
+        self.shows_anew();
         let Some((surface, view, input)) = self.get() else {
             return;
         };
@@ -2414,6 +2427,17 @@ define_text_view!(
             window.convertRectToScreen(self.convertRect_toView(visible, None))
         }
 
+        /// The spelling checker answered, a little after the text changed:
+        /// nothing else says that the underlines came or went.
+        #[unsafe(method(setSpellingState:range:))]
+        fn set_spelling_state(&self, state: objc2_foundation::NSInteger, range: NSRange) {
+            // SAFETY: NSTextView's own method, with the arguments it was given.
+            let _: () = unsafe { msg_send![super(self), setSpellingState: state, range: range] };
+            if let Some(cx) = self.ivars().get() {
+                cx.shows_anew();
+            }
+        }
+
         /// A paste (Edit > Paste, Command+V, the context menu): reported,
         /// and its text pasted as `pasteBehavior` says.
         #[unsafe(method(paste:))]
@@ -2956,6 +2980,17 @@ define_text_view!(
                     msg_send![super(self), setMarkedText: string, selectedRange: selected, replacementRange: replacement]
                 };
             });
+        }
+
+        /// The spelling checker answered, a little after the text changed:
+        /// nothing else says that the underlines came or went.
+        #[unsafe(method(setSpellingState:range:))]
+        fn set_spelling_state(&self, state: objc2_foundation::NSInteger, range: NSRange) {
+            // SAFETY: NSTextView's own method, with the arguments it was given.
+            let _: () = unsafe { msg_send![super(self), setSpellingState: state, range: range] };
+            if let Some(cx) = field_ctx(self) {
+                cx.shows_anew();
+            }
         }
 
         /// A paste (Edit > Paste, Command+V, the context menu): reported,
@@ -5416,6 +5451,32 @@ fn sync_view(view: &NshView, lifted: &mut bool) {
     }
 }
 
+/// Lays out and draws the editors of `views` that show, all in visible
+/// windows, for a picture taken before AppKit's own pass of this turn. Only
+/// the window's display puts the layers a text view just made into the
+/// tree, once the view is laid out: a view's own display leaves them out.
+/// It draws what is due, which that pass then finds done.
+pub(crate) fn draw_now(views: Vec<NshView>) {
+    let pads: Vec<_> = views
+        .iter()
+        .filter_map(|view| Some(view.state().input.as_ref()?.pad.clone()))
+        .filter(|pad| !pad.isHiddenOrHasHiddenAncestor())
+        .filter_map(|pad| Some((pad.window()?, pad)))
+        .collect();
+    for (_, pad) in &pads {
+        pad.layoutSubtreeIfNeeded();
+    }
+    for (window, _) in &pads {
+        window.displayIfNeeded();
+    }
+}
+
+/// `window` became the key one or no longer is: AppKit colors the selection
+/// of its focused input anew and shows or hides the caret.
+pub(crate) fn window_key_changed(window: &objc2_app_kit::NSWindow) {
+    let _ = with_focused(window, |_, cx| cx.shows_anew());
+}
+
 /// The view's own box (its content space starts at its top left).
 fn bounds_of(frame: Bounds<Points>) -> Bounds<Points> {
     Bounds {
@@ -5474,6 +5535,7 @@ fn surroundings(view: &NshView, bounds: Bounds<Points>, content: Bounds<Points>)
 fn set_hidden(input: &InputState, hidden: bool) {
     if input.pad.isHidden() != hidden {
         input.pad.setHidden(hidden);
+        input.cx.shows_anew();
     }
 }
 
@@ -5598,6 +5660,7 @@ fn place(view: &NshView, input: &InputState) {
             }
         }
     }
+    input.cx.shows_anew();
 }
 
 /// The insertion point at UTF-16 offset `at` in `text_view`'s coordinates,
@@ -5828,6 +5891,7 @@ fn clip_pad(input: &InputState, clips: Vec<PadClip>) {
     if *input.clips.borrow() == clips {
         return;
     }
+    input.cx.shows_anew();
     input.pad.setWantsLayer(true);
     let layer = input.pad.layer().expect("a layer-backed input pad");
     let mut mask: Option<Retained<CALayer>> = None;
@@ -6002,10 +6066,12 @@ fn place_pad(
                 if current.rect != rect || !beside {
                     host.set_raised(&input.pad, rect, lifted.anchor.ns());
                     current.rect = rect;
+                    input.cx.shows_anew();
                 }
                 if (current.alpha - alpha).abs() > 1e-4 {
                     input.pad.setAlphaValue(alpha as CGFloat);
                     current.alpha = alpha;
+                    input.cx.shows_anew();
                 }
             }
         } else {
@@ -6043,6 +6109,7 @@ fn place_pad(
         None => host.set_native(&input.pad, rect),
     }
     fit_bounds();
+    input.cx.shows_anew();
     input.pad.setAlphaValue(alpha as CGFloat);
     *input.lift.borrow_mut() = target.map(|l| Lift {
         host: objc2::rc::Weak::new(l.host.ns()),
@@ -6121,6 +6188,7 @@ pub(crate) fn animated(view: &NshView) {
         }
         Editor::Area { view, .. } => view.setTextColor(Some(&color)),
     }
+    input.cx.shows_anew();
 }
 
 /// A growing input already reveals its selection in `place`. A constrained
