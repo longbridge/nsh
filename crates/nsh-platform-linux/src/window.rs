@@ -367,7 +367,9 @@ headerbar.nsh-window-controls:backdrop {
   padding: 0;
   min-width: 0;
   min-height: 0;
+  transition: none;
 }
+windowcontrols.nsh-reading-theme, windowcontrols.nsh-reading-theme * { transition: none; }
 ";
 
 mod controls_bar {
@@ -1307,20 +1309,32 @@ fn apply_scheme(surface: &Surface, id: NodeId) {
 /// (WhiteSur, Dracula, Nordic, Orchis mac) hide symbolic glyphs with
 /// `color: transparent` and are left untouched.
 pub(crate) fn controls_scheme(controls: &gtk::WindowControls, dark: bool) {
+    // A transition starts at the color before: right after a theme switch,
+    // that is the other theme's. It is off until the buttons are styled with
+    // the class they keep, so that nothing fades from the colors read here.
+    controls.add_css_class("nsh-reading-theme");
     controls.remove_css_class("nsh-on-dark");
     controls.remove_css_class("nsh-on-light");
+    if !hides_glyphs(controls) {
+        controls.add_css_class(if dark { "nsh-on-dark" } else { "nsh-on-light" });
+        hides_glyphs(controls);
+    }
+    controls.remove_css_class("nsh-reading-theme");
+}
+
+/// Whether a button's glyph is transparent. It reads the color of each
+/// button and glyph, which styles them all now.
+fn hides_glyphs(controls: &gtk::WindowControls) -> bool {
+    let mut hidden = false;
     let mut child = controls.first_child();
     while let Some(button) = child {
-        if button.color().alpha() == 0.0
-            || button
-                .first_child()
-                .is_some_and(|img| img.color().alpha() == 0.0)
-        {
-            return;
+        let glyph = button.first_child();
+        for widget in [Some(&button), glyph.as_ref()].into_iter().flatten() {
+            hidden |= widget.color().alpha() == 0.0;
         }
         child = button.next_sibling();
     }
-    controls.add_css_class(if dark { "nsh-on-dark" } else { "nsh-on-light" });
+    hidden
 }
 
 /// Whether the app's content is dark (its appearance).

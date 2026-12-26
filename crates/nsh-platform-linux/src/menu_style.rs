@@ -454,6 +454,76 @@ mod tests {
         });
     }
 
+    /// The theme can change while the app runs. The choice is made for the
+    /// new one, though its transition starts at the old one's color.
+    #[test]
+    fn controls_scheme_reads_the_new_theme_through_its_transition() {
+        crate::gtk_test::run(|| {
+            let display = gdk::Display::default().expect("a display");
+            let app = gtk::CssProvider::new();
+            app.load_from_string(&css(&Tokens::default()));
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &app,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+            let theme = gtk::CssProvider::new();
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &theme,
+                gtk::STYLE_PROVIDER_PRIORITY_SETTINGS + 1,
+            );
+            let sheet = |color: &str| {
+                format!(
+                    "headerbar windowcontrols button, headerbar windowcontrols button:backdrop, \
+                     headerbar windowcontrols button > image {{ \
+                       color: {color}; transition: color 10s linear; \
+                     }}"
+                )
+            };
+            let (artwork, glyphs) = (sheet("transparent"), sheet("#ffffff"));
+
+            let bar = crate::window::ControlsBar::new(gtk::PackType::Start);
+            let controls = bar.controls();
+            controls.set_decoration_layout(Some("close,minimize,maximize:"));
+            let window = gtk::Window::new();
+            window.set_child(Some(&bar));
+            theme.load_from_string(&artwork);
+            window.present();
+            let ctx = glib::MainContext::default();
+            let settle = || {
+                // Frames pass: a transition starts at the last one's color.
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(100);
+                while std::time::Instant::now() < until {
+                    ctx.iteration(false);
+                }
+            };
+            let glyph = || {
+                let image = controls
+                    .first_child()
+                    .and_then(|button| button.first_child());
+                image.expect("a button with a glyph").color()
+            };
+            settle();
+            crate::window::controls_scheme(&controls, false);
+            let mut seen = vec![(controls.has_css_class("nsh-on-light"), glyph().alpha())];
+            for theme_css in [&glyphs, &artwork] {
+                settle();
+                theme.load_from_string(theme_css);
+                crate::window::controls_scheme(&controls, false);
+                seen.push((controls.has_css_class("nsh-on-light"), glyph().alpha()));
+            }
+            // The transitions are the theme's again.
+            let reading = controls.has_css_class("nsh-reading-theme");
+            window.close();
+            gtk::style_context_remove_provider_for_display(&display, &theme);
+            gtk::style_context_remove_provider_for_display(&display, &app);
+
+            assert_eq!(seen, [(false, 0.0), (true, 1.0), (false, 0.0)]);
+            assert!(!reading);
+        });
+    }
+
     /// A menu of one item is as tall as the item: the scrolled window
     /// around the items is not held taller by its vertical scrollbar.
     #[test]
