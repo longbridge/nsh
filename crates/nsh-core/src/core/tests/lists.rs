@@ -1318,6 +1318,41 @@ fn a_list_in_a_page_of_a_hidden_stack_keeps_its_window_and_cells() {
 }
 
 #[test]
+fn a_cell_leaves_its_list_under_a_layout_animation() {
+    let mut c = core();
+    thousand_rows(&mut c);
+    c.commit();
+    let cell = bind_cell_with_child(&mut c);
+    c.begin_mount_turn();
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: ROOT_ID,
+                command: Command::LayoutAnimation(crate::LayoutAnimation::EASE_IN_EASE_OUT),
+            },
+            // What it shows goes first, then the cell itself.
+            Op::Remove {
+                parent: cell,
+                child: 200,
+            },
+            Op::Remove {
+                parent: 2,
+                child: cell,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let removed: Vec<_> = (batch.items.iter())
+        .filter_map(|m| match m {
+            MountItem::Remove { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removed, [200, cell]);
+}
+
+#[test]
 fn list_cells_unbound_before_they_are_placed_are_hidden() {
     let mut c = core();
     thousand_rows(&mut c);

@@ -158,7 +158,8 @@ impl<M: TextEngine> Core<M> {
                 return true;
             }
             if let Some(CellSlot::Item(slot)) = node.slot
-                && let Some(list) = &self.nodes[node.parent as usize].list
+                && let Some(list) =
+                    (self.nodes.get(node.parent as usize)).and_then(|p| p.list.as_ref())
                 && (list.slots.get(slot as usize)).is_some_and(|s| s.ready().is_none())
             {
                 return true;

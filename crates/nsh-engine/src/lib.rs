@@ -7379,10 +7379,11 @@ fn keep_last_sets(
     };
     let mut before_focus = Vec::new();
     let mut repeated = false;
-    let mut under = 0;
+    let (mut under, mut numbers) = (0, 0);
     for (k, item) in frame.iter().enumerate() {
         if let MountItem::LayoutAnimation(animation) = item {
             under = number(animation);
+            numbers = numbers.max(under);
         } else if let Some(key) = sets_whole(item, under) {
             repeated |= last.insert(key, k).is_some();
         } else if let MountItem::Command {
@@ -7390,9 +7391,11 @@ fn keep_last_sets(
             command: Command::Focus | Command::FocusInPlace,
         } = *item
         {
-            // Its frame, style and events: what a focus depends on.
-            let sets = [(0, id, under), (2, id, 0), (4, id, 0)];
-            before_focus.extend(sets.iter().filter_map(|key| last.remove(key)));
+            // Its frame (under any layout animation), style and events: what a
+            // focus depends on.
+            let frames = (0..=numbers).map(|under| (0, id, under));
+            let sets = frames.chain([(2, id, 0), (4, id, 0)]);
+            before_focus.extend(sets.filter_map(|key| last.remove(&key)));
         }
     }
     if !repeated {
@@ -8013,7 +8016,7 @@ mod tests {
             command: Command::Focus,
         };
         // Each item as its view, and where its frame is (`None`: events,
-        // or the focus).
+        // the focus, or a layout animation).
         let kept = |mut frame: Vec<MountItem>| -> Vec<(char, u32, f32)> {
             super::keep_last_sets(&mut frame, &mut Default::default());
             frame
@@ -8022,6 +8025,7 @@ mod tests {
                     MountItem::Frame { id, frame } => ('f', *id, frame.origin.y.0),
                     MountItem::Events { id, .. } => ('e', *id, 0.0),
                     MountItem::Command { id, .. } => ('c', *id, 0.0),
+                    MountItem::LayoutAnimation(_) => ('a', 0, 0.0),
                     _ => unreachable!(),
                 })
                 .collect()
@@ -8059,6 +8063,15 @@ mod tests {
             kept(frame),
             [('f', 4, 2.0), ('e', 4, 0.0), ('c', 4, 0.0), ('c', 4, 0.0)]
         );
+        // Whichever layout animation the focus comes under.
+        let [at_once, eased] = [Default::default(), nsh_core::LayoutAnimation::LINEAR];
+        let mut frame = vec![MountItem::LayoutAnimation(at_once)];
+        frame.extend(set(4, 1.0));
+        frame.extend([MountItem::LayoutAnimation(eased), focus(4)]);
+        frame.push(MountItem::LayoutAnimation(at_once));
+        frame.extend(set(4, 2.0));
+        let frames: Vec<_> = kept(frame).into_iter().filter(|m| m.0 == 'f').collect();
+        assert_eq!(frames, [('f', 4, 1.0), ('f', 4, 2.0)]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
