@@ -522,6 +522,23 @@ pub fn next_cluster(s: &str, at: usize) -> usize {
 
 /// The start of the cluster ending at `at`.
 pub fn prev_cluster(s: &str, at: usize) -> usize {
+    // Two ordinary characters have a boundary between them. Check both
+    // sides: even an ASCII letter can follow a joiner. Leave out the CJK
+    // tone marks and the voicing marks of fullwidth and halfwidth kana.
+    fn ordinary(c: char) -> bool {
+        matches!(c as u32,
+            0x20..=0x02FF | 0x3000..=0x3029 | 0x3030..=0x3098
+            | 0x309B..=0x9FFF | 0xAC00..=0xD7A3 | 0xFF01..=0xFF9D)
+    }
+
+    let mut chars = s[..at].char_indices().rev();
+    if let Some((last, c)) = chars.next()
+        && ordinary(c)
+        && chars.next().is_some_and(|(_, left)| ordinary(left))
+    {
+        return last;
+    }
+
     // Clusters are found forward from the line's start: flags pair up from
     // there.
     let start = s[..at].rfind('\n').map_or(0, |i| i + 1);
@@ -907,6 +924,28 @@ mod tests {
         m.insert("pasted", None);
         m.undo();
         assert_eq!(m.text(), "ac");
+    }
+
+    #[test]
+    fn backward_steps_agree_with_forward_steps_in_mixed_text() {
+        for s in [
+            "Hello，世界！ひらがな",
+            "a\r\nb\ne\u{301}x",
+            "a\u{200d}\r\u{301}",
+            "中\u{302a}か\u{3099}ｶ\u{ff9e}!",
+            "🇨🇳🇯🇵🇨xy",
+            "👨\u{200d}👩\u{200d}👧!❤️x",
+            "a\u{200d}bक्\u{200d}ष가\u{11a8}",
+            "\u{600}0x ｶ\u{ff9e} あ\u{3099}",
+        ] {
+            let mut at = 0;
+            assert_eq!(prev_cluster(s, at), 0);
+            while at < s.len() {
+                let next = next_cluster(s, at);
+                assert_eq!(prev_cluster(s, next), at, "{s:?} at {next}");
+                at = next;
+            }
+        }
     }
 
     #[test]
