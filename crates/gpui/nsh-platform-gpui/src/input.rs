@@ -72,9 +72,9 @@ use nsh_core::{
     geometry::Points,
     input::{
         self, AuxClickTracker, Candidate, CrossScroll, Gate, Grab, GrabOptions, HitArea, Link,
-        PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, TOUCHPAD_IDLE, VelocityTracker,
-        WheelLatch, WheelStep, ZOOM_IDLE, ZOOM_NOTCH, has_press, laid_out, latch_holds,
-        touchpad_wait, transforms,
+        PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, ScrollShare, TOUCHPAD_IDLE,
+        VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE, ZOOM_NOTCH, has_press, laid_out,
+        latch_holds, touchpad_wait, transforms,
     },
     platform::InputModality,
     scroll::wheel_glide::Notches,
@@ -3555,17 +3555,13 @@ fn touchpad_target(
     let delta = nsh_core::geometry::point(Points(dx), Points(dy));
     let takes = |v: &NshView| takes_delta(v, delta);
     let target = input::scroll_target(views.clone(), delta.x, delta.y, scroll_axis, takes);
-    input::touchpad_target(views, target, delta, scroll_axis, takes_delta, pans_freely)
+    input::touchpad_target(views, target, delta, scroll_axis, takes_delta, scroll_share)
 }
 
-/// Whether a touchpad scroll can move `view` together with one across it.
-fn pans_freely(view: &NshView) -> bool {
-    view.kind() == ViewKind::Scroll
-        && view
-            .state()
-            .scroll
-            .as_ref()
-            .is_some_and(|s| s.behavior.pans_freely())
+/// What `view` takes of a touchpad scroll (a multiline field's text has one
+/// to itself).
+fn scroll_share(view: &NshView) -> ScrollShare {
+    (view.state().scroll.as_ref()).map_or(ScrollShare::Alone, |s| s.behavior.scroll_share())
 }
 
 /// The axis `view` scrolls along (horizontal or not), if it scrolls.
@@ -3738,6 +3734,11 @@ fn wheel_input(
                 );
                 (w.view.clone(), step)
             };
+            if let Some(by) = step.turned {
+                input.wheel.borrow_mut().take();
+                crate::scroll::wheel_end(surface, &view, 0.0, 0.0);
+                return wheel_input(surface, x, y, by.x.0, by.y.0, time, kind);
+            }
             if !phased {
                 watch_touchpad(surface);
             }
@@ -4022,7 +4023,7 @@ fn touchpad_hold(surface: &Rc<Surface>, x: f32, y: f32, time: f64) {
     };
     // The innermost is held; those around it (a table's rows around its
     // columns) may glide too.
-    for around in views.filter(pans_freely) {
+    for around in views.filter(|v| scroll_share(v) == ScrollShare::Axis) {
         crate::scroll::catch(surface, &around);
     }
     let mut wheel = Wheel::new(view.clone(), CrossScroll::default(), time, true);
@@ -4999,6 +5000,30 @@ mod tests {
             assert!(pan(&surface, 2.0, 10.0, 1000.0 + f64::from(i)));
         }
         assert_eq!(at(&rows, &columns), (0.0, 100.0));
+    }
+
+    #[test]
+    fn the_first_points_say_whether_a_row_that_swipes_has_a_scroll() {
+        for (events, moved) in [
+            ([(1.0, 0.0), (0.0, 2.0), (0.0, 12.0)], (0.0, 14.0)),
+            ([(0.0, 1.0), (2.0, 0.0), (12.0, 0.0)], (14.0, 1.0)),
+        ] {
+            let (surface, list, row) = two_axes();
+            row.state_mut()
+                .scroll
+                .as_mut()
+                .unwrap()
+                .behavior
+                .snap_offsets = vec![Points(0.0)];
+            for (i, (dx, dy)) in events.into_iter().enumerate() {
+                let time = 1000.0 + i as f64;
+                let touchpad = WheelInput::Touchpad { phased: true };
+                assert!(wheel_input(&surface, 100.0, 100.0, dx, dy, time, touchpad));
+            }
+            let x = row.state().scroll.as_ref().unwrap().x.0;
+            let y = list.state().scroll.as_ref().unwrap().y.0;
+            assert_eq!((x, y), moved);
+        }
     }
 
     #[test]

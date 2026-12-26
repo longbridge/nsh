@@ -69,7 +69,7 @@ use nsh_core::{
     geometry::point,
     input::{
         self, AuxClickTracker, Candidate, CrossScroll, Gate, Grab, GrabOptions, HitArea, Link,
-        PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, TOUCHPAD_IDLE, TapCounter,
+        PAN_SLOP, PRESS_SLOP, Pinch, SCROLL_PRESS_DELAY, ScrollShare, TOUCHPAD_IDLE, TapCounter,
         VelocityTracker, WheelLatch, WheelStep, ZOOM_IDLE, ZOOM_NOTCH, has_press, laid_out,
         latch_holds, touchpad_wait, transforms,
     },
@@ -4661,12 +4661,9 @@ fn touchpad_target(
     let delta = nsh_core::geometry::point(Points(dx), Points(dy));
     let takes = |v: &NshView| takes_delta(v, delta);
     let target = input::scroll_target(views.clone(), delta.x, delta.y, scroll_axis, takes);
+    // A multiline input's text has a scroll to itself.
     input::touchpad_target(views, target, delta, scroll_axis, takes_delta, |v| {
-        v.kind() == ViewKind::Scroll
-            && v.state()
-                .scroll
-                .as_ref()
-                .is_some_and(|s| s.behavior.pans_freely())
+        (v.state().scroll.as_ref()).map_or(ScrollShare::Alone, |s| s.behavior.scroll_share())
     })
 }
 
@@ -4840,6 +4837,13 @@ fn wheel_input(
                 let delta = nsh_core::geometry::point(Points(dx), Points(dy));
                 (w.view.clone(), w.cross.step(delta, takes_delta))
             };
+            if let Some(by) = step.turned {
+                let turned = input.wheel.borrow_mut().take();
+                if let Some(w) = turned {
+                    settle_wheel(surface, &w);
+                }
+                return wheel_input(surface, x, y, by.x.0, by.y.0, time, kind);
+            }
             if step.own != nsh_core::Point::default() {
                 scroll_wheel(surface, &view, step.own.x.0, step.own.y.0);
             }
@@ -6664,6 +6668,26 @@ mod tests {
             assert!(pan(&surface, 2.0, 10.0, 1000.0 + f64::from(i)));
         }
         assert_eq!(at(&rows, &columns), (0.0, 100.0));
+    }
+
+    #[test]
+    fn the_first_points_say_whether_a_row_that_swipes_has_a_scroll() {
+        for (events, moved) in [
+            ([(1.0, 0.0), (0.0, 2.0), (0.0, 12.0)], (0.0, 14.0)),
+            ([(0.0, 1.0), (2.0, 0.0), (12.0, 0.0)], (14.0, 1.0)),
+        ] {
+            let (surface, list, row) = two_axes();
+            let state = &mut *row.state_mut();
+            state.scroll.as_mut().unwrap().behavior.snap_offsets = vec![Points(0.0)];
+            for (i, (dx, dy)) in events.into_iter().enumerate() {
+                let time = 1000.0 + i as f64;
+                let touchpad = WheelInput::Touchpad;
+                assert!(wheel_input(&surface, 100.0, 100.0, dx, dy, time, touchpad));
+            }
+            let x = row.state().scroll.as_ref().unwrap().x.0;
+            let y = list.state().scroll.as_ref().unwrap().y.0;
+            assert_eq!((x, y), moved);
+        }
     }
 
     #[test]

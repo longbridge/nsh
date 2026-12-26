@@ -171,6 +171,8 @@ mod screen_density;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod screenshot_images;
 #[cfg(target_os = "macos")]
+mod scroll_direction;
+#[cfg(target_os = "macos")]
 mod scroll_hover;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod scroll_indicator_hold;
@@ -570,6 +572,8 @@ fn main() {
                 window_hover::run();
             } else if std::env::var_os("NSH_NESTED_BOUNCE_CHECK_ONLY").is_some() {
                 nested_bounce::run();
+            } else if std::env::var_os("NSH_SCROLL_DIRECTION_CHECK_ONLY").is_some() {
+                scroll_direction::run();
             } else if std::env::var_os("NSH_NESTED_INDICATOR_CHECK_ONLY").is_some() {
                 nested_indicator::run();
             } else if std::env::var_os("NSH_PRESS_MOMENTUM_CHECK_ONLY").is_some() {
@@ -731,6 +735,7 @@ fn main() {
                 selection_menu::run();
                 selection_press::run();
                 nested_bounce::run();
+                scroll_direction::run();
                 nested_indicator::run();
                 nested_run_loop::run();
                 backdrop_text::run();

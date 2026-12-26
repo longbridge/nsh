@@ -18,7 +18,7 @@ use nsh_core::{
     MountBatch, MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size,
     StickyCell, ViewKind,
     element::{ClipboardItem, PropEnum},
-    input::{HitArea, hit_area},
+    input::{HitArea, ScrollShare, hit_area},
     keymap::Keystroke,
 };
 
@@ -4663,12 +4663,12 @@ impl Screen {
         let target = nsh_core::input::scroll_target(views.clone(), delta.x, delta.y, axis, |id| {
             takes(id, delta)
         });
-        let joins = |&id: &NodeId| {
+        let share = |&id: &NodeId| {
             self.scroll(id)
-                .is_some_and(|scroll| scroll.behavior.pans_freely())
+                .map_or(ScrollShare::Alone, |scroll| scroll.behavior.scroll_share())
         };
         let Some((view, mut cross)) =
-            nsh_core::input::touchpad_target(views, target, delta, axis, takes, joins)
+            nsh_core::input::touchpad_target(views, target, delta, axis, takes, share)
         else {
             return Vec::new();
         };
