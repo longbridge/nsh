@@ -3945,7 +3945,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             mouse_moves: Vec::new(),
             mouse_moved: None,
             key_path: Vec::new(),
-            sets_seen: FxHashMap::default(),
+            sets_seen: SetsSeen::default(),
             resized: None,
             roots_resized: Vec::new(),
             screen: ScreenLengths {
@@ -5354,8 +5354,8 @@ struct State<M: TextEngine> {
     /// The views a key transition reaches: the core fills it, and the
     /// engine notifies each (a buffer reused between events).
     key_path: Vec<NodeId>,
-    /// [`keep_last_sets`]'s buffer, reused.
-    sets_seen: FxHashMap<(u8, NodeId, u32), usize>,
+    /// [`keep_last_sets`]'s buffers, reused.
+    sets_seen: SetsSeen,
     /// The viewport size a resize set this turn ([`MountSink::resized`]).
     resized: Option<Size<Points>>,
     /// The roots [`EngineControl::set_root_size`] sized this turn, each
@@ -7362,19 +7362,17 @@ fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::Mount
 /// focused in between keeps what was last set before its focus too: a
 /// platform may refuse a focus to a view without an area, or one that takes
 /// no focus yet, and nothing asks again once the later item places it. Once
-/// per turn, with `last` the reused buffer.
-fn keep_last_sets(
-    frame: &mut Vec<nsh_core::MountItem>,
-    last: &mut FxHashMap<(u8, NodeId, u32), usize>,
-) {
+/// per turn, with `seen` the reused buffers.
+fn keep_last_sets(frame: &mut Vec<nsh_core::MountItem>, seen: &mut SetsSeen) {
     use nsh_core::{Command, LayoutAnimation, MountItem};
+    let SetsSeen { last, replaced } = seen;
     last.clear();
+    replaced.clear();
     // The run of items under one layout animation, by number, and the one
     // it interrupts to apply something at once.
     let mut run = (0, None);
     let mut interrupted = None;
     let mut runs = 0;
-    let mut replaced = Vec::new();
     for (k, item) in frame.iter().enumerate() {
         if let MountItem::LayoutAnimation(animation) = item {
             let animation = Some(*animation);
@@ -7405,12 +7403,21 @@ fn keep_last_sets(
         return;
     }
     replaced.sort_unstable();
-    let mut replaced = replaced.into_iter().peekable();
+    let mut replaced = replaced.drain(..).peekable();
     let mut k = 0;
     frame.retain(|_| {
         k += 1;
         replaced.next_if_eq(&(k - 1)).is_none()
     });
+}
+
+/// What [`keep_last_sets`] works with.
+#[derive(Default)]
+struct SetsSeen {
+    /// The last item that sets each part ([`sets_whole`]), by its place.
+    last: FxHashMap<(u8, NodeId, u32), usize>,
+    /// The items a later one replaces.
+    replaced: Vec<usize>,
 }
 
 /// The part of a view an item sets whole, and the view: of two such items
