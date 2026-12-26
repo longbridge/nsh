@@ -857,8 +857,7 @@ fn construct_request(cx: Ctx, new_target: Raw, input: Raw, init: Raw) -> R<V> {
     };
     let signal = match source_signal {
         Some(s) => {
-            let g = js::global(cx);
-            let abort_signal = js::get(cx, g.raw(), "AbortSignal")?;
+            let abort_signal = super::constructor(cx, Class::AbortSignal)?;
             let list = js::new_array(cx, vec![s])?;
             js::invoke(cx, abort_signal.raw(), "any", &[list.raw()])?
         }
@@ -1025,8 +1024,7 @@ native!(
         let list = headers(cx, h.raw())?.list.clone();
         let headers = new_headers(cx, list, Guard::None)?;
         let signal = request(cx, this)?.signal.clone_ref();
-        let g = js::global(cx);
-        let abort_signal = js::get(cx, g.raw(), "AbortSignal")?;
+        let abort_signal = super::constructor(cx, Class::AbortSignal)?;
         let list = js::new_array(cx, vec![signal])?;
         let signal = js::invoke(cx, abort_signal.raw(), "any", &[list.raw()])?;
         let data = {

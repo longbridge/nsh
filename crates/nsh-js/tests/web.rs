@@ -109,6 +109,58 @@ fn lazy_globals_work_on_a_closed_global_object() {
     }
 }
 
+/// What an app defines in place of a lazy global before it reads any is the
+/// app's: the first read of another one leaves it, an accessor too.
+#[test]
+fn an_apps_own_property_for_a_lazy_global_survives_the_first_read() {
+    for harden in [false, true] {
+        let host = Host::with_options(HostOptions {
+            harden,
+            ..HostOptions::default()
+        })
+        .unwrap();
+        let out = run(
+            &host,
+            r#"
+            const own = (name) => Object.getOwnPropertyDescriptor(globalThis, name);
+            const define = (name, property) => Object.defineProperty(globalThis, name, property);
+            const out = [];
+            // A polyfill, with a setter of its own or NSH's.
+            define("fetch", { get: () => "mine", set: undefined, configurable: true });
+            define("Headers", { get: () => "mine" });
+            // Around NSH's own.
+            let reads = 0;
+            const { get } = own("URL");
+            define("URL", { get() { reads++; return get.call(this); } });
+            // Only the setter.
+            let assigned;
+            define("Request", { set(value) { assigned = value; } });
+            define("Response", { value: "mine" });
+            define("AbortSignal", { get: () => "mine" });
+            delete globalThis.Blob;
+
+            out.push(new Event("ok").type, typeof own("Event").value);
+            out.push(fetch, own("fetch").set === undefined, Headers, Response, typeof Blob);
+            out.push(new URL("https://a.b/c").pathname, reads);
+            globalThis.Request = "assigned";
+            out.push(assigned, typeof globalThis.Request);
+            Headers = "again";
+            out.push(Headers);
+            // NSH's own classes do not use the app's.
+            const Request = own("Request").get();
+            const { signal } = new AbortController();
+            out.push(new Request("https://a.b/c", { signal }).clone().signal.aborted, AbortSignal);
+            globalThis.out = out;
+            "#,
+        );
+        assert_eq!(
+            out,
+            r#"["ok","function","mine",true,"mine","mine","undefined","/c",1,"assigned","function","again",false,"mine"]"#,
+            "harden: {harden}"
+        );
+    }
+}
+
 /// The accessor of a lazy global, which an app may take and keep, gives the
 /// global's value wherever it is: also as the global's own getter again.
 #[test]

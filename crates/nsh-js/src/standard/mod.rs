@@ -2,6 +2,8 @@
 //!
 //! Portable LLRT modules run in the same QuickJS VM on every platform.
 //! Browser I/O uses host Web APIs; pure standard modules stay upstream-owned.
+#[cfg(feature = "crypto")]
+use rquickjs::module::{Declarations, Exports, ModuleDef};
 use rquickjs::{Ctx, Error, Module, Result, Value, object::Accessor, qjs};
 
 use crate::web::{js, web};
@@ -46,7 +48,7 @@ pub(crate) fn load<'js>(cx: &Ctx<'js>, name: &str) -> Result<Module<'js>> {
     match name {
         "buffer" => declare!(quickjs_jit_stdlib::buffer::BufferModule),
         #[cfg(feature = "crypto")]
-        "crypto" => declare!(bounds::CryptoModule),
+        "crypto" => declare!(CryptoModule),
         #[cfg(not(target_arch = "wasm32"))]
         "path" => declare!(quickjs_jit_stdlib::path::PathModule),
         #[cfg(target_arch = "wasm32")]
@@ -112,6 +114,9 @@ pub(crate) fn install<'js>(cx: &Ctx<'js>) -> Result<()> {
                 .configurable()
                 .enumerable(),
             )?;
+            let raw = cx.as_raw().as_ptr();
+            let accessor = accessor(cx, name)?.expect("just defined");
+            web(raw).standard_accessors.push((name, accessor));
         }
     }
     Ok(())
@@ -132,11 +137,28 @@ fn keep<'js>(cx: &Ctx<'js>, name: &'static str, value: &Value<'js>) {
     web(raw).standard_globals.push((name, value));
 }
 
+/// Global `name`'s own property when it is an accessor.
+fn accessor(cx: &Ctx<'_>, name: &str) -> Result<Option<js::Accessor>> {
+    let raw = cx.as_raw().as_ptr();
+    js::own_accessor(raw, js::global(raw).raw(), name).map_err(|js::Throw| Error::Exception)
+}
+
+/// Whether global `name` is still the accessor [`install`] defined.
+fn is_lazy(cx: &Ctx<'_>, name: &str) -> Result<bool> {
+    let Some(now) = accessor(cx, name)? else {
+        return Ok(false);
+    };
+    let accessors = &web(cx.as_raw().as_ptr()).standard_accessors;
+    Ok(accessors.iter().any(|(n, a)| *n == name && a.same(&now)))
+}
+
 /// Installs the group of `name` with `install`, unless it was already. The
 /// accessors are removed first, so the installation's own assignments define
 /// plain properties. Where they could not (the app froze, sealed or
 /// otherwise closed `globalThis`), the accessors stay to be assigned, and the
-/// values replace those that can go.
+/// values replace those that can go. What the app made of a name (its own
+/// property, or none) makes room for the installation, then is put back. One
+/// that is not configurable cannot: the installation's assignment throws.
 fn install_lazy(
     cx: &Ctx<'_>,
     name: &str,
@@ -156,22 +178,74 @@ fn install_lazy(
     let names = LAZY[index].0;
     let global = js::global(raw);
     // SAFETY: a live object, no proxy.
-    if unsafe { qjs::JS_IsExtensible(raw, global.raw()) } > 0 {
-        for name in names {
-            js::delete(raw, global.raw(), name).map_err(|js::Throw| Error::Exception)?;
+    let extensible = unsafe { qjs::JS_IsExtensible(raw, global.raw()) } > 0;
+    let mut apps = Vec::new();
+    let make = || {
+        for &name in names {
+            let lazy = is_lazy(cx, name)?;
+            if !lazy {
+                apps.push(own_property(cx, name)?);
+            }
+            if extensible {
+                js::delete(raw, global.raw(), name)
+            } else if !lazy {
+                // It could not be put back once deleted.
+                js::define(raw, global.raw(), name, js::V::undefined(), true)
+            } else {
+                Ok(())
+            }
+            .map_err(|js::Throw| Error::Exception)?;
         }
-    }
-    install(cx)?;
-    for &name in names {
-        if let Some(value) = installed(cx, name) {
-            let value = js::V::dup(raw, value.as_raw());
-            js::define(raw, global.raw(), name, value, true)
-                .map_err(|js::Throw| Error::Exception)?;
-        } else {
-            keep(cx, name, &cx.globals().get(name)?);
+        install(cx)?;
+        for &name in names {
+            if let Some(value) = installed(cx, name) {
+                let value = js::V::dup(raw, value.as_raw());
+                js::define(raw, global.raw(), name, value, true)
+                    .map_err(|js::Throw| Error::Exception)?;
+            } else {
+                keep(cx, name, &cx.globals().get(name)?);
+            }
         }
+        Ok(())
+    };
+    let made = make();
+    // Each of them, also after an error.
+    apps.into_iter()
+        .map(OwnProperty::restore)
+        .fold(made, Result::and)
+}
+
+/// The `crypto` module. LLRT's exports the global `crypto`, which may be the
+/// app's: it is NSH's while the module evaluates.
+#[cfg(feature = "crypto")]
+struct CryptoModule;
+
+#[cfg(feature = "crypto")]
+impl ModuleDef for CryptoModule {
+    fn declare(declare: &Declarations) -> Result<()> {
+        bounds::CryptoModule::declare(declare)
     }
-    Ok(())
+
+    fn evaluate<'js>(cx: &Ctx<'js>, exports: &Exports<'js>) -> Result<()> {
+        with_installed(cx, "crypto", || bounds::CryptoModule::evaluate(cx, exports))
+    }
+}
+
+/// Runs `f` while lazy global `name` is what it was installed with, then puts
+/// back what the app made of it. (The app's stays where `globalThis` is
+/// frozen or sealed.)
+#[cfg(feature = "crypto")]
+fn with_installed<T>(cx: &Ctx<'_>, name: &'static str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let raw = cx.as_raw().as_ptr();
+    let property = own_property(cx, name)?;
+    if let Some(value) = installed(cx, name) {
+        let value = js::V::dup(raw, value.as_raw());
+        js::define(raw, js::global(raw).raw(), name, value, true)
+            .map_err(|js::Throw| Error::Exception)?;
+    }
+    let result = f();
+    property.restore()?;
+    result
 }
 
 /// `Buffer` and the LLRT state every standard module returning buffers
@@ -372,6 +446,79 @@ mod tests {
                 .unwrap_or_else(|e| panic!("harden: {harden}, {lock}: {e:?}"));
             }
         }
+    }
+
+    /// As the web globals:
+    /// `an_apps_own_property_for_a_lazy_global_survives_the_first_read`.
+    #[test]
+    fn an_apps_own_property_survives_its_groups_installation() {
+        for harden in [false, true] {
+            for close in ["", "Object.preventExtensions(globalThis);"] {
+                for first in [
+                    "CryptoKey",
+                    "check((await import('crypto')).webcrypto === nsh(), 'module')",
+                ] {
+                    let host = Host::with_options(HostOptions {
+                        harden,
+                        ..HostOptions::default()
+                    })
+                    .unwrap();
+                    host.eval_source(&format!(
+                        r#"
+                        const check = (ok, what) => {{ if (!ok) throw Error(what); }};
+                        const define = (name, property) => Object.defineProperty(globalThis, name, property);
+                        const own = (name) => Object.getOwnPropertyDescriptor(globalThis, name);
+                        const nsh = own('crypto').get;
+                        const crypto = () => 'mine';
+                        define('crypto', {{ get: crypto, set: undefined }});
+                        define('Crypto', {{ value: 'mine', enumerable: false }});
+                        const {{ get }} = own('process');
+                        define('process', {{ get: () => get.call(globalThis) }});
+                        const wrapper = own('process').get;
+                        {close}
+                        {first};
+                        check(typeof CryptoKey === 'function' && 'value' in own('CryptoKey'), 'CryptoKey');
+                        check(own('crypto').get === crypto && own('crypto').set === undefined, 'crypto');
+                        check(globalThis.crypto === 'mine', 'crypto value');
+                        check(Crypto === 'mine' && !own('Crypto').enumerable, 'Crypto');
+                        check(nsh().randomUUID().length === 36, "NSH's crypto");
+                        check(typeof process.nextTick === 'function' && process === process, 'process');
+                        check(own('process').get === wrapper, 'process accessor');
+                        "#
+                    ))
+                    .unwrap_or_else(|e| panic!("harden: {harden}, {close} {first}: {e:?}"));
+                }
+            }
+        }
+    }
+
+    /// The `crypto` module is NSH's also when the app assigned the global.
+    #[test]
+    fn the_crypto_module_loads_after_the_global_was_assigned() {
+        hardened()
+            .eval_source(
+                r#"
+                const nsh = crypto;
+                globalThis.crypto = 'mine';
+                const module = await import('crypto');
+                if (module.webcrypto !== nsh || module.randomBytes(4).length !== 4) throw Error('module');
+                if (crypto !== 'mine') throw Error('global');
+                "#,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_deleted_standard_global_stays_deleted() {
+        hardened()
+            .eval_source(
+                r#"
+                delete globalThis.crypto;
+                if (typeof CryptoKey !== 'function') throw Error('CryptoKey');
+                if ('crypto' in globalThis) throw Error('back');
+                "#,
+            )
+            .unwrap();
     }
 
     #[test]
