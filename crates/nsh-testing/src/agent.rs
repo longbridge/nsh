@@ -3443,25 +3443,28 @@ impl Agent {
         if !self.scene.clock_held() {
             return Ok(gesture());
         }
+        let mut at = Instant::now();
+        let mut move_to = |now: Instant| {
+            let ms = now.saturating_duration_since(at).as_millis() as u64;
+            at += Duration::from_millis(ms);
+            self.scene
+                .move_clock(nsh_dev::protocol::ClockChange::RunFor { ms })
+        };
         std::thread::scope(|s| {
-            let mut last = Instant::now();
-            let gesture = s.spawn(gesture);
-            let moved = loop {
+            let gesture = s.spawn(|| (gesture(), Instant::now()));
+            loop {
                 std::thread::sleep(FRAME);
-                let done = gesture.is_finished();
-                let ms = last.elapsed().as_millis() as u64;
-                last += Duration::from_millis(ms);
-                let moved = self
-                    .scene
-                    .move_clock(nsh_dev::protocol::ClockChange::RunFor { ms });
-                if done || moved.is_err() {
-                    break moved;
+                if gesture.is_finished() {
+                    break;
                 }
-            };
-            let done = gesture
+                move_to(Instant::now())?;
+            }
+            let (done, ended) = gesture
                 .join()
                 .unwrap_or_else(|e| std::panic::resume_unwind(e));
-            moved.map(|()| done)
+            // No further, however long the app took over the last frame:
+            // the test moves the clock from there.
+            move_to(ended).map(|()| done)
         })
     }
 
@@ -4094,6 +4097,10 @@ mod tests {
 
     #[component]
     fn Rows() -> impl IntoElement {
+        // Is busy for longer than the gesture that comes to it takes.
+        set_timeout(Fake::GESTURE / 2, || {
+            std::thread::sleep(Fake::GESTURE * 3);
+        });
         scroll().child(text("Row"))
     }
 
@@ -4136,7 +4143,11 @@ mod tests {
             selector: "Row".into(),
             distance: 100.0,
         };
-        assert!(moved(scroll) >= Fake::GESTURE);
+        let by = moved(scroll);
+        assert!(
+            (Fake::GESTURE..Fake::GESTURE * 3).contains(&by),
+            "no longer than the gesture: {by:?}"
+        );
         let drag = TestStep::Drag {
             selector: "Row".into(),
             x: 0.0,
