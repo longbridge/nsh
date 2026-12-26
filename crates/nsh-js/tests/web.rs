@@ -239,6 +239,29 @@ fn relative_urls_resolve_against_the_base_url_only_where_there_is_one() {
 }
 
 #[test]
+fn a_fetch_that_omits_credentials_asks_for_no_cookies() {
+    let host = Host::new().unwrap();
+    host.eval_source(
+        r#"
+        fetch("https://example.com/a", { credentials: "omit" });
+        fetch(new Request("https://example.com/b", { credentials: "omit" }), { credentials: "include" });
+        const c = new AbortController();
+        fetch("https://example.com/c", { credentials: "omit", signal: c.signal }).catch(() => {});
+        c.abort();
+        "#,
+    )
+    .unwrap();
+    let mut queue = NetworkQueue::default();
+    host.take_network(&mut queue);
+    // The aborted request never reached the network.
+    let [(_, FetchOp::StartWithoutCookies(a)), (_, FetchOp::Start(b))] = &queue.ops[..] else {
+        panic!("{queue:?}")
+    };
+    assert_eq!(a.url, "https://example.com/a");
+    assert_eq!(b.url, "https://example.com/b");
+}
+
+#[test]
 fn aborting_an_inflight_fetch_cancels_it() {
     let host = Host::new().unwrap();
     host.eval_source(

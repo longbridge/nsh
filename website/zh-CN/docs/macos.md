@@ -239,6 +239,8 @@ view.load(Bundle::source(code).into());
 
 `AppOptions::cache`（或 `AppView::set_cache`，作用于之后加载的应用）设置应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小（`CacheOptions`：默认为系统的缓存目录和 256 MiB 图片）。
 
+嵌入的 TSX 应用的 `fetch` 所保存的内容属于应用自己：它的 Cookie 保存在内存中，由运行同一个应用的视图共用；它的 HTTP 缓存在图片缓存旁边的 `http` 目录中。两者都不与你的应用或其他应用共用。如果要让应用使用已在你的应用中登录的用户会话，请通过 `AppView::host` 把令牌交给它，由它放在请求头中发送。嵌入的 Rust 根组件是你的应用自己的代码，与 `run_app` 一样使用你的应用的 Cookie 和缓存。
+
 应用的[锚定浮层](../elements/overlay.md)（菜单、弹出框、`Select` 的列表、工具提示）可以伸出你的窗口边缘，每个浮层显示在窗口上方一个独立的无边框面板里，和系统菜单一样。面板是你的窗口的子窗口，层级和它相同，随它移动。浮层会避开菜单栏和程序坞，除非你的窗口在它们之上：那时浮层也可以伸到它们上面。
 
 `AppView::set_locale(Some(locale))` 和 `AppView::set_font_scale(Some(scale))` 用你的应用的语言和文字大小代替系统的设置（`None` 恢复跟随系统）：`locale()`、`Intl`、`fontScale()` 和文字立即跟随（[设备与环境](./device-and-environment.md#在嵌入它的应用中)）。

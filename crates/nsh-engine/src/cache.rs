@@ -1,8 +1,10 @@
 //! Where an app's caches are kept and how much each keeps
 //! ([`CacheOptions`], [`crate::EngineConfig::cache`]). The engine opens
 //! them for the app it runs: each cache in `<root>/<app id>/<kind>`, so
-//! apps never share one. Today the one kind is the images an app
-//! downloads ([`nsh_core::image::DiskCache`], `images`).
+//! apps never share one. The kinds are the images an app downloads
+//! ([`nsh_core::image::DiskCache`], `images`) and, for an app embedded in
+//! another on macOS or iOS, the HTTP cache of its `fetch` (`http`), which
+//! the backend opens.
 
 use std::path::PathBuf;
 
@@ -79,6 +81,14 @@ impl CacheOptions {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn dir(&self, app_id: Option<&str>, kind: &str) -> Option<PathBuf> {
         Some(self.app_dir(app_id)?.join(kind))
+    }
+
+    /// The directory of the HTTP cache an Apple backend gives the `fetch` of
+    /// embedded app `app_id` (`None`: none on disk).
+    #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn http_dir(&self, app_id: Option<&str>) -> Option<PathBuf> {
+        self.dir(app_id, "http")
     }
 
     /// The app's directory under the cache root.

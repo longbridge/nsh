@@ -388,7 +388,8 @@ TSX 的 `fetch` 遵循 Fetch 标准，但在对应用（而不是网页）有意
 - **`redirect: "manual"`** 返回 3xx 响应本身（带有 `Location` 头），而不是不透明重定向。`redirect: "error"` 遇到重定向时拒绝。
 - **`data:` 和 `blob:` URL** 在本地应答。`URL.createObjectURL(blob)` 生成一个 `blob:` URL，在撤销之前 `fetch` 都可以读取它。
 - **`asset:/` URL** 指应用随附的文件，从应用自身的文件中读取，无需任何能力授权（[运行时读取文件](./images-and-assets.md#运行时读取文件)）。
-- 浏览器专用的选项（`mode`、`credentials`、`cache`、`referrer`、`integrity`、`keepalive`、`priority`）为兼容各种库而被接受。
+- **Cookie** 在 macOS 和 iOS 上由平台网络栈保存：独立应用与其他 Mac 或 iPhone 应用一样；嵌入在另一个应用中的应用按自己的 id 保存在内存中，与宿主应用和其他嵌入的应用分开（[嵌入](./embedding.md#与宿主协作)）。`credentials: "omit"` 不使用它们。Android、Linux 和 Windows 不保存 Cookie，所以应用要在多个平台上运行时，请把服务器给出的会话放在请求头中发送。
+- 浏览器专用的选项（`mode`、`referrer`、`integrity`、`keepalive`、`priority`）为兼容各种库而被接受。[`cache` 和 `credentials`](../modules/globals.md#与浏览器的差异) 在平台有 HTTP 缓存和 Cookie 的地方有效。
 
 基于 `fetch`（以及 `AbortController`、`FormData` 和流）构建的库通常无需修改即可使用。没有 `XMLHttpRequest`；原生宿主提供全局 `WebSocket` 和 [`websocket` 模块](../modules/standard-modules.md)，按与 `fetch` 相同的授权检查。
 

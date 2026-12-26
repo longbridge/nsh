@@ -343,6 +343,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
   "NSError",
   "NSFormatter",
   "NSGeometry",
+  "NSHTTPCookie",
+  "NSHTTPCookieStorage",
   "NSKeyValueObserving",
   "NSLocale",
   "NSNotification",

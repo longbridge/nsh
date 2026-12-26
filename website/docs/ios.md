@@ -341,6 +341,8 @@ The complete sample, a UIKit app that shows an NSH app below its own native head
 
 `limits`, `handoff`, `grantCapabilities`, `storageDirectory` and `cacheOptions` apply from the next load: set them before `loadBundle` / `run`.
 
+What an app's `fetch` keeps is its own as well: its cookies, in memory and shared by the views that run the same app, and its HTTP cache, in `http` beside its images. Neither is your app's or another app's. To give an app the session of a user signed in to yours, hand it a token through [`params` or `handle`](#talking-to-the-app), which it sends in a header.
+
 Each app keeps its storage under its own id with no setting: a signed package under the id its release key's certificate vouches for, a bundle under the `id` of its `nsh.json` (`app.json` next to it, written by `nsh build`). Set `storageDirectory` to keep an app's data somewhere of the host's choosing:
 
 ```swift

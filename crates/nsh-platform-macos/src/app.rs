@@ -14,6 +14,7 @@ use nsh_core::{
     platform::{Appearance, Locale},
 };
 use nsh_engine::{App, Bundle, ColorScheme, EngineConfig, Environment, Idiom, Limits, Os, Root};
+use nsh_platform_apple::http_store::EmbeddedApp;
 use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
@@ -495,12 +496,18 @@ impl AppView {
     /// Runs `app`, replacing what ran.
     pub fn load(&self, app: App) {
         let options = self.options.borrow();
+        let network = match &app {
+            App::Js(bundle) if !self.surface.standalone.get() => crate::net::embedded_network(
+                EmbeddedApp::new(bundle.app_id.as_deref(), &options.cache),
+            ),
+            _ => crate::net::network(),
+        };
         let config = EngineConfig {
             app,
             viewport: nsh_core::Size::new(px(0.0), px(0.0)),
             trace: options.trace,
             content_culling: true,
-            network: Some(crate::net::network()),
+            network: Some(network),
             websocket: None,
             refuse_connections: None,
             filesystem: None,

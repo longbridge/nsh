@@ -261,6 +261,14 @@ impl RootController {
             .then_some((controller, window))
     }
 
+    /// Whether `root` is the view of the app this process runs, not of one
+    /// embedded in it (in a view of its own app included).
+    pub(crate) fn runs(root: &UIView) -> bool {
+        Self::for_surface(root)
+            .and_then(|(controller, _)| controller.viewIfLoaded().zip(root.superview()))
+            .is_some_and(|(main, around)| main == around)
+    }
+
     pub(crate) fn set_backdrop(&self, window: &UIWindow, color: Option<Color>) {
         // A surface without a background still draws black text by default.
         let color = color.unwrap_or(WHITE_BACKDROP);

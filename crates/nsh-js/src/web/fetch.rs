@@ -1527,10 +1527,17 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
         let reason = super::event::reason(cx, signal.raw())?;
         return js::rejected(cx, reason.raw());
     }
-    let (method, url, redirect, cache) = {
+    let (method, url, redirect, cache, omit) = {
         let r = request(cx, req.raw())?;
         let cache = HttpCache::parse(&r.cache).unwrap_or_default();
-        (r.method.clone(), r.url.clone(), r.redirect.clone(), cache)
+        let omit = r.credentials == "omit";
+        (
+            r.method.clone(),
+            r.url.clone(),
+            r.redirect.clone(),
+            cache,
+            omit,
+        )
     };
     let scheme = url
         .split(':')
@@ -1622,18 +1629,19 @@ fn start_fetch(cx: Ctx, input: Raw, init: Raw) -> R<V> {
         },
     );
     let url = url.split('#').next().unwrap_or(&url).to_owned();
-    push_op(
-        cx,
-        id,
-        FetchOp::Start(HttpRequest {
-            method,
-            url,
-            headers: list,
-            body: http_body,
-            follow_redirects: redirect == "follow",
-            cache,
-        }),
-    );
+    let request = HttpRequest {
+        method,
+        url,
+        headers: list,
+        body: http_body,
+        follow_redirects: redirect == "follow",
+        cache,
+    };
+    let start = match omit {
+        true => FetchOp::StartWithoutCookies(request),
+        false => FetchOp::Start(request),
+    };
+    push_op(cx, id, start);
     Ok(promise)
 }
 
@@ -1646,10 +1654,9 @@ fn abort_fetch(cx: Ctx, id: RequestId, reason: Raw) -> R<()> {
     {
         let shared = crate::dom::shared(cx);
         let mut net = shared.net.borrow_mut();
-        let queued = net
-            .ops
-            .iter()
-            .any(|(r, op)| *r == id && matches!(op, FetchOp::Start(_)));
+        let queued = net.ops.iter().any(|(r, op)| {
+            *r == id && matches!(op, FetchOp::Start(_) | FetchOp::StartWithoutCookies(_))
+        });
         if queued {
             net.ops.retain(|(r, _)| *r != id);
         } else {

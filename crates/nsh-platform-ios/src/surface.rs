@@ -15,7 +15,7 @@ use nsh_engine::{
     App, AppError, AppErrorKind, ColorScheme, Edges, Engine, EngineConfig, Environment, Idiom,
     Lifecycle, MainThreadTask, MountSink, Policy,
 };
-use nsh_platform_apple::core_text::DeviceScale;
+use nsh_platform_apple::{core_text::DeviceScale, http_store::EmbeddedApp};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     rc::{Allocated, Retained, Weak},
@@ -1323,6 +1323,13 @@ impl RootView {
             // Native code reaches what the platform allows.
             App::Rust(_) => Policy::default().access(),
         });
+        let cache = system_cache(self.ivars().options.cache.clone());
+        let network = match &app {
+            App::Js(bundle) if !crate::app::RootController::runs(self) => {
+                crate::net::embedded_network(EmbeddedApp::new(bundle.app_id.as_deref(), &cache))
+            }
+            _ => crate::net::network(),
+        };
         let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
         crate::system::observe_shaders(&mounter);
         self.ivars().appearance_set.set(false);
@@ -1332,7 +1339,7 @@ impl RootView {
             viewport,
             trace: self.ivars().options.trace,
             content_culling: self.ivars().content_culling.get(),
-            network: Some(crate::net::network()),
+            network: Some(network),
             websocket: None,
             refuse_connections: None,
             filesystem: None,
@@ -1347,7 +1354,7 @@ impl RootView {
             runtime: self.ivars().options.runtime.clone(),
             support_dir: self.ivars().options.support_dir.clone(),
             data_dir: None,
-            cache: system_cache(self.ivars().options.cache.clone()),
+            cache,
             storage: self.ivars().options.storage.as_ref().map(|dir| {
                 nsh_engine::FileStorage::open(dir) as Arc<dyn nsh_engine::StorageBackend>
             }),

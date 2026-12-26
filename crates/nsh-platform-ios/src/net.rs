@@ -1,5 +1,6 @@
 //! `fetch` on `NSURLSession`: the system's HTTP stack (HTTP/2 and 3, system
-//! proxies, cookies, App Transport Security), shared by every surface.
+//! proxies, cookies, App Transport Security). One for the process, and one
+//! for each app embedded in it ([`nsh_platform_apple::http_store`]).
 //!
 //! Data tasks report to a session delegate: the response head, then the
 //! body as it arrives (suspending the task is the back pressure). A
@@ -11,6 +12,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Mutex, OnceLock,
+        atomic::{AtomicU32, Ordering},
         mpsc::{Sender, channel},
     },
 };
@@ -18,6 +20,7 @@ use std::{
 use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
+use nsh_platform_apple::http_store::{self, EmbeddedApp, MemoryOnly};
 use objc2::{
     AnyThread, DefinedClass, define_class, msg_send,
     rc::Retained,
@@ -26,36 +29,51 @@ use objc2::{
 use objc2_foundation::{
     NSCachedURLResponse, NSData, NSError, NSHTTPURLResponse, NSInputStream, NSMutableURLRequest,
     NSObjectProtocol, NSOutputStream, NSStream, NSString, NSURL, NSURLRequest,
-    NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionConfiguration,
-    NSURLSessionDataDelegate, NSURLSessionDataTask, NSURLSessionDelegate,
-    NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
+    NSURLRequestCachePolicy, NSURLResponse, NSURLSession, NSURLSessionDataDelegate,
+    NSURLSessionDataTask, NSURLSessionDelegate, NSURLSessionResponseDisposition, NSURLSessionTask,
+    NSURLSessionTaskDelegate,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// The process-wide network stack.
+/// The network stack of the process's own app, and of the Rust code compiled
+/// into it.
 pub(crate) fn network() -> Arc<dyn Network> {
     static NETWORK: OnceLock<Arc<UrlSessionNetwork>> = OnceLock::new();
     NETWORK
-        .get_or_init(|| Arc::new(UrlSessionNetwork::new()))
+        .get_or_init(|| Arc::new(UrlSessionNetwork::new(None)))
+        .clone()
+}
+
+/// The network stack of an app embedded in this process: the same one each
+/// time it runs.
+pub(crate) fn embedded_network(app: EmbeddedApp) -> Arc<dyn Network> {
+    static NETWORKS: OnceLock<Mutex<FxHashMap<EmbeddedApp, Arc<UrlSessionNetwork>>>> =
+        OnceLock::new();
+    let mut networks = NETWORKS.get_or_init(Mutex::default).lock().expect("apps");
+    networks
+        .entry(app)
+        .or_insert_with_key(|app| Arc::new(UrlSessionNetwork::new(Some(app))))
         .clone()
 }
 
 /// Bytes the bound stream pair buffers between the writer and the task.
 const BODY_BUFFER: usize = 64 << 10;
 
-/// What the delegate reports to, by session (`true`: the following one)
-/// and task identifier.
-type Tasks = Mutex<FxHashMap<(bool, usize), FetchEvents>>;
+/// A task: its session's number ([`Session`]) and, as those repeat from one
+/// session to the next, its identifier.
+type TaskKey = (u32, usize);
+
+/// What the delegate reports to.
+type Tasks = Mutex<FxHashMap<TaskKey, FetchEvents>>;
 
 fn tasks() -> &'static Tasks {
     static TASKS: OnceLock<Tasks> = OnceLock::new();
     TASKS.get_or_init(Tasks::default)
 }
 
-/// Tasks whose response must not be stored (`cache: "no-store"`), by
-/// session and task identifier.
-fn no_store() -> &'static Mutex<FxHashSet<(bool, usize)>> {
-    static NO_STORE: OnceLock<Mutex<FxHashSet<(bool, usize)>>> = OnceLock::new();
+/// Tasks whose response must not be stored (`cache: "no-store"`).
+fn no_store() -> &'static Mutex<FxHashSet<TaskKey>> {
+    static NO_STORE: OnceLock<Mutex<FxHashSet<TaskKey>>> = OnceLock::new();
     NO_STORE.get_or_init(Mutex::default)
 }
 
@@ -74,8 +92,8 @@ fn cache_policy(cache: HttpCache) -> NSURLRequestCachePolicy {
 
 /// Reports `event` for the task (dropped when the task is not known: it
 /// was cancelled or already completed).
-fn report(follow: bool, task: &NSURLSessionTask, event: FetchEvent) {
-    let key = (follow, task.taskIdentifier());
+fn report(session: u32, task: &NSURLSessionTask, event: FetchEvent) {
+    let key = (session, task.taskIdentifier());
     let mut tasks = tasks().lock().expect("tasks");
     let done = matches!(event, FetchEvent::End | FetchEvent::Failed(_));
     if let Some(events) = tasks.get_mut(&key) {
@@ -89,9 +107,15 @@ fn report(follow: bool, task: &NSURLSessionTask, event: FetchEvent) {
 
 struct UrlSessionNetwork {
     /// Follows redirects (the default for `fetch`).
-    follow: Retained<NSURLSession>,
+    follow: Session,
     /// Stops at redirects (`redirect: "manual"`).
-    manual: Retained<NSURLSession>,
+    manual: Session,
+}
+
+/// A session and its number.
+struct Session {
+    session: Retained<NSURLSession>,
+    number: u32,
 }
 
 // SAFETY: NSURLSession is thread-safe (documented); the sessions are never
@@ -101,20 +125,25 @@ unsafe impl Send for UrlSessionNetwork {}
 unsafe impl Sync for UrlSessionNetwork {}
 
 impl UrlSessionNetwork {
-    fn new() -> Self {
+    /// The stack of embedded app `app` (`None`: the process's own).
+    fn new(app: Option<&EmbeddedApp>) -> Self {
+        static SESSIONS: AtomicU32 = AtomicU32::new(0);
+        let configuration = http_store::configuration(app);
+        let memory_only = Arc::new(MemoryOnly::new(&configuration));
         let session = |follow| {
-            let delegate = Delegate::new(follow);
-            // SAFETY: a default configuration (the shared cookie storage
-            // and cache, like the shared session) and a delegate; the
-            // session keeps the delegate alive and calls it on its own
-            // serial queue.
-            unsafe {
+            let number = SESSIONS.fetch_add(1, Ordering::Relaxed);
+            let delegate = Delegate::new(number, follow, memory_only.clone());
+            // SAFETY: a configuration (both sessions share its stores) and
+            // a delegate; the session keeps the delegate alive and calls it
+            // on its own serial queue.
+            let session = unsafe {
                 NSURLSession::sessionWithConfiguration_delegate_delegateQueue(
-                    &NSURLSessionConfiguration::defaultSessionConfiguration(),
+                    &configuration,
                     Some(ProtocolObject::from_ref(&*delegate)),
                     None,
                 )
-            }
+            };
+            Session { session, number }
         };
         Self {
             follow: session(true),
@@ -126,7 +155,7 @@ impl UrlSessionNetwork {
 /// A task handle used from the engine thread.
 struct Task {
     task: Retained<NSURLSessionDataTask>,
-    key: (bool, usize),
+    key: TaskKey,
     /// Chunks for the body writer (`None`: the end).
     body: Option<Sender<Option<Vec<u8>>>>,
 }
@@ -165,7 +194,27 @@ impl FetchTask for Task {
 }
 
 impl Network for UrlSessionNetwork {
-    fn fetch(&self, request: HttpRequest, mut events: FetchEvents) -> Box<dyn FetchTask> {
+    fn fetch(&self, request: HttpRequest, events: FetchEvents) -> Box<dyn FetchTask> {
+        self.start(request, true, events)
+    }
+
+    fn fetch_without_cookies(
+        &self,
+        request: HttpRequest,
+        events: FetchEvents,
+    ) -> Box<dyn FetchTask> {
+        self.start(request, false, events)
+    }
+}
+
+impl UrlSessionNetwork {
+    /// Starts `request`, with the cookies the session keeps if `cookies`.
+    fn start(
+        &self,
+        request: HttpRequest,
+        cookies: bool,
+        mut events: FetchEvents,
+    ) -> Box<dyn FetchTask> {
         let Some(url) = NSURL::URLWithString(&NSString::from_str(&request.url)) else {
             events(FetchEvent::Failed(format!("invalid URL `{}`", request.url)));
             return Box::new(Failed);
@@ -173,6 +222,9 @@ impl Network for UrlSessionNetwork {
         let ns = NSMutableURLRequest::requestWithURL(&url);
         ns.setHTTPMethod(&NSString::from_str(&request.method));
         ns.setCachePolicy(cache_policy(request.cache));
+        if !cookies {
+            ns.setHTTPShouldHandleCookies(false);
+        }
         for (name, value) in &request.headers {
             ns.addValue_forHTTPHeaderField(&NSString::from_str(value), &NSString::from_str(name));
         }
@@ -209,10 +261,12 @@ impl Network for UrlSessionNetwork {
                 writer = Some(output);
             }
         }
-        let follow = request.follow_redirects;
-        let session = if follow { &self.follow } else { &self.manual };
-        let task = session.dataTaskWithRequest(&ns);
-        let key = (follow, task.taskIdentifier());
+        let session = match request.follow_redirects {
+            true => &self.follow,
+            false => &self.manual,
+        };
+        let task = session.session.dataTaskWithRequest(&ns);
+        let key = (session.number, task.taskIdentifier());
         if request.cache == HttpCache::NoStore {
             no_store().lock().expect("no store").insert(key);
         }
@@ -325,7 +379,9 @@ fn requested(task: &NSURLSessionTask) -> Option<String> {
 
 /// The delegate's state: which session it serves.
 struct DelegateIvars {
+    session: u32,
     follow: bool,
+    memory_only: Arc<MemoryOnly>,
 }
 
 define_class!(
@@ -382,7 +438,7 @@ define_class!(
                 Some(e) => FetchEvent::Failed(e.localizedDescription().to_string()),
                 None => FetchEvent::End,
             };
-            report(self.ivars().follow, task, event);
+            report(self.ivars().session, task, event);
         }
     }
 
@@ -397,11 +453,11 @@ define_class!(
         ) {
             match head(response, requested(task)) {
                 Ok(head) => {
-                    report(self.ivars().follow, task, FetchEvent::Head(head));
+                    report(self.ivars().session, task, FetchEvent::Head(head));
                     completion.call((NSURLSessionResponseDisposition::Allow,));
                 }
                 Err(e) => {
-                    report(self.ivars().follow, task, FetchEvent::Failed(e));
+                    report(self.ivars().session, task, FetchEvent::Failed(e));
                     completion.call((NSURLSessionResponseDisposition::Cancel,));
                 }
             }
@@ -415,14 +471,12 @@ define_class!(
             proposed: &NSCachedURLResponse,
             completion: &block2::DynBlock<dyn Fn(*mut NSCachedURLResponse)>,
         ) {
-            let key = (self.ivars().follow, task.taskIdentifier());
+            let key = (self.ivars().session, task.taskIdentifier());
             let store = !no_store().lock().expect("no store").contains(&key);
-            let response = if store {
-                proposed as *const NSCachedURLResponse as *mut NSCachedURLResponse
-            } else {
-                std::ptr::null_mut()
-            };
-            completion.call((response,));
+            let response = store.then(|| self.ivars().memory_only.to_store(task, proposed));
+            completion.call((response
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |r| Retained::as_ptr(r).cast_mut()),));
         }
 
         #[unsafe(method(URLSession:dataTask:didReceiveData:))]
@@ -432,14 +486,18 @@ define_class!(
             task: &NSURLSessionDataTask,
             data: &NSData,
         ) {
-            report(self.ivars().follow, task, FetchEvent::Data(data.to_vec()));
+            report(self.ivars().session, task, FetchEvent::Data(data.to_vec()));
         }
     }
 );
 
 impl Delegate {
-    fn new(follow: bool) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(DelegateIvars { follow });
+    fn new(session: u32, follow: bool, memory_only: Arc<MemoryOnly>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(DelegateIvars {
+            session,
+            follow,
+            memory_only,
+        });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
     }
@@ -469,7 +527,7 @@ mod tests {
             false if body.is_empty() => HttpBody::Empty,
             false => HttpBody::Bytes(body.to_vec()),
         };
-        let mut task = UrlSessionNetwork::new().fetch(request, Box::new(|_| {}));
+        let mut task = UrlSessionNetwork::new(None).fetch(request, Box::new(|_| {}));
         if stream {
             task.send(body.to_vec());
             task.finish();

@@ -315,6 +315,8 @@ final class EmbedController: UIViewController {
 
 `limits`、`handoff`、`grantCapabilities`、`storageDirectory` 和 `cacheOptions` 从下一次加载开始生效：请在 `loadBundle` / `run` 之前设置。
 
+应用的 `fetch` 所保存的内容同样属于应用自己：它的 Cookie 保存在内存中，由运行同一个应用的视图共用；它的 HTTP 缓存在图片缓存旁边的 `http` 目录中。两者都不与你的应用或其他应用共用。如果要让应用使用已在你的应用中登录的用户会话，请通过 [`params` 或 `handle`](#与应用通信) 把令牌交给它，由它放在请求头中发送。
+
 每个应用无需任何设置就按自己的 id 保存存储：签名包使用其发布密钥证书担保的 id，bundle 使用其 `nsh.json` 中的 `id`（`nsh build` 写在它旁边的 `app.json`）。如果宿主想把应用的数据放到自己选择的位置，设置 `storageDirectory`：
 
 ```swift

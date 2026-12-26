@@ -2353,6 +2353,10 @@ pub enum FetchEvent {
 pub enum FetchOp {
     /// Make the request.
     Start(HttpRequest),
+    /// Make the request without the cookies the platform's network stack
+    /// keeps, and keep none it answers with (`credentials: "omit"`).
+    #[doc(hidden)]
+    StartWithoutCookies(HttpRequest),
     /// The next chunk of a streamed body (after [`FetchEvent::BodyWanted`]).
     Send(Vec<u8>),
     /// A streamed body is complete.

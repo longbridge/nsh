@@ -42,6 +42,11 @@ pub mod handoff;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod headless;
+// The cookies, credentials and HTTP cache of the sessions behind `fetch`, for
+// the macOS and iOS network stacks, no API of apps': hidden from the docs, so
+// it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub mod http_store;
 // Which images of a decoded file the macOS and iOS backends show, no API of
 // apps': hidden from the docs, so it stays out of what NSH keeps compatible.
 #[doc(hidden)]

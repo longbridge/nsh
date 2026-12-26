@@ -315,6 +315,11 @@ never launches at login; the runner of the apps `nsh package` builds sets it.
 [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps (`CacheOptions`: the system's
 cache directory and 256 MiB of images by default).
 
+What the `fetch` of an embedded TSX app keeps is its own: its cookies, in memory and shared by the views that run the
+same app, and its HTTP cache, in `http` beside its images. Neither is your app's or another app's. To give an app the
+session of a user signed in to yours, hand it a token through `AppView::host`, which it sends in a header. An embedded
+Rust root is your app's own code, and uses your app's cookies and cache, as `run_app` does.
+
 The app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s list, tooltips) reach past your
 window's edges, each in a borderless panel of its own over it, as the system's menus show. The panels are child windows
 of your window, at its level, and move with it. They stay clear of the menu bar and the Dock, unless your window is
