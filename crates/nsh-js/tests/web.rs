@@ -2662,3 +2662,77 @@ fn canvas_arguments_may_draw_on_their_context() {
     assert_eq!(fill[0], Num::Slot(0));
     assert_eq!(fill[1..], [2.0, 3.0, 4.0].map(Num::Const));
 }
+
+#[test]
+fn lazy_web_globals_survive_overridden_promise_and_array_values() {
+    for harden in [false, true] {
+        // Repro 1: `globalThis.Promise = null` before first lazy global access.
+        let host = Host::with_options(nsh_js::HostOptions {
+            harden,
+            ..Default::default()
+        })
+        .unwrap();
+        let out = run(
+            &host,
+            r#"
+            const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([].values()));
+            globalThis.Promise = null;
+            try { void Event; } catch {}
+            void Event;
+            const e = new Event("ok");
+            const h = new Headers([["a", "1"]]);
+            const entries = h.entries();
+            const rs = new ReadableStream({ start(c) { c.enqueue("chunk"); c.close(); } });
+            let chunk = null;
+            rs.getReader().read().then((r) => { chunk = r.value; });
+            globalThis.out = {
+                eventType: e.type,
+                headerPair: [...entries],
+                inheritsIteratorProto: Object.getPrototypeOf(Object.getPrototypeOf(h.entries())) === iterProto,
+                streamRead: typeof rs.getReader,
+            };
+            "#,
+        );
+        assert_eq!(
+            out,
+            r#"{"eventType":"ok","headerPair":[["a","1"]],"inheritsIteratorProto":true,"streamRead":"function"}"#
+        );
+
+        // Repro 2: throwing getter on `globalThis.Promise` and (when unhardened)
+        // throwing `Array.prototype.values` before first lazy global access.
+        let host = Host::with_options(nsh_js::HostOptions {
+            harden,
+            ..Default::default()
+        })
+        .unwrap();
+        let out = run(
+            &host,
+            &format!(
+                r#"
+                const iterProto = Object.getPrototypeOf(Object.getPrototypeOf([].values()));
+                Object.defineProperty(globalThis, "Promise", {{
+                    configurable: true,
+                    get() {{ throw new Error("boom"); }},
+                }});
+                if (!{harden}) {{
+                    Array.prototype.values = () => {{ throw new Error("bad values"); }};
+                }}
+                void Event;
+                const e = new Event("still-ok");
+                const h = new Headers([["k", "v"]]);
+                const it = h.entries();
+                const first = it.next().value;
+                globalThis.out = {{
+                    eventType: e.type,
+                    first,
+                    inheritsIteratorProto: Object.getPrototypeOf(Object.getPrototypeOf(it)) === iterProto,
+                }};
+                "#
+            ),
+        );
+        assert_eq!(
+            out,
+            r#"{"eventType":"still-ok","first":["k","v"],"inheritsIteratorProto":true}"#
+        );
+    }
+}
