@@ -53,6 +53,12 @@
   `ListState::reorder`): a row that stays keeps its cell, its content and its measured size wherever it moves, and so
   do the rows a moved row passes (a window of rows that slides, an item sorted to the top); only new keys need cells.
   The visible rows stay in place, anchored on the first of them, from that row, that kept its order.
+- **Rust row lifetimes**: before a cell's queued computations run, the reactive runtime settles its list's bound count
+  and keys. Removed cells are disposed before their computations start; retained cells read their updated
+  positions. Nested lists settle the outer list first, even when the inner list's own rows did not change.
+  This also applies to components built on Rust lists, such as `Tree`. The scheduler does not pre-settle
+  list structure on direct memo reads in a running handler or effect. A computation that itself changes the
+  list and then reads `Position::index()` may still dispose itself while running; this ordering covers queued work only.
 - **Input**: fingers (and pens) drag scroll views; on the desktop backends and the web the mouse never does (dragging
   the content is a touchscreen's way to scroll): it scrolls with the wheel, the touchpad, the keyboard and the
   indicator (a scroll bar), and its drags are the app's (pans, responders, text selection). On Linux, Windows and desktop Web, the indicator shows while scrolling or when the pointer reaches its draggable thumb;
@@ -65,9 +71,16 @@
   on macOS and Linux, a short glide on Windows) unless the view sets `smoothWheel`: then each notch glides on
   Chromium's curve (`nsh_core::scroll::wheel_glide`; `wheel_smooth` for the shared backends, macOS's `scroll.rs` for
   its own), a run of notches one motion, except where notches step through snap points or pages, zoom, or the system
-  reduces motion. `wheelLineHeight` sets a wheel line's length in points instead of the platform's (each backend
-  hands `wheel_line` its own line). iOS, Android and the web ignore both: their scroll views are the system's and the
-  browser's, whose wheels already scroll as theirs do. With a
+  reduces motion. `wheelMomentum` glides them with momentum in its place, under the same conditions (`Glide::notch`):
+  a notch moves part of its way at once and decays over the rest, a run's speed lengthens its notches (`FEELS`), and
+  a fast run coasts on for a time at its speed (`COAST_*`), critically damped, so the speed only falls after the last
+  notch; a turn drops what is left, and a pause (`RUN_GAP`) starts a new run. Speeds and a run's length are in notches,
+  not points, so a slow wheel goes line by line however long a line is (a tenth of a window on Linux, `wheelLineHeight`
+  anywhere). Each backend hands the glide how many notches an event turned and when (`Notches`: the event's own time,
+  except on GPUI, whose events have none); the parts a high-resolution wheel sends count once they add up to a notch.
+  `wheelLineHeight` sets a wheel line's length in points instead of the platform's (each backend hands `wheel_line`
+  its own line). iOS, Android and the web ignore all three: their scroll views are the system's and the browser's,
+  whose wheels already scroll as theirs do. With a
   mouse alone, pull to refresh needs a touchpad that rubber-bands (macOS): apps offer another way on the desktop.
 - **Diagonal touchpad scrolls**: a scroll view scrolls along one axis, so a gesture over one in another across it
   (columns in rows, a code block in a page) goes to two. The first view (`scroll_target`) keeps its axis to the end of

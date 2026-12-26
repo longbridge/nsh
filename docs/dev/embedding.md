@@ -6,8 +6,9 @@
   `ios` / `macos` `infoPlist` keys and `entitlements` (`crates/nsh-cli/src/apple.rs`: JSON as property list values,
   the keys NSH sets refused with what to set instead; `MinimumOSVersion` / `LSMinimumSystemVersion` are the runtime's
   minimum, `IOS_MINIMUM` / `MACOS_MINIMUM`, which an app may raise but not lower (checked when `nsh.json` is read;
-  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons and the
-  `ios.launchScreen` color and image named in `UILaunchScreen` for the version
+  `actool` compiles Icon Composer `.icon` directories (iOS and macOS), iOS PNG icons, the
+  `ios.launchScreen` color and image named in `UILaunchScreen` and the app's own `ios/Assets.xcassets`, whose icon sets
+  are alternate icons (`--include-all-app-icons`), for the version
   declared, and the app's Rust builds for iOS and macOS compile for it unless the environment sets the deployment
   target); device builds check entitlements against the profile,
   which keeps the app's values in place of its own). iOS: `.app`, `.ipa` with `--sign <identity>
@@ -322,8 +323,9 @@
   `EngineContext::default().with(MyLink { .. })`, at most one value per type, `Send + Sync`. The set's Rust code
   reads the context of the engine running it with `engine_context::<MyLink>()` (`Option<Arc<MyLink>>`): plain
   functions in the call, `cx` functions as ops, `async` ones in their task, after awaits too, and components. The
-  engine makes its context its thread's for its whole run (`EngineContext::enter`, as its clock); work sent to other
-  threads (`background`) reads it first and moves the value there. The engine's `host_modules` tests and the GPUI
+  engine makes its context its thread's for its whole run (`EngineContext::enter`, as its clock), and
+  `blocking` takes it to the thread its work runs on; work on other threads (`background`, or one the app starts)
+  reads it first and moves the value there. The engine's `host_modules` tests and the GPUI
   backend's window tests run two engines reading their own.
 - **The host's own picker** (`nsh_core::picker::PickerBackend`): an embedding app that has a picker of its own answers
   the apps' `Picker.pickImages` with it: `EngineConfig::picker` (GPUI: `AppView::set_picker`, from the next load) gets

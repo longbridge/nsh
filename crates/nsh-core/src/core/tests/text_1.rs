@@ -1331,7 +1331,7 @@ fn wrapped_text_scroll_width() {
     }
 }
 
-/// `smoothWheel` and `wheelLineHeight` reach the scroll view's mounted
+/// `smoothWheel`, `wheelMomentum` and `wheelLineHeight` reach the scroll view's mounted
 /// behavior (the desktops scroll mouse wheels from it): off and the
 /// platform's line by default, set when the app says so (a negative height
 /// as none), and back to the defaults once the app drops them (the reset
@@ -1346,7 +1346,7 @@ fn smooth_wheel_and_wheel_line_height_reach_the_scroll_behavior() {
         })
     }
     let b = ScrollBehavior::default();
-    assert!(!b.smooth_wheel);
+    assert!(!b.smooth_wheel && !b.wheel_momentum);
     assert_eq!(b.wheel_line_height, Points::ZERO);
     // Props of every platform: their own names decode.
     let mut cx = HostCx::for_element(Tag::Scroll);
@@ -1354,6 +1354,11 @@ fn smooth_wheel_and_wheel_line_height_reach_the_scroll_behavior() {
         .expect("a scroll prop")
         .expect("a value");
     assert_eq!(smooth, Prop::Scroll(ScrollProp::SmoothWheel(true)));
+    let momentum =
+        <Prop as HostProps>::decode("wheelMomentum", &HostTestValue::Bool(true), &mut cx)
+            .expect("a scroll prop")
+            .expect("a value");
+    assert_eq!(momentum, Prop::Scroll(ScrollProp::WheelMomentum(true)));
     let line =
         <Prop as HostProps>::decode("wheelLineHeight", &HostTestValue::Number(40.0), &mut cx)
             .expect("a scroll prop")
@@ -1376,6 +1381,10 @@ fn smooth_wheel_and_wheel_line_height_reach_the_scroll_behavior() {
             },
             Op::SetProp {
                 id: 2,
+                prop: momentum.clone(),
+            },
+            Op::SetProp {
+                id: 2,
                 prop: line.clone(),
             },
             Op::Insert {
@@ -1386,7 +1395,7 @@ fn smooth_wheel_and_wheel_line_height_reach_the_scroll_behavior() {
         ],
     );
     let b = behavior(&c.commit().unwrap()).unwrap();
-    assert!(b.smooth_wheel);
+    assert!(b.smooth_wheel && b.wheel_momentum);
     assert_eq!(b.wheel_line_height, Points(40.0));
     apply(
         &mut c,
@@ -1410,12 +1419,16 @@ fn smooth_wheel_and_wheel_line_height_reach_the_scroll_behavior() {
             },
             Op::SetProp {
                 id: 2,
+                prop: <Prop as HostProps>::reset(&momentum).unwrap(),
+            },
+            Op::SetProp {
+                id: 2,
                 prop: <Prop as HostProps>::reset(&line).unwrap(),
             },
         ],
     );
     let b = behavior(&c.commit().unwrap()).unwrap();
-    assert!(!b.smooth_wheel);
+    assert!(!b.smooth_wheel && !b.wheel_momentum);
     assert_eq!(b.wheel_line_height, Points::ZERO);
 }
 
@@ -2801,6 +2814,358 @@ fn text_shrinks_to_fit_its_lines() {
     assert!(size < 10.0 && size > 9.0, "{size}");
 }
 
+/// Estimates text as [`ApproxTextEngine`](crate::text::ApproxTextEngine)
+/// does, with characters this much wider than their size says: the smaller
+/// the font the wider for its size, as San Francisco is spaced. With
+/// `whole`, widths are rounded up to whole points, as some platforms do.
+/// With `words`, lines break between words, which leaves long ones far from
+/// full.
+#[derive(Clone, Copy, Debug)]
+struct SpacedEngine {
+    spacing: Points,
+    whole: bool,
+    words: bool,
+}
+
+/// The size of `text` in lines broken between words, and inside those wider
+/// than a line.
+fn wrapped_at_words(text: &AttributedText, max_width: Option<Points>) -> Size<Points> {
+    let (font, line) = text.approx_metrics();
+    let advance = font.0 * 0.55;
+    let room = max_width.map_or(usize::MAX, |w| ((w.0 / advance) as usize).max(1));
+    let (mut rows, mut widest) = (0, 0);
+    for paragraph in text.text.split('\n') {
+        let mut filled = 0;
+        rows += 1;
+        for word in paragraph.split(' ').map(str::len) {
+            if filled > 0 && filled + 1 + word > room {
+                (rows, filled) = (rows + 1, 0);
+            }
+            filled += word + usize::from(filled > 0);
+            while filled > room {
+                (rows, filled, widest) = (rows + 1, filled - room, room);
+            }
+            widest = widest.max(filled);
+        }
+    }
+    if text.max_lines > 0 {
+        rows = rows.min(text.max_lines);
+    }
+    Size::new(Points(widest as f32 * advance), line * rows as f32)
+}
+
+impl TextEngine for SpacedEngine {
+    type Prepared = (
+        <crate::text::ApproxTextEngine as TextEngine>::Prepared,
+        AttributedText,
+    );
+
+    fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+        let mut text = text.clone();
+        for span in &mut text.spans {
+            span.style.font_size += self.spacing;
+        }
+        (crate::text::ApproxTextEngine.prepare(&text), text)
+    }
+
+    fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+        let size = match self.words {
+            true => wrapped_at_words(&prepared.1, max_width),
+            false => crate::text::ApproxTextEngine.measure(&prepared.0, max_width),
+        };
+        if self.whole {
+            return size_pt(size.width.0.ceil(), size.height.0);
+        }
+        size
+    }
+
+    fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+        crate::text::ApproxTextEngine.layout(&prepared.0, size)
+    }
+}
+
+/// A core with one text fitted to its box, committed: the scale its font is
+/// drawn at, and the texts prepared for it.
+fn fitted_scale(words: &str, class: &str, min: f32) -> (f32, u64) {
+    fitted_scale_in(SPACED[0], words, &format!("leading-[24px] {class}"), min)
+}
+
+/// Fonts whose width follows their size, and does not, and lines of words.
+const SPACED: [SpacedEngine; 3] = [
+    SpacedEngine {
+        spacing: Points(0.0),
+        whole: false,
+        words: false,
+    },
+    SpacedEngine {
+        spacing: Points(3.0),
+        whole: false,
+        words: false,
+    },
+    SpacedEngine {
+        spacing: Points(0.0),
+        whole: false,
+        words: true,
+    },
+];
+
+/// [`fitted_scale`] with another engine.
+fn fitted_scale_in(engine: SpacedEngine, words: &str, class: &str, min: f32) -> (f32, u64) {
+    let mut c = Core::new(engine, size_pt(320.0, 480.0));
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            class_op(2, &format!("text-[20px] {class}")),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::AdjustsFontSizeToFit(true),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::MinimumFontScale(min),
+            },
+            Op::CreateText {
+                id: 3,
+                text: words.into(),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let size = batch.items.iter().find_map(|i| match i {
+        MountItem::Text { id: 2, text, .. } => Some(text.spans[0].style.font_size.0),
+        _ => None,
+    });
+    (size.unwrap() / 20.0, c.work_counts().text_prepares)
+}
+
+/// A fitted text is drawn at the very size a bisection of seven steps finds,
+/// typeset fewer times, whatever its lines and its box.
+#[test]
+fn a_fitted_text_takes_the_size_a_bisection_finds() {
+    for engine in SPACED {
+        for whole in [false, true] {
+            fitted_as_bisected(SpacedEngine { whole, ..engine });
+        }
+    }
+}
+
+fn fitted_as_bisected(engine: SpacedEngine) {
+    let (mut texts, mut total, mut most) = (0, 0, 0);
+    let (mut cut, mut cut_total) = (0, 0);
+    let words = "Shares held in this account are valued at the last price";
+    // One to all of the words, words about as long as a line, hard breaks,
+    // and lines lower than the slack.
+    for (words, leading) in [
+        (&words[..1], 24.0),
+        (&words[..7], 24.0),
+        (&words[..20], 24.0),
+        (words, 24.0),
+        (
+            "Internationalization Telecommunication Administration",
+            24.0,
+        ),
+        ("Shares\nheld", 24.0),
+        ("Shares\n", 24.0),
+        ("\n", 24.0),
+        ("Shares\nheld\n", 1.0),
+    ] {
+        for lines in [0, 1, 2, 3] {
+            for width in [0, 12, 40, 75, 130, 216, 300] {
+                for height in [None, Some(0), Some(24), Some(50)] {
+                    for min in [0.1, 0.5, 0.8, 0.9] {
+                        let mut class = format!("leading-[{leading}px] w-[{width}px]");
+                        if lines > 0 {
+                            class += &format!(" line-clamp-{lines}");
+                        }
+                        if let Some(height) = height {
+                            class += &format!(" h-[{height}px]");
+                        }
+                        let measure = |scale: f32, max_lines| {
+                            let mut text = crate::AttributedText {
+                                max_lines,
+                                ..Default::default()
+                            };
+                            text.push(
+                                words,
+                                crate::ResolvedTextStyle {
+                                    font_size: px(20.0 * scale),
+                                    line_height: px(leading * scale),
+                                    ..Default::default()
+                                },
+                            );
+                            engine.measure(&engine.prepare(&text), Some(px(width as f32)))
+                        };
+                        let room = height.map_or(measure(1.0, lines).height, |h| px(h as f32));
+                        let fits = |scale: f32| {
+                            let all = measure(scale, 0);
+                            let shown = measure(scale, lines).height;
+                            all.height <= room.min(shown) + px(0.5)
+                                && all.width <= px(width as f32 + 0.5)
+                        };
+                        let (mut low, mut high) = (min, 1.0);
+                        if fits(1.0) {
+                            low = 1.0;
+                        } else if fits(min) {
+                            for _ in 0..7 {
+                                let half = (low + high) / 2.0;
+                                if fits(half) {
+                                    low = half;
+                                } else {
+                                    high = half;
+                                }
+                            }
+                        }
+                        let (scale, prepares) = fitted_scale_in(engine, words, &class, min);
+                        // One that fits at no scale costs no more than with a
+                        // bisection, which starts at the smallest, and mostly
+                        // less.
+                        if !fits(min) {
+                            let most = if lines > 0 { 6 } else { 4 };
+                            (cut, cut_total) = (cut + 1, cut_total + prepares);
+                            assert!(
+                                prepares <= most,
+                                "{prepares} prepares: {words:?}, {class}, from {min}, {engine:?}"
+                            );
+                        }
+                        // Lines lower than the slack are only here for their size.
+                        if scale < 1.0 && leading > 1.0 {
+                            (texts, total) = (texts + 1, total + prepares);
+                            most = most.max(prepares);
+                        }
+                        // Of the font's size, as `scale` is.
+                        assert_eq!(
+                            scale,
+                            20.0 * low / 20.0,
+                            "{words:?}, {class}, from {min}, {engine:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // 4.6 on average and 22 at most as this was written; a bisection takes
+    // up to 20.
+    assert!(
+        most <= 22 && total <= texts * 7,
+        "{total} prepares for {texts} shrunk texts, {most} for one, {engine:?}"
+    );
+    assert!(
+        cut_total <= cut * 4,
+        "{cut_total} prepares for {cut} texts that fit at no scale, {engine:?}"
+    );
+}
+
+/// Typesetting is most of what a text costs: a fitted text that fits is
+/// typeset no more than once more than one that is not fitted, and one that
+/// does not fit is typeset at a few scales only.
+#[test]
+fn a_fitted_text_is_typeset_a_few_times() {
+    let prepares = |class| fitted_scale("1,234,567.89", class, 0.5).1;
+    assert_eq!(prepares("w-[200px]"), 1);
+    assert_eq!(prepares("w-[200px] line-clamp-1"), 2);
+    // Itself, itself without its limit, the scale that fits (both ways) and
+    // the next one.
+    assert_eq!(prepares("w-[100px] line-clamp-1"), 5);
+    // The minimum does not fit, and is what is drawn.
+    assert_eq!(prepares("w-[20px] line-clamp-1"), 4);
+    let figure = "1,234,567.89";
+    assert_eq!(fitted_scale(figure, "w-[20px] h-[24px]", 0.5), (0.5, 2));
+    // Nor does it here, though the text's size at full scale says that one a
+    // little larger would.
+    let words = "Shares held in this account are valued at the last price";
+    let class = "leading-[24px] w-[196px] line-clamp-2";
+    assert_eq!(fitted_scale_in(SPACED[1], words, class, 0.5), (0.5, 4));
+    // A box lower than its line.
+    assert!(prepares("w-[200px] h-[14px]") <= 6);
+    // More paragraphs than lines never fit.
+    let cut = |class| fitted_scale("12\n34", class, 0.5);
+    assert_eq!(cut("w-[100px] line-clamp-1").0, 0.5);
+    assert!(cut("w-[100px] line-clamp-1").1 <= 2);
+    assert_eq!(cut("w-[100px] line-clamp-2").0, 1.0);
+    // Nothing to shrink to.
+    assert_eq!(
+        fitted_scale("1,234,567.89", "w-[100px] line-clamp-1", 1.0),
+        (1.0, 1)
+    );
+}
+
+/// A new color of a text that fits keeps its layout, as one of a text that
+/// is not fitted; a shrunk one is made again.
+#[test]
+fn a_new_color_keeps_the_layout_of_a_fitted_text_that_fits() {
+    for (width, kept) in [(200.0, true), (30.0, false)] {
+        let mut c = Core::new(
+            FakeEngine {
+                colors_at_draw: true,
+                ..Default::default()
+            },
+            size_pt(320.0, 480.0),
+        );
+        let style = |color| {
+            style_op(
+                2,
+                &[
+                    ("width", StyleValue::Number(width)),
+                    ("height", StyleValue::Number(16.0)),
+                    ("color", StyleValue::Str(color)),
+                ],
+            )
+        };
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Text,
+                },
+                style("#ff0000"),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::AdjustsFontSizeToFit(true),
+                },
+                Op::CreateText {
+                    id: 3,
+                    text: "1,234.56".into(),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        let layouts = c.text_engine.layouts.get();
+        apply(&mut c, vec![style("#00ff00")]);
+        let batch = c.commit().unwrap();
+        let color = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { id: 2, text, .. } => Some(text.spans[0].style.color),
+            _ => None,
+        });
+        assert_eq!(color, Some(crate::Color(0x00ff_00ff)), "{width}");
+        assert_eq!(c.text_engine.layouts.get() == layouts, kept, "{width}");
+    }
+}
+
 #[test]
 fn approx_engine_and_offscreen_text_estimate_agree_on_line_height() {
     let mut text = crate::AttributedText::default();
@@ -3905,6 +4270,86 @@ fn padded_text_as_wide_as_its_content_keeps_its_line_at_fractional_ratios() {
     }
 }
 
+#[test]
+fn bordered_view_sized_by_its_label_keeps_one_line_at_fractional_ratios() {
+    // A label whose glyphs measure an exact number of device pixels and points
+    // (such as four 16 pt CJK characters: 64 pt = 112 px at 1.75) inside a
+    // self-sized bordered and padded View: Taffy adds the snapped fractional
+    // border and padding (`64.0 + 32.0 + 2.0 / 1.75`) and subtracts them back
+    // (`63.999996`), leaving the content box a few ULPs narrower than 64.0.
+    for ratio in [1.1, 1.25, 1.5, 1.75, 2.25, 2.625] {
+        for direction in ["column", "row"] {
+            for padding in [4.0, 8.0, 12.0, 16.0, 20.0] {
+                for width in [24.0, 32.0, 48.0, 64.0, 96.0, 128.0] {
+                    let mut c = Core::new(BorderlineEngine(width), size_pt(320.0, 480.0));
+                    at_ratio(&mut c, ratio);
+                    apply(
+                        &mut c,
+                        vec![
+                            Op::Create {
+                                id: 2,
+                                tag: Tag::View,
+                            },
+                            Op::Create {
+                                id: 3,
+                                tag: Tag::Text,
+                            },
+                            Op::CreateText {
+                                id: 4,
+                                text: "简体中文".into(),
+                            },
+                            Op::Insert {
+                                parent: 3,
+                                child: 4,
+                                before: None,
+                            },
+                            Op::Insert {
+                                parent: 2,
+                                child: 3,
+                                before: None,
+                            },
+                            style_op(
+                                2,
+                                &[
+                                    ("alignSelf", StyleValue::Str("flex-start")),
+                                    ("flexDirection", StyleValue::Str(direction)),
+                                    ("borderWidth", StyleValue::Number(1.0)),
+                                    ("paddingHorizontal", StyleValue::Number(padding)),
+                                ],
+                            ),
+                            Op::Insert {
+                                parent: ROOT_ID,
+                                child: 2,
+                                before: None,
+                            },
+                        ],
+                    );
+                    let batch = c.commit().unwrap();
+                    let text_frame = frame_of(&batch, 3).expect("text frame");
+                    assert_eq!(
+                        text_frame.size.height.0,
+                        round(16.0, ratio),
+                        "wrapped at ratio {ratio}, {direction}, pad {padding}, width {width}: {text_frame:?}"
+                    );
+                    let layout = batch
+                        .items
+                        .iter()
+                        .find_map(|i| match i {
+                            MountItem::Text { id: 3, layout, .. } => Some(layout),
+                            _ => None,
+                        })
+                        .expect("text layout");
+                    let typeset = *layout.downcast::<f32>().expect("typeset width");
+                    assert!(
+                        typeset >= width,
+                        "typeset narrower than measured at ratio {ratio}, {direction}, pad {padding}, width {width}: {typeset}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A `text-pretty` text whose lone last word moves down less than a pixel
 /// inside its box is typeset at the width it was narrowed to, with room to
 /// spare, not taken back to the box it was measured in, where the word
@@ -4328,4 +4773,446 @@ fn text_whose_content_box_stays_is_not_queued() {
         assert_eq!(label_content(&mut c), None, "{class}: mounted");
         assert_eq!(made(&c), before, "{class}: typeset");
     }
+}
+
+/// Text inside an inline attachment `<View>` (directly in the paragraph or
+/// inside a nested `<Text>` span) zeroes its frame and layout under
+/// `display: none`, remounts its glyphs when shown again after a color-only
+/// change while hidden, and emits no redundant items when the visible
+/// paragraph only moves.
+#[test]
+fn text_in_an_inline_view_changed_while_hidden_shows_again() {
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let mounted_inner = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Text {
+                id: 6,
+                text,
+                layout,
+                content,
+            } => Some((
+                text.spans[0].style.color,
+                layout.downcast::<FakeLayout>().unwrap().chars,
+                *content,
+            )),
+            _ => None,
+        })
+    };
+    for colors_at_draw in [false, true] {
+        for in_span in [false, true] {
+            let mut c = Core::new(
+                FakeEngine {
+                    colors_at_draw,
+                    ..FakeEngine::default()
+                },
+                size_pt(320.0, 480.0),
+            );
+            let mut ops = vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::Create {
+                    id: 9,
+                    tag: Tag::View,
+                },
+                style_op(9, &[("height", StyleValue::Number(10.0))]),
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Text,
+                },
+                Op::CreateText {
+                    id: 10,
+                    text: "a ".into(),
+                },
+                Op::Create {
+                    id: 5,
+                    tag: Tag::View,
+                },
+                Op::Create {
+                    id: 6,
+                    tag: Tag::Text,
+                },
+                Op::CreateText {
+                    id: 7,
+                    text: "wave".into(),
+                },
+                Op::CreateText {
+                    id: 11,
+                    text: " b".into(),
+                },
+                insert(6, 7),
+                insert(5, 6),
+                insert(3, 10),
+            ];
+            if in_span {
+                ops.extend([
+                    Op::Create {
+                        id: 4,
+                        tag: Tag::Text,
+                    },
+                    insert(4, 5),
+                    insert(3, 4),
+                ]);
+            } else {
+                ops.push(insert(3, 5));
+            }
+            ops.extend([
+                insert(3, 11),
+                insert(2, 9),
+                insert(2, 3),
+                insert(ROOT_ID, 2),
+            ]);
+            apply(&mut c, ops);
+            let batch = c.commit().unwrap();
+            assert_eq!(frame_of(&batch, 5), Some(rect(16.0, 2.0, 32.0, 16.0)));
+            assert_eq!(frame_of(&batch, 6), Some(rect(0.0, 0.0, 32.0, 16.0)));
+            assert_eq!(
+                mounted_inner(&batch),
+                Some((Color::BLACK, 4, rect(0.0, 0.0, 32.0, 16.0)))
+            );
+
+            // Hiding the ancestor zeroes the attachment and its inner text.
+            apply(
+                &mut c,
+                vec![style_op(2, &[("display", StyleValue::Str("none"))])],
+            );
+            let batch = c.commit().unwrap();
+            assert_eq!(frame_of(&batch, 5), Some(Bounds::default()));
+            assert_eq!(frame_of(&batch, 6), Some(Bounds::default()));
+            assert_eq!(
+                mounted_inner(&batch),
+                Some((Color::BLACK, 0, Bounds::default()))
+            );
+
+            // Changing color while hidden updates the hidden text metadata
+            // while keeping its laid-out glyphs empty.
+            let red = Color(0xcc00_00ff);
+            apply(
+                &mut c,
+                vec![style_op(6, &[("color", StyleValue::Str("#cc0000"))])],
+            );
+            let batch = c.commit().unwrap();
+            assert_eq!(mounted_inner(&batch), Some((red, 0, Bounds::default())));
+
+            // Showing the ancestor restores the inner text's frame, content
+            // bounds and non-empty layout with the updated color.
+            apply(
+                &mut c,
+                vec![style_op(
+                    2,
+                    &[
+                        ("display", StyleValue::Str("flex")),
+                        ("flexDirection", StyleValue::Str("column")),
+                    ],
+                )],
+            );
+            let batch = c.commit().unwrap();
+            assert_eq!(frame_of(&batch, 5), Some(rect(16.0, 2.0, 32.0, 16.0)));
+            assert_eq!(frame_of(&batch, 6), Some(rect(0.0, 0.0, 32.0, 16.0)));
+            assert_eq!(
+                mounted_inner(&batch),
+                Some((red, 4, rect(0.0, 0.0, 32.0, 16.0)))
+            );
+            assert!(c.commit().is_none());
+
+            // Moving the visible paragraph vertically sends no frame or text
+            // mount items for the standing attachment or its inner text.
+            apply(
+                &mut c,
+                vec![style_op(9, &[("height", StyleValue::Number(30.0))])],
+            );
+            let batch = c.commit().unwrap();
+            assert_eq!(frame_of(&batch, 3).map(|f| f.origin.y), Some(Points(30.0)));
+            assert_eq!(frame_of(&batch, 5), None);
+            assert_eq!(frame_of(&batch, 6), None);
+            assert_eq!(mounted_inner(&batch), None);
+        }
+    }
+}
+
+/// Resizing the inner `<Text>` of an inline attachment while hidden (via
+/// `fontSize` under an ancestor's `display: none`, or via text changes under
+/// `display: none` on the paragraph itself) restores both the attachment's and
+/// the inner text's updated non-zero frames and non-empty text layout.
+#[test]
+fn text_in_an_inline_view_resized_while_hidden_shows_again() {
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+    let mounted_inner = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Text {
+                id: 6,
+                layout,
+                content,
+                ..
+            } => Some((crate::ApproxTextEngine.lines(layout)[0].end, *content)),
+            _ => None,
+        })
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "a ".into(),
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 7,
+                text: "wave".into(),
+            },
+            Op::CreateText {
+                id: 8,
+                text: " b".into(),
+            },
+            insert(6, 7),
+            insert(5, 6),
+            insert(3, 4),
+            insert(3, 5),
+            insert(3, 8),
+            insert(2, 3),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let initial = frame_of(&batch, 6).unwrap();
+    assert!(initial.size.width > Points::ZERO && initial.size.height > Points::ZERO);
+    assert_eq!(
+        mounted_inner(&batch),
+        Some((4, Bounds::new(Point::default(), initial.size)))
+    );
+
+    // Hide the ancestor, grow `fontSize` while hidden, then show again.
+    apply(
+        &mut c,
+        vec![style_op(2, &[("display", StyleValue::Str("none"))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(mounted_inner(&batch), Some((0, Bounds::default())));
+
+    apply(
+        &mut c,
+        vec![style_op(6, &[("fontSize", StyleValue::Number(25.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(mounted_inner(&batch), Some((0, Bounds::default())));
+
+    apply(
+        &mut c,
+        vec![style_op(2, &[("display", StyleValue::Str("flex"))])],
+    );
+    let batch = c.commit().unwrap();
+    let grown = frame_of(&batch, 6).unwrap();
+    assert!(grown.size.width > initial.size.width && grown.size.height > initial.size.height);
+    assert_eq!(frame_of(&batch, 5).map(|f| f.size), Some(grown.size));
+    assert_eq!(
+        mounted_inner(&batch),
+        Some((4, Bounds::new(Point::default(), grown.size)))
+    );
+
+    // Toggle `display: none` on the outer `<Text>` directly and change the
+    // inner text's characters while hidden.
+    apply(
+        &mut c,
+        vec![style_op(3, &[("display", StyleValue::Str("none"))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 5), Some(Bounds::default()));
+    assert_eq!(frame_of(&batch, 6), Some(Bounds::default()));
+    assert_eq!(mounted_inner(&batch), Some((0, Bounds::default())));
+
+    c.apply(Op::SetText {
+        id: 7,
+        text: "waving".into(),
+    })
+    .unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(mounted_inner(&batch), Some((0, Bounds::default())));
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("display", StyleValue::Str("flex"))])],
+    );
+    let batch = c.commit().unwrap();
+    let wider = frame_of(&batch, 6).unwrap();
+    assert!(wider.size.width > grown.size.width);
+    assert_eq!(frame_of(&batch, 5).map(|f| f.size), Some(wider.size));
+    assert_eq!(
+        mounted_inner(&batch),
+        Some((6, Bounds::new(Point::default(), wider.size)))
+    );
+}
+
+/// Mounting a paragraph with nested inline attachments and a direct `<Input>`
+/// attachment while under `display: none` mounts non-zero frames, content
+/// boxes and text layouts once shown, without requiring inner edits.
+#[test]
+fn inline_attachments_mounted_under_display_none_mount_their_subtrees_when_shown() {
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let text_layout_of = |batch: &MountBatch, target: NodeId| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Text {
+                id,
+                layout,
+                content,
+                ..
+            } if *id == target => Some((layout.downcast::<FakeLayout>().unwrap().chars, *content)),
+            _ => None,
+        })
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("display", StyleValue::Str("none"))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "a ".into(),
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 7,
+                text: "x ".into(),
+            },
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 9,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 10,
+                text: "nested".into(),
+            },
+            Op::Create {
+                id: 11,
+                tag: Tag::Input,
+            },
+            style_op(
+                11,
+                &[
+                    ("width", StyleValue::Number(80.0)),
+                    ("height", StyleValue::Number(24.0)),
+                    ("padding", StyleValue::Number(4.0)),
+                ],
+            ),
+            Op::CreateText {
+                id: 12,
+                text: " b".into(),
+            },
+            insert(9, 10),
+            insert(8, 9),
+            insert(6, 7),
+            insert(6, 8),
+            insert(5, 6),
+            insert(3, 4),
+            insert(3, 5),
+            insert(3, 11),
+            insert(3, 12),
+            insert(2, 3),
+            insert(ROOT_ID, 2),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    for id in [3, 5, 6, 8, 9, 11] {
+        assert_eq!(frame_of(&batch, id), Some(Bounds::default()), "node {id}");
+    }
+    for id in [3, 6, 9] {
+        assert_eq!(text_layout_of(&batch, id), Some((0, Bounds::default())));
+    }
+
+    // Show without touching any inner node.
+    apply(
+        &mut c,
+        vec![style_op(2, &[("display", StyleValue::Str("flex"))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 9), Some(rect(0.0, 0.0, 48.0, 16.0)));
+    assert_eq!(
+        text_layout_of(&batch, 9),
+        Some((6, rect(0.0, 0.0, 48.0, 16.0)))
+    );
+    assert_eq!(frame_of(&batch, 8), Some(rect(16.0, 2.0, 48.0, 16.0)));
+    assert_eq!(frame_of(&batch, 6), Some(rect(0.0, 0.0, 24.0, 16.0)));
+    assert_eq!(
+        text_layout_of(&batch, 6),
+        Some((3, rect(0.0, 0.0, 24.0, 16.0)))
+    );
+    assert_eq!(
+        frame_of(&batch, 11).map(|f| f.size),
+        Some(size_pt(80.0, 24.0))
+    );
+    assert_eq!(
+        input_content_of(&batch, 11),
+        Some(rect(4.0, 4.0, 72.0, 16.0))
+    );
+
+    // Hide and show again: the inline `<Input>` attachment zeroes and
+    // restores its content box alongside the nested texts.
+    apply(
+        &mut c,
+        vec![style_op(2, &[("display", StyleValue::Str("none"))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(input_content_of(&batch, 11), Some(Bounds::default()));
+    assert_eq!(text_layout_of(&batch, 9), Some((0, Bounds::default())));
+
+    apply(
+        &mut c,
+        vec![style_op(2, &[("display", StyleValue::Str("flex"))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        input_content_of(&batch, 11),
+        Some(rect(4.0, 4.0, 72.0, 16.0))
+    );
+    assert_eq!(
+        text_layout_of(&batch, 9),
+        Some((6, rect(0.0, 0.0, 48.0, 16.0)))
+    );
 }

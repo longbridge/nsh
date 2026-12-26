@@ -264,6 +264,8 @@ one) and shadows cast by a `shadowPath` alone, which it would blur but not draw 
 path of their own and are drawn). The pictures of views AppKit has just shown again (navigation hides the screens
 under the top one) wait for the next display frame: until AppKit displays the window their layers are out of the tree,
 where they draw y up.
+What changes in an input (its text, selection, composition, scroll or focus) has the pictures around it taken
+again too.
 
 Where there is no GPU device (`Renderer::new` is `None`), and while it opens, macOS masks no children: an effect or a
 screen effect shows them as they are, a transition starts no run, and a page's or a dialog's `transitionShader`
@@ -501,7 +503,8 @@ dialog's `transitionShader`) take their pictures from the DOM. `shader.rs` also 
   (painting writes nothing). A picture is in its view's own coordinates: under a rotated or scaled ancestor (by a CSS `zoom` too) the boxes
   come from the layout and the transforms instead. A picture's canvas is resized only when its size changes (setting a
   canvas's size reallocates it), else cleared and drawn again; the built-ins and the slots' float view are one buffer
-  per view.
+  per view. Pictures are painted on the GPU; a content or a backdrop with letters once more in main memory when it
+  has come to rest (`letterCanvas`, `settleLetters`).
 - **Effects.** The output canvas (`nsh-fx-out`) is appended over the children and grows by the overflow; the view
   has `nsh-fx`, which puts its children at opacity 0 (they keep their pointer events and hit testing under the
   canvas) and isolates its stacking. While `paintHost` paints them it lifts `nsh-fx` (`nsh-painting` turns CSS

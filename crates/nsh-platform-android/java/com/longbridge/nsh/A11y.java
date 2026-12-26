@@ -476,7 +476,7 @@ final class A11y extends View.AccessibilityDelegate {
         }
     }
 
-    private boolean has(String name) {
+    boolean has(String name) {
         for (String n : actionNames) {
             if (n.equals(name)) return true;
         }

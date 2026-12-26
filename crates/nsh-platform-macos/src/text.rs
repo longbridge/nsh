@@ -55,9 +55,11 @@ use objc2_quartz_core::CAShapeLayer;
 
 mod raster;
 
+#[cfg(test)]
+pub(crate) use raster::prerender;
 pub(crate) use raster::{
-    Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, compact as compact_rasters,
-    prerender, trim_idle as trim_raster_pool,
+    Painting, Raster, Rasters, State as RasterState, UNIT as UNIT_RECT, compact as compact_rasters,
+    prerender_into, trim_idle as trim_raster_pool,
 };
 
 /// Identifies a font: size bits, weight, family, italic, OpenType features,
@@ -328,9 +330,28 @@ fn font_weight(weight: u16) -> NSFontWeight {
     }
 }
 
+/// `color` for CoreGraphics. The last few of each thread are kept: a frame
+/// draws many texts in few colors, and making one asks its color space
+/// about its profile every time.
 pub(crate) fn cg_color(color: Color) -> CFRetained<CGColor> {
-    let (r, g, b, a) = color.to_f64();
-    CGColor::new_srgb(r, g, b, a)
+    const KEPT: usize = 16;
+    thread_local! {
+        /// Oldest first.
+        static COLORS: RefCell<Vec<(Color, CFRetained<CGColor>)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+    COLORS.with_borrow_mut(|kept| {
+        if let Some((_, made)) = kept.iter().find(|(c, _)| *c == color) {
+            return made.clone();
+        }
+        let (r, g, b, a) = color.to_f64();
+        let made = CGColor::new_srgb(r, g, b, a);
+        if kept.len() == KEPT {
+            kept.remove(0);
+        }
+        kept.push((color, made.clone()));
+        made
+    })
 }
 
 /// The font of the first run of `line`.
@@ -1182,6 +1203,27 @@ impl Prepared {
         }
     }
 
+    /// [`Self::frame_size`] of a text with a line limit that is so short
+    /// for its box that it likely fits one line (a cell of a table), when
+    /// all of it is within the limit: its frame tells that itself, where
+    /// finding the limit's last line first breaks the same lines twice.
+    /// `None` when the text may be cut, for the caller to find out.
+    fn frame_of_label(&self, width: CGFloat) -> Option<(CFRetained<CTFrame>, CGSize)> {
+        /// About as wide as a character gets in most fonts, in ems. A guess
+        /// too low costs a frame, not a wrong size.
+        const CHARACTER: CGFloat = 0.65;
+        // The limit's last line is found without the indent.
+        if self.max_lines == 0
+            || self.indent != 0.0
+            || self.length as CGFloat * self.strut_size * CHARACTER > width
+        {
+            return None;
+        }
+        // SAFETY: `frame` is a live `CTFrame`.
+        self.frame_size(width)
+            .filter(|(frame, _)| unsafe { frame.lines().count() <= self.max_lines as CFIndex })
+    }
+
     /// The narrowest box, from `widest` up to `width` (the box `lines` were
     /// typeset in), that CoreText breaks into the same lines. It can decide
     /// a break on more than the width the line then takes (a line of Han
@@ -1747,7 +1789,9 @@ impl TextEngine for CoreTextEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let width = max_width.map_or(CGFloat::MAX, |w| w.0 as CGFloat);
-        let last = (prepared.max_lines > 0).then(|| prepared.last_line(prepared.max_lines, width));
+        let whole = prepared.frame_of_label(width);
+        let last = (prepared.max_lines > 0 && whole.is_none())
+            .then(|| prepared.last_line(prepared.max_lines, width));
         // Lines cut by `numberOfLines` are measured by CoreText alone (a
         // frame of them sets its last line apart from the rest), and laying
         // them out typesets all of the text again.
@@ -1756,7 +1800,8 @@ impl TextEngine for CoreTextEngine {
             location: 0,
             length: last.end,
         });
-        let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
+        let measured =
+            whole.or_else(|| cut.is_none().then(|| prepared.frame_size(width)).flatten());
         let mut size = match measured {
             Some((frame, mut size)) => {
                 if prepared.may_undermeasure_last_line && size.height > 0.0 {
@@ -2424,7 +2469,7 @@ impl DrawnText {
 }
 
 /// A text view got new text or a new layout, and the picture of it the
-/// engine thread painted, if it did ([`prerender`]).
+/// engine thread painted, if it did ([`prerender_into`]).
 pub(crate) fn set(
     surface: &crate::surface::Surface,
     view: &crate::view::NshView,
@@ -4890,6 +4935,140 @@ mod tests {
     use nsh_core::{AttributedText, Points, ResolvedTextStyle, Size, TextEngine, VerticalAlign};
 
     use super::CoreTextEngine;
+
+    /// What `adjustsFontSizeToFit` costs a text: 600 different ones a case,
+    /// as the figures of a list's rows, laid out in one commit.
+    #[test]
+    #[ignore = "micro-benchmark; run with --ignored --nocapture"]
+    fn bench_shrink_to_fit() {
+        use nsh_core::{Core, MountItem, Op, Prop, ROOT_ID, Style, StylePatch, StyleValue, Tag};
+        const TEXTS: u32 = 600;
+        let number = StyleValue::Number;
+        let paragraph = "Shares held in this account are valued at the last traded price";
+        let breaks = "Shares held\nin this account\nare valued at the last traded price";
+        for (name, words, min, style) in [
+            (
+                "one line, fits",
+                "",
+                0.5,
+                vec![("width", number(200.0)), ("numberOfLines", number(1.0))],
+            ),
+            (
+                "one line, shrinks",
+                "",
+                0.5,
+                vec![("width", number(70.0)), ("numberOfLines", number(1.0))],
+            ),
+            (
+                "one line, at the minimum",
+                "",
+                0.5,
+                vec![("width", number(20.0)), ("numberOfLines", number(1.0))],
+            ),
+            (
+                "two lines, at the minimum",
+                paragraph,
+                0.5,
+                vec![("width", number(160.0)), ("numberOfLines", number(2.0))],
+            ),
+            (
+                "two lines, shrinks",
+                paragraph,
+                0.5,
+                vec![("width", number(260.0)), ("numberOfLines", number(2.0))],
+            ),
+            (
+                "box, shrinks",
+                paragraph,
+                0.5,
+                vec![("width", number(160.0)), ("height", number(40.0))],
+            ),
+            (
+                "box, at the minimum",
+                paragraph,
+                0.8,
+                vec![("width", number(160.0)), ("height", number(30.0))],
+            ),
+            (
+                "line breaks, at the minimum",
+                breaks,
+                0.5,
+                vec![("width", number(100.0)), ("numberOfLines", number(3.0))],
+            ),
+        ] {
+            let mut times = Vec::new();
+            let mut prepares = 0;
+            let mut sizes: Vec<f32> = Vec::new();
+            for _ in 0..9 {
+                let mut core = Core::new(
+                    CoreTextEngine::default(),
+                    Size::new(Points(400.0), Points(100_000.0)),
+                );
+                for i in 0..TEXTS {
+                    let (id, leaf) = (10 + i * 2, 11 + i * 2);
+                    let mut own = Box::<Style>::default();
+                    let mut patch = StylePatch::default();
+                    for (key, value) in style.iter().cloned().chain([("fontSize", number(17.0))]) {
+                        patch.set(&mut own, key, value).unwrap();
+                    }
+                    let figure =
+                        format!("{},{:03}.{:02} {words}", 100 + i, (i * 37) % 1000, i % 100);
+                    for op in [
+                        Op::Create { id, tag: Tag::Text },
+                        Op::SetStyle {
+                            id,
+                            style: own,
+                            patch,
+                        },
+                        Op::SetProp {
+                            id,
+                            prop: Prop::AdjustsFontSizeToFit(true),
+                        },
+                        Op::SetProp {
+                            id,
+                            prop: Prop::MinimumFontScale(min),
+                        },
+                        Op::CreateText {
+                            id: leaf,
+                            text: figure.trim_end().into(),
+                        },
+                        Op::Insert {
+                            parent: id,
+                            child: leaf,
+                            before: None,
+                        },
+                        Op::Insert {
+                            parent: ROOT_ID,
+                            child: id,
+                            before: None,
+                        },
+                    ] {
+                        core.apply(op).unwrap();
+                    }
+                }
+                let start = std::time::Instant::now();
+                let batch = core.commit().unwrap();
+                times.push(start.elapsed());
+                prepares = core.work_counts().text_prepares;
+                sizes = batch
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        MountItem::Text { text, .. } => Some(text.spans[0].style.font_size.0),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            times.sort_unstable();
+            println!(
+                "{name}: {:.1} us and {:.2} prepares a text; {} texts, font sizes sum {:.4}",
+                times[4].as_secs_f64() * 1e6 / f64::from(TEXTS),
+                prepares as f64 / f64::from(TEXTS),
+                sizes.len(),
+                sizes.iter().map(|&s| f64::from(s)).sum::<f64>(),
+            );
+        }
+    }
 
     #[test]
     fn a_translucent_selection_color_is_drawn_as_written() {
@@ -8384,6 +8563,74 @@ mod cut_lines {
                     "{s}: its first word at {left}..{right}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod labels {
+    use super::*;
+
+    /// A text short for its box is measured from its frame alone: its size,
+    /// and whether it is cut, are what breaking the limit's lines first
+    /// gives.
+    #[test]
+    fn a_label_measures_as_its_broken_lines_do() {
+        let engine = CoreTextEngine::default();
+        let mut frames = 0;
+        for s in [
+            "",
+            "123.456",
+            "a\nb",
+            "a\nb\nc",
+            "ab\n",
+            "WWWWWWWW",
+            "中文，标点",
+            "שלום 12",
+            "a\u{2028}b",
+        ] {
+            for max_lines in [1, 2] {
+                // Through the widths each fits its lines at.
+                let widths = (40..600).map(|w| Some(w as f32 / 4.0));
+                for width in widths.chain([None, Some(400.0)]) {
+                    let mut text = AttributedText {
+                        max_lines,
+                        ..Default::default()
+                    };
+                    text.push(s, ResolvedTextStyle::default());
+                    let prepared = engine.prepare(&text);
+                    let at = width.map_or(CGFloat::MAX, |w| w as CGFloat);
+                    let context = format!("{s:?} in {max_lines} lines {width:?} wide");
+                    let end = prepared.last_line(max_lines, at).end;
+                    if let Some((_, size)) = prepared.frame_of_label(at) {
+                        frames += 1;
+                        assert_eq!(end, prepared.length, "{context}: not cut");
+                        let (_, whole) = prepared.frame_size(at).unwrap();
+                        assert_eq!(size, whole, "{context}");
+                    }
+                    // Not taken for a label: the limit's lines are broken.
+                    let mut slow = engine.prepare(&text);
+                    slow.strut_size = 1.0e9;
+                    assert_eq!(
+                        engine.measure(&prepared, width.map(Points)),
+                        engine.measure(&slow, width.map(Points)),
+                        "{context}"
+                    );
+                }
+            }
+        }
+        assert!(frames > 20, "{frames} measured from their frame");
+    }
+
+    #[test]
+    fn colors_are_the_ones_asked_for_past_the_kept() {
+        // More than are kept, twice.
+        for i in (0..40u32).chain(0..40) {
+            let color = Color(i << 24 | 0xff);
+            let made = cg_color(color);
+            // SAFETY: an RGBA color's own components.
+            let red = unsafe { *CGColor::components(Some(&made)) };
+            assert!((red - CGFloat::from(i) / 255.0).abs() < 1e-6, "{i}: {red}");
         }
     }
 }

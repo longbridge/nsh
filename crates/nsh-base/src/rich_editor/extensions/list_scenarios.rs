@@ -322,3 +322,98 @@ fn delete_at_end_of_item_does_not_hoist_shallow_nested_list() {
     assert!(ed.key("Delete", false));
     assert_eq!(ed.outline(), "ul\n  -\n    Outer\n    Inner\n\n");
 }
+
+// Two levels under the first item, with items and blocks on every side of
+// the nested lists.
+fn nested(list_ty: &str) -> Value {
+    let item_ty = if list_ty == "taskList" {
+        "taskItem"
+    } else {
+        "listItem"
+    };
+    let item = |content: Vec<Value>| json!({ "type": item_ty, "content": content });
+    let innermost = list(
+        list_ty,
+        vec![item(vec![p("deep")]), item(vec![p("deeper")])],
+    );
+    let inner = list(
+        list_ty,
+        vec![
+            item(vec![p("first")]),
+            item(vec![p("middle"), innermost, p("below")]),
+            item(vec![p("last")]),
+        ],
+    );
+    let only = list(list_ty, vec![item(vec![p("only")])]);
+    doc(vec![
+        list(
+            list_ty,
+            vec![item(vec![p("top"), inner]), item(vec![p("next"), only])],
+        ),
+        p("after"),
+    ])
+}
+
+#[test]
+fn undo_and_redo_restore_nested_lists() {
+    const TEXTS: [&str; 10] = [
+        "top", "first", "middle", "deep", "deeper", "below", "last", "next", "only", "after",
+    ];
+    for (list_ty, item_ty) in [
+        ("bulletList", "listItem"),
+        ("orderedList", "listItem"),
+        ("taskList", "taskItem"),
+    ] {
+        for (command, args) in [
+            ("clearNodes", json!(null)),
+            ("toggleHeading", json!({ "level": 2 })),
+            ("toggleCodeBlock", json!(null)),
+            ("toggleBlockquote", json!(null)),
+            ("toggleBulletList", json!(null)),
+            ("toggleOrderedList", json!(null)),
+            ("toggleTaskList", json!(null)),
+            ("liftListItem", json!({ "name": item_ty })),
+        ] {
+            // These take a nested item's only paragraph out of its lists.
+            let lifts = matches!(command, "clearNodes" | "toggleHeading");
+            let mut changes = 0;
+            for (i, at) in TEXTS.iter().enumerate() {
+                for to in std::iter::once(None).chain(TEXTS[i..].iter().copied().map(Some)) {
+                    let mut ed = Ed::new(nested(list_ty));
+                    ed.select(at, to);
+                    let case = format!("{command} in a {list_ty}, {at}..{to:?}");
+                    let start = ed.state.clone();
+                    ed.run(command, args.clone());
+                    if ed.state.doc().eq(start.doc()) {
+                        let alone = ["first", "deep", "deeper", "last", "only"].contains(at);
+                        assert!(!lifts || !alone, "{case} did nothing");
+                        continue;
+                    }
+                    changes += 1;
+                    let changed = ed.state.clone();
+                    assert!(ed.run("undo", json!(null)), "{case}");
+                    assert_eq!(ed.state.doc(), start.doc(), "undo {case}");
+                    assert_eq!(ed.state.selection(), start.selection(), "undo {case}");
+                    assert!(ed.run("redo", json!(null)), "{case}");
+                    assert_eq!(ed.state.doc(), changed.doc(), "redo {case}");
+                }
+            }
+            assert!(changes > 0, "{command} in a {list_ty} did nothing");
+        }
+    }
+}
+
+#[test]
+fn undoing_clear_nodes_in_a_nested_item_nests_it_again() {
+    let mut ed = Ed::new(doc(vec![list(
+        "bulletList",
+        vec![li(vec![p("a"), list("bulletList", vec![li(vec![p("b")])])])],
+    )]));
+    ed.select("b", None);
+    let nested = "ul\n  -\n    a\n    ul\n      -\n        b\n\n";
+    assert_eq!(ed.outline(), nested);
+    assert!(ed.run("clearNodes", json!(null)));
+    assert_eq!(ed.outline(), "ul\n  -\n    a\nb\n\n");
+    assert!(ed.run("undo", json!(null)));
+    assert_eq!(ed.outline(), nested);
+}

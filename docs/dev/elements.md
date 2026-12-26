@@ -408,8 +408,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   disabled), Tab reaches it after its text view, in text order (nested links inside the one around them), the
   platform reports the span's node `FOCUSED` (`set_states`, so `focus:` and `focus-within` follow) and `Focus` /
   `Blur`, and Return presses it (`PressDown` / `PressUp` / `Press` to the span, as a click on its characters). The
-  headless driver walks links (`Screen::tab_stops`), the TUI and the web (`linkStops`, the browser's ring on the link's
-  elements) too; macOS, Windows, Linux and GPUI follow in a later change, drawing their focus cue over the link's rects.
+  headless driver walks links (`Screen::tab_stops`), the TUI, the web (`linkStops`, the browser's ring on the link's
+  elements) and Android too (`Mounter.moveFocus`: the text has Android's focus and `TextBox.focusedLink` is the link,
+  drawn in the highlight color as Android's own texts draw theirs); macOS, Windows, Linux and GPUI follow in a later
+  change, drawing their focus cue over the link's rects.
   A ref's `focus()` on a stop moves the keyboard focus to it as Tab does (`focus:`, `onFocus`; a popup gives it back to
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with
@@ -512,7 +514,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   stack's swipe back inside a drawer does. iOS: a `PanGate` recognizer on the view (`touch.rs`); the pans of the scroll views around
   it must wait for it to fail (`shouldBeRequiredToFailByGestureRecognizer:`), so a vertical drag scrolls once it passes
   `failOffsetY` and a horizontal one never scrolls. The scroll views inside it that cannot scroll along its one axis
-  (`PanActivation::axis`; content and `alwaysBounce…`) wait too: UIScrollView's pan begins after its slop along the
+  (`PanActivation::axis`; content and `alwaysBounce…`, except non-edge horizontal `PanGate`/`ActivatedPan` pans,
+  which ignore `alwaysBounceHorizontal` and hold back inner scroll views that are disabled, do not overflow, or
+  are at an edge in an accepted direction—yielding early past `PanActivation::MIN_DISTANCE` or at activation when
+  the drag moves toward remaining scroll room, and failing at touchdown on a text `SelectionHandle`) wait too: UIScrollView's pan begins after its slop along the
   finger's path, so it would take a 1.5:1 diagonal before the gate saw 10 points sideways. Android: the root's
   `TouchTracker` decides on each move before the views below see it and, on activation, blocks the `ScrollBox`es
   around (`gateBlocked`) and disallows their
@@ -529,6 +534,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   values, `onPanStart`) starts when its activation activates (Rust: `.pan_activation(..)`), so a drawer's edge pan
   and its one-way content pan need no hot zone of their own. iOS uses the system's screen edge recognizer and lets
   a navigation stack's swipe back go first; Android leaves the edges the system's back gesture takes to it.
+  The exception is the thumb of a horizontal `Slider` (an enabled `Adjustable` with a horizontal orientation), which
+  keeps the gesture off itself as a `SeekBar`'s does (`Box.java` `keepsEdgeSwipe`): the system decides as the finger
+  goes down, before a responder is granted. `tests/slider-back-gesture/run.py` checks it under gesture navigation.
   `PanEvent::origin` is where the drag's finger went down, in the surface.
 - **Accessibility**: `accessible`, `role`, `accessibilityLabel` / `Hint` / `Description` / `State` / `Value` / `Actions` / `Level` +
   `onAccessibilityAction`, `accessibilityElementsHidden`, `importantForAccessibility`, `accessibilityLiveRegion`, `testID`

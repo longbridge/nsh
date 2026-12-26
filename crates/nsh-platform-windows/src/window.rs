@@ -19,9 +19,10 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::{HashMap, VecDeque},
     rc::{Rc, Weak},
     sync::{
-        Arc,
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -71,7 +72,8 @@ use crate::{
 pub(crate) const WM_NSH_WAKE: u32 = WM_APP + 1;
 /// A frame of the ticker ([`Surface::tick`]).
 pub(crate) const WM_NSH_TICK: u32 = WM_APP + 2;
-/// A closure from another thread ([`UiThread::invoke`]); `lparam` owns it.
+/// A closure from another thread waits in [`CALLS`] ([`UiThread::invoke`]).
+/// No payload crosses the window: any process of the session can post this.
 const WM_NSH_CALL: u32 = WM_APP + 3;
 /// A context menu to show ([`crate::chrome::show_popup`]).
 pub(crate) const WM_NSH_MENU: u32 = WM_APP + 4;
@@ -157,6 +159,11 @@ struct WindowData {
     /// shows: Windows can keep a hidden placement's visible borders out of
     /// the rectangle it gives the window.
     held_placement: Cell<Option<nsh_core::desktop::WindowPlacement>>,
+    /// The content size (`width`, `height`) a hidden window was asked for via
+    /// `WindowRequest::SetContentSize`, applied again on show after any held
+    /// placement so a menu bar or frame change that arrived meanwhile cannot
+    /// cut into the content area.
+    held_content_size: Cell<(Option<nsh_core::Points>, Option<nsh_core::Points>)>,
     /// What it holds of the app's window API ([`crate::shell`]).
     shell: crate::shell::Shell,
     /// The embedding app's root window an embedded surface's window
@@ -243,6 +250,9 @@ fn register_classes() {
             Some(hinstance),
             None,
         ) {
+            // Closures left by an ended thread whose window had this handle.
+            let stale = calls().remove(&(hwnd.0 as isize));
+            drop(stale);
             DISPATCHER.with(|d| d.set(hwnd.0 as isize));
         }
     }
@@ -275,6 +285,7 @@ pub(crate) fn create(
         windowed_style: Cell::new(0),
         held_mode: Cell::new(None),
         held_placement: Cell::new(None),
+        held_content_size: Cell::new((None, None)),
         shell: crate::shell::Shell::new(nsh_core::desktop::WindowKind::Normal),
         root: Cell::new(None),
         window: None,
@@ -413,6 +424,7 @@ pub(crate) fn create_app_window(
         windowed_style: Cell::new(0),
         held_mode: Cell::new(None),
         held_placement: Cell::new(None),
+        held_content_size: Cell::new((None, None)),
         shell,
         root: Cell::new(None),
         window: Some(id),
@@ -567,6 +579,41 @@ pub(crate) fn hold_placement(hwnd: HWND, placement: Option<nsh_core::desktop::Wi
 /// The placement `hwnd` takes again when it shows, if one is held.
 pub(crate) fn held_placement(hwnd: HWND) -> Option<nsh_core::desktop::WindowPlacement> {
     data(hwnd).and_then(|d| d.held_placement.get())
+}
+
+/// Records requested content-size axes for a hidden window, merging with any
+/// axis already held so sequential width/height requests both survive show.
+pub(crate) fn hold_content_size(
+    hwnd: HWND,
+    width: Option<nsh_core::Points>,
+    height: Option<nsh_core::Points>,
+) {
+    if let Some(data) = data(hwnd) {
+        let (prev_w, prev_h) = data.held_content_size.get();
+        data.held_content_size
+            .set((width.or(prev_w), height.or(prev_h)));
+    }
+}
+
+/// Clears held content-size axes for `hwnd` (`clear_w`, `clear_h`).
+pub(crate) fn clear_held_content_size(hwnd: HWND, clear_w: bool, clear_h: bool) {
+    if let Some(data) = data(hwnd) {
+        let (prev_w, prev_h) = data.held_content_size.get();
+        data.held_content_size.set((
+            if clear_w { None } else { prev_w },
+            if clear_h { None } else { prev_h },
+        ));
+    }
+}
+
+/// Returns the content size currently held for a hidden window, if any.
+#[cfg(test)]
+pub(crate) fn held_content_size(
+    hwnd: HWND,
+) -> (Option<nsh_core::Points>, Option<nsh_core::Points>) {
+    data(hwnd)
+        .map(|d| d.held_content_size.get())
+        .unwrap_or((None, None))
 }
 
 /// Reports the state of top-level window `hwnd` to its app, after a change
@@ -760,8 +807,16 @@ pub(crate) fn show_as_it_is(hwnd: HWND) {
             },
         );
     }
-    if let Some(placement) = data(hwnd).and_then(|d| d.held_placement.get()) {
+    let content_size = data(hwnd)
+        .map(|d| d.held_content_size.replace((None, None)))
+        .unwrap_or((None, None));
+    let placement = data(hwnd).and_then(|d| d.held_placement.get());
+    let mode_locked = placement.is_some_and(|p| p.mode != nsh_core::desktop::WindowMode::Normal);
+    if let Some(placement) = placement {
         crate::window_state::set_placement(hwnd, placement);
+    }
+    if (content_size.0.is_some() || content_size.1.is_some()) && !mode_locked {
+        crate::shell::set_content_size(hwnd, content_size.0, content_size.1);
     }
     // SAFETY: a plain call on a live window.
     unsafe {
@@ -1142,23 +1197,37 @@ impl UiThread {
         if self.0 == 0 {
             return;
         }
-        let boxed: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(f));
-        let raw = Box::into_raw(boxed);
-        // SAFETY: the dispatcher takes ownership of `raw` when it gets the
-        // message; if posting fails it is freed here.
-        unsafe {
-            if PostMessageW(
+        let mut calls = calls();
+        let queue = calls.entry(self.0).or_default();
+        queue.push_back(Box::new(f));
+        // One message for each closure, posted under the lock, so the
+        // closure of a failed post is the last one.
+        // SAFETY: a plain post; it runs no window procedure.
+        let posted = unsafe {
+            PostMessageW(
                 Some(HWND(self.0 as *mut _)),
                 WM_NSH_CALL,
                 WPARAM(0),
-                LPARAM(raw as isize),
+                LPARAM(0),
             )
-            .is_err()
-            {
-                drop(Box::from_raw(raw));
-            }
-        }
+        };
+        let failed = match posted {
+            Ok(()) => None,
+            Err(_) => queue.pop_back(),
+        };
+        // Its captures' drops are other code: not under the lock.
+        drop(calls);
+        drop(failed);
     }
+}
+
+type Call = Box<dyn FnOnce() + Send>;
+
+/// The closures waiting for each dispatcher window, first come first run.
+static CALLS: LazyLock<Mutex<HashMap<isize, VecDeque<Call>>>> = LazyLock::new(Default::default);
+
+fn calls() -> MutexGuard<'static, HashMap<isize, VecDeque<Call>>> {
+    CALLS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 unsafe extern "system" fn dispatch_proc(
@@ -1168,9 +1237,14 @@ unsafe extern "system" fn dispatch_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NSH_CALL {
-        // SAFETY: `UiThread::invoke` posted a leaked box of this type.
-        let f = unsafe { Box::from_raw(lparam.0 as *mut Box<dyn FnOnce() + Send>) };
-        f();
+        let call = calls()
+            .get_mut(&(hwnd.0 as isize))
+            .and_then(VecDeque::pop_front);
+        // The lock is released: the closure may invoke others. None waits
+        // when the message is another process's.
+        if let Some(call) = call {
+            call();
+        }
         return LRESULT(0);
     }
     // SAFETY: default handling.
@@ -1886,6 +1960,10 @@ fn handle(
             }
         }
         WM_DPICHANGED => {
+            // Refresh cached display scales before `SetWindowPos` emits
+            // synchronous `WM_WINDOWPOSCHANGED` bounds reports, without
+            // reporting the pre-resize rectangle at the new scale first.
+            crate::window_state::refresh_displays(surface);
             // In full screen it keeps covering its monitor.
             if !is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
@@ -1906,7 +1984,8 @@ fn handle(
             sync_size(surface, hwnd);
             crate::chrome::dpi_changed(surface, hwnd);
             crate::tray::refresh(hwnd);
-            crate::window_state::displays_changed(surface);
+            // Re-sync main window state after the resize and chrome DPI update.
+            crate::window_state::report_main(surface);
         }
         WM_MOUSEMOVE => {
             if from_touch() {
@@ -2067,7 +2146,15 @@ fn handle(
                     dy,
                     precise,
                     modifiers: modifiers(),
-                    time: surface.clock(),
+                    // Notches are timed by their messages: those posted
+                    // while the thread was busy arrive together.
+                    time: if precise {
+                        surface.clock()
+                    } else {
+                        // SAFETY: a plain query.
+                        let posted = unsafe { GetMessageTime() } as u32;
+                        surface.event_time(Some(posted)) / 1000.0
+                    },
                 },
             );
             return Some(LRESULT(0));
@@ -2149,6 +2236,8 @@ fn handle(
             // settings changed (`SPI_SETWHEELSCROLLLINES` / `SPI_SETWHEELSCROLLCHARS`).
             if msg == WM_SETTINGCHANGE {
                 clear_wheel_settings();
+                // Its own, turned from the user's I-beam.
+                crate::cursor::scheme_changed();
                 crate::window_state::displays_changed(surface);
             }
         }
@@ -2824,7 +2913,7 @@ fn touch_or_pen(
             hit.0 as u32 == HTCLIENT
         };
         if over_client {
-            set_cursor(crate::input::cursor(surface, x, y));
+            set_cursor(hwnd, crate::input::cursor(surface, x, y));
         }
     }
     Some(LRESULT(0))
@@ -3508,11 +3597,10 @@ fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
         let _ = GetCursorPos(&mut p);
         let _ = ScreenToClient(hwnd, &mut p);
     }
-    set_cursor(crate::input::cursor(
-        surface,
-        p.x as f32 / scale,
-        p.y as f32 / scale,
-    ));
+    set_cursor(
+        hwnd,
+        crate::input::cursor(surface, p.x as f32 / scale, p.y as f32 / scale),
+    );
 }
 
 /// True when the system cursor currently lies over `hwnd` (or one of its
@@ -3589,7 +3677,7 @@ pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
 }
 
 /// Sets the cursor shown over the window.
-pub(crate) fn set_cursor(cursor: crate::input::Cursor) {
+pub(crate) fn set_cursor(hwnd: HWND, cursor: crate::input::Cursor) {
     use crate::input::Cursor;
     let id = match cursor {
         Cursor::Hidden => {
@@ -3605,7 +3693,8 @@ pub(crate) fn set_cursor(cursor: crate::input::Cursor) {
         }
         Cursor::Arrow => IDC_ARROW,
         Cursor::Hand => IDC_HAND,
-        Cursor::Text => IDC_IBEAM,
+        Cursor::VerticalText if crate::cursor::set_vertical_text(dpi(hwnd)) => return,
+        Cursor::Text | Cursor::VerticalText => IDC_IBEAM,
         Cursor::Crosshair => IDC_CROSS,
         Cursor::Move => IDC_SIZEALL,
         Cursor::NotAllowed => IDC_NO,
@@ -3880,6 +3969,44 @@ pub(crate) fn test_child(parent: HWND) -> HWND {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Any process of the session can post the dispatcher's message: it
+    /// carries nothing, so one with a made-up address runs only what waits.
+    #[test]
+    fn a_foreign_dispatch_message_is_harmless() {
+        let ui = UiThread::current();
+        let dispatcher = HWND(ui.0 as *mut _);
+        let forged = [0, 1, 8, isize::MAX];
+        for address in forged {
+            // SAFETY: sends to this thread's own dispatcher.
+            unsafe { SendMessageW(dispatcher, WM_NSH_CALL, None, Some(LPARAM(address))) };
+        }
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        for n in 0..3 {
+            let ran = ran.clone();
+            ui.invoke(move || ran.lock().unwrap().push(n));
+        }
+        // SAFETY: as above.
+        unsafe { SendMessageW(dispatcher, WM_NSH_CALL, None, Some(LPARAM(1))) };
+        assert_eq!(*ran.lock().unwrap(), [0]);
+        let mut message = MSG::default();
+        // SAFETY: this thread's own messages.
+        while unsafe {
+            PeekMessageW(
+                &mut message,
+                Some(dispatcher),
+                WM_NSH_CALL,
+                WM_NSH_CALL,
+                PM_REMOVE,
+            )
+        }
+        .as_bool()
+        {
+            // SAFETY: as above.
+            unsafe { DispatchMessageW(&message) };
+        }
+        assert_eq!(*ran.lock().unwrap(), [0, 1, 2]);
+    }
 
     #[test]
     fn capped_slots_keep_the_requested_average_without_catching_up() {

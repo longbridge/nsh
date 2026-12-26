@@ -43,7 +43,7 @@ mount(() => (
 ```
 
 ```rust tabs
-use nsh_base::editor;
+use nsh_base::{EditorChange, editor};
 use nsh_core::prelude::*;
 
 const MAIN: &str = "fn main() {\n    println!(\"Hello, world!\");\n}\n";
@@ -53,7 +53,7 @@ fn code() -> impl IntoElement {
     editor()
         .value(move || Some(source.get()))
         .language("rust")
-        .on_change(move |value: &SharedString| source.set(value.clone()))
+        .on_change(move |change: &EditorChange| source.set(change.value.clone()))
         .flex_1()
 }
 ```
@@ -75,6 +75,32 @@ of more than 20,000 characters show without the built-in highlighting.
   changes (a file loaded, a formatter's output) replaces the text as one edit undo takes back, and the carets and
   folds away from what changed stay where they are.
 - **Uncontrolled**: pass `defaultValue` and read the text from `onChange` or the ref's `value()`.
+
+An app that keeps its own copy of the text, such as a syntax tree or a language server's document, updates it from
+`onChange`'s `edits` instead of comparing the two texts:
+
+```tsx
+<Editor
+  defaultValue={text}
+  onChange={({ edits }) => {
+    for (const { range, text } of edits) copy.replace(range.start, range.end, text);
+  }}
+/>
+```
+
+```rust tabs
+editor().default_value(text).on_change(move |change: &EditorChange| {
+    for edit in &change.edits {
+        copy.replace(edit.range.start, edit.range.end, &edit.text);
+    }
+})
+```
+
+Each edit is a `range` of the text before the change and the `text` that takes its place. There is one for every caret
+and for every match `replaceAll` replaced (edits that touch are joined into one), and undo and redo report theirs too.
+The last in the text comes first, so applying them in order needs no adjusting. The text before is the last one
+`onChange` reported, or the `value` the app set since then. An app that sets another `value` from inside `onChange`
+starts its copy again from the next `value` reported, since edits made in the meantime are of the earlier text.
 
 Line breaks are `\n`: `\r\n` and `\r` in a text that comes in become `\n`.
 
@@ -405,7 +431,7 @@ decoration's range does; an edit that deletes a marked range leaves an empty one
 ### Your own highlighting
 
 A decoration's `token` colors its text as the built-in highlighting colors that kind of token (`comment`, `keyword`,
-`string`, `number`, `title`, `attr`, `built`, `deletion`), in place of what the built-in highlighter found there: the
+`string`, `number`, `title`, `attr`, `built`, `deletion`, `bold`, `italic`, `operator`), in place of what the built-in highlighter found there: the
 app's own highlighter (a language server's semantic tokens, a parser of its own) maps its tokens onto these and gets
 the editor's colors in light and dark. The innermost decoration's token wins; `class` and `style` apply over it.
 `highlighting={false}` turns the built-in highlighter off, so the app's tokens color the text alone, while `language`
@@ -1053,7 +1079,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 
 | Event | Rust | Description |
 |---|---|---|
-| `onChange` | `.on_change(\|value: &SharedString\| ..)` | The text changed: `{ value }`, the whole new text. |
+| `onChange` | `.on_change(\|change: &EditorChange\| ..)` | The text changed: `{ value, edits }`, the whole new text and the [separate edits](#the-text) that made it. |
 | `onSelectionChange` | `.on_selection_change(\|selections: &Vec<EditorSelection>\| ..)` | The selections changed: `{ selections }`, every one, the primary last. |
 | `onFocus`, `onBlur` | `.on_focus(\|\| ..)`, `.on_blur(\|\| ..)` | The editor took or lost the focus. |
 | `onSearchChange` | `.on_search_change(\|result: &EditorSearchResult\| ..)` | The search's matches changed: `{ result }`, a `{ count, current, error }`. |

@@ -7,6 +7,8 @@ import android.app.UiAutomation;
 import android.content.Intent;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.text.Spanned;
+import android.text.style.ClickableSpan;
 import android.view.View;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -34,6 +36,7 @@ import java.util.function.BooleanSupplier;
  * In an app run by its engine (tests/text-reach/App.tsx), a {@code MenuButton} that needs no view for
  * itself is a stop, its content is not read a second time, and what is beside it stays in the tree.
  * A text that changes tells services, once each time in a live region.
+ * The links in a text are its spans, and open one by one.
  */
 public final class TextReachRegression extends Instrumentation {
     private static final int TEXT = 9301, BUTTON = 9302, MODAL = 9303, MODAL_TEXT = 9304;
@@ -116,7 +119,9 @@ public final class TextReachRegression extends Instrumentation {
             }
             tellsOfChanges(automation);
             reusesRowsQuietly(automation);
-            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text, menu buttons, changes)\n");
+            opensLinks(automation);
+            readsInlineViews(automation);
+            result.putString("stream", "TextReachRegression: PASS (app text, button, modal text, menu buttons, changes, links, inline views)\n");
         } catch (Throwable error) {
             result.putString("stream", "TextReachRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -185,6 +190,42 @@ public final class TextReachRegression extends Instrumentation {
             }
         });
         return live;
+    }
+
+    /** Each link of a text is a span a screen reader opens; a click on a text opens the only link in it. */
+    private static void opensLinks(UiAutomation automation) throws Exception {
+        AccessibilityNodeInfo two = find(automation, "Read the terms and the policy first.");
+        requireStop(two, "a text with links");
+        require(!two.isClickable(), "a click on a text with two links would open neither");
+        Spanned text = (Spanned) two.getText();
+        ClickableSpan[] links = text.getSpans(0, text.length(), ClickableSpan.class);
+        require(links.length == 2, "a screen reader finds two links, found " + links.length);
+        for (ClickableSpan link : links) {
+            String name = text.subSequence(text.getSpanStart(link), text.getSpanEnd(link)).toString();
+            require(name.equals("the terms") || name.equals("the policy"), "a link is \"" + name + "\"");
+            link.onClick(null);
+            find(automation, "Opened " + name);
+        }
+        AccessibilityNodeInfo one = find(automation, "See the help.");
+        require(one.isClickable(), "a click on a text with one link opens it");
+        require(one.performAction(AccessibilityNodeInfo.ACTION_CLICK), "the text took no click");
+        find(automation, "Opened the help");
+        AccessibilityNodeInfo own = find(automation, "Take one or two.");
+        require(own.isClickable(), "a text's own activate action is not offered");
+        require(own.performAction(AccessibilityNodeInfo.ACTION_CLICK), "the text with an action took no click");
+        find(automation, "Opened both");
+    }
+
+    /** A text is read with the words of the views in it, as they are now, and its links are where they are after them. */
+    private static void readsInlineViews(UiAutomation automation) throws Exception {
+        AccessibilityNodeInfo node = find(automation, "Paid 2 of 3 times, see pinned the bill.");
+        require(node(automation, "2 of 3") != null, "the text's inline view is no element");
+        Spanned text = (Spanned) node.getText();
+        ClickableSpan link = text.getSpans(0, text.length(), ClickableSpan.class)[0];
+        String name = text.subSequence(text.getSpanStart(link), text.getSpanEnd(link)).toString();
+        require(name.equals("the bill"), "the link after the inline views is \"" + name + "\"");
+        require(find(automation, "Save").performAction(AccessibilityNodeInfo.ACTION_CLICK), "Save took no click");
+        find(automation, "Paid 3 of 3 times, see pinned the bill.");
     }
 
     /** The app's bundle, out of the APK. */

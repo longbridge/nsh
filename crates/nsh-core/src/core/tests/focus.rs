@@ -1887,6 +1887,124 @@ fn a_focus_ring_in_a_scroll_view_fits_its_content_not_its_viewport() {
     assert_eq!(style.outline.offset, px(-2.0));
 }
 
+/// Which of `root`'s mounted focusable cards (`card-0`, ...) have their focus
+/// ring drawn inside, each focused in turn.
+fn cards_ringed_inside(root: &crate::element::Root) -> Vec<usize> {
+    use crate::tailwind::state::FOCUSED;
+
+    let mut c = core();
+    c.begin_mount_turn();
+    c.mount_root(root);
+    let items = c.commit().unwrap().items;
+    let cards: Vec<_> = (0..30)
+        .map(|n| {
+            let name = format!("card-{n}");
+            items.iter().find_map(|item| match item {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(&*name) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+        })
+        .collect();
+    // Enough of them to reach past the window's edge.
+    assert!(
+        cards.iter().flatten().count() > 4,
+        "too few cards: {cards:?}"
+    );
+    let mut inside = Vec::new();
+    for (n, id) in cards.into_iter().enumerate() {
+        let Some(id) = id else { continue };
+        c.set_states(id, FOCUSED);
+        let style = view_style_of(&c.commit().unwrap(), id).unwrap();
+        let shadows = &style.effects.as_ref().unwrap().box_shadows;
+        assert_eq!(shadows.len(), 1);
+        if shadows[0].inset {
+            inside.push(n);
+        }
+        c.set_states(id, 0);
+        c.commit();
+    }
+    inside
+}
+
+/// #8024: a card far along its row is not past the edges of the page around
+/// the row, which scrolling brings it into.
+#[test]
+fn a_focus_ring_in_a_scrolled_row_fits_the_page_around_it() {
+    use crate::{element::Root, prelude::*};
+
+    fn row() -> impl IntoElement {
+        list(30, |at| {
+            view().p(px(4.0)).child(
+                view()
+                    .w(px(192.0))
+                    .h(px(112.0))
+                    .focusable(true)
+                    .test_id(&format!("card-{}", at.index()))
+                    .focus(|s| s.ring(px(3.0)).ring_color(rgba(0xFFFFFFFF))),
+            )
+        })
+        .horizontal()
+        .estimated_item_size(px(200.0))
+        .h(px(120.0))
+    }
+
+    #[component]
+    fn InScroll() -> impl IntoElement {
+        scroll().flex_1().child(row())
+    }
+
+    #[component]
+    fn InList() -> impl IntoElement {
+        list(1, |_| row()).flex_1()
+    }
+
+    // A scrolling column in a card that rounds its corners.
+    #[component]
+    fn InClip() -> impl IntoElement {
+        view()
+            .h(px(200.0))
+            .overflow_hidden()
+            .child(scroll().flex_1().children((0..30).map(|n| {
+                view().p(px(4.0)).child(
+                    view()
+                        .h(px(40.0))
+                        .focusable(true)
+                        .test_id(&format!("card-{n}"))
+                        .focus(|s| s.ring(px(3.0)).ring_color(rgba(0xFFFFFFFF))),
+                )
+            })))
+    }
+
+    // The row sits 3 points above what its clip shows.
+    #[component]
+    fn CutAcross() -> impl IntoElement {
+        view()
+            .overflow_hidden()
+            .h(px(120.0))
+            .child(view().mt(px(-3.0)).child(row()))
+    }
+
+    // The row starts 3 points before what its clip shows.
+    #[component]
+    fn CutAtStart() -> impl IntoElement {
+        view()
+            .overflow_hidden()
+            .child(view().ml(px(-3.0)).child(row()))
+    }
+
+    let none = [0usize; 0];
+    // Across the row nothing scrolls: an edge there cuts every card's ring.
+    let cut = cards_ringed_inside(&Root::of::<CutAcross>());
+    assert!(cut.len() > 4, "{cut:?}");
+    // Along it, scrolling brings every card but the first clear of the edge.
+    assert_eq!(cards_ringed_inside(&Root::of::<CutAtStart>()), [0]);
+    assert_eq!(cards_ringed_inside(&Root::of::<InScroll>()), none);
+    assert_eq!(cards_ringed_inside(&Root::of::<InList>()), none);
+    assert_eq!(cards_ringed_inside(&Root::of::<InClip>()), none);
+}
+
 #[test]
 fn another_key_does_not_pair() {
     let mut c = core();

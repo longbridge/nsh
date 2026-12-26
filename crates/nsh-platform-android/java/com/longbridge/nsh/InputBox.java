@@ -606,7 +606,7 @@ final class InputBox extends FrameLayout implements Node {
             setInputType(type);
         }
         // After the input type: password types reset the typeface to monospace.
-        edit.setTypeface(TextLayouts.typeface(family, weight, italic, fontAxes));
+        setTypeface(family, weight, italic, fontAxes);
         edit.setFontFeatureSettings(fontFeatures);
         edit.setFontVariationSettings(TextLayouts.paintAxes(weight, fontAxes));
         // The whole selection, not only its end: an update while the text is
@@ -650,7 +650,7 @@ final class InputBox extends FrameLayout implements Node {
                     edit.setTextIsSelectable(false);
                     setInputType(type);
                     // As above: a password type set again resets the typeface.
-                    edit.setTypeface(TextLayouts.typeface(family, weight, italic, fontAxes));
+                    setTypeface(family, weight, italic, fontAxes);
                     edit.setMovementMethod(ArrowKeyMovementMethod.getInstance());
                     edit.setFocusableInTouchMode(true);
                     edit.setClickable(true);
@@ -1106,6 +1106,18 @@ final class InputBox extends FrameLayout implements Node {
         if (selectOnFocus && length > 0 && edit.getSelectionStart() == 0 && edit.getSelectionEnd() == length) return;
         int offset = edit.getOffsetForPosition(x - edit.getLeft(), y - edit.getTop());
         if (offset >= 0) edit.setSelection(Math.min(offset, length));
+    }
+
+    /**
+     * Sets the font, after what resets it. As a `TextView` it is given the plain typeface and makes it heavier itself
+     * for the user's bold text, by thickening the glyphs of a registered font: its paint takes the family's own heavier
+     * face, which the engine measured the field with.
+     */
+    private void setTypeface(String family, int weight, boolean italic, String fontAxes) {
+        edit.setTypeface(TextLayouts.plainTypeface(family, weight, italic, fontAxes));
+        if (TextLayouts.weightAdjustment != 0) {
+            edit.getPaint().setTypeface(TextLayouts.typeface(family, weight, italic, fontAxes));
+        }
     }
 
     /** Autofill: a hint ("" for none, null for the default). */

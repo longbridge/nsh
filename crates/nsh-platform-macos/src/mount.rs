@@ -69,7 +69,7 @@ pub(crate) struct Mounter {
     /// release waits for the frames after the batch ([`release_later`]).
     released: Rc<Released>,
     /// The pictures of the batch's texts the engine thread painted
-    /// ([`crate::text::prerender`]), until their items are applied.
+    /// ([`crate::text::prerender_into`]), until their items are applied.
     pub(crate) rasters: crate::text::Rasters,
     /// The inputs whose value from JS this batch dropped as stale: a
     /// selection JS set with it in the batch is stale too (its offsets are
@@ -420,6 +420,7 @@ impl Mounter {
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
+        crate::view::begin_bare_leaves();
         self.selection_dirty.set(
             items
                 .iter()
@@ -475,6 +476,11 @@ impl Mounter {
                             let mut props = (**props).clone();
                             props.accessibility = Default::default();
                             props.test_id = None;
+                            props.selection_margins = Default::default();
+                            props != Default::default()
+                        } else if props.selection_margins != Default::default() {
+                            let mut props = (**props).clone();
+                            props.selection_margins = Default::default();
                             props != Default::default()
                         } else {
                             **props != Default::default()
@@ -540,9 +546,22 @@ impl Mounter {
         }
         // Texts the batch left alone, painted again out of sparse atlases;
         // the pictures of items it did not apply (their views gone) go.
-        let rasters = std::mem::take(&mut self.rasters);
+        let mut rasters = std::mem::take(&mut self.rasters);
+        let painting = rasters.painting();
         self.show_moved(rasters);
         self.draw_shown();
+        crate::view::dress_shown_leaves();
+        // The engine thread may still paint the pictures just shown: they
+        // are done before anything below, or Core Animation's commit, reads
+        // them. A text it could not paint draws here.
+        for id in painting
+            .map(crate::text::Painting::wait)
+            .unwrap_or_default()
+        {
+            if let Some(view) = self.get(id) {
+                self.draw_when_shown(view, Damage::All);
+            }
+        }
         crate::view::compact_gone_leaves();
         self.layout_animation = None;
         self.frame_content = None;
@@ -1066,6 +1085,7 @@ impl Mounter {
                     .unwrap_or(crate::view::ViewState::default_props());
                 if old.selectable_view != props.selectable_view
                     || old.selection_document != props.selection_document
+                    || old.selection_margins != props.selection_margins
                 {
                     self.selection_dirty.set(true);
                 }

@@ -95,13 +95,60 @@ pub(crate) fn take_activation_token(now: Instant) -> Option<String> {
     (now.saturating_duration_since(given) <= ACTIVATION_TOKEN_LIFETIME).then_some(token)
 }
 
-/// Shows `window` activated, with the kept activation token if there is one
-/// (without one, on X11 or when the system gave none, GTK asks as before).
+/// Drops the kept activation token: the user did something newer (a press in
+/// the app, a second launch), so a compositor may refuse it (KWin does). A
+/// window shown now answers that, with a token GTK has or gets for it.
+pub(crate) fn drop_activation_token() {
+    ACTIVATION_TOKEN.take();
+}
+
+/// Drops the kept activation token when the user presses a key, a button or
+/// the screen anywhere in `widget`: a window (its views, menu bar and header,
+/// a host's widgets around them), or a popover, whose grab keeps its events
+/// from the window.
+pub(crate) fn drop_token_on_press(widget: &impl IsA<gtk::Widget>) {
+    let presses = gtk::EventControllerLegacy::new();
+    presses.set_propagation_phase(gtk::PropagationPhase::Capture);
+    presses.connect_event(|_, event| {
+        use gdk::EventType as T;
+        if matches!(
+            event.event_type(),
+            T::KeyPress | T::ButtonPress | T::TouchBegin
+        ) {
+            drop_activation_token();
+        }
+        glib::Propagation::Proceed
+    });
+    widget.add_controller(presses);
+}
+
+/// Shows `window` activated, with the kept activation token if there is one.
 fn present(window: &gtk::Window) {
-    if let Some(token) = take_activation_token(Instant::now()) {
+    present_with(window, take_activation_token(Instant::now()));
+}
+
+/// Shows `window` activated with `token`, an XDG activation token of the
+/// user's action (without one, on X11 or when the system gave none, GTK
+/// asks as before).
+///
+/// On Wayland not with GTK's `present`: it does not look at the window's
+/// startup id before it asks for a token of its own, for the last press the
+/// app saw, and activates the window with that one first. The compositor
+/// may refuse it, as the press that brought `token` was another app's
+/// (#8015).
+pub(crate) fn present_with(window: &gtk::Window, token: Option<String>) {
+    let Some(token) = token else {
+        return window.present();
+    };
+    if WidgetExt::display(window).type_().name() != "GdkWaylandDisplay" {
         window.set_startup_id(&token);
+        return window.present();
     }
-    window.present();
+    window.set_visible(true);
+    let surface = window.surface();
+    if let Some(toplevel) = surface.and_downcast_ref::<gdk::Toplevel>() {
+        toplevel.set_startup_id(&token);
+    }
 }
 
 // --- Running in the background ----------------------------------------------------------
@@ -305,6 +352,102 @@ struct Tracker {
     settle: Option<glib::SourceId>,
 }
 
+/// The window buttons' `headerbar` wrapper keeps theme rules scoped to
+/// `headerbar windowcontrols` matching, while stripping the `headerbar` box's
+/// own chrome above user theme rules (`~/.config/gtk-4.0/gtk.css`).
+const CONTROLS_BAR_PRIORITY: u32 = gtk::STYLE_PROVIDER_PRIORITY_USER + 1;
+const CONTROLS_BAR_CSS: &str = "
+headerbar.nsh-window-controls,
+headerbar.nsh-window-controls:backdrop {
+  background: none;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  min-height: 0;
+  transition: none;
+}
+windowcontrols.nsh-reading-theme, windowcontrols.nsh-reading-theme * { transition: none; }
+";
+
+mod controls_bar {
+    use gtk4::{self as gtk, glib, subclass::prelude::*};
+
+    #[derive(Default)]
+    pub(crate) struct ControlsBar;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for ControlsBar {
+        const NAME: &'static str = "NshControlsBar";
+        type Type = super::ControlsBar;
+        type ParentType = gtk::Box;
+
+        fn class_init(klass: &mut Self::Class) {
+            klass.set_css_name("headerbar");
+        }
+    }
+
+    impl ObjectImpl for ControlsBar {}
+    impl WidgetImpl for ControlsBar {}
+    impl BoxImpl for ControlsBar {}
+}
+
+glib::wrapper! {
+    /// A transparent `headerbar`-named wrapper around a `gtk::WindowControls`
+    /// so themes scoping title button rules to `headerbar windowcontrols`
+    /// (WhiteSur, Orchis, etc.) style the controls over a hidden title bar.
+    pub(crate) struct ControlsBar(ObjectSubclass<controls_bar::ControlsBar>)
+        @extends gtk::Box, gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
+}
+
+impl ControlsBar {
+    pub(crate) fn new(pack: gtk::PackType) -> Self {
+        ensure_controls_bar_style();
+        let bar: Self = glib::Object::builder()
+            .property("orientation", gtk::Orientation::Horizontal)
+            .property("spacing", 0)
+            .build();
+        bar.add_css_class("nsh-window-controls");
+        let controls = gtk::WindowControls::new(pack);
+        bar.append(&controls);
+        bar
+    }
+
+    pub(crate) fn for_hidden_bar(pack: gtk::PackType, align: gtk::Align) -> Self {
+        let bar = Self::new(pack);
+        bar.set_halign(align);
+        bar.set_valign(gtk::Align::Start);
+        bar.set_margin_start(MARGIN);
+        bar.set_margin_end(MARGIN);
+        bar
+    }
+
+    pub(crate) fn controls(&self) -> gtk::WindowControls {
+        self.first_child()
+            .and_downcast::<gtk::WindowControls>()
+            .expect("controls bar holds window controls")
+    }
+}
+
+fn ensure_controls_bar_style() {
+    thread_local! {
+        static CONTROLS_BAR_STYLED: Cell<bool> = const { Cell::new(false) };
+    }
+    if CONTROLS_BAR_STYLED.with(Cell::get) {
+        return;
+    }
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(CONTROLS_BAR_CSS);
+    gtk::style_context_add_provider_for_display(&display, &provider, CONTROLS_BAR_PRIORITY);
+    CONTROLS_BAR_STYLED.with(|styled| styled.set(true));
+}
+
 /// A window of the app's own.
 pub(crate) struct AppWindow {
     window: gtk::Window,
@@ -324,7 +467,7 @@ pub(crate) struct AppWindow {
     header: Header,
     /// The window buttons at the start and the end, while the title bar is
     /// hidden.
-    controls: Option<(gtk::WindowControls, gtk::WindowControls)>,
+    controls: Option<(ControlsBar, ControlsBar)>,
     /// Follows `gtk-decoration-layout` while the title bar is hidden.
     decoration_watch: Option<DecorationLayoutWatch>,
     tracker: Tracker,
@@ -720,6 +863,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
     crate::file_drop::attach(surface, view);
     // The keyboard scrolls its scroll views.
     crate::scroll::watch_keys(surface, window, view);
+    // Its overlays' popups show and hide with it.
+    crate::popup::watch(surface, view);
     // The mouse's back button goes back in it, as Escape does.
     let back = gtk::GestureClick::new();
     back.set_button(8);
@@ -826,7 +971,8 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         });
     });
     let weak = Rc::downgrade(surface);
-    window.connect_unmap(move |_| {
+    window.connect_unmap(move |window| {
+        crate::popup::close_menus(window.upcast_ref());
         crate::system::lifecycle_changed();
         // Its clock stops: frames move to a window that still shows.
         if let Some(surface) = weak.upgrade() {
@@ -1152,28 +1298,48 @@ fn apply_scheme(surface: &Surface, id: NodeId) {
         .get(&id)
         .and_then(|w| w.controls.clone());
     if let Some((start, end)) = controls {
-        controls_scheme(&start, main_dark(surface));
-        controls_scheme(&end, main_dark(surface));
+        controls_scheme(&start.controls(), main_dark(surface));
+        controls_scheme(&end.controls(), main_dark(surface));
     }
 }
 
 /// The window buttons over a hidden title bar take the color of the app's
-/// surface under them: they are not in a header bar, so the theme gives
-/// them no title bar colors of their own (white icons on a light surface
-/// with Yaru).
+/// surface under them when the theme draws symbolic glyphs (white icons on a
+/// light surface with Yaru). Themes that draw their own button artwork
+/// (WhiteSur, Dracula, Nordic, Orchis mac) hide symbolic glyphs with
+/// `color: transparent` and are left untouched.
 pub(crate) fn controls_scheme(controls: &gtk::WindowControls, dark: bool) {
-    let (add, remove) = if dark {
-        ("nsh-on-dark", "nsh-on-light")
-    } else {
-        ("nsh-on-light", "nsh-on-dark")
-    };
-    controls.remove_css_class(remove);
-    controls.add_css_class(add);
+    // A transition starts at the color before: right after a theme switch,
+    // that is the other theme's. It is off until the buttons are styled with
+    // the class they keep, so that nothing fades from the colors read here.
+    controls.add_css_class("nsh-reading-theme");
+    controls.remove_css_class("nsh-on-dark");
+    controls.remove_css_class("nsh-on-light");
+    if !hides_glyphs(controls) {
+        controls.add_css_class(if dark { "nsh-on-dark" } else { "nsh-on-light" });
+        hides_glyphs(controls);
+    }
+    controls.remove_css_class("nsh-reading-theme");
+}
+
+/// Whether a button's glyph is transparent. It reads the color of each
+/// button and glyph, which styles them all now.
+fn hides_glyphs(controls: &gtk::WindowControls) -> bool {
+    let mut hidden = false;
+    let mut child = controls.first_child();
+    while let Some(button) = child {
+        let glyph = button.first_child();
+        for widget in [Some(&button), glyph.as_ref()].into_iter().flatten() {
+            hidden |= widget.color().alpha() == 0.0;
+        }
+        child = button.next_sibling();
+    }
+    hidden
 }
 
 /// Whether the app's content is dark (its appearance).
 pub(crate) fn main_dark(surface: &Surface) -> bool {
-    surface.environment.get().color_scheme == nsh_core::platform::ColorScheme::Dark
+    crate::system::dark(surface)
 }
 
 /// The app's appearance changed: every window of its own follows.
@@ -1316,28 +1482,34 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
             .and_then(|w| w.controls.clone());
         let controls = existing.unwrap_or_else(|| {
             let make = |pack: gtk::PackType, align: gtk::Align| {
-                let controls = gtk::WindowControls::new(pack);
-                controls.set_halign(align);
-                controls.set_valign(gtk::Align::Start);
-                controls.set_margin_start(MARGIN);
-                controls.set_margin_end(MARGIN);
-                controls_scheme(&controls, main_dark(surface));
-                overlay.add_overlay(&controls);
-                controls
+                let bar = ControlsBar::for_hidden_bar(pack, align);
+                controls_scheme(&bar.controls(), main_dark(surface));
+                overlay.add_overlay(&bar);
+                bar
             };
             (
                 make(gtk::PackType::Start, gtk::Align::Start),
                 make(gtk::PackType::End, gtk::Align::End),
             )
         });
-        for c in [&controls.0, &controls.1] {
-            c.set_decoration_layout(Some(&layout));
+        for bar in [&controls.0, &controls.1] {
+            let wc = bar.controls();
+            wc.set_decoration_layout(Some(&layout));
+            controls_scheme(&wc, main_dark(surface));
         }
         place_controls(&controls, title_bar);
-        // Measured again once styled: the buttons' sizes come from the
-        // theme.
+        // Re-check theme artwork and re-measure once styled: the buttons'
+        // colors and sizes come from the theme.
         let again = controls.clone();
-        glib::idle_add_local_once(move || place_controls(&again, title_bar));
+        let weak = Rc::downgrade(surface);
+        glib::idle_add_local_once(move || {
+            if let Some(surface) = weak.upgrade() {
+                let dark = main_dark(&surface);
+                controls_scheme(&again.0.controls(), dark);
+                controls_scheme(&again.1.controls(), dark);
+            }
+            place_controls(&again, title_bar);
+        });
         Some(controls)
     } else {
         let taken = surface
@@ -1413,11 +1585,11 @@ fn title_bar_area(surface: &Surface, id: NodeId) -> EdgeInsets {
             ..EdgeInsets::default()
         };
     };
-    let width = |c: &gtk::WindowControls| {
-        if !c.is_visible() || c.is_empty() {
+    let width = |slot: &ControlsBar| {
+        if !slot.is_visible() || slot.controls().is_empty() {
             return 0.0;
         }
-        let measured = c.measure(gtk::Orientation::Horizontal, -1).1;
+        let measured = slot.measure(gtk::Orientation::Horizontal, -1).1;
         // With its margins: the app keeps its own content clear of both.
         measured.max(0) as f32
     };
@@ -1445,15 +1617,15 @@ fn title_bar_changed(surface: &Surface, id: NodeId) {
     report(surface, id, WindowEvent::TitleBar(area));
 }
 
-/// The height of window buttons `w`, without their margins.
-fn controls_height(w: &gtk::WindowControls) -> i32 {
-    let measured = w.measure(gtk::Orientation::Vertical, -1).1;
-    (measured - w.margin_top() - w.margin_bottom()).max(0)
+/// The height of window buttons `bar`, without their margins.
+fn controls_height(bar: &ControlsBar) -> i32 {
+    let measured = bar.measure(gtk::Orientation::Vertical, -1).1;
+    (measured - bar.margin_top() - bar.margin_bottom()).max(0)
 }
 
 /// The app's title bar's height: the one it set, else a header bar's,
 /// tall enough for the buttons.
-fn bar_height(controls: &(gtk::WindowControls, gtk::WindowControls), bar: &TitleBarOptions) -> f32 {
+fn bar_height(controls: &(ControlsBar, ControlsBar), bar: &TitleBarOptions) -> f32 {
     bar.height.map_or_else(
         || {
             let buttons = controls_height(&controls.0).max(controls_height(&controls.1));
@@ -1464,11 +1636,17 @@ fn bar_height(controls: &(gtk::WindowControls, gtk::WindowControls), bar: &Title
 }
 
 /// Centers the window buttons in the app's title bar.
-fn place_controls(controls: &(gtk::WindowControls, gtk::WindowControls), bar: TitleBarOptions) {
+fn place_controls(controls: &(ControlsBar, ControlsBar), bar: TitleBarOptions) {
     let top = bar_height(controls, &bar);
-    for c in [&controls.0, &controls.1] {
-        c.set_visible(!c.is_empty());
-        c.set_margin_top(((top - controls_height(c) as f32) / 2.0).round().max(0.0) as i32);
+    for slot in [&controls.0, &controls.1] {
+        let visible = !slot.controls().is_empty();
+        slot.controls().set_visible(visible);
+        slot.set_visible(visible);
+        slot.set_margin_top(
+            ((top - controls_height(slot) as f32) / 2.0)
+                .round()
+                .max(0.0) as i32,
+        );
     }
 }
 
@@ -3055,6 +3233,151 @@ mod tests {
         assert_eq!(take_activation_token(Instant::now()), None);
     }
 
+    #[cfg(feature = "dev")]
+    #[test]
+    fn a_newer_press_drops_the_activation_token() {
+        use crate::{
+            gtk_test::{run, show, surface, wait_until},
+            xtest::{Xtest, char_keysym},
+        };
+        fn given() {
+            give_activation_token("token".into());
+        }
+        fn dropped() -> bool {
+            wait_until(|| ACTIVATION_TOKEN.with_borrow(Option::is_none))
+        }
+        run(|| {
+            Xtest::with(|x| {
+                let surface = surface();
+                let window = show(&surface);
+                assert!(wait_until(|| window.is_mapped()));
+                x.focus(&window);
+                assert!(wait_until(|| window.is_active()));
+                given();
+                assert!(x.stroke(&[], char_keysym('a')));
+                assert!(dropped(), "a key in the window");
+                given();
+                x.click(&window, 20, 20);
+                assert!(dropped(), "a click in the window");
+                let menu = gtk::gio::Menu::new();
+                menu.append(Some("Item"), None);
+                let popover = gtk::PopoverMenu::from_model(Some(&menu));
+                popover.set_parent(&surface.root);
+                // Not below the window, where a small screen has no room for
+                // it and GTK closes it.
+                popover.set_pointing_to(Some(&gdk::Rectangle::new(20, 20, 1, 1)));
+                crate::key_focus::observe_popovers(&surface, popover.upcast_ref());
+                popover.popup();
+                assert!(wait_until(|| popover.is_mapped() && popover.width() > 0));
+                given();
+                x.click(&popover, popover.width() / 2, popover.height() / 2);
+                assert!(dropped(), "a click in a menu");
+                popover.unparent();
+                window.destroy();
+            })
+            .expect("X11 tests require the XTest extension and libXtst");
+        });
+    }
+
+    #[test]
+    fn a_token_shows_a_hidden_window_on_x11() {
+        crate::gtk_test::run(|| {
+            let window = gtk::Window::new();
+            window.present();
+            window.set_visible(false);
+            present_with(&window, Some("token".into()));
+            assert!(window.is_visible() && window.is_mapped());
+            window.destroy();
+        });
+    }
+
+    /// Runs itself again as a client of a headless sway of its own, and
+    /// reads the requests the client sent (`WAYLAND_DEBUG`).
+    #[test]
+    #[ignore = "requires sway"]
+    fn a_token_is_the_only_activation_on_wayland() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const LOG: &str = "NSH_TEST_ACTIVATION_LOG";
+        const NAME: &str = "window::tests::a_token_is_the_only_activation_on_wayland";
+        if std::env::var_os(LOG).is_some() {
+            return activate_hidden_and_shown();
+        }
+        let dir = std::env::temp_dir().join(format!("nsh-activation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The sockets' folder too, which must be the user's alone.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (config, log) = (dir.join("config"), dir.join("log"));
+        let exe = std::env::current_exe().unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "exec '\"{}\" --exact {NAME} --ignored --nocapture 2> \"${LOG}\"; swaymsg exit'\n",
+                exe.display()
+            ),
+        )
+        .unwrap();
+        let sway = std::process::Command::new("timeout")
+            .args(["60", "sway", "-c"])
+            .arg(&config)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .envs([
+                ("WLR_BACKENDS", "headless"),
+                ("WLR_RENDERER", "pixman"),
+                ("WLR_LIBINPUT_NO_DEVICES", "1"),
+                ("GDK_BACKEND", "wayland"),
+                ("GSK_RENDERER", "cairo"),
+                ("WAYLAND_DEBUG", "client"),
+            ])
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env(LOG, &log)
+            .output()
+            .expect("sway runs");
+        let requests = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        for step in ["hidden", "shown"] {
+            let sent: Vec<&str> = requests
+                .split_once(&format!("[{step}]\n"))
+                .and_then(|(_, rest)| rest.split_once("[end]\n"))
+                .unwrap_or_else(|| panic!("no step {step}: {sway:?}\n{requests}"))
+                .0
+                .lines()
+                .filter(|l| l.contains("get_activation_token(") || l.contains(".activate("))
+                .collect();
+            assert!(
+                sent.len() == 1 && sent[0].contains(&format!(".activate(\"{step}-token\"")),
+                "a {step} window: {sent:#?}"
+            );
+        }
+    }
+
+    /// The client of the test above: a window activated with a token while
+    /// it is hidden, then while it shows.
+    fn activate_hidden_and_shown() {
+        fn settle() {
+            let until = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        gtk::init().expect("a Wayland display");
+        let window = gtk::Window::new();
+        window.present();
+        settle();
+        window.set_visible(false);
+        settle();
+        for step in ["hidden", "shown"] {
+            eprintln!("[{step}]");
+            give_activation_token(format!("{step}-token"));
+            present(&window);
+            settle();
+            eprintln!("[end]");
+            assert!(window.is_mapped());
+        }
+    }
+
     #[test]
     fn a_hidden_main_window_reads_where_it_was_left() {
         crate::gtk_test::run(|| {
@@ -3367,10 +3690,13 @@ mod tests {
                 title_bar_area(&surface, 40).right > Points(0.0)
             }));
 
-            let (start, end) = surface.windows.borrow()[&40]
+            let (start_bar, end_bar) = surface.windows.borrow()[&40]
                 .controls
                 .clone()
                 .expect("hidden title bar controls");
+            assert_eq!(start_bar.css_name(), "headerbar");
+            assert!(start_bar.has_css_class("nsh-window-controls"));
+            let (start, end) = (start_bar.controls(), end_bar.controls());
             assert_eq!(
                 start.decoration_layout().as_deref(),
                 Some(":minimize,maximize,close")
