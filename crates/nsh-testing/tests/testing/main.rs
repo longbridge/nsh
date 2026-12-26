@@ -1400,6 +1400,22 @@ fn data_table_rows_follow_new_arrays_of_kept_and_new_rows() {
 }
 
 #[test]
+fn a_data_table_takes_as_many_fields_as_rows() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/DataTableManyFields.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
 fn a_list_s_sticky_cells_stay_pinned_as_it_scrolls() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/sticky-list");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();

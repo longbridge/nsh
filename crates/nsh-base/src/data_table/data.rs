@@ -110,15 +110,157 @@ fn format_number(n: f64) -> String {
     }
 }
 
+/// How many places a column's list may have for each cell it holds.
+const PLACES_PER_CELL: usize = 4;
+
+/// The cells of one field, in the room of what they hold rather than of the
+/// table's rows: rows may each have fields of their own (objects keyed by an
+/// id), and a place per row for every field would grow as rows × fields.
+///
+/// It is dense or sparse, and once [`Column::finish`]ed the same cells are
+/// always held the same way, so columns compare as they are.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Column {
+    /// The row of the first of `cells`.
+    start: usize,
+    /// How many of `cells` are filled.
+    held: usize,
+    /// A dense column's: a place for every row from `start` to the last with
+    /// a cell, at most [`PLACES_PER_CELL`] for each filled one.
+    cells: Vec<Cell>,
+    /// A sparse column's (one with wide gaps): the rows with a cell, in
+    /// order. Apart from `cells`, so that reading a dense one asks nothing
+    /// more.
+    sparse: Vec<(usize, Cell)>,
+}
+
+impl Column {
+    /// The column of `cells`, one for each row from the first.
+    fn from_cells(mut cells: Vec<Cell>) -> Self {
+        let end = cells
+            .iter()
+            .rposition(|c| *c != Cell::Empty)
+            .map_or(0, |last| last + 1);
+        cells.truncate(end);
+        let start = cells.iter().take_while(|c| **c == Cell::Empty).count();
+        cells.drain(..start);
+        let mut column = Column {
+            start,
+            held: cells.iter().filter(|c| **c != Cell::Empty).count(),
+            cells,
+            sparse: Vec::new(),
+        };
+        if column.cells.len() > column.held * PLACES_PER_CELL {
+            column.make_sparse();
+        }
+        column.finish();
+        column
+    }
+
+    fn make_sparse(&mut self) {
+        let Column { start, cells, .. } = std::mem::take(self);
+        self.sparse = (start..)
+            .zip(cells)
+            .filter(|(_, c)| *c != Cell::Empty)
+            .collect();
+    }
+
+    /// Puts `cell`, not a gap, in `row` of a table of `rows`: one past those
+    /// put before.
+    fn put(&mut self, row: usize, cell: Cell, rows: usize) {
+        if !self.sparse.is_empty() {
+            self.sparse.push((row, cell));
+            return;
+        }
+        if self.cells.is_empty() {
+            // Room for this one alone: it may stay the only one.
+            self.start = row;
+            self.held = 1;
+            self.cells = vec![cell];
+            return;
+        }
+        let at = row - self.start;
+        debug_assert!(at >= self.cells.len(), "rows are put in order");
+        self.held += 1;
+        let most = self.held * PLACES_PER_CELL;
+        if at >= most {
+            self.make_sparse();
+            self.sparse.push((row, cell));
+            return;
+        }
+        if at >= self.cells.capacity() {
+            // All the room it may have: a full column moves few times.
+            let places = most.min(rows - self.start).max(at + 1);
+            self.cells.reserve_exact(places - self.cells.len());
+        }
+        if at > self.cells.len() {
+            self.cells.resize(at, Cell::Empty);
+        }
+        self.cells.push(cell);
+    }
+
+    /// Ends the column: no more cells are put. One that was sparse at first
+    /// may no longer be, and spare room goes.
+    fn finish(&mut self) {
+        if let (Some((start, _)), Some((last, _))) = (self.sparse.first(), self.sparse.last()) {
+            let (start, held) = (*start, self.sparse.len());
+            let places = last - start + 1;
+            if places <= held * PLACES_PER_CELL {
+                let mut cells = Vec::with_capacity(places);
+                for (row, cell) in std::mem::take(&mut self.sparse) {
+                    cells.resize(row - start, Cell::Empty);
+                    cells.push(cell);
+                }
+                *self = Column {
+                    start,
+                    held,
+                    cells,
+                    sparse: Vec::new(),
+                };
+            }
+        }
+        self.cells.shrink_to_fit();
+        self.sparse.shrink_to_fit();
+    }
+
+    /// The cell of `row`; `None` or [`Cell::Empty`] for a gap.
+    #[inline]
+    fn get(&self, row: usize) -> Option<&Cell> {
+        // A row before `start` wraps past any length.
+        match self.cells.get(row.wrapping_sub(self.start)) {
+            None if !self.sparse.is_empty() => self.get_sparse(row),
+            cell => cell,
+        }
+    }
+
+    fn get_sparse(&self, row: usize) -> Option<&Cell> {
+        let at = self.sparse.binary_search_by_key(&row, |(r, _)| *r).ok()?;
+        Some(&self.sparse[at].1)
+    }
+
+    /// Its cells and their rows, in order (gaps of a dense one too).
+    fn iter(&self) -> impl Iterator<Item = (usize, &Cell)> {
+        (self.start..)
+            .zip(&self.cells)
+            .chain(self.sparse.iter().map(|(row, cell)| (*row, cell)))
+    }
+
+    /// How many places it has room for.
+    #[cfg(test)]
+    fn places(&self) -> usize {
+        self.cells.capacity() + self.sparse.capacity()
+    }
+}
+
 /// The rows of a table: columns of cells by field name and by position.
 #[derive(Debug, Clone, Default)]
 pub struct DataTableRows {
     len: usize,
     /// Columns by the field of object rows they hold.
-    named: Vec<Vec<Cell>>,
+    named: Vec<Column>,
     names: FxHashMap<String, usize>,
     /// Columns by position of array rows.
-    indexed: Vec<Vec<Cell>>,
+    indexed: Vec<Column>,
 }
 
 impl DataTableRows {
@@ -170,11 +312,8 @@ impl DataTableRows {
 
     /// The column of field `key` made of `cells`, in place of what it held.
     fn set_column(&mut self, key: &str, cells: impl Iterator<Item = Cell>) {
-        let len = self.len;
-        let column = self.named_column(key);
-        column.clear();
-        column.extend(cells.take(len));
-        column.resize(len, Cell::Empty);
+        let cells = cells.take(self.len).collect();
+        *self.named_column(key) = Column::from_cells(cells);
     }
 
     /// How many rows there are.
@@ -219,11 +358,11 @@ impl DataTableRows {
         h.finish()
     }
 
-    fn named_column(&mut self, key: &str) -> &mut Vec<Cell> {
+    fn named_column(&mut self, key: &str) -> &mut Column {
         let at = match self.names.get(key) {
             Some(&at) => at,
             None => {
-                self.named.push(vec![Cell::Empty; self.len]);
+                self.named.push(Column::default());
                 self.names.insert(key.to_owned(), self.named.len() - 1);
                 self.named.len() - 1
             }
@@ -231,11 +370,18 @@ impl DataTableRows {
         &mut self.named[at]
     }
 
-    fn indexed_column(&mut self, position: usize) -> &mut Vec<Cell> {
+    fn indexed_column(&mut self, position: usize) -> &mut Column {
         while self.indexed.len() <= position {
-            self.indexed.push(vec![Cell::Empty; self.len]);
+            self.indexed.push(Column::default());
         }
         &mut self.indexed[position]
+    }
+
+    /// Ends the columns: every row was put.
+    fn finish(&mut self) {
+        for column in self.named.iter_mut().chain(&mut self.indexed) {
+            column.finish();
+        }
     }
 
     /// Rows made of `rows`, each a list of cells by position.
@@ -246,10 +392,13 @@ impl DataTableRows {
             ..Default::default()
         };
         for (r, row) in rows.into_iter().enumerate() {
-            for (c, cell) in row.into_iter().enumerate() {
-                data.indexed_column(c)[r] = cell;
-            }
+            let cells = row.into_iter().enumerate();
+            data.put(
+                r,
+                &RowCells::Array(cells.filter(|(_, c)| *c != Cell::Empty).collect()),
+            );
         }
+        data.finish();
         data
     }
 
@@ -261,10 +410,13 @@ impl DataTableRows {
             ..Default::default()
         };
         for (r, row) in rows.into_iter().enumerate() {
-            for (key, cell) in row {
-                data.named_column(key)[r] = cell;
-            }
+            let cells = row.into_iter().map(|(key, cell)| (key.to_owned(), cell));
+            data.put(
+                r,
+                &RowCells::Object(cells.filter(|(_, c)| *c != Cell::Empty).collect()),
+            );
         }
+        data.finish();
         data
     }
 }
@@ -331,17 +483,18 @@ impl RowCells {
 }
 
 impl DataTableRows {
-    /// Puts `cells` in row `r`.
+    /// Puts `cells` in row `r`, one past those put before.
     fn put(&mut self, r: usize, cells: &RowCells) {
+        let rows = self.len;
         match cells {
             RowCells::Array(cells) => {
                 for (c, cell) in cells {
-                    self.indexed_column(*c)[r] = cell.clone();
+                    self.indexed_column(*c).put(r, cell.clone(), rows);
                 }
             }
             RowCells::Object(cells) => {
                 for (key, cell) in cells {
-                    self.named_column(key)[r] = cell.clone();
+                    self.named_column(key).put(r, cell.clone(), rows);
                 }
             }
         }
@@ -454,31 +607,33 @@ impl JsValue for DataTableRows {
             if let Some(cache) = &mut cache {
                 cache.evict();
             }
+            data.finish();
             Ok(data)
         })
     }
 
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
-        // Rows as objects of their named fields (array rows by position).
-        let mut rows = Vec::with_capacity(self.len);
-        for r in 0..self.len {
-            let row = JsOwned::new(host, host.new_object()?);
-            let named = self.names.iter().map(|(k, &c)| (k.clone(), &self.named[c]));
-            let indexed = self
-                .indexed
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (i.to_string(), c));
-            for (key, column) in named.chain(indexed) {
-                let raw = match &column[r] {
+        // Rows as objects of their named fields (array rows by position), a
+        // column at a time: only the cells there are.
+        let rows = (0..self.len)
+            .map(|_| Ok(JsOwned::new(host, host.new_object()?)))
+            .collect::<Result<Vec<_>, PropError>>()?;
+        let named = self.names.iter().map(|(k, &c)| (k.clone(), &self.named[c]));
+        let indexed = self
+            .indexed
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i.to_string(), c));
+        for (key, column) in named.chain(indexed) {
+            for (r, cell) in column.iter() {
+                let raw = match cell {
                     Cell::Empty => continue,
                     Cell::Number(n) => host.new_number(*n),
                     Cell::Bool(b) => host.new_bool(*b),
                     Cell::Text(s) => host.new_string(s)?,
                 };
-                host.set_field(row.get().raw(), &key, raw)?;
+                host.set_field(rows[r].get().raw(), &key, raw)?;
             }
-            rows.push(row);
         }
         let raws = rows.into_iter().map(JsOwned::into_raw).collect();
         Ok(JsOwned::new(host, host.new_array(raws)?))
@@ -597,5 +752,105 @@ mod tests {
         assert_eq!(mixed.cell(2, "name", 0), &Cell::Empty);
         assert_eq!(mixed.cell(2, "price", 1), &Cell::Number(2.0));
         assert_eq!(mixed.cell(2, "missing", 0), &Cell::Empty);
+    }
+
+    /// The places the columns of `rows` have room for.
+    fn places(rows: &DataTableRows) -> usize {
+        rows.named
+            .iter()
+            .chain(&rows.indexed)
+            .map(Column::places)
+            .sum()
+    }
+
+    /// Rows keyed by an id of their own (JSON of `{ [id]: value }`) hold a
+    /// cell each, not a place for every row in every field.
+    #[test]
+    fn rows_with_fields_of_their_own_take_the_room_of_their_cells() {
+        const ROWS: usize = 20_000;
+        let mut rows = DataTableRows::new(ROWS);
+        for r in 0..ROWS {
+            let cell = Cell::Number(r as f64);
+            rows.put(r, &RowCells::Object(vec![(format!("id{r}"), cell)]));
+        }
+        assert_eq!(places(&rows), ROWS, "before the end of the read too");
+        rows.finish();
+        assert_eq!(places(&rows), ROWS);
+        assert_eq!(rows.cell(0, "id0", 0), &Cell::Number(0.0));
+        assert_eq!(rows.cell(19_999, "id19999", 0), &Cell::Number(19_999.0));
+        assert_eq!(rows.cell(19_998, "id19999", 0), &Cell::Empty);
+    }
+
+    /// One row of many fields among many rows, as an object or an array.
+    #[test]
+    fn a_wide_row_takes_the_room_of_its_cells() {
+        let mut rows = DataTableRows::new(1_000_000);
+        let wide = (0..4_096).map(|i| (format!("c{i}"), Cell::Bool(true)));
+        rows.put(0, &RowCells::Object(wide.collect()));
+        rows.put(999_999, &RowCells::Array(vec![(4_095, Cell::Bool(true))]));
+        rows.finish();
+        assert_eq!(places(&rows), 4_097);
+        assert_eq!(rows.cell(0, "c4095", 0), &Cell::Bool(true));
+        assert_eq!(rows.cell(999_999, "", 4_095), &Cell::Bool(true));
+    }
+
+    /// Whatever the gaps, a column reads as the rows put in it, in bounded
+    /// room, and the same rows make equal columns however they were made.
+    #[test]
+    fn columns_with_any_gaps_read_as_they_were_put() {
+        // Gap patterns by row: dense, a late start, a wide gap filled in
+        // later, sparse, dense then sparse.
+        let patterns: [fn(usize) -> bool; 7] = [
+            |_| true,
+            |r| r >= 700,
+            |r| r == 0 || r >= 100,
+            |r| r % 97 == 5,
+            |r| r < 50 || r % 200 == 0,
+            |r| r % 4 == 0,
+            |_| false,
+        ];
+        for (p, filled) in patterns.into_iter().enumerate() {
+            let cell = |r: usize| match filled(r) {
+                true => Cell::Number(r as f64),
+                false => Cell::Empty,
+            };
+            let mut put = Column::default();
+            for r in (0..1_000).filter(|&r| filled(r)) {
+                put.put(r, cell(r), 1_000);
+                assert_eq!(put.get(r), Some(&cell(r)), "pattern {p}");
+            }
+            put.finish();
+            for r in 0..1_002 {
+                let expected = if r < 1_000 { cell(r) } else { Cell::Empty };
+                assert_eq!(
+                    put.get(r).cloned().unwrap_or_default(),
+                    expected,
+                    "{p}: {r}"
+                );
+            }
+            let held = (0..1_000).filter(|&r| filled(r)).count();
+            assert!(put.places() <= held * PLACES_PER_CELL, "pattern {p}");
+            assert_eq!(
+                put,
+                Column::from_cells((0..1_000).map(cell).collect()),
+                "{p}"
+            );
+            let mut there = put.iter().filter(|(_, c)| **c != Cell::Empty);
+            assert!(
+                (0..1_000)
+                    .filter(|&r| filled(r))
+                    .all(|r| there.next() == Some((r, &cell(r))))
+            );
+            assert!(there.next().is_none());
+        }
+        let mostly = Column::from_cells((0..1_000).map(|r| Cell::Bool(r > 0)).collect());
+        assert!(mostly.sparse.is_empty());
+    }
+
+    #[test]
+    fn rows_go_to_json_and_back() {
+        let json = serde_json::json!([{ "a": 1, "b": "x" }, {}, { "c": true }]);
+        let rows: DataTableRows = nsh_core::element::from_json(&json).unwrap();
+        assert_eq!(nsh_core::element::to_json(&rows).unwrap(), json);
     }
 }
