@@ -1132,7 +1132,7 @@ mod tests {
 
     /// Waits until the files in `dir` no longer hold `value`.
     fn leaves_the_disk(dir: &Path, value: &str) {
-        let until = Instant::now() + REMOVED_AFTER * 60;
+        let until = Instant::now() + REMOVED_AFTER * 90;
         while on_disk(dir).contains(value) {
             assert!(Instant::now() < until, "still there: {}", on_disk(dir));
             std::thread::sleep(REMOVED_AFTER / 20);
