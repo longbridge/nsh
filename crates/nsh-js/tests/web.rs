@@ -1,7 +1,9 @@
 //! Web APIs installed by the host: encoding, URL, headers, abort and fetch.
 
 use nsh_core::{Op, platform::HttpCache};
-use nsh_js::{FetchEvent, FetchOp, Host, HttpBody, HttpHead, HttpRequest, NetworkQueue};
+use nsh_js::{
+    FetchEvent, FetchOp, Host, HostOptions, HttpBody, HttpHead, HttpRequest, Limits, NetworkQueue,
+};
 
 /// The requests started in `queue`.
 fn started(queue: &NetworkQueue) -> Vec<(u32, &HttpRequest)> {
@@ -82,6 +84,29 @@ fn text_encoding_round_trips() {
         "#,
     );
     assert_eq!(out, r#"[11,"héllo 👋","�",true]"#);
+}
+
+/// `encodeInto` writes within the view it is given, and nothing into an
+/// empty or a detached one.
+#[test]
+fn encode_into_writes_only_the_view() {
+    let host = Host::new().unwrap();
+    let out = run(
+        &host,
+        r#"
+        const encoder = new TextEncoder();
+        const bytes = new Uint8Array(6).fill(9);
+        const part = encoder.encodeInto("abc", bytes.subarray(2, 4));
+        const empty = encoder.encodeInto("abc", bytes.subarray(6));
+        const gone = new Uint8Array(4);
+        gone.buffer.transfer();
+        globalThis.out = [part, bytes.join(), empty, encoder.encodeInto("abc", gone)];
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"[{"read":2,"written":2},"9,9,97,98,9,9",{"read":0,"written":0},{"read":0,"written":0}]"#
+    );
 }
 
 #[test]
@@ -987,6 +1012,111 @@ fn byte_streams_fill_byob_reads() {
         out,
         r#"["10,20",8,false,"Uint16Array",1,"12,22",true,0,"1,2,3","4,5",true,0,"7,8","7,8",true]"#
     );
+}
+
+/// The sizes a byte stream takes are `[EnforceRange]`: one out of range is a
+/// `TypeError`, and a buffer that cannot be allocated rejects the read.
+#[test]
+fn byte_streams_refuse_sizes_out_of_range() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const log = [];
+        for (const autoAllocateChunkSize of [1e20, Infinity, NaN, -1, 0, 2 ** 40]) {
+            try {
+                await new ReadableStream({ type: "bytes", autoAllocateChunkSize }).getReader().read();
+                log.push("read");
+            } catch (e) { log.push(e.name); }
+        }
+        // `respond` with a byte already written: the sum must not wrap.
+        let pulls = 0;
+        const s = new ReadableStream({
+            type: "bytes",
+            pull(c) {
+                if (++pulls === 2) {
+                    for (const n of [2 ** 64, 2 ** 53 - 1, 4]) {
+                        try { c.byobRequest.respond(n); log.push("responded"); } catch (e) { log.push(e.name); }
+                    }
+                }
+                c.byobRequest.view[0] = pulls;
+                c.byobRequest.respond(1);
+            },
+        });
+        const res = await s.getReader({ mode: "byob" }).read(new Uint8Array(4), { min: 2 });
+        log.push(res.value.join());
+        return log;
+        "#,
+    );
+    assert_eq!(
+        out,
+        r#"["TypeError","TypeError","TypeError","TypeError","TypeError","RangeError","TypeError","RangeError","RangeError","1,2"]"#
+    );
+}
+
+/// A DataView's buffer, offset and length are the engine's, whatever
+/// properties of those names the app defines.
+#[test]
+fn byte_streams_read_views_as_the_engine_has_them() {
+    let host = Host::new().unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const log = [];
+        const far = { get: () => 2 ** 60, configurable: true };
+        const real = new DataView(new Uint8Array([9, 1, 2, 9]).buffer, 1, 2);
+        Object.defineProperty(real, "byteLength", far);
+        Object.defineProperty(real.buffer, "detached", { value: true });
+        Object.defineProperty(DataView.prototype, "byteOffset", far);
+        const fake = Object.create(DataView.prototype, {
+            buffer: { value: new ArrayBuffer(8) }, byteLength: { value: 2 ** 60 },
+        });
+        const s = new ReadableStream({
+            type: "bytes",
+            start(c) {
+                try { c.enqueue(fake); log.push("enqueued"); } catch (e) { log.push(e.name); }
+                c.enqueue(real);
+                c.close();
+            },
+        });
+        const res = await s.getReader().read();
+        log.push(res.value.join());
+        return log;
+        "#,
+    );
+    assert_eq!(out, r#"["TypeError","1,2"]"#);
+}
+
+/// A body read whole is held to the VM's heap limit while it gathers in
+/// Rust memory: a stream may give the same small chunk without end.
+#[test]
+fn reading_a_whole_body_stops_at_the_heap_limit() {
+    let host = Host::with_options(HostOptions {
+        limits: Limits {
+            memory_bytes: 16 << 20,
+            ..Limits::default()
+        },
+        ..HostOptions::default()
+    })
+    .unwrap();
+    let out = run_async(
+        &host,
+        r#"
+        const chunk = new Uint8Array(1 << 20);
+        let pulled = 0, cancelled = null;
+        const body = new ReadableStream({
+            pull(c) { if (++pulled > 40) c.close(); else c.enqueue(chunk); },
+            cancel(e) { cancelled = e.name; },
+        });
+        const log = [];
+        try { await new Response(body).arrayBuffer(); log.push("read"); } catch (e) { log.push(e.name); }
+        log.push(pulled < 40, cancelled);
+        const small = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(3)); c.close(); } });
+        log.push((await new Response(small).bytes()).length);
+        return log;
+        "#,
+    );
+    assert_eq!(out, r#"["RangeError",true,"RangeError",3]"#);
 }
 
 #[test]
@@ -2469,4 +2599,66 @@ fn number_format_reads_a_long_string_put_together() {
         "#,
     );
     assert_eq!(out, "[true,true,true]");
+}
+
+/// An argument's getter runs JS while an operation is recorded: it may set
+/// the property being recorded, whose old value the recording still uses,
+/// and record operations of its own, which come before the one it is for.
+#[test]
+fn canvas_arguments_may_draw_on_their_context() {
+    use nsh_core::canvas::{CanvasOp, Num};
+
+    let host = Host::new().unwrap();
+    host.eval_source(
+        r#"
+        import { OffscreenCanvas } from "nsh";
+        const offsets = new OffscreenCanvas(10, 10).getContext("2d");
+        let armed = false;
+        let offset = {
+            get __av() {
+                if (!armed) return undefined;
+                offsets.shadowOffsetX = 0;
+                return 42;
+            },
+        };
+        const kept = new WeakRef(offset);
+        offsets.shadowOffsetX = offset;
+        offset = null;
+        armed = true;
+        offsets.shadowOffsetY = 1;
+        if (!kept.deref()) throw new Error("the recording uses a freed value");
+
+        let dash;
+        const lines = new OffscreenCanvas(9, 9).getContext("2d");
+        const found = { configurable: true, get() { dash = this; } };
+        Object.defineProperty(Array.prototype, "__av", found);
+        lines.setLineDash([1, 2, 3]);
+        delete Array.prototype.__av;
+        const read = { get() { dash = null; lines.setLineDash([]); return 1; } };
+        Object.defineProperty(dash, 0, read);
+        const pattern = String(lines.getLineDash());
+        if (pattern !== "1,2,3,1,2,3") throw new Error(pattern);
+
+        const canvas = new OffscreenCanvas(10, 10);
+        const cx = canvas.getContext("2d");
+        cx.fillRect({ get __av() { cx.strokeRect(5, 6, 7, 8); return 42; } }, 2, 3, 4);
+        canvas.convertToBlob();
+        "#,
+    )
+    .unwrap();
+    let mut ops = Vec::new();
+    ops.extend(host.take_ops().ops);
+    let drawing = ops
+        .into_iter()
+        .find_map(|op| match op {
+            Op::RenderCanvas { request, .. } => Some(request.drawing),
+            _ => None,
+        })
+        .expect("a drawing");
+    let [CanvasOp::StrokeRect(stroke), CanvasOp::FillRect(fill)] = &drawing.ops[..] else {
+        panic!("{:?}", drawing.ops);
+    };
+    assert_eq!(*stroke, [5.0, 6.0, 7.0, 8.0].map(Num::Const));
+    assert_eq!(fill[0], Num::Slot(0));
+    assert_eq!(fill[1..], [2.0, 3.0, 4.0].map(Num::Const));
 }

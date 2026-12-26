@@ -751,7 +751,7 @@ fn svg_safety_text_reference_fan_out_is_bounded() {
 
 #[test]
 fn svg_safety_text_reference_spelling_matches_usvg() {
-    // usvg takes `href` before `xlink:href`, and its IRI parser ignores spaces
+    // usvg takes `xlink:href` before `href`, and its IRI parser ignores spaces
     // around the `#id`. The walk must resolve the same references, or 100 uses
     // of a 1000-character text lay out 100 000 characters uncounted.
     let text = "a".repeat(1000);
@@ -763,7 +763,7 @@ fn svg_safety_text_reference_spelling_matches_usvg() {
     for uses in [
         r##"<use href=" #t"/>"##.repeat(100),
         r##"<use href="#t "/>"##.repeat(100),
-        r##"<use xlink:href="#e" href="#t"/>"##.repeat(100),
+        r##"<use href="#e" xlink:href="#t"/>"##.repeat(100),
     ] {
         assert_eq!(size(doc(&uses).as_bytes()), Err(Error::TooMuchText));
     }
@@ -1419,122 +1419,4 @@ mod as_drawing {
         assert!(matches!(drawing("<html/>"), Err(Error::Invalid(_))));
         assert!(drawing("not xml").is_err());
     }
-}
-
-#[test]
-fn svg_safety_the_cost_covers_what_a_cycle_leaves_out() {
-    // The walk ignores a reference to what it is walking, so what it finds
-    // there does not hold elsewhere: the marker's content names a pattern whose
-    // content names the marker.
-    let shapes = r#"<rect width="1" height="1"/>"#.repeat(200);
-    let cycle = format!(
-        r##"<marker id="m"><path d="M0 0h1" fill="url(#p)"/>{shapes}</marker><pattern id="p" width="1" height="1">{}</pattern>"##,
-        r##"<path d="M0 0h1" marker-end="url(#m)"/>"##.repeat(20)
-    );
-    let uses = r##"<rect width="9" height="9" fill="url(#p)"/>"##.repeat(5_000);
-    let first = r##"<path d="M0 0h1" marker-end="url(#m)"/>"##;
-    for doc in [format!("{cycle}{uses}"), format!("{cycle}{first}{uses}")] {
-        assert_eq!(
-            check(&format!("{OPEN}{doc}</svg>")),
-            Err(Error::TooManyNodes)
-        );
-    }
-    assert!(check(&format!("{OPEN}{cycle}{first}</svg>")).is_ok());
-}
-
-#[test]
-fn svg_large_drawings_that_share_little_are_accepted() {
-    let rects =
-        |attributes: &str| format!(r#"<rect width="9" height="9" {attributes}/>"#).repeat(20_000);
-    let gradients: String = (0..200)
-        .map(|i| {
-            format!(
-                r##"<linearGradient id="g{i}"><stop offset="0"/><stop offset=".5"/><stop offset="1"/></linearGradient>"##
-            )
-        })
-        .collect();
-    let rules: String = (0..200)
-        .map(|i| format!(".c{i}{{fill:url(#g{i});stroke:#abc;stroke-dasharray:4 2}}"))
-        .collect();
-    let classed: String = (0..20_000)
-        .map(|i| format!(r#"<path class="c{}" d="M0 0h9v9z"/>"#, i % 200))
-        .collect();
-    let points = (0..5_000).map(|i| format!("{i},{}.5 ", i % 90));
-    let documents = [
-        // Bars with a gradient, a shadow and a clip path.
-        format!("{gradients}{}", rects("fill='url(#g7)'")),
-        format!(
-            "<filter id='f'><feDropShadow dx='1' dy='1' stdDeviation='2'/></filter>{}",
-            rects("filter='url(#f)'")
-        ),
-        format!(
-            "<clipPath id='c'><path d='M0 0h9v9z'/></clipPath>{}",
-            rects("clip-path='url(#c)'")
-        ),
-        // A chart with a dot at every point.
-        format!(
-            "<marker id='m'><circle r='1'/></marker><polyline points='{}' marker-start='url(#m)' marker-mid='url(#m)' marker-end='url(#m)'/>",
-            points.collect::<String>()
-        ),
-        // Colors from a stylesheet.
-        format!("<style>{rules}</style>{gradients}{classed}"),
-        // Embedded fonts, each for a part of Unicode.
-        format!(
-            "<style>{}rect{{fill:red}}</style><rect width='9' height='9'/>",
-            format!(
-                "@font-face{{font-family:'A';src:url(\"data:font/woff2;base64,{}\");unicode-range:{}}}",
-                "A".repeat(30_000),
-                "U+4E00-4E02,".repeat(90)
-            )
-            .repeat(100)
-        ),
-        // An icon used many times.
-        format!(
-            "<symbol id='i' viewBox='0 0 9 9'><path d='M0 0h9v9z'/><circle r='3'/></symbol>{}",
-            "<use href='#i' width='5' height='5'/>".repeat(20_000)
-        ),
-    ];
-    for doc in documents {
-        assert_eq!(
-            check(&format!("{OPEN}{doc}</svg>")),
-            Ok(false),
-            "{:.200}",
-            doc
-        );
-    }
-}
-
-#[test]
-fn svg_vertex_bounds_hold() {
-    let vertices = super::cost::path_vertices;
-    let segments = |d: &str| {
-        let doc = format!(r#"{OPEN}<path d="{d}" stroke="red"/></svg>"#);
-        let tree = super::parse_drawing(&doc).unwrap();
-        fn path(group: &usvg::Group) -> u64 {
-            group
-                .children()
-                .iter()
-                .map(|node| match node {
-                    usvg::Node::Path(path) => path.data().segments().count() as u64,
-                    usvg::Node::Group(group) => path(group),
-                    _ => 0,
-                })
-                .sum()
-        }
-        path(tree.root())
-    };
-    for d in [
-        "M0 0L1 1 2 2-3-3.5.5",
-        "M0,0h1 2-3.5.5v1e1-2e-1",
-        "m1 1 2 2 3 3zm4 4 5 5z1",
-        "M0 0a1 1 0 011 1 1 1 0 11-9 9",
-        "M0 0A9 9 0 1 1 .1.1",
-        "M0 0c1 2 3 4 5 6 7 8 9 1 2 3s1 2 3 4q1 2 3 4t5 6 7 8",
-        "M0 0zzzl1 1zl1 1",
-    ] {
-        let (bound, drawn) = (vertices(d), segments(d));
-        assert!(bound >= drawn, "{d}: {bound} < {drawn}");
-        assert!(bound <= 3 * drawn + 12, "{d}: {bound} for {drawn}");
-    }
-    assert_eq!(super::cost::point_vertices("0,0 1.5.5-2-3 1e-3,+4"), 4);
 }

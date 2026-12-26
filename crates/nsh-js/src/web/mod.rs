@@ -245,6 +245,8 @@ pub(crate) struct Web {
     ctors: Vec<V>,
     /// The intrinsic `Promise.prototype.then`.
     then: V,
+    /// The intrinsic getters `js::view` reads a DataView with.
+    data_view: Vec<V>,
     pub(crate) blob_urls: blob::BlobUrls,
     /// Functions that are one per context (the strategies' `size`).
     cached: Vec<V>,
@@ -270,6 +272,7 @@ impl Web {
         self.protos.clear();
         self.ctors.clear();
         self.then = V::undefined();
+        self.data_view.clear();
         self.blob_urls = Default::default();
         self.cached.clear();
         self.fetches.clear();
@@ -895,6 +898,8 @@ pub(crate) fn forget_dropped_fetches(cx: Ctx) {
 /// (an app that uses none pays nothing).
 pub(crate) fn install(cx: Ctx) -> rquickjs::Result<()> {
     format::install(cx).map_err(|Throw| rquickjs::Error::Exception)?;
+    let data_view = js::data_view_getters(cx).map_err(|Throw| rquickjs::Error::Exception)?;
+    web(cx).data_view = data_view;
     let g = js::global(cx);
     for (i, name) in global_names().enumerate() {
         // SAFETY: new functions the property takes.
