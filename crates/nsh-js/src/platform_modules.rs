@@ -901,7 +901,7 @@ mod tests {
             EventKind::NativeEvent,
             &EventPayload::Native {
                 name: "ready".into(),
-                data: serde_json::Value::Null.into(),
+                data: serde_json::Value::Null,
             },
         );
         let errors = errors.borrow();
