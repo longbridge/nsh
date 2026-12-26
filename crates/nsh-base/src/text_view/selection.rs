@@ -1177,6 +1177,11 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                 false => (table.head.as_slice(), table.rows.as_slice()),
             };
             row(head, out);
+            // The reader leaves a row short that misses many cells: a header
+            // must have as many as the line under it, or it is no table.
+            for _ in head.iter().map(TableCell::span).sum::<usize>()..columns {
+                out.push_str("  |");
+            }
             out.push('\n');
             out.push_str(indent);
             out.push('|');
@@ -2027,6 +2032,26 @@ mod tests {
             ),
             "| 1 | 2 |\n| --- | --- |"
         );
+    }
+
+    /// The reader leaves a row short that misses many cells. Copied as the
+    /// header it is filled up: Markdown reads no table whose header has fewer
+    /// cells than the line under it.
+    #[test]
+    fn a_short_first_row_copies_as_a_full_header() {
+        let wide = "<td>b</td>".repeat(70);
+        for cell in ["td", "th"] {
+            let first = format!("<{cell}>a</{cell}>");
+            let html = format!("<table><tr>{first}</tr><tr>{wide}</tr></table>");
+            let md = to_markdown(&Parser::new().html(&html));
+            let copied = doc(&md);
+            let [Block::Table(table)] = &copied.blocks[..] else {
+                panic!("{cell}: {md}");
+            };
+            assert_eq!(table.head.len(), 70, "{cell}");
+            assert_eq!(table.rows.len(), 1, "{cell}");
+            assert_eq!(table.rows[0].len(), 70, "{cell}");
+        }
     }
 
     #[test]

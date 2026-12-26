@@ -544,8 +544,9 @@ unsafe extern "C" fn ref_call(
             Err(e) => type_error(cx, &format!("WindowRef.setMode: {e}")),
         },
         "setBounds" => match bounds_arg(cx, a0) {
-            Ok(frame) => request(WindowRequest::SetBounds(frame)),
-            Err(e) => type_error(cx, &format!("WindowRef.setBounds: {e}")),
+            Some(Ok(frame)) => request(WindowRequest::SetBounds(frame)),
+            Some(Err(e)) => type_error(cx, &format!("WindowRef.setBounds: {e}")),
+            None => qjs::JS_EXCEPTION,
         },
         "setPlacement" => match decode::<WindowPlacement>(cx, a0) {
             Ok(p) => request(WindowRequest::SetPlacement(p)),
@@ -553,56 +554,83 @@ unsafe extern "C" fn ref_call(
         },
         "center" => {
             let display = get(cx, a0, c"display");
-            let display = if nullish(display) {
+            if unsafe { qjs::JS_IsException(display) } {
+                return qjs::JS_EXCEPTION;
+            }
+            let decoded = if nullish(display) {
                 Ok(None)
             } else {
                 decode(cx, display).map(Some)
             };
-            match display {
+            free(cx, display);
+            match decoded {
                 Ok(display) => request(WindowRequest::Center { display }),
                 Err(e) => type_error(cx, &format!("WindowRef.center: {e}")),
             }
         }
         "requestAttention" => {
             let critical = get(cx, a0, c"critical");
-            let critical = truthy(cx, critical);
-            request(WindowRequest::RequestAttention { critical })
+            if unsafe { qjs::JS_IsException(critical) } {
+                return qjs::JS_EXCEPTION;
+            }
+            let critical_flag = truthy(cx, critical);
+            free(cx, critical);
+            request(WindowRequest::RequestAttention {
+                critical: critical_flag,
+            })
         }
         "on" => on(cx, id, a0, arg(argc, argv, 1)),
         _ => UNDEFINED,
     }
 }
 
-/// `setBounds`' `{ origin?, size?, animated? }`.
-fn bounds_arg(cx: *mut JsContext, v: JsValue) -> Result<WindowFrame, String> {
+/// `setBounds`' `{ origin?, size?, animated? }` (`None`: a JS exception is pending).
+fn bounds_arg(cx: *mut JsContext, v: JsValue) -> Option<Result<WindowFrame, String>> {
     // SAFETY: an inline tag check.
     if !unsafe { qjs::JS_IsObject(v) } {
-        return Err("takes { origin?, size?, animated? }".into());
+        return Some(Err("takes { origin?, size?, animated? }".into()));
     }
-    let field = |object: JsValue, key: &CStr| -> Option<f64> {
+    let field = |object: JsValue, key: &CStr| -> Result<Option<f64>, ()> {
         let x = get(cx, object, key);
+        if unsafe { qjs::JS_IsException(x) } {
+            return Err(());
+        }
         let n = as_number(cx, x);
         free(cx, x);
-        n.filter(|n| n.is_finite())
+        Ok(n.filter(|n| n.is_finite()))
     };
     let origin = get(cx, v, c"origin");
+    if unsafe { qjs::JS_IsException(origin) } {
+        return None;
+    }
     let size = get(cx, v, c"size");
+    if unsafe { qjs::JS_IsException(size) } {
+        free(cx, origin);
+        return None;
+    }
     let animated = get(cx, v, c"animated");
-    let frame = WindowFrame {
-        x: field(origin, c"x").map(|x| Points(x as f32)),
-        y: field(origin, c"y").map(|y| Points(y as f32)),
-        width: field(size, c"width")
-            .filter(|w| *w > 0.0)
-            .map(|w| Points(w as f32)),
-        height: field(size, c"height")
-            .filter(|h| *h > 0.0)
-            .map(|h| Points(h as f32)),
-        animated: (!nullish(animated)).then(|| truthy(cx, animated)),
-    };
+    if unsafe { qjs::JS_IsException(animated) } {
+        free(cx, origin);
+        free(cx, size);
+        return None;
+    }
+    let result = (|| -> Result<WindowFrame, ()> {
+        Ok(WindowFrame {
+            x: field(origin, c"x")?.map(|x| Points(x as f32)),
+            y: field(origin, c"y")?.map(|y| Points(y as f32)),
+            width: field(size, c"width")?
+                .filter(|w| *w > 0.0)
+                .map(|w| Points(w as f32)),
+            height: field(size, c"height")?
+                .filter(|h| *h > 0.0)
+                .map(|h| Points(h as f32)),
+            animated: (!nullish(animated)).then(|| truthy(cx, animated)),
+        })
+    })();
     free(cx, origin);
     free(cx, size);
     free(cx, animated);
-    Ok(frame)
+    result.ok().map(Ok)
 }
 
 /// `WindowRef.state()` (owned; tracked).
@@ -1778,6 +1806,35 @@ pub(crate) fn keymap_window(cx: *mut JsContext) -> KeymapWindow {
     id.map_or(KeymapWindow::None, KeymapWindow::Window)
 }
 
+/// The window whose keyboard focus a `forFocus` binding made now belongs to,
+/// where [`keymap_window`] finds none: the implicit first window for code it
+/// owns, else the window of `view`, whose event runs (a handler has no
+/// owner). `None` off the desktops, and where neither says.
+pub(crate) fn focus_window(cx: *mut JsContext, view: Option<NodeId>) -> Option<NodeId> {
+    if !windows_supported(cx) {
+        return None;
+    }
+    if reactive::has_owner(cx) {
+        let handle = reactive::lookup(cx, context_key(cx))?;
+        // By identity: a `<Window id="main">` has the implicit window's key.
+        let id = windows(cx)
+            .list
+            .borrow()
+            .iter()
+            // SAFETY: compares two live objects.
+            .find(|w| unsafe { qjs::JS_IsStrictEqual(cx, w.handle, handle) })
+            .map(|w| w.id);
+        free(cx, handle);
+        return id;
+    }
+    // The root's own events (a shortcut's) come from no view.
+    let view = view.filter(|&view| view != ROOT_ID)?;
+    let list = windows(cx).list.borrow();
+    dom::closest(cx, view, |id| {
+        id == ROOT_ID || list.iter().any(|w| w.id == id)
+    })
+}
+
 /// The node of the window `windowState()` and `titleBar()` read: the window
 /// the code renders in when inside a reactive owner, or the open `"main"`
 /// window outside a render (for compatibility with event handlers, timers
@@ -2542,5 +2599,96 @@ mod tests {
             .expect("desktop keymap");
         assert_eq!(table.bindings().len(), 1);
         assert_eq!(table.bindings()[0].window, Some(win_id));
+    }
+
+    /// The windows of the bindings in the newest table `host` sent.
+    fn bound_windows(ops: &[Op]) -> Vec<Option<nsh_core::NodeId>> {
+        ops.iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::SetProp {
+                    id: ROOT_ID,
+                    prop: Prop::Keymap(table),
+                } => Some(table.bindings().iter().map(|b| b.window).collect()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// The keys of a focused view (`forFocus`) are of its window, which keeps
+    /// its focus while another one has the keyboard: bound in the view's
+    /// event handler, or by an effect of a component in the implicit window.
+    #[test]
+    fn the_keys_of_a_focus_are_of_its_window_on_a_desktop() {
+        const TILE: &str = r#"
+            import { effect, keymap, mount, signal } from "nsh";
+            import { Window } from "nsh/desktop";
+            import { element, prop } from "nsh:rt";
+            const Tile = () => {
+                const tile = element("view");
+                prop(tile, "onFocus", () => {
+                    keymap.bind("backspace", () => {}, { forFocus: true });
+                    keymap.bind("f7", () => {});
+                    keymap.bind("f8", () => {}, { forFocus: true, scope: "app" });
+                });
+                return tile;
+            };
+        "#;
+        const EFFECT: &str = r#"
+            const on = signal(false);
+            const Tile2 = () => {
+                effect(() => { if (on()) keymap.bind("backspace", () => {}, { forFocus: true }); });
+                const tile = element("view");
+                prop(tile, "onFocus", () => on.set(true));
+                return tile;
+            };
+        "#;
+        let run = |host: &Host, mount: &str| {
+            host.eval_source(&format!("{TILE}{EFFECT}{mount}")).unwrap();
+            let ops = host.take_ops().ops;
+            let window = ops.iter().find_map(|op| match op {
+                Op::Command {
+                    id,
+                    command: Command::Desktop(command),
+                } if matches!(**command, DesktopCommand::OpenWindow(_)) => Some(*id),
+                _ => None,
+            });
+            let tile = ops
+                .iter()
+                .rev()
+                .find_map(|op| match op {
+                    Op::Create { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .expect("a view");
+            host.dispatch_event(tile, EventKind::Focus, &EventPayload::None);
+            (window, bound_windows(&host.take_ops().ops))
+        };
+
+        for mount in [
+            "mount(() => Tile());",
+            r#"mount(() => Window({ id: "main", get children() { return Tile(); } }));"#,
+        ] {
+            let (window, bound) = run(&desktop_host(), mount);
+            assert!(window.is_some(), "{mount}");
+            assert_eq!(bound, [window, None, None], "{mount}");
+        }
+        for mount in [
+            "mount(() => Tile2());",
+            r#"mount(() => Window({ id: "main", get children() { return Tile2(); } }));"#,
+        ] {
+            let (window, bound) = run(&desktop_host(), mount);
+            assert!(window.is_some(), "{mount}");
+            assert_eq!(bound, [window], "{mount}");
+        }
+
+        // One surface: an Android dialog matches its keys by its own id.
+        let phone = Host::new().unwrap();
+        phone.set_environment(&Environment {
+            os: Os::Android,
+            idiom: Idiom::Phone,
+            ..Environment::default()
+        });
+        assert_eq!(run(&phone, "mount(() => Tile());").1, [None, None, None]);
     }
 }
