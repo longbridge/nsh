@@ -1036,7 +1036,7 @@ impl Drop for Level {
     }
 }
 
-thread_local! {
+crate::pooled_thread_local! {
     /// The [`Level`]s entered on this thread.
     static DEPTH: Cell<usize> = const { Cell::new(0) };
 }
