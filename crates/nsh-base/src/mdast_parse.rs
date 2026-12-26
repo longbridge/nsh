@@ -207,7 +207,7 @@ enum Start {
 
 impl Start {
     #[inline(always)]
-    fn new(line: &str, options: &ParseOptions) -> Self {
+    fn new(line: &str, inside: bool, options: &ParseOptions) -> Self {
         if !may_start_block(line) {
             return Start::Text;
         }
@@ -215,7 +215,7 @@ impl Start {
             b'<' if options.constructs.html_flow => match html_end(line) {
                 Some(end) if has_html_end(&line[1..], end) => Start::Html,
                 Some(end) => Start::Open(Open::Html(end)),
-                None => starts_html(line),
+                None => starts_html(line, inside),
             },
             b'#' if options.constructs.heading_atx && is_atx_heading(line) => Start::Heading,
             _ => Open::new(line, options).map_or(Start::Text, Start::Open),
@@ -320,36 +320,7 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
     if constructs.frontmatter {
         at += frontmatter(&text[at..]);
     }
-    // No line before this offset opens a block.
-    let mut opener = at;
-    // The lines read since the last block, and how many it takes to look for
-    // the next one. Where that passes over little it takes more of them: to
-    // look between all the blocks of a list of code costs more than it saves.
-    let mut idle = 0;
-    let mut patience = 0;
     while at < text.len() {
-        if at >= opener && matches!(open, None | Some((Open::Tag, _))) {
-            idle += 1;
-            if idle > patience {
-                // A list to find follows a block left open.
-                let Some(next) = next_opener(text, at, options) else {
-                    break;
-                };
-                patience = (patience * 2).max(4);
-                if let Some(reset) = last_reset(&text.as_bytes()[at..next + 1]) {
-                    if reset > 64 {
-                        patience = 4;
-                    }
-                    at += reset;
-                    items.clear();
-                    open = None;
-                    (apart, certain, sure) = (true, true, true);
-                    (told, tag, html, tagged, bare) = (false, false, false, false, false);
-                }
-                opener = next + 1;
-                idle = 0;
-            }
-        }
         let start = at;
         at = line_end(text, at);
         let full = &text[start..at];
@@ -396,11 +367,12 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
         let mut root = None;
         if !html && now.column == 0 && may_start_block(now.rest) {
             let leaves = !after && !items.is_empty();
-            let block = match Start::new(now.rest, options) {
+            // Where that tells nothing new, a tag is not read to its end.
+            let inside = tag && !certain && !tagged && !past;
+            let block = match Start::new(now.rest, inside, options) {
                 Start::Open(block) => {
                     past |= tagged;
                     (sure, tag) = (true, false);
-                    idle = 0;
                     Some(block)
                 }
                 Start::Block if !certain || leaves => {
@@ -408,7 +380,7 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
                     Some(Open::Tag)
                 }
                 // One that leaves an item is not its paragraph's.
-                Start::Tag if certain && leaves && alone => {
+                Start::Tag if certain && leaves && alone && !after_cells(text, start) => {
                     sure = false;
                     Some(Open::Tag)
                 }
@@ -484,7 +456,7 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
                     apart = now.is_thematic_break();
                     told = !sure;
                     let start = root.take();
-                    let start = start.unwrap_or_else(|| Start::new(now.rest, options));
+                    let start = start.unwrap_or_else(|| Start::new(now.rest, false, options));
                     match start {
                         Start::Text => {
                             if !sure && now.rest.starts_with('>') {
@@ -494,7 +466,6 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
                         Start::Open(block) => {
                             open = Some((block, base));
                             past |= !sure && may_open(line, options);
-                            idle = 0;
                         }
                         Start::Heading | Start::Html => (apart, told) = (true, true),
                         Start::Block => open = Some((Open::Tag, base.max(near))),
@@ -522,8 +493,9 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
         if root.is_none() && may_open(line, options) {
             break;
         }
-        if now.column < 4 && now.rest.starts_with('<') {
-            let start = root.unwrap_or_else(|| Start::new(now.rest, options));
+        let settled = tag && (html || !(tagged || past));
+        if !settled && now.column < 4 && now.rest.starts_with('<') {
+            let start = root.unwrap_or_else(|| Start::new(now.rest, false, options));
             if matches!(start, Start::Block | Start::Tag | Start::Long) {
                 tag = true;
                 html |= tagged || past;
@@ -562,88 +534,6 @@ fn may_open(line: &str, options: &ParseOptions) -> bool {
     may_start_block(content) && Open::new(content, options).is_some()
 }
 
-/// The start of the first line from `at`, a line's start, that may start an
-/// [`Open`] block in any container. Texts have few, so this looks for the
-/// characters these start with.
-fn next_opener(text: &str, mut at: usize, options: &ParseOptions) -> Option<usize> {
-    loop {
-        let hit = at + find_opener(&text.as_bytes()[at..])?;
-        at += text[at..hit].rfind('\n').map_or(0, |end| end + 1);
-        // A long line is not read more than once for this.
-        if hit - at > 256 {
-            return Some(at);
-        }
-        let end = text[hit..].find('\n').map(|end| hit + end + 1);
-        // What is before the block on its line: containers' markers.
-        let odd = text[at..hit].bytes().find(|b| {
-            !matches!(
-                b,
-                b' ' | b'\t' | b'>' | b'-' | b'*' | b'+' | b'.' | b')' | b'0'..=b'9'
-            )
-        });
-        let opens = match odd {
-            None => {
-                let line = &text[hit..end.unwrap_or(text.len())];
-                // A long one is not read twice for its end.
-                line.len() > 1000
-                    || Open::new(line.trim_end_matches(['\r', '\n']), options).is_some()
-            }
-            // A footnote's label may hold any of the characters.
-            Some(b'[') => strip_containers(&text[at..hit]).starts_with("[^"),
-            Some(_) => false,
-        };
-        if opens {
-            return Some(at);
-        }
-        at = end?;
-    }
-}
-
-/// The first `` ` ``, `~`, `$` or `<` in `text`.
-fn find_opener(text: &[u8]) -> Option<usize> {
-    let is_opener = |b: u8| (b == b'`') | (b == b'~') | (b == b'$') | (b == b'<');
-    let mut at = 0;
-    // Without an early exit in a chunk, this is a few instructions for each.
-    while let Some(chunk) = text[at..].first_chunk::<32>() {
-        if chunk.iter().fold(0, |any, &b| any | is_opener(b) as u8) != 0 {
-            break;
-        }
-        at += 32;
-    }
-    text[at..]
-        .iter()
-        .position(|&b| is_opener(b))
-        .map(|hit| at + hit)
-}
-
-/// The start of the last line of `text` that follows a blank one and is not
-/// indented: it ends every paragraph, item and HTML before it.
-fn last_reset(text: &[u8]) -> Option<usize> {
-    let mut end = text.len();
-    while end > 3 {
-        let from = end.saturating_sub(33);
-        let part = &text[from..end];
-        let is_blank = |a: u8, b: u8| (a == b'\n') & ((b == b'\n') | (b == b'\r'));
-        let any = match part.first_chunk::<33>() {
-            Some(part) => (0..32).fold(0, |any, i| any | is_blank(part[i], part[i + 1]) as u8) != 0,
-            None => true,
-        };
-        if any {
-            for at in (from + 2..end).rev() {
-                if text[at - 1] == b'\n'
-                    && (text[at - 2] == b'\n' || text[..at].ends_with(b"\n\r\n"))
-                    && !matches!(text[at], b' ' | b'\t' | b'\n' | b'\r')
-                {
-                    return Some(at);
-                }
-            }
-        }
-        // A blank line and the start after it may be in two parts.
-        end = if from == 0 { 0 } else { from + 3 };
-    }
-    None
-}
-
 /// Where the front matter `text` starts with ends (0 without one, or with
 /// one that nothing closes).
 fn frontmatter(text: &str) -> usize {
@@ -678,8 +568,13 @@ pub(crate) fn html_end(line: &str) -> Option<&'static str> {
     };
     ends.iter().copied().find(|end| {
         let name = &end[2..end.len() - 1];
-        rest.get(..name.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(name))
+        // The second letter tells most names apart.
+        rest.as_bytes()
+            .get(1)
+            .is_some_and(|b| b | 0x20 == name.as_bytes()[1])
+            && rest
+                .get(..name.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(name))
             && matches!(
                 rest.as_bytes().get(name.len()),
                 None | Some(b' ' | b'\t' | b'>')
@@ -719,9 +614,9 @@ fn is_atx_heading(line: &str) -> bool {
 /// How `line`, which starts with `<`, starts an HTML block that a blank line
 /// ends (CommonMark's kinds 6 and 7): a tag of [`html_blocks`], or a tag alone
 /// on its line. Another is text: one that starts with an inline tag, an
-/// autolink.
+/// autolink. Of a tag `inside` such HTML only the name counts.
 #[inline(always)]
-fn starts_html(line: &str) -> Start {
+fn starts_html(line: &str, inside: bool) -> Start {
     let rest = &line[1..];
     let tag = rest.strip_prefix('/').unwrap_or(rest);
     if !tag.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
@@ -750,8 +645,16 @@ fn starts_html(line: &str) -> Start {
             Start::Block
         };
     }
-    let Some(after) = after.trim_end_matches([' ', '\t']).strip_suffix('>') else {
-        return Start::Text;
+    if inside {
+        return Start::Long;
+    }
+    // Few lines end in spaces.
+    let after = match after.strip_suffix('>') {
+        Some(after) => after,
+        None => match after.trim_end_matches([' ', '\t']).strip_suffix('>') {
+            Some(after) => after,
+            None => return Start::Text,
+        },
     };
     // Most tags with text after them have another at the end.
     let long = after.len() > 256;
@@ -775,10 +678,15 @@ fn starts_html(line: &str) -> Start {
 /// Whether `text` is all that is between a tag's name and its `>`, as
 /// `markdown-rs` reads it: attributes, and none in a `closing` tag.
 fn is_tag_end(text: &[u8], closing: bool) -> bool {
-    let skip =
-        |at: usize, is: fn(u8) -> bool| at + text[at..].iter().take_while(|&&b| is(b)).count();
+    #[inline(always)]
+    fn skip(text: &[u8], mut at: usize, is: impl Fn(u8) -> bool) -> usize {
+        while text.get(at).is_some_and(|&b| is(b)) {
+            at += 1;
+        }
+        at
+    }
     let is_space = |b| matches!(b, b' ' | b'\t');
-    let mut at = skip(0, is_space);
+    let mut at = skip(text, 0, is_space);
     if closing {
         return at == text.len();
     }
@@ -786,34 +694,37 @@ fn is_tag_end(text: &[u8], closing: bool) -> bool {
         .get(at)
         .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_'))
     {
-        at = skip(at, |b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':' | b'_')
+        at = skip(text, at + 1, |b| {
+            // Most names have only small letters.
+            b.is_ascii_lowercase()
+                || b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'.' | b':' | b'_')
         });
-        at = skip(at, is_space);
+        at = skip(text, at, is_space);
         // A value without quotes may be followed by one more.
         while text.get(at) == Some(&b'=') {
-            at = skip(at + 1, is_space);
+            at = skip(text, at + 1, is_space);
             match text.get(at) {
                 None | Some(b'<' | b'=' | b'>' | b'`') => return false,
                 Some(quote @ (b'"' | b'\'')) => {
-                    let Some(len) = text[at + 1..].iter().position(|b| b == quote) else {
+                    at = skip(text, at + 1, |b| b != *quote) + 1;
+                    if at > text.len() {
                         return false;
-                    };
-                    at += len + 2;
+                    }
                     if !matches!(text.get(at), None | Some(b' ' | b'\t' | b'/')) {
                         return false;
                     }
-                    at = skip(at, is_space);
+                    at = skip(text, at, is_space);
                     break;
                 }
                 Some(_) => {
-                    at = skip(at, |b| {
+                    at = skip(text, at, |b| {
                         !matches!(
                             b,
                             b' ' | b'\t' | b'"' | b'\'' | b'/' | b'<' | b'=' | b'>' | b'`'
                         )
                     });
-                    at = skip(at, is_space);
+                    at = skip(text, at, is_space);
                 }
             }
         }
@@ -828,7 +739,8 @@ fn html_blocks(name: &str) -> &'static [&'static str] {
         b'a' => &["address", "article", "aside"],
         b'b' => &["base", "basefont", "blockquote", "body"],
         b'c' => &["caption", "center", "col", "colgroup"],
-        b'd' => &["dd", "details", "dialog", "dir", "div", "dl", "dt"],
+        // The most common first.
+        b'd' => &["div", "dd", "details", "dialog", "dir", "dl", "dt"],
         b'f' => &[
             "fieldset",
             "figcaption",
@@ -854,6 +766,13 @@ fn html_blocks(name: &str) -> &'static [&'static str] {
         b'u' => &["ul"],
         _ => &[],
     }
+}
+
+/// Whether the line before `at` has cells of a table. `markdown-rs` looks for
+/// one there, and then takes a tag on the next line for the paragraph's.
+fn after_cells(text: &str, at: usize) -> bool {
+    let line = text[..at].trim_end_matches(['\r', '\n']);
+    line[line.rfind('\n').map_or(0, |end| end + 1)..].contains('|')
 }
 
 #[cfg(test)]
@@ -1047,6 +966,7 @@ mod tests {
             ("<b>a</b> b\n-\ta\n\n   <div>", true),
             ("<b>a</b> b\n1.\ta\n\n   <div>", true),
             // The lines after these are in their HTML.
+            ("- a | b\n<div>", false),
             ("- a\n<div>", false),
             ("- a\n<b>", false),
             ("a\n2. b\n<div>", false),
@@ -1067,6 +987,20 @@ mod tests {
                     );
                     assert_eq!(lists, found, "{text:?}: {root:?}");
                 }
+            }
+        }
+    }
+
+    /// After a line with cells the parser looks for a table, and may take a tag
+    /// for text.
+    #[test]
+    fn a_list_after_a_tag_below_cells() {
+        for before in ["- a | b\n<br />", "* c\n- a | b\n</b >"] {
+            for end in ["\n", "\r\n"] {
+                let text = format!("{before}\n```\n```\n- ```\n1. z").replace('\n', end);
+                assert_eq!(list_breaks(&text, &options()), [text.len() - 4], "{text:?}");
+                let last = blocks(&text).pop();
+                assert_eq!(last, Some(("ordered", "1. z")), "{text:?}");
             }
         }
     }
@@ -1149,24 +1083,8 @@ mod tests {
     }
 
     #[test]
-    fn lines_that_may_open_a_block() {
-        for (text, found) in [
-            ("a\n```\n", Some(2)),
-            ("a `b`\n> - ~~~\r\n", Some(6)),
-            ("1. <!-- a -->\n\t$$\n", Some(14)),
-            ("- [^a]: ```", Some(0)),
-            ("a\n[^`<]: - <!--", Some(2)),
-            ("a ```\n``` b`\n``\n$ a\n$$ a $$\n", None),
-            ("<b>a</b>\n<pre>a</pre>\n<p>\n<", None),
-            ("[a](`b`)\n[`", None),
-        ] {
-            assert_eq!(next_opener(text, 0, &options()), found, "{text:?}");
-        }
-    }
-
-    #[test]
     fn lines_that_may_start_html() {
-        let start = |line: &str| match Start::new(line, &options()) {
+        let start = |line: &str| match Start::new(line, false, &options()) {
             Start::Open(_) => "open",
             Start::Heading => "heading",
             Start::Html => "html",
