@@ -22,6 +22,9 @@ public final class RecentsProbe extends Application implements Application.Activ
 
     @Override public void onCreate() {
         super.onCreate();
+        // The mark `run.py` puts in the presses it sends, in place of the random one NSH's first notification makes.
+        getSharedPreferences("com.longbridge.nsh.notifications", MODE_PRIVATE).edit()
+                .putString("mark", "recents").commit();
         registerActivityLifecycleCallbacks(this);
     }
 

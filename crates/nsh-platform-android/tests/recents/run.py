@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and run the check that Android bringing the app back does not report a notification press or a link again, against the local dev runtime.
+"""Build and run the check that Android bringing the app back does not report a notification press or a link again, and that only the intent of one of NSH's notifications is a press, against the local dev runtime.
 
 AppActivity and DevActivity are started by a press or a link, killed in the background and opened again, as from the
 launcher or Recents, or finished and opened again from Recents. This needs the process to end, so it drives the
@@ -74,8 +74,10 @@ def wait(what, done):
 
 LAUNCH = ["-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER"]
 # What opens the activity, and the count of the probe's log it adds one to.
+PRESS = [*LAUNCH, "--es", "com.longbridge.nsh.NOTIFICATION", "one"]
+MARK = "com.longbridge.nsh.NOTIFICATION_MARK"
 OPENS = {
-    "press": ("presses", [*LAUNCH, "--es", "com.longbridge.nsh.NOTIFICATION", "one"]),
+    "press": ("presses", [*PRESS, "--es", MARK, "recents"]),  # The mark `RecentsProbe` sets.
     "link": ("links", ["-a", "android.intent.action.VIEW", "-d", "recents://one"]),
 }
 
@@ -129,7 +131,16 @@ try:
             shell("am", "force-stop", PACKAGE)
             check(f"{activity} started by a {what} and finished, opened again from Recents",
                   start(activity, intent, NEW_TASK | FROM_RECENTS), count, 0, restored=False)
+        button = ["--es", "com.longbridge.nsh.NOTIFICATION_ACTION", "yes"]
+        for what, intent in {
+            "no mark": PRESS,
+            "no mark and a button": [*PRESS, *button],
+            "another mark": [*PRESS, *button, "--es", MARK, "other"],
+        }.items():
+            shell("am", "force-stop", PACKAGE)
+            check(f"{activity} started by a notification's intent with {what}", start(activity, intent), "presses", 0,
+                  restored=False)
 finally:
     run(*adb, "uninstall", PACKAGE)
 if failed:
-    raise SystemExit("A notification press or a link was reported again")
+    raise SystemExit("A notification press or a link was reported again, or an intent NSH did not make as a press")
