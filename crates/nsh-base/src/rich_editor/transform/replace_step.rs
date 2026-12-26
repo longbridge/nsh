@@ -345,3 +345,23 @@ fn content_between(doc: &Node, from: usize, to: usize) -> Result<bool, StepError
     }
     Ok(false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rich_editor::model::{Fragment, test_schema::*};
+
+    #[test]
+    fn content_moved_into_an_open_node_is_checked_in_the_document() {
+        let s = schema();
+        let doc = doc(&s, vec![p(&s, vec![t(&s, "ab")]), p(&s, vec![t(&s, "c")])]);
+        // Moves the second paragraph into the end of the first.
+        let open = Slice::new(Fragment::from(p(&s, vec![])), 1, 0);
+        assert!(
+            open.insert_at(0, &Fragment::from(p(&s, vec![]))).is_some(),
+            "the slice alone cannot tell"
+        );
+        let step = ReplaceAroundStep::new(3, 7, 4, 7, open, 0, true);
+        assert!(matches!(step.apply(&doc), Err(StepError::Apply(_))));
+    }
+}
