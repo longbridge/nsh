@@ -7354,26 +7354,36 @@ fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::Mount
 /// Of the items of a frame merged from several commits that set one part
 /// of a view whole (its frame, style, text, ...), keeps the last: the
 /// platform would apply each in one pass, and a list's rounds (binds, then
-/// the paced ones) relay and restyle the same cells. Frames apart from
-/// each other by a layout animation are all kept: the platform animates
-/// each with the one before it (a list's rows set where they showed, then
-/// slide: `nsh_core`'s `list_motion.rs`). A view focused in between keeps
-/// what was last set before its focus too: a platform may refuse a focus to
-/// a view without an area, or one that takes no focus yet, and nothing asks
-/// again once the later item places it. Once per turn, with `last` the
-/// reused buffer.
+/// the paced ones) relay and restyle the same cells. Of a view's frames
+/// under different layout animations it keeps the last of each: the
+/// platform animates a frame with the one before it (a list's rows set
+/// where they showed, then slide: `nsh_core`'s `list_motion.rs`). A view
+/// focused in between keeps what was last set before its focus too: a
+/// platform may refuse a focus to a view without an area, or one that takes
+/// no focus yet, and nothing asks again once the later item places it. Once
+/// per turn, with `last` the reused buffer.
 fn keep_last_sets(
     frame: &mut Vec<nsh_core::MountItem>,
     last: &mut FxHashMap<(u8, NodeId, u32), usize>,
 ) {
     use nsh_core::{Command, MountItem};
     last.clear();
+    // Numbers the frame's layout animations, equal ones alike.
+    let mut animations = Vec::new();
+    let mut number = |animation: &nsh_core::LayoutAnimation| {
+        let known = animations.iter().position(|a| a == animation);
+        1 + known.unwrap_or_else(|| {
+            animations.push(*animation);
+            animations.len() - 1
+        }) as u32
+    };
     let mut before_focus = Vec::new();
     let mut repeated = false;
-    let mut run = 0;
+    let mut under = 0;
     for (k, item) in frame.iter().enumerate() {
-        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
-        if let Some(key) = sets_whole(item, run) {
+        if let MountItem::LayoutAnimation(animation) = item {
+            under = number(animation);
+        } else if let Some(key) = sets_whole(item, under) {
             repeated |= last.insert(key, k).is_some();
         } else if let MountItem::Command {
             id,
@@ -7381,29 +7391,31 @@ fn keep_last_sets(
         } = *item
         {
             // Its frame, style and events: what a focus depends on.
-            let sets = [(0, id, run), (2, id, 0), (4, id, 0)];
+            let sets = [(0, id, under), (2, id, 0), (4, id, 0)];
             before_focus.extend(sets.iter().filter_map(|key| last.remove(key)));
         }
     }
     if !repeated {
         return;
     }
-    let (mut k, mut run) = (0, 0);
+    let (mut k, mut under) = (0, 0);
     frame.retain(|item| {
         k += 1;
-        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
-        sets_whole(item, run)
+        if let MountItem::LayoutAnimation(animation) = item {
+            under = number(animation);
+        }
+        sets_whole(item, under)
             .is_none_or(|key| last.get(&key) == Some(&(k - 1)) || before_focus.contains(&(k - 1)))
     });
 }
 
 /// The part of a view an item sets whole, and the view: of two such items
-/// the later is all the view ends up with. Frames also by the `run` of
-/// layout animation they are in.
-fn sets_whole(item: &nsh_core::MountItem, run: u32) -> Option<(u8, nsh_core::NodeId, u32)> {
+/// the later is all the view ends up with. Frames also by the layout
+/// animation they are `under`.
+fn sets_whole(item: &nsh_core::MountItem, under: u32) -> Option<(u8, nsh_core::NodeId, u32)> {
     use nsh_core::MountItem;
     Some(match *item {
-        MountItem::Frame { id, .. } => (0, id, run),
+        MountItem::Frame { id, .. } => (0, id, under),
         MountItem::Overflow { id, .. } => (1, id, 0),
         MountItem::ViewStyle { id, .. } => (2, id, 0),
         MountItem::Text { id, .. } => (3, id, 0),
@@ -7959,6 +7971,23 @@ mod tests {
             })
             .collect();
         assert_eq!(frames, [50.0, 20.0]);
+
+        // Frames of two rounds under one animation are of one move, with
+        // what applied at once between them.
+        let mut frame = vec![animation(eased), at(4, 50.0)];
+        super::extend_frame(
+            &mut frame,
+            vec![animation(None), at(6, 0.0), animation(eased), at(4, 20.0)],
+        );
+        super::keep_last_sets(&mut frame, &mut Default::default());
+        let frames: Vec<_> = frame
+            .iter()
+            .filter_map(|m| match m {
+                MountItem::Frame { id, frame } => Some((*id, frame.origin.y.0)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames, [(6, 0.0), (4, 20.0)]);
     }
 
     #[test]

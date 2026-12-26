@@ -131,8 +131,9 @@
   recycled cell's frame was another row's. So each list's commit leads a run of frames without animation (the rows
   that stay where they showed when the turn began, moved by what the core scrolled the list since; the cells placed
   for another row, with their content, at their new place) and, after the scroll, the turn's animation with the
-  rows' new frames, which they slide to. The engine keeps frames of one view apart in different runs
-  (`keep_last_sets`).
+  rows' new frames, which they slide to. The engine keeps a view's last frame under each animation
+  (`keep_last_sets`). What a recycled cell showed before was never at its new place, so what is taken out of it goes
+  at once as well (`Core::drop_left_rows`), where the animation's `delete` would fade it out there.
 - **A physical layout spring** (`LayoutCurve::Spring(Spring)`, `LayoutTransition::spring`): gpui-base's spring,
   `Spring::new(response_ms)` (critically damped, the undamped period `response_ms`) or `Spring::from_stiffness(k)`
   (a mass of 1, as Material 3 Expressive gives its springs), shaped by `.damping_ratio(ζ)`. It is the same `Spring`

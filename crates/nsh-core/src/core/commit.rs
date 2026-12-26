@@ -138,6 +138,7 @@ impl<M: TextEngine> Core<M> {
             self.blur_disabled_input();
         }
         self.split_scoped_frames();
+        self.drop_left_rows();
         self.mark_shader_inputs();
         if !self.transition_starts.is_empty() {
             // Before the changes they are about: the platform pictures what

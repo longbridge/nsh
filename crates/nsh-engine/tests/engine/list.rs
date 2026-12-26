@@ -1063,6 +1063,74 @@ mount(App);
     assert_eq!(paced.errors(), Vec::<String>::new());
 }
 
+/// A row that comes in under a layout animation takes a spare cell, which is
+/// at its place at once: what the cell showed before goes at once too,
+/// instead of fading out there. What a row that stays lets go fades out.
+#[test]
+fn what_a_recycled_cell_showed_does_not_fade_at_its_new_place() {
+    let app = r#"
+import { LayoutAnimation, List, mount, signal, Text, View } from "nsh";
+const rows = signal(Array.from({ length: 100 }, (_, i) => ({ label: `row ${i}`, note: i < 30 })));
+const badge = signal(true);
+function App() {
+  const change = () => {
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    rows.update((r) => [...r.slice(0, 57), { label: "new", note: false }, ...r.slice(57)]);
+    badge.set(false);
+  };
+  return (
+    <View style={{ flex: 1 }}>
+      <View onPress={change} style={{ height: 0 }} />
+      <List each={rows()} estimatedItemSize={50} style={{ flex: 1 }}>
+        {(row) => (
+          <View style={{ height: row().note ? 20 : 100 }}>
+            {row().note ? <Text>{`note ${row().label}`}</Text> : <Text>{row().label}</Text>}
+            {badge() && row().label === "row 56" ? <Text>badge</Text> : null}
+          </View>
+        )}
+      </List>
+    </View>
+  );
+}
+mount(App);
+"#;
+    let mut paced = Paced::start(app);
+    paced.settle(|_, _| {});
+    // Past the short rows: fewer cells show, the rest are spare.
+    paced.scroll_to(3000.0);
+    paced.settle(|_, _| {});
+    paced.items.clear();
+    let shown = paced.texts.clone();
+    paced.engine.control().dispatch_event(
+        paced.pressable.expect("the pressable view"),
+        nsh_core::EventKind::Press,
+        nsh_core::EventPayload::None,
+    );
+    paced.turn();
+    let (mut fades, mut badge, mut others) = (false, None, Vec::new());
+    for item in &paced.items {
+        match item {
+            MountItem::LayoutAnimation(animation) => fades = animation.delete.is_some(),
+            MountItem::Remove { id } => match shown.get(id).map(String::as_str) {
+                Some("badge") => badge = Some(fades),
+                Some(text) => others.push((text, fades)),
+                None => {}
+            },
+            _ => {}
+        }
+    }
+    assert!(paced.texts.values().any(|t| t == "new"));
+    assert_eq!(badge, Some(true), "the badge of a row that stays fades out");
+    assert!(
+        !others.is_empty(),
+        "the new row took no cell of another row"
+    );
+    for (text, faded) in others {
+        assert!(!faded, "`{text}` fades out where the new row shows");
+    }
+    assert_eq!(paced.errors(), Vec::<String>::new());
+}
+
 /// A fling that moves the window faster than cells bind: once it stops,
 /// only rows of the window it stopped at are bound (requests for windows
 /// already left are dropped, not bound late).
