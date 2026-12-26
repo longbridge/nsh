@@ -1749,6 +1749,29 @@ mod perf {
         assert!(mounted(&c, 100) && !mounted(&c, 60));
         assert!(c.area_texts(5, between(1, 100)).is_some());
         assert!(c.area_texts(5, between(99, 101)).is_none());
+
+        // A row placed out of tree order counts where it shows.
+        let (mut c, _, _) = build_culled_texts(8);
+        let placed = |row: NodeId, top: f32| {
+            let edges = [
+                ("position", StyleValue::Str("absolute")),
+                ("top", StyleValue::Number(top)),
+                ("width", StyleValue::Number(400.0)),
+                ("height", StyleValue::Number(40.0)),
+            ];
+            style_op(row, &edges)
+        };
+        // Row 1 at the bottom of a high column, rows 2 to 7 between it and
+        // row 0: those have no view, and come after row 1 in the tree.
+        let mut ops: Vec<_> = (2..8)
+            .map(|i| placed(10 + i, 2000.0 + i as f32 * 40.0))
+            .collect();
+        ops.push(placed(10, 0.0));
+        ops.push(placed(11, 4000.0));
+        apply(&mut c, ops);
+        c.set_kept(&[1000, 1001]);
+        let _ = c.commit();
+        assert!(c.area_texts(5, between(0, 1)).is_some());
     }
 
     /// The reported text of a page with everything selected is made once,

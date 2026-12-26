@@ -17,7 +17,7 @@
 
 use std::{ops::ControlFlow, sync::Arc};
 
-use super::{Core, Key, Kind, LeafContext, NO_KEY};
+use super::{Core, Key, Kind, LeafContext, NO_KEY, cull::Column};
 use crate::{
     AttributedText, CellSlot, EventPayload, PayloadValue,
     geometry::{Bounds, Point, Points, point},
@@ -33,8 +33,9 @@ use crate::{
 /// reported ([`Core::complete_selection`]).
 pub(super) struct AllSelected {
     area: NodeId,
-    /// [`Core::cull_epoch`] then: any change of the page moves it, and a
-    /// scroll does not.
+    /// [`Core::cull_epoch`] then: any op or layout moves it, and a scroll
+    /// does not. A restyle that only hides or shows a view drops the text
+    /// itself (`Core::install_style`).
     epoch: u64,
     text: String,
 }
@@ -215,9 +216,9 @@ impl<M: TextEngine> Core<M> {
     /// before what it holds, until `visit` breaks; it answers whether to go
     /// on into the view's children. Nothing when an end is not in the area.
     ///
-    /// Between two ends go the children between the branches they are in, by
-    /// their order in the tree; of a virtual list, whose cells are in no
-    /// order, all the cells.
+    /// Between two ends go the children between the branches they are in.
+    /// Children that are not laid out in tree order ([`Self::in_tree_order`])
+    /// are all visited, more than the selection takes.
     fn walk_reach(
         &self,
         area: Key,
@@ -255,6 +256,10 @@ impl<M: TextEngine> Core<M> {
             // One text, or a text and a view around it.
             return self.walk_from(around, visit);
         };
+        if !self.in_tree_order(around) {
+            // Which end comes first is not known here.
+            return self.walk_from(around, visit);
+        }
         let place = |parent: Key, child: Key| {
             let children = &self.nodes[parent as usize].children;
             children.iter().position(|&c| c == child).unwrap_or(0)
@@ -264,15 +269,15 @@ impl<M: TextEngine> Core<M> {
             std::mem::swap(&mut a, &mut b);
             std::mem::swap(&mut i, &mut j);
         }
-        // The children of `parent` in `range`, or all of a list's.
+        // The children of `parent` in `range`, or all when out of order.
         let siblings =
             |parent: Key,
              range: std::ops::Range<usize>,
              visit: &mut dyn FnMut(Key) -> ControlFlow<(), bool>| {
                 let node = &self.nodes[parent as usize];
-                let range = match node.list {
-                    Some(_) => 0..node.children.len(),
-                    None => range,
+                let range = match self.in_tree_order(parent) {
+                    true => range,
+                    false => 0..node.children.len(),
                 };
                 for &child in &node.children[range] {
                     let child_node = &self.nodes[child as usize];
@@ -293,6 +298,27 @@ impl<M: TextEngine> Core<M> {
             siblings(step[1], 0..place(step[1], step[0]), visit)?;
         }
         self.walk_from(b[0], visit)
+    }
+
+    /// Whether a selection takes the texts of `parent`'s children in tree
+    /// order: they are laid out from the top down, or beside one another
+    /// ([`list_texts`] orders others by their tops: a reversed column,
+    /// absolute rows, a virtual list's recycled cells).
+    fn in_tree_order(&self, parent: Key) -> bool {
+        // Culling keeps a long column's order.
+        if let Some(Column::Stacked { .. }) = self.columns.get(&parent) {
+            return true;
+        }
+        let node = &self.nodes[parent as usize];
+        let mut top = Points(f32::NEG_INFINITY);
+        node.children.iter().all(|&child| {
+            let child = &self.nodes[child as usize];
+            if child.is_overlay() || child.kind.is_root() {
+                return true;
+            }
+            let before = std::mem::replace(&mut top, child.frame.top());
+            before <= top
+        })
     }
 
     /// [`Self::walk_reach`] of all of `root`'s subtree, in document order.
@@ -328,7 +354,7 @@ impl<M: TextEngine> Core<M> {
     /// rendered. Whether any still waits.
     #[doc(hidden)]
     pub fn ask_area_rows(&mut self, area: NodeId, reach: Reach) -> bool {
-        if self.placeholders.is_empty() {
+        if self.placeholders.is_empty() || self.whole_text(area, reach).is_some() {
             return false;
         }
         let Ok(area) = self.key(area) else {
@@ -348,6 +374,14 @@ impl<M: TextEngine> Core<M> {
         !rows.is_empty()
     }
 
+    /// The text of `area` with everything selected, when it was made
+    /// ([`Self::complete_selection`]) and the page has not changed since.
+    fn whole_text(&self, area: NodeId, reach: Reach) -> Option<&str> {
+        (self.all_selected.as_deref())
+            .filter(|all| reach == Reach::All && all.area == area && all.epoch == self.cull_epoch)
+            .map(|all| all.text.as_str())
+    }
+
     /// Completes the `text` and `start` of selectable view `area`'s
     /// `onSelectionChange`, which its platform made of the mounted texts,
     /// when it takes others too ([`Core::area_texts`]). The engine calls it
@@ -358,6 +392,7 @@ impl<M: TextEngine> Core<M> {
     #[doc(hidden)]
     pub fn complete_selection(&mut self, area: NodeId, payload: &mut EventPayload) {
         let Some(reach) = reported_reach(payload) else {
+            self.all_selected = None;
             return;
         };
         let EventPayload::Map(fields) = payload else {
@@ -375,11 +410,8 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         };
-        if reach == Reach::All
-            && let Some(all) = &self.all_selected
-            && (all.area, all.epoch) == (area, self.cull_epoch)
-        {
-            set(all.text.clone(), 0);
+        if let Some(text) = self.whole_text(area, reach) {
+            set(text.to_owned(), 0);
             return;
         }
         self.all_selected = None;

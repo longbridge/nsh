@@ -381,6 +381,10 @@ impl<M: TextEngine> Core<M> {
             && color_transition(&node.view_style) != color_transition(new_view);
         let transform_plain_changed = !view_same
             && node.view_style.transform.ops().is_empty() != new_view.transform.ops().is_empty();
+        if !view_same && node.view_style.hidden != new_view.hidden {
+            // A copy has other texts now.
+            self.all_selected = None;
+        }
         view.install(&mut node.view_style);
         text.install(&mut node.text_style);
         if paint_changed {
