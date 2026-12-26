@@ -1128,16 +1128,21 @@ fn emit(host: &impl ScrollHost, kind: EventKind) {
     host.event(kind, EventPayload::Scroll(offset));
 }
 
-/// Ends a glide or a snap a new input interrupts (`onMomentumEnd`,
-/// as UIKit sends when a drag catches a glide).
+/// Ends what moves or holds the view as something else takes it: a glide
+/// or a snap (`onMomentumEnd`, as UIKit sends when a drag catches a glide),
+/// or the user's drag (`onScrollDragEnd`, which letting go then does not
+/// send again).
 fn interrupt(host: &impl ScrollHost) {
-    let momentum = matches!(
-        phase(host),
-        Phase::Glide { .. } | Phase::Animate { momentum: true, .. }
-    );
+    let ended = match phase(host) {
+        Phase::Glide { .. } | Phase::Animate { momentum: true, .. } => Some(EventKind::MomentumEnd),
+        Phase::Drag { .. } | Phase::Thumb { .. } | Phase::Wheel { gesture: true, .. } => {
+            Some(EventKind::ScrollDragEnd)
+        }
+        _ => None,
+    };
     set_phase(host, Phase::Idle);
-    if momentum {
-        emit(host, EventKind::MomentumEnd);
+    if let Some(kind) = ended {
+        emit(host, kind);
     }
 }
 
@@ -1796,7 +1801,7 @@ pub fn scroll_by(host: &impl ScrollHost, delta: Point<Points>) {
 
 /// `ScrollBehavior`.
 pub fn behavior(host: &impl ScrollHost, behavior: &ScrollBehavior) {
-    let Some((inset, refresh, held, zoom)) = host.scroll_mut(|s, _| {
+    let Some((inset, refresh, held, zoom, stopped)) = host.scroll_mut(|s, _| {
         // Zooming and centering place the children too.
         let inset = s.behavior.content_inset != behavior.content_inset
             || s.can_zoom
@@ -1810,14 +1815,12 @@ pub fn behavior(host: &impl ScrollHost, behavior: &ScrollBehavior) {
         } else {
             1.0
         };
-        if !behavior.enabled
+        // The user scrolls it and may not any more.
+        let stopped = !behavior.enabled
             && matches!(
                 s.live.phase,
                 Phase::Drag { .. } | Phase::Thumb { .. } | Phase::Wheel { .. }
-            )
-        {
-            s.live.phase = Phase::Idle;
-        }
+            );
         // A refresh in progress keeps the room of the indicator now showing.
         let held = (refresh
             && !s.horizontal
@@ -1825,7 +1828,8 @@ pub fn behavior(host: &impl ScrollHost, behavior: &ScrollBehavior) {
             && s.offset() < 0.0
             && !matches!(s.live.phase, Phase::Drag { .. }))
         .then(|| behavior.refresh_inset().0);
-        (inset, refresh, held, (zoom != s.zoom).then_some(zoom))
+        let zoom = (zoom != s.zoom).then_some(zoom);
+        (inset, refresh, held, zoom, stopped)
     }) else {
         return;
     };
@@ -1839,7 +1843,10 @@ pub fn behavior(host: &impl ScrollHost, behavior: &ScrollBehavior) {
     if refresh {
         host.redraw();
     }
-    if let Some(room) = held {
+    if stopped {
+        end_input(host);
+    } else if let Some(room) = held {
+        interrupt(host);
         animate_along(host, -room, ANIMATION, false, false);
     }
 }
@@ -1874,8 +1881,10 @@ pub fn refreshing(host: &impl ScrollHost, refreshing: bool) {
         return;
     }
     if refreshing && pos <= 0.5 {
+        interrupt(host);
         animate_along(host, -inset, ANIMATION, false, false);
     } else if !refreshing && pos < 0.0 {
+        interrupt(host);
         animate_along(host, 0.0, ANIMATION, false, false);
     }
 }
@@ -2279,16 +2288,19 @@ pub fn thumb_move(host: &impl ScrollHost, moved: Point<Points>) {
     moved_along(host, pos);
 }
 
-/// The grabbed indicator was let go: it fades from now, snapping views
-/// settle on a snap point.
+/// The grabbed indicator was let go.
 pub fn thumb_end(host: &impl ScrollHost) {
-    if !matches!(phase(host), Phase::Thumb { .. }) {
-        return;
+    if matches!(phase(host), Phase::Thumb { .. }) {
+        end_input(host);
     }
-    set_phase(host, Phase::Idle);
+}
+
+/// The user's scroll ends where it is: the indicator fades from now, the
+/// view springs back from past an edge or settles on a snap point.
+fn end_input(host: &impl ScrollHost) {
+    interrupt(host);
     host.scroll_mut(|s, _| s.live.shown = host.now());
     ensure_ticking(host);
-    emit(host, EventKind::ScrollDragEnd);
     release(host, Offset::default(), 0.0);
 }
 
@@ -4287,6 +4299,79 @@ mod tests {
         let host = paged();
         wheel_end(&host, 0.0, 0.0);
         assert_eq!(settle(&host), 0.0);
+    }
+
+    /// A finger's, the thumb's or a touchpad's drag that something else ends
+    /// is told, once: letting go afterwards adds nothing.
+    #[test]
+    fn a_drag_that_something_else_ends_is_told() {
+        use EventKind::{ScrollDragEnd, ScrollDragStart, ScrollEnd};
+        type Act = fn(&TestHost);
+        let drags: [(Act, Act); 3] = [
+            (
+                |h| {
+                    drag_begin(h);
+                    drag_move(h, pt(0.0, -50.0));
+                },
+                |h| drag_end(h, 0.0, 0.0),
+            ),
+            (
+                |h| {
+                    thumb_begin(h);
+                    thumb_move(h, pt(0.0, 50.0));
+                },
+                |h| thumb_end(h),
+            ),
+            (
+                |h| {
+                    wheel_begin(h);
+                    wheel(h, pt(0.0, 50.0));
+                },
+                |h| wheel_end(h, 0.0, 0.0),
+            ),
+        ];
+        let turn_off: Act = |h| {
+            let off = ScrollBehavior {
+                enabled: false,
+                ..Default::default()
+            };
+            behavior(h, &off);
+        };
+        let scroll_to: Act = |h| {
+            let to = Command::ScrollTo {
+                x: Points(0.0),
+                y: Points(300.0),
+                animated: false,
+            };
+            command(h, &to);
+        };
+        for (drag, let_go) in drags {
+            for end in [turn_off, scroll_to] {
+                let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+                drag(&host);
+                end(&host);
+                let_go(&host);
+                assert_eq!(
+                    *host.events.borrow(),
+                    [ScrollDragStart, ScrollDragEnd, ScrollEnd]
+                );
+            }
+        }
+        // Past an edge the view springs back, as when the finger lifts.
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        drag_begin(&host);
+        drag_move(&host, pt(0.0, 100.0));
+        assert!(host.state.borrow().y.0 < 0.0);
+        turn_off(&host);
+        assert_eq!(*host.events.borrow(), [ScrollDragStart, ScrollDragEnd]);
+        host.tick(ANIMATION);
+        assert_eq!(host.state.borrow().y.0, 0.0);
+        assert_eq!(host.events.borrow().last(), Some(&ScrollEnd));
+        // The room of a refresh that begins takes the view from a touchpad.
+        let host = TestHost::new(scroll_state((300.0, 2000.0), false));
+        wheel_begin(&host);
+        refreshing(&host, true);
+        assert_eq!(*host.events.borrow(), [ScrollDragStart, ScrollDragEnd]);
     }
 
     #[test]
