@@ -1041,9 +1041,10 @@ define_class!(
             frame
         }
 
+        /// Not in a background app ([`crate::window::in_background`]).
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key_window(&self) -> bool {
-            true
+            !crate::window::in_background(self.mtm())
         }
 
         #[unsafe(method(canBecomeMainWindow))]

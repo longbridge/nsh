@@ -48,7 +48,7 @@ NSH_TOOLTIP_HOVER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native --
 NSH_CUT_TEXT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Tooltips along a toolbar show in one panel; prints how long each takes (tests/native/tooltip_panel_reuse.rs):
 NSH_TOOLTIP_PANEL_REUSE_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
-# The user's own presses close no overlay of an app a test drives (tests/native/user_presses.rs, needs dev):
+# The user's own presses close no overlay of an app a test drives, and it takes no keyboard (tests/native/user_presses.rs, needs dev):
 NSH_USER_PRESSES_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # An overlay opening leaves the keyboard focus where it is (tests/native/overlay_open_focus.rs):
 NSH_OVERLAY_OPEN_FOCUS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
@@ -825,8 +825,10 @@ display link, animations, `WKWebView` and `app.screenshot()` work at full rate; 
 transparent would lose one of them. Status items are made invisible (`tray.rs`) and notifications passive and silent.
 Full screen is a space of the system's that the user's screen would switch to, so a
 headless window fills its screen instead, with AppKit's notifications and style, and returns to its frame.
-It implies `--background`. Code that asks for a window's level by number uses `headless::shown_level`, which gives the
-level the window would have on the screen. Check a change with a window list taken while the app runs
+It implies `--background`. AppKit gives the keyboard to no window of an app in the background, except a panel that does
+not activate it (an overlay's), which a press on a field in it makes key over the app in front. So NSH's panels cannot
+become key there (`window::in_background`). Code that asks for a window's level by number uses `headless::shown_level`,
+which gives the level the window would have on the screen. Check a change with a window list taken while the app runs
 (`CGWindowListCopyWindowInfo`): no window of the host may have a layer at or above `kCGDesktopWindowLevel`.
 
 Tests run while the screen is locked (an agent can run them while the user is away), as they run unlocked: nothing
