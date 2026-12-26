@@ -367,3 +367,57 @@ fn a_secure_socket_refuses_a_certificate_no_store_trusts() {
     assert!(server.join().unwrap(), "the handshake completed");
     host.eval_source("if (JSON.stringify(events) !== '[\"error\",true,1006,false]') throw Error(JSON.stringify(events));").unwrap();
 }
+
+/// A server that opens, waits for a message, then sends `frame` over and over
+/// until the client is gone or `limit` passed.
+fn flood(
+    frame: &'static [u8],
+    limit: Duration,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::Write;
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut ws = tokio_tungstenite::tungstenite::accept(tcp).unwrap();
+        let _ = ws.read();
+        let burst = frame.repeat(64 * 1024 / frame.len());
+        let end = Instant::now() + limit;
+        while Instant::now() < end && ws.get_mut().write_all(&burst).is_ok() {}
+    });
+    (address, server)
+}
+
+#[test]
+fn a_flood_of_pongs_cannot_hold_one_turn() {
+    let (address, server) = flood(&[0x8a, 0], Duration::from_secs(4));
+    let host = host(true);
+    host.eval_source(&format!(
+        "globalThis.socket = new WebSocket('ws://{address}/'); socket.onopen = () => {{ socket.send('go'); globalThis.wsDone = true; }}; socket.onclose = () => {{ globalThis.wsClosed = true; }};"
+    ))
+    .unwrap();
+    finish(&host);
+    let mut longest = Duration::ZERO;
+    let end = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < end {
+        let turn = Instant::now();
+        host.run_jobs();
+        longest = longest.max(turn.elapsed());
+    }
+    // Nor while it closes, which waits for the peer's close frame among them.
+    host.eval_source("socket.close();").unwrap();
+    let end = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < end {
+        let turn = Instant::now();
+        host.run_jobs();
+        longest = longest.max(turn.elapsed());
+    }
+    assert!(
+        longest < Duration::from_secs(1),
+        "one turn took {longest:?}"
+    );
+    drop(host);
+    server.join().unwrap();
+}

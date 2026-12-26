@@ -16,8 +16,14 @@ use tokio_tungstenite::tungstenite::{
 };
 
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
-/// Messages one socket delivers before it lets the engine's turn end.
-const MESSAGES_PER_TURN: usize = 32;
+/// Frames one socket takes before it lets the engine's turn end. Pings and
+/// pongs count too: a peer can send them without end, and JS sees none.
+const FRAMES_PER_TURN: usize = 32;
+/// How long sending a message or a pong may take.
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long closing may take: sending the close frame, and waiting for the
+/// peer's.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Pending once, waking itself: QuickJS' scheduler then ends the turn
 /// (`run_jobs` returns) and the engine's waker starts the next.
@@ -298,27 +304,33 @@ fn open<'js>(
             let opened = Object::new(task_cx.clone()).map_err(|e| e.to_string())?;
             opened.set("protocol", protocol).map_err(|e| e.to_string())?;
             emit(&callback, "open", opened.into_value()).map_err(|e| e.to_string())?;
-            let mut delivered = 0;
+            let mut taken = 0;
+            // When the pong owed to the peer must be sent by.
+            let mut pong = None;
             loop {
                 // A peer that floods frames keeps the socket ready: after a
-                // turn's share the engine runs before more are delivered.
-                if delivered >= MESSAGES_PER_TURN {
-                    delivered = 0;
+                // turn's share the engine runs before more are taken.
+                if taken >= FRAMES_PER_TURN {
+                    taken = 0;
                     YieldNow(false).await;
                 }
                 tokio::select! {
                     command = rx.recv() => match command {
                         Some(Command::Send(message)) => {
                             let length = message.len();
-                            tokio::time::timeout(std::time::Duration::from_secs(30), socket.send(message)).await.map_err(|_| "WebSocket write timed out".to_string())?.map_err(|e| e.to_string())?;
+                            tokio::time::timeout(WRITE_TIMEOUT, socket.send(message)).await.map_err(|_| "WebSocket write timed out".to_string())?.map_err(|e| e.to_string())?;
                             buffered.set(buffered.get().saturating_sub(length));
                         },
                         Some(Command::Close(frame)) => {
-                            tokio::time::timeout(std::time::Duration::from_secs(5), socket.close(frame)).await.map_err(|_| "WebSocket close timed out".to_string())?.map_err(|e| e.to_string())?;
+                            tokio::time::timeout(CLOSE_TIMEOUT, socket.close(frame)).await.map_err(|_| "WebSocket close timed out".to_string())?.map_err(|e| e.to_string())?;
                             // Finish the close handshake, with a bounded wait.
-                            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                            let frame = tokio::time::timeout(CLOSE_TIMEOUT, async {
+                                let mut taken = 0;
                                 while let Some(next) = socket.next().await {
                                     if let Message::Close(frame) = next.map_err(|e| e.to_string())? { return Ok(frame); }
+                                    taken += 1;
+                                    // Also lets the timeout see the time.
+                                    if taken % FRAMES_PER_TURN == 0 { YieldNow(false).await; }
                                 }
                                 Err::<Option<CloseFrame>, String>("Peer disconnected before completing the WebSocket close handshake".into())
                             }).await.map_err(|_| "WebSocket close timed out".to_string())??;
@@ -327,15 +339,22 @@ fn open<'js>(
                         },
                         None => return Ok(()),
                     },
-                    incoming = socket.next() => match incoming {
-                        Some(Ok(Message::Text(text))) => { delivered += 1; emit(&callback, "message", rquickjs::String::from_str(task_cx.clone(), text.as_str()).map_err(|e| e.to_string())?.into_value()).map_err(|e| e.to_string())?; },
-                        Some(Ok(Message::Binary(bytes))) => { delivered += 1; let buffer = rquickjs::ArrayBuffer::new_copy(task_cx.clone(), &bytes).map_err(|e| e.to_string())?; emit(&callback, "message", buffer.into_value()).map_err(|e| e.to_string())?; },
-                        Some(Ok(Message::Close(frame))) => { let _ = socket.flush().await; closed(&task_cx, &callback, frame, true).map_err(|e| e.to_string())?; return Ok(()); },
-                        Some(Ok(Message::Ping(_))) => { socket.flush().await.map_err(|e| e.to_string())?; },
+                    // A peer that does not take its pongs is not read either,
+                    // or they would pile up; commands still are.
+                    incoming = async {
+                        match pong {
+                            Some(until) => tokio::time::timeout_at(until, socket.flush()).await.map_err(|_| "WebSocket pong timed out".to_string())?.map(|()| None).map_err(|e| e.to_string()),
+                            None => Ok(Some(socket.next().await)),
+                        }
+                    } => { taken += 1; let Some(incoming) = incoming? else { pong = None; continue; }; match incoming {
+                        Some(Ok(Message::Text(text))) => { emit(&callback, "message", rquickjs::String::from_str(task_cx.clone(), text.as_str()).map_err(|e| e.to_string())?.into_value()).map_err(|e| e.to_string())?; },
+                        Some(Ok(Message::Binary(bytes))) => { let buffer = rquickjs::ArrayBuffer::new_copy(task_cx.clone(), &bytes).map_err(|e| e.to_string())?; emit(&callback, "message", buffer.into_value()).map_err(|e| e.to_string())?; },
+                        Some(Ok(Message::Close(frame))) => { let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.flush()).await; closed(&task_cx, &callback, frame, true).map_err(|e| e.to_string())?; return Ok(()); },
+                        Some(Ok(Message::Ping(_))) => pong = Some(tokio::time::Instant::now() + WRITE_TIMEOUT),
                         Some(Ok(_)) => {},
                         Some(Err(e)) => return Err(e.to_string()),
                         None => return Err("WebSocket connection ended without a close frame".into()),
-                    }
+                    } }
                 }
             }
         };
