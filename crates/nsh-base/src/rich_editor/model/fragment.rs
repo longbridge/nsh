@@ -357,7 +357,7 @@ impl Fragment {
         if from == 0 && to == self.size {
             return self.clone();
         }
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(self.nodes().len().min(to.saturating_sub(from)));
         if to > from {
             let mut pos = 0;
             for child in self.nodes().iter() {
@@ -368,13 +368,7 @@ impl Fragment {
                 if end > from {
                     let child = if pos < from || end > to {
                         if child.is_text() {
-                            let text = child
-                                .cut(from.saturating_sub(pos), child.node_size().min(to - pos));
-                            if text.node_size() == 0 {
-                                pos = end;
-                                continue;
-                            }
-                            text
+                            child.cut(from.saturating_sub(pos), to - pos)
                         } else {
                             child.cut(
                                 from.saturating_sub(pos + 1),
@@ -387,6 +381,10 @@ impl Fragment {
                     result.push(child);
                 }
                 pos = end;
+            }
+            // Only the last text can end inside a surrogate pair.
+            if result.last().is_some_and(|node| node.node_size() == 0) {
+                result.pop();
             }
         }
         Fragment::from_joined(result)
