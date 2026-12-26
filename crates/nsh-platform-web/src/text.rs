@@ -1105,11 +1105,9 @@ fn cluster_count(text: &str) -> usize {
 
 /// Advances one cluster from `pos` in `s`, returning `(next_byte, first_char, utf16_len)`.
 ///
-/// Every code point that [`next_cluster`] joins onto a preceding base
-/// (`extends`, regional indicators, ZWJ) is `>= U+0300` (UTF-8 lead byte
-/// `>= 0xCC`). When the current character is not ZWJ and the following byte is
-/// `< 0xCC` (or end of string), the cluster is that single scalar, avoiding
-/// `next_cluster` and `encode_utf16` on plain ASCII and standalone BMP/CJK runs.
+/// An ASCII character followed by a scalar below U+0300 stands alone.
+/// For other pairs use the core's fast path: a prepended mark such as
+/// U+0600 can join even an ASCII digit.
 #[inline]
 fn step_cluster(s: &str, pos: usize) -> Option<(usize, char, u32)> {
     let bytes = s.as_bytes();
@@ -1119,9 +1117,6 @@ fn step_cluster(s: &str, pos: usize) -> Option<(usize, char, u32)> {
     }
     let c = s[pos..].chars().next()?;
     let first_end = pos + c.len_utf8();
-    if c != '\u{200D}' && bytes.get(first_end).is_none_or(|&n| n < 0xCC) {
-        return Some((first_end, c, c.len_utf16() as u32));
-    }
     let next = next_cluster(s, pos);
     if next <= first_end {
         return Some((first_end, c, c.len_utf16() as u32));

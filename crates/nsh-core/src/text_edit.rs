@@ -468,12 +468,20 @@ fn prev_char(s: &str, at: usize) -> usize {
     s[..at].char_indices().next_back().map_or(0, |(i, _)| i)
 }
 
+/// Two consecutive characters in these ranges always have a boundary
+/// between them. Leave out combining marks (including U+0483..U+0489)
+/// and Hangul jamo, which can join the character before them.
+fn plain(c: char) -> bool {
+    matches!(c as u32,
+        0..=0x02FF | 0x0370..=0x0482 | 0x048A..=0x052F
+        | 0x3400..=0x9FFF | 0xAC00..=0xD7A3)
+}
+
 /// True when `c` joins the character before it into one cluster: marks
 /// (accents, vowel signs, viramas), variation selectors, emoji modifiers
 /// and tags, and joiners.
 fn extends(c: char) -> bool {
-    // The first of them is U+0300, a combining accent.
-    if c < '\u{300}' {
+    if plain(c) {
         return false;
     }
     let mut pair = [b'a'; 5];
@@ -485,10 +493,14 @@ fn extends(c: char) -> bool {
 /// `at`. A line break's two characters are one each.
 pub fn next_cluster(s: &str, at: usize) -> usize {
     let rest = &s[at..];
-    match rest.chars().next() {
-        Some(first) if first.is_control() => at + first.len_utf8(),
-        _ => at + rest.graphemes(true).next().map_or(0, str::len),
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return at;
+    };
+    if first.is_control() || (plain(first) && chars.next().is_none_or(plain)) {
+        return at + first.len_utf8();
     }
+    at + rest.graphemes(true).next().map_or(0, str::len)
 }
 
 /// The start of the cluster ending at `at`.
@@ -550,7 +562,8 @@ fn class_at(s: &str, at: usize, c: char) -> Class {
 /// (`crate::words`).
 fn is_ideograph(c: char) -> bool {
     matches!(c as u32,
-        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
+        0x1100..=0x11FF | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
+        | 0xA960..=0xA97F | 0xAC00..=0xD7FF
         | 0xF900..=0xFAFF | 0x20000..=0x3134F)
 }
 
@@ -930,6 +943,27 @@ mod tests {
 
     // Vowel signs and viramas of the scripts of India, and the vowels and
     // finals of Hangul written as jamo, join the letter before them.
+    #[test]
+    fn plain_runs_keep_their_boundaries_next_to_marks_and_joiners() {
+        for text in [
+            "AzΩβДя中가",
+            "a\u{300}б\u{483}中\u{fe00}",
+            "\u{600}0a",
+            "가\u{11a8}나",
+            "1\u{fe0f}\u{20e3}👨‍👩‍👧",
+        ] {
+            for (i, cluster) in text.grapheme_indices(true) {
+                let end = i + cluster.len();
+                assert_eq!(next_cluster(text, i), end);
+                assert_eq!(prev_cluster(text, end), i);
+            }
+        }
+        assert_eq!(next_cluster("\r\n", 0), 1);
+        let syllable = "가\u{11a8}";
+        assert_eq!(word_at(syllable, 0), (0, syllable.len()));
+        assert_eq!(word_at(syllable, 3), (0, syllable.len()));
+    }
+
     #[test]
     fn letters_keep_their_vowel_signs_and_finals() {
         let ends = |s: &str| {
