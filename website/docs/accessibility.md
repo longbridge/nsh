@@ -287,7 +287,7 @@ On iOS and Android, an element with `increment` or `decrement` is adjustable wha
 
 On macOS, `activate` is the element's press and `increment` / `decrement` are its standard adjustable actions.
 
-Windows UI Automation exposes the range and current value as read-only. `increment` and `decrement` ask for one step, not a specific value.
+On Windows, screen readers use UI Automation's `RangeValue.SetValue` to request an `increment` or `decrement`. A change of up to `SmallChange` (one twentieth of the range) requests one step in that direction. Your handler decides how far to step. NSH rejects larger jumps.
 
 Any other name becomes a custom action, listed in VoiceOver's actions rotor and TalkBack's actions menu with its `label` (or its name). Custom actions are the accessible form of swipe-to-delete and similar gestures:
 

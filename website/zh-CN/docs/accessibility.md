@@ -284,7 +284,7 @@ function Quantity() {
 
 在 macOS 上，`activate` 是元素的按下操作，`increment` / `decrement` 是它的标准可调整操作。
 
-在 Windows 上，UI Automation 只能读取取值范围和当前值。`increment` 和 `decrement` 每次请求增减一步，不能指定目标值。
+在 Windows 上，屏幕阅读器通过 UI Automation 的 `RangeValue.SetValue` 请求 `increment` 或 `decrement`。目标值与当前值相差不超过 `SmallChange`（取值范围的二十分之一）时，NSH 请求向对应方向增减一步，实际步长由你的处理函数决定。差值更大时，NSH 会拒绝请求。
 
 其他名称都成为自定义操作，以 `label`（或名称）列在 VoiceOver 的操作转子和 TalkBack 的操作菜单中。自定义操作是滑动删除之类手势的无障碍替代：
 

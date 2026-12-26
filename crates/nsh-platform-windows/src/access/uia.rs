@@ -1796,16 +1796,34 @@ impl IValueProvider_Impl for Element_Impl {
     }
 }
 
+fn small_change(min: f64, max: f64) -> f64 {
+    (max - min) / 20.0
+}
+
 impl IRangeValueProvider_Impl for Element_Impl {
     fn SetValue(&self, value: f64) -> Result<()> {
-        let (t, (min, max, _)) = self.range()?;
+        let (t, (min, max, now)) = self.range()?;
         t.accepts_actions()?;
         if !(min..=max).contains(&value) {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
-        // Neither increment nor decrement carries the requested value.
-        // Taking one step could leave the app far from the target.
-        Err(Error::from_hresult(HRESULT(UIA_E_INVALIDOPERATION as i32)))
+        // Screen readers request a step with SetValue. Allow for rounding
+        // at SmallChange, but don't answer a larger jump with a single step.
+        if (value - now).abs() > small_change(min, max) * (1.0 + 1e-6) {
+            return Err(Error::from_hresult(HRESULT(UIA_E_INVALIDOPERATION as i32)));
+        }
+        let name = if value > now {
+            "increment"
+        } else if value < now {
+            "decrement"
+        } else {
+            return Ok(());
+        };
+        if super::action_or_press(&t.surface, &t.view, name, false) {
+            Ok(())
+        } else {
+            Err(not_enabled())
+        }
     }
 
     fn Value(&self) -> Result<f64> {
@@ -1813,8 +1831,15 @@ impl IRangeValueProvider_Impl for Element_Impl {
     }
 
     fn IsReadOnly(&self) -> Result<BOOL> {
-        self.range()?;
-        Ok(true.into())
+        let (t, _) = self.range()?;
+        let s = t.view.state();
+        let adjustable = s
+            .props
+            .accessibility
+            .actions
+            .iter()
+            .any(|a| &*a.name == "increment" || &*a.name == "decrement");
+        Ok((!adjustable).into())
     }
 
     fn Maximum(&self) -> Result<f64> {
@@ -1825,15 +1850,14 @@ impl IRangeValueProvider_Impl for Element_Impl {
         Ok(self.range()?.1.0)
     }
 
-    // The app chooses the step size. UI Automation uses NaN for an unknown change.
     fn LargeChange(&self) -> Result<f64> {
-        self.range()?;
-        Ok(f64::NAN)
+        let (min, max, _) = self.range()?.1;
+        Ok((max - min) / 5.0)
     }
 
     fn SmallChange(&self) -> Result<f64> {
-        self.range()?;
-        Ok(f64::NAN)
+        let (min, max, _) = self.range()?.1;
+        Ok(small_change(min, max))
     }
 }
 
@@ -3328,8 +3352,11 @@ mod tests {
     }
 
     #[test]
-    fn range_value_does_not_turn_set_value_into_a_single_step() {
-        use nsh_core::{AccessibilityActionDef, AccessibilityRole, AccessibilityValue, MountItem};
+    fn range_value_only_dispatches_steps_within_small_change() {
+        use nsh_core::{
+            AccessibilityActionDef, AccessibilityRole, AccessibilityValue, EventPayload, MountItem,
+            PayloadValue,
+        };
 
         let surface = Surface::new(Default::default());
         for item in [
@@ -3373,26 +3400,48 @@ mod tests {
                 .unwrap()
                 .cast()
                 .unwrap();
-            for value in [1665.0, 1000.0, 1010.0] {
+            assert!(!range.IsReadOnly().unwrap().as_bool());
+            assert_eq!(range.Value().unwrap(), 1010.0);
+            assert_eq!(range.Minimum().unwrap(), 1000.0);
+            assert_eq!(range.Maximum().unwrap(), 2000.0);
+            assert_eq!(range.SmallChange().unwrap(), 50.0);
+            assert_eq!(range.LargeChange().unwrap(), 200.0);
+            for value in [1665.0, 1060.0001] {
                 assert_eq!(
                     range.SetValue(value).unwrap_err().code(),
                     HRESULT(UIA_E_INVALIDOPERATION as i32)
                 );
             }
-            assert!(range.IsReadOnly().unwrap().as_bool());
-            assert_eq!(range.Value().unwrap(), 1010.0);
-            assert_eq!(range.Minimum().unwrap(), 1000.0);
-            assert_eq!(range.Maximum().unwrap(), 2000.0);
-            assert!(range.SmallChange().unwrap().is_nan());
-            assert!(range.LargeChange().unwrap().is_nan());
             for value in [999.0, 2001.0, f64::NAN] {
                 assert_eq!(range.SetValue(value).unwrap_err().code(), E_INVALIDARG);
             }
+            range.SetValue(1010.0).unwrap();
+            assert!(surface.take_events().is_empty());
+
+            for (value, name) in [
+                (1060.0, "increment"),
+                (1060.00001, "increment"),
+                (1015.0, "increment"),
+                (1005.0, "decrement"),
+            ] {
+                range.SetValue(value).unwrap();
+                let event = EventPayload::Map(vec![("actionName", PayloadValue::Str(name.into()))]);
+                assert_eq!(
+                    surface.take_events(),
+                    [(2, EventKind::AccessibilityAction, event)]
+                );
+            }
+
+            let not_enabled = HRESULT(UIA_E_ELEMENTNOTENABLED as i32);
+            thumb.state_mut().props.accessibility.actions.pop(); // Only increment remains.
+            assert!(!range.IsReadOnly().unwrap().as_bool());
+            assert_eq!(range.SetValue(1005.0).unwrap_err().code(), not_enabled);
             thumb.state_mut().props.accessibility.state.disabled = true;
-            assert_eq!(
-                range.SetValue(1665.0).unwrap_err().code(),
-                HRESULT(UIA_E_ELEMENTNOTENABLED as i32)
-            );
+            assert_eq!(range.SetValue(1015.0).unwrap_err().code(), not_enabled);
+            thumb.state_mut().props.accessibility.state.disabled = false;
+            thumb.state_mut().props.accessibility.actions.clear();
+            assert!(range.IsReadOnly().unwrap().as_bool());
+            assert_eq!(range.SetValue(1015.0).unwrap_err().code(), not_enabled);
         }
         assert!(surface.take_events().is_empty());
     }
