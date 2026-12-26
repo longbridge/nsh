@@ -324,6 +324,28 @@ pub(crate) fn is_async_function(cx: *mut JsContext, f: JsValue) -> bool {
     }
 }
 
+/// `initialValue` of `options` (owned) when they have one, or what reading it
+/// threw.
+fn initial_value(cx: *mut JsContext, options: JsValue) -> Result<Option<JsValue>, JsValue> {
+    // SAFETY: reads of a live value; the atom is freed.
+    unsafe {
+        if !qjs::JS_IsObject(options) {
+            return Ok(None);
+        }
+        let atom = qjs::JS_NewAtom(cx, c"initialValue".as_ptr());
+        let value = match qjs::JS_HasProperty(cx, options, atom) {
+            0 => Ok(None),
+            1.. => Ok(Some(qjs::JS_GetProperty(cx, options, atom))),
+            _ => Err(qjs::JS_EXCEPTION),
+        };
+        qjs::JS_FreeAtom(cx, atom);
+        match value {
+            Ok(Some(v)) if qjs::JS_IsException(v) => Err(v),
+            value => value,
+        }
+    }
+}
+
 /// A resource of `fetcher` (all borrowed).
 fn make(
     cx: *mut JsContext,
@@ -358,14 +380,13 @@ fn make(
             Some(s) => Some(qjs::JS_DupValue(cx, s)),
             None => None,
         };
-        let initial = qjs::JS_IsObject(options).then(|| {
-            let atom = qjs::JS_NewAtom(cx, c"initialValue".as_ptr());
-            let has = qjs::JS_HasProperty(cx, options, atom) > 0;
-            let value = has.then(|| qjs::JS_GetProperty(cx, options, atom));
-            qjs::JS_FreeAtom(cx, atom);
-            value
-        });
-        let initial = initial.flatten();
+        let initial = match initial_value(cx, options) {
+            Ok(initial) => initial,
+            Err(e) => {
+                free_opt(cx, source);
+                return e;
+            }
+        };
         let first_load = initial.is_none();
         let runs = if initial.is_some() {
             Runs::with_value()
@@ -698,6 +719,13 @@ fn follow(cx: *mut JsContext, obj: JsValue, run: Run, result: JsValue) {
         } else {
             UNDEFINED
         };
+        // As a promise resolved with it: the getter's throw is the load's.
+        if qjs::JS_IsException(then) {
+            qjs::JS_FreeValue(cx, result);
+            let e = qjs::JS_GetException(cx);
+            settle(cx, obj, run, Err(e));
+            return;
+        }
         if !qjs::JS_IsFunction(cx, then) {
             qjs::JS_FreeValue(cx, then);
             settle(cx, obj, run, Ok(result));
@@ -877,4 +905,59 @@ unsafe extern "C" fn mutate(
         release(cx, obj);
     });
     reactive::finish_value(cx, unsafe { qjs::JS_DupValue(cx, value) })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Host;
+
+    /// What reading an option throws is the call's throw: no resource is
+    /// left holding the engine's exception marker as its value.
+    #[test]
+    fn a_throwing_initial_value_reaches_the_app() {
+        Host::new()
+            .unwrap()
+            .eval_source(
+                r#"
+                import { computed, resource, signal } from "nsh";
+                const boom = (key) => ({ get [key]() { throw new Error("boom"); } });
+                const throws = (name, run) => {
+                    let caught = "nothing";
+                    try { run(); } catch (e) { caught = e; }
+                    if (caught?.message !== "boom") throw new Error(`${name}: ${String(caught)}`);
+                };
+                const never = () => new Promise(() => {});
+                const options = boom("initialValue");
+                throws("resource", () => resource(never, options));
+                throws("with a source", () => resource(() => 1, never, options));
+                throws("async computed", () => computed(async () => {}, options));
+                throws("has", () => resource(never, new Proxy({}, {
+                    has() { throw new Error("boom"); },
+                })));
+                throws("signal", () => signal(1, boom("equals")));
+                throws("computed", () => computed(() => 1, boom("equals")));
+                const given = resource(never, { initialValue: 7 });
+                if (given() !== 7) throw new Error("initialValue is not kept");
+                "#,
+            )
+            .unwrap();
+    }
+
+    /// A `then` that throws fails the load, as it rejects a promise resolved
+    /// with the object.
+    #[test]
+    fn a_throwing_then_fails_the_load() {
+        Host::new()
+            .unwrap()
+            .eval_source(
+                r#"
+                import { resource } from "nsh";
+                const r = resource(() => ({ get then() { throw new Error("boom"); } }));
+                if (r.state() !== "errored") throw new Error(`state ${r.state()}`);
+                if (r.error()?.message !== "boom") throw new Error(`error ${r.error()}`);
+                if (r() !== undefined) throw new Error("it has a value");
+                "#,
+            )
+            .unwrap();
+    }
 }

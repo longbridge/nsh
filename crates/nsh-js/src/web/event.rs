@@ -137,7 +137,16 @@ fn now(cx: Ctx) -> f64 {
     js::get(cx, g.raw(), "performance")
         .and_then(|p| js::invoke(cx, p.raw(), "now", &[]))
         .and_then(|n| js::to_number(cx, n.raw()))
-        .unwrap_or(0.0)
+        .unwrap_or_else(|js::Throw| {
+            // An app's own `performance` that throws: not the event's error.
+            // An interrupt stays pending, as everywhere.
+            let e = js::take_exception(cx);
+            // SAFETY: a check of a live value.
+            if unsafe { rquickjs::qjs::JS_IsUncatchableError(e.raw()) } {
+                let _ = js::throw(cx, e);
+            }
+            0.0
+        })
 }
 
 fn new_event_data(cx: Ctx, kind: String, bubbles: bool, cancelable: bool, composed: bool) -> Event {

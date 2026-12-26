@@ -581,7 +581,8 @@ unsafe extern "C" fn gpu_view(
 }
 
 /// The strings of array `spec[key]`; `None` (an exception pending) when
-/// the array's length throws or is longer than [`dom::MAX_ARRAY_ITEMS`].
+/// reading the array or an item throws, or it is longer than
+/// [`dom::MAX_ARRAY_ITEMS`].
 fn names(cx: *mut JsContext, spec: JsValue, key: &CStr) -> Option<Vec<String>> {
     let mut out = Vec::new();
     // SAFETY: reads of live values; every value got is freed.
@@ -590,6 +591,9 @@ fn names(cx: *mut JsContext, spec: JsValue, key: &CStr) -> Option<Vec<String>> {
             return Some(out);
         }
         let list = qjs::JS_GetPropertyStr(cx, spec, key.as_ptr());
+        if qjs::JS_IsException(list) {
+            return None;
+        }
         if qjs::JS_IsArray(list) {
             // Read natively: a sparse array is as long as it says.
             let Some(len) = dom::checked_len(cx, list) else {
@@ -598,10 +602,17 @@ fn names(cx: *mut JsContext, spec: JsValue, key: &CStr) -> Option<Vec<String>> {
             };
             for i in 0..len {
                 let v = qjs::JS_GetPropertyUint32(cx, list, i);
-                if let Some(s) = dom::string_arg(cx, v) {
-                    out.push(s);
-                }
+                let s = if qjs::JS_IsException(v) {
+                    None
+                } else {
+                    dom::string_arg(cx, v)
+                };
                 qjs::JS_FreeValue(cx, v);
+                let Some(s) = s else {
+                    qjs::JS_FreeValue(cx, list);
+                    return None;
+                };
+                out.push(s);
             }
         }
         qjs::JS_FreeValue(cx, list);
@@ -709,6 +720,9 @@ unsafe extern "C" fn native_event(
         let Some(handler) = handler else {
             return qjs::JS_EXCEPTION;
         };
+        if qjs::JS_IsException(handler) {
+            return handler;
+        }
         if !qjs::JS_IsFunction(cx, handler) {
             qjs::JS_FreeValue(cx, handler);
             return UNDEFINED;
@@ -824,3 +838,33 @@ export interface NativeComponentSpec<P, E> {
   events?: readonly (keyof E & string)[];
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use crate::Host;
+
+    /// What reading a native component's spec throws reaches the app.
+    #[test]
+    fn a_throwing_component_spec_reaches_the_app() {
+        Host::new()
+            .unwrap()
+            .eval_source(
+                r#"
+                import { mount, nativeComponent } from "nsh";
+                const fail = { get() { throw new Error("boom"); } };
+                const item = Object.defineProperty(["a"], 1, fail);
+                for (const spec of [
+                    Object.defineProperty({}, "props", fail),
+                    Object.defineProperty({}, "events", fail),
+                    { props: item },
+                    { events: [{ toString: fail.get }] },
+                ]) {
+                    let caught = "nothing";
+                    try { mount(() => nativeComponent("Probe", spec)({})); } catch (e) { caught = e; }
+                    if (caught?.message !== "boom") throw new Error(String(caught));
+                }
+                "#,
+            )
+            .unwrap();
+    }
+}

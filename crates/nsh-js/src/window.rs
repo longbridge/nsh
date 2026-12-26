@@ -34,6 +34,7 @@ use rquickjs::qjs;
 use crate::{
     dom,
     reactive::{self, arg},
+    web::js::{R, V},
 };
 
 type JsValue = qjs::JSValue;
@@ -545,27 +546,35 @@ unsafe extern "C" fn ref_call(
         },
         "setBounds" => match bounds_arg(cx, a0) {
             Ok(frame) => request(WindowRequest::SetBounds(frame)),
-            Err(e) => type_error(cx, &format!("WindowRef.setBounds: {e}")),
+            Err(e) => e,
         },
         "setPlacement" => match decode::<WindowPlacement>(cx, a0) {
             Ok(p) => request(WindowRequest::SetPlacement(p)),
             Err(e) => type_error(cx, &format!("WindowRef.setPlacement: {e}")),
         },
         "center" => {
-            let display = get(cx, a0, c"display");
-            let display = if nullish(display) {
+            let value = get(cx, a0, c"display");
+            if is_exception(value) {
+                return value;
+            }
+            let display = if nullish(value) {
                 Ok(None)
             } else {
-                decode(cx, display).map(Some)
+                decode(cx, value).map(Some)
             };
+            free(cx, value);
             match display {
                 Ok(display) => request(WindowRequest::Center { display }),
                 Err(e) => type_error(cx, &format!("WindowRef.center: {e}")),
             }
         }
         "requestAttention" => {
-            let critical = get(cx, a0, c"critical");
-            let critical = truthy(cx, critical);
+            let value = get(cx, a0, c"critical");
+            if is_exception(value) {
+                return value;
+            }
+            let critical = truthy(cx, value);
+            free(cx, value);
             request(WindowRequest::RequestAttention { critical })
         }
         "on" => on(cx, id, a0, arg(argc, argv, 1)),
@@ -573,36 +582,36 @@ unsafe extern "C" fn ref_call(
     }
 }
 
-/// `setBounds`' `{ origin?, size?, animated? }`.
-fn bounds_arg(cx: *mut JsContext, v: JsValue) -> Result<WindowFrame, String> {
+/// `setBounds`' `{ origin?, size?, animated? }`, or what reading it threw.
+fn bounds_arg(cx: *mut JsContext, v: JsValue) -> Result<WindowFrame, JsValue> {
     // SAFETY: an inline tag check.
     if !unsafe { qjs::JS_IsObject(v) } {
-        return Err("takes { origin?, size?, animated? }".into());
+        return Err(type_error(
+            cx,
+            "WindowRef.setBounds: takes { origin?, size?, animated? }",
+        ));
     }
-    let field = |object: JsValue, key: &CStr| -> Option<f64> {
-        let x = get(cx, object, key);
-        let n = as_number(cx, x);
-        free(cx, x);
-        n.filter(|n| n.is_finite())
+    let read = || -> R<WindowFrame> {
+        let field = |object: &V, key: &CStr| -> R<Option<f64>> {
+            let x = V::checked(cx, get(cx, object.raw(), key))?;
+            Ok(as_number(cx, x.raw()).filter(|n| n.is_finite()))
+        };
+        let origin = V::checked(cx, get(cx, v, c"origin"))?;
+        let size = V::checked(cx, get(cx, v, c"size"))?;
+        let animated = V::checked(cx, get(cx, v, c"animated"))?;
+        Ok(WindowFrame {
+            x: field(&origin, c"x")?.map(|x| Points(x as f32)),
+            y: field(&origin, c"y")?.map(|y| Points(y as f32)),
+            width: field(&size, c"width")?
+                .filter(|w| *w > 0.0)
+                .map(|w| Points(w as f32)),
+            height: field(&size, c"height")?
+                .filter(|h| *h > 0.0)
+                .map(|h| Points(h as f32)),
+            animated: (!animated.is_nullish()).then(|| truthy(cx, animated.raw())),
+        })
     };
-    let origin = get(cx, v, c"origin");
-    let size = get(cx, v, c"size");
-    let animated = get(cx, v, c"animated");
-    let frame = WindowFrame {
-        x: field(origin, c"x").map(|x| Points(x as f32)),
-        y: field(origin, c"y").map(|y| Points(y as f32)),
-        width: field(size, c"width")
-            .filter(|w| *w > 0.0)
-            .map(|w| Points(w as f32)),
-        height: field(size, c"height")
-            .filter(|h| *h > 0.0)
-            .map(|h| Points(h as f32)),
-        animated: (!nullish(animated)).then(|| truthy(cx, animated)),
-    };
-    free(cx, origin);
-    free(cx, size);
-    free(cx, animated);
-    Ok(frame)
+    read().map_err(|_| qjs::JS_EXCEPTION)
 }
 
 /// `WindowRef.state()` (owned; tracked).
@@ -1156,8 +1165,14 @@ unsafe extern "C" fn open_window(
         return type_error(cx, "Window.open: options with an id");
     }
     let id = get(cx, o, c"id");
+    if is_exception(id) {
+        return id;
+    }
     let key = dom::string_arg(cx, id);
     free(cx, id);
+    if key.is_none() {
+        return qjs::JS_EXCEPTION;
+    }
     if let Some(open) = key.as_deref().and_then(|k| node_of_key(cx, k))
         && let Some(handle) = handle_of(cx, open)
     {
@@ -1290,8 +1305,10 @@ unsafe extern "C" fn mobile_window_run(
 ) -> JsValue {
     // SAFETY: two data values (props, the `open` memo).
     let (props, open) = unsafe { (*data, *data.add(1)) };
-    if !read_open(cx, open) {
-        return qjs::JS_NULL;
+    match read_open(cx, open) {
+        Ok(true) => {}
+        Ok(false) => return qjs::JS_NULL,
+        Err(e) => return e,
     }
     let view = native(cx, mobile_window_view, 0, 0, &mut [props]);
     if is_exception(view) {
@@ -1329,26 +1346,32 @@ unsafe extern "C" fn window_open_run(
 ) -> JsValue {
     // SAFETY: one data value (props).
     let props = unsafe { *data };
-    if window_is_open(cx, props) {
-        qjs::JS_TRUE
-    } else {
-        qjs::JS_FALSE
-    }
+    window_is_open(cx, props).map_or_else(|e| e, boolean)
 }
 
-/// Reads the `open` memo (tracked).
-fn read_open(cx: *mut JsContext, open: JsValue) -> bool {
+/// Reads the `open` memo (tracked), or what it threw.
+fn read_open(cx: *mut JsContext, open: JsValue) -> Result<bool, JsValue> {
     let v = read(cx, open);
+    if is_exception(v) {
+        return Err(v);
+    }
     let on = truthy(cx, v);
     free(cx, v);
-    on
+    Ok(on)
 }
 
-/// Whether a `<Window>`'s `open` (or `defaultOpen`) lets it open.
-fn window_is_open(cx: *mut JsContext, props: JsValue) -> bool {
+/// Whether a `<Window>`'s `open` (or `defaultOpen`) lets it open, or what
+/// reading it threw.
+fn window_is_open(cx: *mut JsContext, props: JsValue) -> Result<bool, JsValue> {
     let open = get(cx, props, c"open");
-    if nullish(open) {
+    if is_exception(open) {
+        return Err(open);
+    }
+    Ok(if nullish(open) {
         let default = get(cx, props, c"defaultOpen");
+        if is_exception(default) {
+            return Err(default);
+        }
         // SAFETY: an inline check of a live value.
         let closed = unsafe { qjs::JS_IsBool(default) } && !truthy(cx, default);
         free(cx, default);
@@ -1357,7 +1380,7 @@ fn window_is_open(cx: *mut JsContext, props: JsValue) -> bool {
         let on = truthy(cx, open);
         free(cx, open);
         on
-    }
+    })
 }
 
 fn flag(cx: *mut JsContext, state: JsValue, key: &CStr) -> bool {
@@ -1380,7 +1403,11 @@ unsafe extern "C" fn window_run(
     // SAFETY: four data values (props, state, tick, the `open` memo).
     let (props, state, tick, open) = unsafe { (*data, *data.add(1), *data.add(2), *data.add(3)) };
     free(cx, read(cx, tick));
-    if !read_open(cx, open) {
+    let is_open = match read_open(cx, open) {
+        Ok(open) => open,
+        Err(e) => return e,
+    };
+    if !is_open {
         // The app followed (or closed it itself): the next `open` opens it.
         set(cx, state, c"closed", qjs::JS_FALSE);
         return qjs::JS_NULL;
@@ -1505,6 +1532,9 @@ unsafe extern "C" fn call_prop(
         return UNDEFINED;
     };
     let f = get(cx, props, &name);
+    if is_exception(f) {
+        return f;
+    }
     // SAFETY: an inline check.
     let r = if unsafe { qjs::JS_IsFunction(cx, f) } {
         let mut args = [arg(argc, argv, 0)];
@@ -1561,6 +1591,9 @@ unsafe extern "C" fn element_close(
     let n = reactive::peek_number(cx, tick).unwrap_or(0.0);
     reactive::set_signal(cx, tick, number(n + 1.0));
     let f = get(cx, props, c"onOpenChange");
+    if is_exception(f) {
+        return f;
+    }
     // SAFETY: an inline check.
     let r = if unsafe { qjs::JS_IsFunction(cx, f) } {
         let event = new_object(cx);
@@ -1845,6 +1878,39 @@ mod tests {
     };
 
     use crate::Host;
+
+    /// What reading a window's options or props throws reaches the app.
+    #[test]
+    fn throwing_window_options_reach_the_app() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { Window } from "nsh/desktop";
+
+            const boom = (key) => ({ get [key]() { throw new Error("boom"); } });
+            const throws = (name, run) => {
+                let caught = "nothing";
+                try { run(); } catch (e) { caught = e; }
+                if (caught?.message !== "boom") throw new Error(`${name}: ${String(caught)}`);
+            };
+            throws("open id", () => Window.open(() => null, boom("id")));
+            const popup = Window.open(() => null, { id: "popup" });
+            throws("center", () => popup.center(boom("display")));
+            throws("requestAttention", () => popup.requestAttention(boom("critical")));
+            for (const key of ["origin", "size", "animated"]) {
+                throws(key, () => popup.setBounds(boom(key)));
+            }
+            throws("x", () => popup.setBounds({ origin: boom("x") }));
+            throws("height", () => popup.setBounds({ size: boom("height") }));
+            for (const key of ["open", "defaultOpen"]) {
+                const props = Object.defineProperty(boom(key), "id", { value: key });
+                throws(`<Window ${key}>`, () => mount(() => Window(props)));
+            }
+            "#,
+        )
+        .unwrap();
+    }
 
     fn desktop_host() -> Host {
         let host = Host::new().unwrap();
