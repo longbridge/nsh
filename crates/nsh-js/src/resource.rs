@@ -711,11 +711,7 @@ fn follow(cx: *mut JsContext, obj: JsValue, run: Run, result: JsValue) -> JsValu
     unsafe {
         if qjs::JS_IsException(result) {
             let e = qjs::JS_GetException(cx);
-            if qjs::JS_IsUncatchableError(e) {
-                return qjs::JS_Throw(cx, e);
-            }
-            settle(cx, obj, run, Err(e));
-            return UNDEFINED;
+            return fail(cx, obj, run, e);
         }
         let then = if qjs::JS_IsObject(result) {
             qjs::JS_GetPropertyStr(cx, result, c"then".as_ptr())
@@ -725,11 +721,7 @@ fn follow(cx: *mut JsContext, obj: JsValue, run: Run, result: JsValue) -> JsValu
         if qjs::JS_IsException(then) {
             qjs::JS_FreeValue(cx, result);
             let e = qjs::JS_GetException(cx);
-            if qjs::JS_IsUncatchableError(e) {
-                return qjs::JS_Throw(cx, e);
-            }
-            settle(cx, obj, run, Err(e));
-            return UNDEFINED;
+            return fail(cx, obj, run, e);
         }
         if !qjs::JS_IsFunction(cx, then) {
             qjs::JS_FreeValue(cx, then);
@@ -748,12 +740,24 @@ fn follow(cx: *mut JsContext, obj: JsValue, run: Run, result: JsValue) -> JsValu
         }
         if qjs::JS_IsException(r) {
             let e = qjs::JS_GetException(cx);
-            if qjs::JS_IsUncatchableError(e) {
-                return qjs::JS_Throw(cx, e);
-            }
-            settle(cx, obj, run, Err(e));
+            return fail(cx, obj, run, e);
         }
         UNDEFINED
+    }
+}
+
+/// Fails `run` with what was thrown (owned). A script stopped by its budget
+/// is stopped all the same, after the load ended: nothing else would end it.
+fn fail(cx: *mut JsContext, obj: JsValue, run: Run, thrown: JsValue) -> JsValue {
+    // SAFETY: a live value; the dup goes to the resource, the value itself
+    // back to the engine.
+    unsafe {
+        if !qjs::JS_IsUncatchableError(thrown) {
+            settle(cx, obj, run, Err(thrown));
+            return UNDEFINED;
+        }
+        settle(cx, obj, run, Err(qjs::JS_DupValue(cx, thrown)));
+        qjs::JS_Throw(cx, thrown)
     }
 }
 
@@ -1120,6 +1124,44 @@ mod tests {
                 .eval_script("check-then-continued", "globalThis.continued === true")
                 .unwrap()
         );
+
+        // The stopped load ended: a resource is not left loading.
+        let stopped = crate::Host::with_options(crate::HostOptions {
+            limits,
+            ..Default::default()
+        })
+        .unwrap();
+        for (name, fetcher) in [
+            ("fetcher", "() => { while (true) {} }"),
+            ("async", "async () => { while (true) {} }"),
+            ("then getter", "() => ({ get then() { while (true) {} } })"),
+            ("then", "() => ({ then() { while (true) {} } })"),
+        ] {
+            stopped
+                .eval_source(&format!(
+                    r#"
+                    import {{ resource }} from "nsh";
+                    globalThis.load = () => 1;
+                    const value = resource(() => globalThis.load());
+                    globalThis.value = value;
+                    globalThis.loop = {fetcher};
+                    "#
+                ))
+                .unwrap();
+            let err = stopped
+                .eval_source("globalThis.load = globalThis.loop; globalThis.value.refetch();")
+                .unwrap_err();
+            assert!(err.to_string().contains("budget of 50 ms"), "{name}: {err}");
+            assert!(
+                stopped
+                    .eval_script(
+                        "check-stopped",
+                        "value.state() === 'errored' && !value.loading()",
+                    )
+                    .unwrap(),
+                "{name}"
+            );
+        }
 
         let event_interrupt = crate::Host::with_options(crate::HostOptions {
             limits,
