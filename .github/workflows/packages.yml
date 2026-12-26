@@ -1,13 +1,8 @@
 name: Packages
 
-# Publishing a stable release updates longbridge/homebrew-tap. Pull requests
-# install and test the generated formula without access to the tap token.
-# See docs/dev/tooling.md for HOMEBREW_TAP_TOKEN setup and safe reruns.
-#
-# The tap update is one Linux job that does not wait for the macOS check: each
-# job queues behind pull request CI for GitHub's runners, and waiting for both
-# in turn kept the tap 30 minutes to 2 hours behind a release. It installs and
-# tests the Linux formula before it pushes; the macOS check runs alongside.
+# Installs and tests the Homebrew formula `.github/packages` generates: on pull
+# requests that change it, and for each stable release. It writes nothing:
+# native-shell/publisher's nsh-homebrew.yml updates longbridge/homebrew-tap.
 
 on:
   release:
@@ -75,34 +70,18 @@ jobs:
           brew install --formula longbridge/tap/nsh
           brew test longbridge/tap/nsh
 
-  homebrew:
-    name: Update Homebrew tap
-    # No `needs: check`: see the top of this file. Pull requests run it without
-    # the tap steps, to test the Linux install.
+  linux:
+    name: Check Homebrew formula on Linux
     if: (github.event_name != 'release' || !github.event.release.prerelease) && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft))
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Serialize writers, including manual reruns, then check the tap's current
-    # version so an older run cannot overwrite a newer published formula.
     concurrency:
-      group: ${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch') && 'homebrew-tap' || format('homebrew-tap-check-{0}', github.ref) }}
+      group: homebrew-check-${{ github.ref }}
       cancel-in-progress: false
-      queue: max
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_ANALYTICS: "1"
-      PUBLISH: ${{ github.event_name == 'release' || github.event_name == 'workflow_dispatch' }}
     steps:
-      - name: Check tap credentials
-        if: env.PUBLISH == 'true'
-        env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-        run: |
-          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
-            echo "::error::Set the HOMEBREW_TAP_TOKEN Actions secret in longbridge/nsh with Contents write access to longbridge/homebrew-tap. See docs/dev/tooling.md."
-            exit 1
-          fi
-
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -116,41 +95,12 @@ jobs:
           TAG: ${{ inputs.tag || github.event.release.tag_name }}
         run: .github/packages/formula.sh "$TAG"
 
-      # Before the tap token is checked out: the release's own binaries run here.
       - name: Install and test the generated formula on Linux
         run: |
           test "$(uname -m)" = x86_64
           eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
           brew tap-new --no-git longbridge/tap
-          if brew commands --quiet | grep -qx trust; then brew trust longbridge/tap; fi
+          if grep -qx trust <<< "$(brew commands --quiet)"; then brew trust longbridge/tap; fi
           cp formula/nsh.rb "$(brew --repository)/Library/Taps/longbridge/homebrew-tap/Formula/nsh.rb"
           brew install --formula longbridge/tap/nsh
           brew test longbridge/tap/nsh
-
-      - uses: actions/checkout@v6
-        if: env.PUBLISH == 'true'
-        with:
-          repository: longbridge/homebrew-tap
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          path: homebrew-tap
-
-      - name: Update the formula without downgrading
-        if: env.PUBLISH == 'true'
-        run: |
-          python3 .github/packages/homebrew.py --release formula/release.json \
-            --sums formula/sums --repository "$GITHUB_REPOSITORY" \
-            --current homebrew-tap/Formula/nsh.rb --output nsh.rb
-          cmp formula/nsh.rb nsh.rb
-          cp nsh.rb homebrew-tap/Formula/nsh.rb
-          VERSION=$(jq -r .tagName formula/release.json)
-          cd homebrew-tap
-          git add Formula/nsh.rb
-          if git diff --cached --quiet; then
-            echo "the formula is already up to date"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git commit -m "nsh $VERSION" \
-            -m "Written by https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          git push
