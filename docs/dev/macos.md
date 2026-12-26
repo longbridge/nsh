@@ -1204,6 +1204,7 @@ taken only when what they show changed:
 - a shader whose program reads its children (`sample_content`, `sample_to`) pictures them on the display frame after
   the core marks them (`MountItem::ShaderInput`) or a view in them changed or scrolled, at most once per frame; one
   that only draws over them, from `nsh.time` and its uniforms, never pictures them again;
+- so does a change of an input in them (its text, selection, composition, scroll or focus); one at rest takes none;
 - a backdrop reader pictures what draws under it, only its box and `overflow` and only the layers that draw there,
   after a view under it changed where it reads (a scroll view under it pictures every frame it moves; an animation
   over it or elsewhere, none), and gives the shader only pixels that differ from the last;

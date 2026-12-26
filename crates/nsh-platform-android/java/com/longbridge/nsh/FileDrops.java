@@ -48,6 +48,13 @@ import java.util.List;
  * (as the picker's paths are), as {@code file:} URLs with the provider's
  * names, so the names' MIME types hold. The destination hears its leave after
  * its drop, as on the other platforms.
+ *
+ * <p>What another app drags is only its own content: the app may read a
+ * dropped file from then on, so a URI of the app's own provider and a {@code
+ * file:} path, which may name the app's private files, are left out, as from a
+ * share ({@link ShareReceiver#foreign}). A drag that started in this window
+ * with a local state ({@link DragEvent#getLocalState}) keeps both; without one,
+ * or in another window of the app, it cannot be told from another app's.
  */
 final class FileDrops implements View.OnDragListener {
     private static final String TAG = "nsh";
@@ -208,15 +215,29 @@ final class FileDrops implements View.OnDragListener {
         target = 0;
         Context context = root.getContext();
         Activity activity = activity(context);
-        DragAndDropPermissions permissions = activity != null ? activity.requestDragAndDropPermissions(e) : null;
+        DragAndDropPermissions permissions = null;
+        try {
+            if (activity != null) permissions = activity.requestDragAndDropPermissions(e);
+        } catch (RuntimeException refused) {
+            // The app that drags may not grant what it named: what can be read without it is.
+            Log.w(TAG, "no permission for the dropped files", refused);
+        }
+        DragAndDropPermissions held = permissions;
+        boolean local = e.getLocalState() != null;
         ContentResolver resolver = context.getContentResolver();
         File cache = context.getCacheDir();
         new Thread(() -> {
             String[] copied;
             try {
-                copied = copy(resolver, uris, cache);
+                if (!local) {
+                    java.util.Set<String> own = ShareReceiver.ownAuthorities(context);
+                    if (uris.removeIf(uri -> !ShareReceiver.foreign(uri, own))) {
+                        Log.w(TAG, "left out dropped files that are not the other app's content");
+                    }
+                }
+                copied = uris.isEmpty() ? new String[0] : copy(resolver, uris, cache);
             } finally {
-                if (permissions != null) permissions.release();
+                if (held != null) held.release();
             }
             root.post(() -> deliver(id, copied, x, y));
         }, "nsh-file-drop").start();
@@ -276,7 +297,12 @@ final class FileDrops implements View.OnDragListener {
             name = "file";
         }
         if (name.lastIndexOf('.') <= 0) {
-            String type = resolver.getType(uri);
+            String type = null;
+            try {
+                type = resolver.getType(uri);
+            } catch (RuntimeException e) {
+                // Refused, or the provider failed: the copy says which.
+            }
             String extension = type != null ? MimeTypeMap.getSingleton().getExtensionFromMimeType(type) : null;
             if (extension != null) name = name + "." + extension;
         }
