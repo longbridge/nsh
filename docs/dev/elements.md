@@ -618,10 +618,10 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   are in the language of the app's text, as NSH's menus on the desktops are (`i18n::text_locale`): the core sends
   `Command::TextLocale` on the root of those surfaces when it changes, and the words of mounted views follow it the
   next time a screen reader reads them.
-  The `increment` / `decrement` actions make an element adjustable whatever its
+  On iOS and Android, the `increment` / `decrement` actions make an element adjustable whatever its
   role: iOS adds the adjustable trait to the traits of its role (`native_view.rs` `traits`), so VoiceOver's swipe up /
-  down performs them (an `image`, `Plot`'s role, stays an image), Android offers scroll forward / backward, Windows
-  makes its range value writable.
+  down performs them (an `image`, `Plot`'s role, stays an image), and Android offers scroll forward / backward.
+  On Windows, the UI Automation range is read-only: neither action takes the value `SetValue` asks for.
 - **Frames**: `requestAnimationFrame` / `cancelAnimationFrame` follow the display (CADisplayLink / Choreographer).
 - **Back button** (`nsh/mobile`): `BackHandler.on("press", listener)` (returns the function that removes it; a
   listener added while a component renders goes with it, as `keymap.bind`'s bindings do), after modals, the top
