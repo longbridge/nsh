@@ -138,6 +138,7 @@ impl GpuViews {
     }
 
     /// One failure per mounted renderer, including those mounted later.
+    #[doc(hidden)]
     pub fn take_view_events(&mut self) -> Vec<(NodeId, EventKind, EventPayload)> {
         let mut events = Vec::new();
         for (&id, pending) in &mut self.views {

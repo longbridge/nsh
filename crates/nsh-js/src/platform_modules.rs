@@ -823,7 +823,9 @@ export type NativeComponentProps<P, E> = Omit<ViewProps, "children" | "ref"> & {
  * precedence over the framework handler. */
 export type GpuViewProps<P, E> = Omit<ViewProps, "ref"> & { ref?: ViewRef | ((node: ViewRef) => void) } & { [K in keyof P]: NonNullable<P[K]> extends number | string ? P[K] | AnimatedNode : P[K] } & NativeEventHandlers<E> & Omit<{
   /** No renderer was registered under this name, the GPU could not start,
-   * or the renderer panicked on a native platform. */
+   * or the renderer panicked on a native platform. Losing a running device
+   * does not trigger this callback. GPUI does not draw GPU views or report
+   * rendering errors. */
   onError?: (e: { message: string }) => void;
 }, keyof P | keyof NativeEventHandlers<E>>;
 

@@ -696,6 +696,7 @@ impl GpuViews {
 
     /// Drains the events to dispatch on views. Renderer-defined events,
     /// including one named `error`, stay separate from a view's own errors.
+    #[doc(hidden)]
     pub fn take_view_events(&mut self) -> Vec<(NodeId, EventKind, EventPayload)> {
         let Outbox { events, errors } =
             std::mem::take(&mut *self.outbox.lock().unwrap_or_else(PoisonError::into_inner));
@@ -1299,8 +1300,6 @@ fn show_on_window(view: &mut RenderView, device: Option<&Device>, window: Option
                     true
                 } else {
                     log::warn!("GPU views: no surface on the view's window; it draws nothing");
-                    drop(frames);
-                    view.fail("Could not create a GPU surface for the window");
                     false
                 }
             }

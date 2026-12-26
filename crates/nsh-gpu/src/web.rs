@@ -60,7 +60,7 @@ enum Device {
     Pending,
     Ready(Arc<Gpu>),
     /// No WebGPU, or no adapter or device: views draw nothing of their own.
-    Unavailable(String),
+    Unavailable,
 }
 
 struct Gpu {
@@ -136,7 +136,7 @@ impl Runtime {
                 Ok(gpu) => Device::Ready(Arc::new(gpu)),
                 Err(why) => {
                     log::warn!("GPU views draw nothing on this page: {why}");
-                    Device::Unavailable(why)
+                    Device::Unavailable
                 }
             };
             let ids: Vec<NodeId> = self.views.borrow().keys().copied().collect();
@@ -156,7 +156,7 @@ impl Runtime {
 
     /// Mounting may still hold the engine. Deliver after this turn, and
     /// only to the renderer that failed: a handler can replace other views.
-    fn fail(&'static self, id: NodeId, view: &mut View, message: String) {
+    fn fail(&'static self, id: NodeId, view: &mut View, message: &'static str) {
         view.failed = true;
         let generation = view.generation;
         wasm_bindgen_futures::spawn_local(async move {
@@ -166,7 +166,7 @@ impl Runtime {
                 .get(&id)
                 .is_some_and(|v| v.generation == generation);
             if current && let Some(sink) = &*self.error_sink.borrow() {
-                sink(id, message);
+                sink(id, message.into());
             }
         });
     }
@@ -182,13 +182,13 @@ impl Runtime {
             return;
         }
         let Some(renderer) = view.renderer.as_mut() else {
-            self.fail(id, view, "could not create the GPU renderer".into());
+            self.fail(id, view, "Could not create the GPU renderer");
             return;
         };
         let gpu = match &*self.gpu.borrow() {
             Device::Ready(gpu) => Arc::clone(gpu),
-            Device::Unavailable(why) => {
-                self.fail(id, view, why.clone());
+            Device::Unavailable => {
+                self.fail(id, view, "No GPU device is available");
                 return;
             }
             _ => return,
@@ -214,9 +214,8 @@ impl Runtime {
                     view.configured = false;
                 }
                 Err(e) => {
-                    let message = format!("no WebGPU context on the canvas ({e})");
-                    log::warn!("GPU view {id}: {message}");
-                    self.fail(id, view, message);
+                    log::warn!("GPU view {id}: no WebGPU context on the canvas ({e})");
+                    self.fail(id, view, "Could not create a WebGPU context on the canvas");
                     return;
                 }
             }
@@ -230,7 +229,7 @@ impl Runtime {
             let Some(mut config) =
                 surface.get_default_config(&gpu.adapter, view.size.0, view.size.1)
             else {
-                self.fail(id, view, "no compatible WebGPU canvas configuration".into());
+                self.fail(id, view, "No compatible WebGPU canvas configuration");
                 return;
             };
             // The canvas's preferred format comes first; the frame is 8-bit

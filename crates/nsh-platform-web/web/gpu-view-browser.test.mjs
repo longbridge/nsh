@@ -122,14 +122,16 @@ test('a GPU view reports a device failure once, even when a prop changes',
   { skip: (!chromium || !site) && 'needs NSH_GPU_VIEW_SITE (a packaged tests/web/gpu-view) and a Chromium' }, async () => {
     const server = await serve(site);
     try {
-      await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, click }) => {
+      await withPage(`http://127.0.0.1:${server.address().port}/`, async ({ evaluate, until, click, logs }) => {
         const failures = "document.querySelector('[data-testid=failures]')?.textContent";
-        await until(`${failures} === '1'`, 'a GPU error with a message');
+        const message = 'No GPU device is available';
+        assert.equal(await until(failures, 'a GPU error with a message'), message);
+        assert.equal(logs.filter(line => line?.includes('navigator.gpu')).length, 1);
         const [x, y] = await evaluate(`(() => { const r = document.querySelector('[data-testid=fill]').getBoundingClientRect();
           return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
         await click(x, y);
         await evaluate('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))');
-        assert.equal(await evaluate(failures), '1');
+        assert.equal(await evaluate(failures), message);
         assert.equal(await evaluate("document.querySelector('[data-testid=drawn]').textContent"), 'none');
       }, { webgpu: false });
     } finally {

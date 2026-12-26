@@ -30,10 +30,13 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   `on<Name>`). Its declaration is generated with the module's.
 - **Failure**: `onError({ message })` (Rust `GpuView::on_error`) uses `EventKind::Error`, never a renderer's
   `NativeEvent`. A renderer declaring an `error` event or its own `onError` prop still owns that name.
-  An unavailable GPU, a failed renderer or surface setup, or a native panic that stops the renderer reports
-  once per renderer. The render thread wakes the host even without a frame. Only the current renderer
-  can deliver the error; the browser checks the generation after mount, when the engine is free again.
-  A hidden view, an absent window or a busy frame target is not an error.
+  The view reports one error per renderer if the GPU, renderer or WebGPU canvas fails to start, or if
+  a native renderer panics. Driver diagnostics stay in the log. The render thread wakes the host even
+  without a frame. Only the current renderer can deliver the error; the browser checks the generation
+  after mount, when the engine is free again.
+  A hidden view, an absent window or a busy frame target is not an error. Android can replace a refused
+  window, so the renderer waits for the new window without reporting a failure. Device loss after startup
+  does not trigger this event. GPUI does not draw GPU views or report rendering errors.
 - **The runtime** (`nsh_engine::gpu::GpuViews`, feature `shader`; `gpu_off.rs` without it) is one per surface. The first
   view starts a render thread that opens the device (the default adapter on Windows Direct3D 12 so it matches the
   window's Direct3D 11 device for shared textures, otherwise a high-performance adapter; the shaders' backend order and

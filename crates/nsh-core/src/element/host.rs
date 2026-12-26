@@ -2244,8 +2244,10 @@ impl GpuView {
     }
 
     /// No renderer is registered under this name, the GPU could not start,
-    /// or the renderer panicked on a native platform. Renderer-defined
-    /// events still go to [`Self::on_native_event`].
+    /// or the renderer panicked on a native platform. Losing a running
+    /// device does not trigger this callback. GPUI does not draw GPU views
+    /// or report rendering errors. Renderer-defined events still go to
+    /// [`Self::on_native_event`].
     pub fn on_error<M>(self, listener: impl IntoListener<GpuViewErrorEvent, M>) -> Self {
         self.listen(
             EventKind::Error,

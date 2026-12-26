@@ -3671,6 +3671,8 @@ nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry(), trading]);
 
 如果渲染器名称未注册或 GPU 无法初始化，可以在 `onError={({ message }) => …}` 中切换到备用画面。原生平台上的渲染器发生 panic 时也会触发这个回调。Rust 中使用 `.on_error(|event: &GpuViewErrorEvent| …)`。如果 `spec.props` 包含 `onError`，或 `spec.events` 包含 `error` 或 `Error`，`onError` 仍由渲染器使用，不接收框架错误。
 
+在 Android 上，如果当前窗口无法显示渲染结果，视图会等新窗口就绪后恢复绘制，不触发 `onError`。运行中丢失 GPU 设备也不会触发 `onError`。GPUI 不绘制 GPU 视图，也不报告渲染错误。
+
 ```ts
 function gpuView<P extends object = {}, E extends object = {}>(
   name: string,

@@ -64,6 +64,7 @@ pub mod web {
     pub type EventSink = Box<dyn Fn(NodeId, Arc<str>, JsonValue)>;
 
     /// A runtime failure goes to `onError`, not a renderer's own events.
+    #[doc(hidden)]
     pub type ErrorSink = Box<dyn Fn(NodeId, String)>;
 
     /// The GPU views of the page (runtime internal: `nsh-gpu` implements
@@ -85,6 +86,7 @@ pub mod web {
         /// Where the views' events go.
         fn set_event_sink(&self, sink: EventSink);
         /// Where a view reports that its renderer cannot draw.
+        #[doc(hidden)]
         fn set_error_sink(&self, sink: ErrorSink) {
             drop(sink);
         }

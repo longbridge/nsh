@@ -3868,6 +3868,8 @@ nsh_platform_gpui::set_ui_sets(vec![nsh_base::registry(), trading]);
 
 Use `onError={({ message }) => …}` to show a fallback if the renderer name is not registered or the GPU cannot start. On native platforms it also reports a renderer panic. In Rust, use `.on_error(|event: &GpuViewErrorEvent| …)`. If `spec.props` lists `onError` or `spec.events` lists `error` or `Error`, `onError` belongs to the renderer and receives no framework errors.
 
+On Android, if a window cannot accept frames, the view waits for a replacement and resumes drawing without calling `onError`. Losing the GPU device after startup does not trigger `onError` either. GPUI does not draw GPU views or report rendering errors.
+
 ```ts
 function gpuView<P extends object = {}, E extends object = {}>(
   name: string,
