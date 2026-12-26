@@ -159,6 +159,14 @@ impl LanguageConfig {
                     if line[at..].starts_with(marker)
                         // `#` starts a comment only as a word of its own (shell `$#`, `${#a}`, Nix `a#b`).
                         && (marker != "#" || prev.is_none_or(char::is_whitespace))
+                        // `\%` is a literal percent in TeX (`\\%` is a line break before a comment).
+                        && (marker != "%"
+                            || line[..at]
+                                .bytes()
+                                .rev()
+                                .take_while(|&b| b == b'\\')
+                                .count()
+                                .is_multiple_of(2))
                     {
                         return Some(at);
                     }
@@ -592,6 +600,37 @@ static MARKDOWN: LanguageConfig = LanguageConfig {
     ..C_LIKE
 };
 
+static LATEX: LanguageConfig = LanguageConfig {
+    name: "LaTeX",
+    syntax_hint: "tex",
+    aliases: &["tex", "ltx"],
+    extensions: &["tex", "ltx", "sty", "cls", "dtx", "ins", "bbx", "cbx"],
+    line_comment: Some("%"),
+    block_comment: None,
+    auto_close: PAIRS_DOUBLE,
+    word_chars: ":-@",
+    tab_size: 2,
+    string_quotes: "",
+    indent_rule: Some(latex_indent),
+    outdent_rule: Some(latex_outdent),
+    ..C_LIKE
+};
+
+static BIBTEX: LanguageConfig = LanguageConfig {
+    name: "BibTeX",
+    syntax_hint: "bib",
+    aliases: &["bib"],
+    extensions: &["bib", "bibtex"],
+    line_comment: Some("%"),
+    block_comment: None,
+    auto_close: PAIRS_DOUBLE,
+    word_chars: ":-",
+    tab_size: 2,
+    string_quotes: "\"",
+    indent_rule: Some(bibtex_indent),
+    ..C_LIKE
+};
+
 static YAML: LanguageConfig = LanguageConfig {
     name: "YAML",
     syntax_hint: "yaml",
@@ -889,6 +928,8 @@ static LANGUAGES: &[&LanguageConfig] = &[
     &SASS,
     &LESS,
     &MARKDOWN,
+    &LATEX,
+    &BIBTEX,
     &YAML,
     &TOML,
     &DOCKERFILE,
@@ -1169,6 +1210,55 @@ fn tag_outdent(_: &str, text: &str) -> bool {
     text.starts_with("</") || text.starts_with("/>")
 }
 
+fn latex_env(after_brace: &str) -> Option<(&str, &str)> {
+    let end = after_brace.find('}')?;
+    let env = &after_brace[..end];
+    (!env.is_empty()
+        && env != "document"
+        && env
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'_' | b':' | b'@')))
+    .then_some((env, &after_brace[end + 1..]))
+}
+
+fn closes_latex_env(mut rest: &str, env: &str) -> bool {
+    while let Some(at) = rest.find(r"\end{") {
+        rest = &rest[at + r"\end{".len()..];
+        if let Some(after) = rest.strip_prefix(env)
+            && after.starts_with('}')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn latex_indent(_: &str, code: &str) -> bool {
+    let Some(at) = code.rfind(r"\begin{") else {
+        return false;
+    };
+    latex_env(&code[at + r"\begin{".len()..])
+        .is_some_and(|(env, rest)| !closes_latex_env(rest, env))
+}
+
+fn latex_outdent(_: &str, text: &str) -> bool {
+    text.strip_prefix(r"\end{").and_then(latex_env).is_some()
+}
+
+fn bibtex_indent(_: &str, code: &str) -> bool {
+    // `@article{key,` (or `@article(key,`), left open for its fields.
+    let Some(rest) = code.strip_prefix('@') else {
+        return false;
+    };
+    let Some(at) = rest.find(['{', '(']) else {
+        return false;
+    };
+    !rest[..at].is_empty()
+        && rest[..at].bytes().all(|b| b.is_ascii_alphabetic())
+        && code.ends_with(',')
+        && !rest[at + 1..].contains(['}', ')'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1214,6 +1304,14 @@ mod tests {
         assert_eq!(language("schema.gql").name, "GraphQL");
         assert_eq!(language("fix.patch").name, "Diff");
         assert_eq!(language("README.md").name, "Markdown");
+        assert_eq!(language("latex").name, "LaTeX");
+        assert_eq!(language("tex").name, "LaTeX");
+        assert_eq!(language("ltx").name, "LaTeX");
+        assert_eq!(language("paper.tex").name, "LaTeX");
+        assert_eq!(language("beamertheme.sty").name, "LaTeX");
+        assert_eq!(language("article.cls").name, "LaTeX");
+        assert_eq!(language("bibtex").name, "BibTeX");
+        assert_eq!(language("refs.bib").name, "BibTeX");
         assert_eq!(language("ci.yml").name, "YAML");
         assert_eq!(language("pwsh").name, "PowerShell");
     }
@@ -1398,6 +1496,41 @@ mod tests {
     }
 
     #[test]
+    fn latex_environments_and_percent_comments() {
+        let latex = language("latex");
+        assert!(latex.indents_after(r"\begin{itemize}"));
+        assert!(latex.indents_after(r"\begin{align*}"));
+        assert!(latex.indents_after(r"\begin{tabular}{lcc}"));
+        assert!(latex.indents_after(r"\begin{itemize} % list"));
+        assert!(latex.indents_after(r"95\% \begin{itemize}"));
+        assert!(latex.indents_after(r"\begin{itemize}\end{itemize2}"));
+        assert!(latex.indents_after(r"\newcommand{\foo}{"));
+        assert!(!latex.indents_after(r"line \\% \begin{itemize}"));
+        assert!(!latex.indents_after(r"% \begin{itemize}"));
+        assert!(!latex.indents_after(r"95\% accuracy"));
+        assert!(!latex.indents_after(r"\begin{document}"));
+        assert!(!latex.indents_after(r"\begin{math}x\end{math}"));
+        assert!(!latex.indents_after(r"\begin{}"));
+        assert!(latex.outdents(r"  \end{itemize}"));
+        assert!(latex.outdents(r"\end{align*}"));
+        assert!(latex.outdents(r"  \end{itemize} % end list"));
+        assert!(!latex.outdents(r"\end{document}"));
+        assert!(!latex.outdents(r"\end{}"));
+        assert!(!latex.outdents(r"\end{itemize"));
+        assert!(!latex.outdents(r"\ender{itemize}"));
+
+        let bib = language("bib");
+        assert!(bib.indents_after("@article{knuth1984,"));
+        assert!(bib.indents_after("@InProceedings(smith2020, % conf"));
+        assert!(bib.indents_after(r"note = {95\%}, {"));
+        assert!(!bib.indents_after(r#"@string{acm = "CACM"}"#));
+        assert!(!bib.indents_after("  author = {Donald E. Knuth},"));
+        assert!(!bib.indents_after("% @article{knuth1984,"));
+        assert!(!bib.indents_after(r#"title = "100%","#));
+        assert!(!bib.indents_after(r"note = {95\%}, % {"));
+    }
+
+    #[test]
     fn auto_close() {
         let rust = language("rust");
         assert!(rust.should_auto_close('(', None, None));
@@ -1452,6 +1585,12 @@ mod tests {
         assert!(language("rust").is_word_char('é'));
         assert!(language("rust").is_word_char('字'));
         assert!(!language("rust").is_word_char('-'));
+        assert!(language("latex").is_word_char('@'));
+        assert!(language("latex").is_word_char(':'));
+        assert!(language("latex").is_word_char('-'));
+        assert!(language("bib").is_word_char(':'));
+        assert!(language("bib").is_word_char('-'));
+        assert!(!language("bib").is_word_char('@'));
     }
 
     #[test]
@@ -1459,9 +1598,24 @@ mod tests {
         assert_eq!(language("rust").line_comment, Some("//"));
         assert_eq!(language("py").line_comment, Some("#"));
         assert_eq!(language("sql").line_comment, Some("--"));
+        assert_eq!(language("latex").line_comment, Some("%"));
+        assert_eq!(language("bib").line_comment, Some("%"));
         assert_eq!(language("css").line_comment, None);
         assert_eq!(language("css").block_comment, Some(("/*", "*/")));
         assert_eq!(language("html").block_comment, Some(("<!--", "-->")));
         assert_eq!(language("").line_comment, None);
+    }
+
+    #[cfg(feature = "highlight")]
+    #[test]
+    fn latex_and_bibtex_syntaxes_resolve() {
+        assert_eq!(
+            crate::syntax::find_syntax(LATEX.syntax_hint).map(|s| s.name.as_str()),
+            Some("LaTeX")
+        );
+        assert_eq!(
+            crate::syntax::find_syntax(BIBTEX.syntax_hint).map(|s| s.name.as_str()),
+            Some("BibTeX")
+        );
     }
 }
