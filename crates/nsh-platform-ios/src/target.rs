@@ -38,6 +38,9 @@ pub(crate) struct TargetIvars {
     scrolls_applied: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u32>>,
     /// While [`EventTarget::set_offset`] scrolls.
     scrolling_to: std::cell::Cell<bool>,
+    /// While a non-animated programmatic scroll applies an offset that emits
+    /// no `ScrollEnd`.
+    discrete_scroll: std::cell::Cell<bool>,
     /// The app's keyboard shortcuts, matched as keys are pressed.
     keymap: crate::keymap::KeymapState,
     /// Hardware keys a focused custom view holds and its modifiers.
@@ -571,7 +574,8 @@ define_class!(
             self.ivars()
                 .control
                 .scroll(id, point(px(offset.x as f32), px(offset.y as f32)), applied);
-            self.with_mounter(move |m| m.scrolled(id, offset));
+            let discrete = self.ivars().discrete_scroll.get() && !scroll.isDragging();
+            self.with_mounter(move |m| m.scrolled(id, offset, discrete));
             // The host's handle hears it in this frame, without the mounter
             // (its listener may scroll, which calls back in).
             self.ivars().scrolls.scrolled(id);
@@ -626,6 +630,9 @@ define_class!(
             // UIKit ends a running animation inside the call that replaces
             // it: the view does not rest there.
             if self.ivars().scrolling_to.get() {
+                if self.ivars().discrete_scroll.get() && !scroll.isDragging() {
+                    self.with_mounter(|m| m.flush_preview_gesture_nodes());
+                }
                 return;
             }
             if self.takes_handoff_glide(scroll) {
@@ -785,6 +792,7 @@ impl EventTarget {
             mounter,
             scrolls_applied: Default::default(),
             scrolling_to: Default::default(),
+            discrete_scroll: Default::default(),
             keymap: Default::default(),
             keyboard: Default::default(),
             scrolls,
@@ -811,9 +819,18 @@ impl EventTarget {
     /// Scrolls `scroll` to `offset`. The end of an animation this replaces
     /// is not reported.
     pub(crate) fn set_offset(&self, scroll: &UIScrollView, offset: CGPoint, animated: bool) {
-        self.ivars().scrolling_to.set(true);
+        let prev_scrolling_to = self.ivars().scrolling_to.replace(true);
+        let prev_discrete = self.ivars().discrete_scroll.replace(!animated);
         scroll.setContentOffset_animated(offset, animated);
-        self.ivars().scrolling_to.set(false);
+        self.ivars().discrete_scroll.set(prev_discrete);
+        self.ivars().scrolling_to.set(prev_scrolling_to);
+    }
+
+    /// Runs a non-animated programmatic offset change that emits no `ScrollEnd`.
+    pub(crate) fn with_discrete_scroll(&self, f: impl FnOnce()) {
+        let prev = self.ivars().discrete_scroll.replace(true);
+        f();
+        self.ivars().discrete_scroll.set(prev);
     }
 
     /// Reports that input `view` took or lost the focus without the
