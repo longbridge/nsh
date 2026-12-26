@@ -16,7 +16,6 @@
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
-    time::Duration,
 };
 
 use nsh_core::{
@@ -38,11 +37,6 @@ use crate::surface::Surface;
 
 /// The largest hot key id an application may register.
 const MAX_ID: i32 = 0xBFFF;
-
-/// How long after a press the window the app opens for it comes to the front:
-/// enough to load what it shows, short enough that a window opened later for
-/// something else does not take the keyboard.
-const FRONT_LIFETIME: Duration = Duration::from_secs(3);
 
 /// A hot key registered.
 struct HotKey {
@@ -159,7 +153,7 @@ pub(crate) fn pressed(hwnd: HWND, wparam: WPARAM) {
     let Some(surface) = surface.upgrade() else {
         return;
     };
-    crate::notifications::front_next(FRONT_LIFETIME);
+    crate::notifications::user_called();
     surface.event(
         ROOT_ID,
         EventKind::Menu,
@@ -245,7 +239,7 @@ mod tests {
     fn a_press_brings_the_next_window_to_the_front_once() {
         use std::time::Instant;
 
-        use crate::notifications::take_front;
+        use crate::notifications::{CALLED_LIFETIME, take_front};
 
         let hwnd = HWND(8387 as _);
         let surface = Surface::new(nsh_engine::Environment::default());
@@ -264,7 +258,7 @@ mod tests {
         assert!(take_front(Instant::now()));
         assert!(!take_front(Instant::now()));
         pressed(hwnd, WPARAM(7));
-        assert!(!take_front(Instant::now() + FRONT_LIFETIME * 2));
+        assert!(!take_front(Instant::now() + CALLED_LIFETIME * 2));
         HOT_KEYS.with_borrow_mut(Vec::clear);
     }
 

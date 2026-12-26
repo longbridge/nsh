@@ -103,6 +103,11 @@ const MAX_APP_ID: usize = 129;
 const ACTIVATED_ARG: &str = "-ToastActivated";
 /// How long after a press a window the app opens for it comes to the front.
 const FRONT_LIFETIME: Duration = Duration::from_secs(30);
+/// How long after the user called the app from another one ([`user_called`])
+/// the window it opens comes to the front: enough to load what it shows,
+/// short enough that a window opened later for something else does not take
+/// the keyboard.
+pub(crate) const CALLED_LIFETIME: Duration = Duration::from_secs(3);
 /// The largest count the overlay icon has room for.
 const MAX_BADGE: u32 = 99;
 /// The scale an icon is loaded at, over a menu icon's side: 144 pixels, the
@@ -126,7 +131,7 @@ thread_local! {
     static PRESSES: RefCell<Vec<NotificationPress>> = const { RefCell::new(Vec::new()) };
     /// Until when the next window to show takes the front ([`take_front`]):
     /// a press found no window to bring there, or the user called the app
-    /// from another one ([`front_next`]).
+    /// from another one ([`user_called`]).
     static FRONT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
@@ -787,14 +792,21 @@ fn pressed(press: NotificationPress) {
 
 /// The next window to show within `lifetime` comes to the front, or later
 /// when an earlier press left more time.
-pub(crate) fn front_next(lifetime: Duration) {
+fn front_next(lifetime: Duration) {
     FRONT.set(FRONT.get().max(Some(Instant::now() + lifetime)));
+}
+
+/// The user called the app while another one, or the taskbar, had the
+/// keyboard (a global shortcut, a press on its tray icon): the window it opens
+/// for that comes to the front.
+pub(crate) fn user_called() {
+    front_next(CALLED_LIFETIME);
 }
 
 /// Whether the window showing at `now` comes to the front for a press, once.
 /// A press that started the app comes before its first window shows, and a
-/// process the system started for one, or one the user called with a global
-/// shortcut, does not get the foreground by showing a window.
+/// process the system started for one, or one the user called
+/// ([`user_called`]), does not get the foreground by showing a window.
 pub(crate) fn take_front(now: Instant) -> bool {
     FRONT.take().is_some_and(|until| now <= until)
 }
