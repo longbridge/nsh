@@ -181,12 +181,6 @@ fn specs() -> &'static Specs {
         PathOp::methods(&mut types, &mut path);
         CanvasOp::methods(&mut types, &mut context);
         CanvasOp::properties(&mut types, &mut properties);
-        debug_assert!(
-            path.iter()
-                .chain(&context)
-                .all(|m| m.params.len() <= MAX_ARGS),
-            "an operation takes more than MAX_ARGS arguments"
-        );
         Specs {
             path,
             context,
@@ -612,58 +606,51 @@ fn throw_not_recording(cx: *mut JsContext) -> JsValue {
     unsafe { qjs::JS_ThrowTypeError(cx, c"not a canvas context or path".as_ptr()) }
 }
 
-/// The most arguments one operation records.
-const MAX_ARGS: usize = 8;
-
-/// An operation's arguments, converted before the recording is borrowed:
-/// converting one may run JS (a getter), which may record on the same
-/// context. On the stack: a drawing makes thousands of calls.
-struct Args {
-    items: [Rec; MAX_ARGS],
+/// Records `code` and its `len` arguments on `this`'s recording: `arg` gives
+/// each, `default` what stands for one left undefined. They are borrowed: the
+/// caller keeps them alive while JS runs, so one from the drawing state is
+/// dup'd first.
+fn record_args(
+    cx: *mut JsContext,
+    this: JsValue,
+    code: i32,
     len: usize,
-    /// The animated values they hold (owned).
-    used: Vec<JsValue>,
-    budget: i64,
-}
-
-impl Args {
-    fn new() -> Args {
-        Args {
-            items: [const { Rec::Null }; MAX_ARGS],
-            len: 0,
-            used: Vec::new(),
-            budget: items_budget(),
+    arg: impl Fn(usize) -> JsValue,
+    default: impl Fn(usize) -> Option<Rec>,
+) -> JsValue {
+    let Some(r) = recording(cx, this) else {
+        return throw_not_recording(cx);
+    };
+    if r.closed {
+        return UNDEFINED;
+    }
+    let mut used = Vec::new();
+    let mut budget = items_budget();
+    let mut convert = |i| {
+        let v = arg(i);
+        if is_undefined(v)
+            && let Some(default) = default(i)
+        {
+            return default;
         }
+        to_rec(cx, v, &mut used, 0, &mut budget)
+    };
+    // Reading an object may run JS (a getter), which may record on the same
+    // context: its arguments are converted before the recording is borrowed.
+    // Most calls have none, and write theirs straight into it.
+    // SAFETY: inline tag checks.
+    if !(0..len).any(|i| unsafe { qjs::JS_IsObject(arg(i)) }) {
+        let start = r.out.len();
+        r.out.reserve(len + 1);
+        r.out.push(Rec::Num(code as f64));
+        for i in 0..len {
+            r.out.push(convert(i));
+        }
+        offscreen::recorded(cx, r, start);
+        return UNDEFINED;
     }
-
-    fn push(&mut self, rec: Rec) {
-        self.items[self.len] = rec;
-        self.len += 1;
-    }
-
-    /// Converts `v`, which the caller keeps alive (JS may run).
-    fn convert(&mut self, cx: *mut JsContext, v: JsValue) {
-        let rec = to_rec(cx, v, &mut self.used, 0, &mut self.budget);
-        self.push(rec);
-    }
-}
-
-/// Whether `this`'s recording takes operations; `Err` is what the call
-/// returns when it does not.
-fn check_open(cx: *mut JsContext, this: JsValue) -> Result<(), JsValue> {
-    match recording(cx, this) {
-        None => Err(throw_not_recording(cx)),
-        Some(r) if r.closed => Err(UNDEFINED),
-        Some(_) => Ok(()),
-    }
-}
-
-/// Adds operation `code` with the converted `args` to `this`'s recording.
-fn append(cx: *mut JsContext, this: JsValue, code: i32, args: Args) -> JsValue {
-    let Args {
-        items, len, used, ..
-    } = args;
-    // Checked again: the conversions may have run JS.
+    let converted: Vec<Rec> = (0..len).map(convert).collect();
+    // Looked up again: that JS may have closed it.
     let Some(r) = recording(cx, this).filter(|r| !r.closed) else {
         free_values(cx, used);
         return UNDEFINED;
@@ -671,24 +658,15 @@ fn append(cx: *mut JsContext, this: JsValue, code: i32, args: Args) -> JsValue {
     let start = r.out.len();
     r.out.reserve(len + 1);
     r.out.push(Rec::Num(code as f64));
-    r.out.extend(items.into_iter().take(len));
-    r.used.extend(used);
+    r.out.extend(converted);
+    r.used.append(&mut used);
     offscreen::recorded(cx, r, start);
     UNDEFINED
 }
 
-/// Records `code` and `args` on `this`'s recording. `args` are borrowed:
-/// the caller keeps them alive while JS runs, so one from the drawing state
-/// is dup'd first.
+/// [`record_args`] of `args`, without defaults.
 fn record(cx: *mut JsContext, this: JsValue, code: i32, args: &[JsValue]) -> JsValue {
-    if let Err(result) = check_open(cx, this) {
-        return result;
-    }
-    let mut converted = Args::new();
-    for &a in args {
-        converted.convert(cx, a);
-    }
-    append(cx, this, code, converted)
+    record_args(cx, this, code, args.len(), |i| args[i], |_| None)
 }
 
 fn free_values(cx: *mut JsContext, values: impl IntoIterator<Item = JsValue>) {
@@ -728,18 +706,14 @@ unsafe extern "C" fn record_method(
         Some(m) => m,
         None => &s.context[magic - s.path.len()],
     };
-    if let Err(result) = check_open(cx, this) {
-        return result;
-    }
-    let mut converted = Args::new();
-    for (i, param) in m.params.iter().enumerate() {
-        let a = arg(argc, argv, i);
-        match param.default {
-            Some(default) if is_undefined(a) => converted.push(literal(default)),
-            _ => converted.convert(cx, a),
-        }
-    }
-    append(cx, this, m.code, converted)
+    record_args(
+        cx,
+        this,
+        m.code,
+        m.params.len(),
+        |i| arg(argc, argv, i),
+        |i| m.params[i].default.map(literal),
+    )
 }
 
 /// Property `magic`'s name, code (`None`: hand-written) and initial value.
