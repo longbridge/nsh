@@ -355,12 +355,8 @@ impl Editor {
             // AppKit can start editing in a new panel before autoFocus runs.
             // Give the panel the keyboard through its current editor: asking
             // the field to edit again would report a spurious blur.
-            let owner = crate::popup::key_window(window.clone());
-            if crate::popup::focus_window(&owner) == window {
-                return;
-            }
             if let Some(editor) = self.editing() {
-                crate::popup::make_first_responder(&owner, Some(&editor));
+                crate::popup::make_first_responder(&window, Some(&editor));
             }
         } else {
             crate::popup::make_first_responder(&window, Some(&responder));
@@ -1735,6 +1731,9 @@ macro_rules! define_field {
                     if let Some(input) = &input {
                         input.focusing.set(true);
                     }
+                    if let Some(window) = self.window() {
+                        crate::popup::focus_enters(&window);
+                    }
                     // SAFETY: NSResponder's method, on the field.
                     let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
                     if let Some(input) = &input {
@@ -2283,6 +2282,9 @@ define_text_view!(
 
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
+            if let Some(window) = self.window() {
+                crate::popup::focus_enters(&window);
+            }
             // SAFETY: NSTextView's own method.
             let ok: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
             if ok && let Some(cx) = self.ivars().get() {
