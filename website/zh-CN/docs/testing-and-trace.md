@@ -89,6 +89,7 @@ cargo test adds_a_todo        # 名称包含 "adds_a_todo" 的测试
 ```sh
 nsh test                      # 当前目录中应用的所有测试文件，Git 忽略的除外
 nsh test App.test.tsx         # 一个文件
+nsh test src/cart             # 应用中某个目录下的测试文件
 nsh test --filter "adds"      # 名称包含 "adds" 的测试
 ```
 
@@ -400,14 +401,22 @@ fn autosaves() {
 分组、锚点和量词，以线性时间匹配；标志 `i`、`m` 和 `s`）。` >> ` 在前一部分匹配到的视图内部继续查找
 （`id:cart >> role:button[Remove]`），`nth=<n>` 只保留第 n 个匹配，从 0 开始（`text:Delete >> nth=1`）。选择器找到的是用户
 最先会看到的视图：先在最上层的模态窗口中找，再在屏幕上找；对于导航栈只看最上面的页面；滚动视图和列表
-里的内容按它在屏幕上的次序排列，从上到下（横向的从左到右），与 Tab 和读屏的次序一致。它只匹配用户看得见的视图：有面积、不在
-`visibility: hidden` 之内、位于窗口和裁剪它的视图（`overflow: hidden`）之内，或者位于用户可以滚动的滚动视图内容中的任何位置（滚动就能
-把它带进来）；`opacity` 和 transform 不影响，与 Playwright 一致。作用于视图的步骤（`press`、`type`、
-`clear`、`submit`、`scroll`、`longPress`）要求恰好匹配一个视图：匹配到多个时步骤失败，错误信息会说明怎样缩小范围。
+里的内容按它在屏幕上的次序排列，从上到下（横向的从左到右），与 Tab 和读屏的次序一致。
+
+选择器和 `app.texts()` 按绘制位置判断视图是否可见，会计入视图自身和祖先视图的 `transform`。视图至少要有一部分落在窗口和各层裁剪区域
+（`overflow: hidden`）内。滚动后能看到的内容也能匹配。`visibility: hidden` 会隐藏该视图及其子视图，`opacity`
+不影响匹配。例如，页面缩小后，选择器能找到原先在窗口外、现在移入窗口的按钮，而 `app.layout()` 仍返回按钮原来的布局位置。
+Tab 和键盘焦点仍按布局判断：即使把抽屉平移到窗口外，Tab 仍能移到里面的控件上。
+
+无头运行时，选择器和 `app.texts()` 会读取 `Animated` 驱动的变换的当前值。使用 `--target` 时，平台不会把原生动画的当前值
+传给测试程序，因此动画驱动的部分按布局位置判断，其他普通变换仍然生效。
+
+作用于视图的步骤（`press`、`type`、`clear`、`submit`、`scroll`、`longPress`）要求恰好匹配一个视图。
+匹配到多个时步骤失败，错误信息会说明怎样缩小范围。
 
 | 步骤 | 说明 |
 |---|---|
-| `await app.press(selector, options?)` | 按下该视图，或者它外层最近的可按压视图（文字外面的按钮）：手指按下后触发 `onPressDown`，抬起后再触发 `onPressUp` 和 `onPress`，与各平台报告一次点按的顺序一致：外层监听触摸的视图都能收到这根手指（例如 Overlay 的 `onPressOutside`），响应者的 `onResponderRelease` 在 `onPress` 之前。文本中的片段按在它的文字上（`await app.press("Privacy policy")`），headless 以及 iOS、Android 和桌面平台都支持。500 ms 内再次按下同一视图算作第二次点击（`clicks: 2`，即双击），与各平台的计数方式一致。在 iOS 上，`ios.headerLeftItems` 或 `ios.headerRightItems` 的标题栏按钮（由 UIKit 绘制）也能按 `id:<key>` 或它的标签按下：触发按下，或打开它的菜单。视图被禁用时 reject。`options.button` 改为用鼠标的 `"middle"`、`"back"` 或 `"forward"` 按键按下（默认为 `"primary"`）：该视图及外层监听的视图收到对应 `button` 的 `onMouseUp`，在 `"back"` 未触发返回导航时随后还会收到 `onAuxClick`，不会触发 `onPress`；目前在桌面和 Web 的 headless 以及 `--target windows` 下可用，其他 `--target` 宿主以 `ERR_NSH_TEST_UNSUPPORTED` reject；手机没有鼠标。 |
+| `await app.press(selector, options?)` | 按下该视图，或者它外层最近的可按压视图（文字外面的按钮）：手指按下后触发 `onPressDown`，抬起后再触发 `onPressUp` 和 `onPress`，与各平台报告一次点按的顺序一致：外层监听触摸的视图都能收到这根手指（例如 Overlay 的 `onPressOutside`），响应者的 `onResponderRelease` 在 `onPress` 之前。在 Windows 上，指针下最近的可聚焦视图会在 `onPressDown` 前获得焦点。按下 `focusable={false}` 视图或其内容时，焦点留在原处。文本中的片段按在它的文字上（`await app.press("Privacy policy")`），headless 以及 iOS、Android 和桌面平台都支持。500 ms 内再次按下同一视图算作第二次点击（`clicks: 2`，即双击），与各平台的计数方式一致。在 iOS 上，`ios.headerLeftItems` 或 `ios.headerRightItems` 的标题栏按钮（由 UIKit 绘制）也能按 `id:<key>` 或它的标签按下：触发按下，或打开它的菜单。视图被禁用时 reject。`options.button` 改为用鼠标的 `"middle"`、`"back"` 或 `"forward"` 按键按下（默认为 `"primary"`）：该视图及外层监听的视图收到对应 `button` 的 `onMouseUp`，在 `"back"` 未触发返回导航时随后还会收到 `onAuxClick`，不会触发 `onPress`；目前在桌面和 Web 的 headless 以及 `--target windows` 下可用，其他 `--target` 宿主以 `ERR_NSH_TEST_UNSUPPORTED` reject；手机没有鼠标。 |
 | `await app.longPress(selector)` | 按住它（或它外层最近的可按压或监听触摸的视图），持续它的 `delayLongPress`（500 ms）：依次触发 `onPressDown`、`onLongPress`，手指抬起后触发 `onPressUp`，之后不再触发 `onPress`。触摸处理函数能收到这根手指（`ContextMenu`、`Tooltip` 会打开），按 `timestamp` 算，抬起正好在按下这段时间之后。 |
 | `await app.clear(selector)` | 清空输入框，相当于全选后删除。 |
 | `await app.type(selector, text)` | 在输入框（或该视图内的第一个输入框；`text:` 也匹配输入框的内容或占位文字）已有内容的末尾逐键输入：输入框先获得焦点，然后每个字符触发一次 `onKeyPress` 和一次 `onChange`，不超过 `maxLength`。单行输入框中的 `\n` 相当于回车键。 |
@@ -421,7 +430,7 @@ fn autosaves() {
 | `await app.chooseMenuItem(label)` | 选择已打开上下文菜单中的操作，如同点击它：应用收到 `onMenu`（其 `onSelect` 运行），然后菜单关闭（iOS 和 Android 上，带 `closeOnSelect: false` 的条目让菜单保持打开）。在编辑菜单中选择时，由编辑器执行该操作；Paste 粘贴测试自己的剪贴板。在 iOS 和 Android 上从系统显示的菜单（`MenuButton`、`ContextMenu` 的菜单；iOS 上还有标题栏按钮的菜单）里选，如同点按。该项被禁用或不存在时 reject。 |
 | `await app.closeMenu()` | 关闭已打开的上下文菜单，不选择任何项，如同按下 Escape（iOS 上是点按系统菜单之外，Android 上是返回键）。 |
 | `await app.keyboard.press(keys)` | 按下一个带修饰键的按键，写法同 `keymap`（`"mod+k"`、`"shift+/"`、`"escape"`；`mod` 是平台的命令键），如同硬件键盘，在所有平台上都可用（手机和平板也可以接硬件键盘）：由应用的对应快捷键接收（`keymap.bind`、`onKeyCommand`），否则由获得焦点的视图接收（`onKeyDown`；在带 `onTextInput` 的视图里输入文字除外），该视图或外层视图的 `captureKeys` 规则可以截住它（在桌面和 Web 上，输入框外层的规则也可以截住功能键，以及单行输入框的 Tab），否则在桌面上选中应用菜单里带这个快捷键的项（`Menu.setApplicationMenu`，输入框有焦点时遵守它的 `when`），否则在 macOS 和 Web 上由 Tab 和 Shift+Tab 在输入框和可按压的视图之间移动键盘焦点（`onFocus`、`onBlur`、`focus:` 样式；有对话框开着时只在最新的对话框里移动，对话框关闭后焦点回到打开前所在的视图），Return 或空格按下焦点所在的视图（该视图须在最新的对话框里，或没有对话框开着；否则按键交给快捷键）；`NavStack` 推入新页面或返回弹出页面时，焦点离开不再显示的页面（它的视图收到 `onBlur`），在 Web 上（`platform: "web"`）Shift+F10 为它请求上下文菜单（`onContextMenu`，`pointerType` 为 `null`），否则由获得焦点的输入框接收字符、Backspace 或回车（在桌面和 Web 上还有 Escape：输入框通过 `onKeyPress` 上报它并失去焦点（`onBlur`），和这些平台的输入框一样；在桌面和 Web 上，位于最新对话框内的输入框保持焦点，由对话框接收这次 Escape，与原生对话框按一次 Escape 即关闭一致），否则 Escape 执行返回。 |
-| `await app.keyboard.down(keys)` / `up(keys)` | 按住修饰键（`"mod"`、`"shift"`、`"alt"`、`"ctrl"`、`"meta"`，用 `+` 连接）直到 `up`：期间的按压、拖动和悬停都带着这些键，如同 Mod 加点击或 Shift 加拖动。目前在 headless、Linux 和 Windows 上可用。 |
+| `await app.keyboard.down(keys)` / `up(keys)` | 按住修饰键（`"mod"`、`"shift"`、`"alt"`、`"ctrl"`、`"meta"`，用 `+` 连接）直到 `up`：期间的按压、拖动和悬停都带着这些键，如同 Mod 加点击或 Shift 加拖动。在 headless 测试中，获得焦点的视图还会通过 `onKeyDown` 或 `onKeyUp` 收到每次按下或松开的通知。例如，`down("ctrl")` 和 `up("ctrl")` 上报的 `key` 都是 `"Control"`，而 `modifiers.control` 分别是 `true` 和 `false`。目前在 headless、Linux 和 Windows 上可用。 |
 | `await app.dragAndHold(selector, by, options?)` / `app.drop()` | 像 `drag` 一样拖动，但手指一直按着，直到 `drop()` 在当前位置抬起，抬起时手指已停稳，和按住不动的手指一样（没拖过一半的返回手势会退回）：其间的步骤可以查看拖动中的画面（拖动预览、放置线），这些步骤经过的时间（如 `wait`）也算在手指上，抬起时触摸事件的 `timestamp` 会计入这段时间。目前在 headless、Linux 和 iOS 上可用。 |
 | `await app.touch(pointers)` | 同时驱动多根手指，形式参照 W3C WebDriver Actions 的触摸指针。每个 `TouchPointer` 是 `{ id, actions }`；每个 tick 执行每根手指的第 n 个动作，然后经过一个显示帧（或该 tick 中最长的 `pause`）。动作可以是 `{ type: "down", target, position? }`（落在 `target` 指定的视图上，`position` 从其左上角算起，默认在中心）、`{ type: "move", position }`（移到手指落下时所在视图中的 `position`）、`{ type: "up" }`、`{ type: "cancel" }` 或 `{ type: "pause", duration? }`。监听触摸的视图会收到这些触摸（`onTouch*`、`onResponder*`、`PanResponder`），`pointerType` 为 `"touch"`，每根手指的 `id` 就是它的 `identifier`；手指在多个步骤之间保持按下，直到抬起或被取消；步骤之间经过的时间（如 `wait`）也计入它们触摸事件的 `timestamp`。原生按压、平移和滚动视图不接收这些触摸。目前仅在 headless 下可用。 |
 | `await app.dropFiles(selector, uris)` | 把本地文件（`file:` URL，如同从文件管理器拖来）或网页链接（`http:` 或 `https:` URL，如同从浏览器拖来）放到视图中央。该视图或外层最近一个监听的视图会收到 `onFileDrop`，`file:` URL 进入 `uris`，网页链接进入 `links`。传入其他 URL 会让该步骤 reject。桌面平台，目前在 headless、Linux 和 macOS 上可用。 |
@@ -478,7 +487,7 @@ fn autosaves() {
 | `await app.window(id).screenshot(path?)` | 窗口内容的截图（`Uint8Array`，PNG），与 `app.screenshot` 截取应用界面一样；给出 `path` 时同时保存。只有真实平台会绘制应用。 |
 | `await app.reopen()` | 向应用发送系统的 reopen 事件，就像 Dock/Finder 重新打开或再次启动那样（`Application.on("reopen")`）。仅限 headless 运行。 |
 | `await app.quitRequest()` | 像 Quit 菜单项那样请求退出：运行 `Application.on("quitRequest")`，应用只有调用 `Application.quit()` 才会退出。仅限 headless 运行。 |
-| `app.quit()` | 应用是否已退出（`Application.quit()`、Quit 菜单项或最后窗口策略）。退出后后续步骤会报告应用已停止。 |
+| `app.quit()` | 应用是否已退出（`Application.quit()`、Quit 菜单项或最后窗口策略）。在 headless 测试中，触发退出的步骤会运行 `Application.on("quit")` 监听器。随后可用 `app.storage()` 读取监听器保存的内容。 |
 
 步骤会等到应用连续 100 ms 没有渲染、没有正在运行的、会自行结束的原生动画，并且（`--target macos` 或 `linux` 时）应用打开的窗口都已显示出来（对一直在渲染的应用最多等 2 s；在手动时钟上，同时最多等应用时间的 2 s）后才 resolve，所以下一行
 代码运行时，这一步带来的变化已经在屏幕上；之后才出现的内容（响应、定时器）用 `waitFor` 等待。在手动时钟上，步骤不等这

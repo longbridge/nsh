@@ -11,8 +11,8 @@ use super::{
     Accessible, AnyElement, Interactive, IntoReactive, Reactive,
     builder::{BoundAttrs, ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
     events::{
-        self, CaretEvent, Composition, HintReason, NativeEvent, OverlayPosition, Selection,
-        ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
+        self, CaretEvent, Composition, GpuViewErrorEvent, HintReason, NativeEvent, OverlayPosition,
+        Selection, ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
     },
 };
 use crate::{
@@ -1909,8 +1909,11 @@ impl WebView {
 
     /// Keeps the page's website data (cookies, storage, the cache) only
     /// as long as the web view, apart from the app's other web views
-    /// (default no; Android: no HTTP cache and no saved form data). Read
-    /// when the web view is made, so it takes a value, not a signal.
+    /// (default no). On Windows the incognito web views open at the same
+    /// time share theirs, until the last of them closes. On Android every
+    /// web view shares the app's cookies and storage: an incognito one only
+    /// loads without the HTTP cache and saves no form data. Read when the
+    /// web view is made, so it takes a value, not a signal.
     pub fn incognito(self, incognito: bool) -> Self {
         self.set(Prop::Native(NativeProp::Incognito(incognito)))
     }
@@ -2241,6 +2244,19 @@ impl GpuView {
             self.0.attrs.rare_mut().bound.push(node);
         }
         self
+    }
+
+    /// No renderer is registered under this name, the GPU could not start,
+    /// or the renderer panicked on a native platform. Losing a running
+    /// device does not trigger this callback. GPUI does not draw GPU views
+    /// or report rendering errors. Renderer-defined events still go to
+    /// [`Self::on_native_event`].
+    pub fn on_error<M>(self, listener: impl IntoListener<GpuViewErrorEvent, M>) -> Self {
+        self.listen(
+            EventKind::Error,
+            listener.into_listener(),
+            events::gpu_view_error,
+        )
     }
 
     /// Its renderer emitted an event.

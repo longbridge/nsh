@@ -531,7 +531,7 @@ mounts the page, it would hold that frame, so it is paid elsewhere:
   Props and commands sent meanwhile (`play`, `seek`, a ref's `postMessage`, `reload`, requests) wait in order and are
   applied when it is made; events come as before, only later. The loads stay on the main thread: a `dlopen` of WebKit
   on a background queue was seen never to return, and every later `dlopen` waited behind it.
-- An app whose capabilities declare `webview` (not one whose policy restricts nothing, as a Rust app's) has WebKit's
+- A TSX app whose capabilities declare `webview` (not one without a declaration, nor a Rust app) has WebKit's
   process-wide state warmed at idle moments after it starts (`native::warm_web_later`), one step per moment: WebKit loaded and `WKWebView`'s class initialized, the default website data store, a
   process pool (which every web view's configuration then uses), the configuration's other parts, then one spare
   `WKWebView` with nothing loaded (`native::make_spare_web`). The first web view that can use it takes it instead of

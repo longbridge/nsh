@@ -8,7 +8,7 @@
   const queue = [];
   window.nsh = { postMessage(data) { data = String(data); port ? port.postMessage(data) : queue.push(data); } };
   addEventListener("message", (e) => {
-    if (port || e.source !== parent || e.data !== token || !e.ports[0]) return;
+    if (port || e.source !== parent || e.data !== "nsh:web" || !e.ports[0]) return;
     e.stopImmediatePropagation();
     port = e.ports[0];
     port.onmessage = (m) => {
@@ -16,6 +16,7 @@
       if (d && d.eval != null) { try { (0, eval)(String(d.eval)); } catch (err) { console.error(err); } }
       else if (d && d.go) history.go(d.go);
     };
+    port.postMessage(token);
     for (const data of queue.splice(0)) port.postMessage(data);
   });
 })();
