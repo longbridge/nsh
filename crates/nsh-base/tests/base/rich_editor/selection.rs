@@ -261,6 +261,39 @@ fn a_triple_press_selects_a_block_text() {
 }
 
 #[test]
+fn a_drag_extends_the_pressed_word_or_paragraph_in_both_directions() {
+    // "first row" 1..10, "middle" 12..18, "final line" 20..30.
+    for (clicks, end) in [(2, 25), (3, 30)] {
+        let session = session(paragraphs(&["first row", "middle", "final line"]));
+        let held = session.clone();
+        let mut app = start_session(move || session.clone(), Os::Linux, false, Idiom::Desktop);
+        let bounds = |selector| app.screen().layout(selector).unwrap().unwrap().bounds;
+        let middle = bounds("text:middle");
+        let first = bounds("text:first row");
+        let last = bounds("text:final line");
+        // The drag itself is the last click, at the center of "middle".
+        for _ in 1..clicks {
+            app.press_at("text:middle", middle.size.center()).unwrap();
+        }
+        let into = |b: Bounds<Points>| Point::new(b.origin.x + px(16.0), b.center().y);
+        app.drag_and_hold(
+            "text:middle",
+            into(last) - middle.center(),
+            DragOptions::default(),
+        )
+        .unwrap();
+        see(&mut app, &format!("Sel 12-{end}"));
+        // Cross back over the press: keep all of "middle" and move the anchor to its end.
+        held.drag_to(into(first));
+        see(&mut app, "Sel 1-18");
+        assert_eq!(held.state().selection().anchor(), 18);
+        held.drag_to(into(middle));
+        see(&mut app, "Sel 12-18");
+        app.drop_held().unwrap();
+    }
+}
+
+#[test]
 #[ignore = "the headless drag is a finger, which presses inside a scroll view only once it rests; a mouse drag is checked in a real window"]
 fn a_drag_selects_across_blocks() {
     let mut app = start(paragraphs(&["ab", "cd"]));

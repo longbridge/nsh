@@ -146,6 +146,12 @@ When the editor's box gets shorter — the software keyboard lifted over the pag
 in view, the editor scrolls to keep the caret in view, as a multiline `Input` does. A caret out of view (the reader
 scrolled elsewhere) is not brought back by a resize.
 
+### Mouse selection
+
+On desktop, double-click a word and drag without releasing the second click to select whole words.
+Triple-click and drag to select whole paragraphs. If you drag back past the starting word or paragraph,
+it stays selected.
+
 ### Touch selection
 
 On iOS and Android the editor selects as the platform's own text views do. A long press selects the word under the
