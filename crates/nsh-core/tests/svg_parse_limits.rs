@@ -459,8 +459,48 @@ fn large_drawings_are_read() {
 }
 
 /// One test, as the counts are of the whole process.
+fn a_short_document_is_checked_for_what_it_can_repeat() {
+    let shape = "<rect width='9' height='9'/>";
+    // Each group holds the last one twice.
+    let copies: String = (1..20)
+        .map(|i| {
+            format!(
+                "<g id='g{i}'>{}</g>",
+                format!("<use href='#g{}'/>", i - 1).repeat(2)
+            )
+        })
+        .collect();
+    let copies = document(&format!(
+        "<g id='g0' style='x:{}'/>{copies}",
+        "+".repeat(2_500)
+    ));
+    assert!(copies.len() < 5_000);
+    assert_eq!(read(&copies).0, Err(Error::TooManyNodes));
+
+    let entities = format!(
+        "<!DOCTYPE svg [<!ENTITY a '{}'><!ENTITY b '{}'>]>{}",
+        "x".repeat(2_000),
+        "&a;".repeat(250),
+        document(&"<g id='&b;'/>".repeat(150))
+    );
+    assert!(entities.len() < 5_000);
+    assert_eq!(read(&entities).0, Err(Error::TooLarge));
+
+    // The rest is read without a check. These rules take the most.
+    let rules = document(&format!(
+        "<style>{}b{{{}}}</style>{shape}",
+        "a,".repeat(1_200),
+        "x:y;".repeat(600)
+    ));
+    assert!((4_900..5_120).contains(&rules.len()), "{}", rules.len());
+    let (result, peak) = read(&rules);
+    assert_eq!(result, Ok(()));
+    assert!(peak < 64 << 20, "held {peak} bytes");
+}
+
 #[test]
 fn what_the_parsers_repeat_is_bounded() {
     text_the_parsers_repeat_is_refused_before_they_read_it();
     large_drawings_are_read();
+    a_short_document_is_checked_for_what_it_can_repeat();
 }

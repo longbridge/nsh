@@ -358,8 +358,8 @@
   entities that repeat much text, elements of more than 1024 attributes, more than 64 namespace prefixes, stylesheets
   whose rules copy their declarations for very many selectors, and styles so long that simplecss reads them again for
   seconds, also where each `<use>` copies them. Its `Css` reads as simplecss 0.2 does and `check_copies` follows a
-  `<use>` as usvg does, so both must change with them. What usvg takes to convert shared resources is
-  not bounded.
+  `<use>` as usvg does, so both must change with them. A text of up to 5 KB without an entity or a `<use>`, as most
+  icons are, cannot take the parsers far and skips this. What usvg takes to convert shared resources is not bounded.
   A document is at most `svg::MAX_BYTES` (16 MiB; a `.svgz` inflates that far and no further), its `<text>` is at
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each
   reference counts what it copies; a clip path, mask, pattern, marker or filter lays out its text where it is used,

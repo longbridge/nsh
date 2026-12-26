@@ -398,9 +398,11 @@ fn parse(doc: roxmltree::Document<'_>, text: &str) -> Result<usvg::Tree, Error> 
 }
 
 /// Parses an SVG for a canvas drawing, which drops text, without loading the
-/// system fonts.
+/// system fonts. `text` is one that [`guarded`] checked, but for an attribute.
 pub(crate) fn parse_drawing(text: &str) -> Result<usvg::Tree, Error> {
-    parse_text(text, &usvg::Options::default(), &resolvers())
+    let doc = xml_checked(text)?;
+    check_text(&doc)?;
+    parse_tree(doc, text, &usvg::Options::default(), &resolvers())
 }
 
 /// The document's text, decompressed and validated: a `.svgz` is inflated.
@@ -424,14 +426,7 @@ fn parse_with(
     options: &usvg::Options,
     resolvers: &usvg::Resolvers<'_>,
 ) -> Result<usvg::Tree, Error> {
-    parse_text(&text_of(bytes)?, options, resolvers)
-}
-
-fn parse_text(
-    text: &str,
-    options: &usvg::Options,
-    resolvers: &usvg::Resolvers<'_>,
-) -> Result<usvg::Tree, Error> {
+    let text = &*text_of(bytes)?;
     let doc = xml(text)?;
     check_text(&doc)?;
     parse_tree(doc, text, options, resolvers)
@@ -457,7 +452,7 @@ fn parse_tree(
         None => side.given(convert(&doc, options, resolvers)?.size()),
     };
     let completed = side.completed(text, given);
-    let doc = xml(&completed)?;
+    let doc = xml_checked(&completed)?;
     check_text(&doc)?;
     convert(&doc, options, resolvers)
 }
@@ -1283,15 +1278,23 @@ fn func_iris(text: &str) -> Vec<&str> {
 /// Parses the document's XML. What simplecss would take for its styles is
 /// checked here, as [`Nesting`] reads them before usvg does.
 fn xml(text: &str) -> Result<roxmltree::Document<'_>, Error> {
+    if limits::is_short(text) {
+        return xml_checked(text);
+    }
     limits::check_xml(text)?;
+    let doc = xml_checked(text)?;
+    limits::check_css(&doc)?;
+    Ok(doc)
+}
+
+/// Parses XML whose text [`xml`] checked, before an attribute was added to it.
+fn xml_checked(text: &str) -> Result<roxmltree::Document<'_>, Error> {
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
         ..roxmltree::ParsingOptions::default()
     };
-    let doc = roxmltree::Document::parse_with_options(text, options)
-        .map_err(|e| Error::Invalid(e.to_string()))?;
-    limits::check_css(&doc)?;
-    Ok(doc)
+    roxmltree::Document::parse_with_options(text, options)
+        .map_err(|e| Error::Invalid(e.to_string()))
 }
 
 fn convert(

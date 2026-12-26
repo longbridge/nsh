@@ -12,6 +12,9 @@ use super::{Error, MAX_BYTES, MAX_DEPTH, SVG_NS, href, layers};
 /// others, by the namespaces of those with one local name.
 const MAX_ATTRIBUTES: usize = 1024;
 
+/// The bytes of a document too short for [`MAX_ATTRIBUTES`], as one takes five.
+const SHORT: usize = 5 * MAX_ATTRIBUTES;
+
 /// The namespace prefixes of a document.
 const MAX_PREFIXES: usize = 64;
 
@@ -44,6 +47,13 @@ const READ: u64 = 8;
 /// through all that a use copies once more, which seldom hold much else.
 const MAX_STEPS: u32 = 8 * layers::MAX_VISITS;
 
+/// Whether `text` is too short for what is refused here, as most icons are:
+/// only an entity or a `<use>` makes the parsers take much for so little. The
+/// rules of so short a stylesheet take 40 MB at most.
+pub(super) fn is_short(text: &str) -> bool {
+    text.len() <= SHORT && !text.contains("<!ENTITY") && !text.contains("use")
+}
+
 /// Refuses XML the parser takes far more than its length for: entities that
 /// repeat much text, elements of many attributes, and many namespaces.
 pub(super) fn check_xml(text: &str) -> Result<(), Error> {
@@ -66,8 +76,8 @@ pub(super) fn check_xml(text: &str) -> Result<(), Error> {
     {
         return Err(Error::TooLarge);
     }
-    // A value holds no `<`, and an attribute takes at least five bytes.
-    let crowded = |tag: &str| tag.len() > 5 * MAX_ATTRIBUTES && attributes(tag) > MAX_ATTRIBUTES;
+    // A value holds no `<`.
+    let crowded = |tag: &str| tag.len() > SHORT && attributes(tag) > MAX_ATTRIBUTES;
     if declared.split('<').any(crowded) {
         return Err(Error::TooManyNodes);
     }
