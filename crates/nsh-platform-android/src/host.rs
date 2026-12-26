@@ -29,7 +29,7 @@ use nsh_core::{
 use nsh_engine::{
     App, AppError, AppErrorKind, Assets, Bundle, ColorScheme, DatePattern, Edges, Engine,
     EngineConfig, EngineControl, Environment, HourCycle, Idiom, Languages, Lifecycle, Locale,
-    LocaleSettings, MountSink, Policy, Root, TimeZone,
+    LocaleSettings, MountSink, Root, TimeZone,
 };
 
 use crate::{
@@ -223,17 +223,12 @@ impl Host {
     /// Runs `app`, replacing the running app.
     pub(crate) fn load(self: &Arc<Self>, app: impl Into<App>) {
         let mut app = app.into();
-        let access = match &mut app {
-            App::Js(bundle) => {
-                if let Some(granted) = self.granted.lock().expect("granted").clone() {
-                    bundle.policy.granted = Some(granted);
-                }
-                bundle.policy.access()
-            }
-            // Native code reaches what the platform allows.
-            App::Rust(_) => Policy::default().access(),
-        };
-        *self.access.lock().expect("access") = Arc::new(access);
+        if let App::Js(bundle) = &mut app
+            && let Some(granted) = self.granted.lock().expect("granted").clone()
+        {
+            bundle.policy.granted = Some(granted);
+        }
+        *self.access.lock().expect("access") = Arc::new(app.access());
         let viewport = *self.viewport.lock().expect("viewport");
         if viewport.width <= px(0.0) || viewport.height <= px(0.0) {
             *self.pending.lock().expect("pending") = Some(app);
