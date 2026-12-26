@@ -90,7 +90,12 @@ impl<'a> Line<'a> {
     /// The list item the line starts in a container whose content is at
     /// `base`, and the item's own first line.
     fn item(self, base: usize) -> Option<(Item, Line<'a>)> {
-        if self.rest.is_empty() || self.column - base >= 4 || self.is_thematic_break() {
+        if !matches!(
+            self.rest.as_bytes().first(),
+            Some(b'-' | b'*' | b'+' | b'0'..=b'9' | b'[')
+        ) || self.column - base >= 4
+            || self.is_thematic_break()
+        {
             return None;
         }
         if let Some(label) = self.rest.strip_prefix("[^") {
@@ -146,6 +151,9 @@ impl<'a> Line<'a> {
 
     /// Whether the line is a heading that starts with `#`s.
     fn is_atx_heading(self, options: &ParseOptions) -> bool {
+        if !self.rest.starts_with('#') {
+            return false;
+        }
         let level = self.rest.bytes().take_while(|&b| b == b'#').count();
         options.constructs.heading_atx
             && (1..=6).contains(&level)
@@ -178,21 +186,21 @@ impl Open {
     /// The one `line` starts and does not end.
     fn new(line: &str, options: &ParseOptions) -> Option<Self> {
         let constructs = &options.constructs;
-        if constructs.code_fenced
-            && let Some((ch, len)) = fence_opens(line)
-        {
-            return Some(Open::Fence(ch, len));
+        // Most lines are told apart by how they start.
+        match line.as_bytes().first()? {
+            b'`' | b'~' | b' ' if constructs.code_fenced => {
+                fence_opens(line).map(|(ch, len)| Open::Fence(ch, len))
+            }
+            b'$' if constructs.math_flow && line.starts_with("$$") => {
+                let len = line.bytes().take_while(|&b| b == b'$').count();
+                (!line[len..].contains('$')).then_some(Open::Math(len))
+            }
+            b'<' if constructs.html_flow => {
+                let end = html_end(line)?;
+                (!has_html_end(&line[1..], end)).then_some(Open::Html(end))
+            }
+            _ => None,
         }
-        if constructs.math_flow && line.starts_with("$$") {
-            let len = line.bytes().take_while(|&b| b == b'$').count();
-            return (!line[len..].contains('$')).then_some(Open::Math(len));
-        }
-        if constructs.html_flow && line.starts_with('<') {
-            let line = line.to_ascii_lowercase();
-            let end = html_end(&line)?;
-            return (!line[1..].contains(end)).then_some(Open::Html(end));
-        }
-        None
     }
 
     /// Whether `line`, `indent` columns into the block's container, is its
@@ -201,7 +209,7 @@ impl Open {
         match self {
             Open::Fence(ch, len) => indent < 4 && fence_closes(line, *ch, *len),
             Open::Math(len) => indent < 4 && fence_closes(line, b'$', *len),
-            Open::Html(end) => line.to_ascii_lowercase().contains(end),
+            Open::Html(end) => has_html_end(line, end),
         }
     }
 }
@@ -217,10 +225,10 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
     let mut breaks = Vec::new();
     let constructs = &options.constructs;
     // A return alone ends a line too, in text no one writes.
-    let returns = text.bytes().filter(|&b| b == b'\r').count();
     if !constructs.list_item
         || constructs.mdx_jsx_flow
-        || (returns > 0 && returns != text.matches("\r\n").count())
+        || (text.contains('\r')
+            && text.bytes().filter(|&b| b == b'\r').count() != text.matches("\r\n").count())
     {
         return breaks;
     }
@@ -245,7 +253,8 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
     for full in text[at..].split_inclusive('\n') {
         let start = at;
         at += full.len();
-        let line = full.trim_end_matches(['\n', '\r']);
+        let line = full.strip_suffix('\n').unwrap_or(full);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         let mut now = Line::new(line, 0);
         let was_bare = std::mem::take(&mut bare);
         if now.rest.is_empty() {
@@ -335,7 +344,7 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
         if open.is_none() && Open::new(content, options).is_some() {
             break;
         }
-        html |= starts_html(content);
+        html = html || starts_html(content);
     }
     breaks
 }
@@ -359,39 +368,47 @@ fn frontmatter(text: &str) -> usize {
 }
 
 /// The text that ends an HTML block a blank line does not end, starting
-/// `line` (lower case), CommonMark's kinds 1 to 5.
+/// `line`, CommonMark's kinds 1 to 5.
 pub(crate) fn html_end(line: &str) -> Option<&'static str> {
-    for tag in ["script", "pre", "style", "textarea"] {
-        if let Some(after) = line[1..].strip_prefix(tag)
-            && after
+    let rest = line.strip_prefix('<')?;
+    let ends: &[&'static str] = match rest.as_bytes().first()? {
+        b'?' => return Some("?>"),
+        b'!' if rest.starts_with("!--") => return Some("-->"),
+        b'!' if rest
+            .get(..8)
+            .is_some_and(|start| start.eq_ignore_ascii_case("![cdata[")) =>
+        {
+            return Some("]]>");
+        }
+        b'!' if rest[1..].starts_with(|c: char| c.is_ascii_alphabetic()) => return Some(">"),
+        b's' | b'S' => &["</script>", "</style>"],
+        b'p' | b'P' => &["</pre>"],
+        b't' | b'T' => &["</textarea>"],
+        _ => return None,
+    };
+    ends.iter().copied().find(|end| {
+        let name = &end[2..end.len() - 1];
+        rest.get(..name.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(name))
+            && rest[name.len()..]
                 .chars()
                 .next()
                 .is_none_or(|c| c == '>' || c.is_whitespace())
-        {
-            return Some(match tag {
-                "script" => "</script>",
-                "pre" => "</pre>",
-                "style" => "</style>",
-                _ => "</textarea>",
-            });
-        }
+    })
+}
+
+/// Whether `line` has `end` (from [`html_end`]) in it, in any case.
+fn has_html_end(line: &str, end: &str) -> bool {
+    if !end.starts_with("</") {
+        return line.contains(end);
     }
-    if line.starts_with("<!--") {
-        Some("-->")
-    } else if line.starts_with("<?") {
-        Some("?>")
-    } else if line.starts_with("<![cdata[") {
-        Some("]]>")
-    } else if line[1..].starts_with('!') && line[2..].starts_with(|c: char| c.is_ascii_alphabetic())
-    {
-        Some(">")
-    } else {
-        None
-    }
+    line.as_bytes()
+        .windows(end.len())
+        .any(|part| part[0] == b'<' && part[1] == b'/' && part.eq_ignore_ascii_case(end.as_bytes()))
 }
 
 /// Whether `line` may start an HTML block that a blank line ends: a tag of
-/// [`HTML_BLOCKS`], or a tag alone on its line (CommonMark's kinds 6 and 7).
+/// [`html_blocks`], or a tag alone on its line (CommonMark's kinds 6 and 7).
 /// [`Open`] has those of the other kinds that go on after their line; one that
 /// ends on it, as `<!-- c -->`, holds no line after. Another line that starts
 /// with `<` is text: an inline tag, an autolink.
@@ -400,7 +417,7 @@ fn starts_html(line: &str) -> bool {
         return false;
     };
     let tag = rest.strip_prefix('/').unwrap_or(rest);
-    if !tag.starts_with(|c: char| c.is_ascii_alphabetic()) {
+    if !tag.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
         return false;
     }
     let name = tag
@@ -408,92 +425,70 @@ fn starts_html(line: &str) -> bool {
         .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
         .count();
     let (name, after) = tag.split_at(name);
-    if !(after.is_empty() || after.starts_with([' ', '\t', '/', '>'])) {
+    if !matches!(
+        after.as_bytes().first(),
+        None | Some(b' ' | b'\t' | b'/' | b'>')
+    ) {
         return false;
     }
-    if HTML_BLOCKS.iter().any(|tag| name.eq_ignore_ascii_case(tag)) {
+    if html_blocks(name)
+        .iter()
+        .any(|tag| name.eq_ignore_ascii_case(tag))
+    {
         return !after.starts_with('/') || after.starts_with("/>");
     }
+    if !after.trim_end_matches([' ', '\t']).ends_with('>') {
+        return false;
+    }
     // The tag's `>` is the first that no attribute's value holds.
-    let mut quote = None;
-    let end = after.bytes().position(|b| {
-        match quote {
-            Some(open) if b == open => quote = None,
-            Some(_) => {}
-            None if matches!(b, b'"' | b'\'') => quote = Some(b),
-            None => return b == b'>',
+    let mut rest = after;
+    while let Some(at) = rest.bytes().position(|b| matches!(b, b'"' | b'\'' | b'>')) {
+        let (mark, after) = (rest.as_bytes()[at], &rest[at + 1..]);
+        if mark == b'>' {
+            return after.bytes().all(|b| matches!(b, b' ' | b'\t'));
         }
-        false
-    });
-    end.is_some_and(|end| after[end + 1..].trim_matches([' ', '\t']).is_empty())
+        let Some(end) = after.bytes().position(|b| b == mark) else {
+            return false;
+        };
+        rest = &after[end + 1..];
+    }
+    false
 }
 
-/// The tags that start an HTML block whatever follows them on the line
-/// (CommonMark's kind 6, as `markdown-rs` has them).
-const HTML_BLOCKS: &[&str] = &[
-    "address",
-    "article",
-    "aside",
-    "base",
-    "basefont",
-    "blockquote",
-    "body",
-    "caption",
-    "center",
-    "col",
-    "colgroup",
-    "dd",
-    "details",
-    "dialog",
-    "dir",
-    "div",
-    "dl",
-    "dt",
-    "fieldset",
-    "figcaption",
-    "figure",
-    "footer",
-    "form",
-    "frame",
-    "frameset",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "head",
-    "header",
-    "hr",
-    "html",
-    "iframe",
-    "legend",
-    "li",
-    "link",
-    "main",
-    "menu",
-    "menuitem",
-    "nav",
-    "noframes",
-    "ol",
-    "optgroup",
-    "option",
-    "p",
-    "param",
-    "search",
-    "section",
-    "summary",
-    "table",
-    "tbody",
-    "td",
-    "tfoot",
-    "th",
-    "thead",
-    "title",
-    "tr",
-    "track",
-    "ul",
-];
+/// The tags with the first letter of `name` that start an HTML block whatever
+/// follows them on the line (CommonMark's kind 6, as `markdown-rs` has them).
+fn html_blocks(name: &str) -> &'static [&'static str] {
+    match name.as_bytes()[0].to_ascii_lowercase() {
+        b'a' => &["address", "article", "aside"],
+        b'b' => &["base", "basefont", "blockquote", "body"],
+        b'c' => &["caption", "center", "col", "colgroup"],
+        b'd' => &["dd", "details", "dialog", "dir", "div", "dl", "dt"],
+        b'f' => &[
+            "fieldset",
+            "figcaption",
+            "figure",
+            "footer",
+            "form",
+            "frame",
+            "frameset",
+        ],
+        b'h' => &[
+            "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html",
+        ],
+        b'i' => &["iframe"],
+        b'l' => &["legend", "li", "link"],
+        b'm' => &["main", "menu", "menuitem"],
+        b'n' => &["nav", "noframes"],
+        b'o' => &["ol", "optgroup", "option"],
+        b'p' => &["p", "param"],
+        b's' => &["search", "section", "summary"],
+        b't' => &[
+            "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track",
+        ],
+        b'u' => &["ul"],
+        _ => &[],
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -735,6 +730,33 @@ mod tests {
         ] {
             assert!(!starts_html(line), "{line:?}");
         }
+    }
+
+    /// Tags are told apart in any case, by their whole name.
+    #[test]
+    fn html_ends_in_any_case() {
+        for (line, end) in [
+            ("<SCRIPT src=a>", Some("</script>")),
+            ("<Style", Some("</style>")),
+            ("<pre\ta>", Some("</pre>")),
+            ("<TextArea>", Some("</textarea>")),
+            ("<![CDATA[ a", Some("]]>")),
+            ("<!DOCTYPE a", Some(">")),
+            ("<!-- a", Some("-->")),
+            ("<?a", Some("?>")),
+            ("<prex>", None),
+            ("<pré>", None),
+            ("<span>", None),
+            ("<!", None),
+        ] {
+            assert_eq!(html_end(line), end, "{line:?}");
+        }
+        assert!(has_html_end("a</b></PRE>", "</pre>"));
+        assert!(!has_html_end("a</pre </b>", "</pre>"));
+        assert_eq!(
+            list_breaks("<PRE>\n# a\n</Pre>\n- ```\n1. a", &options()),
+            ["<PRE>\n# a\n</Pre>\n- ```\n".len()]
+        );
     }
 
     /// Blocks before that end leave the search going.
