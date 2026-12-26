@@ -108,6 +108,7 @@ impl<'a> Line<'a> {
             let item = Item {
                 marker: FOOTNOTE,
                 column: base + 4,
+                slack: 0,
                 interrupts: false,
             };
             let column = item.column;
@@ -133,10 +134,13 @@ impl<'a> Line<'a> {
         } else {
             content.column
         };
+        let bytes = self.column + self.rest.len() - content.rest.len();
+        let slack = column.saturating_sub(bytes) as u8;
         let interrupts = !content.rest.is_empty() && (digits == 0 || &self.rest[..digits] == "1");
         let item = Item {
             marker,
             column,
+            slack,
             interrupts,
         };
         Some((item, content))
@@ -169,6 +173,9 @@ struct Item {
     marker: u8,
     /// Where its content starts.
     column: usize,
+    /// How many columns less are enough for `markdown-rs` to take a line as
+    /// the item's: it counts a tab after the marker as one.
+    slack: u8,
     /// Whether it can follow a paragraph's line.
     interrupts: bool,
 }
@@ -286,13 +293,16 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
     // Whether the lines may be in HTML that a blank line ends, so that no `#`
     // is a heading there (`tag`), nor a fence one (`html`).
     let (mut tag, mut html) = (false, false);
-    // A tag that may go on with a paragraph starts HTML or not by what is
-    // before it, back to a blank line (`a\n<br />` or `[^1]: a\n<br />`).
-    // It is taken for HTML where the search is certain without what headings
-    // and tags tell (`sure`), and where it would not go on without that:
-    // after a tag (`tagged`) or a block it read since (`past`). Else a fence
-    // after it starts a block, as after any line. So what these tell never
-    // hides a list that would be found without them.
+    // Whether a tag alone on its line goes on with a paragraph, and so starts
+    // no HTML, can take every line back to a blank one to tell. Where it is
+    // not known, a fence after the tag still starts a block, unless one of
+    // these holds:
+    // - `sure`: the search got here without what a heading or a tag tells.
+    // - `tagged`: it did, to a tag since the last blank line.
+    // - `past`: without that, it would have ended at a block before. This one
+    //   holds to the end of the text.
+    // There it takes the tag for HTML. So what headings and tags tell finds
+    // more lists, and hides none that are found without.
     let mut sure = true;
     let mut tagged = false;
     let mut past = false;
@@ -366,7 +376,7 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
         if let Some((block, column)) = &open {
             if now.column >= *column {
                 if matches!(block, Open::Tag) {
-                    past |= may_open(line, options);
+                    past |= tagged && may_open(line, options);
                 } else if block.ends_at(now.rest, now.column - column) {
                     open = None;
                     (apart, told) = (true, !sure);
@@ -447,6 +457,16 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
                 if items.is_empty() {
                     alone = untold;
                 }
+                // Where the content of an item starts that the line leaves here
+                // but not for the parser.
+                let mut near = 0;
+                if let Some(left) = items.get(kept)
+                    && left.slack > 0
+                    && left.column - left.slack as usize <= now.column
+                    && next.is_none()
+                {
+                    near = left.column - left.slack as usize;
+                }
                 items.truncate(kept);
                 let mut base = base;
                 while let Some((item, content)) = next {
@@ -477,12 +497,12 @@ fn list_breaks(text: &str, options: &ParseOptions) -> Vec<usize> {
                             idle = 0;
                         }
                         Start::Heading | Start::Html => (apart, told) = (true, true),
-                        Start::Block => open = Some((Open::Tag, base)),
+                        Start::Block => open = Some((Open::Tag, base.max(near))),
                         // It may be a paragraph's. What is not in an item is
                         // in neither that nor its HTML.
                         Start::Tag | Start::Long => {
                             certain = false;
-                            tag = base == 0;
+                            tag = base.max(near) == 0;
                             html = tag && (sure || tagged || past);
                             items.clear();
                         }
@@ -532,8 +552,12 @@ fn line_end(text: &str, at: usize) -> usize {
     text[at..].find('\n').map_or(text.len(), |end| at + end + 1)
 }
 
-/// Whether `line` starts an [`Open`] block in any container it may be in.
+/// Whether `line` starts an [`Open`] block in any container it may be in, but
+/// for a footnote.
 fn may_open(line: &str, options: &ParseOptions) -> bool {
+    if line.starts_with('[') {
+        return false;
+    }
     let content = strip_containers(line);
     may_start_block(content) && Open::new(content, options).is_some()
 }
@@ -544,11 +568,11 @@ fn may_open(line: &str, options: &ParseOptions) -> bool {
 fn next_opener(text: &str, mut at: usize, options: &ParseOptions) -> Option<usize> {
     loop {
         let hit = at + find_opener(&text.as_bytes()[at..])?;
-        let before = &text.as_bytes()[at..hit];
-        at += before
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |end| end + 1);
+        at += text[at..hit].rfind('\n').map_or(0, |end| end + 1);
+        // A long line is not read more than once for this.
+        if hit - at > 256 {
+            return Some(at);
+        }
         let end = text[hit..].find('\n').map(|end| hit + end + 1);
         // What is before the block on its line: containers' markers.
         let odd = text[at..hit].bytes().find(|b| {
@@ -645,12 +669,7 @@ pub(crate) fn html_end(line: &str) -> Option<&'static str> {
     let ends: &[&'static str] = match rest.as_bytes().first()? {
         b'?' => return Some("?>"),
         b'!' if rest.starts_with("!--") => return Some("-->"),
-        b'!' if rest
-            .get(..8)
-            .is_some_and(|start| start.eq_ignore_ascii_case("![cdata[")) =>
-        {
-            return Some("]]>");
-        }
+        b'!' if rest.starts_with("![CDATA[") => return Some("]]>"),
         b'!' if rest[1..].starts_with(|c: char| c.is_ascii_alphabetic()) => return Some(">"),
         b's' | b'S' => &["</script>", "</style>"],
         b'p' | b'P' => &["</pre>"],
@@ -661,10 +680,10 @@ pub(crate) fn html_end(line: &str) -> Option<&'static str> {
         let name = &end[2..end.len() - 1];
         rest.get(..name.len())
             .is_some_and(|start| start.eq_ignore_ascii_case(name))
-            && rest[name.len()..]
-                .chars()
-                .next()
-                .is_none_or(|c| c == '>' || c.is_whitespace())
+            && matches!(
+                rest.as_bytes().get(name.len()),
+                None | Some(b' ' | b'\t' | b'>')
+            )
     })
 }
 
@@ -676,15 +695,17 @@ fn has_html_end(line: &str, end: &str) -> bool {
     let (line, end) = (line.as_bytes(), end.as_bytes());
     (0..line.len()).step_by(32).any(|at| {
         // Without an early exit, this is a few instructions.
-        let is_end = |a: u8, b: u8| (a == b'<') & (b == b'/');
-        if let Some(part) = line[at..].first_chunk::<33>()
-            && (0..32).fold(0, |any, i| any | is_end(part[i], part[i + 1]) as u8) == 0
+        let is_end = |i: usize, part: &[u8]| {
+            (part[i] == b'<') & (part[i + 1] == b'/') & (part[i + 2] | 0x20 == end[2])
+        };
+        if let Some(part) = line[at..].first_chunk::<34>()
+            && (0..32).fold(0, |any, i| any | is_end(i, part) as u8) == 0
         {
             return false;
         }
         line[at..line.len().min(at + 31 + end.len())]
             .windows(end.len())
-            .any(|part| is_end(part[0], part[1]) && part.eq_ignore_ascii_case(end))
+            .any(|part| is_end(0, part) && part.eq_ignore_ascii_case(end))
     })
 }
 
@@ -1019,6 +1040,12 @@ mod tests {
             ("- a\n</b c>", true),
             ("<div>\n```\n", true),
             ("| - |\n- # a\n<br />", true),
+            // Nor does HTML with a fence in it, before a blank line.
+            ("- a\n<br />\n```\nx\n```\n\np\n2. b\n<br />", true),
+            ("- a\n<div>\n```\nx\n```\n</div>\n\np\n2. b\n<br />", true),
+            // An item goes on two columns in, though a tab is after its marker.
+            ("<b>a</b> b\n-\ta\n\n   <div>", true),
+            ("<b>a</b> b\n1.\ta\n\n   <div>", true),
             // The lines after these are in their HTML.
             ("- a\n<div>", false),
             ("- a\n<b>", false),
@@ -1246,6 +1273,8 @@ mod tests {
             ("<!-- a", Some("-->")),
             ("<?a", Some("?>")),
             ("<prex>", None),
+            ("<pre\u{a0}>", None),
+            ("<![cdata[ a", None),
             ("<pré>", None),
             ("<span>", None),
             ("<!", None),
