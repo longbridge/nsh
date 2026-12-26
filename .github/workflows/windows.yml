@@ -189,6 +189,7 @@ jobs:
           for file in context-menu hover keymap-defaults navigation storage; do
             run "examples/gallery/tests/$file.test.tsx"
           done
+          run crates/nsh-platform-windows/tests/host-input/Launch.test.tsx
 
       # The steps below build NSH's crates twice more. A pull request that
       # changes the lockfile also builds dependencies next to the ones it
