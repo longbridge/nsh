@@ -3171,19 +3171,46 @@ mod tests {
             assert_eq!(ints[18], multiline);
             ints[17]
         };
-        let mut config = InputConfig::default();
-        config.auto_correct = false;
-        assert_eq!(spell_for(config.clone()), 0, "unset follows autoCorrect");
-        config.spell_check = Some(true);
-        assert_eq!(spell_for(config.clone()), 1);
-        config.auto_correct = true;
-        config.spell_check = Some(false);
-        assert_eq!(spell_for(config.clone()), 0);
-        config.spell_check = Some(true);
-        config.secure = true;
-        assert_eq!(spell_for(config.clone()), 0, "a masked password");
-        config.secure = false;
-        config.auto_fill = AutoFill::Password;
-        assert_eq!(spell_for(config), 0, "a visible password");
+        assert_eq!(
+            spell_for(InputConfig {
+                auto_correct: false,
+                ..Default::default()
+            }),
+            0,
+            "unset follows autoCorrect"
+        );
+        assert_eq!(
+            spell_for(InputConfig {
+                spell_check: Some(true),
+                ..Default::default()
+            }),
+            1
+        );
+        assert_eq!(
+            spell_for(InputConfig {
+                auto_correct: true,
+                spell_check: Some(false),
+                ..Default::default()
+            }),
+            0
+        );
+        assert_eq!(
+            spell_for(InputConfig {
+                spell_check: Some(true),
+                secure: true,
+                ..Default::default()
+            }),
+            0,
+            "a masked password"
+        );
+        assert_eq!(
+            spell_for(InputConfig {
+                spell_check: Some(true),
+                auto_fill: AutoFill::Password,
+                ..Default::default()
+            }),
+            0,
+            "a visible password"
+        );
     }
 }
