@@ -189,11 +189,17 @@ pub(crate) struct SelRects {
 /// offset it was noted at.
 pub(super) type PageOffset = (Point<Points>, Points);
 
+/// A drag keeps the whole word or textblock it started on, even in reverse.
+#[derive(Debug, Clone, Copy)]
+enum DragOrigin {
+    Anchor(usize),
+    Unit { clicks: u32, range: (usize, usize) },
+}
+
 /// A press being dragged.
 #[derive(Debug, Clone)]
 struct Drag {
-    /// The selection's anchor.
-    anchor: usize,
+    origin: DragOrigin,
     /// The press in the content less the press in the root.
     shift: Point<Points>,
     /// The scroll offset at the press.
@@ -3338,7 +3344,7 @@ impl Rv {
                 modifiers.ctrl
             };
             *self.drag.borrow_mut() = Some(Drag {
-                anchor: selection.anchor(),
+                origin: DragOrigin::Anchor(selection.anchor()),
                 shift,
                 scroll,
                 moving: Some(Moving {
@@ -3383,22 +3389,24 @@ impl Rv {
                     TextSelection::with_affinity(head.clone(), head, side).into()
                 }
             }
-            (Hit::Text(p, _), 2) => match word_at(&doc, p) {
-                Some((a, b)) => TextSelection::create(&doc, a, Some(b)),
-                None => return,
-            },
             (Hit::Text(p, _), _) => {
-                let Ok(r) = doc.resolve(p) else { return };
-                if r.depth == 0 {
+                let Some((from, to)) = press_unit(&doc, p, clicks) else {
                     return;
-                }
-                TextSelection::create(&doc, r.start(r.depth), Some(r.end(r.depth)))
+                };
+                TextSelection::create(&doc, from, Some(to))
             }
         };
-        let anchor = selection.anchor();
+        let origin = if clicks > 1 && pressed_node.is_none() {
+            DragOrigin::Unit {
+                clicks,
+                range: (selection.from(), selection.to()),
+            }
+        } else {
+            DragOrigin::Anchor(selection.anchor())
+        };
         self.set_pointer_selection(selection, false);
         *self.drag.borrow_mut() = Some(Drag {
-            anchor,
+            origin,
             shift,
             scroll,
             moving: None,
@@ -3656,7 +3664,7 @@ impl Rv {
         // offset was noted moves the content under it.
         let scrolled = self.scroll_y.get_untracked() - scroll;
         *self.drag.borrow_mut() = Some(Drag {
-            anchor: pos,
+            origin: DragOrigin::Anchor(pos),
             shift: Point::new(shift.x, shift.y - scrolled),
             scroll: self.scroll_y.get_untracked(),
             moving: Some(Moving {
@@ -3797,7 +3805,14 @@ impl Rv {
         };
         let state = self.session.state();
         let doc = state.doc();
-        let (Ok(a), Ok(h)) = (doc.resolve(drag.anchor), doc.resolve(pos)) else {
+        let (anchor, head) = match drag.origin {
+            DragOrigin::Anchor(anchor) => (anchor, pos),
+            DragOrigin::Unit { clicks, range } => {
+                let under = press_unit(doc, pos, clicks).unwrap_or((pos, pos));
+                super::touch::sweep_selection(range, under)
+            }
+        };
+        let (Ok(a), Ok(h)) = (doc.resolve(anchor), doc.resolve(head)) else {
             return;
         };
         let current = state.selection();
@@ -5871,6 +5886,15 @@ fn spaceless_word_at(text: &str, off: usize) -> Option<(usize, usize)> {
     let word = nsh_core::words::spaceless_word_at(text, probe)?;
     let a = utf16_len(&text[..word.start]);
     Some((a, a + utf16_len(&text[word])))
+}
+
+/// The word or textblock under a double or triple press and its drag.
+fn press_unit(doc: &Node, pos: usize, clicks: u32) -> Option<(usize, usize)> {
+    if clicks == 2 {
+        return word_at(doc, pos);
+    }
+    let p = doc.resolve(pos).ok()?;
+    (p.depth > 0 && p.parent().is_textblock()).then(|| (p.start(p.depth), p.end(p.depth)))
 }
 
 /// The word at `pos` (document positions), for a double press.
