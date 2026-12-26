@@ -1,6 +1,6 @@
 //! Single-line inputs set their explicit `spellCheck` on the window's shared
-//! AppKit field editor, and an unset field gets AppKit's own state back
-//! instead of inheriting the previous field's value.
+//! AppKit field editor and restore its saved AppKit state once for an unset
+//! field, preserving a change made from AppKit's context menu.
 //!
 //! `NSH_INPUT_SPELLING_CHECK_ONLY=1` runs this check alone.
 
@@ -79,6 +79,15 @@ fn spelling(field: &NSTextField) -> bool {
         .isContinuousSpellCheckingEnabled()
 }
 
+fn set_spelling(field: &NSTextField, enabled: bool) {
+    field
+        .currentEditor()
+        .unwrap()
+        .downcast::<NSTextView>()
+        .unwrap()
+        .setContinuousSpellCheckingEnabled(enabled);
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -113,34 +122,51 @@ pub(super) fn run() {
 
     let unset = focus(&window, &root, "unset");
     let appkit_default = spelling(&unset);
+    // Check Spelling While Typing from AppKit's context menu.
+    let toggled = !appkit_default;
+    set_spelling(&unset, toggled);
     let on = focus(&window, &root, "on");
     assert!(spelling(&on), "explicit spellCheck on is not applied");
     let unset = focus(&window, &root, "unset");
     assert_eq!(
         spelling(&unset),
-        appkit_default,
-        "an unset field inherited the previous field's spellCheck"
+        toggled,
+        "an unset field lost AppKit's context-menu spelling setting"
     );
     let off = focus(&window, &root, "off");
     assert!(!spelling(&off), "explicit spellCheck off is not applied");
     let unset = focus(&window, &root, "unset");
     assert_eq!(
         spelling(&unset),
-        appkit_default,
+        toggled,
         "an unset field inherited spellCheck off"
     );
     let auto_correct_off = focus(&window, &root, "auto-correct-off");
     assert_eq!(
         spelling(&auto_correct_off),
-        appkit_default,
+        toggled,
         "unset single-line spellCheck must not follow autoCorrect"
     );
+    // Toggling again while unset updates the value the next override saves.
+    set_spelling(&auto_correct_off, appkit_default);
     let password = focus(&window, &root, "password");
     assert!(!spelling(&password), "a password must never check spelling");
+    let unset = focus(&window, &root, "unset");
+    assert_eq!(
+        spelling(&unset),
+        appkit_default,
+        "an unset field did not restore AppKit's latest state after a password"
+    );
     let on = focus(&window, &root, "on");
     assert!(
         spelling(&on),
         "explicit spellCheck on did not return after a password"
+    );
+    let unset = focus(&window, &root, "unset");
+    assert_eq!(
+        spelling(&unset),
+        appkit_default,
+        "an unset field inherited spellCheck on"
     );
     println!("input_spelling: ok");
     window.close();

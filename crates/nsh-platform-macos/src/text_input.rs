@@ -2890,11 +2890,10 @@ fn text_area_pasting(area: &TextArea, pasteboard: &NSPasteboard) -> bool {
 define_text_view!(
     /// The field editor of a single-line input ([`FieldCell`]): AppKit's
     /// shared one, but for pastes, which an input reports (`onPaste`). Its
-    /// ivars remember AppKit's own continuous spell-checking state as first
-    /// seen.
+    /// ivars own the spelling override state of this window's editor.
     #[unsafe(super(NSTextView, NSText, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Cell<Option<bool>>]
+    #[ivars = Cell<FieldSpelling>]
     #[name = "NshFieldEditor"]
     struct FieldEditor;
     surface = editor_surface;
@@ -3396,33 +3395,60 @@ impl AutomaticCorrections {
     }
 }
 
-/// Spelling for a single-line field: an explicit `spellCheck` or a password
-/// resolves from the config, else AppKit's own field-editor state (`None`
-/// when the editor is not the shared field editor).
-fn field_spelling(config: &InputConfig, appkit_default: Option<bool>) -> Option<bool> {
+/// Spelling a single-line field forces on the shared field editor: an
+/// explicit `spellCheck` or a password resolves from the config; `None` leaves
+/// the editor to AppKit's own state.
+fn field_spelling(config: &InputConfig) -> Option<bool> {
     if config.secure || config.visible_password() || config.spell_check.is_some() {
         Some(config.checks_spelling(Os::MacOs))
     } else {
-        appkit_default
+        None
     }
 }
 
-/// Applies spelling to a single-line field's editor, remembering AppKit's
-/// own state the first time the shared field editor is touched.
-fn apply_field_spelling(view: &NSTextView, config: &InputConfig) {
-    let default = view.downcast_ref::<FieldEditor>().map(|editor| {
-        if let Some(enabled) = editor.ivars().get() {
-            enabled
-        } else {
-            let enabled = view.isContinuousSpellCheckingEnabled();
-            editor.ivars().set(Some(enabled));
-            enabled
+/// The spelling override of a window's shared field editor: AppKit's own
+/// value is saved when an explicit or password field first overrides the
+/// editor, and restored once when an unset field takes it back. The state
+/// lives on the window's [`FieldEditor`], so closing the window drops it with
+/// the editor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FieldSpelling {
+    appkit: Option<bool>,
+}
+
+impl FieldSpelling {
+    /// The next state and the value to write to AppKit, if any. `required` is
+    /// the spelling NSH forces; `None` leaves an unset field to AppKit and
+    /// restores its saved value only while an override is active, so an
+    /// AppKit change made while no override is active stays.
+    fn plan(self, current: bool, required: Option<bool>) -> (Self, Option<bool>) {
+        match required {
+            Some(enabled) => {
+                let appkit = self.appkit.or(Some(current));
+                (Self { appkit }, (current != enabled).then_some(enabled))
+            }
+            None => match self.appkit {
+                Some(appkit) => (Self::default(), (current != appkit).then_some(appkit)),
+                None => (self, None),
+            },
         }
-    });
-    let Some(enabled) = field_spelling(config, default) else {
-        return;
-    };
-    if view.isContinuousSpellCheckingEnabled() != enabled {
+    }
+}
+
+/// Applies spelling to a single-line field's editor. An unset field leaves
+/// AppKit's state alone after any saved override was restored once.
+fn apply_field_spelling(view: &NSTextView, config: &InputConfig) {
+    let required = field_spelling(config);
+    if let Some(editor) = view.downcast_ref::<FieldEditor>() {
+        let current = view.isContinuousSpellCheckingEnabled();
+        let (state, write) = editor.ivars().get().plan(current, required);
+        editor.ivars().set(state);
+        if let Some(enabled) = write {
+            view.setContinuousSpellCheckingEnabled(enabled);
+        }
+    } else if let Some(enabled) = required
+        && view.isContinuousSpellCheckingEnabled() != enabled
+    {
         view.setContinuousSpellCheckingEnabled(enabled);
     }
 }
@@ -3516,7 +3542,7 @@ fn field_editor(mtm: MainThreadMarker, window: &objc2_app_kit::NSWindow) -> Reta
         {
             return editor.clone();
         }
-        let this = FieldEditor::alloc(mtm).set_ivars(Cell::new(None));
+        let this = FieldEditor::alloc(mtm).set_ivars(Cell::new(FieldSpelling::default()));
         // SAFETY: NSTextView's initializer (it makes its own text system).
         let editor: Retained<FieldEditor> =
             unsafe { msg_send![super(this), initWithFrame: ns_rect(0.0, 0.0, 0.0, 0.0)] };
@@ -6841,30 +6867,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn single_line_spelling_keeps_appkit_state_when_unset() {
+    fn single_line_spelling_overrides_only_explicit_and_passwords() {
         let mut config = InputConfig::default();
         config.auto_correct = false;
         assert_eq!(
-            field_spelling(&config, Some(true)),
-            Some(true),
-            "unset keeps AppKit's own state, not autoCorrect"
-        );
-        assert_eq!(
-            field_spelling(&config, None),
+            field_spelling(&config),
             None,
-            "a non-field editor is left alone"
+            "unset leaves AppKit's own state, not autoCorrect"
         );
         config.spell_check = Some(true);
-        assert_eq!(field_spelling(&config, Some(false)), Some(true));
+        assert_eq!(field_spelling(&config), Some(true));
         config.spell_check = Some(false);
         config.auto_correct = true;
-        assert_eq!(field_spelling(&config, Some(true)), Some(false));
+        assert_eq!(field_spelling(&config), Some(false));
         config.spell_check = Some(true);
         config.secure = true;
-        assert_eq!(field_spelling(&config, Some(true)), Some(false));
+        assert_eq!(field_spelling(&config), Some(false));
         config.secure = false;
         config.auto_fill = nsh_core::AutoFill::Password;
-        assert_eq!(field_spelling(&config, Some(true)), Some(false));
+        assert_eq!(field_spelling(&config), Some(false));
+    }
+
+    #[test]
+    fn field_spelling_saves_once_and_restores_once() {
+        // An unset field preserves an AppKit setting changed from the context
+        // menu, and a later style update does not write anything back.
+        let (state, write) = FieldSpelling::default().plan(true, None);
+        assert_eq!(state, FieldSpelling::default());
+        assert_eq!(write, None);
+
+        // The first explicit field saves AppKit's current value. Repeated
+        // updates of the explicit field keep that saved value.
+        let (state, write) = FieldSpelling::default().plan(false, Some(true));
+        assert_eq!(state.appkit, Some(false));
+        assert_eq!(write, Some(true));
+        let (state, write) = state.plan(true, Some(true));
+        assert_eq!(state.appkit, Some(false));
+        assert_eq!(write, None);
+        let (state, write) = state.plan(true, Some(false));
+        assert_eq!(state.appkit, Some(false));
+        assert_eq!(write, Some(false));
+
+        // An unset field restores the saved value once; later updates leave
+        // AppKit's value alone again.
+        let (state, write) = state.plan(false, None);
+        assert_eq!(state, FieldSpelling::default());
+        assert_eq!(write, Some(false));
+        let (state, write) = state.plan(true, None);
+        assert_eq!(state, FieldSpelling::default());
+        assert_eq!(write, None);
+
+        // An explicit field that becomes unset while focused restores the
+        // value saved before its first override.
+        let (state, write) = FieldSpelling::default().plan(true, Some(false));
+        assert_eq!(state.appkit, Some(true));
+        assert_eq!(write, Some(false));
+        let (state, write) = state.plan(false, None);
+        assert_eq!(state, FieldSpelling::default());
+        assert_eq!(write, Some(true));
+        assert_eq!(
+            FieldSpelling::default(),
+            FieldSpelling { appkit: None },
+            "a new window's editor starts with no saved override"
+        );
     }
 
     #[test]
