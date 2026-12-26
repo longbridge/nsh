@@ -1255,9 +1255,9 @@ pub struct CrossScroll<V> {
     /// the view rests while the fingers hardly move along it.
     gated: bool,
     /// The scroll views across it where the scroll began, innermost first,
-    /// and whether each shares a scroll (once the direction counts, those
-    /// that do), without those [`Self::leave`] forgot.
-    across: Vec<(V, bool)>,
+    /// and what each takes of a scroll (once the direction counts, those
+    /// that share one), without those [`Self::leave`] forgot.
+    across: Vec<(V, ScrollShare)>,
     /// The one that joined.
     joined: Option<V>,
     /// It was removed: its axis rests for the rest of the scroll.
@@ -1331,12 +1331,12 @@ impl<V: Clone> CrossScroll<V> {
         let Some(horizontal) = axis(target).filter(|_| first != ScrollShare::Both) else {
             return Self::default();
         };
-        let across: Vec<(V, bool)> = views
+        let across: Vec<(V, ScrollShare)> = views
             .into_iter()
             .filter(|v| axis(v) == Some(!horizontal))
             .map(|v| {
-                let shares = share(&v) == ScrollShare::Axis;
-                (v, shares)
+                let share = share(&v);
+                (v, share)
             })
             .collect();
         Self {
@@ -1376,13 +1376,14 @@ impl<V: Clone> CrossScroll<V> {
                 return CrossStep::own(if rests { Point::default() } else { own });
             }
             // The event that ends the slop brings what came before it too.
-            let (first, other) = self.split(self.moved);
+            let moved = self.moved;
+            let (first, other) = self.split(moved);
             let length = |p: Point<Points>| p.x.0.abs() + p.y.0.abs();
             let turns = length(other) > length(first);
             if turns && let Some(view) = self.turn(other, &takes) {
                 return CrossStep {
                     turned: Some(view),
-                    ..CrossStep::own(other)
+                    ..CrossStep::own(self.split(moved).0)
                 };
             }
             let alone = self.alone;
@@ -1390,7 +1391,8 @@ impl<V: Clone> CrossScroll<V> {
                 self.gated = turns;
                 own = first;
             }
-            self.across.retain(|(_, shares)| *shares && !alone);
+            let shares = |share| share == ScrollShare::Axis && !alone;
+            self.across.retain(|&(_, share)| shares(share));
             across = other;
         }
         if self.rests() {
@@ -1420,13 +1422,14 @@ impl<V: Clone> CrossScroll<V> {
     }
 
     /// The view that has a scroll that went `by` across the first one, if
-    /// one of the two shares none: it alone, from now on.
+    /// one of the two shares none: it alone, from now on, and along both
+    /// axes if its content zooms.
     fn turn(&mut self, by: Point<Points>, takes: impl Fn(&V, Point<Points>) -> bool) -> Option<V> {
         let next = self.across.iter().find(|(v, _)| takes(v, by));
-        let (view, _) = next.filter(|(_, shares)| self.alone || !shares)?;
-        let view = view.clone();
+        let (view, share) = next.filter(|(_, s)| self.alone || *s != ScrollShare::Axis)?;
+        let (view, both) = (view.clone(), *share == ScrollShare::Both);
         *self = Self {
-            horizontal: self.horizontal.map(|h| !h),
+            horizontal: self.horizontal.filter(|_| !both).map(|h| !h),
             alone: true,
             slop: self.slop,
             ..Self::default()
@@ -2710,6 +2713,14 @@ mod tests {
         assert_eq!(scroll(&[still, PAGE], &aside), ("page", (0.0, 5.0)));
         let end = ("page", false, false, ScrollShare::Axis);
         assert_eq!(scroll(&[PAGER, end], &down), ("pager", (0.0, 0.0)));
+        // A picture that zooms, on a page that turns: it goes both ways, as
+        // when the scroll begins on it.
+        let picture = ("picture", false, true, ScrollShare::Both);
+        let slanted = [(1.0, 0.0), (0.0, 2.0), (1.0, 6.0), (5.0, 12.0)];
+        assert_eq!(
+            scroll(&[picture, PAGER], &slanted),
+            ("picture", (7.0, 20.0))
+        );
     }
 
     #[test]
