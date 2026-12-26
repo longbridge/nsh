@@ -890,20 +890,16 @@ mod imp {
             // placed yet (no frame) draws nothing.
             let cut = (!clip).then(|| {
                 // Glyphs in a tight line and underlines may reach past it.
-                graphene::Rect::new(
-                    0.0,
-                    -above,
-                    state.frame.size.width.0,
-                    state.frame.size.height.0 + above + below,
-                )
+                let size = state.frame.size;
+                [0.0, -above, size.width.0, size.height.0 + below]
             });
-            if let Some(cut) = &cut {
-                snapshot.push_clip(cut);
+            if let Some([left, top, right, bottom]) = cut {
+                snapshot.push_clip(&graphene::Rect::new(left, top, right - left, bottom - top));
             }
             crate::shader::draw(snapshot, &state);
             crate::gpu::draw(snapshot, &state);
             crate::decor::draw_text_background(snapshot, &state);
-            crate::text::draw(snapshot, &state, cut.as_ref());
+            crate::text::draw(snapshot, &state, cut);
             // The surface's own scale, fractional ones included.
             let scale = inherited_scale(&obj, self.resized.borrow().is_some()) as f64;
             crate::image::draw(snapshot, &state, scale as f32);

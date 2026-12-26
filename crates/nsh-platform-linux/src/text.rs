@@ -2809,8 +2809,8 @@ pub(crate) struct DrawnText {
     pub(crate) layout: TextLayout,
     /// The render node, built on first draw.
     node: OnceCell<Option<gsk::RenderNode>>,
-    /// `node` with its shadow, inside which a cut may be ([`draw_shadowed`]).
-    shadowed: Cell<Option<gsk::RenderNode>>,
+    /// `node` with its shadow, built on first draw ([`draw_shadowed`]).
+    shadowed: Cell<Option<Box<Shadowed>>>,
     /// The glyphs in opaque colors, the mask of `backgroundClip: "text"`,
     /// built on first draw.
     mask: OnceCell<Option<gsk::RenderNode>>,
@@ -2938,14 +2938,17 @@ fn layout_vertical_overflow(
 }
 
 /// How far past the top, right, bottom and left of the glyphs that cast it
-/// a text's shadow may paint (points); `None` without one.
+/// the text's shadow may paint (points); `None` without one.
 pub(crate) fn shadow_overflow(state: &ViewState) -> Option<[f32; 4]> {
-    let shadow = state.text.as_ref()?.text.shadow?;
+    Some(shadow_reach(state.text.as_ref()?.text.shadow?))
+}
+
+fn shadow_reach(shadow: nsh_core::TextShadow) -> [f32; 4] {
     // GSK blurs with three box filters, 1.41 times the radius in all, and
     // bounds its node at whole points.
     let blur = shadow.radius.0.max(0.0) * 1.5;
     let (dx, dy) = (shadow.offset_x.0, shadow.offset_y.0);
-    Some([blur - dy, blur + dx, blur + dy, blur - dx].map(|v| v.max(0.0).ceil()))
+    [blur - dy, blur + dx, blur + dy, blur - dx].map(|v| v.max(0.0).ceil())
 }
 
 /// Paints the view's background (`paint`) inside its text's glyphs only,
@@ -2978,7 +2981,7 @@ pub(crate) fn draw_clipped_background(
 
 /// Draws the text. `cut` is the clip of the view's own content, the
 /// innermost one of `snapshot`, unless the view clips its children too.
-pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<&graphene::Rect>) {
+pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<Edges>) {
     let Some(drawn) = &state.text else { return };
     if drawn.text.has_backgrounds()
         && let Some(layout) = drawn.layout.downcast::<LinuxLayout>()
@@ -3027,6 +3030,35 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, cut: Option<&gra
     }
 }
 
+/// The left, top, right and bottom edges of a rectangle (points).
+pub(crate) type Edges = [f32; 4];
+
+/// The cut of a text that has none.
+const UNCUT: Edges = [
+    f32::NEG_INFINITY,
+    f32::NEG_INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+];
+
+fn contains(outer: &Edges, inner: &Edges) -> bool {
+    outer[0] <= inner[0] && outer[1] <= inner[1] && inner[2] <= outer[2] && inner[3] <= outer[3]
+}
+
+fn rect([left, top, right, bottom]: Edges) -> graphene::Rect {
+    graphene::Rect::new(left, top, right - left, bottom - top)
+}
+
+/// A text's node with its shadow.
+struct Shadowed {
+    node: gsk::RenderNode,
+    /// What its glyphs paint in, a point less on every side: GSK's bounds of
+    /// them are a pixel wider.
+    glyphs: Edges,
+    /// The cut around the glyphs, inside the shadow, or [`UNCUT`].
+    cut: Edges,
+}
+
 /// Draws `glyphs`, the node of `drawn`, and their shadow. The shadow reaches
 /// past `cut`, as in a browser, so the cut goes around the glyphs instead: a
 /// line it hides casts none.
@@ -3036,45 +3068,60 @@ fn draw_shadowed(
     drawn: &DrawnText,
     glyphs: &gsk::RenderNode,
     shadow: nsh_core::TextShadow,
-    cut: Option<&graphene::Rect>,
+    cut: Option<Edges>,
 ) {
-    // Glyphs inside it need none, whatever the view's size (GSK's bounds of
-    // them are a pixel wider).
-    let inner = cut.filter(|cut| !cut.inset_r(-1.0, -1.0).contains_rect(&glyphs.bounds()));
-    let current = |node: &gsk::RenderNode| {
-        let child = node.downcast_ref::<gsk::ShadowNode>().map(|n| n.child());
-        child.is_some_and(|child| match inner {
-            None => child.as_ptr() == glyphs.as_ptr(),
-            Some(cut) => {
-                child.as_ptr() != glyphs.as_ptr()
-                    && (child.downcast_ref::<gsk::ClipNode>()).is_some_and(|n| n.clip() == *cut)
-            }
-        })
-    };
-    let node = drawn.shadowed.take().filter(current).unwrap_or_else(|| {
+    let built = drawn.shadowed.take();
+    let bounds = built.as_ref().map_or_else(
+        || {
+            let b = glyphs.bounds();
+            let (x, y) = (b.x(), b.y());
+            [x + 1.0, y + 1.0, x + b.width() - 1.0, y + b.height() - 1.0]
+        },
+        |built| built.glyphs,
+    );
+    // Glyphs inside the cut need none, whatever the view's size.
+    let inner = cut.filter(|cut| !contains(cut, &bounds)).unwrap_or(UNCUT);
+    let built = built.filter(|built| built.cut == inner).unwrap_or_else(|| {
         let shadow = [gsk::Shadow::new(
             crate::decor::rgba(shadow.color),
             shadow.offset_x.0,
             shadow.offset_y.0,
             shadow.radius.0,
         )];
-        match inner {
-            Some(cut) => gsk::ShadowNode::new(gsk::ClipNode::new(glyphs, cut), &shadow),
-            None => gsk::ShadowNode::new(glyphs, &shadow),
-        }
-        .upcast()
+        let node = if inner == UNCUT {
+            gsk::ShadowNode::new(glyphs, &shadow)
+        } else {
+            gsk::ShadowNode::new(gsk::ClipNode::new(glyphs, &rect(inner)), &shadow)
+        };
+        Box::new(Shadowed {
+            node: node.upcast(),
+            glyphs: bounds,
+            cut: inner,
+        })
     });
-    match cut {
-        // Out of the clip around the view's content, and back in for what
-        // the view draws next.
-        Some(cut) if !cut.contains_rect(&node.bounds()) => {
-            snapshot.pop();
-            append(snapshot, state, &node);
-            snapshot.push_clip(cut);
-        }
-        _ => append(snapshot, state, &node),
+    // Out of the clip around the view's content if the shadow crosses it, and
+    // back in for what the view draws next.
+    let crossed = cut.filter(|cut| {
+        let [top, right, bottom, left] = shadow_reach(shadow);
+        let [x0, y0, x1, y1] = bounds;
+        !contains(
+            cut,
+            &[
+                x0 - 1.0 - left,
+                y0 - 1.0 - top,
+                x1 + 1.0 + right,
+                y1 + 1.0 + bottom,
+            ],
+        )
+    });
+    if crossed.is_some() {
+        snapshot.pop();
     }
-    drawn.shadowed.set(Some(node));
+    append(snapshot, state, &built.node);
+    if let Some(cut) = crossed {
+        snapshot.push_clip(&rect(cut));
+    }
+    drawn.shadowed.set(Some(built));
 }
 
 /// Appends the text's node in the color it has now.
@@ -5436,10 +5483,14 @@ mod tests {
             two.state_mut().frame = crate::gtk_test::frame(0.0, 0.0, tall.0, tall.1);
             let fresh = shadowed("MgM\nMgM", shadow, Some(tall), |_| {});
             assert!(painted(|s| two.draw(s)) == painted(|s| fresh.draw(s)));
-            // Or starts to clip.
-            two.state_mut().style.overflow_hidden = true;
-            fresh.state_mut().style.overflow_hidden = true;
-            assert!(painted(|s| two.draw(s)) == painted(|s| fresh.draw(s)));
+            // Or starts to clip its shadow too.
+            let view = shadowed("MgM\nMgM", shadow, Some(frame), |_| {});
+            painted(|s| view.draw(s));
+            view.state_mut().style.overflow_hidden = true;
+            let fresh = shadowed("MgM\nMgM", shadow, Some(frame), |s| {
+                s.style.overflow_hidden = true;
+            });
+            assert!(painted(|s| view.draw(s)) == painted(|s| fresh.draw(s)));
         });
     }
 
