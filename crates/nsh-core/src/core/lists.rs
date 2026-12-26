@@ -302,6 +302,8 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.hidden_in_text = hidden;
+        self.selected_texts_changed(key);
+        let node = &self.nodes[key as usize];
         if !node.created {
             // Its new view gets both (`ensure_created`).
             return;
@@ -322,6 +324,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.spare = spare;
+        self.selected_texts_changed(key);
         // A spare cell shows no row for views to follow (`follow.rs`).
         self.follow_changed |= !self.followers.is_empty();
         let node = &self.nodes[key as usize];

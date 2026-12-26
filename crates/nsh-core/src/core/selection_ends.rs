@@ -147,24 +147,143 @@ impl<M: TextEngine> Core<M> {
         AreaTexts { listed, continues }
     }
 
-    /// Every text of selectable view `area` when its platform lacks some:
-    /// texts far from the viewport have no native view (`cull.rs`), and a
-    /// copy made of the mounted ones would leave them out. `None` when all
-    /// are mounted, or a [document](crate::selection::SelectionDocument)
-    /// has the area's lines. The rows of a virtual list that are not
-    /// rendered are no texts yet, and are left out.
+    /// Every text of selectable view `area` when its platform lacks some of
+    /// those a selection of `reach` takes: texts far from the viewport have
+    /// no native view (`cull.rs`), and a copy made of the mounted ones would
+    /// leave them out. `None` when it has them all, or a
+    /// [document](crate::selection::SelectionDocument) has the area's
+    /// lines. The rows of a virtual list that are not rendered are no texts
+    /// yet, and are left out.
     #[doc(hidden)]
-    pub fn area_texts(&self, area: NodeId) -> Option<AreaTexts> {
+    pub fn area_texts(&self, area: NodeId, reach: Reach) -> Option<AreaTexts> {
+        if !self.culls_now() {
+            return None;
+        }
         let key = self.key(area).ok()?;
         let props = self.nodes[key as usize].props.as_ref();
         if props.is_some_and(|p| p.selection_document.is_some()) {
             return None;
         }
-        let listed = list_texts(&Nodes(self), &key);
-        listed
-            .iter()
-            .any(|t| !self.nodes[t.view as usize].created)
-            .then(|| self.texts_in(listed))
+        let mut lacks = false;
+        self.walk_reach(key, reach, &mut |key| {
+            let node = &self.nodes[key as usize];
+            lacks = node.kind == Kind::Text && !node.created;
+            lacks
+        });
+        lacks.then(|| self.texts_in(list_texts(&Nodes(self), &key)))
+    }
+
+    /// Hands `visit` the shown nodes of `area` a selection of `reach` takes,
+    /// and rows still waiting as placeholders, until it returns true. Of a
+    /// range only what lies between its ends is looked at, not the page
+    /// around it; nothing when an end is not in the area.
+    fn walk_reach(&self, area: Key, reach: Reach, visit: &mut impl FnMut(Key) -> bool) {
+        let Reach::Between(ends) = reach else {
+            self.walk_shown(area, visit);
+            return;
+        };
+        let [Some(anchor), Some(focus)] = ends.map(|end| self.path_in(area, end)) else {
+            return;
+        };
+        let shared = anchor.iter().zip(&focus).take_while(|(a, b)| a == b);
+        let shared = shared.count();
+        let around = anchor[shared - 1];
+        let (Some(&a), Some(&f)) = (anchor.get(shared), focus.get(shared)) else {
+            // One text, or one inside the other (an attachment's).
+            self.walk_shown(around, visit);
+            return;
+        };
+        let children = &self.nodes[around as usize].children;
+        let place = |key| children.iter().position(|&c| c == key);
+        let (Some(at_a), Some(at_f)) = (place(a), place(f)) else {
+            return;
+        };
+        let (low, high) = (at_a.min(at_f), at_a.max(at_f));
+        // Cells are among a list's children in no order.
+        let between = if self.nodes[around as usize].list.is_some() {
+            &children[..]
+        } else {
+            &children[low + 1..high]
+        };
+        for &child in between {
+            if child != a && child != f && self.walk_shown(child, visit) {
+                return;
+            }
+        }
+        // Beside each end, what comes after the first and before the last.
+        let anchor_first = (at_a < at_f) != self.stacks_up(around);
+        for (path, after) in [(&anchor, anchor_first), (&focus, !anchor_first)] {
+            for level in shared..path.len() {
+                let Some(&inner) = path.get(level + 1) else {
+                    if self.walk_shown(path[level], visit) {
+                        return;
+                    }
+                    break;
+                };
+                let node = &self.nodes[path[level] as usize];
+                let Some(at) = node.children.iter().position(|&c| c == inner) else {
+                    return;
+                };
+                let beside = if node.list.is_some() {
+                    &node.children[..]
+                } else if after != self.stacks_up(path[level]) {
+                    &node.children[at + 1..]
+                } else {
+                    &node.children[..at]
+                };
+                for &child in beside {
+                    if child != inner && self.walk_shown(child, visit) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hands `visit` `root` and what it shows ([`Nodes`]) until it returns
+    /// true; whether it did.
+    fn walk_shown(&self, root: Key, visit: &mut impl FnMut(Key) -> bool) -> bool {
+        let tree = Nodes(self);
+        let mut stack = vec![root];
+        while let Some(key) = stack.pop() {
+            let node = &self.nodes[key as usize];
+            if !node.placeholder && tree.hidden(&key) {
+                continue;
+            }
+            if visit(key) {
+                return true;
+            }
+            stack.extend(node.children.iter().rev().filter(|&&child| {
+                let child = &self.nodes[child as usize];
+                !child.is_overlay() && !child.kind.is_root()
+            }));
+        }
+        false
+    }
+
+    /// The nodes from `area` down to text `end`; `None` when it is not in it.
+    fn path_in(&self, area: Key, end: u64) -> Option<Vec<Key>> {
+        let mut key = self.key(end.try_into().ok()?).ok()?;
+        let mut path = vec![key];
+        while key != area {
+            key = self.nodes[key as usize].parent;
+            if key == NO_KEY {
+                return None;
+            }
+            path.push(key);
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    /// Whether the last child of `key` shows above the first
+    /// (`flex-direction: column-reverse`): the texts are listed that way.
+    fn stacks_up(&self, key: Key) -> bool {
+        let children = &self.nodes[key as usize].children;
+        let frame = |child: Option<&Key>| child.map(|&c| self.nodes[c as usize].frame);
+        frame(children.first())
+            .zip(frame(children.last()))
+            .is_some_and(|(first, last)| last.top() < first.top() && last.bottom() <= first.top())
     }
 
     /// Whether some content may have no native view for being far from its
@@ -188,26 +307,12 @@ impl<M: TextEngine> Core<M> {
             return false;
         };
         let mut rows = Vec::new();
-        // How many of the two ends the walk, in document order, passed.
-        let mut passed = 0;
-        let mut stack = vec![area];
-        while let Some(key) = stack.pop() {
-            let node = &self.nodes[key as usize];
-            if let Reach::Between(ends) = reach {
-                passed += ends.iter().filter(|&&e| e == u64::from(node.id)).count();
-                if passed == ends.len() {
-                    break;
-                }
-            }
-            if !node.placeholder {
-                stack.extend(node.children.iter().rev());
-            } else if reach == Reach::All || passed > 0 {
+        self.walk_reach(area, reach, &mut |key| {
+            if self.nodes[key as usize].placeholder {
                 rows.push(key);
             }
-        }
-        if matches!(reach, Reach::Between(ends) if passed < ends.len()) {
-            return false;
-        }
+            false
+        });
         for &row in &rows {
             self.ask_row(row);
         }
@@ -216,23 +321,37 @@ impl<M: TextEngine> Core<M> {
 
     /// Completes the `text` and `start` of selectable view `area`'s
     /// `onSelectionChange`, which its platform made of the mounted texts,
-    /// when others of the area are selected too ([`Core::area_texts`]).
-    /// The engine calls it before [`Core::name_selection_ends`].
+    /// when others are selected too ([`Core::area_texts`]). The engine calls
+    /// it before [`Core::name_selection_ends`].
     #[doc(hidden)]
-    pub fn complete_selection(&self, area: NodeId, payload: &mut EventPayload) {
+    pub fn complete_selection(&mut self, area: NodeId, payload: &mut EventPayload) {
+        let whole = self.whole_selection.take().filter(|w| w.area == area);
         let EventPayload::Map(fields) = payload else {
             return;
         };
         let [Some((anchor, from)), Some((focus, to))] = end_nodes(fields) else {
             return;
         };
-        let Some(texts) = self.area_texts(area) else {
-            return;
-        };
         let mut model = SelectionModel::new();
-        if to == ALL {
-            model.select_all(&texts);
+        let (text, start) = if to == ALL {
+            let Some(whole) = self.whole_selection(area, whole) else {
+                return;
+            };
+            // The ends are the page's, not those of what is mounted.
+            for (key, value) in &mut *fields {
+                let end = END_FIELDS.iter().position(|(node, _)| node == key);
+                if let Some(id) = end.and_then(|end| whole.ends.get(end)) {
+                    *value = PayloadValue::Number(f64::from(*id));
+                }
+            }
+            let text = whole.text.clone();
+            self.whole_selection = Some(whole);
+            (text, 0)
         } else {
+            let reach = Reach::Between([u64::from(anchor), u64::from(focus)]);
+            let Some(texts) = self.area_texts(area, reach) else {
+                return;
+            };
             let at = |node| texts.listed.iter().position(|t| t.view == node);
             let (Some(anchor), Some(focus)) = (at(anchor), at(focus)) else {
                 return;
@@ -242,16 +361,79 @@ impl<M: TextEngine> Core<M> {
                 TextPosition::new(anchor, from),
                 TextPosition::new(focus, to),
             );
-        }
+            (model.text(&texts), model.start_offset(&texts))
+        };
+        let mut text = Some(text);
         for (key, value) in fields {
             match *key {
-                "text" => *value = PayloadValue::Str(model.text(&texts)),
-                "start" => {
-                    *value = PayloadValue::Number(f64::from(model.start_offset(&texts)));
-                }
+                "text" => *value = PayloadValue::Str(text.take().unwrap_or_default()),
+                "start" => *value = PayloadValue::Number(f64::from(start)),
                 _ => {}
             }
         }
+    }
+
+    /// All of `area`'s texts, everything being selected, when its platform
+    /// lacks some: `before`, what was made for the last report, while none
+    /// changed ([`Core::selected_texts_changed`]). Each scroll step reports,
+    /// for the views it makes, and changes no text.
+    fn whole_selection(
+        &self,
+        area: NodeId,
+        before: Option<WholeSelection>,
+    ) -> Option<WholeSelection> {
+        if let Some(whole) = before.as_ref().filter(|w| !w.stale) {
+            debug_assert_eq!(whole.area, area);
+            return before;
+        }
+        let texts = self.area_texts(area, Reach::All)?;
+        let mut model = SelectionModel::new();
+        model.select_all(&texts);
+        let text = model.text(&texts);
+        Some(WholeSelection {
+            area,
+            stale: false,
+            ends: [texts.listed.first()?.view, texts.listed.last()?.view],
+            told: before.filter(|w| w.text == text).and_then(|w| w.told),
+            text,
+        })
+    }
+
+    /// Something of `key` or in it changed that a copy of it may show: its
+    /// characters, whether it shows, its children, or how high it is.
+    #[inline]
+    pub(super) fn selected_texts_changed(&mut self, key: Key) {
+        if let Some(whole) = self.whole_selection.as_ref().filter(|w| !w.stale)
+            && self
+                .key(whole.area)
+                .is_ok_and(|area| self.is_within(key, area) || self.is_within(area, key))
+            && let Some(whole) = &mut self.whole_selection
+        {
+            whole.stale = true;
+        }
+    }
+
+    /// Whether `area`'s listener heard `payload`, completed and named, as it
+    /// is: everything stays selected, and only the views that show it came
+    /// and went.
+    #[doc(hidden)]
+    pub fn told_selection(&mut self, area: NodeId, payload: &EventPayload) -> bool {
+        let Some(whole) = self.whole_selection.as_mut().filter(|w| w.area == area) else {
+            return false;
+        };
+        let EventPayload::Map(fields) = payload else {
+            return false;
+        };
+        let rest = fields.iter().filter(|(key, _)| *key != "text");
+        if whole
+            .told
+            .as_ref()
+            .is_some_and(|t| t.iter().eq(rest.clone()))
+        {
+            return true;
+        }
+        whole.told = Some(rest.cloned().collect());
+        false
     }
 
     /// The list item around text node `text` that names a selection's end
@@ -304,6 +486,21 @@ impl<M: TextEngine> Core<M> {
     }
 }
 
+/// What a view whose texts are all selected last reported, some of them
+/// with no native view ([`Core::complete_selection`]).
+#[derive(Debug)]
+pub(super) struct WholeSelection {
+    area: NodeId,
+    /// A text of it may have changed since.
+    stale: bool,
+    /// The copy of them.
+    text: String,
+    /// The first and the last of them.
+    ends: [NodeId; 2],
+    /// The other fields its listener heard.
+    told: Option<Vec<(&'static str, PayloadValue)>>,
+}
+
 /// The text node and the offset of each end a platform reported
 /// ([`END_FIELDS`]).
 fn end_nodes(fields: &[(&'static str, PayloadValue)]) -> [Option<(NodeId, u32)>; 2] {
@@ -318,4 +515,243 @@ fn end_nodes(fields: &[(&'static str, PayloadValue)]) -> [Option<(NodeId, u32)>;
 
 fn utf16_len(text: &str) -> u32 {
     text.encode_utf16().count() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        StyleValue, TextLayout,
+        geometry::{Size, px},
+        ops::{Op, Tag},
+        selection::end_fields,
+        style::{Style, StylePatch},
+    };
+
+    const ROOT: NodeId = 1;
+    const HEADER: NodeId = 2;
+    const SCROLL: NodeId = 3;
+    const SECTIONS: u32 = 60;
+
+    struct Fixed;
+
+    impl TextEngine for Fixed {
+        type Prepared = ();
+
+        fn prepare(&self, _: &AttributedText) {}
+
+        fn measure(&self, _: &(), _: Option<Points>) -> Size<Points> {
+            Size::new(px(48.0), px(16.0))
+        }
+
+        fn layout(&self, _: &(), _: Size<Points>) -> TextLayout {
+            TextLayout(Arc::new(()))
+        }
+    }
+
+    /// The `n`th text of section `section`, and of the page in its order.
+    fn text_id(section: u32, n: u32) -> NodeId {
+        1000 + section * 10 + n
+    }
+
+    fn create(c: &mut Core<Fixed>, parent: NodeId, id: NodeId, style: &[(&str, StyleValue<'_>)]) {
+        let tag = match id {
+            SCROLL => Tag::Scroll,
+            900.. => Tag::Text,
+            _ => Tag::View,
+        };
+        c.apply(Op::Create { id, tag }).unwrap();
+        let mut own = Box::<Style>::default();
+        let mut patch = StylePatch::default();
+        for &(k, v) in style {
+            patch.set(&mut own, k, v).unwrap();
+        }
+        let style = own;
+        c.apply(Op::SetStyle { id, style, patch }).unwrap();
+        insert(c, parent, id);
+    }
+
+    fn insert(c: &mut Core<Fixed>, parent: NodeId, child: NodeId) {
+        let before = None;
+        c.apply(Op::Insert {
+            parent,
+            child,
+            before,
+        })
+        .unwrap();
+    }
+
+    /// The characters of text `id`.
+    fn characters(id: NodeId) -> NodeId {
+        10_000 + id
+    }
+
+    fn create_text(c: &mut Core<Fixed>, parent: NodeId, id: NodeId) {
+        create(c, parent, id, &[]);
+        let text = format!("text {id}").into();
+        let own = characters(id);
+        c.apply(Op::CreateText { id: own, text }).unwrap();
+        insert(c, id, own);
+    }
+
+    /// A header, and a scroll view of sections of three texts each, stacked
+    /// down, up or in a row.
+    fn page(direction: &str) -> Core<Fixed> {
+        let mut c = Core::new(Fixed, Size::new(px(400.0), px(300.0)));
+        create(&mut c, ROOT, HEADER, &[]);
+        create_text(&mut c, HEADER, 900);
+        create(
+            &mut c,
+            ROOT,
+            SCROLL,
+            &[("height", StyleValue::Number(200.0))],
+        );
+        create(
+            &mut c,
+            SCROLL,
+            4,
+            &[("flexDirection", StyleValue::Str(direction))],
+        );
+        for section in 0..SECTIONS {
+            let direction = ["column", "column-reverse", "row"][section as usize % 3];
+            create(
+                &mut c,
+                4,
+                100 + section,
+                &[("flexDirection", StyleValue::Str(direction))],
+            );
+            for n in 0..3 {
+                create_text(&mut c, 100 + section, text_id(section, n));
+            }
+        }
+        let _ = c.commit();
+        c
+    }
+
+    fn scroll_to(c: &mut Core<Fixed>, y: f32) {
+        c.set_scroll_offset(SCROLL, point(px(0.0), px(y)), 0);
+        let _ = c.commit();
+    }
+
+    /// A range lacks texts exactly when one listed between its ends has no
+    /// view, whatever way the page stacks; and only what is there is looked
+    /// at.
+    #[test]
+    fn a_selection_lacks_only_texts_between_its_ends() {
+        for direction in ["column", "column-reverse"] {
+            let mut c = page(direction);
+            for y in [0.0, 700.0, 1500.0] {
+                scroll_to(&mut c, y);
+                let area = c.key(SCROLL).unwrap();
+                let listed = list_texts(&Nodes(&c), &area);
+                assert_eq!(listed.len(), 3 * SECTIONS as usize);
+                let made = |i: usize| c.nodes[listed[i].view as usize].created;
+                assert!((0..listed.len()).any(made));
+                assert!(!(0..listed.len()).all(made));
+                for i in (0..listed.len()).step_by(11) {
+                    for j in (i..listed.len()).step_by(4) {
+                        let [first, last] =
+                            [i, j].map(|i| u64::from(c.nodes[listed[i].view as usize].id));
+                        let mut looked = Vec::new();
+                        for ends in [[first, last], [last, first]] {
+                            looked.clear();
+                            c.walk_reach(area, Reach::Between(ends), &mut |key| {
+                                looked.extend(listed.iter().position(|t| t.view == key));
+                                false
+                            });
+                            looked.sort_unstable();
+                            assert!(looked.iter().copied().eq(i..=j), "{i}..={j}: {looked:?}");
+                            assert_eq!(
+                                c.area_texts(SCROLL, Reach::Between(ends)).is_some(),
+                                !(i..=j).all(made),
+                            );
+                        }
+                    }
+                }
+                assert!(c.area_texts(SCROLL, Reach::All).is_some());
+                // An end in no text of the area.
+                let out = Reach::Between([900, u64::from(text_id(0, 0))]);
+                assert!(c.area_texts(SCROLL, out).is_none());
+            }
+        }
+    }
+
+    /// What a platform reports with everything selected: the ends of what is
+    /// mounted now.
+    fn report(c: &mut Core<Fixed>, ends: [NodeId; 2]) -> (EventPayload, bool) {
+        let mut fields = vec![
+            ("text", PayloadValue::Str("mounted".into())),
+            ("start", PayloadValue::Number(7.0)),
+        ];
+        fields.extend(end_fields([(ends[0].into(), 0), (ends[1].into(), ALL)]));
+        let mut payload = EventPayload::Map(fields);
+        c.complete_selection(SCROLL, &mut payload);
+        c.name_selection_ends(&mut payload, |_, _| ListItemKey::NotMine);
+        let told = c.told_selection(SCROLL, &payload);
+        (payload, told)
+    }
+
+    /// Everything selected, a scroll step reports other mounted ends: its
+    /// listener heard that text already, which is not made again. A text
+    /// that changes, comes or goes is told.
+    #[test]
+    fn scrolling_does_not_make_the_whole_text_again() {
+        let mut c = page("column");
+        let text = |payload: &EventPayload| match payload {
+            EventPayload::Map(fields) => match &fields[0].1 {
+                PayloadValue::Str(text) => text.clone(),
+                _ => panic!("no text"),
+            },
+            _ => panic!("no fields"),
+        };
+        let (payload, told) = report(&mut c, [text_id(0, 0), text_id(4, 0)]);
+        assert!(!told);
+        let whole = text(&payload);
+        assert_eq!(whole.matches("text").count(), 3 * SECTIONS as usize);
+        let made = |c: &Core<Fixed>| {
+            let whole = c.whole_selection.as_ref().unwrap();
+            (whole.stale, whole.text.as_ptr())
+        };
+        let before = made(&c);
+        for step in 1..8 {
+            scroll_to(&mut c, step as f32 * 100.0);
+            let (payload, told) = report(&mut c, [text_id(step, 0), text_id(step + 4, 0)]);
+            assert!(told, "step {step}");
+            assert_eq!(text(&payload), whole);
+            assert_eq!(made(&c), before, "it is the text made first");
+        }
+        // Another view's text.
+        c.apply(Op::SetText {
+            id: characters(900),
+            text: "header".into(),
+        })
+        .unwrap();
+        let _ = c.commit();
+        let (_, told) = report(&mut c, [text_id(2, 0), text_id(4, 0)]);
+        assert!(told);
+        assert_eq!(made(&c), before);
+        // One far from the viewport.
+        c.apply(Op::SetText {
+            id: characters(text_id(50, 1)),
+            text: "changed".into(),
+        })
+        .unwrap();
+        let _ = c.commit();
+        let (payload, told) = report(&mut c, [text_id(2, 0), text_id(4, 0)]);
+        assert!(!told);
+        assert!(text(&payload).contains("changed"));
+        c.apply(Op::Remove {
+            parent: 4,
+            child: 100 + SECTIONS - 1,
+        })
+        .unwrap();
+        let _ = c.commit();
+        let (payload, told) = report(&mut c, [text_id(2, 0), text_id(4, 0)]);
+        assert!(!told);
+        assert!(!text(&payload).contains(&text_id(SECTIONS - 1, 0).to_string()));
+        // A range ends it.
+        let mut range = EventPayload::Map(end_fields([(1000, 0), (1000, 2)]).to_vec());
+        c.complete_selection(SCROLL, &mut range);
+        assert!(c.whole_selection.is_none());
+    }
 }

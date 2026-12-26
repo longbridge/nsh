@@ -507,13 +507,13 @@ impl AreaSelection {
         let active = self.active.borrow();
         let active = active.as_ref().filter(|a| !a.model.is_empty())?;
         let area = active.area()?;
-        let mut copy = None;
-        surface.control(|c| copy = c.selection_copy(area.id(), &active.model));
-        let copy = copy.unwrap_or_else(|| {
+        let mounted = || {
             let texts = collect(&area);
             (active.model.text(&texts), active.model.html(&texts))
-        });
-        Some(copy).filter(|(text, _)| !text.is_empty())
+        };
+        let mut copy = None;
+        surface.control(|c| copy = Some(c.selection_copy(area.id(), &active.model, mounted)));
+        Some(copy.unwrap_or_else(mounted)).filter(|(text, _)| !text.is_empty())
     }
 
     /// Selects every text of the area last pressed (Cmd+A). False without
@@ -528,7 +528,6 @@ impl AreaSelection {
         };
         let texts = collect(&area);
         active.model.select_all(&texts);
-        surface.control(|c| c.selected_all(area.id()));
         active.show(surface, &texts);
         // `report` borrows the area again.
         drop(guard);

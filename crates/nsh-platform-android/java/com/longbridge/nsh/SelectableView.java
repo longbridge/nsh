@@ -45,9 +45,7 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private static native String nativeText(long handle, SelectableView area);
 
-    private static native String nativeCopy(long handle, long host, int id);
-
-    private static native void nativeSelectedAll(long host, int id);
+    private static native String nativeCopy(long handle, SelectableView area, long host, int id);
 
     private static native int[] nativeEnds(long handle, SelectableView area);
 
@@ -648,15 +646,13 @@ final class SelectableView implements SelectionHandle.Owner {
     private boolean gesture(int kind, float x, float y) {
         if (handle == 0) return false;
         boolean changed = nativeGesture(handle, this, frames(), kind, x, y);
-        if (kind == SELECT_ALL && mounter.handle() != 0) nativeSelectedAll(mounter.handle(), id);
         if (changed) update();
         return changed;
     }
 
     /** The selected text, as a copy takes it: from the engine when some of the area's texts have no view. */
     private String copied() {
-        String copy = mounter.handle() != 0 ? nativeCopy(handle, mounter.handle(), id) : null;
-        return copy != null ? copy : nativeText(handle, this);
+        return nativeCopy(handle, this, mounter.handle(), id);
     }
 
     private int[] bounds() {

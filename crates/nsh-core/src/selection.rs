@@ -803,24 +803,35 @@ impl SelectionModel {
         if let Some(text) = self.document_text(texts) {
             return text;
         }
-        let rows = self.rows(texts, |i, range, marker| {
-            let mut part = String::new();
-            if let Some(marker) = marker {
-                part.push_str(marker);
-                part.push(' ');
-            }
-            part.push_str(&texts.copied(i, range));
-            part
-        });
         let mut out = String::new();
-        for (n, (gap, cells)) in rows.iter().enumerate() {
-            if n > 0 {
-                out.push('\n');
-                if block_break(&rows, n, *gap) {
+        // The row being written: where it starts, its cells and whether a
+        // block gap lies above it; and the cells of the row before.
+        let (mut row, mut cells, mut gap, mut cells_before) = (0, 0, false, 0);
+        self.each_part(texts, |i, range, marker, place| {
+            match place {
+                Place::First => cells = 1,
+                Place::Continues => {}
+                Place::Cell => {
+                    cells += 1;
+                    out.push('\t');
+                }
+                Place::Row { gap: above } => {
+                    if gap && cells == 1 && cells_before == 1 {
+                        out.insert(row, '\n');
+                    }
                     out.push('\n');
+                    row = out.len();
+                    (cells_before, cells, gap) = (cells, 1, above);
                 }
             }
-            out.push_str(&cells.join("\t"));
+            if let Some(marker) = marker {
+                out.push_str(marker);
+                out.push(' ');
+            }
+            out.push_str(&texts.copied(i, range));
+        });
+        if gap && cells == 1 && cells_before == 1 {
+            out.insert(row, '\n');
         }
         out
     }
@@ -838,6 +849,11 @@ impl SelectionModel {
     #[doc(hidden)]
     pub fn html(&self, texts: &impl SelectionTexts) -> Option<String> {
         if !self.shows_all(texts) {
+            return None;
+        }
+        let ranges = self.ranges(texts);
+        let mut selected = ranges.iter().filter_map(|&(i, _)| texts.attributed(i));
+        if !selected.any(AttributedText::may_format_copy) {
             return None;
         }
         let mut formatted = false;
@@ -886,10 +902,38 @@ impl SelectionModel {
     ) -> Vec<(bool, Vec<String>)> {
         // Rows of cells, each with whether a block gap lies above it.
         let mut rows: Vec<(bool, Vec<String>)> = Vec::new();
+        self.each_part(texts, |i, range, marker, place| {
+            let part = part(i, range, marker);
+            match place {
+                Place::First => rows.push((false, vec![part])),
+                Place::Continues => {
+                    if let Some(cell) = rows.last_mut().and_then(|r| r.1.last_mut()) {
+                        cell.push_str(&part);
+                    }
+                }
+                Place::Cell => {
+                    if let Some(row) = rows.last_mut() {
+                        row.1.push(part);
+                    }
+                }
+                Place::Row { gap } => rows.push((gap, vec![part])),
+            }
+        });
+        rows
+    }
+
+    /// Hands `part` each text of a copy in order: its index, its selected
+    /// range, its marker when the selection takes it from its start, and
+    /// where it goes after the one before.
+    fn each_part(
+        &self,
+        texts: &impl SelectionTexts,
+        mut part: impl FnMut(usize, Range<u32>, Option<&str>, Place),
+    ) {
         let mut previous: Option<(usize, Bounds<Points>)> = None;
         let ranges = self.ranges(texts);
         let (Some(&(first, _)), Some(&(last, _))) = (ranges.first(), ranges.last()) else {
-            return rows;
+            return;
         };
         let mut ranges = ranges.into_iter().peekable();
         for i in first..=last {
@@ -906,28 +950,21 @@ impl SelectionModel {
             } else {
                 None
             };
-            let part = part(i, range, marker);
-            match previous {
-                Some((before, _)) if before + 1 == i && continues(texts, i) => {
-                    if let Some(cell) = rows.last_mut().and_then(|r| r.1.last_mut()) {
-                        cell.push_str(&part);
-                    }
-                }
+            let place = match previous {
+                Some((before, _)) if before + 1 == i && continues(texts, i) => Place::Continues,
                 Some((_, previous))
                     if previous.top() < frame.bottom() && frame.top() < previous.bottom() =>
                 {
-                    if let Some(row) = rows.last_mut() {
-                        row.1.push(part);
-                    }
+                    Place::Cell
                 }
-                Some((_, previous)) => {
-                    rows.push((frame.top() - previous.bottom() >= BLOCK_BREAK, vec![part]))
-                }
-                None => rows.push((false, vec![part])),
-            }
+                Some((_, previous)) => Place::Row {
+                    gap: frame.top() - previous.bottom() >= BLOCK_BREAK,
+                },
+                None => Place::First,
+            };
+            part(i, range, marker, place);
             previous = Some((i, frame));
         }
-        rows
     }
 
     /// The box around what is selected in `texts`, in their coordinates:
@@ -1133,6 +1170,19 @@ fn copied_utf16_len_up_to(
         total += 1;
     }
     total
+}
+
+/// Where a text goes in a copy ([`SelectionModel::text`]).
+#[derive(Clone, Copy)]
+enum Place {
+    /// It is the first.
+    First,
+    /// On, with nothing between.
+    Continues,
+    /// The next cell of the row.
+    Cell,
+    /// A row of its own; whether a block gap lies above it.
+    Row { gap: bool },
 }
 
 /// Every text of a selectable view as the core has them, mounted or not

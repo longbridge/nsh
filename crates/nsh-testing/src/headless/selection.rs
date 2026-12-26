@@ -367,7 +367,6 @@ impl Headless {
         });
         selection.model.texts_changed(&texts);
         selection.model.select_all(&texts);
-        self.engine.control().selected_all(area);
         self.report_area_selection(&texts);
     }
 
@@ -387,11 +386,9 @@ impl Headless {
         let Some(selection) = self.selection.as_ref().filter(|s| !s.model.is_empty()) else {
             return false;
         };
+        let mounted = || (selection.model.text(&self.area_texts(selection.area)), None);
         let control = self.engine.control();
-        let text = match control.selection_copy(selection.area, &selection.model) {
-            Some((text, _)) => text,
-            None => selection.model.text(&self.area_texts(selection.area)),
-        };
+        let (text, _) = control.selection_copy(selection.area, &selection.model, mounted);
         if !text.is_empty() {
             self.screen.set_clipboard(Some(text));
         }

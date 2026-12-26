@@ -375,13 +375,15 @@ impl Current {
         if self.model.is_empty() {
             return None;
         }
+        let mounted =
+            || self.with_mounted(|texts| (self.model.text(texts), self.model.html(texts)));
         let mut copy = None;
         if let Some(surface) = Surface::by_key(self.surface) {
-            surface.control(|c| copy = c.selection_copy(self.area.id(), &self.model));
+            surface.control(|c| {
+                copy = Some(c.selection_copy(self.area.id(), &self.model, mounted));
+            });
         }
-        Some(copy.unwrap_or_else(|| {
-            self.with_mounted(|texts| (self.model.text(texts), self.model.html(texts)))
-        }))
+        Some(copy.unwrap_or_else(mounted))
     }
 
     /// Runs `f` with the texts there are views for.
@@ -990,9 +992,6 @@ fn select_all(surface: u64, area: &NshView) {
     let texts = Texts::of(area);
     if current.model.select_all(&texts) {
         current.apply(&texts);
-    }
-    if let Some(surface) = Surface::by_key(surface) {
-        surface.control(|c| c.selected_all(area.id()));
     }
     put(current, true);
 }

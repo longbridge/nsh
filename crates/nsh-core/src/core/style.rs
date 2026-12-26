@@ -69,6 +69,7 @@ impl<M: TextEngine> Core<M> {
         }
         if self.layout.set_style(layout, style) {
             self.needs_layout = true;
+            self.selected_texts_changed(key);
         }
     }
 
@@ -381,6 +382,7 @@ impl<M: TextEngine> Core<M> {
             && color_transition(&node.view_style) != color_transition(new_view);
         let transform_plain_changed = !view_same
             && node.view_style.transform.ops().is_empty() != new_view.transform.ops().is_empty();
+        let hidden_changed = !view_same && node.view_style.hidden != new_view.hidden;
         view.install(&mut node.view_style);
         text.install(&mut node.text_style);
         if paint_changed {
@@ -389,6 +391,9 @@ impl<M: TextEngine> Core<M> {
         node.set_rare(animated, |r| &mut r.animated);
         node.z_index = z_index;
         node.set_rare(vertical_align, |r| &mut r.vertical_align);
+        if hidden_changed {
+            self.selected_texts_changed(key);
+        }
         if transform_plain_changed {
             self.invalidate_parent_column(key);
         }

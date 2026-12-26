@@ -2228,8 +2228,8 @@ const AREA_TEXTS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis
 /// fails to render waits for good.
 const AREA_ROW_ROUNDS: u32 = 8;
 
-/// Where the answer of a [`Message::AreaTexts`] goes.
-type AreaReply = std::sync::mpsc::Sender<Option<AreaTexts>>;
+/// Takes the answer of a [`Message::AreaTexts`], on the engine's thread.
+type AreaReply = Box<dyn FnOnce(Option<AreaTexts>) + Send>;
 
 /// What waits for the rows of a selectable view that are selected to be
 /// rendered ([`nsh_core::Core::ask_area_rows`]).
@@ -2257,8 +2257,8 @@ enum Message {
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
     /// All the texts of a selectable view, for a copy, once the rows the
-    /// selection takes are rendered. Without a reply it only renders them.
-    AreaTexts(NodeId, Reach, Option<AreaReply>),
+    /// selection takes are rendered.
+    AreaTexts(NodeId, Reach, AreaReply),
     /// Rows asked for a selection may be rendered now ([`AreaWaits`]).
     AreaRows,
     ContentCulling(bool),
@@ -2613,21 +2613,12 @@ impl EngineControl {
         let _ = self.tx.send(Message::Kept(nodes));
     }
 
-    /// Everything in selectable view `area` was selected: the rows of its
-    /// `<Each>`s that wait to come near are rendered (their native views
-    /// still wait), so that a copy has their text
-    /// ([`Self::selection_copy`]).
-    #[doc(hidden)]
-    pub fn selected_all(&self, area: NodeId) {
-        let _ = self.tx.send(Message::AreaTexts(area, Reach::All, None));
-    }
-
     /// The copy, as text and HTML, of selection `model` of selectable view
-    /// `area` when the platform has no view for some of its texts: scroll
+    /// `area`: the platform's own of its views, `mounted`, or one of the
+    /// core's texts where the selection takes some with no view, as scroll
     /// views make those near their viewport only ([`Core::area_texts`]).
-    /// `None` when it has them all and makes the copy itself, or when the
-    /// engine did not answer within [`AREA_TEXTS_TIMEOUT`]: the platform's
-    /// thread waits for it here.
+    /// `mounted` runs while the engine looks; the platform's thread then
+    /// waits for the answer, [`AREA_TEXTS_TIMEOUT`] at most.
     ///
     /// [`Core::area_texts`]: nsh_core::Core::area_texts
     #[doc(hidden)]
@@ -2636,25 +2627,47 @@ impl EngineControl {
         &self,
         area: NodeId,
         model: &nsh_core::selection::SelectionModel,
-    ) -> Option<(String, Option<String>)> {
-        if !self.culls.load(std::sync::atomic::Ordering::Relaxed) {
-            return None;
-        }
-        let reach = model.reach()?;
+        mounted: impl FnOnce() -> (String, Option<String>),
+    ) -> (String, Option<String>) {
         let (reply, answer) = std::sync::mpsc::channel();
-        self.tx
-            .send(Message::AreaTexts(area, reach, Some(reply)))
-            .ok()?;
+        let asked = self.selection_texts(area, model, move |texts| {
+            let _ = reply.send(texts);
+        });
+        let copy = mounted();
+        if !asked {
+            return copy;
+        }
         match answer.recv_timeout(AREA_TEXTS_TIMEOUT) {
-            Ok(texts) => model.copy_in(&texts?),
+            Ok(texts) => texts
+                .and_then(|texts| model.copy_in(&texts))
+                .unwrap_or(copy),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 log::warn!(
                     "the app was busy: only the part of the selection near the viewport is copied"
                 );
-                None
+                copy
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => copy,
         }
+    }
+
+    /// Hands `done`, on the engine's thread, all the texts of selectable
+    /// view `area` if selection `model` takes some with no view, else
+    /// `None`: [`Self::selection_copy`] for who does not wait. False, `done`
+    /// never called, when every text has a view.
+    #[doc(hidden)]
+    pub fn selection_texts(
+        &self,
+        area: NodeId,
+        model: &nsh_core::selection::SelectionModel,
+        done: impl FnOnce(Option<AreaTexts>) + Send + 'static,
+    ) -> bool {
+        self.culls.load(std::sync::atomic::Ordering::Relaxed)
+            && model.reach().is_some_and(|reach| {
+                self.tx
+                    .send(Message::AreaTexts(area, reach, Box::new(done)))
+                    .is_ok()
+            })
     }
 
     /// Whether scroll views make the native views of their content as it
@@ -6936,8 +6949,8 @@ fn settle_area_waits<M: TextEngine>(script: Option<&Script>, state: &mut State<M
         state.area_waits.rounds += 1;
         return;
     }
-    for (area, _, reply) in std::mem::take(&mut state.area_waits.copies) {
-        let _ = reply.send(state.core.area_texts(area));
+    for (area, reach, reply) in std::mem::take(&mut state.area_waits.copies) {
+        reply(state.core.area_texts(area, reach));
     }
     for (area, payload) in std::mem::take(&mut state.area_waits.selections) {
         let message = Message::Event(area, EventKind::SelectionChange, payload, None);
@@ -7130,6 +7143,9 @@ fn handle_in_app_points<M: TextEngine>(
                         s.list_item_key(list, index)
                     })
                 });
+                if state.core.told_selection(id, &payload) {
+                    return true;
+                }
             }
             if event == EventKind::Paste {
                 payload = payload.into_paste();
@@ -7219,12 +7235,9 @@ fn handle_in_app_points<M: TextEngine>(
         }
         Message::KeyScrolled(id, key_move) => state.core.key_scrolled(id, key_move),
         Message::Kept(nodes) => state.core.set_kept(&nodes),
-        Message::AreaTexts(area, reach, reply) => match reply {
-            Some(reply) => state.area_waits.copies.push((area, reach, reply)),
-            None => {
-                state.core.ask_area_rows(area, reach);
-            }
-        },
+        Message::AreaTexts(area, reach, reply) => {
+            state.area_waits.copies.push((area, reach, reply));
+        }
         Message::AreaRows => {}
         Message::ContentCulling(enabled) => {
             state.core.set_content_culling(enabled);
