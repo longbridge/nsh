@@ -110,21 +110,168 @@ fn format_number(n: f64) -> String {
     }
 }
 
-/// Most cells (`rows × columns`) [`DataTableRows::from_js`] allocates across
-/// its dense columns, matching the JS entry budget (`1 << 20`) so a sparse
-/// array or wide row cannot multiply a small JS payload into gigabytes on the
-/// Rust heap.
-const MAX_TABLE_CELLS: usize = 1 << 20;
+/// How many places a column's list may have for each cell it holds.
+const PLACES_PER_CELL: usize = 4;
+
+/// The cells of one field, in the room of what they hold rather than of the
+/// table's rows: rows may each have fields of their own (objects keyed by an
+/// id), and a place per row for every field would grow as rows × fields.
+///
+/// It is dense or sparse, and once [`Column::finish`]ed the same cells are
+/// always held the same way, so columns compare as they are.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Column {
+    /// The row of the first of `cells`.
+    start: usize,
+    /// How many of `cells` are filled.
+    held: usize,
+    /// A dense column's: a place for every row from `start` to the last with
+    /// a cell, at most [`PLACES_PER_CELL`] for each filled one.
+    cells: Vec<Cell>,
+    /// A sparse column's (one with wide gaps): the rows with a cell, in
+    /// order. Apart from `cells`, so that reading a dense one asks nothing
+    /// more.
+    sparse: Vec<(usize, Cell)>,
+}
+
+impl Column {
+    /// The column of `cells`, one for each row from the first.
+    fn from_cells(mut cells: Vec<Cell>) -> Self {
+        let end = cells
+            .iter()
+            .rposition(|c| *c != Cell::Empty)
+            .map_or(0, |last| last + 1);
+        cells.truncate(end);
+        let start = cells.iter().take_while(|c| **c == Cell::Empty).count();
+        cells.drain(..start);
+        let mut column = Column {
+            start,
+            held: cells.iter().filter(|c| **c != Cell::Empty).count(),
+            cells,
+            sparse: Vec::new(),
+        };
+        if column.cells.len() > column.held * PLACES_PER_CELL {
+            column.make_sparse();
+        }
+        column.finish();
+        column
+    }
+
+    fn make_sparse(&mut self) {
+        let Column { start, cells, .. } = std::mem::take(self);
+        self.sparse = (start..)
+            .zip(cells)
+            .filter(|(_, c)| *c != Cell::Empty)
+            .collect();
+    }
+
+    /// Puts `cell`, not a gap, in `row` of a table of `rows`: past those put
+    /// before, or the last of them again (field names that differ only in lone
+    /// surrogates read alike), whose cell it replaces.
+    fn put(&mut self, row: usize, cell: Cell, rows: usize) {
+        if let Some(last) = self.sparse.last_mut() {
+            if last.0 == row {
+                last.1 = cell;
+            } else {
+                self.sparse.push((row, cell));
+            }
+            return;
+        }
+        if self.cells.is_empty() {
+            // Room for this one alone: it may stay the only one.
+            self.start = row;
+            self.held = 1;
+            self.cells = vec![cell];
+            return;
+        }
+        let at = row - self.start;
+        if at < self.cells.len() {
+            debug_assert_eq!(at + 1, self.cells.len(), "rows are put in order");
+            self.cells[at] = cell;
+            return;
+        }
+        self.held += 1;
+        let most = self.held * PLACES_PER_CELL;
+        if at >= most {
+            self.make_sparse();
+            self.sparse.push((row, cell));
+            return;
+        }
+        if at >= self.cells.capacity() {
+            // All the room it may have, and at least twice what it had (a cell
+            // every few rows fills it just as it grows): it moves few times.
+            let places = most.max(self.cells.capacity() * 2);
+            let places = places.min(rows - self.start).max(at + 1);
+            self.cells.reserve_exact(places - self.cells.len());
+        }
+        if at > self.cells.len() {
+            self.cells.resize(at, Cell::Empty);
+        }
+        self.cells.push(cell);
+    }
+
+    /// Ends the column: no more cells are put. One that was sparse at first
+    /// may no longer be, and spare room goes.
+    fn finish(&mut self) {
+        if let (Some((start, _)), Some((last, _))) = (self.sparse.first(), self.sparse.last()) {
+            let (start, held) = (*start, self.sparse.len());
+            let places = last - start + 1;
+            if places <= held * PLACES_PER_CELL {
+                let mut cells = Vec::with_capacity(places);
+                for (row, cell) in std::mem::take(&mut self.sparse) {
+                    cells.resize(row - start, Cell::Empty);
+                    cells.push(cell);
+                }
+                *self = Column {
+                    start,
+                    held,
+                    cells,
+                    sparse: Vec::new(),
+                };
+            }
+        }
+        self.cells.shrink_to_fit();
+        self.sparse.shrink_to_fit();
+    }
+
+    /// The cell of `row`; `None` or [`Cell::Empty`] for a gap.
+    #[inline]
+    fn get(&self, row: usize) -> Option<&Cell> {
+        // A row before `start` wraps past any length.
+        match self.cells.get(row.wrapping_sub(self.start)) {
+            None if !self.sparse.is_empty() => self.get_sparse(row),
+            cell => cell,
+        }
+    }
+
+    fn get_sparse(&self, row: usize) -> Option<&Cell> {
+        let at = self.sparse.binary_search_by_key(&row, |(r, _)| *r).ok()?;
+        Some(&self.sparse[at].1)
+    }
+
+    /// Its cells and their rows, in order (gaps of a dense one too).
+    fn iter(&self) -> impl Iterator<Item = (usize, &Cell)> {
+        (self.start..)
+            .zip(&self.cells)
+            .chain(self.sparse.iter().map(|(row, cell)| (*row, cell)))
+    }
+
+    /// How many places it has room for.
+    #[cfg(test)]
+    fn places(&self) -> usize {
+        self.cells.capacity() + self.sparse.capacity()
+    }
+}
 
 /// The rows of a table: columns of cells by field name and by position.
 #[derive(Debug, Clone, Default)]
 pub struct DataTableRows {
     len: usize,
     /// Columns by the field of object rows they hold.
-    named: Vec<Vec<Cell>>,
+    named: Vec<Column>,
     names: FxHashMap<String, usize>,
     /// Columns by position of array rows.
-    indexed: Vec<Vec<Cell>>,
+    indexed: Vec<Column>,
 }
 
 impl DataTableRows {
@@ -176,11 +323,8 @@ impl DataTableRows {
 
     /// The column of field `key` made of `cells`, in place of what it held.
     fn set_column(&mut self, key: &str, cells: impl Iterator<Item = Cell>) {
-        let len = self.len;
-        let column = self.named_column(key);
-        column.clear();
-        column.extend(cells.take(len));
-        column.resize(len, Cell::Empty);
+        let cells = cells.take(self.len).collect();
+        *self.named_column(key) = Column::from_cells(cells);
     }
 
     /// How many rows there are.
@@ -225,28 +369,11 @@ impl DataTableRows {
         h.finish()
     }
 
-    #[inline]
-    fn fits_cell_budget(&self, total_columns: usize) -> bool {
-        total_columns
-            .checked_mul(self.len)
-            .is_some_and(|n| n <= MAX_TABLE_CELLS)
-    }
-
-    fn check_cell_budget(&self, total_columns: usize) -> Result<(), PropError> {
-        if !self.fits_cell_budget(total_columns) {
-            return Err(PropError(format!(
-                "table data exceeds the maximum of {MAX_TABLE_CELLS} cells ({} rows × {total_columns} columns)",
-                self.len
-            )));
-        }
-        Ok(())
-    }
-
-    fn named_column(&mut self, key: &str) -> &mut Vec<Cell> {
+    fn named_column(&mut self, key: &str) -> &mut Column {
         let at = match self.names.get(key) {
             Some(&at) => at,
             None => {
-                self.named.push(vec![Cell::Empty; self.len]);
+                self.named.push(Column::default());
                 self.names.insert(key.to_owned(), self.named.len() - 1);
                 self.named.len() - 1
             }
@@ -254,55 +381,18 @@ impl DataTableRows {
         &mut self.named[at]
     }
 
-    fn try_named_column(&mut self, key: &str) -> Result<&mut Vec<Cell>, PropError> {
-        let at = match self.names.get(key) {
-            Some(&at) => at,
-            None => {
-                let total_columns = self
-                    .named
-                    .len()
-                    .checked_add(self.indexed.len())
-                    .and_then(|n| n.checked_add(1))
-                    .ok_or_else(|| {
-                        PropError(format!(
-                            "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
-                        ))
-                    })?;
-                self.check_cell_budget(total_columns)?;
-                self.named.push(vec![Cell::Empty; self.len]);
-                self.names.insert(key.to_owned(), self.named.len() - 1);
-                self.named.len() - 1
-            }
-        };
-        Ok(&mut self.named[at])
-    }
-
-    #[cfg(test)]
-    fn indexed_column(&mut self, position: usize) -> &mut Vec<Cell> {
+    fn indexed_column(&mut self, position: usize) -> &mut Column {
         while self.indexed.len() <= position {
-            self.indexed.push(vec![Cell::Empty; self.len]);
+            self.indexed.push(Column::default());
         }
         &mut self.indexed[position]
     }
 
-    fn try_indexed_column(&mut self, position: usize) -> Result<&mut Vec<Cell>, PropError> {
-        if position >= self.indexed.len() {
-            let new_indexed = position.checked_add(1).ok_or_else(|| {
-                PropError(format!(
-                    "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
-                ))
-            })?;
-            let total_columns = self.named.len().checked_add(new_indexed).ok_or_else(|| {
-                PropError(format!(
-                    "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
-                ))
-            })?;
-            self.check_cell_budget(total_columns)?;
-            while self.indexed.len() <= position {
-                self.indexed.push(vec![Cell::Empty; self.len]);
-            }
+    /// Ends the columns: every row was put.
+    fn finish(&mut self) {
+        for column in self.named.iter_mut().chain(&mut self.indexed) {
+            column.finish();
         }
-        Ok(&mut self.indexed[position])
     }
 
     /// Rows made of `rows`, each a list of cells by position.
@@ -313,10 +403,13 @@ impl DataTableRows {
             ..Default::default()
         };
         for (r, row) in rows.into_iter().enumerate() {
-            for (c, cell) in row.into_iter().enumerate() {
-                data.indexed_column(c)[r] = cell;
-            }
+            let cells = row.into_iter().enumerate();
+            data.put(
+                r,
+                &RowCells::Array(cells.filter(|(_, c)| *c != Cell::Empty).collect()),
+            );
         }
+        data.finish();
         data
     }
 
@@ -328,10 +421,13 @@ impl DataTableRows {
             ..Default::default()
         };
         for (r, row) in rows.into_iter().enumerate() {
-            for (key, cell) in row {
-                data.named_column(key)[r] = cell;
-            }
+            let cells = row.into_iter().map(|(key, cell)| (key.to_owned(), cell));
+            data.put(
+                r,
+                &RowCells::Object(cells.filter(|(_, c)| *c != Cell::Empty).collect()),
+            );
         }
+        data.finish();
         data
     }
 }
@@ -398,67 +494,21 @@ impl RowCells {
 }
 
 impl DataTableRows {
-    /// Puts `cells` in row `r`, refusing dense allocations past [`MAX_TABLE_CELLS`].
-    fn try_put(&mut self, r: usize, cells: &RowCells) -> Result<(), PropError> {
+    /// Puts `cells` in row `r`, one past those put before.
+    fn put(&mut self, r: usize, cells: &RowCells) {
+        let rows = self.len;
         match cells {
             RowCells::Array(cells) => {
-                if let Some(max_col) = cells.iter().map(|(c, _)| *c).max()
-                    && max_col >= self.indexed.len()
-                {
-                    let new_indexed = max_col.checked_add(1).ok_or_else(|| {
-                        PropError(format!(
-                            "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
-                        ))
-                    })?;
-                    let total_columns =
-                        self.named.len().checked_add(new_indexed).ok_or_else(|| {
-                            PropError(format!(
-                                "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
-                            ))
-                        })?;
-                    self.check_cell_budget(total_columns)?;
-                }
                 for (c, cell) in cells {
-                    self.try_indexed_column(*c)?[r] = cell.clone();
+                    self.indexed_column(*c).put(r, cell.clone(), rows);
                 }
             }
             RowCells::Object(cells) => {
-                // Fast path: if treating every field in this row as a new
-                // column still fits within the cell budget, skip the pre-scan
-                // so ordinary updates hash each field name only once.
-                let upper_bound_cols = self
-                    .named
-                    .len()
-                    .saturating_add(self.indexed.len())
-                    .saturating_add(cells.len());
-                if !self.fits_cell_budget(upper_bound_cols) {
-                    // Pre-check all newly introduced columns before allocating
-                    // any dense column vector, so a wide row on a large sparse
-                    // array allocates zero column buffers before failing.
-                    let new_cols = cells
-                        .iter()
-                        .filter(|(key, _)| !self.names.contains_key(key.as_str()))
-                        .count();
-                    if new_cols > 0 {
-                        let total_columns = self
-                            .named
-                            .len()
-                            .checked_add(self.indexed.len())
-                            .and_then(|n| n.checked_add(new_cols))
-                            .ok_or_else(|| {
-                                PropError(format!(
-                                    "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
-                                ))
-                            })?;
-                        self.check_cell_budget(total_columns)?;
-                    }
-                }
                 for (key, cell) in cells {
-                    self.try_named_column(key)?[r] = cell.clone();
+                    self.named_column(key).put(r, cell.clone(), rows);
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -492,9 +542,9 @@ nsh_core::pooled_thread_local! {
 }
 
 impl RowCache {
-    /// Returns cached cells if `row` is the same object as a row read lately,
-    /// bumping its generation, or `None` on a miss.
-    fn get(&mut self, row: JsIn<'_>) -> Option<Rc<RowCells>> {
+    /// The cells of `row`: kept ones when it is the same object as a row
+    /// read lately, else read (and kept when the host can keep it).
+    fn row(&mut self, row: JsIn<'_>) -> Result<Rc<RowCells>, PropError> {
         let host = row.host();
         let key = row.raw().0;
         if let Some(cached) = self.rows.get_mut(&key) {
@@ -507,28 +557,22 @@ impl RowCache {
             });
             if same {
                 cached.read = self.generation;
-                return Some(cached.cells.clone());
+                return Ok(cached.cells.clone());
             }
             self.rows.remove(&key);
         }
-        None
-    }
-
-    /// Retains `row` and its decoded `cells` when the host supports retention,
-    /// returning its cache key so a rejected table read can roll back newly
-    /// retained entries.
-    fn insert(&mut self, row: JsIn<'_>, cells: &Rc<RowCells>) -> Option<[u64; 2]> {
-        let keep = row.host().retain(row.raw())?;
-        let key = row.raw().0;
-        self.rows.insert(
-            key,
-            CachedRow {
-                keep,
-                cells: cells.clone(),
-                read: self.generation,
-            },
-        );
-        Some(key)
+        let cells = Rc::new(RowCells::read(row)?);
+        if let Some(keep) = host.retain(row.raw()) {
+            self.rows.insert(
+                key,
+                CachedRow {
+                    keep,
+                    cells: cells.clone(),
+                    read: self.generation,
+                },
+            );
+        }
+        Ok(cells)
     }
 
     /// Lets go of rows no table was given in the last few reads.
@@ -561,63 +605,46 @@ impl JsValue for DataTableRows {
             if let Some(cache) = &mut cache {
                 cache.generation += 1;
             }
-            let mut newly_inserted = Vec::new();
-            let result = (|| {
-                for r in 0..len {
-                    let row = value.index(r)?;
-                    let row = row.get();
-                    if !matches!(row.kind(), JsKind::Array | JsKind::Object) {
-                        continue;
-                    }
-                    if let Some(cache) = &mut cache
-                        && let Some(cells) = cache.get(row)
-                    {
-                        data.try_put(r, &cells)?;
-                        continue;
-                    }
-                    let cells = Rc::new(RowCells::read(row)?);
-                    data.try_put(r, &cells)?;
-                    if let Some(cache) = &mut cache
-                        && let Some(key) = cache.insert(row, &cells)
-                    {
-                        newly_inserted.push(key);
-                    }
-                }
-                Ok(data)
-            })();
+            for r in 0..len {
+                let row = value.index(r)?;
+                let row = row.get();
+                let cells = match (row.kind(), &mut cache) {
+                    (JsKind::Array | JsKind::Object, Some(cache)) => cache.row(row)?,
+                    (JsKind::Array | JsKind::Object, None) => Rc::new(RowCells::read(row)?),
+                    _ => continue,
+                };
+                data.put(r, &cells);
+            }
             if let Some(cache) = &mut cache {
-                if result.is_err() {
-                    for key in newly_inserted {
-                        cache.rows.remove(&key);
-                    }
-                }
                 cache.evict();
             }
-            result
+            data.finish();
+            Ok(data)
         })
     }
 
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
-        // Rows as objects of their named fields (array rows by position).
-        let mut rows = Vec::with_capacity(self.len);
-        for r in 0..self.len {
-            let row = JsOwned::new(host, host.new_object()?);
-            let named = self.names.iter().map(|(k, &c)| (k.clone(), &self.named[c]));
-            let indexed = self
-                .indexed
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (i.to_string(), c));
-            for (key, column) in named.chain(indexed) {
-                let raw = match &column[r] {
+        // Rows as objects of their named fields (array rows by position), a
+        // column at a time: only the cells there are.
+        let rows = (0..self.len)
+            .map(|_| Ok(JsOwned::new(host, host.new_object()?)))
+            .collect::<Result<Vec<_>, PropError>>()?;
+        let named = self.names.iter().map(|(k, &c)| (k.clone(), &self.named[c]));
+        let indexed = self
+            .indexed
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (i.to_string(), c));
+        for (key, column) in named.chain(indexed) {
+            for (r, cell) in column.iter() {
+                let raw = match cell {
                     Cell::Empty => continue,
                     Cell::Number(n) => host.new_number(*n),
                     Cell::Bool(b) => host.new_bool(*b),
                     Cell::Text(s) => host.new_string(s)?,
                 };
-                host.set_field(row.get().raw(), &key, raw)?;
+                host.set_field(rows[r].get().raw(), &key, raw)?;
             }
-            rows.push(row);
         }
         let raws = rows.into_iter().map(JsOwned::into_raw).collect();
         Ok(JsOwned::new(host, host.new_array(raws)?))
@@ -715,24 +742,18 @@ mod tests {
             len: 3,
             ..Default::default()
         };
-        mixed
-            .try_put(0, &RowCells::Array(vec![(0, Cell::Text("Fig".into()))]))
-            .unwrap();
-        mixed
-            .try_put(
-                1,
-                &RowCells::Object(vec![
-                    ("name".into(), Cell::Text("Apple".into())),
-                    ("price".into(), Cell::Number(1.0)),
-                ]),
-            )
-            .unwrap();
-        mixed
-            .try_put(
-                2,
-                &RowCells::Object(vec![("price".into(), Cell::Number(2.0))]),
-            )
-            .unwrap();
+        mixed.put(0, &RowCells::Array(vec![(0, Cell::Text("Fig".into()))]));
+        mixed.put(
+            1,
+            &RowCells::Object(vec![
+                ("name".into(), Cell::Text("Apple".into())),
+                ("price".into(), Cell::Number(1.0)),
+            ]),
+        );
+        mixed.put(
+            2,
+            &RowCells::Object(vec![("price".into(), Cell::Number(2.0))]),
+        );
 
         assert_eq!(mixed.cell(0, "name", 0).text(), "Fig");
         assert_eq!(mixed.cell(0, "price", 1), &Cell::Empty);
@@ -744,309 +765,144 @@ mod tests {
         assert_eq!(mixed.cell(2, "missing", 0), &Cell::Empty);
     }
 
+    /// The places the columns of `rows` have room for.
+    fn places(rows: &DataTableRows) -> usize {
+        rows.named
+            .iter()
+            .chain(&rows.indexed)
+            .map(Column::places)
+            .sum()
+    }
+
+    /// Rows keyed by an id of their own (JSON of `{ [id]: value }`) hold a
+    /// cell each, not a place for every row in every field.
     #[test]
-    fn sparse_wide_rows_are_rejected_before_allocating_past_cell_cap() {
-        // Repro from #8140: 400 keys on row 0 of a 10,000-row sparse array (4M cells > cap).
-        let mut data = DataTableRows {
-            len: 10_000,
-            ..Default::default()
-        };
-        let wide_obj = RowCells::Object(
-            (0..400)
-                .map(|i| (format!("c{i}"), Cell::Number(1.0)))
-                .collect(),
-        );
-        let err = data.try_put(0, &wide_obj).unwrap_err();
-        assert!(err.0.contains("maximum"), "{err}");
-        assert!(
-            data.named.is_empty(),
-            "must reject before allocating columns"
-        );
+    fn rows_with_fields_of_their_own_take_the_room_of_their_cells() {
+        const ROWS: usize = 20_000;
+        let mut rows = DataTableRows::new(ROWS);
+        for r in 0..ROWS {
+            let cell = Cell::Number(r as f64);
+            rows.put(r, &RowCells::Object(vec![(format!("id{r}"), cell)]));
+        }
+        assert_eq!(places(&rows), ROWS, "before the end of the read too");
+        rows.finish();
+        assert_eq!(places(&rows), ROWS);
+        assert_eq!(rows.cell(0, "id0", 0), &Cell::Number(0.0));
+        assert_eq!(rows.cell(19_999, "id19999", 0), &Cell::Number(19_999.0));
+        assert_eq!(rows.cell(19_998, "id19999", 0), &Cell::Empty);
+    }
 
-        // Huge sparse array with a single populated wide row (500,000 × 4,096 would be ~45.8 GiB).
-        let mut huge = DataTableRows {
-            len: 500_000,
-            ..Default::default()
-        };
-        let huge_obj = RowCells::Object(
-            (0..4_096)
-                .map(|i| (format!("k{i}"), Cell::Number(1.0)))
-                .collect(),
-        );
-        assert!(huge.try_put(0, &huge_obj).is_err());
-        assert!(huge.named.is_empty());
+    /// One row of many fields among many rows, as an object or an array.
+    #[test]
+    fn a_wide_row_takes_the_room_of_its_cells() {
+        let mut rows = DataTableRows::new(1_000_000);
+        let wide = (0..4_096).map(|i| (format!("c{i}"), Cell::Bool(true)));
+        rows.put(0, &RowCells::Object(wide.collect()));
+        rows.put(999_999, &RowCells::Array(vec![(4_095, Cell::Bool(true))]));
+        rows.finish();
+        assert_eq!(places(&rows), 4_097);
+        assert_eq!(rows.cell(0, "c4095", 0), &Cell::Bool(true));
+        assert_eq!(rows.cell(999_999, "", 4_095), &Cell::Bool(true));
+    }
 
-        // Sparse array row with a high column index (10,000 × 201 > cap).
-        let mut sparse_arr = DataTableRows {
-            len: 10_000,
-            ..Default::default()
-        };
-        assert!(
-            sparse_arr
-                .try_put(0, &RowCells::Array(vec![(200, Cell::Number(1.0))]))
-                .is_err()
-        );
-        assert!(sparse_arr.indexed.is_empty());
+    /// Whatever the gaps, a column reads as the rows put in it, in bounded
+    /// room, and the same rows make equal columns however they were made.
+    #[test]
+    fn columns_with_any_gaps_read_as_they_were_put() {
+        // Gap patterns by row: dense, a late start, a wide gap filled in
+        // later, sparse, dense then sparse.
+        let patterns: [fn(usize) -> bool; 7] = [
+            |_| true,
+            |r| r >= 700,
+            |r| r == 0 || r >= 100,
+            |r| r % 97 == 5,
+            |r| r < 50 || r % 200 == 0,
+            |r| r % 4 == 0,
+            |_| false,
+        ];
+        for (p, filled) in patterns.into_iter().enumerate() {
+            let cell = |r: usize| match filled(r) {
+                true => Cell::Number(r as f64),
+                false => Cell::Empty,
+            };
+            let mut put = Column::default();
+            for r in (0..1_000).filter(|&r| filled(r)) {
+                put.put(r, cell(r), 1_000);
+                assert_eq!(put.get(r), Some(&cell(r)), "pattern {p}");
+            }
+            put.finish();
+            for r in 0..1_002 {
+                let expected = if r < 1_000 { cell(r) } else { Cell::Empty };
+                assert_eq!(
+                    put.get(r).cloned().unwrap_or_default(),
+                    expected,
+                    "{p}: {r}"
+                );
+            }
+            let held = (0..1_000).filter(|&r| filled(r)).count();
+            assert!(put.places() <= held * PLACES_PER_CELL, "pattern {p}");
+            assert_eq!(
+                put,
+                Column::from_cells((0..1_000).map(cell).collect()),
+                "{p}"
+            );
+            let mut there = put.iter().filter(|(_, c)| **c != Cell::Empty);
+            assert!(
+                (0..1_000)
+                    .filter(|&r| filled(r))
+                    .all(|r| there.next() == Some((r, &cell(r))))
+            );
+            assert!(there.next().is_none());
+        }
+        let mostly = Column::from_cells((0..1_000).map(|r| Cell::Bool(r > 0)).collect());
+        assert!(mostly.sparse.is_empty());
+    }
 
-        // Overflowing row count × column count must not wrap or panic.
-        let mut overflow = DataTableRows {
-            len: usize::MAX,
-            ..Default::default()
-        };
-        assert!(
-            overflow
-                .try_put(0, &RowCells::Object(vec![("a".into(), Cell::Number(1.0))]))
-                .is_err()
-        );
-        assert!(
-            overflow
-                .try_put(0, &RowCells::Array(vec![(0, Cell::Number(1.0))]))
-                .is_err()
-        );
+    /// A host may read two field names of a row alike: the last one counts.
+    #[test]
+    fn a_field_given_twice_in_a_row_keeps_the_last() {
+        let number = |r: usize| Cell::Number(r as f64);
+        // The first cell of a column, one of a dense column and of a sparse one.
+        for before in [vec![], vec![4], vec![0]] {
+            let (mut twice, mut once) = (Column::default(), Column::default());
+            for row in before {
+                twice.put(row, number(row), 1_000);
+                once.put(row, number(row), 1_000);
+            }
+            twice.put(8, Cell::Bool(true), 1_000);
+            twice.put(8, number(8), 1_000);
+            once.put(8, number(8), 1_000);
+            for column in [&mut twice, &mut once] {
+                column.put(9, number(9), 1_000);
+                column.finish();
+            }
+            assert_eq!(twice, once);
+            assert_eq!(twice.get(8), Some(&number(8)));
+            assert_eq!(twice.get(9), Some(&number(9)));
+        }
+    }
 
-        // Exact cap (1,024 × 1,024 = 1,048,576) succeeds; adding 1 more column fails.
-        let mut at_cap = DataTableRows {
-            len: 1_024,
-            ..Default::default()
-        };
-        let cap_obj = RowCells::Object(
-            (0..1_024)
-                .map(|i| (format!("c{i}"), Cell::Number(1.0)))
-                .collect(),
-        );
-        at_cap.try_put(0, &cap_obj).unwrap();
-        assert_eq!(at_cap.named.len(), 1_024);
-        assert!(
-            at_cap
-                .try_put(
-                    0,
-                    &RowCells::Object(vec![("extra".into(), Cell::Number(1.0))]),
-                )
-                .is_err()
-        );
-        assert!(
-            at_cap
-                .try_put(0, &RowCells::Array(vec![(0, Cell::Number(1.0))]))
-                .is_err()
-        );
+    /// A cell every few rows keeps a dense column at its bound: it still
+    /// grows by doubling, not a few places at every cell.
+    #[test]
+    fn a_column_at_its_bound_moves_few_times() {
+        const ROWS: usize = 100_000;
+        let mut column = Column::default();
+        let (mut moves, mut room) = (0, 0);
+        for row in (0..ROWS).step_by(PLACES_PER_CELL) {
+            column.put(row, Cell::Bool(true), ROWS);
+            assert!(column.sparse.is_empty());
+            moves += usize::from(column.places() != room);
+            room = column.places();
+        }
+        assert!(moves < 20, "{moves}");
+        assert!(room <= ROWS);
     }
 
     #[test]
-    fn rejected_over_budget_reads_do_not_retain_or_block_row_cache_eviction() {
-        use nsh_core::{
-            JsonValue,
-            element::{ClassInstance, JsCall, JsRaw},
-        };
-
-        enum TestVal {
-            Undefined,
-            Number(f64),
-            SparseArray {
-                len: usize,
-                items: Vec<(usize, JsRaw)>,
-            },
-            Object(Vec<(String, JsRaw)>),
-        }
-
-        struct Kept(JsRaw);
-
-        impl CallbackHandle for Kept {
-            fn call_now(&self, _call: JsCall) {}
-            fn post(&self, _call: JsCall) {}
-            fn value(&self, _host: &dyn JsHost) -> Option<JsRaw> {
-                Some(self.0)
-            }
-        }
-
-        #[derive(Default)]
-        struct TestHost {
-            values: RefCell<Vec<TestVal>>,
-        }
-
-        impl TestHost {
-            fn put(&self, v: TestVal) -> JsRaw {
-                let mut values = self.values.borrow_mut();
-                let id = values.len() as u64;
-                values.push(v);
-                JsRaw([id, 0])
-            }
-
-            fn object(&self, fields: usize) -> JsRaw {
-                let entries = (0..fields)
-                    .map(|i| (format!("c{i}"), self.put(TestVal::Number(i as f64))))
-                    .collect();
-                self.put(TestVal::Object(entries))
-            }
-
-            fn sparse_array(&self, len: usize, items: Vec<(usize, JsRaw)>) -> JsRaw {
-                self.put(TestVal::SparseArray { len, items })
-            }
-        }
-
-        impl JsHost for TestHost {
-            fn kind(&self, v: JsRaw) -> JsKind {
-                match &self.values.borrow()[v.0[0] as usize] {
-                    TestVal::Undefined => JsKind::Undefined,
-                    TestVal::Number(_) => JsKind::Number,
-                    TestVal::SparseArray { .. } => JsKind::Array,
-                    TestVal::Object(_) => JsKind::Object,
-                }
-            }
-            fn bool(&self, _v: JsRaw) -> Option<bool> {
-                None
-            }
-            fn number(&self, v: JsRaw) -> Option<f64> {
-                match self.values.borrow()[v.0[0] as usize] {
-                    TestVal::Number(n) => Some(n),
-                    _ => None,
-                }
-            }
-            fn string(&self, _v: JsRaw) -> Option<String> {
-                None
-            }
-            fn bytes(&self, _v: JsRaw) -> Option<Vec<u8>> {
-                None
-            }
-            fn len(&self, v: JsRaw) -> Result<Option<usize>, PropError> {
-                Ok(match self.values.borrow()[v.0[0] as usize] {
-                    TestVal::SparseArray { len, .. } => Some(len),
-                    _ => None,
-                })
-            }
-            fn index(&self, v: JsRaw, i: usize) -> Result<JsRaw, PropError> {
-                let found = match &self.values.borrow()[v.0[0] as usize] {
-                    TestVal::SparseArray { items, .. } => {
-                        items.iter().find(|(idx, _)| *idx == i).map(|(_, raw)| *raw)
-                    }
-                    _ => None,
-                };
-                Ok(found.unwrap_or_else(|| self.put(TestVal::Undefined)))
-            }
-            fn field(&self, v: JsRaw, key: &str) -> Result<JsRaw, PropError> {
-                let found = match &self.values.borrow()[v.0[0] as usize] {
-                    TestVal::Object(entries) => {
-                        entries.iter().find(|(k, _)| k == key).map(|(_, raw)| *raw)
-                    }
-                    _ => None,
-                };
-                Ok(found.unwrap_or_else(|| self.put(TestVal::Undefined)))
-            }
-            fn keys(&self, v: JsRaw) -> Result<Vec<String>, PropError> {
-                Ok(match &self.values.borrow()[v.0[0] as usize] {
-                    TestVal::Object(entries) => entries.iter().map(|(k, _)| k.clone()).collect(),
-                    _ => Vec::new(),
-                })
-            }
-            fn date(&self, _v: JsRaw) -> Option<f64> {
-                None
-            }
-            fn to_json(&self, _v: JsRaw) -> Result<JsonValue, PropError> {
-                Ok(JsonValue::Null)
-            }
-            fn describe(&self, _v: JsRaw) -> String {
-                "test".into()
-            }
-            fn style(&self, _v: JsRaw) -> Result<nsh_core::StylePatch, PropError> {
-                Ok(Default::default())
-            }
-            fn node(&self, _v: JsRaw) -> Option<nsh_core::NodeId> {
-                None
-            }
-            fn node_value(&self, _id: nsh_core::NodeId) -> JsRaw {
-                self.null()
-            }
-            fn instance(&self, _v: JsRaw) -> Option<Rc<dyn ClassInstance>> {
-                None
-            }
-            fn callback(&self, _v: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
-                None
-            }
-            fn retain(&self, v: JsRaw) -> Option<Rc<dyn CallbackHandle>> {
-                Some(Rc::new(Kept(v)))
-            }
-            fn same_value(&self, a: JsRaw, b: JsRaw) -> bool {
-                a.0 == b.0
-            }
-            fn free(&self, _v: JsRaw) {}
-            fn undefined(&self) -> JsRaw {
-                self.put(TestVal::Undefined)
-            }
-            fn null(&self) -> JsRaw {
-                self.put(TestVal::Undefined)
-            }
-            fn new_bool(&self, _b: bool) -> JsRaw {
-                self.put(TestVal::Undefined)
-            }
-            fn new_number(&self, n: f64) -> JsRaw {
-                self.put(TestVal::Number(n))
-            }
-            fn new_string(&self, _s: &str) -> Result<JsRaw, PropError> {
-                Ok(self.put(TestVal::Undefined))
-            }
-            fn new_bytes(&self, _bytes: &[u8]) -> Result<JsRaw, PropError> {
-                Err(PropError("unused".into()))
-            }
-            fn new_date(&self, _millis: f64) -> Result<JsRaw, PropError> {
-                Err(PropError("unused".into()))
-            }
-            fn new_array(&self, _items: Vec<JsRaw>) -> Result<JsRaw, PropError> {
-                Err(PropError("unused".into()))
-            }
-            fn new_object(&self) -> Result<JsRaw, PropError> {
-                Err(PropError("unused".into()))
-            }
-            fn set_field(
-                &self,
-                _object: JsRaw,
-                _key: &str,
-                _value: JsRaw,
-            ) -> Result<(), PropError> {
-                Err(PropError("unused".into()))
-            }
-            fn json(&self, _value: &JsonValue) -> Result<JsRaw, PropError> {
-                Err(PropError("unused".into()))
-            }
-            fn wrap(&self, _instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
-                Err(PropError("unused".into()))
-            }
-            fn arg(&self, _index: usize) -> JsRaw {
-                self.put(TestVal::Undefined)
-            }
-            fn this(&self) -> JsRaw {
-                self.put(TestVal::Undefined)
-            }
-            fn construct(&self, _instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
-                Err(PropError("unused".into()))
-            }
-        }
-
-        ROWS.with(|c| {
-            let mut c = c.borrow_mut();
-            c.rows.clear();
-            c.generation = 0;
-        });
-
-        let host = TestHost::default();
-        // Seed the row cache with one valid row so we also verify eviction runs on failures.
-        let valid_row = host.object(2);
-        let valid_table = host.sparse_array(1, vec![(0, valid_row)]);
-        DataTableRows::from_js(JsIn::new(&host, valid_table)).unwrap();
-        assert_eq!(ROWS.with(|c| c.borrow().rows.len()), 1);
-
-        // Consecutive rejected tables (<= CACHED_ROWS_MAX rows, with a small
-        // row 0 that succeeds before row 1 pushes columns over MAX_TABLE_CELLS)
-        // must neither retain newly read rows nor block eviction of older ones.
-        for _ in 0..=CACHED_READS {
-            let ok_first_row = host.object(1);
-            let wide_second_row = host.object(200);
-            let over_budget =
-                host.sparse_array(10_000, vec![(0, ok_first_row), (1, wide_second_row)]);
-            assert!(DataTableRows::from_js(JsIn::new(&host, over_budget)).is_err());
-        }
-        assert_eq!(
-            ROWS.with(|c| c.borrow().rows.len()),
-            0,
-            "rejected over-budget reads must roll back newly cached rows and still evict stale entries"
-        );
+    fn rows_go_to_json_and_back() {
+        let json = serde_json::json!([{ "a": 1, "b": "x" }, {}, { "c": true }]);
+        let rows: DataTableRows = nsh_core::element::from_json(&json).unwrap();
+        assert_eq!(nsh_core::element::to_json(&rows).unwrap(), json);
     }
 }
