@@ -298,6 +298,9 @@ pub struct Screen {
     /// `header_view`; `Some(false)` on desktop/web/TUI: mounts `header_view`
     /// and ignores `left`/`right`/`title`; `None`: platform unspecified).
     native_header: Option<bool>,
+    /// A `contentInset` that changes leaves the offset of a scroll view that
+    /// is not at its start alone (iOS).
+    keeps_offsets: bool,
     /// The header items of each screen, from its options.
     headers: HashMap<NodeId, ScreenHeader>,
     /// Under a system bar: the text the bar shows as each screen's title
@@ -976,10 +979,12 @@ impl Screen {
                 view.effects = style.effects.clone();
             }
             MountItem::ScrollBehavior { id, behavior } => {
+                let (start, _) = self.scroll_range(*id);
                 if let Some(scroll) = self.scroll_mut(*id) {
                     scroll.locked = !behavior.enabled;
                     scroll.behavior = (**behavior).clone();
                 }
+                self.start_moved(*id, start);
             }
             MountItem::Events { id, events } => self.nodes.entry(*id).or_default().events = *events,
             MountItem::ViewProps { id, props } => {
@@ -1293,19 +1298,19 @@ impl Screen {
             }
             Command::Blur if id == ROOT || self.focused == Some(id) => self.focused = None,
             Command::ScrollTo { x, y, .. } => {
-                let end = self.scroll_end(id);
+                let (start, end) = self.scroll_range(id);
                 if let Some(scroll) = self.scroll_mut(id) {
                     if scroll.horizontal {
-                        scroll.x = x.clamp(Points::ZERO, end);
+                        scroll.x = x.clamp(start, end);
                     } else {
-                        scroll.y = y.clamp(Points::ZERO, end);
+                        scroll.y = y.clamp(start, end);
                     }
                     scroll.applied = scroll.applied.wrapping_add(1);
                     self.moved(id);
                 }
             }
             Command::ScrollToEnd { .. } => {
-                let end = self.scroll_end(id);
+                let (_, end) = self.scroll_range(id);
                 if let Some(scroll) = self.scroll_mut(id) {
                     if scroll.horizontal {
                         scroll.x = end;
@@ -2127,6 +2132,12 @@ impl Screen {
     /// (`true`: iOS/Android; `false`: desktop/web/TUI).
     pub(crate) fn set_native_header(&mut self, native_header: bool) {
         self.native_header = Some(native_header);
+    }
+
+    /// Whether a scroll view away from its start keeps its offset when its
+    /// `contentInset` changes, as UIKit's do.
+    pub(crate) fn set_keeps_offsets(&mut self, keeps: bool) {
+        self.keeps_offsets = keeps;
     }
 
     /// The platform draws `bar` over its stacks' screens and places their
@@ -4785,16 +4796,13 @@ impl Screen {
         } else {
             dy
         };
-        let end = self.scroll_end(id).0;
-        if d == 0.0 || end <= 0.0 {
-            return false;
-        }
+        let (start, end) = self.scroll_range(id);
         let at = if scroll.horizontal {
-            scroll.x.0
+            scroll.x
         } else {
-            scroll.y.0
+            scroll.y
         };
-        (d > 0.0 && at < end - 0.5) || (d < 0.0 && at > 0.5)
+        (d > 0.0 && at < end - Points(0.5)) || (d < 0.0 && at > start + Points(0.5))
     }
 
     pub(crate) fn scroll(&self, id: NodeId) -> Option<&Scroll> {
@@ -4821,22 +4829,52 @@ impl Screen {
         out
     }
 
-    /// How far scroll view `id` goes along its axis: its content past its
-    /// frame (unbounded while the content's size is not known).
-    pub(crate) fn scroll_end(&self, id: NodeId) -> Points {
+    /// The first and last offsets scroll view `id` rests at along its axis:
+    /// from the room `contentInset` keeps before its content to where the
+    /// content's end and the room after it are in the frame (unbounded
+    /// while the content's size is not known).
+    pub(crate) fn scroll_range(&self, id: NodeId) -> (Points, Points) {
         let Some(view) = self.nodes.get(&id) else {
-            return Points::ZERO;
+            return Default::default();
         };
         let Some(scroll) = &view.scroll else {
-            return Points::ZERO;
+            return Default::default();
         };
-        match scroll.content {
-            Some(content) if scroll.horizontal => {
-                (content.width - view.frame.size.width).max(Points::ZERO)
+        let (inset, frame) = (scroll.behavior.content_inset, view.frame.size);
+        let (before, after, viewport, content) = if scroll.horizontal {
+            let content = scroll.content.map(|c| c.width);
+            (inset.left, inset.right, frame.width, content)
+        } else {
+            let content = scroll.content.map(|c| c.height);
+            (inset.top, inset.bottom, frame.height, content)
+        };
+        // Not `-before`: that is `-0` without a `contentInset`.
+        let start = Points::ZERO - before;
+        let end = content.map_or(Points(f32::INFINITY), |c| c + after - viewport);
+        (start, end.max(start))
+    }
+
+    /// Scroll view `id`'s `contentInset` changed, its first offset having
+    /// been `was`. One at its start stays there; any other stays as far from
+    /// it as it was, its content moving with the room before it, or keeps its
+    /// offset ([`Screen::set_keeps_offsets`]).
+    fn start_moved(&mut self, id: NodeId, was: Points) {
+        let (start, _) = self.scroll_range(id);
+        let keeps = self.keeps_offsets;
+        if start != was
+            && let Some(scroll) = self.scroll_mut(id)
+        {
+            let at = if scroll.horizontal {
+                &mut scroll.x
+            } else {
+                &mut scroll.y
+            };
+            if !keeps || *at <= was {
+                *at += start - was;
+                self.moved(id);
             }
-            Some(content) => (content.height - view.frame.size.height).max(Points::ZERO),
-            None => Points(f32::INFINITY),
         }
+        self.pull_back(id);
     }
 
     /// Scroll view `id`'s content or viewport changed: an offset past the
@@ -4845,7 +4883,7 @@ impl Screen {
     /// desktops clamp what they report), so the rows that remain show. A
     /// pull past the start is the finger's and stays.
     fn pull_back(&mut self, id: NodeId) {
-        let end = self.scroll_end(id);
+        let (_, end) = self.scroll_range(id);
         let Some(scroll) = self.scroll_mut(id) else {
             return;
         };
