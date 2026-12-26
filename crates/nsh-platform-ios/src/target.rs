@@ -1128,7 +1128,7 @@ impl EventTarget {
 
     /// `onCaretMove` of the input `view` belongs to if its caret moved:
     /// with the selection, or as a text area scrolled or the input was laid
-    /// out again, while it edits.
+    /// out again, while it edits. The scroll view around the input follows.
     pub(crate) fn caret_moved(&self, view: &UIView) {
         if !view.isFirstResponder() {
             return;
@@ -1141,7 +1141,8 @@ impl EventTarget {
         }
         let id = view.tag() as NodeId;
         self.with_mounter(move |m| {
-            m.input_event(id, EventKind::CaretMove, EventPayload::caret(caret))
+            m.follow_caret(id);
+            m.input_event(id, EventKind::CaretMove, EventPayload::caret(caret));
         });
     }
 
