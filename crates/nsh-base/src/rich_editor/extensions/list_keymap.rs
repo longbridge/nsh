@@ -146,7 +146,11 @@ pub fn handle_backspace(
         if anchor.depth == 0 {
             return false;
         }
-        let Ok(list_pos) = state.doc().resolve(anchor.before(anchor.depth) - 1) else {
+        // At the start of a document that is itself a list, no node is before.
+        let Some(before) = anchor.before(anchor.depth).checked_sub(1) else {
+            return false;
+        };
+        let Ok(list_pos) = state.doc().resolve(before) else {
             return false;
         };
         let mut last = None;
@@ -404,4 +408,57 @@ pub fn handle_tab(
         dispatch(tr);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::rich_editor::{
+        commands::test_util::{n, p, state},
+        model::{Node, Schema, SchemaSpec},
+    };
+
+    // `handle_backspace` for the schema's `listItem` in `bulletList`, asked
+    // without a dispatch and run with one.
+    fn backspace(doc: Node, cursor: usize) -> [bool; 2] {
+        let state = state(doc, cursor, cursor);
+        let item = state.schema().node_type("listItem").unwrap();
+        let wrappers = ["bulletList".to_owned()];
+        [
+            handle_backspace(&state, None, &item, &wrappers),
+            handle_backspace(&state, Some(&mut |_| {}), &item, &wrappers),
+        ]
+    }
+
+    // A schema whose top node `top` holds `content`, with no list in it.
+    fn schema(top: &str, content: &str) -> Schema {
+        SchemaSpec::from_json(&json!({
+            "topNode": top,
+            "nodes": [
+                [top, {"content": content}],
+                ["listItem", {"content": "paragraph+"}],
+                ["paragraph", {"content": "text*"}],
+                ["text", {}]
+            ]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn backspace_leaves_an_item_directly_in_the_document() {
+        let s = schema("doc", "listItem+");
+        let item = |text| n(&s, "listItem", vec![p(&s, text)]);
+        let doc = n(&s, "doc", vec![item("a"), item("b")]);
+        assert_eq!(backspace(doc.clone(), 2), [false; 2]);
+        assert_eq!(backspace(doc, 7), [false; 2]);
+    }
+
+    #[test]
+    fn backspace_at_the_start_of_a_document_that_is_the_list() {
+        let s = schema("bulletList", "(paragraph | listItem)+");
+        let doc = n(&s, "bulletList", vec![p(&s, "a")]);
+        assert_eq!(backspace(doc, 1), [false; 2]);
+    }
 }
