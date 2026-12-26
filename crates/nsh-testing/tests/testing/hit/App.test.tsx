@@ -1,5 +1,22 @@
 import { expect, open, test } from "nsh/test";
 
+test("a press explains a match beyond the viewport or inside a clip", async () => {
+  const app = await open("./Clipped.tsx", { platform: "windows", width: 320, height: 480 });
+  const press = () => app.press("label:Increase depth");
+  await expect(press).rejects.toMatchObject({ code: "ERR_NSH_TEST_NOT_FOUND" });
+  await expect(press).rejects.toThrow("outside the viewport");
+  await expect(press).rejects.toThrow("x=400 y=0 width=60 height=36");
+  await expect(press).rejects.toThrow("viewport width=320 height=480");
+  await expect(() => app.longPress("text:+")).rejects.toThrow("outside the viewport");
+  await expect(() => app.press("id:more", { button: "middle" })).rejects.toThrow("clipped by `id:tools`");
+  await expect(() => app.press("id:tools >> id:more")).rejects.toThrow("clipped by `id:tools`");
+  await expect(() => app.press("label:Typo")).rejects.toThrow(
+    "no pressable view matches `label:Typo`; on screen: []",
+  );
+  const wide = await open("./Clipped.tsx", { platform: "windows", width: 640, height: 480 });
+  await wide.press("label:Increase depth");
+});
+
 test("a press reaches a button nothing covers", async () => {
   const app = await open("./App.tsx");
   await app.press("Resume");
