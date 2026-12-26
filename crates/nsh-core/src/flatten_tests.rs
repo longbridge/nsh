@@ -614,6 +614,19 @@ fn a_released_subtree_deletes_children_before_the_parent() {
 }
 
 #[test]
+fn a_deleted_flat_node_takes_what_is_kept_of_it_out_of_the_host() {
+    let mut f = Flattener::new();
+    mount_row(&mut f);
+    // 5 is inserted elsewhere later.
+    let deleted = [4, 3].map(|id| MountItem::Delete { id });
+    assert_eq!(show(&run(&mut f, deleted.into())), ["delete 4", "remove 5"]);
+    assert_eq!(
+        show(&run(&mut f, vec![insert(2, 5, None)])),
+        ["insert 5 in 2", "frame 5 3 4"]
+    );
+}
+
+#[test]
 fn a_modal_under_a_flat_node_keeps_its_window_frame() {
     // A Sheet declared inside a row (a flat node at 20, 30): its modal root is
     // placed against the window, not the host, so the row's offset is not

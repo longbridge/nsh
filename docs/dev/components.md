@@ -150,8 +150,9 @@ when what it read changes, and the core applies only what that one binding produ
 nothing is diffed. Releasing the host disposes the owner: its bindings, effects, tasks, timers, back listeners and
 child components go with it. What leaves goes as one `Delete` per view the core made, as a plain element's does
 (every platform takes a deleted view out of its parent), with no `Remove` before it, also for content that leaves
-another component's children; only JS's children placed in a component are removed and kept. The design and its
-reasons: `reactive-components.md`.
+another component's children. JS's children placed in a component stay in its deleted view as well, so one that
+animates out shows them until it is gone (`Core::leave_released`): JS deletes them next, or inserts them elsewhere. The
+design and its reasons: `reactive-components.md`.
 
 - **Names come from the type**: `Registry::register::<Chip>()` registers it under `std::any::type_name`
   (`my_app::chip::Chip` in the crate `nsh init my-app --template rust` makes: the key the JS face sets as the host's

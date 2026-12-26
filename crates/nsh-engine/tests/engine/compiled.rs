@@ -570,6 +570,70 @@ fn removed_modal_hears_its_dismissal() {
     assert!(text_id(&batch, "dismissed").is_some());
 }
 
+const CLOSING_DIALOG: &str = r#"import { mount, signal, Text } from "nsh";
+import { Button, Command, Dialog } from "nsh/base";
+
+const open = signal(true);
+
+mount(() => (
+  <Dialog open={open()} animation="fade" onOpenChange={(e) => open.set(e.open)}>
+    <Button>
+      <Text>child</Text>
+    </Button>
+    <Command
+      items={[{ id: "one", label: "One" }]}
+      searchPrefix={<Text>slot</Text>}
+      renderItem={() => <Text>row</Text>}
+    />
+  </Dialog>
+));
+"#;
+
+/// A dialog that closes leaves as one view: what the app gave the components
+/// in it (children, a slot, a row it draws) is deleted with them, never
+/// removed on its own, which would take it out while the rest fades.
+#[test]
+fn a_closing_dialog_keeps_what_its_components_were_given() {
+    let (engine, rx) = start_app(CLOSING_DIALOG);
+    let (mut modal, mut given) = (None, Vec::new());
+    while given.len() < 3 {
+        let batch = rx.recv_timeout(Duration::from_secs(5)).expect("a batch");
+        for item in &batch.items {
+            match item {
+                MountItem::Create {
+                    id,
+                    kind: nsh_core::ViewKind::Modal,
+                } => modal = Some(*id),
+                MountItem::Text { id, text, .. }
+                    if ["child", "slot", "row"].contains(&&*text.text) && !given.contains(id) =>
+                {
+                    given.push(*id);
+                }
+                _ => {}
+            }
+        }
+    }
+    let modal = modal.expect("a modal");
+    engine
+        .control()
+        .dispatch_event(modal, EventKind::RequestClose, EventPayload::None);
+    let batch = next(&rx, |b| {
+        b.items
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { .. }))
+    });
+    let (mut removed, mut deleted) = (Vec::new(), Vec::new());
+    for item in &batch.items {
+        match item {
+            MountItem::Remove { id } => removed.push(*id),
+            MountItem::Delete { id } => deleted.push(*id),
+            _ => {}
+        }
+    }
+    assert_eq!(removed, [modal]);
+    assert!(given.iter().all(|id| deleted.contains(id)), "{deleted:?}");
+}
+
 const REPLACED_WITH_OPEN_DIALOG: &str = r#"import { mount, signal, Text, View } from "nsh";
 import { createNavStack, Dialog, NavPage, NavStack } from "nsh/base";
 

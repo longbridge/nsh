@@ -2870,6 +2870,17 @@ impl Component for Relay {
     }
 }
 
+/// Whether `batch` takes view `id` out of the view it is in.
+fn removes(batch: &MountBatch, id: NodeId) -> bool {
+    let removes = |i: &MountItem| matches!(i, MountItem::Remove { id: r } if *r == id);
+    batch.items.iter().any(removes)
+}
+
+fn deletes(batch: &MountBatch, id: NodeId) -> bool {
+    let deletes = |i: &MountItem| matches!(i, MountItem::Delete { id: d } if *d == id);
+    batch.items.iter().any(deletes)
+}
+
 /// The ids of the native children of `id`.
 fn native_children<M: TextEngine>(c: &Core<M>, id: NodeId) -> Vec<NodeId> {
     let key = c.key(id).expect("a node");
@@ -2896,26 +2907,15 @@ fn children_passed_on_to_a_nested_component_are_placed_by_it() {
     let batch = c.commit().unwrap();
     let b = text_node(&batch, "b");
     assert_eq!(native_children(&c, holder), [first, a, b, cc]);
-    // The holder goes: the children it was passed leave it, kept.
+    // The holder goes: the children it was passed leave it, kept, and
+    // nothing takes them out of its view, which is deleted.
     assert!(c.component_event(forward, EventKind::Press, &EventPayload::None));
     let batch = c.commit().unwrap();
+    assert!(deletes(&batch, holder), "{:?}", batch.items);
     for id in [a, b, cc] {
         assert_eq!(native_parent(&c, id), None);
-        assert!(
-            batch
-                .items
-                .iter()
-                .any(|i| matches!(i, MountItem::Remove { id: r } if *r == id)),
-            "{id} is removed: {:?}",
-            batch.items
-        );
-        assert!(
-            !batch
-                .items
-                .iter()
-                .any(|i| matches!(i, MountItem::Delete { id: d } if *d == id)),
-            "{id} stays"
-        );
+        assert!(!removes(&batch, id), "{id} is removed: {:?}", batch.items);
+        assert!(!deletes(&batch, id), "{id} stays");
     }
     // Shown again: a new holder places them.
     assert!(c.component_event(forward, EventKind::Press, &EventPayload::None));
@@ -3037,19 +3037,11 @@ fn js_children_through_a_forward() {
     assert!(c.component_event(2, EventKind::Press, &EventPayload::None));
     let batch = c.commit().unwrap();
     assert_eq!(native_parent(&c, 6), None, "{:?}", batch.items);
+    assert!(deletes(&batch, holder), "{:?}", batch.items);
     assert!(
-        batch
-            .items
-            .iter()
-            .any(|i| matches!(i, MountItem::Remove { id: 6 })),
+        !removes(&batch, 6) && !deletes(&batch, 6),
         "{:?}",
         batch.items
-    );
-    assert!(
-        !batch
-            .items
-            .iter()
-            .any(|i| matches!(i, MountItem::Delete { id: 6 }))
     );
     // While hidden: JS adds 8, removes 6.
     apply(

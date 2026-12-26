@@ -103,7 +103,7 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         if old.is_some() {
-            self.forget_render_place(id);
+            self.forget_render_place(id, false);
         }
         let Some(new) = new else { return };
         let slot = new.0.slot();
@@ -126,9 +126,9 @@ impl<M: TextEngine> Core<M> {
         renders.dirty.push(key);
     }
 
-    /// Placeholder `id` no longer places its render (it changed or went):
-    /// the holder leaves it.
-    pub(super) fn forget_render_place(&mut self, id: NodeId) {
+    /// Placeholder `id` no longer places its render (it changed, or it is
+    /// `deleted` next): the holder leaves it.
+    pub(super) fn forget_render_place(&mut self, id: NodeId, deleted: bool) {
         let Some(place) = self.components.renders.places.remove(&id) else {
             return;
         };
@@ -145,7 +145,7 @@ impl<M: TextEngine> Core<M> {
         }
         renders.dirty.push(key);
         if let Some(holder) = leaves {
-            self.detach_id(holder);
+            self.leave_released(holder, deleted);
         }
     }
 
