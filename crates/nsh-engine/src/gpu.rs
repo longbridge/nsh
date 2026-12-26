@@ -111,7 +111,9 @@ fn open_device(vulkan_guard: Option<Arc<crate::vulkan_guard::VulkanGuard>>) -> O
                 }
             };
         let info = adapter.get_info();
-        if !crate::shader::takes(&info, i + 1 == order.len(), vulkan_guard.as_deref()) {
+        if !crate::shader::takes(&info, i + 1 == order.len(), vulkan_guard.as_deref())
+            || crate::shader::loses_bindings(&adapter)
+        {
             continue;
         }
         let trying_vulkan = info.backend == wgpu::Backend::Vulkan;
