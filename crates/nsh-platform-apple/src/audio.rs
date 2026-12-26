@@ -350,12 +350,12 @@ fn read(path: &std::path::Path, max: Duration) -> Result<(Decoded, AudioEvent), 
         let rate: f64 = msg_send![&format, sampleRate];
         let channels: u32 = msg_send![&format, channelCount];
         let length: i64 = msg_send![&file, length];
-        if length <= 0 {
-            return Err("the sound is empty".into());
-        }
         // The file's own numbers, a CAF's rate any `f64`.
         if !(rate.is_finite() && rate >= 1.0) {
-            return Err(format!("a sound at {rate} Hz cannot be played"));
+            return Err(format!("a sound at {rate:?} Hz cannot be played"));
+        }
+        if length <= 0 {
+            return Err("the sound is empty".into());
         }
         let allowed = (max.as_secs_f64() * rate).ceil() as i64;
         // The processing format is deinterleaved 32-bit floats. One frame over
@@ -1394,6 +1394,212 @@ mod tests {
             NoSink,
         )
         .expect("engine starts")
+    }
+
+    /// A mono CAF of 100 silent 16-bit samples that says it is at `rate` Hz.
+    fn caf(rate: f64) -> Vec<u8> {
+        let samples = [0u8; 200];
+        let mut caf = b"caff\0\x01\0\0desc".to_vec();
+        caf.extend(32i64.to_be_bytes());
+        caf.extend(rate.to_be_bytes());
+        caf.extend(b"lpcm");
+        // Flags, bytes and frames in a packet, channels, bits in a sample.
+        for field in [0u32, 2, 1, 1, 16] {
+            caf.extend(field.to_be_bytes());
+        }
+        caf.extend(b"data");
+        // The edit count comes before the samples.
+        caf.extend((4 + samples.len() as i64).to_be_bytes());
+        caf.extend([0; 4]);
+        caf.extend(samples);
+        caf
+    }
+
+    /// A WAV of `frames` silent frames of 8-bit samples.
+    fn wav(rate: u32, channels: u16, frames: u32) -> Vec<u8> {
+        let size = frames * u32::from(channels);
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + size).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0");
+        wav.extend(channels.to_le_bytes());
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * u32::from(channels)).to_le_bytes());
+        wav.extend(channels.to_le_bytes());
+        wav.extend(8u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(size.to_le_bytes());
+        wav.resize(wav.len() + size as usize, 0x80);
+        wav
+    }
+
+    /// Eight channels at 96 kHz for 5 s: under the core's limits as a file,
+    /// 3.84 MB, and as a length, but 15.36 MB decoded; at 192 kHz, 7.68 MB
+    /// and 30.72 MB.
+    fn surround(rate: u32) -> Vec<u8> {
+        wav(rate, 8, rate * 5)
+    }
+
+    fn decoded(bytes: &[u8], hint: &str) -> Result<(Decoded, AudioEvent), String> {
+        assert!(av_foundation());
+        autoreleasepool(|_| decode(bytes, hint, nsh_core::audio::MAX_SOUND_DURATION))
+    }
+
+    #[test]
+    fn a_caf_with_no_real_sample_rate_is_an_error() {
+        for rate in [
+            1e-25,
+            f64::MIN_POSITIVE,
+            0.5,
+            0.0,
+            -44_100.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let result = decoded(&caf(rate), "a.caf");
+            let error = result.err().unwrap_or_else(|| panic!("{rate:?} Hz loaded"));
+            eprintln!("{rate:?} Hz: {error}");
+        }
+        // The same file at a rate that is one loads.
+        let (_, event) = decoded(&caf(8000.0), "a.caf").unwrap();
+        assert_eq!(
+            event,
+            AudioEvent::Loaded {
+                duration: Duration::from_micros(12_500),
+                bytes: 400,
+                truncated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_sound_is_decoded_to_one_frame_over_the_limit() {
+        let capacity = |decoded: &Decoded| -> u32 {
+            // SAFETY: AVAudioPCMBuffer's documented API.
+            unsafe { msg_send![&decoded.buffer, frameCapacity] }
+        };
+        const FRAME: u64 = 8 * 4;
+        let (sound, event) = decoded(&surround(192_000), "a.wav").unwrap();
+        let AudioEvent::Loaded {
+            bytes, truncated, ..
+        } = event
+        else {
+            panic!("{event:?}");
+        };
+        assert_eq!(bytes, MAX_DECODED_BYTES + FRAME);
+        assert!(!truncated, "it is no longer than the limit");
+        assert_eq!(u64::from(capacity(&sound)) * FRAME, bytes);
+
+        // Under it, all of it.
+        let (sound, event) = decoded(&surround(96_000), "a.wav").unwrap();
+        assert_eq!(capacity(&sound), 480_000);
+        assert_eq!(
+            event,
+            AudioEvent::Loaded {
+                duration: Duration::from_secs(5),
+                bytes: 480_000 * FRAME,
+                truncated: false,
+            }
+        );
+    }
+
+    /// Through the engine and the backend, as an app loads them.
+    #[test]
+    fn an_app_hears_why_a_sound_did_not_load() {
+        use std::sync::mpsc;
+
+        use nsh_core::{Command, MountBatch, MountItem, prelude::*};
+
+        static HEARD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        #[component]
+        fn Loads() -> impl IntoElement {
+            spawn(async {
+                for bytes in [
+                    surround(192_000),
+                    caf(1e-25),
+                    caf(f64::NAN),
+                    wav(8000, 1, 8000),
+                ] {
+                    let heard = match load_sound(bytes).await {
+                        Ok(sound) => format!("{:?}", sound.duration()),
+                        Err(failure) => failure.error.as_str().to_owned(),
+                    };
+                    HEARD.lock().unwrap().push(heard);
+                }
+            });
+            view()
+        }
+
+        struct Forward(mpsc::Sender<AudioCommand>);
+        impl nsh_engine::MountSink for Forward {
+            fn submit(&self, batch: MountBatch) {
+                for item in batch.items {
+                    if let MountItem::Command {
+                        command: Command::Audio(command),
+                        ..
+                    } = item
+                    {
+                        let _ = self.0.send(command);
+                    }
+                }
+            }
+        }
+
+        assert!(av_foundation());
+        let (sender, commands) = mpsc::channel();
+        let mut config =
+            nsh_engine::EngineConfig::new(nsh_engine::App::Rust(nsh_engine::Root::of::<Loads>()));
+        config.environment.audio = true;
+        let engine =
+            nsh_engine::Engine::start(config, || nsh_core::ApproxTextEngine, Forward(sender))
+                .expect("engine starts");
+        let speaker = Speaker::default();
+        // No output device here.
+        speaker.sounds.loads().engine_asked = true;
+        while HEARD.lock().unwrap().len() < 4 {
+            match commands.recv_timeout(Duration::from_millis(20)) {
+                Ok(next) => command(&speaker, &engine.control(), &next, None),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert_eq!(
+            *HEARD.lock().unwrap(),
+            [
+                AudioError::QuotaExceeded.as_str(),
+                AudioError::Decode.as_str(),
+                AudioError::Decode.as_str(),
+                "1s",
+            ]
+        );
+    }
+
+    /// `afconvert` makes the sample: macOS only.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_aac_sound_loads() {
+        let dir = std::env::temp_dir().join(format!("nsh-aac-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("a.wav"), dir.join("a.m4a"));
+        std::fs::write(&from, wav(44_100, 2, 44_100)).unwrap();
+        let made = std::process::Command::new("/usr/bin/afconvert")
+            .args(["-f", "m4af", "-d", "aac"])
+            .args([&from, &to])
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let bytes = std::fs::read(&to).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let (_, event) = decoded(&bytes, "a.m4a").unwrap();
+        assert_eq!(
+            event,
+            AudioEvent::Loaded {
+                duration: Duration::from_secs(1),
+                bytes: 44_100 * 2 * 4,
+                truncated: false,
+            }
+        );
     }
 
     /// A play waits seconds, with `state`, for an output that does not

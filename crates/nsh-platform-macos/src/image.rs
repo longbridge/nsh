@@ -3406,6 +3406,17 @@ mod tests {
     }
 
     #[test]
+    fn the_key_times_of_frames_that_show_for_years_are_in_order() {
+        // An ImageIO sequence of two 64 × 64 frames, each patched to show for
+        // 2^31 hundredths of a second: 2^32 together, 0 in 32 bits.
+        let bytes = include_bytes!("../tests/fixtures/long-delays.heics");
+        let picture = decoded(bytes, 0).unwrap();
+        assert_eq!(picture.frame_count(), 2);
+        assert_eq!(*picture.key_times, [0.0, 0.5, 1.0]);
+        assert_eq!(picture.duration, 42_949_672.96);
+    }
+
+    #[test]
     fn static_srgb_png_uses_iosurface_and_preserves_pixels_and_orientation() {
         use objc2_quartz_core::CALayer;
 
