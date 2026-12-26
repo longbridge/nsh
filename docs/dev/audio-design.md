@@ -136,7 +136,7 @@ click.play();                                          // fire and forget
 click.play({ volume: 0.5, rate: 1.2 });                // overlaps the one above
 click.stop();                                          // every playback of this sound
 click.duration;                                        // seconds, known after load
-click.dispose();                                       // frees the PCM; also when its owner goes
+click.dispose();                                       // stops it and frees the PCM
 
 // Long audio
 const player = new AudioPlayer("https://example.com/voice.m4a", { loop: false });
@@ -182,9 +182,12 @@ player.dispose();
   muted, the platform dropped a voice past its polyphony).
 - `sound.stop(): void`: stops every playback of this sound.
 - `sound.duration: number`: seconds.
-- `sound.dispose(): void`: frees the decoded PCM on the platform. A sound is
-  disposed when the JS owner that loaded it goes (a component unmounts, a
-  module re-runs under hot module replacement) and with the engine.
+- `sound.dispose(): void`: stops its plays and frees the decoded PCM on the
+  platform, unless another `Sound` holds the same source. A sound also goes
+  when its object is collected, when the JS owner that loaded it goes (a
+  component unmounts, a module re-runs under hot module replacement) and with
+  the engine; but for the engine, the plays under way are heard to their end
+  first ("A sound let go while it plays", below).
 
 ### `AudioPlayer` (a `#[class]`)
 
@@ -226,8 +229,8 @@ Errors' `code`s name the Web's `MediaError` and the Speech module's words:
 `audio_player(src, settings) -> AudioPlayer` and `audio_available()`
 (`nsh_core::element::audio`), the same objects without the JS wrapping. A
 player's events come from `player.next().await`, as `nsh-extra`'s speech
-recognition's do. A Rust handle releases its sound (with the last `Sound` over its source)
-or player on `Drop`;
+recognition's do. A Rust handle releases its sound (with the last `Sound` over its source,
+after the plays under way end: `stop()` cuts them) or player on `Drop`;
 the JS classes queue `Command::Audio` from their methods, and `play`'s range checks throw synchronously before anything is queued.
 The rest of the Rust face is the builder's.
 
@@ -287,8 +290,19 @@ The rest of the Rust face is the builder's.
   engine (same resolved URL or digest of inline bytes) shares the platform's
   decoded buffer behind a count, as Zed's `source_cache` and the image
   loader's in-flight dedup do; the buffer is unloaded when the last `Sound`
-  over it is disposed. Two components playing the same click cost one
+  over it goes. Two components playing the same click cost one
   decode and one buffer.
+- A sound let go while it plays: the platforms' `Unload` stops the voices, so
+  the core sends it at once only for `dispose()`, a stopped sound or one that
+  does not play. Else (`Sound.load(src).then((s) => s.play())` keeps nothing,
+  and QuickJS frees the object as the callback returns) it waits until the
+  last play's end: its start, the length divided by the rate, and 1 s for the
+  output to open and drain (`PLAY_LATENCY`), as platforms do not report a
+  voice's end. Until then the sound counts in the 64 sounds and the 16 MiB,
+  but it never keeps a load out: a load that decoded and needs its room
+  unloads the ones that end first. Loading its source again takes it back
+  without a decode. An object whose owner went plays no more, but its `stop`
+  and `dispose` still end what goes on.
 - `AudioPlayer`'s `src` is handed to the platform as `Video`'s is: the
   platform's engine streams it (HTTP ranges, buffering, its own cache). One
   check in the core (`allows_media`, the same as `Prop::Source` for a video).

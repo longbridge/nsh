@@ -18,6 +18,8 @@
 //! are not ES modules but `nsh.js`' own, and its import table and setup are
 //! exported for `nsh.js` to call.
 
+mod tool;
+
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -32,9 +34,37 @@ pub(crate) const GLUE: &str = "nsh-bindgen.js";
 /// later versions whose glue has the same shape adapt too.
 const KNOWN: &str = "0.2.129";
 
-/// The `wasm-bindgen` CLI to run: `NSH_WASM_BINDGEN`, else the one on `PATH`.
-fn cli() -> std::ffi::OsString {
-    std::env::var_os("NSH_WASM_BINDGEN").unwrap_or_else(|| "wasm-bindgen".into())
+/// The CLI the user selected or, by default, the one on PATH.
+fn installed_cli(path: &Path) -> Option<String> {
+    Command::new(path)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// An explicit CLI is authoritative, even if it is missing or the wrong version.
+fn cli(version: &str) -> anyhow::Result<PathBuf> {
+    let explicit = std::env::var_os("NSH_WASM_BINDGEN").map(PathBuf::from);
+    let path = explicit.as_deref().unwrap_or(Path::new("wasm-bindgen"));
+    let printed = installed_cli(path);
+    match check_cli(version, printed.as_deref()) {
+        Ok(()) => Ok(path.to_owned()),
+        Err(reason) => {
+            let Some(build) = tool::build(
+                version,
+                explicit.is_some(),
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            ) else {
+                return Err(reason);
+            };
+            build
+                .cached()
+                .with_context(|| format!("could not get wasm-bindgen {version}: {reason}"))
+        }
+    }
 }
 
 /// Puts the web runtime cargo built (`built`) into `out` as `<name>.wasm`:
@@ -270,13 +300,7 @@ pub(crate) fn process(
     out: &Path,
     name: &str,
 ) -> anyhow::Result<PathBuf> {
-    let printed = Command::new(cli())
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    check_cli(version, printed.as_deref())?;
+    let cli = cli(version)?;
     let glue = out.join(format!("{name}-bindgen.js"));
     let dir = output_dir(&glue);
     let staging = staging_dir(&dir);
@@ -284,7 +308,7 @@ pub(crate) fn process(
         std::fs::remove_dir_all(&staging)
             .with_context(|| format!("remove {}", staging.display()))?;
     }
-    if let Err(error) = generate(module, version, &staging, name) {
+    if let Err(error) = generate(&cli, module, version, &staging, name) {
         let _ = std::fs::remove_dir_all(&staging);
         return Err(error);
     }
@@ -308,8 +332,14 @@ pub(crate) fn process(
 
 /// Runs wasm-bindgen on `module` into `dir`, with the adapted glue next to
 /// what it writes (`<name>-bindgen.js`).
-fn generate(module: &Path, version: &str, dir: &Path, name: &str) -> anyhow::Result<()> {
-    let mut command = Command::new(cli());
+fn generate(
+    cli: &Path,
+    module: &Path,
+    version: &str,
+    dir: &Path,
+    name: &str,
+) -> anyhow::Result<()> {
+    let mut command = Command::new(cli);
     command
         // The page hands the module over (`nsh.js`): the glue needs no URL
         // of a `<name>_bg.wasm` the site does not have.
@@ -781,8 +811,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out);
     }
 
-    /// End to end with the `wasm-bindgen` CLI on `PATH` (or
-    /// `NSH_WASM_BINDGEN`): builds a crate that calls JS through
+    /// End to end with the installed CLI or the pinned one when none
+    /// is installed: builds a crate that calls JS through
     /// wasm-bindgen of the CLI's version for `wasm32-unknown-unknown`,
     /// installs it as a development web runtime and publishes it as
     /// `nsh package` does, split, with wasm-bindgen run on its main module,
@@ -791,16 +821,15 @@ mod tests {
     /// development and published modules:
     /// `cargo test -p nsh-cli bindgen -- --ignored`.
     #[test]
-    #[ignore = "needs the wasm-bindgen CLI, the wasm32 target, crates.io and Node.js"]
+    #[ignore = "needs the wasm32 target, crates.io, Node.js and a local or downloadable wasm-bindgen CLI"]
     fn wasm_bindgen_runs_on_a_real_module() {
-        let printed = std::process::Command::new(super::cli())
-            .arg("--version")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .expect("the wasm-bindgen CLI is installed");
-        let version = super::cli_version(&printed).unwrap().to_owned();
+        let path = std::env::var_os("NSH_WASM_BINDGEN").unwrap_or_else(|| "wasm-bindgen".into());
+        let printed = super::installed_cli(Path::new(&path));
+        let version = printed
+            .as_deref()
+            .and_then(super::cli_version)
+            .unwrap_or(super::KNOWN)
+            .to_owned();
         let root = std::env::temp_dir().join(format!("nsh-bindgen-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let write = |path: &str, text: &str| {

@@ -3172,6 +3172,9 @@ impl<P> MeasureCache<P> {
 /// register: `data` itself, or what a WOFF or WOFF2 file holds,
 /// decompressed (WOFF2's transformed glyph tables rebuilt).
 pub fn font_data(data: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    if data.is_empty() {
+        return Err("font is empty (0 bytes)".to_owned());
+    }
     if !woff::is_woff(data) {
         return Ok(std::borrow::Cow::Borrowed(data));
     }
@@ -4384,6 +4387,20 @@ mod tests {
             Ok("Pacifico")
         );
         assert!(font_family(b"not a font").is_err());
+    }
+
+    #[test]
+    fn empty_font_reports_zero_bytes() {
+        let data_err = font_data(&[]).expect_err("empty font data must fail");
+        assert!(
+            data_err.contains("empty") && data_err.contains("0 bytes"),
+            "{data_err}"
+        );
+        let family_err = font_family(&[]).expect_err("empty font family must fail");
+        assert!(
+            family_err.contains("empty") && family_err.contains("0 bytes"),
+            "{family_err}"
+        );
     }
 
     #[test]

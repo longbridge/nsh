@@ -207,6 +207,67 @@ view.load(Bundle::source(std::fs::read_to_string("app/bundle.js")?).into());
 - **更新**：Swift、Java/Kotlin 和 GPUI 宿主可以加载下载的[签名包](./signed-packages.md)。
 - **开发**：Dev 版 framework 和 AAR 连接 `nsh dev` 进行热更新（[iOS](./ios.md#development)、[Android](./android.md#development)）。
 
+### 得知内容已经显示
+
+宿主有时需要知道页面内容何时出现，例如撤掉骨架屏，或统计页面的等待时间。做法是注册一个空的原生组件，由应用把它和内容放在一起渲染。NSH 在同一批里挂载两者，所以它们出现在同一帧。
+
+在 Android 上，组件的视图在挂到窗口时请求这一帧的提交回调。Android 8 和 9 没有这个回调，改为等两帧：
+
+```kotlin
+class ShownMarker(context: Context, onShown: () -> Unit) : NshComponent {
+    private val view = object : View(context) {
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            if (Build.VERSION.SDK_INT >= 29) {
+                viewTreeObserver.registerFrameCommitCallback { onShown() }
+            } else {
+                // 等两帧：下一帧才会绘制内容。
+                postOnAnimation { postOnAnimation { onShown() } }
+            }
+        }
+    }
+
+    override fun view(): View = view
+    override fun setProp(name: String, value: Any?) {}
+}
+
+// 在加载 bundle 之前：
+nsh.registerComponent("host.shown") { context ->
+    ShownMarker(context.context) { skeleton.visibility = View.GONE }
+}
+```
+
+应用把这个标记和它代表的内容一起渲染：
+
+```tsx
+import { nativeComponent, signal, Text, View } from "nsh";
+
+const Shown = nativeComponent("host.shown", { props: [] });
+const total = signal<string | null>(null); // 请求返回后设置
+
+function Total() {
+  return (
+    <View>
+      {() =>
+        total() ? (
+          <View>
+            <Text>{total()}</Text>
+            <Shown style={{ position: "absolute", width: 1, height: 1 }} />
+          </View>
+        ) : null
+      }
+    </View>
+  );
+}
+```
+
+- 要知道页面第一次显示的时刻，把标记放在页面最外层的视图里。稍后才到的内容用另一个名称。
+- 不要把标记放进 `<Scroll>` 或列表。它们会在内容滚入视野之前不久才挂载内容，标记放在里面可能提前触发；用户没有滚动到那里时，则一直不触发。
+- 回调表示系统已经收到这一帧，屏幕随后就会显示它。
+- 视图每次挂到窗口都会触发回调，不需要的调用由宿主忽略。
+- 在 iOS 上，对应的位置是视图的 `didMoveToWindow`，视图[用 `register(component:)` 注册](./native-components.md#在-ios-上注册swift)。`window` 不为 `nil` 时，UIKit 在绘制带有内容的那一帧之前调用它。
+- 在 `onLayout` 里调用 `host.post` 太早：消息到达宿主时，内容的视图还没有挂载。
+
 ## 另请参阅
 
 - [平台概览](./platforms.md#embed-in-a-native-app)

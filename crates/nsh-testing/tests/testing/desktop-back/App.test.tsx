@@ -123,6 +123,22 @@ for (const platform of ["macos", "windows", "linux"] as const) {
   });
 }
 
+for (const [name, content] of [
+  ["popover", "Popover body"],
+  ["menu", "Menu action"],
+  ["select", "Alpha"],
+] as const) {
+  test(`Shift+Tab after Escape continues from the clicked ${name} trigger on Windows`, async () => {
+    const app = await open("./ImplicitWindow.tsx", { platform: "windows" });
+    await app.press(`id:open-${name}`);
+    await app.waitFor(content);
+    await app.keyboard.press("escape");
+    await app.waitFor(content, { state: "gone" });
+    await app.keyboard.press("shift+tab");
+    expect(app.texts()).toContain(`Focus: ${name}`);
+  });
+}
+
 for (const platform of ["ios", "android"] as const) {
   test(`mobile back closes a popover, pops the stack, and rejects at root on ${platform}`, async () => {
     const app = await open("./App.tsx", { platform });

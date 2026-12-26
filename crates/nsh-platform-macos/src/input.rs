@@ -1846,11 +1846,14 @@ fn focus_control_with(surface: &Surface, view: &NshView, reveal: bool) {
 }
 
 /// `blur()` on a view that is not an input and has the keyboard focus
-/// (a native component's: or one of its component's views has it): it
-/// goes where an input's goes as it is blurred ([`release_focus`]).
+/// (a native component's: or one of its component's views has it; a web
+/// view's: its page has it): it goes where an input's goes as it is blurred
+/// ([`release_focus`]).
 pub(crate) fn blur_control(surface: &Surface, view: &NshView) {
     if let Some(window) = view.key_window()
-        && (has_key_focus(view) || crate::native::holds_focus(view))
+        && (has_key_focus(view)
+            || crate::native::holds_focus(view)
+            || crate::native::focused_web(surface, &window) == Some(view.id()))
     {
         release_focus(surface, &window);
     }

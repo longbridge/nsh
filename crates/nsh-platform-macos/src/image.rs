@@ -1371,6 +1371,34 @@ fn animation_plays(source: &CGImageSource) -> u32 {
     0
 }
 
+fn too_large((width, height): (u32, u32)) -> String {
+    format!("the image is too large: {width} × {height}")
+}
+
+/// The longest side the `count` frames of an image `size` pixels large
+/// decode at for `target` (0: their own). Over
+/// [`image_source::MAX_DECODED_BYTES`] together, they decode as small as
+/// they fit, as [`nsh_core::image::animation`]'s do. A canvas counts on the
+/// size of what it draws ([`Frames::First`]): that fails instead.
+fn fitting(target: &Target, size: (u32, u32), count: usize) -> Result<u32, String> {
+    let max = image_source::MAX_DECODED_BYTES as f64;
+    let side = size.0.max(size.1);
+    let shown = f64::from(match target.longest {
+        0 => side,
+        longest => longest.min(side),
+    });
+    let scale = shown / f64::from(side.max(1));
+    let area = (f64::from(size.0) * scale).ceil() * (f64::from(size.1) * scale).ceil();
+    let bytes = area * 4.0 * count as f64;
+    if bytes <= max {
+        return Ok(target.longest);
+    }
+    match target.frames {
+        Frames::First => Err(too_large(size)),
+        Frames::All => Ok(((shown * (max / bytes).sqrt()).floor() as u32).max(1)),
+    }
+}
+
 /// Decodes `bytes` at `target` with ImageIO (a thumbnail when it shrinks:
 /// `CGImageSourceCreateThumbnailAtIndex`), every frame of an animation
 /// when it asks, the one image of a still file of several (an icon's that
@@ -1394,9 +1422,13 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         };
         let shown = image_source::shown(&source, target.longest, max_frames);
         let (w, h) = image_source::image_size(&source, shown.start);
+        if image_source::too_large_for_thumbnail(bytes, (w, h)) {
+            return Err(too_large((w, h)));
+        }
+        let longest = fitting(target, (w, h), shown.len())?;
         // Never above its own size (a thumbnail can grow it).
-        let shrinks = target.longest > 0 && target.longest < w.max(h);
-        let max = CFNumber::new_cgfloat(target.longest as CGFloat);
+        let shrinks = longest > 0 && longest < w.max(h);
+        let max = CFNumber::new_cgfloat(longest as CGFloat);
         let mut keys: Vec<&CFString> = vec![
             kCGImageSourceCreateThumbnailFromImageAlways,
             kCGImageSourceCreateThumbnailWithTransform,
@@ -2646,6 +2678,37 @@ mod tests {
             frames: Frames::All,
         };
         decode(bytes, &target)
+    }
+
+    #[test]
+    fn an_image_decodes_within_the_limit() {
+        let fit = |longest, size, frames, count| {
+            let target = Target {
+                natural: Natural::of(&[]),
+                longest,
+                frames,
+            };
+            fitting(&target, size, count)
+        };
+        // What fits decodes as asked.
+        for frames in [Frames::First, Frames::All] {
+            assert_eq!(fit(0, (16_384, 16_384), frames, 1), Ok(0));
+            assert_eq!(fit(100, (65_535, 65_535), frames, 1), Ok(100));
+            assert_eq!(fit(0, (0, 0), frames, 1), Ok(0));
+        }
+        assert_eq!(fit(0, (640, 480), Frames::All, MAX_FRAMES), Ok(0));
+        // 32768 × 32768 takes 4 GiB: a canvas draws none of it, a view that
+        // has no size yet shows it at half its size.
+        assert!(fit(0, (32_768, 32_768), Frames::First, 1).is_err());
+        assert_eq!(fit(0, (32_768, 32_768), Frames::All, 1), Ok(16_384));
+        assert_eq!(fit(40_000, (32_768, 32_768), Frames::All, 1), Ok(16_384));
+        // An animation shrinks until its frames fit together.
+        for (longest, size) in [(0, (2048, 2048)), (1800, (2048, 1024))] {
+            let side = f64::from(fit(longest, size, Frames::All, MAX_FRAMES).unwrap());
+            let area = side * side * f64::from(size.1) / f64::from(size.0);
+            let used = area * 4.0 * MAX_FRAMES as f64 / image_source::MAX_DECODED_BYTES as f64;
+            assert!((0.95..=1.0).contains(&used), "{size:?} at {side}: {used}");
+        }
     }
 
     /// The pixels of `image` as premultiplied sRGB RGBA, row by row.
