@@ -485,7 +485,8 @@ enum Join {
     Joiner,
     /// Half of a flag.
     Region,
-    /// An invisible control: always alone.
+    /// An invisible control such as U+200B: always alone, as the ones of
+    /// `char::is_control`, which count as plain here.
     Control,
     /// The scripts of India, jamo and other rarer cases, where it depends
     /// on more than the pair: ask the segmenter.
@@ -668,8 +669,9 @@ fn plain(c: char) -> bool {
     if c < 0x20000 {
         (JOIN.special[JOIN.rows[c / 64] as usize % JOIN_ROWS] >> (c % 64)) & 1 == 0
     } else {
-        // Ideographs and private use.
-        !matches!(c, 0x40000..=0xEFFFF)
+        // Ideographs, the unassigned after them and private use, but not the
+        // tags and variation selectors in plane 14.
+        !matches!(c, 0xE0000..=0xE0FFF)
     }
 }
 
@@ -940,51 +942,49 @@ fn is_ideograph(c: char) -> bool {
 
 /// Ctrl+Right: past the word at `at` and the spaces after it.
 pub fn word_right(s: &str, at: usize) -> usize {
-    let mut chars = s[at..].char_indices().peekable();
-    let Some(&(_, first)) = chars.peek() else {
+    let mut chars = s[at..].char_indices();
+    let Some((_, c)) = chars.next() else {
         return s.len();
     };
-    let first = class_at(s, at, first);
-    if first != Class::Space {
-        while let Some(&(i, c)) = chars.peek() {
-            if class_at(s, at + i, c) != first {
-                break;
-            }
-            chars.next();
+    let first = class_at(s, at, c);
+    let mut word = first != Class::Space;
+    for (i, c) in chars {
+        // A mark goes on as the character before it.
+        if extends(c) {
+            continue;
         }
-    }
-    while let Some(&(i, c)) = chars.peek() {
-        if c == '\n' && first != Class::Space {
+        let kind = class(c);
+        word = word && kind == first;
+        if !word && (kind != Class::Space || (c == '\n' && first != Class::Space)) {
             return at + i;
         }
-        if class_at(s, at + i, c) != Class::Space {
-            return at + i;
-        }
-        chars.next();
     }
     s.len()
 }
 
 /// Ctrl+Left: back over spaces, then to the start of the word before.
 pub fn word_left(s: &str, at: usize) -> usize {
-    let mut chars = s[..at].char_indices().rev().peekable();
-    while let Some(&(i, c)) = chars.peek() {
-        if class_at(s, i, c) != Class::Space {
-            break;
+    let mut pos = at;
+    let mut kind = Class::Space;
+    for (i, c) in s[..at].char_indices().rev() {
+        // A mark is of the character before it, which comes next.
+        if extends(c) {
+            continue;
         }
-        chars.next();
-    }
-    let Some(&(mut pos, c)) = chars.peek() else {
-        return 0;
-    };
-    let kind = class_at(s, pos, c);
-    for (i, c) in chars {
-        if class_at(s, i, c) != kind {
-            break;
+        let class = class(c);
+        if kind == Class::Space {
+            kind = class;
+        } else if class != kind {
+            return pos;
         }
         pos = i;
     }
-    pos
+    // Marks at the start of the text count as a word.
+    if matches!(kind, Class::Space | Class::Word) {
+        0
+    } else {
+        pos
+    }
 }
 
 /// The run of one class of characters around `at` (a double click).
@@ -1006,20 +1006,27 @@ pub fn word_at(s: &str, at: usize) -> (usize, usize) {
     }
     let kind = class_at(s, probe, c);
     let mut start = probe;
+    let mut other = None;
     for (i, c) in s[..probe].char_indices().rev() {
-        if class_at(s, i, c) != kind || c == '\n' {
+        // A mark is of the character before it, which comes next.
+        if extends(c) {
+            continue;
+        }
+        if c == '\n' || class(c) != kind {
+            other = Some((i, c));
             break;
         }
         start = i;
     }
-    let mut end = s.len();
-    for (i, c) in s[probe..].char_indices() {
-        if class_at(s, probe + i, c) != kind || c == '\n' {
-            end = probe + i;
-            break;
-        }
+    match other {
+        // Marks after a line break count as spaces, at the start as a word.
+        Some((i, '\n')) if kind == Class::Space => start = i + 1,
+        None if kind == Class::Word => start = 0,
+        _ => {}
     }
-    (start, end)
+    let mut chars = s[probe..].char_indices().skip(1);
+    let end = chars.find(|&(_, c)| c == '\n' || (!extends(c) && class(c) != kind));
+    (start, end.map_or(s.len(), |(i, _)| probe + i))
 }
 
 /// Length of `s` in UTF-16 units.
@@ -1437,6 +1444,21 @@ mod tests {
         assert_eq!(word_at(s, 10), (7, 25));
         assert_eq!(word_right(s, 7), 26);
         assert_eq!(word_left(s, 25), 7);
+    }
+
+    #[test]
+    fn marks_without_a_letter_are_a_word_or_a_space() {
+        let s = "\u{301}\u{301}ab\n\u{301} c";
+        assert_eq!(word_left(s, 6), 0);
+        assert_eq!(word_right(s, 0), 6);
+        assert_eq!(word_at(s, 5), (0, 6));
+        assert_eq!(word_at(s, 9), (7, 10));
+        assert_eq!(word_left("\u{301}!", 3), 2);
+        // A run of them is walked once, not once for each.
+        let long = format!("क{}", "\u{94D}".repeat(20_000));
+        assert_eq!(word_left(&long, long.len()), 0);
+        assert_eq!(word_right(&long, 0), long.len());
+        assert_eq!(word_at(&long, 0), (0, long.len()));
     }
 
     #[test]
