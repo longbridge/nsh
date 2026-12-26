@@ -18,7 +18,10 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
 use tokio_tungstenite::tungstenite::{
     Message,
     client::IntoClientRequest,
@@ -45,6 +48,10 @@ const UNREAD_BYTES: usize = LIMIT;
 /// Bytes of writes not sent yet, per connection (the global `WebSocket`'s
 /// `bufferedAmount` limit); a write past it rejects.
 const PENDING_WRITES: usize = LIMIT;
+/// Frames taken before the engine's other work gets its turn. A flooding
+/// peer always has the next one ready, and the core polls tasks without
+/// tokio's budget.
+const FRAMES_PER_TURN: usize = 32;
 /// The close code of a close frame without one (RFC 6455 7.1.5).
 const NO_STATUS: u16 = 1005;
 
@@ -391,12 +398,39 @@ async fn handshake(socket: &mut Socket, frame: CloseStatus) -> Result<CloseStatu
         .close(Some(frame))
         .await
         .map_err(|error| failure("WebSocket close failed", error))?;
+    let mut taken = 0;
     loop {
         match socket.next().await {
             Some(Ok(Message::Close(frame))) => return Ok(received(frame)),
-            Some(Ok(_)) => {}
+            Some(Ok(_)) => taken += 1,
             Some(Err(_)) | None => return Ok(CloseStatus::abnormal()),
         }
+        if taken % FRAMES_PER_TURN == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// What the socket did ([`advance`]).
+enum Progress {
+    /// A frame arrived; none when the connection ended.
+    Frame(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+    /// The pong was sent, or could not be.
+    Pong(Result<(), JsError>),
+}
+
+/// Takes the socket's next step: the pong it owes, by `pong`, before the
+/// next frame. A peer that does not take its pongs is not read either, or
+/// they would pile up. Dropping it loses nothing.
+async fn advance(socket: &mut Socket, pong: Option<Instant>) -> Progress {
+    match pong {
+        Some(until) => Progress::Pong(
+            tokio::time::timeout_at(until, socket.flush())
+                .await
+                .map_err(|_| timed_out("WebSocket pong"))
+                .and_then(|sent| sent.map_err(|error| failure("WebSocket pong failed", error))),
+        ),
+        None => Progress::Frame(socket.next().await),
     }
 }
 
@@ -415,8 +449,15 @@ async fn drive(
     let mut messages: VecDeque<Message> = VecDeque::new();
     let mut unread = 0;
     let mut read: Option<Reply<Option<Message>>> = None;
+    // When the pong owed to the peer must be sent by.
+    let mut pong: Option<Instant> = None;
+    let mut taken = 0;
     // How it ended, and the error reads reject with (none for a clean close).
     let (ended, error) = loop {
+        if taken >= FRAMES_PER_TURN {
+            taken = 0;
+            tokio::task::yield_now().await;
+        }
         let room = messages.len() < UNREAD && unread < UNREAD_BYTES;
         tokio::select! {
             biased;
@@ -458,8 +499,11 @@ async fn drive(
                     break (ended, None);
                 }
             },
-            incoming = socket.next(), if room => match incoming {
-                Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
+            progress = advance(&mut socket, pong), if room || pong.is_some() => match progress {
+                Progress::Pong(Ok(())) => pong = None,
+                Progress::Pong(Err(error)) => break (CloseStatus::abnormal(), Some(error)),
+                Progress::Frame(Some(Ok(message @ (Message::Text(_) | Message::Binary(_))))) => {
+                    taken += 1;
                     if let Some(reply) = read.take() {
                         let _ = reply.send(Ok(Some(message)));
                     } else {
@@ -467,19 +511,18 @@ async fn drive(
                         messages.push_back(message);
                     }
                 }
-                Some(Ok(Message::Ping(_))) => {
-                    if let Err(error) = socket.flush().await {
-                        break (CloseStatus::abnormal(), Some(failure("WebSocket pong failed", error)));
-                    }
+                Progress::Frame(Some(Ok(Message::Ping(_)))) => {
+                    taken += 1;
+                    pong = Some(Instant::now() + TIMEOUT);
                 }
-                Some(Ok(Message::Close(frame))) => {
-                    // Sends the reply tungstenite queued.
-                    let _ = socket.flush().await;
+                Progress::Frame(Some(Ok(Message::Close(frame)))) => {
+                    // Sends the reply tungstenite queued, to a peer that takes it.
+                    let _ = tokio::time::timeout(TIMEOUT, socket.flush()).await;
                     break (received(frame), None);
                 }
-                Some(Ok(_)) => {}
-                Some(Err(error)) => break (CloseStatus::abnormal(), Some(failure("WebSocket read failed", error))),
-                None => break (
+                Progress::Frame(Some(Ok(_))) => taken += 1,
+                Progress::Frame(Some(Err(error))) => break (CloseStatus::abnormal(), Some(failure("WebSocket read failed", error))),
+                Progress::Frame(None) => break (
                     CloseStatus::abnormal(),
                     Some(closed("WebSocket connection ended without a close handshake")),
                 ),
@@ -571,5 +614,144 @@ mod tests {
         let host = CryptoProvider::get_default().unwrap();
         let config = tls_config().unwrap();
         assert!(Arc::ptr_eq(config.crypto_provider(), host));
+    }
+
+    /// Drives a connection to `serve`, which runs on a thread of its own with
+    /// the raw stream once the WebSocket is open.
+    async fn connected(
+        serve: impl FnOnce(std::net::TcpStream) + Send + 'static,
+    ) -> (
+        mpsc::Sender<Command>,
+        impl Future<Output = ()>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let raw = stream.try_clone().unwrap();
+            let _open = tokio_tungstenite::tungstenite::accept(stream).unwrap();
+            serve(raw);
+        });
+        let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let (commands, receiver) = mpsc::channel(UNREAD);
+        let held = slot(&System::default()).unwrap();
+        (
+            commands,
+            drive(socket, receiver, held, Rc::default()),
+            server,
+        )
+    }
+
+    /// The answer to a read, when it comes within `limit`.
+    async fn read(
+        commands: &mpsc::Sender<Command>,
+        limit: Duration,
+    ) -> Option<Result<Option<Message>, JsError>> {
+        let (reply, answer) = oneshot::channel();
+        commands.send(Command::Read(reply)).await.ok()?;
+        tokio::time::timeout(limit, answer).await.ok()?.ok()
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_takes_no_pongs_does_not_hold_the_app() {
+        use std::io::Write;
+        let (stalled, wait) = oneshot::channel();
+        let (answered, stay) = std::sync::mpsc::channel::<()>();
+        let (commands, driver, server) = connected(move |mut peer| {
+            peer.set_write_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            peer.write_all(&[0x81, 2, b'h', b'i']).unwrap();
+            let mut ping = vec![0x89, 125];
+            ping.extend([0; 125]);
+            let burst = ping.repeat(512);
+            // Reads nothing: once the buffers are full of pongs the client
+            // stops reading too, and holds no more of them.
+            let sent = (0..4096).take_while(|_| peer.write_all(&burst).is_ok());
+            assert!(sent.count() < 4096, "256 MiB of pings were taken");
+            stalled.send(()).unwrap();
+            // Open, and nothing read, until the app has its answer.
+            let _ = stay.recv();
+        })
+        .await;
+        let app = async {
+            wait.await.unwrap();
+            let message = read(&commands, Duration::from_secs(5)).await;
+            drop((commands, answered));
+            message
+        };
+        let (message, ()) = tokio::join!(app, driver);
+        let message = message.expect("the pong held the app's read").unwrap();
+        assert_eq!(message, Some(Message::text("hi")));
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_frames_lets_the_engine_run() {
+        use std::io::Write;
+        for frame in [[0x8a, 0], [0x89, 0]] {
+            let (commands, driver, server) = connected(move |mut peer| {
+                peer.set_write_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                let mut pongs = peer.try_clone().unwrap();
+                std::thread::spawn(move || std::io::copy(&mut pongs, &mut std::io::sink()));
+                let burst = frame.repeat(32 * 1024);
+                let end = std::time::Instant::now() + Duration::from_secs(4);
+                while std::time::Instant::now() < end && peer.write_all(&burst).is_ok() {}
+            })
+            .await;
+            let start = std::time::Instant::now();
+            let app = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let ran = start.elapsed();
+                // Closing waits for a close frame that never comes.
+                let (reply, _closed) = oneshot::channel();
+                commands
+                    .send(Command::Close(CloseStatus::abnormal(), reply))
+                    .await
+                    .ok()
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                (ran, start.elapsed())
+            };
+            // As the core polls tasks: without tokio's budget.
+            let driver = tokio::task::unconstrained(driver);
+            let (open, closing) = tokio::select! {
+                times = app => times,
+                () = driver => panic!("the connection ended"),
+            };
+            assert!(
+                open < Duration::from_secs(2),
+                "{frame:?}: ran after {open:?}"
+            );
+            assert!(
+                closing < Duration::from_secs(3),
+                "{frame:?}: ran after {closing:?}"
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ping_is_answered_while_nothing_else_is_sent() {
+        use std::io::{Read, Write};
+        let (commands, driver, server) = connected(|mut peer| {
+            peer.write_all(&[0x89, 2, b'h', b'i']).unwrap();
+            // A masked pong of two bytes.
+            let mut pong = [0; 8];
+            peer.read_exact(&mut pong).unwrap();
+            assert_eq!(pong[..2], [0x8a, 0x82]);
+            assert_eq!([pong[6] ^ pong[2], pong[7] ^ pong[3]], *b"hi");
+        })
+        .await;
+        let closed = async {
+            // The peer goes once it has its pong.
+            let ended = read(&commands, Duration::from_secs(20)).await;
+            drop(commands);
+            ended
+        };
+        let (ended, ()) = tokio::join!(closed, driver);
+        assert!(ended.expect("no pong").is_err());
+        server.join().unwrap();
     }
 }
