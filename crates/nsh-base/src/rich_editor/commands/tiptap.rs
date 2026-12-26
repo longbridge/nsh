@@ -1755,4 +1755,15 @@ mod tests {
         assert_eq!(out.doc().child(0).child_count(), 1);
         assert!(apply(&state(doc, 3, 3), join_item_backward().as_ref()).is_none());
     }
+
+    #[test]
+    fn cut_refuses_an_inverted_range() {
+        let s = schema();
+        let st = state(n(&s, "doc", vec![p(&s, "hello"), p(&s, "cd")]), 1, 1);
+        for (from, to) in [(5, 2), (8, 1), (7, 0)] {
+            let mut dispatched = false;
+            assert!(!cut(from, to, 9)(&st, Some(&mut |_| dispatched = true)));
+            assert!(!dispatched);
+        }
+    }
 }

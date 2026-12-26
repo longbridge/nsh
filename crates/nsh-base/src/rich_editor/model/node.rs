@@ -339,9 +339,10 @@ impl Node {
     }
 
     /// The document between `from` and `to` as a slice; with
-    /// `include_parents` it is open up to the root.
+    /// `include_parents` it is open up to the root. Empty when `from` is
+    /// not before `to`.
     pub fn slice(&self, from: usize, to: usize, include_parents: bool) -> Result<Slice, PosError> {
-        if from == to {
+        if from >= to {
             return Ok(Slice::empty());
         }
         let rfrom = self.resolve(from)?;
@@ -357,8 +358,12 @@ impl Node {
         Ok(Slice::new(content, rfrom.depth - depth, rto.depth - depth))
     }
 
-    /// The document with `from..to` replaced by `slice`, if the slice fits.
+    /// The document with `from..to` replaced by `slice`, if the slice fits;
+    /// an error when `from` is after `to`.
     pub fn replace(&self, from: usize, to: usize, slice: &Slice) -> Result<Node, ReplaceError> {
+        if from > to {
+            return Err(ReplaceError("Replacing an inverted range".into()));
+        }
         replace(&self.resolve(from)?, &self.resolve(to)?, slice)
     }
 
@@ -1224,5 +1229,28 @@ mod tests {
         assert_eq!(back, d);
         assert!(Node::from_json(&s, &json!({"type": "nope"})).is_err());
         assert!(Node::from_json(&s, &json!({"type": "heading", "attrs": {"level": "x"}})).is_err());
+    }
+
+    #[test]
+    fn replace_refuses_an_inverted_range() {
+        let s = schema();
+        let d = doc(&s, vec![p(&s, vec![t(&s, "hello")])]);
+        for slice in [Slice::empty(), Slice::new(Fragment::from(t(&s, "X")), 0, 0)] {
+            assert!(d.replace(5, 2, &slice).is_err());
+            assert!(d.replace(3, 2, &slice).is_err());
+            assert!(d.replace(2, 5, &slice).is_ok());
+            assert!(d.replace(2, 2, &slice).is_ok());
+        }
+    }
+
+    #[test]
+    fn slice_of_an_inverted_range_is_empty() {
+        let s = schema();
+        let d = doc(&s, vec![p(&s, vec![t(&s, "hello")]), p(&s, vec![])]);
+        for (from, to) in [(5, 2), (8, 2), (7, 0)] {
+            for include_parents in [true, false] {
+                assert_eq!(d.slice(from, to, include_parents), Ok(Slice::empty()));
+            }
+        }
     }
 }
