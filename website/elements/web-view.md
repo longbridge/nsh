@@ -238,8 +238,9 @@ and downloads when that origin is granted, while an opaque `blob:null/…` is re
 
 A download from a host is saved only when its response comes from a granted host (on iOS, macOS and Linux, after any
 redirects); otherwise `onDownload` reports it `failed` with `code` `"ERR_ACCESS_DENIED"`. On iOS and macOS a redirect
-to a host that is not granted is cancelled before it is requested. A download of the page's own content (`data:` and
-`blob:` URLs) comes from no host and is saved as before.
+to a host that is not granted is cancelled before it is requested. The web view's `allowOrigin` and `allowNavigation`
+hold for its downloads as they do for its pages: with `allowNavigation`, name the hosts its files come from too. A
+download of the page's own content (`data:` and `blob:` URLs) comes from no host and is saved as before.
 
 ```json
 {

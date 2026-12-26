@@ -2191,10 +2191,8 @@ struct WebIvars {
     /// The page of a URL scheme the web view serves that the app itself
     /// opened last, if it did: its pages may link to each other.
     app_page: RefCell<AppPage>,
-    /// The web view's `allowOrigin`, from its latest props.
-    allow_origin: RefCell<Option<nsh_core::access::WebOrigin>>,
-    /// The web view's `allowNavigation`, from its latest props.
-    allow_navigation: RefCell<Option<nsh_core::access::WebHosts>>,
+    /// The web view's `allowOrigin` and `allowNavigation`.
+    limits: Rc<web_download::WebLimits>,
     /// `evaluate()`'s requests in this web view.
     evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
     /// A navigation whose page may not have painted yet is under way.
@@ -2250,13 +2248,14 @@ define_class!(
                 .allows(ivars.access.as_deref(), &url)
                 || navigation_allowed(
                     ivars.access.as_deref(),
-                    ivars.allow_origin.borrow().as_ref(),
+                    ivars.limits.origin.borrow().as_ref(),
                     ivars.file.borrow().as_deref(),
                     main,
                     &url,
                 ) && (!main
                     || ivars
-                        .allow_navigation
+                        .limits
+                        .navigation
                         .borrow()
                         .as_ref()
                         .is_none_or(|h| h.allows(&url)));
@@ -2433,6 +2432,7 @@ impl WebHandler {
         mtm: MainThreadMarker,
         emitter: Emitter,
         access: Option<Arc<Access>>,
+        limits: Rc<web_download::WebLimits>,
         download: Rc<web_download::Transport>,
         evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
         loading: Rc<Cell<bool>>,
@@ -2446,8 +2446,7 @@ impl WebHandler {
             downloading: RefCell::default(),
             file: RefCell::new(None),
             app_page: RefCell::default(),
-            allow_origin: RefCell::default(),
-            allow_navigation: RefCell::default(),
+            limits,
             evaluations,
             loading,
         });
@@ -2476,13 +2475,13 @@ impl WebHandler {
 
     /// The web view's `allowOrigin`: its next navigations are checked with it.
     fn set_allow_origin(&self, origin: Option<nsh_core::access::WebOrigin>) {
-        *self.ivars().allow_origin.borrow_mut() = origin;
+        *self.ivars().limits.origin.borrow_mut() = origin;
     }
 
     /// The web view's `allowNavigation`: its next navigations are checked
     /// with it.
     fn set_allow_navigation(&self, hosts: Option<nsh_core::access::WebHosts>) {
-        *self.ivars().allow_navigation.borrow_mut() = hosts;
+        *self.ivars().limits.navigation.borrow_mut() = hosts;
     }
 
     fn failed(&self, navigation: Option<&AnyObject>, err: &AnyObject) {
@@ -2729,16 +2728,29 @@ impl WebHost {
                 control.dispatch_event(node, kind, payload);
             }
         });
-        // A download's redirects take the grant its navigations do.
-        let grant = access.clone();
-        let allows: web_download::Allows =
-            Rc::new(move |url: &str| navigation_allowed(grant.as_deref(), None, None, true, url));
+        // A download's redirects are held to what its navigations are.
+        let limits = Rc::new(web_download::WebLimits::default());
+        let (grant, own) = (access.clone(), limits.clone());
+        let allows: web_download::Allows = Rc::new(move |url: &str| {
+            navigation_allowed(
+                grant.as_deref(),
+                own.origin.borrow().as_ref(),
+                None,
+                true,
+                url,
+            ) && own
+                .navigation
+                .borrow()
+                .as_ref()
+                .is_none_or(|h| h.allows(url))
+        });
         let download = web_download::Transport::new(surface.mtm, emit, allows);
         let loading = Rc::new(Cell::new(false));
         let handler = WebHandler::new(
             surface.mtm,
             Emitter::new(surface, view),
             access,
+            limits,
             download,
             evaluations,
             loading.clone(),
