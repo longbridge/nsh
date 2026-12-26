@@ -523,7 +523,9 @@ impl<M: TextEngine> Core<M> {
                 id: crate::ROOT_ID,
                 command: Command::LayoutAnimation(animation),
             } => {
-                self.layout_animation = Some(animation);
+                if self.layout_animates(&animation) {
+                    self.layout_animation = Some(animation);
+                }
                 Ok(())
             }
             // Sent to a node: the frames its change moves.
@@ -532,7 +534,9 @@ impl<M: TextEngine> Core<M> {
                 command: Command::LayoutAnimation(animation),
             } => {
                 self.key(id)?;
-                if let Some(transition) = animation.update {
+                if let Some(transition) = animation.update
+                    && self.layout_animates(&animation)
+                {
                     self.scope_layout_animation(id, transition);
                 }
                 Ok(())
