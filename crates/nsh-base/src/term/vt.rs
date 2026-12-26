@@ -5,8 +5,9 @@
 //! the alternate screen, cursor visibility, bracketed paste, application
 //! cursor keys, titles, the bell and the device queries programs wait on.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Parser, Perform};
 
@@ -31,13 +32,76 @@ enum Width {
     SpacerHead,
 }
 
+/// What a cell shows: a character, or one with the marks printed on it
+/// (accents, vowel signs, a variation selector), which is a number past the
+/// last character: its place in the [`Clusters`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Glyph(u32);
+
+impl Glyph {
+    const FIRST_CLUSTER: u32 = char::MAX as u32 + 1;
+}
+
+impl From<char> for Glyph {
+    fn from(ch: char) -> Self {
+        Self(ch as u32)
+    }
+}
+
+/// The characters with marks on them that were printed, each kept once: few
+/// cells hold one, so a cell stays the size of a character and a style.
+#[derive(Debug, Default)]
+struct Clusters {
+    texts: Vec<Box<str>>,
+    index: HashMap<Box<str>, u32>,
+}
+
+impl Clusters {
+    /// More than any language has; output that makes up others only loses
+    /// their marks.
+    const MAX: usize = 1 << 16;
+    /// The longest one kept, in bytes.
+    const MAX_LEN: usize = 64;
+
+    /// The text of a cell.
+    fn push_to(&self, glyph: Glyph, out: &mut String) {
+        match char::from_u32(glyph.0) {
+            Some(ch) => out.push(ch),
+            None => out.push_str(&self.texts[(glyph.0 - Glyph::FIRST_CLUSTER) as usize]),
+        }
+    }
+
+    /// `glyph` with `mark` on it; `None` for a character that is no mark
+    /// of it (a zero-width space, a direction).
+    fn with_mark(&mut self, glyph: Glyph, mark: char) -> Option<Glyph> {
+        let mut text = String::new();
+        self.push_to(glyph, &mut text);
+        text.push(mark);
+        if text.len() > Self::MAX_LEN || text.graphemes(true).nth(1).is_some() {
+            return None;
+        }
+        let index = match self.index.get(text.as_str()) {
+            Some(&index) => index,
+            None if self.texts.len() == Self::MAX => return None,
+            None => {
+                let index = self.texts.len() as u32;
+                let text = text.into_boxed_str();
+                self.texts.push(text.clone());
+                self.index.insert(text, index);
+                index
+            }
+        };
+        Some(Glyph(Glyph::FIRST_CLUSTER + index))
+    }
+}
+
 /// One cell. Every [`Width::Wide`] cell is followed by a
 /// [`Width::SpacerTail`] and every tail follows a wide cell
 /// ([`wide_cells_intact`]): an edge of a write, an erase or a shift that
 /// falls between the halves first blanks both ([`clear_wide_at`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Cell {
-    ch: char,
+    ch: Glyph,
     // One byte, which the cell's padding has room for: a cell stays the
     // size of a character and a style.
     width: Width,
@@ -47,7 +111,7 @@ struct Cell {
 impl Default for Cell {
     fn default() -> Self {
         Self {
-            ch: ' ',
+            ch: ' '.into(),
             width: Width::Narrow,
             style: TerminalStyle::default(),
         }
@@ -83,7 +147,7 @@ fn clear_wide_at(row: &mut [Cell], x: usize) {
         return;
     }
     for cell in &mut row[x - 1..=x] {
-        cell.ch = ' ';
+        cell.ch = ' '.into();
         cell.width = Width::Narrow;
     }
 }
@@ -187,6 +251,7 @@ struct State {
     screen: Vec<Row>,
     scrollback: VecDeque<Row>,
     max_scrollback: usize,
+    clusters: Clusters,
     /// The primary screen while the alternate one shows.
     primary: Option<(Vec<Row>, Saved)>,
     x: usize,
@@ -224,6 +289,7 @@ impl VtEmulator {
                 screen: vec![blank(cols, TerminalStyle::default()); rows],
                 scrollback: VecDeque::new(),
                 max_scrollback: scrollback,
+                clusters: Clusters::default(),
                 primary: None,
                 x: 0,
                 y: 0,
@@ -263,7 +329,7 @@ impl TerminalEmulator for VtEmulator {
             None => s.scrollback.get(index),
             Some(i) => s.screen.get(i),
         };
-        row.map(runs).unwrap_or_default()
+        row.map(|row| runs(row, &s.clusters)).unwrap_or_default()
     }
 
     fn cursor(&self) -> Option<TerminalCursor> {
@@ -292,19 +358,21 @@ impl TerminalEmulator for VtEmulator {
 }
 
 /// A row as runs, its trailing default blanks left out.
-fn runs(row: &Row) -> TerminalLine {
+fn runs(row: &Row, clusters: &Clusters) -> TerminalLine {
     let end = row
         .iter()
-        .rposition(|c| c.ch != ' ' || c.style != TerminalStyle::default())
+        .rposition(|c| c.ch != ' '.into() || c.style != TerminalStyle::default())
         .map_or(0, |i| i + 1);
     let mut out: Vec<TerminalRun> = Vec::new();
     for cell in &row[..end] {
         if cell.width == Width::SpacerTail {
             continue;
         }
-        match out.last_mut() {
-            Some(run) if run.style == cell.style => run.text.push(cell.ch),
-            _ => out.push(TerminalRun::new(cell.ch.to_string(), cell.style)),
+        if out.last().is_none_or(|run| run.style != cell.style) {
+            out.push(TerminalRun::new("", cell.style));
+        }
+        if let Some(run) = out.last_mut() {
+            clusters.push_to(cell.ch, &mut run.text);
         }
     }
     TerminalLine::new(out)
@@ -396,6 +464,31 @@ impl State {
             "row {y} splits a wide character: {:?}",
             self.screen[y]
         );
+    }
+
+    /// Puts `mark`, a character of no width, on the character printed
+    /// before it: the one at the cursor while it waits to wrap, else the
+    /// one before the cursor.
+    fn mark(&mut self, mark: char) {
+        let x = if self.wrap_pending {
+            Some(self.x)
+        } else {
+            self.x.checked_sub(1)
+        };
+        let row = &mut self.screen[self.y];
+        let x = match x {
+            Some(x) if row[x].width == Width::SpacerTail => x - 1,
+            Some(x) => x,
+            None => return,
+        };
+        // A variation selector for emoji or a keycap can turn one column
+        // into a two-column glyph. Keep the width the program printed.
+        if row[x].width == Width::Narrow && matches!(mark, '\u{fe0f}' | '\u{20e3}') {
+            return;
+        }
+        if let Some(ch) = self.clusters.with_mark(row[x].ch, mark) {
+            row[x].ch = ch;
+        }
     }
 
     /// Keeps the departing row and returns a spare one for the screen.
@@ -611,6 +704,7 @@ impl Perform for State {
         let ch = self.charsets.map(ch);
         let width = ch.width().unwrap_or(0);
         if width == 0 {
+            self.mark(ch);
             return;
         }
         if self.wrap_pending && self.auto_wrap {
@@ -643,18 +737,18 @@ impl Perform for State {
         clear_wide_at(row, x + if wide { 2 } else { 1 });
         if wide {
             row[x] = Cell {
-                ch,
+                ch: ch.into(),
                 width: Width::Wide,
                 style,
             };
             row[x + 1] = Cell {
-                ch: ' ',
+                ch: ' '.into(),
                 width: Width::SpacerTail,
                 style,
             };
         } else {
             row[x] = Cell {
-                ch,
+                ch: ch.into(),
                 width: Width::Narrow,
                 style,
             };
@@ -722,7 +816,8 @@ impl Perform for State {
             ([], 'H' | 'f') => self.goto(arg(params, 1, 1) - 1, n - 1),
             ([], 'J') => {
                 let (x, y) = (self.x, self.y);
-                match arg(params, 0, 0) {
+                let mode = arg(params, 0, 0);
+                match mode {
                     0 => {
                         self.erase(y, x, self.cols);
                         for r in y + 1..self.rows {
@@ -742,6 +837,22 @@ impl Perform for State {
                     }
                     3 => self.scrollback.clear(),
                     _ => {}
+                }
+                // Once the screen and history no longer refer to any cluster,
+                // a full table can take new marks again. The saved primary
+                // screen also owns cells while the alternate screen is active.
+                if matches!(mode, 2 | 3)
+                    && !self.clusters.texts.is_empty()
+                    && self.primary.is_none()
+                    && self.scrollback.is_empty()
+                    && (mode == 2
+                        || self
+                            .screen
+                            .iter()
+                            .flatten()
+                            .all(|c| c.ch.0 < Glyph::FIRST_CLUSTER))
+                {
+                    self.clusters = Clusters::default();
                 }
             }
             ([], 'K') => {
@@ -1271,6 +1382,66 @@ mod tests {
         t.feed("中文".as_bytes());
         assert_eq!(t.line(0).text(), "中文");
         assert_eq!(t.cursor(), Some(TerminalCursor { col: 3, row: 0 }));
+    }
+
+    #[test]
+    fn emoji_marks_do_not_widen_a_single_column() {
+        let mut t = term(12, 1);
+        t.feed("ab⚠\u{fe0f}cd1\u{fe0f}\u{20e3}e".as_bytes());
+        assert_eq!(screen(&t), ["ab⚠cd1e"]);
+        let mut t = term(1, 1);
+        t.feed("⚠\u{fe0f}".as_bytes());
+        assert_eq!(screen(&t), ["⚠"]);
+    }
+
+    #[test]
+    fn clearing_only_discards_unused_clusters() {
+        let mut t = term(4, 1);
+        t.feed("e\u{301}".as_bytes());
+        t.feed(b"\x1b[3J");
+        assert_eq!(screen(&t), ["e\u{301}"]);
+        t.feed(b"\x1b[?1049h\x1b[2J\x1b[?1049l");
+        assert_eq!(screen(&t), ["e\u{301}"]);
+        t.feed(b"\r\nx\x1b[2J");
+        assert_eq!(t.line(0).text(), "e\u{301}");
+        t.feed(b"\x1b[3J");
+        assert!(t.state.clusters.texts.is_empty());
+    }
+
+    #[test]
+    fn marks_stay_on_their_characters() {
+        // `ls` of a name macOS wrote decomposed, Thai, Korean in letters.
+        for text in [
+            "cafe\u{301}s",
+            "\u{e17}\u{e35}\u{e48}n",
+            "\u{1112}\u{1161}\u{11ab}n",
+        ] {
+            let mut t = term(8, 1);
+            t.feed(text.as_bytes());
+            assert_eq!(screen(&t), [text]);
+        }
+        // In the last column, on the character waiting to wrap.
+        let mut t = term(2, 2);
+        t.feed("ae\u{301}b".as_bytes());
+        assert_eq!(screen(&t), ["ae\u{301}", "b"]);
+        let mut t = term(2, 1);
+        t.feed("\u{4e2d}\u{301}".as_bytes());
+        assert_eq!(screen(&t), ["\u{4e2d}\u{301}"]);
+        // Written over, they go with their character; erased too.
+        let mut t = term(4, 1);
+        t.feed("e\u{301}e\u{301}\x1b[1Ga\x1b[K".as_bytes());
+        assert_eq!(screen(&t), ["a"]);
+        // With nothing before it, or no mark at all, it is dropped.
+        let mut t = term(4, 1);
+        t.feed("\u{301}a\u{200b}\u{202e}b".as_bytes());
+        assert_eq!(screen(&t), ["ab"]);
+    }
+
+    #[test]
+    fn marks_go_with_their_lines_into_the_scrollback() {
+        let mut t = term(4, 1);
+        t.feed("o\u{308}\r\nx".as_bytes());
+        assert_eq!(t.line(0).text(), "o\u{308}");
     }
 
     #[test]
