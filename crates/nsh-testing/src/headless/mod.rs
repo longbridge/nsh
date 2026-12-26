@@ -3001,24 +3001,6 @@ impl Headless {
     /// canvas) is a first click. `None` when the view has no
     /// bounds.
     fn press_payload(&mut self, view: NodeId, at: Option<Point<Points>>) -> EventPayload {
-        // In a terminal a press gives the stop it is on (or in) the
-        // focus, as terminal apps do, and Tab goes on from there.
-        let stop = (self.environment.idiom == nsh_core::platform::Idiom::Terminal)
-            .then(|| self.screen.stop_around(view))
-            .flatten();
-        let desktop = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
-        if let Some(stop) = stop {
-            self.move_focus(Some(stop));
-        } else if self.screen.key_focus().is_some_and(|id| id != view)
-            || (desktop
-                && self.screen.focused().is_some_and(|id| id != view)
-                && !self.screen.keeps_focus(view))
-        {
-            // A pointer's press takes the keyboard focus off the view Tab
-            // gave it to, and on the desktops off a field it is outside of
-            // (unless pressed in a `focusable={false}` view).
-            self.move_focus(None);
-        }
         let Some(bounds) = self.screen.bounds_in_root(view) else {
             return EventPayload::None;
         };
@@ -3034,6 +3016,23 @@ impl Headless {
             .screen
             .point_in_root(view, position)
             .unwrap_or(bounds.origin + position);
+        let desktop = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
+        if desktop && self.environment.os == Os::Windows {
+            self.move_focus(self.screen.windows_press_focus(view, page_position));
+        } else if self.environment.idiom == nsh_core::platform::Idiom::Terminal
+            && let Some(stop) = self.screen.stop_around(view)
+        {
+            self.move_focus(Some(stop));
+        } else if self.screen.key_focus().is_some_and(|id| id != view)
+            || (desktop
+                && self.screen.focused().is_some_and(|id| id != view)
+                && !self.screen.keeps_focus(view))
+        {
+            // A pointer's press takes the keyboard focus off the view Tab
+            // gave it to, and on the desktops off a field it is outside of
+            // (unless pressed in a `focusable={false}` view).
+            self.move_focus(None);
+        }
         let now = self.clock.now();
         let clicks = match self.last_press {
             Some((last, at, from, clicks))
@@ -7323,6 +7322,23 @@ mod tests {
         // A press on the chart is the card's: being focusable takes none.
         app.press("id:chart").unwrap();
         app.wait_for("Opens 1 presses 1 steps 1 focused false")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_windows_press_focuses_the_chart_even_though_its_card_takes_the_press() {
+        let mut config = EngineConfig::new(crate::windowed_root::<FocusStops>());
+        config.environment.os = Os::Windows;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.press("id:chart").unwrap();
+        app.wait_for("Opens 1 presses 0 steps 0 focused true")
+            .unwrap();
+        // Return on the chart does not press its card.
+        app.press_key("enter").unwrap();
+        app.press_key("right").unwrap();
+        app.wait_for("Opens 1 presses 0 steps 1 focused true")
             .unwrap();
     }
 
