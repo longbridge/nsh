@@ -2343,6 +2343,7 @@ define_class!(
                 // batches, and an idle surface has no frame to revisit at.
                 if self.window().is_some() {
                     surface.revisit();
+                    crate::shader::window_shown(&surface);
                 }
             }
         }
@@ -2372,9 +2373,6 @@ define_class!(
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn view_did_change_effective_appearance(&self) {
             crate::decor::apply_drop_shadow(&NshView(self.retain()));
-            if let Some(surface) = self.surface() {
-                crate::system::appearance_changed(&surface);
-            }
         }
 
         #[unsafe(method(viewDidChangeBackingProperties))]

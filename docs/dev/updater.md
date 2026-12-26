@@ -35,7 +35,10 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    `AbortError` and lets the blocking transfer stop at its next chunk, retry wait or stall timeout, deleting its `.part`
    files; the next download waits for that transfer to end first.
 5. `installAndRestart`:
-   - On desktop, unpacks next to the app, checks the new app, swaps it in, then restarts the app as
+   - On desktop, unpacks next to the app, checks the new app, swaps it in (or, on Windows when Restart Manager confirms
+     that only this process holds an open-file lock blocking the swap, finishes the rolled-back stage at `run_at_exit`
+     once the app's windows and media engines have closed; locks held by another process or of unknown ownership reject
+     immediately with the holding process names when known), then restarts the app as
      `Application.restart()` does (`DesktopCommand::Restart`): this run quits, and the new version starts once it has
      exited (`nsh_core::restart`). Or `installOnQuit` unpacks and checks it now (`Installation::stage`) and leaves the
      swap (`Staged::finish`) for when the app quits: the desktop runners call `nsh_core::restart::run_at_exit` once
@@ -186,7 +189,14 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   holding the running executable or an open file (such as a file-backed font), but can rename the files themselves:
   `swap_entries` swaps entry by entry (descending into in-use directories and evacuating removed ones), undoes on
   failure, and records any nested directories that kept leftovers in `.nsh-updater-leftovers` so the next
-  `remove_leftovers` cleans only them without walking the whole installation.
+  `remove_leftovers` cleans only them without walking the whole installation. When a file opened without
+  `FILE_SHARE_DELETE` (such as a local media file played by Media Foundation) refuses renaming while the app runs,
+  `swap_entries` rolls back and queries Windows Restart Manager (`rstrtmgr`); `Staged::finish(&self)` returns
+  `io::ErrorKind::ResourceBusy` and keeps the unpacked stage only when rollback succeeded and this process alone holds
+  the lock, letting `installAndRestart` finish the stage in `run_at_exit` (retrying briefly for async handle release)
+  after the windows and views have been dropped. Locks held by other processes or of unknown ownership fail immediately
+  (keeping the app open and the downloaded archive on disk) and include the other process names in the error when
+  Restart Manager reports them.
 - **Restarting** is `Application.restart()`'s path, the one way an NSH app starts again: the app quits as the user's
   quit does (storage written, windows closed), and the new version starts only after this process has exited, so the
   two never run side by side. Everything that can refuse the new app (its id, its executable, its signature) is

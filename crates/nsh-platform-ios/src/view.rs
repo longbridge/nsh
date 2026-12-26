@@ -241,6 +241,9 @@ impl AppView {
     /// [`Appearance::System`]: nsh_core::platform::Appearance::System
     pub fn set_appearance(&self, appearance: nsh_core::platform::Appearance) {
         crate::system::set_host_appearance(appearance, &self.inner.container);
+        if let Some(surface) = &self.inner.state.borrow().surface {
+            surface.host_appearance_changed();
+        }
     }
 
     /// The embedding app's locale, which stands in for the user's: what

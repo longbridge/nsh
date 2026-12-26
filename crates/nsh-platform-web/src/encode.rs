@@ -1658,31 +1658,34 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     out.s.push(']');
                 }
+                let spread = run.word_spacing > 0.0;
+                let joined = run.join != 0;
                 if !run.after.is_empty() {
                     out.s.push(',');
                     push_str(&mut out.s, &run.after);
-                } else if run.line_height.is_some() {
+                } else if run.line_height.is_some() || run.rtl || spread || joined {
                     out.s.push_str(",null");
                 }
                 // Its line's height, when not its own.
                 if let Some(height) = run.line_height {
                     let _ = write!(out.s, ",{height}");
+                } else if run.rtl || spread || joined {
+                    out.s.push_str(",null");
                 }
                 // An odd resolved level shapes the whole run right to left,
                 // including strong LTR characters under an override.
-                let spread = run.word_spacing > 0.0;
-                if run.rtl || spread {
-                    if run.after.is_empty() && run.line_height.is_none() {
-                        out.s.push_str(",null");
-                    }
-                    if run.line_height.is_none() {
-                        out.s.push_str(",null");
-                    }
+                if run.rtl || spread || joined {
                     let _ = write!(out.s, ",{}", run.rtl);
                 }
                 // What a justified line adds to each of its spaces.
                 if spread {
                     let _ = write!(out.s, ",{}", run.word_spacing);
+                } else if joined {
+                    out.s.push_str(",null");
+                }
+                // Synthetic U+200D at run edges that join cursively across styles.
+                if joined {
+                    let _ = write!(out.s, ",{}", run.join);
                 }
                 out.s.push(']');
             }
@@ -1716,7 +1719,10 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
             // A text a line limit cut is named by all of it, as iOS and
             // macOS name theirs, not by the lines left (`op_t`).
             let label = layout.spoken_label(text);
-            let label_sent = label.is_some();
+            // One with inline views is named by the words around them, which
+            // the page joins with theirs, and has them where they are read.
+            let views = layout.inline_views(text);
+            let label_sent = label.is_some() || !views.is_empty();
             if !layout.backgrounds.is_empty() || !text.links.is_empty() || copies_sent || label_sent
             {
                 // Span backgrounds: `[x, y, width, height, radius, color]`.
@@ -1757,9 +1763,11 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 out.s.push(']');
             }
             if copies_sent || label_sent {
-                // `[offset, text, run, before]`: the copy text goes after
-                // that run's characters (before its line's break), or
-                // before them (`before` 1).
+                // `[offset, text, run, before]` (plus attachment `slot` when
+                // the text holds no runs, so multi-line attachment-only text
+                // maps selected child elements back to UTF-16 offsets): the
+                // copy text goes after that run's characters (before its
+                // line's break), or before them (`before` 1).
                 out.s.push_str(",[");
                 for (i, (copy, (run, before))) in copies.iter().enumerate() {
                     if i > 0 {
@@ -1767,11 +1775,51 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     let _ = write!(out.s, "[{},", copy.index);
                     push_str(&mut out.s, &copy.text);
-                    let _ = write!(out.s, ",{run},{}]", u8::from(*before));
+                    let _ = write!(out.s, ",{run},{}", u8::from(*before));
+                    if layout.runs.is_empty()
+                        && let Some(slot) =
+                            text.attachments.iter().position(|a| a.index == copy.index)
+                    {
+                        let _ = write!(out.s, ",{slot}");
+                    }
+                    out.s.push(']');
                 }
                 out.s.push(']');
             }
-            if let Some(label) = &label {
+            if !views.is_empty() {
+                // The text before, between and after its inline views, then
+                // the views: `[x, y, run, side]`, where each is in the text's
+                // view (as its frame is) and among the runs (`RunSide`), or
+                // null for one cut off.
+                out.s.push_str(",[");
+                let spoken = text.visible_text();
+                let words = spoken.trim_end().split(nsh_core::ATTACHMENT_CHAR);
+                for (i, words) in words.enumerate() {
+                    if i > 0 {
+                        out.s.push(',');
+                    }
+                    push_str(&mut out.s, words);
+                }
+                out.s.push_str("],[");
+                for (i, view) in views.iter().enumerate() {
+                    if i > 0 {
+                        out.s.push(',');
+                    }
+                    let Some(v) = view else {
+                        out.s.push_str("null");
+                        continue;
+                    };
+                    let _ = write!(
+                        out.s,
+                        "[{},{},{},{}]",
+                        content.origin.x.0 + v.x,
+                        content.origin.y.0 + v.y,
+                        v.run,
+                        v.side as u8
+                    );
+                }
+                out.s.push(']');
+            } else if let Some(label) = &label {
                 out.s.push(',');
                 push_str(&mut out.s, label);
             }
