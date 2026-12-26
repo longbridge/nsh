@@ -48,9 +48,10 @@ const UNREAD_BYTES: usize = LIMIT;
 /// Bytes of writes not sent yet, per connection (the global `WebSocket`'s
 /// `bufferedAmount` limit); a write past it rejects.
 const PENDING_WRITES: usize = LIMIT;
-/// Frames taken before the engine's other work gets its turn. A flooding
-/// peer always has the next one ready, and the core polls tasks without
-/// tokio's budget.
+/// Frames the app never sees (pings, pongs) taken before the engine's other
+/// work gets its turn: a flooding peer always has the next one ready, and the
+/// core polls tasks without tokio's budget. Messages are not counted: with
+/// [`UNREAD`] of them waiting the socket is not polled.
 const FRAMES_PER_TURN: usize = 32;
 /// The close code of a close frame without one (RFC 6455 7.1.5).
 const NO_STATUS: u16 = 1005;
@@ -503,7 +504,6 @@ async fn drive(
                 Progress::Pong(Ok(())) => pong = None,
                 Progress::Pong(Err(error)) => break (CloseStatus::abnormal(), Some(error)),
                 Progress::Frame(Some(Ok(message @ (Message::Text(_) | Message::Binary(_))))) => {
-                    taken += 1;
                     if let Some(reply) = read.take() {
                         let _ = reply.send(Ok(Some(message)));
                     } else {
