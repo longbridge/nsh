@@ -45,6 +45,8 @@ final class SelectableView implements SelectionHandle.Owner {
 
     private static native String nativeText(long handle, SelectableView area);
 
+    private static native String nativeCopy(long handle, SelectableView area, long host, int id);
+
     private static native int[] nativeEnds(long handle, SelectableView area);
 
     private static native int nativeStart(long handle, SelectableView area);
@@ -648,6 +650,11 @@ final class SelectableView implements SelectionHandle.Owner {
         return changed;
     }
 
+    /** The selected text, as a copy takes it: from the engine when some of the area's texts have no view. */
+    private String copied() {
+        return nativeCopy(handle, this, mounter.handle(), id);
+    }
+
     private int[] bounds() {
         if (handle == 0) return null;
         int[] b = nativeBounds(handle);
@@ -986,7 +993,7 @@ final class SelectableView implements SelectionHandle.Owner {
                     return true;
                 }
                 if (itemId == android.R.id.copy) {
-                    String copied = nativeText(handle, SelectableView.this);
+                    String copied = copied();
                     if (copied != null && !copied.isEmpty()) SystemUi.setClipboard(view.getContext(), copied);
                     clear();
                     return true;
@@ -997,7 +1004,7 @@ final class SelectableView implements SelectionHandle.Owner {
                     return true;
                 }
                 if (itemId == android.R.id.shareText) {
-                    SystemUi.shareText(view.getContext(), nativeText(handle, SelectableView.this));
+                    SystemUi.shareText(view.getContext(), copied());
                     clear();
                     return true;
                 }
@@ -1005,7 +1012,7 @@ final class SelectableView implements SelectionHandle.Owner {
                 if (process != null && android.content.Intent.ACTION_PROCESS_TEXT.equals(process.getAction())) {
                     android.content.Context context = view.getContext();
                     android.content.Intent send = new android.content.Intent(process)
-                            .putExtra(android.content.Intent.EXTRA_PROCESS_TEXT, nativeText(handle, SelectableView.this))
+                            .putExtra(android.content.Intent.EXTRA_PROCESS_TEXT, copied())
                             .putExtra(android.content.Intent.EXTRA_PROCESS_TEXT_READONLY, true);
                     if (SystemUi.activity(context) == null) {
                         send.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);

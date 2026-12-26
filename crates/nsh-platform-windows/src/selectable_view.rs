@@ -368,6 +368,32 @@ impl Current {
         }
     }
 
+    /// What a copy of the selection takes, as text and HTML (`None` without
+    /// one). The engine makes it when some of the area's texts have no view
+    /// (`EngineControl::selection_copy`).
+    fn copied(&self) -> Option<(String, Option<String>)> {
+        if self.model.is_empty() {
+            return None;
+        }
+        let mounted =
+            || self.with_mounted(|texts| (self.model.text(texts), self.model.html(texts)));
+        let mut copy = None;
+        if let Some(surface) = Surface::by_key(self.surface) {
+            surface.control(|c| {
+                copy = Some(c.selection_copy(self.area.id(), &self.model, mounted));
+            });
+        }
+        Some(copy.unwrap_or_else(mounted))
+    }
+
+    /// Runs `f` with the texts there are views for.
+    fn with_mounted<R>(&self, f: impl FnOnce(&Texts) -> R) -> R {
+        match self.cached_texts.as_ref() {
+            Some(cached) => f(cached),
+            None => f(&Texts::of(&self.area)),
+        }
+    }
+
     /// Hands each text its part of the selection.
     fn apply(&mut self, texts: &Texts) {
         if let Some(nodes) = self.kept.changed(&self.model) {
@@ -927,17 +953,7 @@ fn copy(surface: u64, area: Option<&NshView>) {
     let Some(current) = take(surface, area) else {
         return;
     };
-    let copied = (!current.model.is_empty()).then(|| {
-        let owned;
-        let texts = match current.cached_texts.as_ref() {
-            Some(cached) => cached,
-            None => {
-                owned = Texts::of(&current.area);
-                &owned
-            }
-        };
-        (current.model.text(texts), current.model.html(texts))
-    });
+    let copied = current.copied();
     put(current, false);
     // A selection of hidden characters only copies nothing.
     if let Some((text, html)) = copied.filter(|(t, _)| !t.is_empty()) {
@@ -950,19 +966,10 @@ fn copy(surface: u64, area: Option<&NshView>) {
 }
 
 /// The selected text of `area`, if it is current and has a selection.
+#[cfg(test)]
 fn selected_text(surface: u64, area: Option<&NshView>) -> Option<String> {
     let current = take(surface, area)?;
-    let text = (!current.model.is_empty()).then(|| {
-        let owned;
-        let texts = match current.cached_texts.as_ref() {
-            Some(cached) => cached,
-            None => {
-                owned = Texts::of(&current.area);
-                &owned
-            }
-        };
-        current.model.text(texts)
-    });
+    let text = current.copied().map(|(text, _)| text);
     // A selection of hidden characters only copies nothing.
     let text = text.filter(|t| !t.is_empty());
     put(current, false);
@@ -1037,7 +1044,13 @@ pub(crate) fn context_menu(surface: &Rc<Surface>, area: &NshView) {
     use crate::chrome::LocalItem;
     let context = area.state().props.context_menu.clone();
     let key = surface.key();
-    let selected = selected_text(key, Some(area)).is_some_and(|t| !t.is_empty());
+    // Of the mounted texts: a menu does not wait for the engine
+    // (`Current::copied`).
+    let selected = take(key, Some(area)).is_some_and(|current| {
+        let text = current.with_mounted(|texts| current.model.text(texts));
+        put(current, false);
+        !text.is_empty()
+    });
     if let Some(menu) = context {
         if menu.is_empty() {
             return;

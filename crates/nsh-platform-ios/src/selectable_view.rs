@@ -548,7 +548,15 @@ define_class!(
             let (text, html) = {
                 let texts = self.ivars().texts.borrow();
                 let model = self.ivars().model.borrow();
-                (model.text(&*texts), model.html(&*texts))
+                // The engine makes it when some of the area's texts have no
+                // view (`EngineControl::selection_copy`).
+                let mounted = || (model.text(&*texts), model.html(&*texts));
+                match &*self.ivars().control.borrow() {
+                    Some(control) => {
+                        control.selection_copy(self.ivars().id.get(), &model, mounted)
+                    }
+                    None => mounted(),
+                }
             };
             // Bold, italic and links go as HTML too, for rich text editors.
             match html {

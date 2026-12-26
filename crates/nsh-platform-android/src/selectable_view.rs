@@ -508,6 +508,37 @@ extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeText<'local>(
         .map_or(std::ptr::null_mut(), |s| s.into_raw())
 }
 
+/// The copy of the selection of the area with view `id` of `host` (0 none):
+/// the engine makes it when some of its texts have no view
+/// (`EngineControl::selection_copy`).
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_SelectableView_nativeCopy<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    handle: jlong,
+    this: JObject<'local>,
+    host: jlong,
+    id: jint,
+) -> jstring {
+    // SAFETY: Java passes its live handles, on the UI thread.
+    let area = unsafe { area(handle) };
+    // SAFETY: as above.
+    let host = (host != 0).then(|| unsafe { crate::host::host(host) });
+    let text = with_texts(&mut env, &this, area, |model, texts| {
+        let mounted = || (model.text(texts), None);
+        match host.and_then(|host| host.control()) {
+            Some(control) => {
+                control
+                    .selection_copy(id as nsh_core::NodeId, model, mounted)
+                    .0
+            }
+            None => mounted().0,
+        }
+    });
+    env.new_string(text)
+        .map_or(std::ptr::null_mut(), |s| s.into_raw())
+}
+
 fn ints_array(env: &JNIEnv<'_>, values: &[jint]) -> jintArray {
     let Ok(array) = env.new_int_array(values.len() as i32) else {
         return std::ptr::null_mut();

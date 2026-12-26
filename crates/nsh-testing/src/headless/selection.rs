@@ -386,7 +386,9 @@ impl Headless {
         let Some(selection) = self.selection.as_ref().filter(|s| !s.model.is_empty()) else {
             return false;
         };
-        let text = selection.model.text(&self.area_texts(selection.area));
+        let mounted = || (selection.model.text(&self.area_texts(selection.area)), None);
+        let control = self.engine.control();
+        let (text, _) = control.selection_copy(selection.area, &selection.model, mounted);
         if !text.is_empty() {
             self.screen.set_clipboard(Some(text));
         }

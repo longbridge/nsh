@@ -321,6 +321,7 @@ impl<M: TextEngine> Core<M> {
         // Swap the slot in place in both logical and layout child vectors.
         self.cull_epoch += 1;
         self.invalidate_column(parent);
+        self.selected_texts_changed(parent);
         self.nodes[parent as usize].children[pos] = new_key;
         self.nodes[new_key as usize].parent = parent;
         // The placeholder's key is freed below: what the parent settled of
@@ -466,6 +467,7 @@ impl<M: TextEngine> Core<M> {
         {
             before = Some(bar);
         }
+        self.selected_texts_changed(parent);
         let Some(depth) = self
             .depth_outside(child, parent)
             .filter(|_| child != self.root)
@@ -840,6 +842,7 @@ impl<M: TextEngine> Core<M> {
             self.restoring_modal_focus = true;
         }
         let parent = self.nodes[key as usize].parent;
+        self.selected_texts_changed(parent);
         let kind = self.nodes[key as usize].kind;
         let ranked = self.nodes[key as usize].stack_rank() != (0, false);
         let defer = !in_reorder_batch && can_defer && {
