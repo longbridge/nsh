@@ -230,19 +230,21 @@ pub trait NativeComponent {
     }
 
     /// Where the frame just shown put the view of a composed component
-    /// (`None`: it was not drawn, and its visual is out of the window's
-    /// tree): the component sets its visual to it (its transform, clip,
-    /// corners and opacity), and the window commits its composition after.
-    /// [`crate::Placement::size`], `clip` and `radii` are in physical pixels
-    /// already; a component that needs the window's points-to-pixels scale
-    /// (for logical drawing metrics or [`Pointer`] positions) can take it as
-    /// a prop from `currentWindow().state()?.scaleFactor ?? pixelRatio()`
-    /// (in Rust: `current_window().state()` falling back to `pixel_ratio()`,
-    /// since `state()` is `None` in an embedded view), or read
+    /// (`None`: it was not drawn — including when its window is hidden or
+    /// minimized — and its visual is out of the window's tree): the component
+    /// sets its visual to it (its transform, clip, corners and opacity), and
+    /// the window commits its composition after. [`crate::Placement::size`],
+    /// `clip` and `radii` are in physical pixels already; a component that
+    /// needs the window's points-to-pixels scale (for logical drawing metrics
+    /// or [`Pointer`] positions) can take it as a prop from
+    /// `currentWindow().state()?.scaleFactor ?? pixelRatio()` (in Rust:
+    /// `current_window().state()` falling back to `pixel_ratio()`, since
+    /// `state()` is `None` in an embedded view), or read
     /// [`crate::element_bounds`] inside a function passed to
     /// `run_on_main_thread` using the element's `ref` node passed in by the
-    /// app. A window that closes while the component lives does not call it
-    /// with `None`; the component drops with its view.
+    /// app. A secondary window that closes while the component lives does not
+    /// call it with `None`; a main or embedded window destroyed by its host may
+    /// call it with `None` once before the component drops with its view.
     fn placed(&mut self, at: Option<crate::Placement>) {
         let _ = at;
     }
@@ -3868,22 +3870,6 @@ mod tests {
         nsh_core::prelude::view()
     }
 
-    /// Drains queued window messages (retry timers, paints).
-    fn pump_messages() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
-        };
-
-        let mut msg = MSG::default();
-        // SAFETY: dispatching messages taken from this thread's queue.
-        unsafe {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-    }
-
     /// The placement the embedded tests bind a panel at.
     fn panel_placement() -> crate::compose::Placement {
         crate::compose::Placement {
@@ -4246,13 +4232,7 @@ mod tests {
                 .embedded_in()
                 .is_some_and(|(h, _)| h.upgrade().is_some_and(|s| Rc::ptr_eq(&s, surface_a)))
         );
-        for _ in 0..3 {
-            if !surface_b.has_damage() {
-                break;
-            }
-            surface_b.paint();
-        }
-        assert!(!surface_b.has_damage());
+        assert!(surface_b.paint_until(|| !surface_b.has_damage()));
 
         surface_a.apply(&MountBatch {
             items: vec![MountItem::Delete { id: 60 }],
@@ -4416,14 +4396,7 @@ mod tests {
             !item_b.compose_at_in(hwnd_b, Some(&at), &[]),
             "held by the first host"
         );
-        for _ in 0..5 {
-            if !surface_b.has_damage() {
-                break;
-            }
-            surface_b.paint();
-            pump_messages();
-        }
-        assert!(!surface_b.has_damage());
+        assert!(surface_b.paint_until(|| !surface_b.has_damage()));
 
         surface_a.apply(&MountBatch {
             items: vec![MountItem::Delete { id: 60 }],
@@ -4442,25 +4415,11 @@ mod tests {
             child_surface.composition().is_some(),
             "restored for the web view at takeover"
         );
-        for _ in 0..5 {
-            child_surface.paint();
-            let nested = child_surface
-                .base
-                .borrow()
-                .clone()
-                .expect("the nested tree");
-            if nested.arranged_count() >= 1 {
-                break;
-            }
-            pump_messages();
-        }
-        let nested = child_surface
-            .base
-            .borrow()
-            .clone()
-            .expect("the nested tree");
         assert!(
-            nested.arranged_count() >= 1,
+            child_surface.paint_until(|| {
+                let nested = child_surface.base.borrow().clone();
+                nested.expect("the nested tree").arranged_count() >= 1
+            }),
             "the web portal is arranged in the nested tree"
         );
 
@@ -4521,14 +4480,10 @@ mod tests {
         // Frames until the bind lands: the same-batch transplant churn
         // can leave the hidden window's frame target retrying, and the
         // retry timer fires only when messages are pumped.
-        for _ in 0..10 {
-            host_surface.paint();
-            if item_b.portal.borrow().is_some() {
-                break;
-            }
-            pump_messages();
-        }
-        assert!(item_b.portal.borrow().is_some(), "the new view bound");
+        assert!(
+            host_surface.paint_until(|| item_b.portal.borrow().is_some()),
+            "the new view bound"
+        );
         assert!(
             child_surface.embedded_in().is_some_and(
                 |(h, id)| id == 61 && h.upgrade().is_some_and(|s| Rc::ptr_eq(&s, host_surface))
@@ -4664,24 +4619,11 @@ mod tests {
             child_surface.composition().is_some(),
             "restored at the remount's embed: the web view never re-asks"
         );
-        for _ in 0..5 {
-            child_surface.paint();
-            let nested = child_surface
-                .base
-                .borrow()
-                .clone()
-                .expect("the nested tree");
-            if nested.arranged_count() >= 1 {
-                break;
-            }
-        }
-        let nested = child_surface
-            .base
-            .borrow()
-            .clone()
-            .expect("the nested tree");
         assert!(
-            nested.arranged_count() >= 1,
+            child_surface.paint_until(|| {
+                let nested = child_surface.base.borrow().clone();
+                nested.expect("the nested tree").arranged_count() >= 1
+            }),
             "the web portal is arranged in the nested tree"
         );
 
@@ -4690,15 +4632,8 @@ mod tests {
         child_surface.apply(&MountBatch {
             items: vec![MountItem::Delete { id: 70 }],
         });
-        for _ in 0..5 {
-            child_surface.paint();
-            if child_surface.composition().is_none() {
-                break;
-            }
-            pump_messages();
-        }
         assert!(
-            child_surface.composition().is_none(),
+            child_surface.paint_until(|| child_surface.composition().is_none()),
             "released with the web view"
         );
 

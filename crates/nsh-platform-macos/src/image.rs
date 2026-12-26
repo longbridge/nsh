@@ -42,7 +42,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     time::{Duration, Instant},
@@ -392,7 +392,7 @@ impl Transport for UrlSession {
 /// `'BGRA'`: 8 bits per channel, premultiplied, blue first in memory.
 const BGRA: i32 = 0x4247_5241;
 
-/// Color spaces supported for single-frame 8-bit `IOSurface`-backed images.
+/// Color spaces supported for 8-bit `IOSurface`-backed frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SurfaceColorSpace {
     Srgb,
@@ -442,6 +442,36 @@ impl SurfaceColorSpace {
     }
 }
 
+/// At most this many `IOSurface`s hold images at once; frames past it keep a
+/// `CGImage`. macOS gives a process 16,384, and one-page frames would take
+/// nearly all of them as they fill the image budget: the rest are for texts,
+/// shaders and windows.
+const MAX_SURFACES: usize = 12_000;
+
+/// How many `IOSurface`s hold images.
+static SURFACES: AtomicUsize = AtomicUsize::new(0);
+
+/// One of the `IOSurface`s images may hold ([`MAX_SURFACES`]), given back on
+/// drop.
+struct SurfaceSlot(&'static AtomicUsize);
+
+impl SurfaceSlot {
+    /// A slot of the `max` that `used` counts, or `None` when all are taken.
+    fn take(used: &'static AtomicUsize, max: usize) -> Option<Self> {
+        used.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < max).then_some(n + 1)
+        })
+        .ok()?;
+        Some(Self(used))
+    }
+}
+
+impl Drop for SurfaceSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// An 8-bit premultiplied `'BGRA'` frame backed by a single non-volatile
 /// `IOSurface`. Core Animation hands the surface directly to WindowServer
 /// without allocating a second display copy.
@@ -449,6 +479,7 @@ impl SurfaceColorSpace {
 struct SurfacePicture {
     surface: CFRetained<IOSurfaceRef>,
     color_space: SurfaceColorSpace,
+    _slot: Arc<SurfaceSlot>,
 }
 
 impl SurfacePicture {
@@ -684,12 +715,13 @@ impl Picture {
 }
 
 /// Allocates a non-volatile `'BGRA'` `IOSurface` of `width` × `height` pixels
-/// tagged with `color_space` (`kCGColorSpaceSRGB` or `kCGColorSpaceDisplayP3`).
+/// tagged with `color_space` (`kCGColorSpaceSRGB` or `kCGColorSpaceDisplayP3`),
+/// or `None` past [`MAX_SURFACES`].
 fn new_iosurface(
     width: usize,
     height: usize,
     color_space: SurfaceColorSpace,
-) -> Option<CFRetained<IOSurfaceRef>> {
+) -> Option<SurfacePicture> {
     if width == 0 || height == 0 {
         return None;
     }
@@ -710,6 +742,7 @@ fn new_iosurface(
     if row < unaligned_row || row.checked_mul(height).is_none() {
         return None;
     }
+    let slot = SurfaceSlot::take(&SURFACES, MAX_SURFACES)?;
     let numbers = [
         CFNumber::new_i64(i64::try_from(width).ok()?),
         CFNumber::new_i64(i64::try_from(height).ok()?),
@@ -724,11 +757,15 @@ fn new_iosurface(
     // SAFETY: `kIOSurfaceColorSpace` accepts CoreGraphics color-space name
     // `CFString` constants (`kCGColorSpaceSRGB` or `kCGColorSpaceDisplayP3`).
     unsafe { surface.set_value(kIOSurfaceColorSpace, color_space.iosurface_name().as_ref()) };
-    Some(surface)
+    Some(SurfacePicture {
+        surface,
+        color_space,
+        _slot: Arc::new(slot),
+    })
 }
 
-/// Converts an eligible single-frame 8-bit sRGB / Display P3 `CGImage` into a
-/// single `'BGRA'` `IOSurface`. Returns `None` for ineligible formats (>8 bpc,
+/// Converts an eligible 8-bit sRGB / Display P3 `CGImage` into a single
+/// `'BGRA'` `IOSurface`. Returns `None` for ineligible formats (>8 bpc,
 /// float/HDR, custom decode arrays, non-sRGB/P3 color spaces) or on allocation
 /// failure so callers fall back to `CGImage`.
 fn surface_from_cg_image(image: &CGImage) -> Option<SurfacePicture> {
@@ -747,7 +784,8 @@ fn surface_from_cg_image(image: &CGImage) -> Option<SurfacePicture> {
     let cg_space = CGImage::color_space(Some(image))?;
     let color_space = SurfaceColorSpace::from_cg(&cg_space)?;
     let target_space = color_space.cg_space()?;
-    let surface = new_iosurface(width, height, color_space)?;
+    let picture = new_iosurface(width, height, color_space)?;
+    let surface = &picture.surface;
     // SAFETY: `surface` is freshly allocated and exclusively owned by this
     // thread. We lock it for writing, draw into a `CGBitmapContext` over its
     // `height` rows of `bytes_per_row` bytes, flush and drop the context
@@ -789,10 +827,7 @@ fn surface_from_cg_image(image: &CGImage) -> Option<SurfacePicture> {
         result
     };
     drawn?;
-    Some(SurfacePicture {
-        surface,
-        color_space,
-    })
+    Some(picture)
 }
 
 /// Writes sRGB RGBA pixels directly into a fresh `'BGRA'` `IOSurface`,
@@ -809,7 +844,8 @@ fn rgba_surface(
     if rgba.len() < expected {
         return None;
     }
-    let surface = new_iosurface(width, height, SurfaceColorSpace::Srgb)?;
+    let picture = new_iosurface(width, height, SurfaceColorSpace::Srgb)?;
+    let surface = &picture.surface;
     // SAFETY: `surface` is freshly allocated and exclusively owned by this
     // thread. Locking for writing grants exclusive access to `height` rows of
     // `stride >= row_bytes` bytes, and we unlock before returning.
@@ -856,10 +892,7 @@ fn rgba_surface(
         surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
         ok
     };
-    wrote.then_some(SurfacePicture {
-        surface,
-        color_space: SurfaceColorSpace::Srgb,
-    })
+    wrote.then_some(picture)
 }
 
 /// Page-rounded backing storage for a single `IOSurface` (composited directly
@@ -1146,6 +1179,14 @@ impl Drop for Load {
     }
 }
 
+fn unbundled_check(request: Request, key: &Key) -> Option<(Request, String)> {
+    (matches!(
+        &request.location,
+        nsh_core::image::loader::Location::File(_)
+    ) && key.source != request.location.key())
+    .then(|| (request, key.source.clone()))
+}
+
 /// Loads `source` at `want` with `look` for `surface`; `done` runs on the
 /// main thread. Returns the load while it runs, `None` when `done` already
 /// ran (in memory, or a source that cannot load).
@@ -1163,10 +1204,32 @@ fn fetch(
     progress: Option<Progress>,
     done: Done,
 ) -> Option<Load> {
+    let (load, check) = fetch_inner(
+        surface, source, want, frames, look, priority, progress, done,
+    );
+    if let Some((request, current_source)) = check
+        && let Some(ticket) = images().revalidate(&request, &current_source, None)
+    {
+        ticket.detach();
+    }
+    load
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_inner(
+    surface: &Surface,
+    source: &ImageSource,
+    want: Want,
+    frames: Frames,
+    look: Look,
+    priority: Priority,
+    progress: Option<Progress>,
+    done: Done,
+) -> (Option<Load>, Option<(Request, String)>) {
     let context = context(surface, &source.uri);
     let Some(location) = context.locate(source) else {
         done(Err(format!("unsupported image source `{}`", source.uri)));
-        return None;
+        return (None, None);
     };
     let listener = next_id();
     let progress = progress.map(|p| {
@@ -1202,40 +1265,38 @@ fn fetch(
     {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(Ok(hit));
-        return None;
+        return (None, None);
     }
-    if let Some((decoded, lease)) = images().cached(&request) {
+    if let Some((decoded, key, lease)) = images().cached_keyed(&request) {
         let hit = match look.plain() {
             true => Some((decoded.value, DisplayLease::from_lease(lease))),
             false if !transient => variants()
-                .get(&VariantKey::Static(
-                    look.variant(images().key_of(&request, decoded.natural)),
-                ))
+                .get(&VariantKey::Static(look.variant(key.clone())))
                 .map(|(picture, lease)| (picture, DisplayLease::from_lease(lease))),
             false => None,
         };
         if let Some(hit) = hit {
             PROGRESS.with_borrow_mut(|p| p.remove(&listener));
+            let check = unbundled_check(request, &key);
             done(Ok(hit));
-            return None;
+            return (None, check);
         }
     }
     let (id, done) = on_main(move |result| {
         PROGRESS.with_borrow_mut(|p| p.remove(&listener));
         done(result);
     });
-    let keyed = request.clone();
-    let ticket = images().load(
+    let ticket = images().load_keyed(
         request,
         Box::new(move |result| {
-            let (decoded, lease) = match result {
+            let (decoded, key, lease) = match result {
                 Ok(loaded) => loaded,
                 Err(e) => return done(Err(e)),
             };
             if look.plain() {
                 return done(Ok((decoded.value, DisplayLease::from_lease(lease))));
             }
-            let key = look.variant(images().key_of(&keyed, decoded.natural));
+            let key = look.variant(key);
             if transient {
                 if let Some(hit) = get_live_transient_variant(&key) {
                     return done(Ok(hit));
@@ -1264,10 +1325,13 @@ fn fetch(
             });
         }),
     );
-    Some(Load {
-        ticket: Some(ticket),
-        ids: (id, listener),
-    })
+    (
+        Some(Load {
+            ticket: Some(ticket),
+            ids: (id, listener),
+        }),
+        None,
+    )
 }
 
 /// ImageIO reports total plays for both formats, including the first
@@ -1345,15 +1409,25 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
         }
         let options = CFDictionary::from_slices(&keys, &values);
         let options: &CFDictionary = options.as_opaque();
+        // At its own size a frame decodes as it draws into its surface; a
+        // thumbnail would be a bitmap of its own in between.
+        let direct = !shrinks && image_source::is_upright(&source, shown.start);
         let count = shown.len();
         let mut frames = Vec::with_capacity(count);
         let mut delays = Vec::with_capacity(count);
         for i in shown {
-            let Some(image) = source.thumbnail_at_index(i, Some(options)) else {
-                break;
-            };
+            let surface = direct
+                .then(|| source.image_at_index(i, None))
+                .flatten()
+                .and_then(|image| surface_from_cg_image(&image));
             // One at a time, so an animation never holds its frames twice.
-            frames.push(Frame::new(image));
+            frames.push(match surface {
+                Some(surface) => Frame::Surface(surface),
+                None => match source.thumbnail_at_index(i, Some(options)) {
+                    Some(image) => Frame::new(image),
+                    None => break,
+                },
+            });
             delays.push(if count > 1 {
                 image_source::frame_delay(&source, i)
             } else {
@@ -1705,6 +1779,8 @@ pub(crate) struct ImageState {
     lease: DisplayLease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
+    /// Background stat check refreshing a cached unbundled file.
+    refresh: Option<Ticket>,
     /// The longest side the last larger size was asked for with (0 after it
     /// failed): the decoder may give less, and is not asked for it again.
     asked: u32,
@@ -1751,6 +1827,7 @@ pub(crate) fn set(
             image.image = None;
             image.lease = DisplayLease::none();
             image.load = None;
+            image.refresh = None;
             image.asked = 0;
             image.placeholder_lease = DisplayLease::none();
             image.placeholder_load = None;
@@ -1782,6 +1859,7 @@ pub(crate) fn filters_changed(view: &NshView) {
         }
         image.generation += 1;
         image.load = None;
+        image.refresh = None;
         image.asked = 0;
         image.pending = true;
     }
@@ -1991,7 +2069,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
                 }
             }
         };
-        let load = fetch(
+        let (load, check) = fetch_inner(
             surface,
             &source,
             want,
@@ -2011,6 +2089,8 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
             if events.contains(EventKind::LoadStart) {
                 surface.event(id, EventKind::LoadStart, EventPayload::None);
             }
+        } else if let Some((request, current_source)) = check {
+            start_refresh(surface, view, id, generation, look, request, current_source);
         }
     }
     // The placeholder, until the image shows.
@@ -2154,8 +2234,9 @@ fn resized(surface: &Surface, view: &NshView) {
     // AppKit's scale includes it.
     let zoom = crate::scroll::zoom_around(view);
     let unzoomed = (crate::view::backing_scale_of(view.ns()) / zoom) as f32;
-    let (generation, source) = {
+    let (id, generation, source) = {
         let mut guard = view.state_mut();
+        let id = guard.id;
         let Some(image) = guard.image.as_mut() else {
             return;
         };
@@ -2174,7 +2255,8 @@ fn resized(surface: &Surface, view: &NshView) {
             return;
         };
         image.asked = longest;
-        (generation, source)
+        image.refresh = None;
+        (id, generation, source)
     };
     let weak = Weak::from_retained(&Retained::from(&**view as &ViewObj));
     let done = move |result: Result<(Picture, DisplayLease), String>| {
@@ -2205,7 +2287,7 @@ fn resized(surface: &Surface, view: &NshView) {
             resume(&view);
         }
     };
-    let load = fetch(
+    let (load, check) = fetch_inner(
         surface,
         &source,
         want,
@@ -2215,12 +2297,96 @@ fn resized(surface: &Surface, view: &NshView) {
         None,
         Box::new(done),
     );
-    if let Some(load) = load
-        && let Some(i) = view.state_mut().image.as_mut()
+    if let Some(load) = load {
+        if let Some(i) = view.state_mut().image.as_mut()
+            && i.generation == generation
+        {
+            i.load = Some(load);
+        }
+    } else if let Some((request, current_source)) = check {
+        start_refresh(surface, view, id, generation, look, request, current_source);
+    }
+}
+
+fn start_refresh(
+    surface: &Surface,
+    view: &NshView,
+    id: NodeId,
+    generation: u64,
+    look: Look,
+    request: Request,
+    current_source: String,
+) {
+    if !view
+        .state()
+        .image
+        .as_ref()
+        .is_some_and(|i| i.generation == generation)
+    {
+        return;
+    }
+    let refresh_surface = surface.key();
+    let refresh = images().revalidate(
+        &request,
+        &current_source,
+        Some(Box::new(move |result| {
+            let Ok((decoded, key, lease)) = result else {
+                return;
+            };
+            let apply = move |result: (Picture, DisplayLease)| {
+                on_main_queue(move || {
+                    let Some(surface) = Surface::with_key(refresh_surface) else {
+                        return;
+                    };
+                    let view = surface.mounter.borrow().views.get(&id).cloned();
+                    if let Some(view) = view {
+                        refreshed(&view, generation, result);
+                    }
+                });
+            };
+            if look.plain() {
+                return apply((decoded.value, DisplayLease::from_lease(lease)));
+            }
+            let vkey = look.variant(key);
+            if let Some((picture, vlease)) = variants().get(&VariantKey::Static(vkey.clone())) {
+                return apply((picture, DisplayLease::from_lease(vlease)));
+            }
+            in_background(move || {
+                let picture = look.apply(&decoded.value);
+                drop(lease);
+                let cost = picture.cost();
+                let vlease = DisplayLease::from_lease(variants().insert(
+                    VariantKey::Static(vkey),
+                    picture.clone(),
+                    cost,
+                ));
+                apply((picture, vlease));
+            });
+        })),
+    );
+    if let Some(i) = view.state_mut().image.as_mut()
         && i.generation == generation
     {
-        i.load = Some(load);
+        i.refresh = refresh;
     }
+}
+
+/// Swaps a background-revalidated unbundled file into `view` without
+/// replaying fade-in or emitting duplicate load events.
+fn refreshed(view: &NshView, generation: u64, (picture, lease): (Picture, DisplayLease)) {
+    {
+        let mut guard = view.state_mut();
+        let s = &mut *guard;
+        let Some(image) = s.image.as_mut().filter(|i| i.generation == generation) else {
+            return;
+        };
+        image.refresh = None;
+        image.image = Some(picture.clone());
+        image.lease = lease;
+        let natural = natural(picture.natural, image.source.as_ref());
+        quiet(|| s.decor_mut().set_image(Some((&picture, natural)), 0.0));
+    }
+    view.changed();
 }
 
 /// The source of `view` loaded (or failed); `waited`: it was not cached,
@@ -3410,6 +3576,127 @@ mod tests {
             shown.push(pixels);
         }
         assert_ne!(shown[0], shown[1]);
+    }
+
+    #[test]
+    fn surface_slots_run_out_and_come_back() {
+        static USED: AtomicUsize = AtomicUsize::new(0);
+        let first = SurfaceSlot::take(&USED, 2).unwrap();
+        let _second = SurfaceSlot::take(&USED, 2).unwrap();
+        assert!(SurfaceSlot::take(&USED, 2).is_none());
+        assert_eq!(USED.load(Ordering::Relaxed), 2, "a refusal takes none");
+        drop(first);
+        assert!(SurfaceSlot::take(&USED, 2).is_some());
+    }
+
+    #[test]
+    fn frames_at_their_own_size_match_their_thumbnails() {
+        // Not shrunk, each frame draws into its surface without a thumbnail.
+        for bytes in [
+            include_bytes!("../../../examples/gallery/bounce.gif").as_slice(),
+            include_bytes!("../../../examples/gallery/spinner.webp").as_slice(),
+        ] {
+            let picture = decoded(bytes, 0).unwrap();
+            assert!(picture.is_surface() && picture.frame_count() > 1);
+            let data = CFData::from_bytes(bytes);
+            // SAFETY: valid data, options of the documented types and frame
+            // indexes within the count.
+            unsafe {
+                let source = CGImageSource::with_data(&data, None).unwrap();
+                let yes: &CFType = kCFBooleanTrue.unwrap();
+                let options = CFDictionary::from_slices(
+                    &[kCGImageSourceCreateThumbnailFromImageAlways],
+                    &[yes],
+                );
+                for (i, frame) in picture.frames.iter().enumerate() {
+                    let thumbnail = source
+                        .thumbnail_at_index(i, Some(options.as_opaque()))
+                        .unwrap();
+                    assert!(
+                        rgba(&frame.cg_image().unwrap()) == rgba(&thumbnail),
+                        "frame {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_turned_photo_at_its_own_size_displays_upright() {
+        // 4 × 2 pixels stored, turned a quarter by EXIF orientation 6.
+        let png = png_with_pixels(4, 2, [255, 0, 0, 255].repeat(8), unsafe {
+            kCGColorSpaceSRGB
+        });
+        let exif = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let mut chunk = b"eXIf".to_vec();
+        chunk.extend_from_slice(exif);
+        let crc = !chunk.iter().fold(!0u32, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |c, _| {
+                (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg())
+            })
+        });
+        // After the signature and IHDR.
+        let mut turned = png[..33].to_vec();
+        turned.extend_from_slice(&(exif.len() as u32).to_be_bytes());
+        turned.extend_from_slice(&chunk);
+        turned.extend_from_slice(&crc.to_be_bytes());
+        turned.extend_from_slice(&png[33..]);
+
+        let size = |bytes: &[u8]| {
+            let frame = &decoded(bytes, 0).unwrap().frames[0];
+            (frame.width(), frame.height())
+        };
+        assert_eq!(size(&png), (4, 2));
+        assert_eq!(size(&turned), (2, 4));
+    }
+
+    #[test]
+    fn an_animation_mixes_surfaces_and_cg_images() {
+        use objc2_foundation::ns_string;
+        use objc2_quartz_core::{CAKeyframeAnimation, CALayer};
+
+        // Plays once, so the last frame stays on the layer.
+        let mut gif = animated_gif_two_frames();
+        gif.drain(19..38);
+        let all = decoded(&gif, 0).unwrap();
+        // The second frame without its surface, as when one fails to allocate.
+        let fallback = all.frames[1].cg_image().unwrap();
+        let mixed = Picture {
+            frames: Arc::new([all.frames[0].clone(), Frame::Image(fallback)]),
+            ..all.clone()
+        };
+        assert!(matches!(mixed.frames[0], Frame::Surface(_)));
+        assert_eq!(
+            mixed.cost(),
+            page_size() * 3,
+            "one store for the surface, two for the CGImage"
+        );
+
+        let mut decor = crate::decor::Decor::default();
+        decor.set_image(Some((&mixed, (1.0, 1.0))), 0.0);
+        let layer = decor.picture_layer();
+        // SAFETY: set_image installed the animation on this layer.
+        let animation = unsafe { layer.animationForKey(ns_string!("frames")) }.unwrap();
+        let animation = animation.downcast::<CAKeyframeAnimation>().unwrap();
+        let values = animation.values().unwrap();
+        assert_eq!(values.len(), 2);
+        let render = |contents: &AnyObject| {
+            let layer = CALayer::new();
+            layer.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(1.0, 1.0)));
+            // SAFETY: an IOSurface or a CGImage, valid layer contents.
+            unsafe { layer.setContents(Some(contents)) };
+            render_layer(&layer, 1, 1)
+        };
+        let expected = all.animation_objects().unwrap();
+        for (i, value) in values.iter().enumerate() {
+            assert_eq!(render(&value), render(&expected[i]), "frame {i}");
+        }
+        // SAFETY: the contents are the last frame's CGImage, kept by the picture.
+        let rest = unsafe { layer.contents() }.unwrap();
+        assert!(std::ptr::eq(
+            &*rest,
+            &*mixed.animation_objects().unwrap()[1]
+        ));
     }
 
     #[test]

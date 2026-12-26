@@ -27,7 +27,10 @@ use nsh_core::{
     Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size, StickyCell,
     ViewKind,
     geometry::{Percentage, Radians, point},
-    scroll::{self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
+    scroll::{
+        self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState,
+        wheel_glide::Notches,
+    },
 };
 use rustc_hash::FxHashSet;
 
@@ -171,7 +174,7 @@ impl ScrollHost for Host<'_> {
     }
 
     fn dark(&self) -> bool {
-        self.surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark
+        crate::system::dark(self.surface)
     }
 }
 
@@ -708,10 +711,11 @@ pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
-/// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
-/// each axis: in the view's own lines (`wheelLineHeight`), gliding on a
-/// `smoothWheel` view or on discrete whole-notch steps unless the system
-/// reduces motion (while fractional high-resolution deltas stay direct).
+/// A mouse wheel's notch of `(dx, dy)` points (`notches` of them, or a part
+/// of one), `line` points a line along each axis: in the view's own lines
+/// (`wheelLineHeight`), gliding on a `smoothWheel` or `wheelMomentum` view
+/// or on discrete whole-notch steps unless the system reduces motion (while
+/// fractional high-resolution deltas stay direct).
 /// `None` once it glides, else the notch for the platform's own wheel to
 /// take.
 pub(crate) fn wheel_notch(
@@ -720,6 +724,7 @@ pub(crate) fn wheel_notch(
     dx: f32,
     dy: f32,
     line: Point<Points>,
+    notches: Notches,
 ) -> Option<(f32, f32)> {
     let host = Host::new(surface, view);
     let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
@@ -731,7 +736,7 @@ pub(crate) fn wheel_notch(
     if !surface.environment.get().reduce_motion
         && (shared::smooth_wheel(&host) || (discrete && can_glide))
     {
-        shared::wheel_smooth(&host, d);
+        shared::wheel_smooth(&host, d, notches);
         return None;
     }
     Some((d.x.0, d.y.0))
@@ -1136,11 +1141,14 @@ mod tests {
             let line = point(Points(40.0), Points(50.0));
 
             // Whole discrete notch glides by default when reduce_motion is off.
-            assert_eq!(wheel_notch(&surface, &scroll, 0.0, 50.0, line), None);
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line, Notches::new(1.0, 0.0)),
+                None
+            );
 
             // Fractional hi-res wheel step (1/8 notch) stays direct unless smoothWheel is set.
             assert_eq!(
-                wheel_notch(&surface, &scroll, 0.0, 6.25, line),
+                wheel_notch(&surface, &scroll, 0.0, 6.25, line, Notches::new(0.125, 0.0)),
                 Some((0.0, 6.25))
             );
 
@@ -1150,7 +1158,10 @@ mod tests {
                 ..Default::default()
             };
             behavior(&surface, &scroll, &smooth);
-            assert_eq!(wheel_notch(&surface, &scroll, 0.0, 6.25, line), None);
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 6.25, line, Notches::new(0.125, 0.0)),
+                None
+            );
 
             // Paging disables smooth gliding so notches snap directly.
             let paging = ScrollBehavior {
@@ -1159,7 +1170,7 @@ mod tests {
             };
             behavior(&surface, &scroll, &paging);
             assert_eq!(
-                wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line, Notches::new(1.0, 0.0)),
                 Some((0.0, 50.0))
             );
 
@@ -1169,7 +1180,7 @@ mod tests {
             env.reduce_motion = true;
             surface.environment.set(env);
             assert_eq!(
-                wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line, Notches::new(1.0, 0.0)),
                 Some((0.0, 50.0))
             );
         });
