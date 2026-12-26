@@ -1808,6 +1808,31 @@ fn mid_decode_file_replacement_preserves_old_key_for_old_picture() {
 }
 
 #[test]
+fn a_decode_leaves_the_last_lease_to_its_waiter() {
+    let loader = own_loader();
+    let gate = Gate::default();
+    let context = gate.context();
+    // No room: a picture goes the moment its last lease does.
+    let budget = Budget::new(0);
+    let (images, _) = images(&budget, loader);
+    gate.open("asset:/a.png", Ok(png(8, 8)));
+    let (tx, rx) = mpsc::channel();
+    let used = budget.clone();
+    let _ticket = images.load(
+        request(&context, "asset:/a.png", 8.0),
+        Box::new(move |r| {
+            let (_, lease) = r.unwrap();
+            let shown = used.used();
+            drop(lease);
+            tx.send((shown, used.used())).unwrap();
+        }),
+    );
+    let (shown, after) = next(&rx);
+    assert!(shown > 0);
+    assert_eq!(after, 0, "the decode still holds the picture");
+}
+
+#[test]
 fn loader_files_map_shrinks_when_last_entry_is_evicted() {
     let dir = TempDir::new("files-map-shrink");
     std::fs::create_dir_all(&dir.0).unwrap();

@@ -123,6 +123,7 @@ pub(crate) fn cursor_style(c: Cursor) -> CursorStyle {
         Cursor::Arrow => CursorStyle::Arrow,
         Cursor::Hand => CursorStyle::PointingHand,
         Cursor::Text => CursorStyle::IBeam,
+        Cursor::VerticalText => CursorStyle::IBeamCursorForVerticalLayout,
         Cursor::Crosshair => CursorStyle::Crosshair,
         Cursor::Move => CursorStyle::OpenHand,
         Cursor::NotAllowed => CursorStyle::OperationNotAllowed,
