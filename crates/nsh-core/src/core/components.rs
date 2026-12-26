@@ -3716,10 +3716,11 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Node `id` goes: what the views' renders and the app's classes knew
-    /// of it goes too.
-    pub(super) fn forget_node_extras(&mut self, id: NodeId) {
+    /// of it goes too. `deleted`: its view is deleted next
+    /// ([`Self::leave_released`]).
+    pub(super) fn forget_node_extras(&mut self, id: NodeId, deleted: bool) {
         if !self.components.renders.is_empty() {
-            self.forget_render_place(id);
+            self.forget_render_place(id, deleted);
         }
         if !self.context_menu_fallbacks.is_empty() {
             self.context_menu_fallbacks.remove(&id);
@@ -4062,7 +4063,7 @@ impl<M: TextEngine> Core<M> {
             self.detach_id(node);
         }
         self.spare_left_children(host, inst);
-        self.release_regions(std::mem::take(&mut inst.regions));
+        self.release_regions(std::mem::take(&mut inst.regions), false);
         inst.children_at = Placement::None;
         inst.children_owner = None;
         inst.js_kids = None;
@@ -7886,20 +7887,21 @@ impl<M: TextEngine> Core<M> {
     }
 
     fn release_id(&mut self, id: NodeId) {
-        self.release_id_in(id, None);
+        self.release_id_in(id, None, !self.is_alias(id));
     }
 
     /// [`Self::release_id`] for a node taken out of fill holder `left`
     /// before what was in it was released ([`Self::take_out_released`]):
-    /// its parent no longer tells.
-    fn release_id_in(&mut self, id: NodeId, left: Option<NodeId>) {
+    /// its parent no longer tells. `deleted`: its view (an alias's: its
+    /// host's) is deleted next.
+    fn release_id_in(&mut self, id: NodeId, left: Option<NodeId>, deleted: bool) {
         if let Some(host) = self.components.owners.remove(&id) {
             // Cells can replace/empty their static root outside a region's
             // matching pass. Their released bindings need the same cleanup
             // even if the next region only populates new nodes.
             self.components.record_released_node(host, id);
         }
-        self.forget_node_extras(id);
+        self.forget_node_extras(id, deleted);
         // A root component's host is its view's: only the name goes.
         if self.is_alias(id) {
             self.unalias(id);
@@ -8014,6 +8016,12 @@ impl<M: TextEngine> Core<M> {
     /// Frees an expanded element and what it rendered (a slot's node is
     /// JS's: it only leaves the tree).
     pub(super) fn release_expanded(&mut self, e: Expanded) {
+        self.release_expanded_in(e, false);
+    }
+
+    /// [`Self::release_expanded`]; `deleted`: the view `e` is in is deleted
+    /// next ([`Self::leave_released`]).
+    pub(super) fn release_expanded_in(&mut self, e: Expanded, deleted: bool) {
         // While a view carries a shared element key, a view leaves the tree
         // before what is in it is released, as JS takes a view out before
         // releasing it: a shared element it takes away is noted with all it
@@ -8024,6 +8032,9 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.take_out_released(&e)
         };
+        // What is in it: its own node goes below, an alias's (its host's)
+        // may stay.
+        let inside = deleted || !self.is_alias(e.id);
         match e.part {
             Part::Slot => {
                 // A newer placeholder placed this node since this one did:
@@ -8036,7 +8047,7 @@ impl<M: TextEngine> Core<M> {
                 if !stale {
                     self.components.slot_placements.remove(&e.id);
                     self.drop_slot_target(e.id);
-                    self.detach_id(e.id);
+                    self.leave_released(e.id, deleted);
                 }
                 return;
             }
@@ -8046,7 +8057,7 @@ impl<M: TextEngine> Core<M> {
             // Its nodes are its children's.
             Part::Fill(_) | Part::Tooltip => {
                 for c in e.children {
-                    self.release_expanded(c);
+                    self.release_expanded_in(c, deleted);
                 }
                 return;
             }
@@ -8057,7 +8068,7 @@ impl<M: TextEngine> Core<M> {
                 if self.components.left_each.is_empty()
                     || self.components.left_each.remove(&e.id).is_none()
                 {
-                    self.detach_id(e.id);
+                    self.leave_released(e.id, deleted);
                 }
                 return;
             }
@@ -8069,11 +8080,11 @@ impl<M: TextEngine> Core<M> {
             // detaches it.
             Part::Component(_) => {
                 let content: Vec<NodeId> = e.children.iter().flat_map(|c| self.placed(c)).collect();
-                self.release_component(e.id, &content);
+                self.release_component(e.id, &content, inside);
             }
             // Its nodes are the region's.
             Part::Region(region) => {
-                self.release_region(region);
+                self.release_region(region, deleted);
                 return;
             }
             Part::VirtualList => self.release_virtual_list(e.id),
@@ -8095,12 +8106,28 @@ impl<M: TextEngine> Core<M> {
             }
         }
         for c in e.children {
-            self.release_expanded(c);
+            self.release_expanded_in(c, inside);
         }
         if let Some((_, raw)) = e.text {
             self.release_id(raw);
         }
-        self.release_id_in(e.id, left);
+        self.release_id_in(e.id, left, inside);
+    }
+
+    /// JS's node `id` leaves the view of a component that is released. When
+    /// the view it is in is deleted (`deleted`), it stays in it natively, as
+    /// JS's nodes do in a view of its own: a view that animates out (a
+    /// dialog that fades) shows all its content until it is gone. JS
+    /// releases the node next, or inserts it elsewhere, which moves it. A
+    /// dialog shows in a layer of its own, so it always leaves.
+    pub(super) fn leave_released(&mut self, id: NodeId, deleted: bool) {
+        self.unfold_run(id);
+        if let Ok(key) = self.key(id)
+            && self.nodes[key as usize].parent != NO_KEY
+        {
+            let remove = !deleted || self.nodes[key as usize].kind == Kind::Modal;
+            self.detach_from_view(key, remove);
+        }
     }
 
     /// Takes the node of `e`, about to be released with what is in it, out
@@ -8131,14 +8158,15 @@ impl<M: TextEngine> Core<M> {
     /// Frees what a component made (not its host nor its JS children,
     /// which leave its view).
     pub(super) fn release_instance(&mut self, host: NodeId) {
-        self.release_component(host, &[]);
+        self.release_component(host, &[], true);
     }
 
     /// [`Self::release_instance`], but of its JS children and slots, those
     /// in `content` are released right after (a view's content of a nested
     /// component: deleting them detaches them); the others leave its view
-    /// natively (they stay: JS's, or passed on by the view).
-    fn release_component(&mut self, host: NodeId, content: &[NodeId]) {
+    /// (they stay: JS's, or passed on by the view). `deleted`: the host's
+    /// node is deleted next ([`Self::leave_released`]).
+    fn release_component(&mut self, host: NodeId, content: &[NodeId], deleted: bool) {
         let Some(mut inst) = self.components.instances.remove(&host) else {
             return;
         };
@@ -8166,7 +8194,7 @@ impl<M: TextEngine> Core<M> {
             }
         }
         // Its root's (a render or classes of the app's) on the host.
-        self.forget_node_extras(host);
+        self.forget_node_extras(host, deleted);
         if let Inner::Component(inner) = &mut inst.inner {
             if let Err(message) = caught(|| inner.cleanup()) {
                 log::error!(target: "js", "{} failed in its cleanup: {message}", inner.name());
@@ -8174,7 +8202,7 @@ impl<M: TextEngine> Core<M> {
             self.apply_actions();
         }
         self.spare_left_children(host, &mut inst);
-        self.release_regions(std::mem::take(&mut inst.regions));
+        self.release_regions(std::mem::take(&mut inst.regions), deleted);
         self.components.runtime.forget_host(host);
         if let Some(owner) = inst.cell_owner.take() {
             owner.dispose();
@@ -8188,7 +8216,7 @@ impl<M: TextEngine> Core<M> {
         };
         for &child in &inst.js_children {
             if !in_content(child) {
-                self.detach_id(child);
+                self.leave_released(child, deleted);
             }
         }
         for (_, node) in inst.slots {
@@ -8196,13 +8224,13 @@ impl<M: TextEngine> Core<M> {
             self.drop_slot_target(node);
             self.components.slot_hosts.remove(&node);
             if !in_content(node) {
-                self.detach_id(node);
+                self.leave_released(node, deleted);
             }
         }
         if let Some(root) = inst.root {
             // The component its root is, with its alias.
             if matches!(root.part, Part::Component(_)) {
-                self.release_expanded(root);
+                self.release_expanded_in(root, deleted);
             } else {
                 let node = self.native_id(host);
                 if let Some(rare) = root.attrs.rare.as_ref() {
@@ -8220,7 +8248,7 @@ impl<M: TextEngine> Core<M> {
                     self.release_id(raw);
                 }
                 for c in root.children {
-                    self.release_expanded(c);
+                    self.release_expanded_in(c, deleted);
                 }
             }
         }

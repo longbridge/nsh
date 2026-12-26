@@ -243,6 +243,13 @@ impl Flattener {
                 self.remove_views(id, out);
             }
             MountItem::Delete { id } => {
+                // A view takes along what is in it. A flat node has none:
+                // what the batch keeps of its content leaves the host.
+                if self.is_flat(id) {
+                    let kept = self.real_descendants(id).into_iter();
+                    let kept = kept.filter(|view| !deleting.contains(view));
+                    out.extend(kept.map(|id| MountItem::Remove { id }));
+                }
                 let parent = self.nodes.get(&id).and_then(|n| n.parent);
                 if parent.is_some_and(|p| deleting.contains(&p)) {
                     if let Some(n) = self.nodes.get_mut(&id) {
