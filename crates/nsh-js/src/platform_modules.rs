@@ -581,7 +581,8 @@ unsafe extern "C" fn gpu_view(
 }
 
 /// The strings of array `spec[key]`; `None` (an exception pending) when
-/// the array's length throws or is longer than [`dom::MAX_ARRAY_ITEMS`].
+/// reading the array or an item throws, or it is longer than
+/// [`dom::MAX_ARRAY_ITEMS`].
 fn names(cx: *mut JsContext, spec: JsValue, key: &CStr) -> Option<Vec<String>> {
     let mut out = Vec::new();
     // SAFETY: reads of live values; every value got is freed.
@@ -601,14 +602,17 @@ fn names(cx: *mut JsContext, spec: JsValue, key: &CStr) -> Option<Vec<String>> {
             };
             for i in 0..len {
                 let v = qjs::JS_GetPropertyUint32(cx, list, i);
-                if qjs::JS_IsException(v) {
+                let s = if qjs::JS_IsException(v) {
+                    None
+                } else {
+                    dom::string_arg(cx, v)
+                };
+                qjs::JS_FreeValue(cx, v);
+                let Some(s) = s else {
                     qjs::JS_FreeValue(cx, list);
                     return None;
-                }
-                if let Some(s) = dom::string_arg(cx, v) {
-                    out.push(s);
-                }
-                qjs::JS_FreeValue(cx, v);
+                };
+                out.push(s);
             }
         }
         qjs::JS_FreeValue(cx, list);
@@ -716,6 +720,9 @@ unsafe extern "C" fn native_event(
         let Some(handler) = handler else {
             return qjs::JS_EXCEPTION;
         };
+        if qjs::JS_IsException(handler) {
+            return handler;
+        }
         if !qjs::JS_IsFunction(cx, handler) {
             qjs::JS_FreeValue(cx, handler);
             return UNDEFINED;
@@ -831,3 +838,75 @@ export interface NativeComponentSpec<P, E> {
   events?: readonly (keyof E & string)[];
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use crate::Host;
+
+    /// What reading a native component's spec throws reaches the app.
+    #[test]
+    fn a_throwing_component_spec_reaches_the_app() {
+        Host::new()
+            .unwrap()
+            .eval_source(
+                r#"
+                import { mount, nativeComponent } from "nsh";
+                const fail = { get() { throw new Error("boom"); } };
+                const item = Object.defineProperty(["a"], 1, fail);
+                for (const spec of [
+                    Object.defineProperty({}, "props", fail),
+                    Object.defineProperty({}, "events", fail),
+                    { props: item },
+                    { events: [{ toString: fail.get }] },
+                ]) {
+                    let caught = "nothing";
+                    try { mount(() => nativeComponent("Probe", spec)({})); } catch (e) { caught = e; }
+                    if (caught?.message !== "boom") throw new Error(String(caught));
+                }
+                "#,
+            )
+            .unwrap();
+    }
+
+    /// What reading a native component's handler throws is reported.
+    #[test]
+    fn a_throwing_component_handler_getter_is_reported() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nsh_core::{EventKind, EventPayload, Op};
+
+        let mut host = Host::new().unwrap();
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let seen = errors.clone();
+        host.set_error_handler(Box::new(move |e| seen.borrow_mut().push(e.message.clone())));
+        host.eval_source(
+            r#"
+            import { mount, nativeComponent } from "nsh";
+            const Probe = nativeComponent("Probe", { events: ["ready"] });
+            mount(() => Probe({ get onReady() { throw new Error("boom"); } }));
+            "#,
+        )
+        .unwrap();
+        let id = host
+            .take_ops()
+            .ops
+            .into_iter()
+            .find_map(|op| match op {
+                Op::Listen { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        host.dispatch_event(
+            id,
+            EventKind::NativeEvent,
+            &EventPayload::Native {
+                name: "ready".into(),
+                data: serde_json::Value::Null,
+            },
+        );
+        let errors = errors.borrow();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("boom"), "{errors:?}");
+        assert!(!host.has_exception());
+    }
+}
