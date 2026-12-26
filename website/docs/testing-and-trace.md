@@ -97,6 +97,7 @@ does:
 ```sh
 nsh test                      # every test file of the app in the current directory, except in what Git ignores
 nsh test App.test.tsx         # one file
+nsh test src/cart             # the test files in one directory of the app
 nsh test --filter "adds"      # the tests whose name contains "adds"
 ```
 
