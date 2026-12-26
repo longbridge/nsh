@@ -746,7 +746,9 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
 
 - `TableMap` (`map.rs`): the grid of a table, each slot the offset of the cell covering it, computed as
   prosemirror-tables does with its `problems` (`TableProblem`: collisions, missing cells, overlong row spans,
-  disagreeing column widths, zero size). Spans read clamped to HTML's bounds (`colspan` 1..=1000, `rowspan`
+  disagreeing column widths, zero size). The width pass visits each cell once. It carries the column count of
+  active rowspans forward and subtracts each span's columns at the first row it no longer covers.
+  Spans read clamped to HTML's bounds (`colspan` 1..=1000, `rowspan`
   1..=65534), and a grid past `TableMap::MAX_SLOTS` (2^20) maps empty with `TableProblem::TooLarge`, which
   `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. What makes or grows a table refuses to go
   past it too: `create_table`, adding a row or column, a paste of cells (its content then goes in as any other), a
