@@ -1110,20 +1110,21 @@ impl Nav {
     /// first when it listens (it sends `Command::Back` when no listener
     /// takes it), else the innermost stack pops. Whether something took it.
     fn go_back(&mut self, surface: &Rc<Surface>) -> bool {
-        self.go_back_to(
+        self.go_back_in(
             surface,
+            crate::window::entered(surface),
             surface.root.state().events.contains(EventKind::BackPress),
         )
     }
 
-    /// Goes back to what [`Nav::back_target`] names, in the window whose
-    /// input is handled now.
-    fn go_back_to(&mut self, surface: &Rc<Surface>, back_press: bool) -> bool {
-        let target = match crate::window::entered(surface) {
-            Some(window) => self.back_target_in(Some(window), false),
-            None => self.back_target(back_press),
-        };
-        match target {
+    /// Goes back to what [`Nav::back_target_in`] names.
+    fn go_back_in(
+        &mut self,
+        surface: &Rc<Surface>,
+        window: Option<NodeId>,
+        back_press: bool,
+    ) -> bool {
+        match self.back_target_in(window, back_press) {
             Some(Back::Stack(stack)) => self.back(surface, stack),
             Some(Back::Modal(id)) => self.request_close(surface, id),
             Some(Back::App) => surface.event(ROOT_ID, EventKind::BackPress, EventPayload::None),
@@ -1152,6 +1153,7 @@ impl Nav {
 
     /// What going back acts on in the main window (`back_press`: the app
     /// listens to `onBackPress`, and hears it before the stacks).
+    #[cfg(test)]
     fn back_target(&self, back_press: bool) -> Option<Back> {
         self.back_target_in(None, back_press)
     }
@@ -1238,15 +1240,18 @@ impl Nav {
     }
 }
 
-/// `Command::Back`: goes back as without the app's listeners, once the
-/// batch being applied is in.
-pub(crate) fn default_back(surface: &Rc<Surface>) {
+/// `Command::Back`: goes back as without the app's listeners in window
+/// `window` (its root), if it is still open, once the batch being applied
+/// is in.
+pub(crate) fn default_back(surface: &Rc<Surface>, window: NodeId) {
+    let own = (window != ROOT_ID).then_some(window);
     let key = surface.key();
     crate::rt::invoke(move || {
         if let Some(surface) = Surface::by_key(key)
+            && own.is_none_or(|id| crate::window::is_root(&surface, id))
             && let Ok(mut nav) = surface.nav.try_borrow_mut()
         {
-            nav.go_back_to(&surface, false);
+            nav.go_back_in(&surface, own, false);
         }
     });
 }

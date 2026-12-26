@@ -4882,7 +4882,12 @@ impl<M: TextEngine + 'static> Driver<M> {
         // renders in the commit.
         let tasks = turn_start.map(|s| s.elapsed());
         state.load_fonts(script, assets.as_deref(), &**sink);
+        // Only here: the pages this leaves are released below, before
+        // another message can reach what is in them (while quitting, by the
+        // next commit or with the core).
+        state.core.set_page_parting(true);
         let batch = state.commit(script);
+        state.core.set_page_parting(false);
         if !self.quitting
             && state.submit_mount(&**sink, batch)
             && let (Some(start), Some(tasks)) = (turn_start, tasks)
@@ -4893,6 +4898,12 @@ impl<M: TextEngine + 'static> Driver<M> {
                 start.elapsed().as_micros(),
                 tasks.as_micros(),
             );
+        }
+        // The page this turn's batch replaced is freed now that the batch is
+        // on its way (`Core::set_page_parting`).
+        if !self.quitting && state.core.has_parted_pages() {
+            let batch = state.commit(script);
+            state.submit_mount(&**sink, batch);
         }
         // The trial's period is over: the main thread answers after this
         // turn's batch, and the answer tells the trial the app is healthy

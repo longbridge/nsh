@@ -2836,6 +2836,25 @@ pub(crate) fn pan_gated(cx: *mut JsContext, id: NodeId) -> bool {
     !p.is_null() && unsafe { (*p).pan_gated }
 }
 
+/// The closest of node `id` and its ancestors that `is` accepts.
+pub(crate) fn closest(
+    cx: *mut JsContext,
+    id: NodeId,
+    is: impl Fn(NodeId) -> bool,
+) -> Option<NodeId> {
+    let mut at = dom(cx).by_id(id);
+    while !at.is_null() {
+        // SAFETY: live node data; `parent_ptr` points to a live parent or null.
+        unsafe {
+            if is((*at).id) {
+                return Some((*at).id);
+            }
+            at = (*at).parent_ptr;
+        }
+    }
+    None
+}
+
 /// Whether `node` is `of` or an ancestor of it.
 pub(crate) fn is_ancestor_of(cx: *mut JsContext, node: NodeId, of: NodeId) -> bool {
     is_ancestor(cx, node, of)
@@ -6499,10 +6518,10 @@ unsafe extern "C" fn provider_run(
 }
 
 /// A memo of `props.children` (owned), made under the owner that set a
-/// context for them (an `ErrorBoundary`, a `Loading`, a provider): it reads
-/// them, so that owner does not run again, which would set the context
-/// again on top of itself.
-fn children_memo(cx: *mut JsContext, props: JsValue) -> JsValue {
+/// context for them (an `ErrorBoundary`, a `Loading`, a provider, a
+/// `<Window>` off the desktops): it reads them, so that owner does not run
+/// again, which would set the context again on top of itself.
+pub(crate) fn children_memo(cx: *mut JsContext, props: JsValue) -> JsValue {
     let mut data = [props];
     // SAFETY: the function keeps a dup of the props; the memo takes it.
     let func =
