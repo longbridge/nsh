@@ -1300,27 +1300,31 @@ fn number_array(cx: *mut JsContext, numbers: &[f32]) -> JsValue {
 /// driver moves through from `config.from` (0), one per frame at `fps`
 /// (60) until it ends: what the native driver runs, to draw it.
 fn sample(cx: *mut JsContext, kind: &str, config: JsValue, fps: JsValue) -> JsValue {
-    let read = || -> js::R<(V, f64, f64)> {
-        let to = option(cx, config, c"toValue")?;
-        let to = (!to.is_undefined()).then_some(to);
-        let to = to.as_ref().map(V::raw);
-        let spec = V::checked(cx, driver_config(cx, kind, to, config))?;
-        let from = option(cx, config, c"from")?;
-        let number = |v: JsValue, default: f64| {
-            if js::is_undefined(v) {
-                Ok(default)
-            } else {
-                js::to_number(cx, v)
-            }
-        };
-        Ok((spec, number(from.raw(), 0.0)?, number(fps, 60.0)?))
-    };
-    let Ok((spec, from, rate)) = read() else {
+    let Some([to]) = options(cx, config, [c"toValue"]) else {
         return qjs::JS_EXCEPTION;
     };
+    let spec = driver_config(cx, kind, (!js::is_undefined(to)).then_some(to), config);
+    free(cx, to);
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(spec) } {
+        return spec;
+    }
     // SAFETY: a context reference for the decoder; the value takes `spec`.
     let js_cx = unsafe { Ctx::from_raw(ptr::NonNull::new_unchecked(cx)) };
-    let spec = unsafe { Value::from_raw(js_cx.clone(), spec.take()) };
+    let spec = unsafe { Value::from_raw(js_cx.clone(), spec) };
+    let number = |v: JsValue, default: f64| {
+        if js::is_undefined(v) {
+            Ok(default)
+        } else {
+            js::to_number(cx, v)
+        }
+    };
+    let Ok(from) = option(cx, config, c"from").and_then(|v| number(v.raw(), 0.0)) else {
+        return qjs::JS_EXCEPTION;
+    };
+    let Ok(rate) = number(fps, 60.0) else {
+        return qjs::JS_EXCEPTION;
+    };
     match crate::protocol::driver(&js_cx, &spec) {
         Ok(driver) => {
             let step = 1.0 / rate.clamp(1.0, 1000.0);
@@ -1464,7 +1468,8 @@ fn group(cx: *mut JsContext, kind: &str, list: JsValue, extra: Vec<(&CStr, JsVal
         }
     }
     let children = unsafe { qjs::JS_NewArrayFrom(cx, specs.len() as c_int, specs.as_mut_ptr()) };
-    let mut fields = vec![(c"type", string(cx, kind)), (c"children", children)];
+    let mut fields = Vec::with_capacity(2 + extra.len());
+    fields.extend([(c"type", string(cx, kind)), (c"children", children)]);
     fields.extend(extra);
     composite(cx, object(cx, fields), values)
 }
@@ -2250,10 +2255,12 @@ unsafe extern "C" fn easing_mode(
         if qjs::JS_IsArray(e) && magic == 1 {
             let n = |i| {
                 let v = qjs::JS_GetPropertyInt64(cx, e, i);
-                let mut x = 0f64;
-                let read = !qjs::JS_IsException(v) && qjs::JS_ToFloat64(cx, &mut x, v) == 0;
+                if qjs::JS_IsException(v) {
+                    return None;
+                }
+                let x = js::to_number(cx, v);
                 qjs::JS_FreeValue(cx, v);
-                read.then(|| qjs::JS_NewFloat64(1.0 - x))
+                x.ok().map(|x| qjs::JS_NewFloat64(1.0 - x))
             };
             let points = || Some([n(2)?, n(3)?, n(0)?, n(1)?]);
             let Some(mut values) = points() else {
