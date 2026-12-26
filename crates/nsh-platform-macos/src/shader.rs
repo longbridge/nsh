@@ -43,8 +43,9 @@
 //! without the view, what it holds and the layers that draw over it
 //! ([`over_reader`]), only the reader's box and overflow drawn
 //! ([`backdrop_picture`]). They are taken again on the frame after the
-//! core says they changed ([`input_changed`]) or the UI thread changed a
-//! view in them ([`ui_changed`]); a backdrop only when the changed view
+//! core says they changed ([`input_changed`]), the UI thread changed a
+//! view in them ([`ui_changed`]) or AppKit changed what an input's editor
+//! shows ([`editor_changed`]); a backdrop only when the changed view
 //! (or a shader's frame) draws under the reader where it reads
 //! ([`behind`]), and one with the pixels of the last is not uploaded
 //! again ([`picture_hash`]). Readers whose backdrops are due in the same
@@ -100,6 +101,10 @@ pub(crate) struct Shaders {
     /// The views whose shaders read pictures (effects, transitions,
     /// screens, backdrops): [`ui_changed`] looks among them.
     pictured: RefCell<Vec<NshView>>,
+    /// The inputs whose editors changed since the last picture
+    /// ([`editor_changed`]): AppKit lays them out and draws them before the
+    /// next ([`draw_editors`]).
+    edited: RefCell<Vec<objc2::rc::Weak<objc2_app_kit::NSView>>>,
     /// The running page and dialog overlays' marks ([`NavOverlay`]), which
     /// [`ui_changed`] sets when a view under one changes.
     overlays: RefCell<Vec<Weak<Mark>>>,
@@ -571,7 +576,39 @@ pub(crate) fn input_changed(surface: &Rc<Surface>, view: &NshView) {
 /// that loaded): the effects around it take their pictures again, and so
 /// do the backdrop readers it draws under where they read ([`behind`]).
 pub(crate) fn ui_changed(view: &NshView) {
-    changed_in_surfaces(view, false);
+    changed_in_surfaces(view, false, |_| {});
+}
+
+/// AppKit changed what the editor of input `view` shows (typing, a
+/// selection, a scroll of its text): as [`ui_changed`], and the editor is
+/// laid out and drawn before the pictures are taken ([`draw_editors`]).
+pub(crate) fn editor_changed(view: &NshView) {
+    changed_in_surfaces(view, false, |surface| {
+        let mut edited = surface.shaders.edited.borrow_mut();
+        let listed = |v: &objc2::rc::Weak<objc2_app_kit::NSView>| {
+            v.load().is_some_and(|v| std::ptr::eq(&*v, view.ns()))
+        };
+        if !edited.iter().any(listed) {
+            edited.push(objc2::rc::Weak::new(view.ns()));
+        }
+    });
+}
+
+/// Has AppKit lay out and draw the editors that changed since the last
+/// picture. It does so once per turn of the run loop, which a display frame
+/// may come before (one that applies a batch always does), and until then
+/// the text a multiline editor just got has no layer in the tree: a picture
+/// would miss it, and nothing would ask for another.
+fn draw_editors(surface: &Surface) {
+    let edited = std::mem::take(&mut *surface.shaders.edited.borrow_mut());
+    if !edited.is_empty() {
+        crate::text_input::draw_now(
+            edited
+                .iter()
+                .filter_map(|v| NshView::from_ns(&*v.load()?))
+                .collect(),
+        );
+    }
 }
 
 /// The UI thread is about to move or restyle `view`: a backdrop reader
@@ -579,39 +616,44 @@ pub(crate) fn ui_changed(view: &NshView) {
 /// it leaves there shows anew ([`ui_changed`] after the change sees only
 /// where it went).
 pub(crate) fn ui_changing(view: &NshView) {
-    changed_in_surfaces(view, true);
+    changed_in_surfaces(view, true, |_| {});
 }
 
-fn changed_in_surfaces(view: &NshView, backdrops_only: bool) {
+/// Marks the pictures `view`'s change makes due ([`ui_changed_in`]), and
+/// calls `due` with each surface that has any.
+fn changed_in_surfaces(view: &NshView, backdrops_only: bool, due: impl Fn(&Surface)) {
     // By index, not a copy of the keys: this runs on every animator
     // write (a surface leaving meanwhile only shifts the rest).
     let mut i = 0;
     while let Some(key) = PICTURING.with(|p| p.borrow().get(i).copied()) {
         i += 1;
-        if let Some(surface) = Surface::with_key(key) {
-            ui_changed_in(&surface, view, backdrops_only);
+        if let Some(surface) = Surface::with_key(key)
+            && ui_changed_in(&surface, view, backdrops_only)
+        {
+            due(&surface);
         }
     }
 }
 
 /// Marks the pictures `view`'s change makes due in `surface`: the
 /// overlays and effects around it (not `backdrops_only`) and the backdrop
-/// readers it draws under where they read.
-fn ui_changed_in(surface: &Rc<Surface>, view: &NshView, backdrops_only: bool) {
+/// readers it draws under where they read. Whether there are any.
+fn ui_changed_in(surface: &Rc<Surface>, view: &NshView, backdrops_only: bool) -> bool {
     // Another surface's view (an app embedding two): none of this one's
     // pictures holds it. A window of the app's own is this surface's.
     if crate::window::root_containing(surface, view).is_none() {
-        return;
+        return false;
     }
+    let mut under_overlay = false;
     // A page's or a dialog's overlay pictures its side again; one already
     // due needs no look.
     if !backdrops_only {
         for mark in surface.shaders.overlays.borrow().iter() {
             if let Some(mark) = mark.upgrade()
-                && !mark.dirty.get()
-                && view.is_within(&mark.host)
+                && (mark.dirty.get() || view.is_within(&mark.host))
             {
                 mark.dirty.set(true);
+                under_overlay = true;
             }
         }
     }
@@ -662,6 +704,7 @@ fn ui_changed_in(surface: &Rc<Surface>, view: &NshView, backdrops_only: bool) {
     if marked && surface.anim.try_borrow_mut().is_ok() {
         start(surface);
     }
+    marked || under_overlay
 }
 
 /// A transition starts ([`nsh_core::MountItem::ShaderTransition`], before
@@ -1866,6 +1909,7 @@ pub(crate) fn clear(surface: &Surface) {
     let key = surface.key();
     PICTURING.with(|p| p.borrow_mut().retain(|&k| k != key));
     surface.shaders.views.borrow_mut().clear();
+    surface.shaders.edited.borrow_mut().clear();
     surface.shaders.drive.set(Drive::Idle);
 }
 
@@ -2025,6 +2069,11 @@ fn frame(surface: &Rc<Surface>) {
         return;
     };
     // Mounting: the views stay for the next pass.
+    if surface.mounter.try_borrow().is_err() {
+        return;
+    }
+    // Before anything is borrowed, as AppKit calls views back.
+    draw_editors(surface);
     let Ok(mounter) = surface.mounter.try_borrow() else {
         return;
     };
@@ -2500,14 +2549,19 @@ impl NavOverlay {
         let frame = self.frames.get();
         self.frames.set(frame.saturating_add(1));
         let first = frame == 0;
-        let mut view = self.view.borrow_mut();
         let now = Instant::now();
-        if !first && !view.transitioning(now) {
-            if view.collect_frame(renderer) {
-                display_frame(&self.layer, &view);
+        {
+            let mut view = self.view.borrow_mut();
+            if !first && !view.transitioning(now) {
+                if view.collect_frame(renderer) {
+                    display_frame(&self.layer, &view);
+                }
+                return;
             }
-            return;
         }
+        // Before anything is borrowed, as AppKit calls views back.
+        draw_editors(surface);
+        let mut view = self.view.borrow_mut();
         let dirty = self.mark.dirty.replace(false);
         let mut canvas = self.canvas.borrow_mut();
         for input in Self::due(frame, self.backwards, dirty) {
