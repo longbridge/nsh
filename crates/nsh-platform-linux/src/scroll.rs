@@ -20,13 +20,14 @@
 //! horizontal lists keep their offsets left to right: `size_allocate`
 //! places each child at the mirror image of its frame.
 
-use std::rc::Rc;
+use std::{iter::successors, rc::Rc};
 
 use gtk4::{self as gtk, gdk, glib, graphene, gsk, prelude::*};
 use nsh_core::{
     Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size, StickyCell,
     ViewKind,
     geometry::{Percentage, Radians, point},
+    input::scroll_target,
     scroll::{
         self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState,
         wheel_glide::Notches,
@@ -910,7 +911,7 @@ fn key_pressed(
         .filter(|f| f.is_ancestor(root) || f == root.upcast_ref::<gtk::Widget>())
         .and_then(|f| nearest_view(&f));
     let target = from_focus
-        .and_then(|v| key_scroll_view(&v, horizontal, dx, dy))
+        .and_then(|v| key_scroll_view(&v, dx, dy))
         .or_else(|| {
             // Under a test, the agent's pointer, not the user's.
             let at = if surface.testing() {
@@ -921,7 +922,7 @@ fn key_pressed(
             let (x, y) =
                 at.unwrap_or_else(|| (root.width() as f32 / 2.0, root.height() as f32 / 2.0));
             let widget = root.pick(x as f64, y as f64, gtk::PickFlags::DEFAULT)?;
-            key_scroll_view(&nearest_view(&widget)?, horizontal, dx, dy)
+            key_scroll_view(&nearest_view(&widget)?, dx, dy)
         });
     let Some(view) = target else {
         return false;
@@ -944,21 +945,16 @@ fn nearest_view(widget: &gtk::Widget) -> Option<NshView> {
         .or_else(|| widget.ancestor(NshView::static_type()).and_downcast())
 }
 
-/// The innermost scroll view from `view` outwards that a key moving by
-/// `(dx, dy)` can move; for vertical keys one along that axis first, then
-/// a horizontal one (as vertical wheels move those).
-fn key_scroll_view(view: &NshView, horizontal: bool, dx: f32, dy: f32) -> Option<NshView> {
-    let mut chain = Vec::new();
-    let mut current = Some(view.clone());
-    while let Some(v) = current {
-        current = v.parent_view();
-        if v.kind() == ViewKind::Scroll && can_scroll(&v, dx, dy) {
-            chain.push(v);
-        }
-    }
-    let along = |v: &NshView| v.state().scroll.as_ref().is_some_and(|s| s.horizontal) == horizontal;
-    let first = chain.iter().position(along).unwrap_or(0);
-    chain.into_iter().nth(first)
+/// The scroll view a key moving by `(dx, dy)` moves, from `view` outwards:
+/// the one a wheel there would ([`scroll_target`]).
+fn key_scroll_view(view: &NshView, dx: f32, dy: f32) -> Option<NshView> {
+    scroll_target(
+        successors(Some(view.clone()), NshView::parent_view).collect(),
+        Points(dx),
+        Points(dy),
+        |v| v.state().scroll.as_ref().map(|s| s.horizontal),
+        |v| v.kind() == ViewKind::Scroll && can_scroll(v, dx, dy),
+    )
 }
 
 /// The pointer in `root`'s coordinates, if it is over its window.
@@ -1105,6 +1101,51 @@ mod tests {
         assert_eq!(key_move(Key::End, M::empty()), Some((false, KeyMove::End)));
         assert_eq!(key_move(Key::Left, M::ALT_MASK), None);
         assert_eq!(key_move(Key::a, M::empty()), None);
+    }
+
+    #[test]
+    fn vertical_keys_leave_a_row_to_its_page() {
+        use nsh_core::{MountItem, ROOT_ID, geometry::size};
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            for (id, parent, height, content) in [
+                (2, ROOT_ID, 400.0, (300.0, 1000.0)),
+                (4, 2, 100.0, (1000.0, 100.0)),
+            ] {
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::Scroll,
+                        },
+                        MountItem::Insert {
+                            parent,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id,
+                            frame: frame(0.0, 0.0, 300.0, height),
+                        },
+                        MountItem::ScrollContent {
+                            id,
+                            size: size(Points(content.0), Points(content.1)),
+                        },
+                    ],
+                );
+            }
+            let (page, row) = (view(&surface, 2), view(&surface, 4));
+            row.state_mut().scroll.as_mut().unwrap().horizontal = true;
+            assert_eq!(key_scroll_view(&row, 0.0, 1.0), Some(page.clone()));
+            // Not when the page is at its end either.
+            page.state_mut().scroll.as_mut().unwrap().y = Points(600.0);
+            assert_eq!(key_scroll_view(&row, 0.0, 1.0), None);
+            assert_eq!(key_scroll_view(&row, 1.0, 0.0), Some(row));
+        });
     }
 
     #[test]
