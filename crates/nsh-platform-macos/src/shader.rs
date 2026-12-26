@@ -599,16 +599,30 @@ pub(crate) fn editor_changed(view: &NshView) {
 /// may come before (one that applies a batch always does), and until then
 /// the text a multiline editor just got has no layer in the tree: a picture
 /// would miss it, and nothing would ask for another.
+///
+/// AppKit displays no window that is not visible: the editors in one stay
+/// listed, and are pictured again once it shows ([`window_shown`]).
 fn draw_editors(surface: &Surface) {
-    let edited = std::mem::take(&mut *surface.shaders.edited.borrow_mut());
+    let edited = take_edited(surface);
     if !edited.is_empty() {
-        crate::text_input::draw_now(
-            edited
-                .iter()
-                .filter_map(|v| NshView::from_ns(&*v.load()?))
-                .collect(),
-        );
+        crate::text_input::draw_now(edited);
     }
+}
+
+/// Takes the changed inputs whose window is visible off the list.
+fn take_edited(surface: &Surface) -> Vec<NshView> {
+    let mut visible = Vec::new();
+    surface.shaders.edited.borrow_mut().retain(|view| {
+        let Some(view) = view.load() else {
+            return false;
+        };
+        let shows = view.window().is_some_and(|w| w.isVisible());
+        if shows {
+            visible.extend(NshView::from_ns(&view));
+        }
+        !shows
+    });
+    visible
 }
 
 /// The UI thread is about to move or restyle `view`: a backdrop reader
@@ -1831,8 +1845,12 @@ pub(crate) fn shown(view: &NshView) {
 /// A window of the surface may have come on screen, by the app or by AppKit
 /// alone (restored from the Dock, the app unhidden), or its root into one
 /// that is: the screen shaders whose picture waited for that ([`frame`])
-/// take it.
+/// take it, and so do the effects around the inputs that changed meanwhile
+/// ([`draw_editors`]).
 pub(crate) fn window_shown(surface: &Surface) {
+    for view in take_edited(surface) {
+        editor_changed(&view);
+    }
     let views = surface.shaders.pictured.borrow().clone();
     let mut queued = false;
     for view in &views {

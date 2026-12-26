@@ -5451,17 +5451,17 @@ fn sync_view(view: &NshView, lifted: &mut bool) {
     }
 }
 
-/// Lays out and draws the editors of `views` that show, for a picture taken
-/// before AppKit's own pass of this turn. Only the window's display puts
-/// the layers a text view just made into the tree, once the view is laid
-/// out: a view's own display leaves them out. It draws what is due, which
-/// that pass then finds done.
+/// Lays out and draws the editors of `views` that show, all in visible
+/// windows, for a picture taken before AppKit's own pass of this turn. Only
+/// the window's display puts the layers a text view just made into the
+/// tree, once the view is laid out: a view's own display leaves them out.
+/// It draws what is due, which that pass then finds done.
 pub(crate) fn draw_now(views: Vec<NshView>) {
     let pads: Vec<_> = views
         .iter()
         .filter_map(|view| Some(view.state().input.as_ref()?.pad.clone()))
         .filter(|pad| !pad.isHiddenOrHasHiddenAncestor())
-        .filter_map(|pad| Some((pad.window().filter(|w| w.isVisible())?, pad)))
+        .filter_map(|pad| Some((pad.window()?, pad)))
         .collect();
     for (_, pad) in &pads {
         pad.layoutSubtreeIfNeeded();
