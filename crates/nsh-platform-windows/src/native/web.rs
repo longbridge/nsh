@@ -1677,6 +1677,8 @@ impl WebItem {
                     return Ok(());
                 }
             } else if !item.allows(&url, true) {
+                // The page is not shown, but WebView2 may have sent its GET:
+                // it does not wait for this handler (docs/dev/windows.md).
                 // SAFETY: as above.
                 let _ = unsafe { args.SetCancel(true) };
                 item.navigation_refused(&url);

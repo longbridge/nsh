@@ -205,7 +205,10 @@ Web 上它沿用页面的协议，按补全后的 URL 检查；原生应用没�
 | `runtimeOrigin` | `boolean` | web view 的 `allowOrigin` 可以在应用运行时为这个 web view 增加一个可显示的源（[`allowOrigin`](../elements/web-view.md)）。只有声明了才会授予，没有 `"capabilities"` 的应用也不例外。 |
 
 web view 内的顶层导航也会在加载前由平台的导航代理检查。页面自身的子资源（脚本、图片、XHR）属于网页内容自己的事，
-不做检查。`about:blank` 和内联 HTML（`html`）只要求 web view 被授予即可：`"webview": { "hosts": [] }`
+不做检查。在 Windows 上，被拒绝的页面不会显示，`onError` 也会报告，但对方服务器仍可能收到它的请求：
+WebView2 一边询问应用，一边就发出了导航的 `GET`。表单的 `POST` 不会发出。
+所以 `hosts` 限制的是 web view 显示什么，并不能阻止页面向外发送数据。
+`about:blank` 和内联 HTML（`html`）只要求 web view 被授予即可：`"webview": { "hosts": [] }`
 允许它们，但不允许任何远程页面。在原生 web view 中，`baseUrl` 让内联 HTML 获得该 URL 的源，
 所以基准 URL 需要与该地址的页面相同的授权：它的主机在 `hosts` 中。
 应用自己提供的 URL scheme 的页面同样不需要主机：web view 可以显示

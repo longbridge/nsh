@@ -229,6 +229,9 @@ own path. An app without `capabilities` loads local files as before.
 
 Top-level navigations inside the web view are checked too, by the platform's navigation delegate, before they load.
 The page's own subresources (its scripts, images, XHRs) are the web content's business and are not checked.
+On Windows a refused page is never shown and `onError` reports it, but the other server may still get its request:
+WebView2 sends a navigation's `GET` while it asks the app. A form's `POST` is not sent.
+So `hosts` limits what a web view shows; it does not stop a page from sending data out.
 `about:blank` and inline HTML (`html`) need only web views to be granted at all: `"webview": { "hosts": [] }`
 allows them without allowing any remote page. A `baseUrl` gives inline HTML that URL's origin in the native
 web views, so the base URL needs the grant a page there would: its host in `hosts`.
