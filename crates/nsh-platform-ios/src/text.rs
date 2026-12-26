@@ -4107,7 +4107,8 @@ mod hard_break_clamp_tests {
 
     #[test]
     fn empty_second_line_draws_bare_ellipsis_like_browser() {
-        let (engine, laid, h) = lay_case("First\n\nThird", EllipsizeMode::Tail, 2, 200.0, None);
+        let text = "First\n\nThird, a paragraph wider than its box";
+        let (engine, laid, h) = lay_case(text, EllipsizeMode::Tail, 2, 200.0, None);
         assert!((h - 40.0).abs() < 0.1, "2-line measured height {h}");
         assert_eq!(engine.lines(&laid).len(), 2);
         assert_runs_within(&laid, 0, 0, 6, false);
