@@ -12,6 +12,17 @@ test("a press on a covered button fails as a finger would miss it", async () => 
   expect(app.shows("Pressed: none")).toBe(true);
 });
 
+test("the mouse's other buttons fail on a covered view as a press does", async () => {
+  const app = await open("./App.tsx", { platform: "macos" });
+  await expect(() => app.press("Covered", { button: "middle" })).rejects.toMatchObject({
+    code: "ERR_NSH_TEST_COVERED",
+  });
+  await expect(() =>
+    app.press("Press target", { button: "middle", position: { x: 4, y: 4 } }),
+  ).rejects.toMatchObject({ code: "ERR_NSH_TEST_COVERED" });
+  await app.press("Resume", { button: "middle" });
+});
+
 test("a press reaches a button under what a clip path cuts away", async () => {
   const app = await open("./App.tsx");
   await app.press("Through");

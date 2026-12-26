@@ -163,17 +163,24 @@ impl Headless {
             .screen
             .bounds_in_root(target)
             .ok_or_else(|| format!("`{selector}` is not on screen"))?;
+        let visible = self.screen.visible_bounds_in_root(target);
         let page = match at {
             Some(at) => self
                 .screen
                 .point_in_root(target, at)
                 .unwrap_or(bounds.origin + at),
             // The part of the view that is visible, as a press lands.
-            None => match self.screen.visible_bounds_in_root(target) {
+            None => match visible {
                 Some(visible) if !visible.contains(&bounds.center()) => visible.center(),
                 _ => bounds.center(),
             },
         };
+        // What is drawn over it there takes the click, as it takes a press.
+        if (at.is_some() || visible.is_some() || bounds.is_empty())
+            && self.screen.routed_press(target, page).is_none()
+        {
+            self.uncovered(target, selector, page)?;
+        }
         self.activate_window_of(target);
         // The back button goes back, as browsers do: on the desktops' hosts
         // as it goes down, on the web the page's history when it has one.
