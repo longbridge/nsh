@@ -6145,6 +6145,11 @@ expect let more = 2;
 style span:stale color #ff0000ff
 style span:fresh color #00ff00ff
 style span:more color #953800ff
+style span:strong fontWeight 700
+style span:strong color #0a0a0aff
+style span:slant fontStyle italic
+style span:slant color #0a0a0aff
+style span:as color #8250dfff
 # The built-in highlighting is off: once the syntaxes could have loaded,
 # Rust's `let` is still the plain foreground (#8250dfff, the keyword color,
 # with it on).

@@ -45,10 +45,7 @@ use std::{
     panic,
 };
 
-use resvg::{
-    tiny_skia,
-    usvg::{self, roxmltree},
-};
+use resvg::{tiny_skia, usvg};
 
 use crate::geometry::{DevicePixels, Points, Size};
 
@@ -57,12 +54,14 @@ mod drawing;
 pub(crate) mod drawings;
 mod fonts;
 mod layers;
+mod limits;
+mod nesting;
 mod sniff;
 #[cfg(test)]
 mod tests;
 
 pub use self::drawing::drawing;
-use self::sniff::sniff_text;
+use self::{nesting::Nesting, sniff::sniff_text};
 
 /// How much of a compressed SVG (`.svgz`) [`sniff`] inflates to find the
 /// root element.
@@ -85,7 +84,10 @@ pub const MAX_TEXT_CHARS: usize = 64 * 1024;
 /// recurses through several of the walk's frames, so it must stop sooner.
 const MAX_DEPTH: u32 = 1024;
 
-/// The xlink namespace: `<use>` and `<tref>` take `xlink:href` over `href`.
+/// The namespace of SVG elements.
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+
+/// The xlink namespace, for `xlink:href`.
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 /// The longest side of a raster, in pixels: a sanity limit, as large as
@@ -132,7 +134,8 @@ pub enum Error {
     /// The bytes are no SVG document: not UTF-8, malformed XML or gzip
     /// data, or a root that is not `<svg>`; what the parser said.
     Invalid(String),
-    /// The document is larger than [`MAX_BYTES`] (a `.svgz` once inflated).
+    /// The document is larger than [`MAX_BYTES`] (a `.svgz` once inflated), or
+    /// its XML entities repeat too much text.
     TooLarge,
     /// The document holds more than [`MAX_TEXT_CHARS`] characters of text.
     TooMuchText,
@@ -148,9 +151,12 @@ pub enum Error {
         pixels: u64,
     },
     /// Walking or drawing it would visit more nodes than a document may
-    /// hold, or nest deeper than 1024 elements: a `<use>` target counts at
-    /// each use, and shared patterns, masks and clip paths count each time
-    /// they are drawn.
+    /// hold, or nest deeper than 1024 elements or than its references may
+    /// lead: a `<use>` target counts at each use, and shared patterns, masks
+    /// and clip paths count each time they are drawn. Also an element of more
+    /// than 1024 attributes, more or longer namespaces than a drawing needs,
+    /// and styles that take the CSS parser seconds. Its [`drawing`] may also
+    /// exceed the limit on path segments stored or replayed.
     TooManyNodes,
     /// The parser or the renderer panicked on it.
     Panicked,
@@ -162,7 +168,8 @@ impl fmt::Display for Error {
             Error::Invalid(reason) => write!(f, "invalid SVG: {reason}"),
             Error::TooLarge => write!(
                 f,
-                "the SVG document is larger than {} MiB (a .svgz once inflated)",
+                "the SVG document is larger than {} MiB (a .svgz once inflated), or its entities \
+                 repeat too much text",
                 MAX_BYTES >> 20
             ),
             Error::TooMuchText => write!(
@@ -181,8 +188,9 @@ impl fmt::Display for Error {
             ),
             Error::TooManyNodes => write!(
                 f,
-                "walking or drawing the SVG would visit more than {} nodes, or nest more than \
-                 {MAX_DEPTH} elements deep",
+                "walking or drawing the SVG would visit more than {} nodes or too many path \
+                 segments, or nest more than {MAX_DEPTH} elements deep, or its attributes, \
+                 namespaces or styles take too long to read",
                 layers::MAX_VISITS
             ),
             Error::Panicked => write!(f, "the SVG renderer panicked on this document"),
@@ -208,11 +216,61 @@ pub fn sniff(bytes: &[u8]) -> bool {
     sniff_text(bytes)
 }
 
-/// Runs `f`, turning a panic into [`Error::Panicked`].
-fn guarded<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+/// The most levels ([`Nesting`]) of a document converted and drawn on the
+/// thread that asks, which may have the 512 KiB stack of a GCD worker. A level
+/// takes at most 3.5 KiB, and 6.7 KiB in a debug build (a nested `<svg>`); an
+/// image in the last one 70 KiB more.
+const MAX_INLINE_LEVELS: u64 = 48;
+
+/// The most levels of a document drawn at all.
+const MAX_LEVELS: u64 = 32 * 1024;
+
+/// The stack a level gets on a thread for a deeper document. Only the pages
+/// used take memory.
+#[cfg(not(target_arch = "wasm32"))]
+const LEVEL_STACK: usize = 8 << 10;
+
+/// What the thread gets beside its levels: `usvg` parses copies of `<use>`
+/// targets in a cycle up to [`MAX_DEPTH`] whatever the levels.
+#[cfg(not(target_arch = "wasm32"))]
+const MIN_DEEP_STACK: usize = 8 << 20;
+
+/// Runs `f` on the SVG in `bytes` (its XML document and text), turning a panic
+/// into [`Error::Panicked`]. A stack overflow is no panic and ends the
+/// process, so a document that nests deeply gets a thread with a stack for it;
+/// the others are spared the cost of one.
+fn guarded<T: Send>(
+    bytes: &[u8],
+    f: impl FnOnce(roxmltree::Document<'_>, &str) -> Result<T, Error> + Send,
+) -> Result<T, Error> {
     // Nothing `f` touches outlives it, so a half-done parse or drawing is
     // never seen again.
-    panic::catch_unwind(panic::AssertUnwindSafe(f)).unwrap_or(Err(Error::Panicked))
+    fn caught<T>(f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
+        panic::catch_unwind(panic::AssertUnwindSafe(f)).unwrap_or(Err(Error::Panicked))
+    }
+    caught(|| {
+        let text = &*text_of(bytes)?;
+        let doc = xml(text)?;
+        let nesting = Nesting::of(&doc)
+            .filter(|nesting| nesting.levels <= MAX_LEVELS)
+            .ok_or(Error::TooManyNodes)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if nesting.cyclic || nesting.levels > MAX_INLINE_LEVELS {
+            return std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .name("nsh-svg".into())
+                    .stack_size(MIN_DEEP_STACK + nesting.levels as usize * LEVEL_STACK)
+                    .spawn_scoped(scope, || caught(|| f(doc, text)))
+                    .map_err(|error| {
+                        log::warn!("svg: no thread to draw a deeply nested document: {error}");
+                        Error::TooManyNodes
+                    })?
+                    .join()
+                    .unwrap_or(Err(Error::Panicked))
+            });
+        }
+        f(doc, text)
+    })
 }
 
 /// The USVGs font database, loaded once: text in an SVG drawn by a canvas
@@ -326,11 +384,9 @@ fn resolvers<'a>() -> usvg::Resolvers<'a> {
     }
 }
 
-/// Parses an SVG (or gzip-compressed SVG), loading the system fonts only when
-/// the document actually lays out text.
-fn parse(bytes: &[u8]) -> Result<usvg::Tree, Error> {
-    let text = text_of(bytes)?;
-    let doc = xml(&text)?;
+/// Parses the SVG `doc`, whose text is `text`, loading the system fonts only
+/// when the document actually lays out text.
+fn parse(doc: roxmltree::Document<'_>, text: &str) -> Result<usvg::Tree, Error> {
     let has_text = check_text(&doc)?;
     let fonts = fonts::DocumentFonts::new(&FONTS);
     let mut resolvers = resolvers();
@@ -339,13 +395,15 @@ fn parse(bytes: &[u8]) -> Result<usvg::Tree, Error> {
     if has_text {
         resolvers.font = &fonts;
     }
-    parse_tree(doc, &text, &usvg::Options::default(), &resolvers)
+    parse_tree(doc, text, &usvg::Options::default(), &resolvers)
 }
 
 /// Parses an SVG for a canvas drawing, which drops text, without loading the
-/// system fonts.
+/// system fonts. `text` is one that [`guarded`] checked, but for an attribute.
 pub(crate) fn parse_drawing(text: &str) -> Result<usvg::Tree, Error> {
-    parse_text(text, &usvg::Options::default(), &resolvers())
+    let doc = xml_checked(text)?;
+    check_text(&doc)?;
+    parse_tree(doc, text, &usvg::Options::default(), &resolvers())
 }
 
 /// The document's text, decompressed and validated: a `.svgz` is inflated.
@@ -369,14 +427,7 @@ fn parse_with(
     options: &usvg::Options,
     resolvers: &usvg::Resolvers<'_>,
 ) -> Result<usvg::Tree, Error> {
-    parse_text(&text_of(bytes)?, options, resolvers)
-}
-
-fn parse_text(
-    text: &str,
-    options: &usvg::Options,
-    resolvers: &usvg::Resolvers<'_>,
-) -> Result<usvg::Tree, Error> {
+    let text = &*text_of(bytes)?;
     let doc = xml(text)?;
     check_text(&doc)?;
     parse_tree(doc, text, options, resolvers)
@@ -402,7 +453,7 @@ fn parse_tree(
         None => side.given(convert(&doc, options, resolvers)?.size()),
     };
     let completed = side.completed(text, given);
-    let doc = xml(&completed)?;
+    let doc = xml_checked(&completed)?;
     check_text(&doc)?;
     convert(&doc, options, resolvers)
 }
@@ -1159,12 +1210,21 @@ fn property_value<'a, 'input>(
 }
 
 /// The id a `<use>`, `<tref>` or resource `href` refers to, when it is in
-/// this document. usvg takes `xlink:href` before `href`, then parses the value
-/// as an IRI: spaces around it are ignored and the id runs to the first space.
+/// this document. usvg takes `href` before `xlink:href`; for a `<tref>` it takes
+/// `xlink:href` first, then the first `href` in any namespace. It parses the
+/// value as an IRI: spaces around it are ignored and the id runs to the first
+/// space.
 fn href<'a, 'input>(node: roxmltree::Node<'a, 'input>) -> Option<&'a str> {
-    let value = node
-        .attribute((XLINK_NS, "href"))
-        .or_else(|| node.attribute("href"))?;
+    let value = |namespace| {
+        node.attributes()
+            .find(|attribute| attribute.name() == "href" && attribute.namespace() == namespace)
+            .map(|attribute| attribute.value())
+    };
+    let value = if node.tag_name().name() == "tref" {
+        value(Some(XLINK_NS)).or_else(|| node.attribute("href"))
+    } else {
+        value(None).or_else(|| value(Some(XLINK_NS)))
+    }?;
     iri(value)
 }
 
@@ -1216,7 +1276,20 @@ fn func_iris(text: &str) -> Vec<&str> {
     ids
 }
 
+/// Parses the document's XML. What simplecss would take for its styles is
+/// checked here, as [`Nesting`] reads them before usvg does.
 fn xml(text: &str) -> Result<roxmltree::Document<'_>, Error> {
+    if limits::is_short(text) {
+        return xml_checked(text);
+    }
+    limits::check_xml(text)?;
+    let doc = xml_checked(text)?;
+    limits::check_css(&doc)?;
+    Ok(doc)
+}
+
+/// Parses XML whose text [`xml`] checked, before an attribute was added to it.
+fn xml_checked(text: &str) -> Result<roxmltree::Document<'_>, Error> {
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
         ..roxmltree::ParsingOptions::default()
@@ -1363,7 +1436,7 @@ fn points(size: usvg::Size) -> Size<Points> {
 /// the `viewBox`'s aspect ratio), else the `viewBox`'s size. An SVG with
 /// neither a size nor a `viewBox` reaches as far as what it draws.
 pub fn size(bytes: &[u8]) -> Result<Size<Points>, Error> {
-    guarded(|| Ok(points(parse(bytes)?.size())))
+    guarded(bytes, |doc, text| Ok(points(parse(doc, text)?.size())))
 }
 
 /// The size `onLoad` and `Image.getSize` report for an SVG of `size`
@@ -1377,8 +1450,8 @@ pub fn reported_size(size: Size<Points>) -> Size<DevicePixels> {
 /// Draws an SVG with its longest side `max_px` pixels long, keeping its
 /// aspect ratio (within [`MAX_SIDE`] and [`MAX_PIXELS`]).
 pub fn rasterize(bytes: &[u8], max_px: u32) -> Result<Raster, Error> {
-    guarded(|| {
-        let tree = parse(bytes)?;
+    guarded(bytes, |doc, text| {
+        let tree = parse(doc, text)?;
         draw(&tree, max_px as f32, MAX_SIDE)
     })
 }
@@ -1390,8 +1463,8 @@ pub fn rasterize(bytes: &[u8], max_px: u32) -> Result<Raster, Error> {
 /// that, so the raster is never enlarged, in any resize mode (`cover`
 /// included).
 pub fn rasterize_covering(bytes: &[u8], px: u32) -> Result<Raster, Error> {
-    guarded(|| {
-        let tree = parse(bytes)?;
+    guarded(bytes, |doc, text| {
+        let tree = parse(doc, text)?;
         let size = tree.size();
         let (long, short) = (
             size.width().max(size.height()),
@@ -1405,8 +1478,8 @@ pub fn rasterize_covering(bytes: &[u8], px: u32) -> Result<Raster, Error> {
 /// display's scale factor; within [`MAX_SIDE`] and [`MAX_PIXELS`]): the
 /// raster of an image shown at its natural size.
 pub fn rasterize_scaled(bytes: &[u8], scale: f32) -> Result<Raster, Error> {
-    guarded(|| {
-        let tree = parse(bytes)?;
+    guarded(bytes, |doc, text| {
+        let tree = parse(doc, text)?;
         let size = tree.size();
         draw(&tree, size.width().max(size.height()) * scale, MAX_SIDE)
     })
@@ -1416,8 +1489,8 @@ pub fn rasterize_scaled(bytes: &[u8], scale: f32) -> Result<Raster, Error> {
 /// [`MAX_OVERSAMPLED_SIDE`]: the raster of backends that draw one bitmap at
 /// every size the image is shown at.
 pub fn rasterize_oversampled(bytes: &[u8]) -> Result<Raster, Error> {
-    guarded(|| {
-        let tree = parse(bytes)?;
+    guarded(bytes, |doc, text| {
+        let tree = parse(doc, text)?;
         let size = tree.size();
         let longest = size.width().max(size.height()) * OVERSAMPLE as f32;
         draw(&tree, longest, MAX_OVERSAMPLED_SIDE)

@@ -4946,3 +4946,47 @@ fn aligned_table_cell_selection_covers_empty_auto_margin_space() {
     .unwrap();
     assert_eq!(selected_text(&app), "right link");
 }
+
+#[test]
+fn static_markdown_cache_preserves_rendering_across_remounts() {
+    #[component]
+    fn SwitchDocs() -> impl IntoElement {
+        let active = signal(0u8);
+        let doc_a = SharedString::from(
+            "# Session Alpha\n\nFirst paragraph with **bold** and `inline`.\n\n- Item A1\n- Item A2",
+        );
+        let doc_b = SharedString::from(
+            "# Session Beta\n\nSecond paragraph with [link](https://example.com).\n\n1. First\n2. Second",
+        );
+        view().flex_col().w(px(400.0)).h(px(400.0)).children([
+            view()
+                .test_id("switch")
+                .on_press(move || active.set((active.get() + 1) % 2))
+                .child(text("switch"))
+                .into_element(),
+            dynamic(move || {
+                let md = if active.get() == 0 {
+                    doc_a.clone()
+                } else {
+                    doc_b.clone()
+                };
+                vec![text_view().markdown(Some(md)).into_element()]
+            })
+            .into_element(),
+        ])
+    }
+
+    let mut app =
+        Headless::start(EngineConfig::new(nsh_testing::windowed_root::<SwitchDocs>())).unwrap();
+    app.wait_for("text:Session Alpha").unwrap();
+    app.wait_for("text:Item A2").unwrap();
+
+    app.press("id:switch").unwrap();
+    app.wait_for("text:Session Beta").unwrap();
+    app.wait_for("text:Second").unwrap();
+
+    // Remounting Session Alpha hits the thread-local parse cache.
+    app.press("id:switch").unwrap();
+    app.wait_for("text:Session Alpha").unwrap();
+    app.wait_for("text:Item A2").unwrap();
+}
