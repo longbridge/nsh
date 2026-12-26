@@ -187,7 +187,9 @@ the taps to the pressable view around it; inside scroll views a press-in waits a
 
 `PressEvent` is `{ position, pagePosition, modifiers, clickCount }`: where the pointer was in the view and in its root
 view (`Point`s), the modifier keys held when the press began and the consecutive clicks (2 for a double click). Where
-the platform reports no pointer, it is the view's origin with no keys and one click.
+the platform reports no pointer, it is the view's origin with no keys and a `clickCount` of 0. A long press a screen
+reader makes on Android is at the view's bottom-start corner, as `onContextMenu`'s without a pointer, so a menu placed
+there opens below the view.
 
 The style key `pointerEvents` (`.pointer_events(PointerEvents::BoxNone)` in Rust, the classes `pointer-events-*`)
 decides which touches the view and the views in it receive: `"none"` neither (a view inside that sets `"auto"` takes
