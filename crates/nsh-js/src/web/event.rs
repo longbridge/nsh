@@ -137,7 +137,15 @@ fn now(cx: Ctx) -> f64 {
     js::get(cx, g.raw(), "performance")
         .and_then(|p| js::invoke(cx, p.raw(), "now", &[]))
         .and_then(|n| js::to_number(cx, n.raw()))
-        .unwrap_or(0.0)
+        .unwrap_or_else(|_| {
+            // Clear the pending exception so `new Event()` does not leave a
+            // dangling QuickJS exception on `cx`.
+            // SAFETY: live context; retrieving and freeing the pending exception.
+            unsafe {
+                rquickjs::qjs::JS_FreeValue(cx, rquickjs::qjs::JS_GetException(cx));
+            }
+            0.0
+        })
 }
 
 fn new_event_data(cx: Ctx, kind: String, bubbles: bool, cancelable: bool, composed: bool) -> Event {

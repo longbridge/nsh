@@ -358,14 +358,40 @@ fn make(
             Some(s) => Some(qjs::JS_DupValue(cx, s)),
             None => None,
         };
-        let initial = qjs::JS_IsObject(options).then(|| {
+        let initial = if qjs::JS_IsObject(options) {
             let atom = qjs::JS_NewAtom(cx, c"initialValue".as_ptr());
-            let has = qjs::JS_HasProperty(cx, options, atom) > 0;
-            let value = has.then(|| qjs::JS_GetProperty(cx, options, atom));
+            if atom == qjs::JS_ATOM_NULL {
+                if let Some(s) = source {
+                    qjs::JS_FreeValue(cx, s);
+                }
+                return qjs::JS_EXCEPTION;
+            }
+            let has = qjs::JS_HasProperty(cx, options, atom);
+            if has < 0 {
+                qjs::JS_FreeAtom(cx, atom);
+                if let Some(s) = source {
+                    qjs::JS_FreeValue(cx, s);
+                }
+                return qjs::JS_EXCEPTION;
+            }
+            let value = if has > 0 {
+                let v = qjs::JS_GetProperty(cx, options, atom);
+                if qjs::JS_IsException(v) {
+                    qjs::JS_FreeAtom(cx, atom);
+                    if let Some(s) = source {
+                        qjs::JS_FreeValue(cx, s);
+                    }
+                    return qjs::JS_EXCEPTION;
+                }
+                Some(v)
+            } else {
+                None
+            };
             qjs::JS_FreeAtom(cx, atom);
             value
-        });
-        let initial = initial.flatten();
+        } else {
+            None
+        };
         let first_load = initial.is_none();
         let runs = if initial.is_some() {
             Runs::with_value()
@@ -698,6 +724,12 @@ fn follow(cx: *mut JsContext, obj: JsValue, run: Run, result: JsValue) {
         } else {
             UNDEFINED
         };
+        if qjs::JS_IsException(then) {
+            qjs::JS_FreeValue(cx, result);
+            let e = qjs::JS_GetException(cx);
+            settle(cx, obj, run, Err(e));
+            return;
+        }
         if !qjs::JS_IsFunction(cx, then) {
             qjs::JS_FreeValue(cx, then);
             settle(cx, obj, run, Ok(result));
@@ -877,4 +909,148 @@ unsafe extern "C" fn mutate(
         release(cx, obj);
     });
     reactive::finish_value(cx, unsafe { qjs::JS_DupValue(cx, value) })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Host;
+
+    #[test]
+    fn throwing_getters_propagate_without_leaking_uninitialized_or_dangling_exceptions() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"
+            import { Animated, computed, mount, nativeComponent, resource, signal } from "nsh";
+            import { currentWindow } from "nsh/desktop";
+            import { element } from "nsh:rt";
+
+            const catchMsg = (fn) => {
+                try {
+                    fn();
+                    return "no-throw";
+                } catch (e) {
+                    if (e === undefined || e === null) return "invalid-caught";
+                    return e.message;
+                }
+            };
+
+            const out = {};
+
+            // 1. resource::make throwing initialValue getter and Proxy has trap
+            out.resourceInitial = catchMsg(() => {
+                resource(() => new Promise(() => {}), {
+                    get initialValue() { throw new Error("init-boom"); },
+                });
+            });
+            out.resourceHasTrap = catchMsg(() => {
+                const opts = new Proxy({}, {
+                    has() { throw new Error("has-boom"); },
+                });
+                resource(() => new Promise(() => {}), opts);
+            });
+
+            // 2. resource::follow throwing `then` getter settles resource as errored
+            const badThen = resource(() => ({
+                get then() { throw new Error("then-boom"); },
+            }));
+            out.resourceThenState = badThen.state();
+            out.resourceThenError = badThen.error() && badThen.error().message;
+
+            // 3. reactive::equals_option throwing getter on signal & computed
+            out.signalEquals = catchMsg(() => {
+                signal(0, { get equals() { throw new Error("sig-eq"); } });
+            });
+            out.computedEquals = catchMsg(() => {
+                computed(() => 1, { get equals() { throw new Error("memo-eq"); } });
+            });
+
+            // 4. animated::animated_parallel & animated_stagger throwing getters
+            out.animParallel = catchMsg(() => {
+                Animated.parallel([], { get stopTogether() { throw new Error("par-boom"); } });
+            });
+            out.animStaggerMs = catchMsg(() => {
+                Animated.stagger({ valueOf() { throw new Error("ms-boom"); } }, []);
+            });
+            out.animStaggerFrom = catchMsg(() => {
+                Animated.stagger(10, [], { get from() { throw new Error("from-boom"); } });
+            });
+            out.animStaggerElem = catchMsg(() => {
+                const arr = [null];
+                Object.defineProperty(arr, 0, { get() { throw new Error("elem-boom"); } });
+                Animated.stagger(10, arr);
+            });
+
+            // 5. platform_modules::names throwing getter on props spec and element
+            out.nativeSpec = catchMsg(() => {
+                const Comp = nativeComponent("x", {
+                    get props() { throw new Error("spec-boom"); },
+                });
+                Comp({});
+            });
+            out.nativeElem = catchMsg(() => {
+                const props = [null];
+                Object.defineProperty(props, 0, { get() { throw new Error("prop-elem-boom"); } });
+                const Comp = nativeComponent("x", { props });
+                Comp({});
+            });
+
+            // 6. window.rs setBounds / center / requestAttention throwing getters
+            let win;
+            const dispose = mount(() => {
+                win = currentWindow();
+                return element("view");
+            });
+            out.winBounds = catchMsg(() => {
+                win.setBounds({ get origin() { throw new Error("origin-boom"); } });
+            });
+            out.winBoundsField = catchMsg(() => {
+                win.setBounds({ origin: { get x() { throw new Error("x-boom"); } } });
+            });
+            out.winCenter = catchMsg(() => {
+                win.center({ get display() { throw new Error("display-boom"); } });
+            });
+            out.winAttention = catchMsg(() => {
+                win.requestAttention({ get critical() { throw new Error("crit-boom"); } });
+            });
+            dispose();
+
+            // 7. web/event.rs now() clears pending exception when performance.now() throws
+            const origPerf = globalThis.performance;
+            globalThis.performance = { now() { throw new Error("perf-boom"); } };
+            try {
+                const ev = new Event("ping");
+                out.eventType = ev.type;
+                out.eventTime = ev.timeStamp;
+            } finally {
+                globalThis.performance = origPerf;
+            }
+
+            globalThis.check =
+                out.resourceInitial === "init-boom" &&
+                out.resourceHasTrap === "has-boom" &&
+                out.resourceThenState === "errored" &&
+                out.resourceThenError === "then-boom" &&
+                out.signalEquals === "sig-eq" &&
+                out.computedEquals === "memo-eq" &&
+                out.animParallel === "par-boom" &&
+                out.animStaggerMs === "ms-boom" &&
+                out.animStaggerFrom === "from-boom" &&
+                out.animStaggerElem === "elem-boom" &&
+                out.nativeSpec === "spec-boom" &&
+                out.nativeElem === "prop-elem-boom" &&
+                out.winBounds === "origin-boom" &&
+                out.winBoundsField === "x-boom" &&
+                out.winCenter === "display-boom" &&
+                out.winAttention === "crit-boom" &&
+                out.eventType === "ping" &&
+                out.eventTime === 0;
+            if (!globalThis.check) throw new Error(JSON.stringify(out));
+            "#,
+        )
+        .unwrap();
+        assert!(
+            host.eval_script("check", "globalThis.check === true")
+                .unwrap()
+        );
+    }
 }
