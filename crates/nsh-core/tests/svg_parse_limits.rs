@@ -329,6 +329,26 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
                 "<use href='#a'/>".repeat(900)
             ),
         ),
+        ("more copies than a number holds", {
+            let group = |i: usize| {
+                let uses = format!("<use href='#l{}'/>", i + 1).repeat(260);
+                format!("<g id='l{i}'>{uses}<path/></g>")
+            };
+            let groups: String = (1..8).map(group).collect();
+            format!(
+                "<g fill='inherit'/>{groups}<g id='l8'>{}</g><use href='#l1'/>",
+                "<path/>".repeat(260)
+            )
+        }),
+        (
+            "an element in many, after others like it in none",
+            format!(
+                "<style>b * * * * * * a{{x:y}}</style>{}{}<a/>{}",
+                "<a/>".repeat(100),
+                "<g>".repeat(200),
+                "</g>".repeat(200)
+            ),
+        ),
         (
             "many declarations for many elements",
             format!(
@@ -477,6 +497,16 @@ fn large_drawings_are_read() {
             format!(
                 "<style>{classes}</style>{}",
                 "<path class='c7' d='M0 0h9v9z'/>".repeat(20_000)
+            ),
+        ),
+        (
+            "rules for attributes",
+            format!(
+                "<style>{}</style>{}",
+                (0..200)
+                    .map(|i| format!("path[class='c{i}']{{fill:#abc;stroke-width:1px}}"))
+                    .collect::<String>(),
+                "<path class='c7' d='M0 0h9v9z'/><path class='c9'/>".repeat(15_000)
             ),
         ),
         (

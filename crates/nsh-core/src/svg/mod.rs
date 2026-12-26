@@ -493,7 +493,7 @@ fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
             ids.entry(id).or_insert(first).last = node;
         }
     }
-    matching::check(doc, &sheets)?;
+    matching::check(doc, &sheets, |id| Some(ids.get(id)?.first))?;
     let mut resources = HashMap::new();
     for (&id, &Named { last: node, .. }) in &ids {
         if let Some(kind) = ResourceKind::of(node.tag_name().name()) {
