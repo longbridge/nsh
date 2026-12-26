@@ -268,9 +268,7 @@ fn wait(surface: &Rc<Surface>, root: &NshView, mapped: bool) {
         }
         let menus = surface.popups.forget(&root);
         show_popups(&root);
-        for menu in menus {
-            menu.popup();
-        }
+        menus.iter().for_each(popup_or_dismiss);
     });
     surface.popups.waiting.borrow_mut().push(Waiting {
         root: root.downgrade(),
@@ -321,14 +319,11 @@ fn show_popups(root: &NshView) {
 /// that is not known yet ([`wait`]), and not at all in a hidden one, where it
 /// closes at once.
 pub(crate) fn popup_menu(surface: &Rc<Surface>, menu: &gtk::Popover) {
-    if !menu.parent().is_some_and(|parent| parent.is_mapped()) {
-        dismiss(menu);
-        return;
-    }
     let root = std::iter::once(surface.root.clone())
         .chain(crate::window::roots(surface).into_iter().map(|(_, r)| r))
         .find(|root| menu.is_ancestor(root));
     if let Some(root) = root
+        && root.is_mapped()
         && !surface.popups.shown(surface, &root)
     {
         let mut waiting = surface.popups.waiting.borrow_mut();
@@ -340,7 +335,16 @@ pub(crate) fn popup_menu(surface: &Rc<Surface>, menu: &gtk::Popover) {
             return;
         }
     }
-    menu.popup();
+    popup_or_dismiss(menu);
+}
+
+/// Shows `menu` where it is in a shown view, else closes it.
+fn popup_or_dismiss(menu: &gtk::Popover) {
+    if menu.parent().is_some_and(|parent| parent.is_mapped()) {
+        menu.popup();
+    } else {
+        dismiss(menu);
+    }
 }
 
 /// Closes `menu` ([`popup_menu`]), shown or still waiting for its window.
