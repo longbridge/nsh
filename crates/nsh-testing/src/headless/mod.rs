@@ -2809,6 +2809,19 @@ impl Headless {
         }
     }
 
+    /// Fails the step on view `id`, which `selector` names, when another
+    /// view is drawn over it at `at` (in the root) and takes the pointer.
+    fn uncovered(&self, id: NodeId, selector: &str, at: Point<Points>) -> Result<(), String> {
+        match self.screen.covering(id, at) {
+            Some(cover) => Err(format!(
+                "{}; {}",
+                failure::covered(selector, &self.screen.selector_of(cover)),
+                self.on_screen()
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Whether a view on screen shows the text `text`.
     pub fn shows(&self, text: &str) -> bool {
         self.screen.shows(text)
@@ -2866,12 +2879,8 @@ impl Headless {
             // that point takes the press, as it does at the middle.
             if let Some((to, inside)) = self.screen.routed_press(id, point) {
                 (id, routed) = (to, Some(inside));
-            } else if let Some(cover) = self.screen.covering(id, point) {
-                return Err(format!(
-                    "{}; {}",
-                    failure::covered(selector, &self.screen.selector_of(cover)),
-                    self.on_screen()
-                ));
+            } else {
+                self.uncovered(id, selector, point)?;
             }
         } else if let Some(target) = self.screen.bounds_in_root(id) {
             // A real finger lands where the view is drawn: a view drawn over
@@ -2903,14 +2912,8 @@ impl Headless {
             landed = Some(point);
             if let Some((to, inside)) = self.screen.routed_press(id, point) {
                 (id, routed) = (to, Some(inside));
-            } else if (visible.is_some() || target.is_empty())
-                && let Some(cover) = self.screen.covering(id, point)
-            {
-                return Err(format!(
-                    "{}; {}",
-                    failure::covered(selector, &self.screen.selector_of(cover)),
-                    self.on_screen()
-                ));
+            } else if visible.is_some() || target.is_empty() {
+                self.uncovered(id, selector, point)?;
             }
         }
         let at = page

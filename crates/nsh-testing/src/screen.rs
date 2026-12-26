@@ -4228,6 +4228,18 @@ impl Screen {
         targets
     }
 
+    /// The control a click of a mouse button other than the primary one on
+    /// `id` is for: the nearest view from `id` up that hears such a click,
+    /// else a press, as [`Screen::pressable`] finds a press's.
+    pub(crate) fn button_target(&self, id: NodeId) -> NodeId {
+        let nearest = |kinds: &[EventKind]| {
+            self.up_to(id, |v| kinds.iter().any(|&kind| v.events.contains(kind)))
+        };
+        nearest(&[EventKind::MouseUp, EventKind::AuxClick])
+            .or_else(|| nearest(&[EventKind::Press]))
+            .unwrap_or(id)
+    }
+
     /// The app's keyboard shortcuts (`nsh/keymap`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn keymap(&self) -> Option<&nsh_core::keymap::Keymap> {
