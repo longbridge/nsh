@@ -13,7 +13,7 @@ use nsh_core::{
 };
 use nsh_engine::{
     App, AppError, AppErrorKind, ColorScheme, Edges, Engine, EngineConfig, Environment, Idiom,
-    Lifecycle, MainThreadTask, MountSink, Policy,
+    Lifecycle, MainThreadTask, MountSink,
 };
 use nsh_platform_apple::core_text::DeviceScale;
 use objc2::{
@@ -1313,16 +1313,12 @@ impl RootView {
 
     fn start(&self, mut app: App, viewport: Size<Points>) {
         let mtm = self.mtm();
-        let access = Arc::new(match &mut app {
-            App::Js(bundle) => {
-                if let Some(granted) = &self.ivars().options.granted {
-                    bundle.policy.granted = Some(granted.clone());
-                }
-                bundle.policy.access()
-            }
-            // Native code reaches what the platform allows.
-            App::Rust(_) => Policy::default().access(),
-        });
+        if let App::Js(bundle) = &mut app
+            && let Some(granted) = &self.ivars().options.granted
+        {
+            bundle.policy.granted = Some(granted.clone());
+        }
+        let access = Arc::new(app.access());
         let mounter: SharedMounter = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
         crate::system::observe_shaders(&mounter);
         self.ivars().appearance_set.set(false);

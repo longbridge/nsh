@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
@@ -83,3 +83,78 @@ test('a sandboxed page reaching its own frame gets a SecurityError', { skip: !ch
     </script></body>`;
   assert.equal(await inChromium('realm-sandbox-browser-', html), 'passed');
 });
+
+// The frame of a web view's HTML may go to a page of another site (a link of the HTML). Such a page is in the frame
+// the player posts the bridge's port to, and must neither send the app messages nor get the scripts the app injects.
+for (const byUrl of [false, true]) {
+  test(`only the HTML of a web view gets its bridge${byUrl ? ', loaded by URL' : ''}`, { skip: !chromium }, async () => {
+    const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+    const bridge = 'data:text/javascript;base64,' + await readFile(new URL('./browser/web-bridge.js', import.meta.url), 'base64');
+    // It answers every port with all it was sent, says it is ready, and tells the test page of what it is sent then.
+    const other = `<body><script>addEventListener('message', (e) => {
+      const port = e.ports[0];
+      if (!port) return;
+      for (const data of [e.data, 'spoofed']) port.postMessage(data);
+      port.onmessage = (m) => top.postMessage({ stolen: m.data }, '*');
+    }); top.postMessage({ other: true }, '*');<\/script></body>`.replace('<\\/', '</');
+    const page = (body) => `<!doctype html><body><script>nsh.postMessage('hello');</script>${body}</body>`;
+    const goes = page(`<script>addEventListener('message', (e) => {
+      if (e.data === 'go') location.href = ${JSON.stringify('data:text/html,' + encodeURIComponent(other))};
+    });</script>`);
+    // Gone before its own `load`: the first page to load in the frame is the other one.
+    const gone = page(`<script>location.replace(${JSON.stringify('data:text/html,' + encodeURIComponent(other))});</script>`);
+    const text = (value) => JSON.stringify(value).replaceAll('</script', '<\\/script');
+    const html = `<!doctype html><body><script type="module">
+      import { Player } from '${module}';
+      const check = (ok, message) => { if (!ok) throw Error(message); };
+      const until = async (done, what) => {
+        for (let i = 0; i < 100; i++) { if (done()) return; await new Promise((r) => setTimeout(r, 20)); }
+        throw Error('waited for ' + what);
+      };
+      const told = [];
+      addEventListener('message', (e) => told.push(e.data));
+      try {
+        const p = new Player(document.body.appendChild(document.createElement('div')), { history: false });
+        ${byUrl ? `p.browserHost = { webBridge: ${JSON.stringify(bridge)} };` : ''}
+        let id = 5;
+        const open = (html) => {
+          const got = [];
+          let loads = 0;
+          p.event = (_, name, payload) => { if (name === 'onMessage') got.push(payload.data); if (name === 'onLoad') loads++; };
+          p.op_c(['c', ++id, 'web']);
+          const el = p.view(id);
+          el._id = id;
+          el._events = new Set(['onMessage', 'onLoad']);
+          document.body.append(el);
+          p.op_web(['web', id, null, html, null, null, null, true, true]);
+          return { el, got, loads: () => loads, run: (js) => p.op_cmd(['cmd', el._id, 'injectJavaScript', js]) };
+        };
+        const others = () => told.filter((d) => d.other).length;
+        const stolen = () => JSON.stringify(told.filter((d) => d.stolen !== undefined));
+
+        const web = open(${text(goes)});
+        await until(() => web.loads() === 1, 'the HTML');
+        // As an app does in its onLoad, before the page has answered.
+        web.run("nsh.postMessage('injected')");
+        await until(() => web.got.length === 2, 'the messages of the HTML');
+        check(web.got.join() === 'hello,injected', 'the HTML sent ' + web.got);
+        web.el._frameEl.contentWindow.postMessage('go', '*');
+        await until(() => web.loads() === 2 && others() === 1, 'the other page');
+        web.run("nsh.postMessage('secret')");
+        await new Promise((r) => setTimeout(r, 200));
+        check(web.got.join() === 'hello,injected', 'the other page sent ' + web.got);
+        check(stolen() === '[]', 'the other page got ' + stolen());
+
+        const left = open(${text(gone)});
+        await until(() => left.loads() === 1 && others() === 2, 'the other page alone');
+        left.run("nsh.postMessage('secret')");
+        await new Promise((r) => setTimeout(r, 200));
+        check(!left.got.includes('spoofed'), 'the other page alone sent ' + left.got);
+        check(stolen() === '[]', 'the other page alone got ' + stolen());
+        document.body.dataset.result = 'passed';
+      } catch (e) { document.body.dataset.result = 'failed: ' + e.message.replaceAll('"', "'"); }
+      </script></body>`;
+    assert.equal(await inChromium('web-view-browser-', html), 'passed');
+  });
+}

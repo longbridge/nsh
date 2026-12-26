@@ -7,7 +7,7 @@ use super::{videos::Cache, *};
 use crate::{
     audio::{
         AudioBackend, AudioCommand, AudioError, AudioEvent, AudioEvents, AudioSink,
-        MAX_DECODED_BYTES, PlayerSettings,
+        MAX_DECODED_BYTES, PLAY_LATENCY, PlayerSettings,
     },
     element::{Action, AudioAction},
     image::ImageData,
@@ -151,6 +151,57 @@ fn Click() -> impl IntoElement {
     text(move || shown.get())
 }
 
+#[derive(Debug, Clone, PartialEq, Props)]
+struct ForgottenProps {
+    /// Plays after the first.
+    more: u32,
+    /// 1 when not given.
+    rate: Option<f32>,
+}
+
+/// Loads [`click_uri`], plays it and lets it go at once, then again as
+/// often as asked, and says so.
+#[component]
+fn Forgotten(props: ForgottenProps) -> impl IntoElement {
+    let shown = signal(String::new());
+    spawn(async move {
+        for _ in 0..=props.more {
+            load_sound(&click_uri())
+                .await
+                .unwrap()
+                .play(1.0, props.rate.unwrap_or(1.0));
+        }
+        shown.set("done".into());
+    });
+    text(move || shown.get())
+}
+
+#[derive(Debug, Clone, PartialEq, Props)]
+struct SequenceProps {
+    sounds: usize,
+    /// The one more is no sound file.
+    broken: bool,
+}
+
+/// Plays one sound after another, each let go at once (`src`s of their
+/// own), then loads one more and shows how it went.
+#[component]
+fn Sequence(props: SequenceProps) -> impl IntoElement {
+    let shown = signal(String::new());
+    let sounds = props.sounds;
+    spawn(async move {
+        for n in 0..sounds {
+            let bytes = format!("RIFF sound {n}").into_bytes();
+            load_sound(bytes).await.unwrap().play(1.0, 1.0);
+        }
+        shown.set(failed(match props.broken {
+            true => load_sound("data:audio/wav;base64,?").await,
+            false => load_sound(b"RIFF one more".as_slice()).await,
+        }));
+    });
+    text(move || shown.get())
+}
+
 /// Loads a sound from bytes the app holds: the same bytes twice (one
 /// static, one a copy) and other bytes once, and plays each.
 #[component]
@@ -246,7 +297,11 @@ fn shown_after<C: crate::element::Component>(c: &mut Core<FakeEngine>) -> String
 where
     C::Props: Default,
 {
-    c.mount_root(&crate::element::Root::new::<C>(C::Props::default));
+    shown_by(c, &crate::element::Root::new::<C>(C::Props::default))
+}
+
+fn shown_by(c: &mut Core<FakeEngine>, root: &crate::element::Root) -> String {
+    c.mount_root(root);
     let end = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < end {
         c.run_component_tasks();
@@ -298,13 +353,164 @@ fn a_source_loads_once_and_plays_overlapping() {
     );
 }
 
+/// Moves `clock` to the core's next timer and runs what is due then; how
+/// far it moved.
+fn next_timer(c: &mut Core<FakeEngine>, clock: &crate::time::Clock) -> Duration {
+    let due = c.next_task_timer().expect("a timer waits");
+    let wait = due - clock.now();
+    clock.advance_to(due);
+    settle(c);
+    wait
+}
+
+/// `Sound.load(src).then((s) => s.play())`: nothing holds the sound once it
+/// plays, and it is heard to its end; then its audio is freed.
+#[test]
+fn a_play_goes_on_after_its_sound_is_let_go() {
+    for (rate, plays_for) in [(1.0, 400), (0.5, 800), (2.0, 200)] {
+        let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _time = clock.enter();
+        let audio = FakeAudio::new();
+        let mut c = core();
+        c.set_audio(Some(audio.clone()));
+        let root = crate::element::Root::new::<Forgotten>(move || ForgottenProps {
+            rate: Some(rate),
+            ..Default::default()
+        });
+        assert_eq!(shown_by(&mut c, &root), "done");
+        settle(&mut c);
+        let play = format!("play 1 {rate}");
+        assert_eq!(audio.log(), ["load", &play]);
+        // Its length at its rate, and what an output may take to start.
+        let waited = next_timer(&mut c, &clock);
+        assert_eq!(waited, Duration::from_millis(plays_for) + PLAY_LATENCY);
+        assert_eq!(audio.log(), ["load", &play, "unload"]);
+        assert_eq!(c.next_task_timer(), None);
+    }
+}
+
+/// A sound loaded again while its last play ends shares the audio it had,
+/// and one timer waits for them all.
+#[test]
+fn a_sound_loaded_again_while_it_plays_is_not_decoded_again() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _time = clock.enter();
+    let audio = FakeAudio::new();
+    let mut c = core();
+    c.set_audio(Some(audio.clone()));
+    let root = crate::element::Root::new::<Forgotten>(|| ForgottenProps {
+        more: 2,
+        ..Default::default()
+    });
+    assert_eq!(shown_by(&mut c, &root), "done");
+    settle(&mut c);
+    let plays = ["load", "play 1 1", "play 1 1", "play 1 1"];
+    assert_eq!(audio.log(), plays);
+    next_timer(&mut c, &clock);
+    assert_eq!(audio.log()[..4], plays);
+    assert_eq!(audio.log()[4..], ["unload"]);
+    assert_eq!(c.next_task_timer(), None);
+}
+
+/// Sounds that only play to their end count in the budget and give way to
+/// a load that needs their room, the one that ends first first.
+#[test]
+fn sounds_let_go_give_way_to_a_load() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _time = clock.enter();
+    // Room for two of them.
+    let audio = FakeAudio::new();
+    audio.decodes.lock().unwrap().bytes = MAX_DECODED_BYTES / 2;
+    let mut c = core();
+    c.set_audio(Some(audio.clone()));
+    let sequence = |sounds| {
+        crate::element::Root::new::<Sequence>(move || SequenceProps {
+            sounds,
+            broken: false,
+        })
+    };
+    assert_eq!(shown_by(&mut c, &sequence(2)), "loaded 400");
+    settle(&mut c);
+    assert_eq!(
+        audio.log(),
+        [
+            "load", "play 1 1", "load", "play 1 1", // Both play on.
+            "load", "unload", // The first gives its room to the third,
+            "unload", // which nothing keeps and never played.
+        ]
+    );
+
+    // And of the number of sounds.
+    let audio = FakeAudio::new();
+    let mut c = core();
+    c.set_audio(Some(audio.clone()));
+    let root = sequence(crate::audio::MAX_SOUNDS);
+    assert_eq!(shown_by(&mut c, &root), "loaded 400");
+    settle(&mut c);
+    let unloads = audio.log().iter().filter(|l| *l == "unload").count();
+    assert_eq!(unloads, 2);
+}
+
+/// Nor does a load that fails take the place of a sound that plays.
+#[test]
+fn a_load_that_fails_cuts_nothing() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _time = clock.enter();
+    let audio = FakeAudio::new();
+    let mut c = core();
+    c.set_audio(Some(audio.clone()));
+    let root = crate::element::Root::new::<Sequence>(|| SequenceProps {
+        sounds: crate::audio::MAX_SOUNDS,
+        broken: true,
+    });
+    assert_eq!(shown_by(&mut c, &root), "not-supported");
+    settle(&mut c);
+    assert!(!audio.log().contains(&"unload".to_owned()));
+}
+
+/// A sound whose length the platform does not know is given the longest.
+#[test]
+fn a_sound_of_unknown_length_is_not_cut() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _time = clock.enter();
+    let audio = FakeAudio::new();
+    audio.decodes.lock().unwrap().duration = Duration::ZERO;
+    let mut c = core();
+    c.set_audio(Some(audio.clone()));
+    assert_eq!(shown_after::<Forgotten>(&mut c), "done");
+    settle(&mut c);
+    let waited = next_timer(&mut c, &clock);
+    assert_eq!(waited, crate::audio::MAX_SOUND_DURATION + PLAY_LATENCY);
+}
+
+/// A sound too big for the budget is refused without cutting what plays.
+#[test]
+fn a_sound_refused_cuts_nothing() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _time = clock.enter();
+    let audio = FakeAudio::new();
+    let mut c = core();
+    c.set_audio(Some(audio.clone()));
+    assert_eq!(shown_after::<Forgotten>(&mut c), "done");
+    audio.decodes.lock().unwrap().bytes = MAX_DECODED_BYTES + 1;
+    assert_eq!(shown_after::<ByteClick>(&mut c), "quota-exceeded None");
+    settle(&mut c);
+    // The refused one alone.
+    assert_eq!(audio.log(), ["load", "play 1 1", "load", "unload"]);
+    next_timer(&mut c, &clock);
+    assert_eq!(audio.log().len(), 5);
+}
+
 #[test]
 fn bytes_load_once_named_by_their_format() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _time = clock.enter();
     let audio = FakeAudio::new();
     let mut c = core();
     c.set_audio(Some(audio.clone()));
     assert_eq!(shown_after::<ByteSounds>(&mut c), "done");
     settle(&mut c);
+    next_timer(&mut c, &clock);
     assert_eq!(
         audio.log(),
         [

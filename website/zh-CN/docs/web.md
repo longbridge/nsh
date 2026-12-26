@@ -95,10 +95,13 @@ crate；站点里没有 `app.js`；运行时和字体加载完后，页面直接
 crate 可以通过 [wasm-bindgen](https://wasm-bindgen.github.io/wasm-bindgen/) 及其 `web-sys`、`js-sys` crate，在
 `#[cfg(target_arch = "wasm32")]` 下调用浏览器自身的 API：WebSocket、`IndexedDB`、剪贴板以及任何 Web API，还有 crate 自己的
 JS（`#[wasm_bindgen(inline_js = …)]`、`module = "/js/…"`）。当应用的 Web 运行时以这种方式调用 JS 时（包括 `JsValue` 转换），`nsh` 会对它运行
-`wasm-bindgen` CLI，并把胶水代码和 crate 的 JS 放在运行时旁边，开发时和发布的站点都是如此。CLI 的版本就是运行时链接的
-`wasm-bindgen` crate 的版本，`nsh` 会指出这个版本：用 `cargo install wasm-bindgen-cli --version <version> --locked` 安装
-（`NSH_WASM_BINDGEN` 可以指定 `PATH` 以外的 CLI）。链接了 wasm-bindgen 但不通过它调用 JS 的运行时
-（例如经由某个依赖的默认特性）与其他运行时一样构建。
+`wasm-bindgen` CLI，并把胶水代码和 crate 的 JS 放在运行时旁边，开发时和发布的站点都是如此。如果运行时只是链接了
+wasm-bindgen，没有通过它调用 JS，就不需要这个 CLI。
+
+CLI 版本必须与运行时链接的 `wasm-bindgen` crate 一致。可以用 `NSH_WASM_BINDGEN` 指定可执行文件。
+没有指定时，`nsh` 先在 `PATH` 中查找版本匹配的 CLI。如果需要 0.2.129 但没找到，`nsh` 会在 macOS、Linux
+（x86-64 和 Arm64）和 Windows（x86-64）上下载官方发布包，校验 SHA-256 后缓存。
+使用其他版本或平台，或准备离线构建时，请先运行 `cargo install wasm-bindgen-cli --version <version> --locked` 安装对应版本。
 
 crate 以 `web-sys` 特性列出它用到的 API；固定 `wasm-bindgen` 的版本，可以让它的版本以及 CLI 的版本在每次构建中保持一致：
 

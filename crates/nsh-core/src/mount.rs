@@ -89,9 +89,11 @@ pub struct WebProps {
     /// Swipes go back and forward (iOS).
     pub back_forward_gestures: bool,
     /// Website data (cookies, storage, the cache) lives only as long as
-    /// the web view, apart from the app's other web views (Android: no
-    /// HTTP cache and no saved form data). Read when the platform makes the
-    /// web view: the core keeps it from changing afterwards.
+    /// the web view, apart from the app's other web views (Windows:
+    /// shared by the incognito ones open at the same time; Android: cookies
+    /// and storage stay the app's, only no HTTP cache and no saved form
+    /// data). Read when the platform makes the web view: the core keeps it
+    /// from changing afterwards.
     pub incognito: bool,
     /// The person can pinch to zoom the page, past its viewport's scale
     /// limits. Read when the platform makes the web view, as `incognito`.

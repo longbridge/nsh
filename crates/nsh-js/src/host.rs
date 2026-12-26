@@ -1318,7 +1318,10 @@ impl Host {
             for rejection in rejections {
                 let mut text = String::new();
                 if let Ok(reason) = rejection.reason(&cx) {
-                    console::format_value(&reason, &mut text);
+                    // Stopped by the VM: what there is of it is reported.
+                    if console::format_value(&reason, &mut text).is_err() {
+                        cx.catch();
+                    }
                 }
                 // An error without a stack ends with its empty line.
                 text.truncate(text.trim_end().len());
@@ -3327,6 +3330,61 @@ const report = (v) => text(String(v));
             assert!(!modifiers.get::<_, bool>("altGraph").unwrap());
             assert_eq!(obj.get::<_, u32>("clickCount").unwrap(), 2);
         });
+    }
+
+    #[test]
+    fn gpu_view_keeps_a_renderers_own_error_events_and_props() {
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"import { gpuView } from "nsh";
+            globalThis.seen = [];
+            globalThis.views = [
+                gpuView("scene", { props: [] })({ onError: e => seen.push(e.message) }),
+                ...["error", "Error"].map(name =>
+                    gpuView("scene", { props: [], events: [name] })({ onError: e => seen.push(e.code) })
+                ),
+                gpuView("scene", { props: ["onError"] })({ onError: "retry" })
+            ];"#,
+        )
+        .unwrap();
+        let ops = ops(&host);
+        assert!(ops.iter().any(|op| matches!(
+            op,
+            Op::SetProp { prop: nsh_core::Prop::ComponentProp(name, Some(value)), .. }
+                if &**name == "onError" && value == "retry"
+        )));
+        let views: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Create {
+                    id,
+                    tag: nsh_core::Tag::GpuView,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(views.len(), 4);
+        for &id in &views {
+            host.dispatch_event(
+                id,
+                EventKind::Error,
+                &EventPayload::Error {
+                    message: "GPU unavailable".into(),
+                },
+            );
+        }
+        for (&id, name) in views[1..3].iter().zip(["error", "Error"]) {
+            host.dispatch_event(
+                id,
+                EventKind::NativeEvent,
+                &EventPayload::Native {
+                    name: name.into(),
+                    data: serde_json::json!({ "code": name }),
+                },
+            );
+        }
+        let seen: Vec<String> = host.cx.with(|cx| cx.globals().get("seen").unwrap());
+        assert_eq!(seen, ["GPU unavailable", "error", "Error"]);
     }
 
     #[test]
@@ -5675,6 +5733,29 @@ source.set(2);"#,
         host.collect_garbage();
         assert!(logs::take().is_empty());
         assert_eq!(host.pending_rejections(), 0);
+    }
+
+    /// Describing a value that is not JSON throws inside the VM: left pending,
+    /// the exception was the result of the next `import()`.
+    #[test]
+    fn what_a_log_throws_does_not_reach_the_next_import() {
+        logs::capture();
+        let host = Host::new().unwrap();
+        host.eval_source(
+            r#"const loop = {};
+            loop.self = loop;
+            console.error(loop);
+            import("os").then(() => { globalThis.loaded = true; });"#,
+        )
+        .unwrap();
+        assert!(host.eval_script("t", "loaded").unwrap());
+        assert_eq!(logs::take(), ["[object Object]"]);
+
+        host.eval_source("const loop = {}; loop.self = loop; Promise.reject(loop);")
+            .unwrap();
+        assert_eq!(logs::take(), ["unhandled rejection: [object Object]"]);
+        assert!(!host.has_exception());
+        host.eval_source(r#"import "zlib";"#).unwrap();
     }
 
     #[test]

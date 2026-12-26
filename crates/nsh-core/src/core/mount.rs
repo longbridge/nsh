@@ -457,17 +457,30 @@ impl<M: TextEngine> Core<M> {
     /// Sets GPU view `key`'s renderer: sent with its `Create`, or now when
     /// it is made already, with every prop again (a new renderer starts
     /// from none).
-    pub(super) fn set_gpu_source(&mut self, key: Key, source: Option<crate::gpu::GpuSource>) {
+    pub(super) fn set_gpu_source(
+        &mut self,
+        key: Key,
+        source: Option<crate::gpu::GpuSource>,
+        missing: Option<Arc<str>>,
+    ) {
         let node = &mut self.nodes[key as usize];
         let (id, created) = (node.id, node.created);
         let Some(component) = node.rare.as_deref_mut().and_then(|r| r.component.as_mut()) else {
             return;
         };
-        if component.source == source {
+        let changed = component.source != source;
+        if !changed && component.missing_renderer == missing {
             return;
         }
+        component.missing_renderer = missing;
+        component.missing_reported.set(false);
         component.source = source.clone();
         if !created {
+            return;
+        }
+        if !changed {
+            // Only the missing name changed. There is no renderer to mount.
+            self.mark(key, dirty::COMPONENT);
             return;
         }
         self.mount.push(MountItem::GpuView { id, source });
@@ -575,6 +588,25 @@ impl<M: TextEngine> Core<M> {
                     id,
                     events: node.mounted_events(),
                 });
+            }
+            // gpuView sets the name before the listener. Wait until both
+            // are in place, dropping a failure replaced before this commit.
+            if flags & (dirty::COMPONENT | dirty::EVENTS) != 0
+                && node.kind == Kind::GpuView
+                && let Some(component) = &node.rare().component
+                && let Some(name) = &component.missing_renderer
+                && !component.missing_reported.get()
+                && node.mounted_events().contains(EventKind::Error)
+                && self.in_tree(key)
+            {
+                component.missing_reported.set(true);
+                self.events.push(crate::element::JsEvent::Event(
+                    id,
+                    EventKind::Error,
+                    EventPayload::Error {
+                        message: format!("No GPU renderer is registered as `{name}`"),
+                    },
+                ));
             }
             if flags & dirty::IMAGE != 0
                 && let Some(image) = &node.rare().image
