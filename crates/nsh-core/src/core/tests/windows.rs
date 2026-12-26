@@ -437,6 +437,282 @@ fn screens_fill_their_stack_below_the_header() {
     assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 0.0, 320.0, 480.0)));
 }
 
+/// The header height the platform got for screen `id` in `batch`.
+fn header_height(batch: &MountBatch, id: NodeId) -> Option<Points> {
+    batch.items.iter().rev().find_map(|i| match i {
+        MountItem::ScreenConfig { id: screen, config } if *screen == id => {
+            Some(config.header_height)
+        }
+        _ => None,
+    })
+}
+
+/// A 20pt status bar, and `nodes` (their tags and parents) in the root view
+/// in that order, each but the screens filling what it is in.
+fn under_a_status_bar(nodes: &[(NodeId, Tag, NodeId)]) -> Core<FakeEngine> {
+    let mut c = core();
+    c.set_safe_area(crate::EdgeInsets {
+        top: px(20.0),
+        ..Default::default()
+    });
+    let mut ops = Vec::new();
+    for &(id, tag, parent) in nodes {
+        ops.push(Op::Create { id, tag });
+        if tag != Tag::Screen {
+            ops.push(style_op(id, &[("flex", StyleValue::Number(1.0))]));
+        }
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    c
+}
+
+/// A page (3) whose content (4) holds a stack of its own (5): its page (6)
+/// and that one's content (7).
+fn stack_in_a_page() -> Core<FakeEngine> {
+    under_a_status_bar(&[
+        (2, Tag::Stack, ROOT_ID),
+        (3, Tag::Screen, 2),
+        (4, Tag::View, 3),
+        (5, Tag::Stack, 4),
+        (6, Tag::Screen, 5),
+        (7, Tag::View, 6),
+    ])
+}
+
+fn set_screen(c: &mut Core<FakeEngine>, id: NodeId, prop: crate::ScreenProp) {
+    apply(
+        c,
+        vec![Op::SetProp {
+            id,
+            prop: Prop::Screen(prop),
+        }],
+    );
+}
+
+/// The headers of a stack inside a page (a column beside the main content)
+/// make room for what covers the page's top there: the status bar, where the
+/// page shows no header, and a header the page's content is under.
+#[test]
+fn a_stack_in_a_page_keeps_its_headers_clear_of_what_covers_the_page() {
+    use crate::ScreenProp::{HeaderTransparent, HeaderVisible};
+    let mut c = stack_in_a_page();
+    // Below the page's own bar nothing covers the inner one.
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 64.0, 320.0, 416.0)));
+    assert_eq!(frame_of(&batch, 7), Some(rect(0.0, 44.0, 320.0, 372.0)));
+    assert_eq!(header_height(&batch, 6), Some(px(44.0)));
+    // Without one, the status bar does.
+    set_screen(&mut c, 3, HeaderVisible(false));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 0.0, 320.0, 480.0)));
+    assert_eq!(frame_of(&batch, 7), Some(rect(0.0, 64.0, 320.0, 416.0)));
+    assert_eq!(header_height(&batch, 6), Some(px(64.0)));
+    // Under a bar that shows the content behind it, the inner one starts
+    // where that ends.
+    set_screen(&mut c, 3, HeaderVisible(true));
+    set_screen(&mut c, 3, HeaderTransparent(true));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 7), Some(rect(0.0, 108.0, 320.0, 372.0)));
+    assert_eq!(header_height(&batch, 6), Some(px(108.0)));
+    // An opaque bar covers what is out of the page's flow.
+    set_screen(&mut c, 3, HeaderTransparent(false));
+    let top = [
+        ("position", StyleValue::Str("absolute")),
+        ("top", StyleValue::Number(10.0)),
+        ("height", StyleValue::Number(300.0)),
+    ];
+    apply(&mut c, vec![style_op(4, &top)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(header_height(&batch, 6), Some(px(98.0)));
+}
+
+/// How far the status bar reaches into a stack goes by all that is above it:
+/// in its page, and above the stack its page is in.
+#[test]
+fn a_header_in_a_page_counts_what_is_above_the_stacks_around_it() {
+    for (outer, inner, header) in [(8.0, 4.0, 52.0), (30.0, 0.0, 44.0), (0.0, 30.0, 44.0)] {
+        let mut c = stack_in_a_page();
+        set_screen(&mut c, 3, crate::ScreenProp::HeaderVisible(false));
+        let down = |id, top| {
+            style_op(
+                id,
+                &[
+                    ("flex", StyleValue::Number(1.0)),
+                    ("marginTop", StyleValue::Number(top)),
+                ],
+            )
+        };
+        apply(&mut c, vec![down(2, outer), down(5, inner)]);
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            header_height(&batch, 6),
+            Some(px(header)),
+            "{outer} and {inner} above"
+        );
+    }
+}
+
+/// A new view `id` in `content`, `height` tall, above `before`.
+fn strip(id: NodeId, height: f32, content: NodeId, before: NodeId) -> Vec<Op> {
+    vec![
+        Op::Create { id, tag: Tag::View },
+        style_op(id, &[("height", StyleValue::Number(height))]),
+        Op::Insert {
+            parent: content,
+            child: id,
+            before: Some(before),
+        },
+    ]
+}
+
+/// Puts a strip above `stack` in `content` and takes it away: the header of
+/// its `page` reaches as far up as the status bar comes down to it in the
+/// same layout. `content`'s size does not depend on what is in it, and the
+/// row it starts with keeps its baseline, so it is laid out alone.
+fn follows_its_stack(mut c: Core<FakeEngine>, content: NodeId, stack: NodeId, page: NodeId) {
+    let row = |id, height| strip(id, height, content, stack);
+    apply(&mut c, row(8, 4.0));
+    let batch = c.commit().unwrap();
+    assert_eq!(header_height(&batch, page), Some(px(60.0)));
+    for (strip, header) in [(10.0, 50.0), (30.0, 44.0)] {
+        apply(&mut c, row(9, strip));
+        let batch = c.commit().unwrap();
+        assert_eq!(header_height(&batch, page), Some(px(header)));
+        let gone = Op::Remove {
+            parent: content,
+            child: 9,
+        };
+        apply(&mut c, vec![gone, Op::Release { id: 9 }]);
+        let batch = c.commit().unwrap();
+        assert_eq!(header_height(&batch, page), Some(px(60.0)));
+    }
+}
+
+#[test]
+fn a_header_follows_its_stack_down_from_the_status_bar() {
+    let c = under_a_status_bar(&[
+        (2, Tag::View, ROOT_ID),
+        (3, Tag::Stack, 2),
+        (4, Tag::Screen, 3),
+    ]);
+    follows_its_stack(c, 2, 3, 4);
+}
+
+#[test]
+fn a_header_in_a_page_follows_its_stack_down_from_the_status_bar() {
+    let mut c = stack_in_a_page();
+    set_screen(&mut c, 3, crate::ScreenProp::HeaderVisible(false));
+    follows_its_stack(c, 4, 5, 6);
+}
+
+/// What is laid out alone in a page is laid out again with the page: its
+/// views get the frames of the last layout only.
+#[test]
+fn a_page_whose_header_and_content_change_together_sends_each_frame_once() {
+    let mut c = stack_in_a_page();
+    set_screen(&mut c, 3, crate::ScreenProp::HeaderVisible(false));
+    apply(&mut c, strip(8, 4.0, 4, 5));
+    c.commit();
+    apply(&mut c, strip(9, 10.0, 4, 5));
+    set_screen(&mut c, 3, crate::ScreenProp::HeaderVisible(true));
+    let batch = c.commit().unwrap();
+    let frames = |id| {
+        let of = |i: &MountItem| matches!(i, MountItem::Frame { id: view, .. } if *view == id);
+        batch.items.iter().filter(|i| of(i)).count()
+    };
+    assert_eq!(frame_of(&batch, 5), Some(rect(0.0, 14.0, 320.0, 402.0)));
+    assert_eq!([4, 5, 6, 7, 9].map(frames), [1; 5]);
+    assert_eq!(header_height(&batch, 6), Some(px(44.0)));
+}
+
+/// A page fills its stack: a margin of its own moves nothing.
+#[test]
+fn a_header_in_a_page_does_not_count_the_pages_margin() {
+    let mut c = stack_in_a_page();
+    set_screen(&mut c, 3, crate::ScreenProp::HeaderVisible(false));
+    apply(
+        &mut c,
+        vec![style_op(3, &[("marginTop", StyleValue::Number(20.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(header_height(&batch, 6), Some(px(64.0)));
+}
+
+/// A stack in a list's row, 40pt down in the window: the status bar does not
+/// reach it.
+#[test]
+fn a_header_in_a_list_counts_what_is_above_the_list() {
+    let mut c = under_a_status_bar(&[(2, Tag::View, ROOT_ID)]);
+    let height = |id, h| style_op(id, &[("height", StyleValue::Number(h))]);
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let list = |prop| Op::SetProp { id: 4, prop };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            height(3, 40.0),
+            insert(2, 3),
+            Op::Create {
+                id: 4,
+                tag: Tag::List,
+            },
+            style_op(4, &[("flex", StyleValue::Number(1.0))]),
+            list(Prop::EstimatedItemSize(px(200.0))),
+            list(Prop::Count(1)),
+            insert(2, 4),
+        ],
+    );
+    c.commit();
+    let mut binds = Vec::new();
+    c.take_list_binds(&mut binds);
+    let (slot, index) = binds[0].binds[0];
+    let cell = |prop| Op::SetProp { id: 5, prop };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 5,
+                tag: Tag::Cell,
+            },
+            cell(Prop::Slot(CellSlot::Item(slot))),
+            insert(4, 5),
+            cell(Prop::CellIndex(index)),
+            Op::Create {
+                id: 6,
+                tag: Tag::Stack,
+            },
+            height(6, 200.0),
+            insert(5, 6),
+            Op::Create {
+                id: 7,
+                tag: Tag::Screen,
+            },
+            insert(6, 7),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(header_height(&batch, 7), Some(px(44.0)));
+    // And once its row is placed.
+    c.set_safe_area(crate::EdgeInsets {
+        top: px(50.0),
+        ..Default::default()
+    });
+    let batch = c.commit().unwrap();
+    assert_eq!(header_height(&batch, 7), Some(px(54.0)));
+}
+
 /// Only UIKit draws a large title, and its scroll views inset themselves
 /// under it: on iOS the content starts at the top. Android has no large
 /// title, so its content stays below the opaque bar, as without one.

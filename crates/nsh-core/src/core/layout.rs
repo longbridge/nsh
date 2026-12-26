@@ -327,30 +327,51 @@ impl<M: TextEngine> Core<M> {
         depth
     }
 
-    /// How far the system UI at the top (status bar) reaches into `key`:
-    /// its root's top inset minus its offset in that root.
+    /// How far what covers the top of the window, or of the page, around
+    /// `key` reaches into it: the status bar, or the page's native header,
+    /// less how far down `key` starts. A page without a header passes on what
+    /// covers its own stack.
     pub(super) fn top_overlap(&self, key: Key) -> f32 {
+        let ratio = self.frame_ratio();
+        let top = |layout| (self.box_origin(layout).lead(ratio).y / f64::from(ratio.height)) as f32;
         let mut y = 0.0;
         let mut k = key;
         loop {
-            let n = &self.nodes[k as usize];
-            if k == self.root {
-                return (self.safe_area.top.0 - y).max(0.0);
+            // Where it starts in its layout root, by this round's layout: the
+            // frames of what was laid out alone follow at the round's end.
+            y += self.nodes[k as usize].layout.map_or(0.0, top);
+            let mut n = &self.nodes[k as usize];
+            while k != self.root && !n.is_layout_root() && n.kind != Kind::Cell {
+                if n.parent == NO_KEY {
+                    return 0.0;
+                }
+                k = n.parent;
+                n = &self.nodes[k as usize];
             }
-            if n.is_layout_root() {
-                let inset = match n.kind {
-                    Kind::Modal => n.root.as_ref().map_or(0.0, |r| r.insets.top.0),
-                    _ => 0.0,
-                };
-                return (inset - y).max(0.0);
-            }
-            if !n.frame.origin.y.0.is_nan() {
-                y += n.frame.origin.y.0;
-            }
-            if n.parent == NO_KEY {
-                return 0.0;
-            }
-            k = n.parent;
+            y -= n.layout.map_or(0.0, top);
+            let inset = match (n.kind, n.root.as_ref()) {
+                _ if k == self.root => self.safe_area.top.0,
+                (Kind::Modal, Some(r)) => r.insets.top.0,
+                // Its content starts below the header, or under it.
+                (Kind::Screen, Some(r)) if r.screen.header_visible => {
+                    r.laid_out.map_or(0.0, |(_, header)| header)
+                }
+                // It fills its stack.
+                (Kind::Screen, Some(_)) if n.parent != NO_KEY => {
+                    k = n.parent;
+                    continue;
+                }
+                // Its list places it.
+                (Kind::Cell, _) if n.parent != NO_KEY => {
+                    if !n.frame.origin.y.0.is_nan() {
+                        y += n.frame.origin.y.0;
+                    }
+                    k = n.parent;
+                    continue;
+                }
+                _ => 0.0,
+            };
+            return (inset - y).max(0.0);
         }
     }
 
