@@ -479,8 +479,10 @@ pub struct Table {
     /// The header row's cells; none when the table has no header (an
     /// HTML table without `<th>` cells).
     pub head: Vec<TableCell>,
-    /// The body's rows, each as many cells as the header (Markdown fills
-    /// or cuts them to its width).
+    /// The body's rows. A row read with fewer cells than the table has
+    /// columns is filled up with empty ones, unless it misses more than 64:
+    /// that one stays short, and so does such a header (Markdown cuts rows
+    /// to the header's width).
     #[serde(default)]
     pub rows: Vec<Vec<TableCell>>,
 }
