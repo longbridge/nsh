@@ -4198,7 +4198,7 @@ mod tests {
         let column = mounted_view(&surface, COLUMN);
         let above = mounted_view(&surface, ABOVE);
         assert!(above.is_leaf_layer(), "plain text under column is a leaf");
-        let host_layer = column.ns().layer().expect("column layer");
+        let host_layer = column.shown_layer().expect("column layer");
         let above_layer = content_sublayer(&above);
         assert!(
             layer_contents(&above_layer).is_some(),
@@ -4350,7 +4350,7 @@ mod tests {
 
         let row = mounted_view(&surface, ROW);
         let left = mounted_view(&surface, LEFT);
-        let host_layer = row.ns().layer().expect("row layer");
+        let host_layer = row.shown_layer().expect("row layer");
         let left_layer = content_sublayer(&left);
         let before = render_at_scroll_offset(&host_layer, scroll_left as CGFloat, 0.0, 200, 160);
         assert!(
@@ -4597,7 +4597,7 @@ mod tests {
             above.state().text.as_ref().is_some_and(|t| t.cut.get()),
             "initial draw shorter than content sets cut"
         );
-        let host_layer = column.ns().layer().expect("column layer");
+        let host_layer = column.shown_layer().expect("column layer");
         let above_layer = content_sublayer(&above);
         let before = render_at_scroll_offset(&host_layer, 0.0, scroll_top as CGFloat, 300, 200);
         assert!(

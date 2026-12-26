@@ -650,6 +650,10 @@ pub(crate) struct Ivars {
     /// Deferred drawing and placement marks in this subtree, including
     /// this view. Only their transforms can reveal deferred work.
     waiting: Cell<u32>,
+    /// A scroll view that has held child views: it takes no leaves again
+    /// ([`NshView::takes_leaves`]). A list whose rows cannot stay leaves
+    /// would make each new one a layer first and a view right after.
+    held_views: Cell<bool>,
     /// Scroll views in this subtree, including this view. Nested bars
     /// follow a parent that scrolled without walking the other children.
     scrolls: Cell<u32>,
@@ -731,6 +735,7 @@ impl Ivars {
             dropped_draw: Cell::new(false),
             rastered: Cell::new(false),
             waiting: Cell::new(0),
+            held_views: Cell::new(false),
             scrolls: Cell::new(u32::from(kind == ViewKind::Scroll)),
             sharpened: Cell::new(0.0),
             parent: RefCell::new(None),
@@ -768,6 +773,7 @@ impl Ivars {
             dropped_draw,
             rastered,
             waiting,
+            held_views,
             scrolls,
             sharpened,
             parent,
@@ -799,6 +805,7 @@ impl Ivars {
         self.dropped_draw.replace(dropped_draw.into_inner());
         self.rastered.replace(rastered.into_inner());
         self.waiting.replace(waiting.into_inner());
+        self.held_views.replace(held_views.into_inner());
         self.scrolls.replace(scrolls.into_inner());
         self.sharpened.replace(sharpened.into_inner());
         self.parent.replace(parent.into_inner());
@@ -4324,7 +4331,7 @@ impl NshView {
 
     /// [`NshView::shown_layer`], or `None` for a bare leaf: for what a layer
     /// made later takes from the view's state anyway.
-    fn made_layer(&self) -> Option<Retained<CALayer>> {
+    pub(crate) fn made_layer(&self) -> Option<Retained<CALayer>> {
         if self.is_leaf_layer() {
             if let Some(b) = &*self.ivars().cell_box.borrow() {
                 return Some(b.clone());
@@ -5341,6 +5348,9 @@ impl NshView {
 
     fn insert_view(&self, parent: &NshView, before: Option<&NshView>) {
         self.ensure_backed();
+        if parent.kind() == ViewKind::Scroll {
+            parent.ivars().held_views.set(true);
+        }
         // Native components can size their subviews by autoresizing masks.
         // Once a window uses Auto Layout (e.g. for glass), AppKit needs the
         // holder's frame as constraints or it can resolve those sizes to zero.
@@ -5546,8 +5556,13 @@ impl NshView {
     }
 
     /// Whether its leaves (if any) are all `Cell`-role boxes (#2066), which
-    /// do not overlap sibling views in a table row.
+    /// do not overlap sibling views in a table row. Not a scroll view's: it
+    /// keeps no order of leaves among views ([`Self::note_order`]), so its
+    /// children are all leaves or all views.
     fn only_cell_leaves(&self) -> bool {
+        if self.kind() == ViewKind::Scroll {
+            return !self.has_leaves();
+        }
         self.ivars().leaf_kids.borrow().as_deref().is_none_or(|lc| {
             lc.leaves.iter().all(|l| {
                 l.ivars().leaf_of.get() == 0
@@ -5661,12 +5676,14 @@ impl NshView {
         Some(out)
     }
 
-    /// Whether its children can be leaves: a plain view with no child views,
-    /// no hosted native views (which stack above children) and no backdrop
-    /// (glass, a material or a blur).
+    /// Whether its children can be leaves: a plain view or a scroll view
+    /// with no child views, no hosted native views (which stack above
+    /// children) and no backdrop (glass, a material or a blur).
     fn takes_leaves(&self) -> bool {
-        // Plain views only: scroll views, stacks and the like order or
-        // measure their children's views (sticky cells, screens).
+        // Stacks and the like order or measure their children's views
+        // (screens), as a scroll view does with sticky cells: it makes its
+        // leaves views when it gets some ([`crate::scroll::sticky`]). Once
+        // it has held views it goes on with them.
         let leaves_only = self
             .ivars()
             .leaf_kids
@@ -5674,7 +5691,13 @@ impl NshView {
             .as_deref()
             .is_some_and(|lc| lc.leaves.len() > lc.gone && lc.kids_order.is_empty());
         (!self.is_leaf_layer() || self.ivars().cell_box.borrow().is_some())
-            && self.kind() == ViewKind::View
+            && match self.kind() {
+                ViewKind::View => true,
+                ViewKind::Scroll => {
+                    !self.ivars().held_views.get() && !crate::scroll::has_sticky(self)
+                }
+                _ => false,
+            }
             && self.state().natives().is_empty()
             // A backdrop is a subview: AppKit draws a view's subviews over
             // its own layer's sublayers in process (the scripts'
@@ -6901,5 +6924,117 @@ mod tests {
             text.ns().layer().as_deref(),
             "content layer must reattach to the text view's backing layer"
         );
+    }
+
+    /// The rows a scroll view holds directly are layers of its content, as
+    /// those of a plain view are; one that needs its view makes them all
+    /// views, in their order.
+    #[test]
+    fn rows_directly_in_a_scroll_view_are_leaves() {
+        use nsh_core::AccessibilityRole;
+        // SAFETY: detached views, on this thread alone.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let row = |id| NshView::mounted(mtm, id, ViewKind::View);
+        let ids = |v: &NshView| v.child_views().iter().map(NshView::id).collect::<Vec<_>>();
+        let scroll = NshView::new(mtm, 1, ViewKind::Scroll);
+        let (a, b, cell) = (row(2), row(3), row(4));
+        cell.state_mut().props_mut().accessibility.role = AccessibilityRole::Cell;
+        let text = NshView::mounted(mtm, 5, ViewKind::Text);
+        text.insert_before(&a, None);
+        b.insert_before(&scroll, None);
+        a.insert_before(&scroll, Some(&b));
+        cell.insert_before(&scroll, None);
+        for leaf in [&a, &b, &cell, &text] {
+            assert!(leaf.is_leaf_layer(), "{}", leaf.id());
+        }
+        let content = scroll.container().layer();
+        let layer = |v: &NshView| v.shown_layer().and_then(|l| l.superlayer());
+        assert_eq!(layer(&a).as_deref(), content.as_deref());
+        assert_eq!(ids(&scroll), [2, 3, 4]);
+
+        // A row with a prop between them: no leaf stays among views.
+        let button = row(6);
+        button.state_mut().props_mut().test_id = Some("button".into());
+        button.insert_before(&scroll, Some(&b));
+        for view in [&a, &b, &cell, &button] {
+            assert!(!view.is_leaf_layer(), "{}", view.id());
+        }
+        assert!(text.is_leaf_layer(), "in a row that is a view now");
+        assert_eq!(ids(&scroll), [2, 6, 3, 4]);
+
+        // Emptied, it goes on with views: a list whose rows become views
+        // would make each new one twice.
+        for view in [&a, &b, &cell, &button] {
+            view.unparent();
+        }
+        let next = row(7);
+        next.insert_before(&scroll, None);
+        assert!(!next.is_leaf_layer());
+    }
+
+    /// A lone cell among a scroll view's leaves is a view with no leaves
+    /// left around it: a scroll view keeps no order of the two.
+    #[test]
+    fn a_view_among_the_cells_of_a_scroll_view_makes_them_views() {
+        use nsh_core::AccessibilityRole;
+        // SAFETY: detached views, on this thread alone.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let scroll = NshView::new(mtm, 1, ViewKind::Scroll);
+        let cells: Vec<NshView> = (2..5)
+            .map(|id| {
+                let cell = NshView::mounted(mtm, id, ViewKind::View);
+                cell.state_mut().props_mut().accessibility.role = AccessibilityRole::Cell;
+                cell.insert_before(&scroll, None);
+                assert!(cell.is_leaf_layer());
+                cell
+            })
+            .collect();
+        cells[1].materialize_cell();
+        assert!(cells.iter().all(|c| !c.is_leaf_layer()));
+        let ids: Vec<_> = scroll.child_views().iter().map(NshView::id).collect();
+        assert_eq!(ids, [2, 3, 4]);
+    }
+
+    /// Sticky cells are pinned as views above the other cells.
+    #[test]
+    fn a_scroll_view_with_sticky_cells_holds_views() {
+        use nsh_core::{MountItem, Points, StickyCell};
+        // SAFETY: detached hierarchy with no windows, on this thread.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let surface =
+            crate::surface::Surface::detached_for_tests(mtm, nsh_engine::Environment::default());
+        let apply = |items: &[MountItem]| {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in items {
+                mounter.apply(&surface, item);
+            }
+        };
+        let view = |id| surface.mounter.borrow().views[&id].clone();
+        let create = |id, kind| MountItem::Create { id, kind };
+        let insert = |parent, child| MountItem::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        apply(&[
+            create(10, ViewKind::Scroll),
+            create(11, ViewKind::View),
+            create(12, ViewKind::View),
+            insert(ROOT_ID, 10),
+            insert(10, 11),
+            insert(10, 12),
+        ]);
+        assert!(view(11).is_leaf_layer() && view(12).is_leaf_layer());
+        let mut sticky = StickyCell::default();
+        sticky.cell = 11;
+        sticky.end = Points(f32::INFINITY);
+        apply(&[MountItem::StickyCells {
+            id: 10,
+            cells: vec![sticky],
+        }]);
+        assert!(!view(11).is_leaf_layer() && !view(12).is_leaf_layer());
+        // Another one while it has some.
+        apply(&[create(13, ViewKind::View), insert(10, 13)]);
+        assert!(!view(13).is_leaf_layer());
     }
 }
