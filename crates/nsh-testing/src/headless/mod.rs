@@ -5448,6 +5448,10 @@ mod tests {
         let mut app =
             Headless::start(EngineConfig::new(crate::windowed_root::<MovedCells>())).unwrap();
         app.first_render().unwrap();
+        // At 390 points wide, the window shows part of the first cell and none of the second.
+        assert_eq!(app.screen().matches("id:cell-a1"), Ok(true));
+        assert_eq!(app.screen().matches("id:cell-b1"), Ok(false));
+        app.set_viewport(Size::new(px(600.0), px(844.0))).unwrap();
         app.wait_for("id:cell-b1").unwrap();
         app.press("id:cell-b1").unwrap();
         app.wait_for("text:pressed: 1").unwrap();
@@ -8295,6 +8299,60 @@ mod tests {
             panic!("one second pad");
         };
         assert_eq!(app.screen().key_focus(), Some(second));
+    }
+
+    /// A drawer that slides out of the window while its pad has the focus.
+    #[component]
+    fn MovingDrawer() -> impl IntoElement {
+        let shift = signal(0.0);
+        let heard = signal(String::new());
+        view()
+            .flex_1()
+            .child(view().test_id("a").h(px(40.0)).focusable(true))
+            .child(
+                view()
+                    .test_id("drawer")
+                    .w(px(120.0))
+                    .translate_x(move || px(shift.get()))
+                    .child(
+                        view()
+                            .test_id("pad")
+                            .focusable(true)
+                            .on_key_down(move |e: &KeyEvent| {
+                                if e.key == "x" {
+                                    shift.set(-200.0);
+                                }
+                                heard.set(key_name(e));
+                            })
+                            .child(text("Pad")),
+                    ),
+            )
+            .child(view().test_id("b").h(px(40.0)).focusable(true))
+            .child(text(move || format!("heard {}", heard.get())))
+    }
+
+    #[test]
+    fn a_transform_moves_a_view_out_of_selectors_but_not_the_tab_order() {
+        let mut app = start_linux(crate::windowed_root::<MovingDrawer>());
+        app.first_render().unwrap();
+        let [a, pad, b] = ["id:a", "id:pad", "id:b"].map(|s| app.screen().id(s).unwrap());
+        app.press_key("tab").unwrap();
+        assert_eq!(app.screen().key_focus(), Some(a));
+        app.press_key("tab").unwrap();
+        assert_eq!(app.screen().key_focus(), Some(pad));
+        app.press_key("x").unwrap();
+        app.wait_for("heard x").unwrap();
+        assert_eq!(app.screen().matches("id:drawer"), Ok(false));
+        assert_eq!(app.screen().matches("id:pad"), Ok(false));
+        assert!(!app.shows("Pad"));
+        // The pad still takes keys, and Tab can leave it and come back.
+        assert_eq!(app.screen().tab_stops(), [a, pad, b]);
+        app.press_key("y").unwrap();
+        app.wait_for("heard y").unwrap();
+        app.press_key("tab").unwrap();
+        assert_eq!(app.screen().key_focus(), Some(b));
+        app.press_key("shift+tab").unwrap();
+        assert_eq!(app.screen().key_focus(), Some(pad));
     }
 
     /// A focusable pad in a view that hears the keys it lets through.
