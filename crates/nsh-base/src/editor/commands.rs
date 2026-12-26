@@ -1753,6 +1753,20 @@ mod tests {
         t.options.auto_close = false;
         t.insert("(");
         t.assert("fn f(ˇ");
+
+        // `\"` accents in LaTeX and BibTeX leave no stray quote.
+        for (file, typed) in [
+            ("a.tex", r#"G\"odel"#),
+            ("a.tex", r#"G{\"o}del"#),
+            ("a.bib", r#"author = {G{\"o}del},"#),
+            ("a.bib", r#"title = "A","#),
+        ] {
+            let mut t = Test::with(language::language(file), "ˇ");
+            for ch in typed.chars() {
+                t.insert(&ch.to_string());
+            }
+            t.assert(&format!("{typed}ˇ"));
+        }
     }
 
     #[test]

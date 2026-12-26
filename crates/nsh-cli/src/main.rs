@@ -45,6 +45,7 @@ mod rust_app;
 mod self_update;
 mod sign;
 mod store;
+mod temp;
 mod test;
 mod test_android;
 mod test_attach;

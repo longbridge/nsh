@@ -25,7 +25,7 @@ own scripts.
 On [Linux](./linux.md) a web view is a WebKitGTK page drawn inside its view: NSH content over it (a dialog, a sheet)
 covers it, and its parents clip it. The `webview` capability also applies to the navigations of frames there (an
 `iframe` of a host that is not granted stays empty), and `scrollable: false` stops the page itself from scrolling
-(elements inside it still scroll). Apps need WebKitGTK 6.0 installed; a runtime built without it shows a neutral
+(elements inside it still scroll). Apps need WebKitGTK 6.0 installed; without it a web view shows a neutral
 placeholder. Videos play the formats the installed GStreamer plugins decode; `rate` is not supported (they
 play at 1×), and `onEnd` only comes for videos that do not loop.
 
@@ -85,7 +85,7 @@ In Rust each prop is a builder method in snake case (`injected_java_script`, `ja
 | `html` | `string` | | Inline HTML, shown instead of `src`. |
 | `baseUrl` | `string` | | What `html`'s relative URLs resolve against. It needs the same grant as a page there (`webview.hosts`, or a scheme the web view [serves](#pages-the-app-ships)); without it the HTML loads with no base URL and `onError` reports `ERR_ACCESS_DENIED`. |
 | `allowOrigin` | `string` | | One more origin this web view may show and navigate to besides `webview.hosts`, for an origin known only while the app runs (a server the user named): `scheme://host[:port]`, `http` or `https`, matched exactly (same scheme, host and port; never a subdomain). Needs `"runtimeOrigin": true` in [`capabilities.webview`](../docs/sandbox-and-capabilities.md#webview); another value is refused with a message. Set in the same render as `src`, it applies to it; changed later, from the next navigation. Other web views and the windows a page opens do not have it. |
-| `allowNavigation` | `string[]` | | Narrows the hosts this web view may show and navigate to, with the same host patterns as `webview.hosts` (`*`, `*.example.com`, a host name). A page outside them is refused before its request is made ([on Windows](./sandbox-and-capabilities.md#webview) its `GET` may still be sent) and reported to `onError` with `code` `ERR_ACCESS_DENIED` and its `url`. It never widens the app's grant, an empty list refuses every web page, and a pattern that does not read is refused with a message. Other schemes (`about:blank`, the app's files and URL schemes) keep the app's own rules. |
+| `allowNavigation` | `string[]` | | Narrows the hosts this web view may show and navigate to, with the same host patterns as `webview.hosts` (`*`, `*.example.com`, a host name). A page outside them is refused before its request is made ([on Windows](./sandbox-and-capabilities.md#webview) its `GET` may still be sent) and reported to `onError` with `code` `ERR_ACCESS_DENIED` and its `url`. On Android, where a granted site sends a form's `POST` on (307, 308), it is refused after the request and the view is left empty. It never widens the app's grant, an empty list refuses every web page, and a pattern that does not read is refused with a message. Other schemes (`about:blank`, the app's files and URL schemes) keep the app's own rules. |
 | `injectedJavaScript` | `string` | | Runs after each page loads. |
 | `injectedJavaScriptBeforeContentLoaded` | `string` | | Runs before each page's own scripts. Share names with the page through `window` (`window.bridge = {…}`): on Android and Windows a top-level `const`, `let` or `class` stays local to the script. Before Android 9, or with an old Android System WebView, a page loaded from a URL can run it after its first scripts. |
 | `javaScriptEnabled` | `boolean` | `true` | Pages run scripts. |
@@ -479,8 +479,9 @@ spawn(async move { input.set(web_input_available().await) });
 
 A web view keeps the website data of its pages (cookies, local storage, IndexedDB, the cache) with the app's, so a
 sign-in in one web view is there in the next and after the app restarts. A web view that shows pages the app does not
-trust (HTML someone else made, a one-time sign-in) takes `incognito`: its pages get a store of their own, kept in
-memory and gone with the web view.
+trust (HTML someone else made, a one-time sign-in) takes `incognito`: on iOS, macOS and Linux its
+pages get a store of their own, kept in memory and gone with the web view. On Windows and Android web views can still
+share data, as the table below says.
 
 ```tsx tabs
 <WebView src="https://example.com/preview" incognito style={{ flex: 1 }} />
@@ -497,7 +498,7 @@ web view has and logs a warning. To switch, show a new web view. Each platform k
 |---|---|
 | iOS, macOS | A non-persistent `WKWebsiteDataStore` of its own. |
 | Linux | An ephemeral WebKit network session of its own. |
-| Windows | An InPrivate WebView2 controller. The incognito web views open at the same time share one store in memory, cleared when the last of them closes. |
+| Windows | An InPrivate WebView2 controller. The incognito web views open at the same time share one store in memory, cleared when the last of them closes. Close one before opening the next to keep their sessions apart. |
 | Android | Cookies and web storage are the app's, shared by every web view and kept after it closes. An incognito web view loads without the HTTP cache and saves no form data. |
 | Web | The browser's storage for the page's origin, as for any `iframe`. |
 
@@ -517,7 +518,7 @@ The check covers the web view's `src` and every top-level navigation the page ma
 
 ### When there is no web engine
 
-A web view needs the platform's web engine, and some installs have none: a Linux runtime built without WebKitGTK, a
+A web view needs the platform's web engine, and some installs have none: a Linux system without WebKitGTK 6.0, a
 Windows machine without the WebView2 Runtime, an Android device without an enabled system WebView. The web view then
 shows a placeholder, and the app can show something else instead (a code block, a link, a file card) at once.
 
@@ -538,8 +539,8 @@ let web = signal(true);
 spawn(async move { web.set(web_view_available().await) });
 ```
 
-Some engines only fail once a web view starts (WebView2 on Windows), so a web view also tells: its `onError` comes with
-`code` `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` as soon as the platform knows.
+Some engines only fail once a web view starts (WebKitGTK on Linux, WebView2 on Windows), so a web view also tells: its
+`onError` comes with `code` `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` as soon as the platform knows.
 
 ```tsx
 import { signal, Text, WebView } from "nsh";

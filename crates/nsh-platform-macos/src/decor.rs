@@ -822,12 +822,14 @@ impl Decor {
                 let color = b.colors[i];
                 parts_path(w, h, widths, (i..4).filter(|&j| b.colors[j] == color))
             } else {
-                parts_path(
-                    w,
-                    h,
-                    border_parts::pattern_widths(widths),
-                    std::iter::once(i),
-                )
+                // A square side strokes its own edge only: beside a side
+                // without width it runs whole to the corner.
+                let widths = if is_rounded(radii) {
+                    border_parts::pattern_widths(widths)
+                } else {
+                    widths
+                };
+                parts_path(w, h, widths, std::iter::once(i))
             };
             let mask = CAShapeLayer::new();
             mask.setFrame(local);
@@ -836,6 +838,10 @@ impl Decor {
             unsafe { r.setMask(Some(&mask)) };
         }
     }
+}
+
+fn is_rounded(radii: CornerRadii) -> bool {
+    radii.to_array().iter().any(|r| r.0 > 0.0)
 }
 
 /// Square sides use an open line: a closed rectangle would double back
@@ -847,7 +853,7 @@ fn side_stroke(
     width: f32,
 ) -> CFRetained<CGMutablePath> {
     let half = width as CGFloat / 2.0;
-    if radii.to_array().iter().any(|r| r.0 > 0.0) {
+    if is_rounded(radii) {
         return rounded(inset(rect, half), radii.inset(px(width / 2.0)));
     }
     let (w, h) = (rect.size.width, rect.size.height);
@@ -1712,6 +1718,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A one-sided pattern is drawn whole in a box only as high as its
+    /// border, and out to the corners.
+    #[test]
+    fn a_single_side_pattern_is_drawn_whole() {
+        let alpha = |style| {
+            let rect = CGRect::new(CGPoint::ZERO, CGSize::new(120.0, 8.0));
+            let layer = CALayer::new();
+            layer.setFrame(rect);
+            let mut border = Borders::NONE;
+            border.widths.top = px(8.0);
+            border.style = style;
+            let mut decor = Decor::default();
+            quiet(|| {
+                decor.set_ring(&layer, Some(&border), rect, CornerRadii::default(), false);
+                decor.set_border_colors(&layer, None, &border);
+            });
+            let rgba = pixels(&layer, 120, 8);
+            let alpha = rgba.as_chunks::<4>().0.iter().map(|p| u32::from(p[3]));
+            alpha.collect::<Vec<u32>>()
+        };
+        // Both halves of the dots are as dark.
+        let dots = alpha(BorderStyle::Dotted);
+        let half = |rows: &[u32]| rows.iter().sum::<u32>();
+        let (one, other) = (half(&dots[..480]), half(&dots[480..]));
+        assert!(
+            one > 0 && one.abs_diff(other) < one / 20,
+            "{one} and {other}"
+        );
+        // The first dash fills the corner.
+        let dashes = alpha(BorderStyle::Dashed);
+        assert!((0..8).all(|y| dashes[y * 120 + 1] == 255));
     }
 
     #[test]

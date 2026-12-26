@@ -10,7 +10,64 @@ import java.util.Arrays;
 
 /** Run with -Xmx32m: copying a 513 MiB provider stream must not require a file-sized buffer. */
 public final class PickedPathsTest {
+    /** A stream of {@code size} bytes counting up from 0, in pieces of at most 1000. */
+    private static InputStream counting(long size) {
+        return new InputStream() {
+            long at = 0;
+            public int read() { return at == size ? -1 : (int) (at++ & 0xff); }
+            public int read(byte[] buffer, int offset, int length) {
+                if (at == size) return -1;
+                int count = (int) Math.min(Math.min(size - at, length), 1000);
+                for (int i = 0; i < count; i++) buffer[offset + i] = (byte) (at++ & 0xff);
+                return count;
+            }
+        };
+    }
+
+    /** What a provider says of a length may be right, short, long, or missing: the bytes are the stream's. */
+    private static void readsWhateverLengthIsTold() throws Exception {
+        for (long size : new long[] {0, 1, 1000, 1001, 200_000}) {
+            for (long told : new long[] {-1, 0, 1, size - 1, size, size + 1, size + 5000, Long.MAX_VALUE}) {
+                byte[] bytes = PickedPaths.readAll(counting(size), told, 1 << 20);
+                if (bytes.length != size) throw new AssertionError(size + " told " + told + ": " + bytes.length);
+                for (int i = 0; i < bytes.length; i++) {
+                    if (bytes[i] != (byte) i) throw new AssertionError(size + " told " + told + ": byte " + i);
+                }
+            }
+        }
+        if (PickedPaths.readAll(counting(5000), 100, 5000).length != 5000) throw new AssertionError("at the limit");
+        for (long told : new long[] {-1, 4999, 5000, 5001, Long.MAX_VALUE}) {
+            try {
+                PickedPaths.readAll(counting(5001), told, 5000);
+                throw new AssertionError("over the limit, told " + told);
+            } catch (IOException expected) {}
+        }
+        try {
+            PickedPaths.readAll(counting(Long.MAX_VALUE), -1, 1 << 20);
+            throw new AssertionError("an endless stream was read");
+        } catch (IOException expected) {}
+    }
+
+    private static void foldersEnd() throws Exception {
+        java.util.Set<String> open = new java.util.HashSet<>();
+        PickedPaths.enter(open, "a");
+        PickedPaths.enter(open, "b");
+        try {
+            PickedPaths.enter(open, "a");
+            throw new AssertionError("a folder within itself was entered");
+        } catch (IOException expected) {}
+        // Left, the same folder may come again beside it.
+        open.remove("b");
+        PickedPaths.enter(open, "b");
+        try {
+            for (int i = 0; ; i++) PickedPaths.enter(open, "deeper " + i);
+        } catch (IOException expected) {}
+        if (open.size() != PickedPaths.MAX_DEPTH) throw new AssertionError("depth " + open.size());
+    }
+
     public static void main(String[] args) throws Exception {
+        readsWhateverLengthIsTold();
+        foldersEnd();
         File directory = Files.createTempDirectory("nsh-picked-paths-").toFile();
         File file = new File(directory, "large file.bin");
         long size = 513L * 1024 * 1024 + 17;

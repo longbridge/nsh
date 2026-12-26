@@ -38,7 +38,7 @@ use jni::{
     signature::{Primitive, ReturnType},
 };
 use nsh_core::{
-    JsonValue, NodeId,
+    EventKind, EventPayload, JsonValue, NodeId,
     animation::{AnimatedPropValue, AnimationValue},
     geometry::{Points, size},
     gpu::GpuSource,
@@ -252,7 +252,7 @@ impl Gpu {
     pub(crate) fn tick(
         &mut self,
         nsh_view: &JObject<'_>,
-        events: &mut Vec<(NodeId, Arc<str>, JsonValue)>,
+        events: &mut Vec<(NodeId, EventKind, EventPayload)>,
     ) -> bool {
         let Some(views) = self.views.as_mut() else {
             return false;
@@ -269,12 +269,12 @@ impl Gpu {
         } else {
             false
         };
-        events.extend(views.take_events());
+        events.extend(views.take_view_events());
         self.ticking.store(more, Ordering::SeqCst);
         if !more {
             // Re-check after clearing `ticking` to close the Dekker window with
             // `on_ready` (from the render thread or an external `GpuWaker`).
-            events.extend(views.take_events());
+            events.extend(views.take_view_events());
             if views.wants_frame() || views.due_out_of_sight() {
                 self.ticking.store(true, Ordering::SeqCst);
                 return true;

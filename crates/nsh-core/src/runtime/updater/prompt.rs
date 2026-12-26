@@ -5,6 +5,7 @@
 //! set installs with [`set_update_presenter`]: the core cannot draw it.
 
 use std::{
+    cell::{Cell, RefCell},
     future::Future,
     path::{Path, PathBuf},
     rc::Rc,
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{AppUpdate, UpdateProgress, native};
 use crate::{
-    element::{JsError, JsObject, System},
+    element::{JsError, JsObject, Local, System},
     ops::{AlertDialogRequest, DialogButton, DialogButtonStyle},
     platform::{Idiom, Os},
 };
@@ -73,8 +74,15 @@ impl UpdatePromptOptions {
 pub fn prompt_for_update(options: UpdatePromptOptions) -> impl Future<Output = ()> + 'static {
     let mut sys = System::default().with_updater(crate::element::updater_host());
     sys.data_dir = crate::element::data_dir();
-    run(sys, options)
+    // Each call checks and downloads on its own, but together they give the
+    // user one answer.
+    let prompts = crate::element::global::<RustPrompts>().with_untracked(|p| p.0.clone());
+    run(sys, prompts, options)
 }
+
+/// What [`prompt_for_update`]'s calls share.
+#[derive(Default)]
+struct RustPrompts(Rc<Prompts>);
 
 /// What shows the prompt's window: `nsh-base`'s.
 type Presenter = Rc<dyn Fn(&UpdatePrompt) -> bool>;
@@ -111,6 +119,9 @@ pub struct UpdatePrompt {
     /// Whether the user chose to download and install updates
     /// automatically.
     pub automatic: bool,
+    /// The update itself, when the app can install it: what the prompt
+    /// downloads and installs, also once a later check found another.
+    pub(super) update: Option<Rc<native::Pending>>,
     sys: System,
     url: String,
 }
@@ -141,20 +152,33 @@ impl UpdatePrompt {
         let progress = Box::new(move |p: UpdateProgress| {
             on_progress(p.received as u64, p.total.map(|t| t as u64))
         });
-        let done = native::download(self.sys.clone(), Some(progress), None);
-        async move { done.await.map_err(message) }
+        self.updating(move |sys, update| native::download_held(sys, update, Some(progress)))
     }
 
     /// Installs the downloaded update and restarts the app into it.
     pub fn install_and_restart(&self) -> impl Future<Output = Result<(), String>> + 'static {
-        let done = native::install(self.sys.clone());
-        async move { done.await.map_err(message) }
+        self.updating(|sys, update| native::install(sys, Some(update)))
     }
 
     /// Installs the downloaded update as the app quits.
     pub fn install_on_quit(&self) -> impl Future<Output = Result<(), String>> + 'static {
-        let done = native::install_on_quit(self.sys.clone());
-        async move { done.await.map_err(message) }
+        self.updating(|sys, update| native::install_on_quit(sys, Some(update)))
+    }
+
+    /// Runs `work` on the prompt's update, the prompt known meanwhile as the
+    /// one that updates ([`Prompts::updating`]).
+    fn updating<F: Future<Output = Result<(), JsError>>>(
+        &self,
+        work: impl FnOnce(System, Rc<native::Pending>) -> F + 'static,
+    ) -> impl Future<Output = Result<(), String>> + 'static {
+        let prompt = self.clone();
+        async move {
+            let sys = prompt.sys.clone();
+            let update = prompt.update.clone();
+            let update = update.ok_or_else(|| message(super::unavailable()))?;
+            let _updating = Updating::begin(prompt);
+            work(sys, update).await.map_err(message)
+        }
     }
 
     /// Opens the update's page (a store's, or the archive) outside the
@@ -168,6 +192,75 @@ fn message(e: JsError) -> String {
     match e {
         JsError::Error(m) | JsError::Type(m) | JsError::Range(m) => m,
         JsError::Fields(fields) => fields.message,
+    }
+}
+
+/// The app's prompts that have not ended.
+#[derive(Default)]
+pub(super) struct Prompts {
+    checking: RefCell<Vec<Rc<Checking>>>,
+    /// The one whose update downloads or installs.
+    updating: RefCell<Option<UpdatePrompt>>,
+}
+
+impl Local for Prompts {}
+
+/// What a prompt that checks was asked.
+struct Checking {
+    channel: Option<String>,
+    quiet: bool,
+    /// The user asked for this quiet check meanwhile: their own prompt
+    /// shows what there is.
+    superseded: Cell<bool>,
+}
+
+/// A prompt that checks, until dropped.
+struct Check(Rc<Prompts>, Rc<Checking>);
+
+impl Check {
+    /// `None` when another prompt already checks `channel` and tells the
+    /// user at least as much: one answer is enough, however often the user
+    /// chose the menu item.
+    fn begin(prompts: Rc<Prompts>, channel: Option<String>, quiet: bool) -> Option<Check> {
+        let mut checking = prompts.checking.borrow_mut();
+        for other in checking.iter().filter(|other| other.channel == channel) {
+            if quiet || !other.quiet {
+                return None;
+            }
+            other.superseded.set(true);
+        }
+        let this = Rc::new(Checking {
+            channel,
+            quiet,
+            superseded: Cell::new(false),
+        });
+        checking.push(this.clone());
+        drop(checking);
+        Some(Check(prompts, this))
+    }
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        let mut checking = self.0.checking.borrow_mut();
+        checking.retain(|other| !Rc::ptr_eq(other, &self.1));
+    }
+}
+
+/// A prompt's download or install, until dropped.
+struct Updating(Rc<Prompts>);
+
+impl Updating {
+    fn begin(prompt: UpdatePrompt) -> Updating {
+        let prompts = prompt.sys.locals.get::<Prompts>();
+        prompts.updating.replace(Some(prompt));
+        Updating(prompts)
+    }
+}
+
+impl Drop for Updating {
+    fn drop(&mut self) {
+        self.0.updating.take();
     }
 }
 
@@ -234,12 +327,15 @@ fn next(preferences: &Preferences, version: &str, can_install_on_quit: bool, qui
     }
 }
 
-pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
+pub(super) async fn run(sys: System, prompts: Rc<Prompts>, options: UpdatePromptOptions) {
     let quiet = options.quiet.unwrap_or(false);
     if sys.updater.is_none() {
         log::info!("updater: the app does not update here: no prompt");
         return;
     }
+    let Some(checking) = Check::begin(prompts.clone(), options.channel.clone(), quiet) else {
+        return;
+    };
     let (name, current) = native::shipped(&sys).await;
     let app_name = name.unwrap_or_else(executable_name);
     let current_version = current.unwrap_or_default();
@@ -248,7 +344,13 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
         locale: options.locale,
         url: None,
     };
-    let update = match native::check(sys.clone(), check).await {
+    let checked = native::check(sys.clone(), check).await;
+    let superseded = checking.1.superseded.get();
+    drop(checking);
+    if superseded {
+        return;
+    }
+    let update = match checked {
         Ok(Some(update)) => update,
         Ok(None) => {
             if !quiet {
@@ -257,6 +359,19 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
                     format!(
                         "{app_name} {current_version} is currently the newest version available."
                     ),
+                )
+                .await;
+            }
+            return;
+        }
+        // Refused, as an update already downloads or installs: the user
+        // sees it where the prompt shows it.
+        Err(_) if !quiet && native::updating(&sys) => {
+            let updating = prompts.updating.borrow().clone();
+            if !updating.is_some_and(|prompt| present(&prompt)) {
+                alert(
+                    "Update in Progress".into(),
+                    format!("An update of {app_name} is already being downloaded or installed."),
                 )
                 .await;
             }
@@ -275,6 +390,8 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
             return;
         }
     };
+    // Before anything waits: the next check replaces it.
+    let found = native::found(&sys);
     let AppUpdate {
         version,
         notes,
@@ -288,8 +405,9 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
         Next::Nothing => return,
         Next::InstallOnQuit => {
             let installed = async {
-                native::download(sys.clone(), None, None).await?;
-                native::install_on_quit(sys.clone()).await
+                let update = found.ok_or_else(super::unavailable)?;
+                native::download_held(sys.clone(), update.clone(), None).await?;
+                native::install_on_quit(sys, Some(update)).await
             };
             match installed.await {
                 Ok(()) => log::info!("updater: version {version} installs as the app quits"),
@@ -306,19 +424,24 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
         notes,
         can_install,
         automatic: preferences.automatic,
+        update: found,
         sys,
         url,
     };
+    if !present(&prompt) {
+        ask_in_alert(prompt).await;
+    }
+}
+
+/// Shows `prompt` in its window, which comes to the front when it is open;
+/// `false` where no window shows it.
+fn present(prompt: &UpdatePrompt) -> bool {
     let presenter = crate::element::global::<Presenters>().with_untracked(|p| p.0.clone());
     // The prompt's window is NSH's, not the app's: no
     // `capabilities.windows` grant is needed for it.
-    let shown = crate::element::is_desktop()
-        && presenter.is_some_and(|present| {
-            crate::element::desktop::open_builtin_window(|| present(&prompt))
-        });
-    if !shown {
-        ask_in_alert(prompt).await;
-    }
+    crate::element::is_desktop()
+        && presenter
+            .is_some_and(|present| crate::element::desktop::open_builtin_window(|| present(prompt)))
 }
 
 /// An alert with an OK button.

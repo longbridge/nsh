@@ -349,7 +349,18 @@ pub(crate) fn opt_string(cx: Ctx, v: Raw) -> R<Option<String>> {
 }
 
 /// `ToNumber(v)`.
+#[inline]
 pub(crate) fn to_number(cx: Ctx, v: Raw) -> R<f64> {
+    // SAFETY: inline tag checks; a number is read without a call.
+    unsafe {
+        let tag = qjs::JS_VALUE_GET_TAG(v);
+        if tag == qjs::JS_TAG_INT {
+            return Ok(qjs::JS_VALUE_GET_INT(v) as f64);
+        }
+        if qjs::JS_TAG_IS_FLOAT64(tag) {
+            return Ok(qjs::JS_VALUE_GET_FLOAT64(v));
+        }
+    }
     let mut n = 0f64;
     // SAFETY: converting a live value.
     if unsafe { qjs::JS_ToFloat64(cx, &mut n, v) } < 0 {

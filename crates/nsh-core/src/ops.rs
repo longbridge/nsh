@@ -193,7 +193,7 @@ events! {
     LoadMore = "onLoadMore": "A list was scrolled close to its end.",
     ScrollEnd = "onScrollEnd": "Scrolling came to rest (payload: [`EventPayload::Scroll`]).",
     Load = "onLoad": "An image loaded (payload: [`EventPayload::Image`]).",
-    Error = "onError": "A source failed to load or a shader fill's pipeline was refused.",
+    Error = "onError": "A source failed to load, a shader fill's pipeline was refused or a GPU view could not draw.",
     ChangeText = "onChangeText" as "onChange": "The user edited an input (payload: [`EventPayload::Text`]).",
     SubmitEditing = "onSubmitEditing" as "onSubmit": "The return key was pressed in an input (payload: [`EventPayload::Text`]).",
     Focus = "onFocus": "An input, or a view that takes presses, took the keyboard focus.",
@@ -4762,10 +4762,12 @@ pub enum NativeProp {
     BackForwardGestures(bool),
     /// `incognito` (web views): the page's website data (cookies, storage,
     /// the cache) lives only as long as the web view, apart from the app's
-    /// other web views; on Android, where every web view shares the app's
-    /// cookies and storage, it loads without the HTTP cache and saves no
-    /// form data. Read when the web view is made; a later change is ignored
-    /// (with a warning): render a new element to change it.
+    /// other web views; on Windows the incognito web views open at the same
+    /// time share theirs, until the last of them closes; on Android, where
+    /// every web view shares the app's cookies and storage, it loads without
+    /// the HTTP cache and saves no form data. Read when the web view is
+    /// made; a later change is ignored (with a warning): render a new
+    /// element to change it.
     #[prop(js = "incognito", on = WEBVIEW)]
     Incognito(bool),
     /// `zoomable` (web views): the person can pinch to zoom the page, also

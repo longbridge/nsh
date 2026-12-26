@@ -424,7 +424,9 @@ impl Updater {
     /// manifest has an invalid signature, or the options are unacceptable
     /// (for example, passing both `url` and `channel`). `downloadUpdate`,
     /// `installAndRestart` and `installOnQuit` use what the last check
-    /// found, whichever source.
+    /// found, whichever source. One check, download or install runs at a
+    /// time: a call made while a check runs waits for it, one made while a
+    /// download or an install runs rejects.
     pub(crate) fn check_for_update(
         options: Option<UpdateCheckOptions>,
         sys: System,
@@ -468,7 +470,7 @@ impl Updater {
     /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` if there is no installable
     /// update. A failed replacement leaves the app as it was.
     pub(crate) fn install_and_restart(sys: System) -> Later<()> {
-        Later::new(native::install(sys))
+        Later::new(native::install(sys, None))
     }
 
     /// Replaces the installed app with the downloaded update when the app
@@ -486,7 +488,7 @@ impl Updater {
     /// fails as the app quits (the app was moved meanwhile, say), the app
     /// stays as it was and quits all the same, the failure logged.
     pub(crate) fn install_on_quit(sys: System) -> Later<()> {
-        Later::new(native::install_on_quit(sys))
+        Later::new(native::install_on_quit(sys, None))
     }
 
     /// Checks for a newer version as `checkForUpdate` does and asks the
@@ -501,15 +503,18 @@ impl Updater {
     /// version, and installs an update as the app quits without asking
     /// once the user chose to; it shows nothing either when the app is up
     /// to date or the check fails. Without `quiet` (a "Check for Updates…"
-    /// menu item) the user hears that too. Resolves once the prompt shows,
-    /// or there is nothing to show; never rejects.
+    /// menu item) the user hears that too, after any check in progress; while
+    /// an update downloads or installs, the prompt comes back or an alert
+    /// says so. Resolves once the prompt shows, or there is nothing to show;
+    /// never rejects.
     pub(crate) fn prompt_for_update(
         options: Option<UpdatePromptOptions>,
         sys: System,
     ) -> Later<()> {
         let options = options.unwrap_or_default();
         Later::new(async move {
-            prompt::run(sys, options).await;
+            let prompts = sys.locals.get();
+            prompt::run(sys, prompts, options).await;
             Ok::<_, JsError>(())
         })
     }
@@ -692,24 +697,26 @@ fn unavailable() -> JsError {
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "updater"))]
 mod native {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, rc::Weak};
 
     use nsh_updater::{Available, Config};
 
     use super::*;
 
-    /// What the VM's last check found and its download left, whether an
-    /// operation is in progress, the package the last package check
+    /// What the VM's last check found and its download left, the
+    /// operation in progress, the package the last package check
     /// found, and the end of a cancelled download's transfer still
     /// winding down.
     #[derive(Default)]
     struct Found(
         RefCell<Option<Rc<Pending>>>,
-        Cell<bool>,
+        Cell<Option<Kind>>,
         RefCell<Option<Arc<PendingPackage>>>,
         RefCell<Option<tokio::sync::oneshot::Receiver<()>>>,
         /// What the last `checkForExtension` of each extension found.
         RefCell<BTreeMap<String, Arc<PendingExtension>>>,
+        /// Tells the calls that wait for a check that it ended.
+        tokio::sync::Notify,
     );
 
     /// A build of an extension `checkForExtension` found.
@@ -735,21 +742,53 @@ mod native {
         running_build: u64,
     }
 
-    struct Operation<'a>(&'a Cell<bool>);
+    /// What the operation in progress does.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        /// Asks a source what is new.
+        Check,
+        /// Downloads or installs what a check found.
+        Update,
+    }
+
+    struct Operation<'a>(&'a Found);
 
     impl Drop for Operation<'_> {
         fn drop(&mut self) {
-            self.0.set(false);
+            self.0.1.set(None);
+            self.0.5.notify_waiters();
         }
     }
 
-    fn begin(found: &Found) -> Result<Operation<'_>, JsError> {
-        if found.1.replace(true) {
-            return Err(JsError::Error(
-                "an update operation is already in progress".into(),
-            ));
+    /// Starts an operation, one at a time. It waits for a check to end
+    /// first: checks are short, and the app often starts them without the
+    /// user (at startup), whose own request must not fail because of one. A
+    /// download or an install takes as long as it takes: refused at once.
+    async fn begin(found: &Found, kind: Kind) -> Result<Operation<'_>, JsError> {
+        loop {
+            match found.1.get() {
+                None => {
+                    found.1.set(Some(kind));
+                    return Ok(Operation(found));
+                }
+                Some(Kind::Check) => found.5.notified().await,
+                Some(Kind::Update) => {
+                    return Err(JsError::Error(
+                        "an update operation is already in progress".into(),
+                    ));
+                }
+            }
         }
-        Ok(Operation(&found.1))
+    }
+
+    /// Refuses a download whose update a check meanwhile replaced.
+    fn changed() -> JsError {
+        JsError::Error("a check found that the update changed: check for it again".into())
+    }
+
+    /// Whether an update downloads or installs now.
+    pub(super) fn updating(sys: &System) -> bool {
+        sys.locals.get::<Found>().1.get() == Some(Kind::Update)
     }
 
     /// Waits for the transfer of a download its signal cancelled to end:
@@ -769,7 +808,8 @@ mod native {
 
     impl crate::element::Local for Found {}
 
-    struct Pending {
+    /// An app update a check found, and its download.
+    pub(super) struct Pending {
         host: Arc<dyn UpdaterHost>,
         available: Available,
         dir: PathBuf,
@@ -794,7 +834,7 @@ mod native {
         options: UpdateCheckOptions,
     ) -> Result<Option<AppUpdate>, JsError> {
         let found = sys.locals.get::<Found>();
-        let _operation = begin(&found)?;
+        let _operation = begin(&found, Kind::Check).await?;
         // A failed check keeps what the last one found, and its download: a
         // network blip must not lose a verified archive waiting for a restart.
         let Some(host) = sys.updater.clone() else {
@@ -873,9 +913,10 @@ mod native {
                 let updates_dir = sys.data_dir.as_ref().map(|dir| dir.join(UPDATES));
                 let staging_dir = android_updater().and_then(|android| android.staging_dir());
                 if updates_dir.is_some() || staging_dir.is_some() {
+                    let in_use = archives_in_use();
                     let _ = blocking(move || {
                         if let Some(dir) = updates_dir {
-                            cleanup_stale_downloads(&dir, "", "");
+                            cleanup_stale_downloads(&dir, "", "", &in_use);
                         }
                         if let Some(dir) = staging_dir {
                             nsh_updater::apk::prune_staged_apks(&dir, None);
@@ -1035,13 +1076,31 @@ mod native {
         Ok(bytes)
     }
 
+    /// The update the last check found, when the app can install it. The next
+    /// check replaces it; what holds on to it keeps the same update.
+    pub(super) fn found(sys: &System) -> Option<Rc<Pending>> {
+        sys.locals.get::<Found>().0.borrow().clone()
+    }
+
     fn pending(sys: &System) -> Result<Rc<Pending>, JsError> {
-        sys.locals
-            .get::<Found>()
-            .0
-            .borrow()
-            .clone()
-            .ok_or_else(unavailable)
+        found(sys).ok_or_else(unavailable)
+    }
+
+    crate::pooled_thread_local! {
+        /// The updates downloaded on the engine's thread that a VM's last
+        /// check or an open prompt may still install.
+        static DOWNLOADED: RefCell<Vec<Weak<Pending>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// The archives a download of another update must not delete.
+    fn archives_in_use() -> Vec<PathBuf> {
+        DOWNLOADED.with_borrow_mut(|downloaded| {
+            downloaded.retain(|update| update.strong_count() > 0);
+            let updates = downloaded.iter().filter_map(Weak::upgrade);
+            updates
+                .filter_map(|update| update.archive.borrow().clone())
+                .collect()
+        })
     }
 
     /// Safe filename fragment keying a partial or verified download to the
@@ -1056,9 +1115,15 @@ mod native {
         }
     }
 
-    /// Removes stale `download-*` files in `dir` that do not belong to the
-    /// asset currently being downloaded (leaving OTA package files untouched).
-    fn cleanup_stale_downloads(dir: &std::path::Path, keep_part: &str, keep_dest: &str) {
+    /// Removes stale `download-*` files in `dir` that neither belong to the
+    /// asset currently being downloaded nor are `in_use` (leaving OTA package
+    /// files untouched).
+    fn cleanup_stale_downloads(
+        dir: &std::path::Path,
+        keep_part: &str,
+        keep_dest: &str,
+        in_use: &[PathBuf],
+    ) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -1069,6 +1134,7 @@ mod native {
                 && name != keep_part
                 && name != keep_dest
                 && name.strip_suffix(".lock") != Some(keep_part)
+                && !in_use.contains(&entry.path())
             {
                 let _ = std::fs::remove_file(entry.path());
             }
@@ -1655,7 +1721,39 @@ mod native {
             return Err(aborted());
         }
         let found = sys.locals.get::<Found>();
-        let _operation = begin(&found)?;
+        let wanted = found.0.borrow().clone();
+        let _operation = tokio::select! {
+            operation = begin(&found, Kind::Update) => operation?,
+            () = signal.wait() => return Err(aborted()),
+        };
+        // The check it waited for may have found another update than the one
+        // the user accepted.
+        if let Some(wanted) = wanted
+            && !(found.0.borrow().as_ref()).is_some_and(|now| Rc::ptr_eq(now, &wanted))
+        {
+            return Err(changed());
+        }
+        transfer(&found, pending(&sys)?, on_progress, signal).await
+    }
+
+    /// Downloads `update`, whatever later checks found.
+    pub(super) async fn download_held(
+        sys: System,
+        update: Rc<Pending>,
+        on_progress: Option<Box<dyn Fn(UpdateProgress)>>,
+    ) -> Result<(), JsError> {
+        let found = sys.locals.get::<Found>();
+        let _operation = begin(&found, Kind::Update).await?;
+        transfer(&found, update, on_progress, AbortSignal::default()).await
+    }
+
+    /// The download of `pending`, in an operation its caller began.
+    async fn transfer(
+        found: &Found,
+        pending: Rc<Pending>,
+        on_progress: Option<Box<dyn Fn(UpdateProgress)>>,
+        signal: AbortSignal,
+    ) -> Result<(), JsError> {
         // A cancelled download whose transfer is still winding down (a
         // stalled body notices only at the host's timeout) holds the
         // partial file's lock: wait for it before starting again.
@@ -1669,7 +1767,6 @@ mod native {
                 }
             }
         }
-        let pending = pending(&sys)?;
         let host = pending.host.clone();
         let dir = pending.dir.clone();
         let url = pending.available.url.clone();
@@ -1689,6 +1786,7 @@ mod native {
         // Closed when the transfer ends, also one this call stopped waiting for.
         let (ended, ended_rx) = tokio::sync::oneshot::channel::<()>();
         let cancel = signal.clone();
+        let in_use = archives_in_use();
         let mut work = std::pin::pin!(blocking(move || {
             let _ended = ended;
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1699,7 +1797,7 @@ mod native {
             let progress =
                 |received, total| !cancel.aborted() && tx.send((received, total)).is_ok();
             let result = (|| {
-                cleanup_stale_downloads(&dir, &part_name, &dest_name);
+                cleanup_stale_downloads(&dir, &part_name, &dest_name, &in_use);
                 // The patch from the running version first, the archive when
                 // it cannot make the new app.
                 #[cfg(any(
@@ -1708,7 +1806,15 @@ mod native {
                     windows
                 ))]
                 if let Some((delta, installation)) = &delta {
-                    match patched(&*host, installation, &dir, delta, &cancel, progress) {
+                    match patched(
+                        &*host,
+                        installation,
+                        &dir,
+                        delta,
+                        &in_use,
+                        &cancel,
+                        progress,
+                    ) {
                         Ok(path) => return Ok(path),
                         Err(e) if cancel.aborted() => return Err(e),
                         Err(e) => {
@@ -1782,6 +1888,7 @@ mod native {
         {
             let _ = std::fs::remove_file(previous);
         }
+        DOWNLOADED.with_borrow_mut(|downloaded| downloaded.push(Rc::downgrade(&pending)));
         Ok(())
     }
 
@@ -1827,6 +1934,7 @@ mod native {
         installation: &nsh_updater::install::Installation,
         dir: &std::path::Path,
         delta: &nsh_updater::Delta,
+        in_use: &[PathBuf],
         cancel: &AbortSignal,
         progress: impl FnMut(u64, Option<u64>) -> bool,
     ) -> Result<PathBuf, String> {
@@ -1839,6 +1947,7 @@ mod native {
                 if let Some(name) = name.to_str()
                     && name.starts_with("delta-")
                     && !name.starts_with(&format!("delta-{key}"))
+                    && !in_use.contains(&entry.path())
                 {
                     let _ = fs::remove_file(entry.path());
                 }
@@ -1900,7 +2009,7 @@ mod native {
         url: Option<String>,
     ) -> Result<Option<PackageUpdate>, JsError> {
         let found = sys.locals.get::<Found>();
-        let _operation = begin(&found)?;
+        let _operation = begin(&found, Kind::Check).await?;
         let (Some(host), Some(data_dir)) = (sys.updater.clone(), sys.data_dir.clone()) else {
             *found.2.borrow_mut() = None;
             return Ok(None);
@@ -1976,8 +2085,16 @@ mod native {
         on_progress: Option<Callback<UpdateProgress>>,
     ) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
-        let _operation = begin(&found)?;
-        let pending = found.2.borrow().clone().ok_or_else(no_package)?;
+        let wanted = found.2.borrow().clone();
+        let _operation = begin(&found, Kind::Update).await?;
+        let pending = found.2.borrow().clone();
+        // As in `download`: a check it waited for may have found another.
+        if let Some(wanted) = wanted
+            && !(pending.as_ref()).is_some_and(|p| p.available.sha256 == wanted.available.sha256)
+        {
+            return Err(changed());
+        }
+        let pending = pending.ok_or_else(no_package)?;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut work = std::pin::pin!(blocking(move || {
             let pending = &*pending;
@@ -2281,7 +2398,7 @@ mod native {
 
     pub(super) async fn restart_to_package(sys: System) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
-        let _operation = begin(&found)?;
+        let _operation = begin(&found, Kind::Update).await?;
         let downloaded = sys
             .data_dir
             .as_ref()
@@ -2312,7 +2429,7 @@ mod native {
     ) -> Result<Option<ExtensionUpdate>, JsError> {
         extension_id(&id)?;
         let found = sys.locals.get::<Found>();
-        let _operation = begin(&found)?;
+        let _operation = begin(&found, Kind::Check).await?;
         let (Some(host), Some(data_dir)) = (sys.updater.clone(), sys.data_dir.clone()) else {
             found.4.borrow_mut().remove(&id);
             return Ok(None);
@@ -2396,7 +2513,7 @@ mod native {
         on_progress: Option<Callback<UpdateProgress>>,
     ) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
-        let _operation = begin(&found)?;
+        let _operation = begin(&found, Kind::Update).await?;
         let pending = found
             .4
             .borrow()
@@ -2512,8 +2629,12 @@ mod native {
         windows,
         target_os = "android"
     ))]
-    fn downloaded_app(sys: &System) -> Result<(Rc<Pending>, PathBuf), JsError> {
-        let pending = pending(sys)?;
+    /// `update`, else what the last check found, and its download.
+    fn downloaded_app(
+        sys: &System,
+        update: Option<Rc<Pending>>,
+    ) -> Result<(Rc<Pending>, PathBuf), JsError> {
+        let pending = update.map_or_else(|| pending(sys), Ok)?;
         let archive = pending
             .archive
             .borrow()
@@ -2645,16 +2766,16 @@ mod native {
         target_os = "macos",
         windows
     ))]
-    async fn prepare_install(sys: System) -> Result<(), JsError> {
+    async fn prepare_install(sys: System, update: Option<Rc<Pending>>) -> Result<(), JsError> {
         enum Outcome {
             Installed(PathBuf),
             Deferred(nsh_updater::install::Staged, PathBuf),
         }
 
         let found = sys.locals.get::<Found>();
-        let _operation = begin(&found)?;
+        let _operation = begin(&found, Kind::Update).await?;
         wound_down(&found).await;
-        let (pending, archive) = downloaded_app(&sys)?;
+        let (pending, archive) = downloaded_app(&sys, update)?;
         let installation = pending.installation.clone();
         let version = pending.available.version.clone();
         let outcome = blocking({
@@ -2702,8 +2823,8 @@ mod native {
         target_os = "macos",
         windows
     ))]
-    pub(super) async fn install(sys: System) -> Result<(), JsError> {
-        prepare_install(sys).await?;
+    pub(super) async fn install(sys: System, update: Option<Rc<Pending>>) -> Result<(), JsError> {
+        prepare_install(sys, update).await?;
         // As `Application.restart()`: the app quits as the user's quit does
         // (storage written, windows closed), and the new version starts
         // once this process has exited (`crate::restart`).
@@ -2712,11 +2833,11 @@ mod native {
     }
 
     #[cfg(target_os = "android")]
-    pub(super) async fn install(sys: System) -> Result<(), JsError> {
+    pub(super) async fn install(sys: System, update: Option<Rc<Pending>>) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
-        let _operation = begin(&found)?;
+        let _operation = begin(&found, Kind::Update).await?;
         wound_down(&found).await;
-        let (pending, archive) = downloaded_app(&sys)?;
+        let (pending, archive) = downloaded_app(&sys, update)?;
         let Some(android) = android_updater() else {
             return Err(unavailable());
         };
@@ -2734,7 +2855,7 @@ mod native {
         windows,
         target_os = "android"
     )))]
-    pub(super) async fn install(_: System) -> Result<(), JsError> {
+    pub(super) async fn install(_: System, _: Option<Rc<Pending>>) -> Result<(), JsError> {
         Err(unavailable())
     }
 
@@ -2743,11 +2864,14 @@ mod native {
         target_os = "macos",
         windows
     ))]
-    pub(super) async fn install_on_quit(sys: System) -> Result<(), JsError> {
+    pub(super) async fn install_on_quit(
+        sys: System,
+        update: Option<Rc<Pending>>,
+    ) -> Result<(), JsError> {
         let found = sys.locals.get::<Found>();
-        let _operation = begin(&found)?;
+        let _operation = begin(&found, Kind::Update).await?;
         wound_down(&found).await;
-        let (pending, archive) = downloaded_app(&sys)?;
+        let (pending, archive) = downloaded_app(&sys, update)?;
         let installation = pending.installation.clone();
         // Keep any previously staged exit hook intact until the new stage
         // succeeds; set_at_exit below replaces and drops the superseded Staged.
@@ -2766,7 +2890,7 @@ mod native {
         target_os = "macos",
         windows
     )))]
-    pub(super) async fn install_on_quit(_: System) -> Result<(), JsError> {
+    pub(super) async fn install_on_quit(_: System, _: Option<Rc<Pending>>) -> Result<(), JsError> {
         Err(unavailable())
     }
     /// Whether the package this run's code came from is already the
@@ -2954,7 +3078,7 @@ mod native {
             let error = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap()
-                .block_on(install_on_quit(sys))
+                .block_on(install_on_quit(sys, None))
                 .unwrap_err();
             assert_eq!(error.code(), Some(codes::UNAVAILABLE));
         }
@@ -2984,8 +3108,8 @@ mod native {
                 installation,
             }));
             for error in [
-                rt.block_on(install(sys.clone())).unwrap_err(),
-                rt.block_on(install_on_quit(sys)).unwrap_err(),
+                rt.block_on(install(sys.clone(), None)).unwrap_err(),
+                rt.block_on(install_on_quit(sys, None)).unwrap_err(),
             ] {
                 assert_eq!(error.code(), Some("ERR_NSH_UPDATE_NOT_DOWNLOADED"));
                 assert_eq!(
@@ -3140,13 +3264,13 @@ mod native {
             let found = sys.locals.get::<Found>();
 
             *found.0.borrow_mut() = Some(make_pending("2.0.0", archive_v2));
-            rt.block_on(install_on_quit(sys.clone())).unwrap();
+            rt.block_on(install_on_quit(sys.clone(), None)).unwrap();
 
             *found.0.borrow_mut() = Some(make_pending("3.0.0", bad_v3));
-            assert!(rt.block_on(install_on_quit(sys.clone())).is_err());
+            assert!(rt.block_on(install_on_quit(sys.clone(), None)).is_err());
             // Nor does a failed install now: the update staged for the quit
             // is still the one that installs.
-            assert!(rt.block_on(install(sys.clone())).is_err());
+            assert!(rt.block_on(install(sys.clone(), None)).is_err());
 
             crate::restart::run_at_exit();
             assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
@@ -3221,7 +3345,7 @@ mod native {
                 installation,
             }));
 
-            rt.block_on(prepare_install(sys)).unwrap();
+            rt.block_on(prepare_install(sys, None)).unwrap();
 
             // Still running with the media file locked: old files remain untouched.
             assert_eq!(std::fs::read(&old_exe).unwrap(), b"1.0.0");
@@ -3345,7 +3469,7 @@ mod native {
             let found = sys.locals.get::<Found>();
 
             *found.0.borrow_mut() = Some(make_pending("2.0.0", archive_v2));
-            rt.block_on(install_on_quit(sys.clone())).unwrap();
+            rt.block_on(install_on_quit(sys.clone(), None)).unwrap();
             let stages_before = std::fs::read_dir(&dir.0)
                 .unwrap()
                 .flatten()
@@ -3385,7 +3509,7 @@ mod native {
             let guard = ChildGuard(Some(child));
 
             *found.0.borrow_mut() = Some(make_pending("3.0.0", archive_v3.clone()));
-            let err = rt.block_on(prepare_install(sys)).unwrap_err();
+            let err = rt.block_on(prepare_install(sys, None)).unwrap_err();
             let message = err.message();
             assert!(
                 message.contains("intro.mp4")
@@ -3414,16 +3538,483 @@ mod native {
             assert_eq!(std::fs::read(&video).unwrap(), b"video-v1");
         }
 
+        /// A [`Channels`] whose first request waits for the test, as a slow
+        /// server's does.
+        struct Slow {
+            channels: Channels,
+            answer: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl Slow {
+            /// The host, and what lets it answer (sent or dropped).
+            fn new() -> (Arc<Slow>, std::sync::mpsc::Sender<()>) {
+                let (answer, waits) = std::sync::mpsc::channel();
+                let host = Slow {
+                    channels: Channels(Default::default()),
+                    answer: std::sync::Mutex::new(Some(waits)),
+                };
+                (Arc::new(host), answer)
+            }
+        }
+
+        impl UpdaterHost for Slow {
+            fn config(&self) -> Option<Vec<u8>> {
+                self.channels.config()
+            }
+
+            fn get(&self, url: &str, from: u64, sink: UpdaterSink<'_>) -> Result<(), String> {
+                let waits = self.answer.lock().unwrap().take();
+                if let Some(waits) = waits {
+                    let _ = waits.recv();
+                }
+                self.channels.get(url, from, sink)
+            }
+        }
+
+        /// What the prompts of a desktop app showed, dismissed at once.
+        #[derive(Clone, Default)]
+        struct Shown {
+            executor: Rc<crate::element::Executor>,
+            /// The versions the prompt's window asked about.
+            windows: Rc<RefCell<Vec<UpdatePrompt>>>,
+            alerts: Rc<RefCell<Vec<String>>>,
+            runtime: Rc<crate::element::Runtime>,
+        }
+
+        impl Shown {
+            /// The app's tasks run until `done`, for at most ten seconds.
+            async fn until(&self, done: impl Fn() -> bool) {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !done() {
+                    assert!(std::time::Instant::now() < end, "the app waits forever");
+                    self.step().await;
+                }
+            }
+
+            /// Long enough for what waits on nothing to end.
+            async fn settle(&self) {
+                for _ in 0..20 {
+                    self.step().await;
+                }
+            }
+
+            /// Runs `work` to its end, its alerts dismissed.
+            async fn run(&self, work: impl Future<Output = ()> + 'static) {
+                let task = tokio::task::spawn_local(work);
+                self.until(|| task.is_finished()).await;
+                task.await.unwrap();
+            }
+
+            async fn step(&self) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                for action in self.executor.take_actions() {
+                    if let crate::element::Action::Dialog(dialog, answer) = action {
+                        self.alerts
+                            .borrow_mut()
+                            .push(dialog.title.unwrap_or_default());
+                        answer
+                            .borrow_mut()
+                            .deliver(crate::element::DialogReply::dismissed());
+                    }
+                }
+            }
+
+            fn alerts(&self) -> Vec<String> {
+                self.alerts.borrow().clone()
+            }
+
+            fn windows(&self) -> Vec<String> {
+                let windows = self.windows.borrow();
+                windows.iter().map(|p| p.version.clone()).collect()
+            }
+        }
+
+        /// Runs `work` as a desktop app's tasks.
+        fn in_app<F: Future<Output = ()>>(work: impl FnOnce(Shown) -> F) {
+            let shown = Shown::default();
+            let runtime = shown.runtime.clone();
+            runtime.set_services(shown.executor.clone());
+            runtime.set_environment(crate::element::Environment {
+                os: crate::platform::Os::Linux,
+                idiom: crate::platform::Idiom::Desktop,
+                ..Default::default()
+            });
+            let _entered = runtime.enter();
+            let windows = shown.windows.clone();
+            set_update_presenter(move |prompt| {
+                windows.borrow_mut().push(prompt.clone());
+                true
+            });
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(tokio::task::LocalSet::new().run_until(work(shown)));
+        }
+
+        /// `promptForUpdate`, as the VM of `sys` calls it.
+        async fn prompt_in(sys: System, options: UpdatePromptOptions) {
+            let prompts = sys.locals.get();
+            prompt::run(sys, prompts, options).await;
+        }
+
+        fn asks(channel: Option<&str>) -> UpdatePromptOptions {
+            UpdatePromptOptions {
+                channel: channel.map(str::to_owned),
+                ..Default::default()
+            }
+        }
+
+        fn checks(channel: Option<&str>) -> UpdateCheckOptions {
+            UpdateCheckOptions {
+                channel: channel.map(str::to_owned),
+                ..Default::default()
+            }
+        }
+
+        /// "Check for Updates…" while the check at startup waits for a slow
+        /// server: the user hears what the source says, not that a check
+        /// runs.
+        #[test]
+        fn a_prompt_waits_for_the_check_in_progress() {
+            for (channel, alerts, windows) in [
+                (None, &["You're up to date!"][..], &[][..]),
+                (Some("beta"), &[], &["1.1.0-beta.1"]),
+            ] {
+                in_app(async |shown| {
+                    let (host, answer) = Slow::new();
+                    let sys = System::default().with_updater(Some(host));
+                    let startup = tokio::task::spawn_local(check(sys.clone(), checks(channel)));
+                    shown.settle().await;
+                    let asked = tokio::task::spawn_local(prompt_in(sys, asks(channel)));
+                    shown.settle().await;
+                    assert_eq!(shown.alerts(), [""; 0]);
+                    assert!(!startup.is_finished() && !asked.is_finished());
+                    answer.send(()).unwrap();
+                    shown.until(|| asked.is_finished()).await;
+                    assert!(startup.await.unwrap().is_ok());
+                    assert_eq!(shown.alerts(), alerts);
+                    assert_eq!(shown.windows(), windows);
+                });
+            }
+        }
+
+        /// Choosing the menu item again and again during one check gives one
+        /// answer, and a quiet check leaves the answer to the user's own.
+        #[test]
+        fn prompts_in_progress_give_one_answer() {
+            in_app(async |shown| {
+                let (host, answer) = Slow::new();
+                let sys = System::default().with_updater(Some(host.clone()));
+                let quiet = asks(Some("beta")).quiet(true);
+                let startup = tokio::task::spawn_local(prompt_in(sys.clone(), quiet.clone()));
+                shown.settle().await;
+                let asked = tokio::task::spawn_local(prompt_in(sys.clone(), asks(Some("beta"))));
+                shown.settle().await;
+                for options in [asks(Some("beta")), quiet] {
+                    prompt_in(sys.clone(), options).await;
+                }
+                assert_eq!(shown.windows(), [""; 0]);
+                drop(answer);
+                shown
+                    .until(|| startup.is_finished() && asked.is_finished())
+                    .await;
+                assert_eq!(shown.windows(), ["1.1.0-beta.1"]);
+                assert_eq!(shown.alerts(), [""; 0]);
+                // Two checks, each a manifest and its signature.
+                assert_eq!(host.channels.0.lock().unwrap().len(), 4);
+                // Nothing is left behind: the next one checks again.
+                shown.run(prompt_in(sys, asks(None))).await;
+                assert_eq!(shown.alerts(), ["You're up to date!"]);
+            });
+        }
+
+        /// A Rust app's calls give one answer too.
+        #[test]
+        fn a_rust_apps_prompts_give_one_answer() {
+            in_app(async |shown| {
+                let (host, answer) = Slow::new();
+                shown.runtime.set_updater(Some(host));
+                let ask = || tokio::task::spawn_local(prompt_for_update(asks(None)));
+                let asked = [ask(), ask()];
+                shown.settle().await;
+                drop(answer);
+                shown
+                    .until(|| asked.iter().all(|asked| asked.is_finished()))
+                    .await;
+                assert_eq!(shown.alerts(), ["You're up to date!"]);
+            });
+        }
+
+        /// While an update downloads there is nothing to check: the user
+        /// gets the prompt that downloads it back, or hears about a download
+        /// that has no window.
+        #[test]
+        fn a_prompt_says_that_an_update_is_in_progress() {
+            in_app(async |shown| {
+                let sys =
+                    System::default().with_updater(Some(Arc::new(Channels(Default::default()))));
+                let found = sys.locals.get::<Found>();
+                // The app's own download.
+                let download = begin(&found, Kind::Update).await.unwrap();
+                prompt_in(sys.clone(), asks(None).quiet(true)).await;
+                assert_eq!(shown.alerts(), [""; 0]);
+                shown.run(prompt_in(sys, asks(None))).await;
+                assert_eq!(shown.alerts(), ["Update in Progress"]);
+                assert_eq!(shown.windows(), [""; 0]);
+                drop(download);
+            });
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        /// An update `host` serves, found by a check.
+        fn pending_from(host: Arc<dyn UpdaterHost>, dir: &TempDir) -> Rc<Pending> {
+            let dir = dir.path();
+            let root = dir.join("app");
+            let mut available = Available::default();
+            available.url = "https://x.dev/a.tar.gz".into();
+            Rc::new(Pending {
+                host,
+                available,
+                dir: dir.join("updates"),
+                archive: RefCell::new(None),
+                installation: nsh_updater::install::Installation::directory(
+                    &root,
+                    &root.join("App"),
+                )
+                .unwrap(),
+            })
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn a_prompt_that_downloads_comes_back() {
+            in_app(async |shown| {
+                let sys =
+                    System::default().with_updater(Some(Arc::new(Channels(Default::default()))));
+                prompt_in(sys.clone(), asks(Some("beta"))).await;
+                let mut asked = shown.windows.borrow()[0].clone();
+                let dir = TempDir::new("prompt-downloads");
+                let (host, answer) = Slow::new();
+                asked.update = Some(pending_from(host, &dir));
+                let download = tokio::task::spawn_local(asked.download(|_, _| {}));
+                shown.settle().await;
+                prompt_in(sys.clone(), asks(Some("beta"))).await;
+                assert_eq!(shown.windows(), ["1.1.0-beta.1"; 2]);
+                // Cancelled, it is no longer the one that downloads.
+                download.abort();
+                drop(answer);
+                shown.until(|| download.is_finished()).await;
+                let found = sys.locals.get::<Found>();
+                let _busy = begin(&found, Kind::Update).await.unwrap();
+                shown.run(prompt_in(sys.clone(), asks(Some("beta")))).await;
+                assert_eq!(shown.windows().len(), 2);
+                assert_eq!(shown.alerts(), ["Update in Progress"]);
+            });
+        }
+
         #[test]
         fn operations_are_serial_and_release_on_error_or_cancellation() {
+            use futures_util::FutureExt as _;
+
             let found = Found::default();
-            let operation = begin(&found).unwrap();
-            assert!(begin(&found).is_err());
-            drop(operation);
-            let operation = begin(&found).unwrap();
-            assert!(begin(&found).is_err());
-            drop(operation);
-            assert!(begin(&found).is_ok());
+            let start = |kind| begin(&found, kind).now_or_never();
+            for _ in 0..2 {
+                // A download or an install refuses every other operation.
+                let operation = start(Kind::Update).unwrap().unwrap();
+                assert!(start(Kind::Update).unwrap().is_err());
+                assert!(start(Kind::Check).unwrap().is_err());
+                drop(operation);
+                // A check has them wait.
+                let operation = start(Kind::Check).unwrap().unwrap();
+                assert!(start(Kind::Check).is_none());
+                let mut waits = Box::pin(begin(&found, Kind::Update));
+                assert!(waits.as_mut().now_or_never().is_none());
+                drop(operation);
+                assert!(waits.now_or_never().unwrap().is_ok());
+            }
+            assert!(start(Kind::Check).unwrap().is_ok());
+        }
+
+        /// A download that waited for a check does not get what the check
+        /// put in the place of the update the user accepted.
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn a_download_refuses_an_update_a_check_replaced() {
+            use futures_util::FutureExt as _;
+
+            let dir = TempDir::new("replaced");
+            let sys = System::default();
+            let found = sys.locals.get::<Found>();
+            *found.0.borrow_mut() =
+                Some(pending_from(Arc::new(Channels(Default::default())), &dir));
+            let check = begin(&found, Kind::Check).now_or_never().unwrap().unwrap();
+            let mut waits = Box::pin(download(sys.clone(), None, None));
+            assert!(waits.as_mut().now_or_never().is_none());
+            *found.0.borrow_mut() =
+                Some(pending_from(Arc::new(Channels(Default::default())), &dir));
+            drop(check);
+            let error = waits.now_or_never().unwrap().unwrap_err();
+            assert_eq!(error.message(), changed().message());
+        }
+
+        /// The releases of a packaged app, the last one in the manifest.
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+        #[derive(Default)]
+        struct Releases(std::sync::Mutex<Vec<(&'static str, Vec<u8>)>>);
+
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+        impl Releases {
+            const CONFIG: &str = r#"{"id":"dev.noop.app","version":"1.0.0","github":"x/app"}"#;
+
+            /// Publishes `version`, whose executable says which it is.
+            fn publish(&self, version: &'static str, dir: &TempDir) {
+                let archive = dir.path().join("release.zip");
+                write_stored_zip(&archive, &[("app/App", version.as_bytes(), 0o100755)]);
+                let bytes = std::fs::read(&archive).unwrap();
+                self.0.lock().unwrap().push((version, bytes));
+            }
+        }
+
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+        impl UpdaterHost for Releases {
+            fn config(&self) -> Option<Vec<u8>> {
+                Some(Self::CONFIG.into())
+            }
+
+            fn get(&self, url: &str, _: u64, sink: UpdaterSink<'_>) -> Result<(), String> {
+                let releases = self.0.lock().unwrap().clone();
+                let archive = releases.iter().find(|(version, _)| url.ends_with(version));
+                let body = match archive {
+                    Some((_, archive)) => archive.clone(),
+                    None => {
+                        let (version, archive) = releases.last().unwrap();
+                        let asset = serde_json::json!({
+                            "url": version,
+                            "sha256": nsh_updater::sha256(archive),
+                            "size": archive.len(),
+                        });
+                        let mut platforms = serde_json::Map::new();
+                        platforms.insert(nsh_updater::platform(), asset);
+                        let manifest = serde_json::json!({
+                            "id": "dev.noop.app", "version": version, "platforms": platforms,
+                        });
+                        serde_json::to_vec(&manifest).unwrap()
+                    }
+                };
+                sink(0, &body, Some(body.len() as u64))
+            }
+        }
+
+        /// The prompt's window installs the version it shows, whatever the
+        /// app's own checks find and download while it is open.
+        #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+        #[test]
+        fn a_prompt_installs_the_version_it_shows() {
+            // Only an installed app finds an update it can install: this
+            // executable runs again as one, once for each stage of the
+            // window at which the app checks. In the last one the app then
+            // installs what its own check found.
+            const STAGE: &str = "NSH_TEST_PROMPT_STAGE";
+            let Some(stage) = std::env::var_os(STAGE) else {
+                let this = std::env::current_exe().unwrap();
+                for (stage, installed) in [
+                    ("asks", "1.1.0"),
+                    ("ready", "1.1.0"),
+                    ("app downloads", "1.1.0"),
+                    ("app installs", "1.2.0"),
+                ] {
+                    // Beside the executable, which is too large to copy.
+                    let dir = format!("prompt-installs-{}", std::process::id());
+                    let dir = TempDir(this.with_file_name(dir));
+                    let root = dir.path().join("app");
+                    let assets = root.join("nsh/assets");
+                    std::fs::create_dir_all(&assets).unwrap();
+                    std::fs::write(root.join("nsh/app.json"), r#"{"id":"dev.noop.app"}"#).unwrap();
+                    std::fs::write(assets.join(nsh_updater::CONFIG_ASSET), Releases::CONFIG)
+                        .unwrap();
+                    let exe = root.join("App");
+                    std::fs::hard_link(&this, &exe).unwrap();
+                    let out = std::process::Command::new(&exe)
+                        .args([
+                            "--exact",
+                            "runtime::updater::native::tests::a_prompt_installs_the_version_it_shows",
+                            "--nocapture",
+                        ])
+                        .env(STAGE, stage)
+                        .output()
+                        .unwrap();
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    assert!(
+                        out.status.success() && stdout.contains("1 passed"),
+                        "{stage}: stdout={stdout} stderr={}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    // The executable itself, were nothing installed: too
+                    // long to print.
+                    let now = std::fs::read(&exe).unwrap();
+                    assert!(now == installed.as_bytes(), "{stage}: not {installed}");
+                }
+                return;
+            };
+            in_app(async |shown| {
+                let dir = TempDir::new("prompt-installs-data");
+                let releases = Arc::new(Releases::default());
+                let mut sys = System::default().with_updater(Some(releases.clone()));
+                sys.data_dir = Some(dir.path().to_owned());
+                releases.publish("1.1.0", &dir);
+                shown.run(prompt_in(sys.clone(), asks(None))).await;
+                assert_eq!(shown.alerts(), [""; 0]);
+                let window = shown.windows.borrow()[0].clone();
+                assert_eq!(window.version, "1.1.0");
+                let ready = stage == "ready" || stage == "app downloads";
+                if ready {
+                    window.download(|_, _| {}).await.unwrap();
+                }
+                releases.publish("1.2.0", &dir);
+                let newer = check(sys.clone(), checks(None)).await.unwrap().unwrap();
+                assert_eq!(newer.version, "1.2.0");
+                if stage == "app downloads" || stage == "app installs" {
+                    download(sys.clone(), None, None).await.unwrap();
+                }
+                if !ready {
+                    window.download(|_, _| {}).await.unwrap();
+                }
+                if stage == "app installs" {
+                    install_on_quit(sys, None).await.unwrap();
+                } else {
+                    window.install_on_quit().await.unwrap();
+                }
+            });
+            crate::restart::run_at_exit();
+        }
+
+        /// Cancelling a download that waits for a check ends it at once.
+        #[test]
+        fn a_download_that_waits_for_a_check_can_be_cancelled() {
+            use futures_util::FutureExt as _;
+
+            let sys = System::default();
+            let found = sys.locals.get::<Found>();
+            let _check = begin(&found, Kind::Check).now_or_never().unwrap().unwrap();
+            let signal = AbortSignal::default();
+            let mut waits = Box::pin(download(sys, None, Some(signal.clone())));
+            assert!(waits.as_mut().now_or_never().is_none());
+            signal.abort();
+            let error = waits.now_or_never().unwrap().unwrap_err();
+            assert_eq!(error.message(), aborted().message());
         }
 
         struct TempDir(PathBuf);
@@ -4208,7 +4799,7 @@ mod native {
             std::fs::write(dir.path().join("next-keep.nshpkg.part"), b"keep-pkg").unwrap();
             std::fs::write(dir.path().join("next-keep.nshpkg.part.lock"), b"").unwrap();
 
-            cleanup_stale_downloads(dir.path(), "download-keep.part", "download-keep");
+            cleanup_stale_downloads(dir.path(), "download-keep.part", "download-keep", &[]);
             assert!(!dir.path().join("download-old.part").exists());
             assert!(!dir.path().join("download-old.part.lock").exists());
             assert!(!dir.path().join("download-old").exists());
@@ -5523,6 +6114,8 @@ mod native {
 /// without the `updater` feature.
 #[cfg(any(target_arch = "wasm32", not(feature = "updater")))]
 mod native {
+    use std::rc::Rc;
+
     use super::*;
 
     /// Fails when the app ships an update configuration a native runtime
@@ -5548,6 +6141,21 @@ mod native {
         Ok(())
     }
 
+    /// No check finds an update to install.
+    pub(super) enum Pending {}
+
+    pub(super) fn found(_: &System) -> Option<Rc<Pending>> {
+        None
+    }
+
+    pub(super) async fn download_held(
+        _: System,
+        _: Rc<Pending>,
+        _: Option<Box<dyn Fn(UpdateProgress)>>,
+    ) -> Result<(), JsError> {
+        Err(unavailable())
+    }
+
     pub(super) async fn check(
         sys: System,
         _: UpdateCheckOptions,
@@ -5558,6 +6166,10 @@ mod native {
 
     pub(super) async fn shipped(_: &System) -> (Option<String>, Option<String>) {
         (None, None)
+    }
+
+    pub(super) fn updating(_: &System) -> bool {
+        false
     }
 
     pub(super) async fn download(
@@ -5571,11 +6183,11 @@ mod native {
         Err(unavailable())
     }
 
-    pub(super) async fn install(_: System) -> Result<(), JsError> {
+    pub(super) async fn install(_: System, _: Option<Rc<Pending>>) -> Result<(), JsError> {
         Err(unavailable())
     }
 
-    pub(super) async fn install_on_quit(_: System) -> Result<(), JsError> {
+    pub(super) async fn install_on_quit(_: System, _: Option<Rc<Pending>>) -> Result<(), JsError> {
         Err(unavailable())
     }
 

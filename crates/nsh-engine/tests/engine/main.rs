@@ -81,6 +81,7 @@ mod rust_touch;
 mod shader;
 mod share_text;
 mod shutdown;
+mod sounds;
 mod split;
 mod split_view;
 mod storage;

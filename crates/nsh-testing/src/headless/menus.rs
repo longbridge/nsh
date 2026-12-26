@@ -163,17 +163,33 @@ impl Headless {
             .screen
             .bounds_in_root(target)
             .ok_or_else(|| format!("`{selector}` is not on screen"))?;
+        let visible = self.screen.visible_bounds_in_root(target);
         let page = match at {
             Some(at) => self
                 .screen
                 .point_in_root(target, at)
                 .unwrap_or(bounds.origin + at),
-            // The part of the view that is visible, as a press lands.
-            None => match self.screen.visible_bounds_in_root(target) {
-                Some(visible) if !visible.contains(&bounds.center()) => visible.center(),
-                _ => bounds.center(),
-            },
+            // The middle of the view where it is drawn, or of the part of it
+            // that is visible, as a press lands.
+            None => {
+                let middle = self
+                    .screen
+                    .drawn_center(target)
+                    .unwrap_or_else(|| bounds.center());
+                match visible {
+                    Some(visible) if !visible.contains(&middle) => visible.center(),
+                    _ => middle,
+                }
+            }
         };
+        // What is drawn over its control there takes the click, as it takes a
+        // press.
+        let control = self.screen.button_target(target);
+        if (at.is_some() || visible.is_some() || bounds.is_empty())
+            && self.screen.routed_press(control, page).is_none()
+        {
+            self.uncovered(control, selector, page)?;
+        }
         self.activate_window_of(target);
         // The back button goes back, as browsers do: on the desktops' hosts
         // as it goes down, on the web the page's history when it has one.
@@ -187,16 +203,8 @@ impl Headless {
             false
         };
         for id in self.screen.mouse_up_targets(target) {
-            let origin = self
-                .screen
-                .bounds_in_root(id)
-                .map_or(Default::default(), |b| b.origin);
-            let event = MouseEvent::released(
-                point(page.x - origin.x, page.y - origin.y),
-                page,
-                self.held,
-                button,
-            );
+            let inside = self.screen.local_point(id, page).unwrap_or_default();
+            let event = MouseEvent::released(inside, page, self.held, button);
             self.send(id, EventKind::MouseUp, EventPayload::Mouse(event));
         }
         if !consumed
@@ -205,17 +213,9 @@ impl Headless {
         {
             let sequence = nsh_core::input::next_aux_sequence();
             for id in self.screen.aux_click_targets(target) {
-                let origin = self
-                    .screen
-                    .bounds_in_root(id)
-                    .map_or(Default::default(), |b| b.origin);
-                let event = nsh_core::AuxClickEvent::new(
-                    point(page.x - origin.x, page.y - origin.y),
-                    page,
-                    self.held,
-                    aux,
-                )
-                .with_press_target(sequence, target);
+                let inside = self.screen.local_point(id, page).unwrap_or_default();
+                let event = nsh_core::AuxClickEvent::new(inside, page, self.held, aux)
+                    .with_press_target(sequence, target);
                 self.send(id, EventKind::AuxClick, EventPayload::AuxClick(event));
             }
         }

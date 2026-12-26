@@ -43,6 +43,8 @@ import java.util.List;
  */
 final class Picker {
     private static final String TAG = "nsh";
+    /** A picked image larger than this is left out ({@code nsh_core::picker::MAX_PICKED_FILE_BYTES}). */
+    private static final int MAX_IMAGE_BYTES = 512 << 20;
     private static final String FRAGMENT = "com.longbridge.nsh.Picker";
 
     /** What a pick asks ({@code nsh_core::picker::PickRequest}). */
@@ -241,7 +243,8 @@ final class Picker {
                         uri = android.provider.DocumentsContract.buildDocumentUriUsingTree(uri,
                                 android.provider.DocumentsContract.getTreeDocumentId(uri));
                     }
-                    paths.add(copyDocument(resolver, uri, root, request.folders).getAbsolutePath());
+                    paths.add(copyDocument(resolver, uri, root, request.folders ? new java.util.HashSet<>() : null)
+                            .getAbsolutePath());
                 }
             }
             answerPaths(request, paths, null);
@@ -252,25 +255,28 @@ final class Picker {
         }
     }
 
+    /** {@code folders}: the ids of the folders {@code uri} is in, when it is of a picked tree (else null). */
     private static java.io.File copyDocument(ContentResolver resolver, Uri uri, java.io.File parent,
-            boolean tree) throws Exception {
+            java.util.Set<String> folders) throws Exception {
         String name = displayName(resolver, uri);
         // Provider names are untrusted path components.
         if (name.isEmpty() || name.equals(".") || name.equals("..") || name.indexOf('/') >= 0
                 || name.indexOf('\\') >= 0) throw new java.io.IOException("invalid document name");
         java.io.File file = new java.io.File(parent, name);
-        if (tree && android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(resolver.getType(uri))) {
+        if (folders != null && android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(resolver.getType(uri))) {
+            String id = android.provider.DocumentsContract.getDocumentId(uri);
+            PickedPaths.enter(folders, id);
             if (!file.mkdir()) throw new java.io.IOException("cannot create picked folder");
-            Uri children = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(uri,
-                    android.provider.DocumentsContract.getDocumentId(uri));
+            Uri children = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(uri, id);
             try (Cursor cursor = resolver.query(children,
                     new String[] {android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID}, null, null, null)) {
                 if (cursor == null) throw new java.io.IOException("cannot read picked folder");
                 while (cursor.moveToNext()) {
                     copyDocument(resolver, android.provider.DocumentsContract.buildDocumentUriUsingTree(uri,
-                            cursor.getString(0)), file, true);
+                            cursor.getString(0)), file, folders);
                 }
             }
+            folders.remove(id);
         } else {
             try (InputStream in = resolver.openInputStream(uri)) {
                 PickedPaths.copy(in, file);
@@ -501,21 +507,9 @@ final class Picker {
         }
         try (InputStream in = resolver.openInputStream(uri)) {
             if (in == null) return null;
-            if (length > 0 && length < Integer.MAX_VALUE) {
-                byte[] bytes = new byte[(int) length];
-                int read = 0;
-                for (int n; read < bytes.length && (n = in.read(bytes, read, bytes.length - read)) > 0; ) read += n;
-                if (read == bytes.length && in.read() < 0) return bytes;
-                ByteArrayOutputStream out = new ByteArrayOutputStream(read + 64 * 1024);
-                out.write(bytes, 0, read);
-                byte[] buffer = new byte[64 * 1024];
-                for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
-                return out.toByteArray();
-            }
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buffer = new byte[64 * 1024];
-            for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
-            return out.toByteArray();
+            return PickedPaths.readAll(in, length, MAX_IMAGE_BYTES);
+        } catch (OutOfMemoryError e) {
+            throw new java.io.IOException("no memory for the picked image", e);
         }
     }
 

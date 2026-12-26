@@ -293,7 +293,7 @@ fn ready(surface: &Rc<Surface>) {
         Ok(mut gpu) => gpu
             .views
             .as_mut()
-            .map(GpuViews::take_events)
+            .map(GpuViews::take_view_events)
             .unwrap_or_default(),
         // Re-schedule instead of dropping a coalesced wake if a nested runloop
         // currently holds `surface.gpu`.
@@ -311,13 +311,9 @@ fn ready(surface: &Rc<Surface>) {
     start(surface);
 }
 
-fn send_events(surface: &Surface, events: Vec<(NodeId, Arc<str>, JsonValue)>) {
-    for (id, name, data) in events {
-        surface.event(
-            id,
-            EventKind::NativeEvent,
-            EventPayload::Native { name, data },
-        );
+fn send_events(surface: &Surface, events: Vec<(NodeId, EventKind, EventPayload)>) {
+    for (id, kind, payload) in events {
+        surface.event(id, kind, payload);
     }
 }
 
@@ -338,7 +334,7 @@ fn start(surface: &Rc<Surface>) {
                 let events = gpu
                     .views
                     .as_mut()
-                    .map(GpuViews::take_events)
+                    .map(GpuViews::take_view_events)
                     .unwrap_or_default();
                 let more = gpu.views.as_ref().is_some_and(GpuViews::wants_frame);
                 (events, more)
@@ -381,7 +377,7 @@ fn frame(surface: &Rc<Surface>) -> bool {
                 views.with_frame(*id, |f| crate::shader::show_pixels(layer, f));
             }
         }
-        views.take_events()
+        views.take_view_events()
     };
     send_events(surface, events);
     surface
