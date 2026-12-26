@@ -1054,6 +1054,52 @@ diff --git a/b.rs b/b.rs
     see(&mut app, "new a");
 }
 
+#[test]
+fn a_mode_only_patch_shows_the_path_and_both_modes() {
+    let patch = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ..texts("", "")
+    });
+    see(&mut app, "100644 → 100755  run.sh");
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 0 0 0");
+}
+
+#[test]
+fn file_summaries_collapse_with_the_file_and_stay_out_of_the_code() {
+    let patch = "\
+diff --git a/a.rs b/a.rs
+new file mode 100644
+diff --git a/icon.png b/icon.png
+Binary files a/icon.png and b/icon.png differ
+diff --git a/b.rs b/b.rs
+--- a/b.rs
++++ b/b.rs
+@@ -1 +1 @@
+-before
++after
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        layout: DiffLayout::Unified,
+        custom_header: true,
+        ..texts("", "")
+    });
+    see(&mut app, "A 100644");
+    see(&mut app, "Bin");
+    assert_eq!(count(&app, "a.rs"), 1);
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 1 1 1");
+    mouse(&mut app, "text:after");
+    app.press_key("mod+a").unwrap();
+    assert_eq!(copy(&mut app), "before\nafter");
+    app.press("id:toggle-a").unwrap();
+    see(&mut app, "Toggled 0 true");
+    assert!(!app.shows("A 100644"));
+    assert!(app.shows("a.rs") && app.shows("Bin"));
+}
+
 /// Sixty lines, lines 10 and 50 changed: two hunks, 17 rows collapsed.
 fn two_far_changes() -> HarnessProps {
     let old = numbered(60);

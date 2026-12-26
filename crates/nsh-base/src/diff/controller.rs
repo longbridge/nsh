@@ -604,7 +604,7 @@ impl State {
                         Some(_) => count(&self.new, *new) as u32,
                         None => count(&self.old, *old) as u32,
                     },
-                    Row::Separator { .. } | Row::File { .. } => 1,
+                    Row::Separator { .. } | Row::File { .. } | Row::Summary { .. } => 1,
                 })
                 .collect()
         };

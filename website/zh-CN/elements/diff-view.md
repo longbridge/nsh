@@ -79,6 +79,8 @@ const PATCH = `diff --git a/src/total.rs b/src/total.rs
 
 包含多个文件的补丁把每个文件显示在一个标题行之下：默认显示它的路径（重命名时为 `旧 → 新`）、新增和删除的行数，以及 `▾`；点击标题会把文件折叠到只剩标题（`▸`），或重新展开。`renderFileHeader` 按应用的方式绘制标题（只有一个文件的补丁也会显示标题），并告诉它这个文件（`DiffFile`）：`index`、`path`、`oldPath`（重命名或复制的来源）、`status`（`"modified"`、`"added"`、`"deleted"`、`"renamed"`、`"copied"`）、`binary`（补丁中没有它的行）、`added`、`deleted`、`hunks`、`firstHunk` 和 `collapsed`。应用的标题调用 ref 的 `toggleFile(path)`；`collapseFile` 和 `expandFile` 设置折叠状态，每次变化都由 `onFileToggle({ file })` 报告。新的 `patch` 仍包含某个已折叠的文件时，它保持折叠。
 
+如果 Git 补丁里某个文件有改动却没有 hunk，`DiffView` 会显示一行摘要。例如，`100644 → 100755` 表示文件获得了执行权限。摘要沿用 Git 的标记：`A` 表示新增，`D` 表示删除，`R` 表示重命名，`C` 表示复制，`Bin` 表示二进制文件。`R` 或 `C` 后的数字是补丁给出的相似度百分比。摘要显示在文件标题下方，随文件一起折叠。没有标题时，摘要中会带上路径。复制代码时不包含摘要。
+
 改动跨文件按顺序计数：一个文件的改动是第 `firstHunk` 到第 `firstHunk + hunks - 1` 处，`goToHunk`、`renderHunkActions` 和 `hunks()` 都用这个序号（`DiffHunk` 的 `file` 是它所在文件的序号，它的行号在该文件中计数），`stats()` 是所有文件之和。`goToHunk` 会先展开已折叠的文件。
 
 ```tsx
@@ -625,7 +627,7 @@ const drafting = signal<DiffLineRange | null>(null);
 | `lineSelected` | 覆盖在选中各行所在一侧的行上 | 主题的选区颜色（与 `Editor` 的选区一致） |
 | `annotation` | 一条批注的盒子，在所在行的下方 | 横跨所在行的一侧 |
 | `addAnnotation` | 添加控件的盒子，与行号栏同宽、一行高 | 控件在它的右侧 |
-| `fileHeader` | 补丁中一个文件的标题 | `secondary` 底色上的路径和行数，下方一条 `border` 线 |
+| `fileHeader` | 补丁中的文件标题和摘要 | 标题在 `secondary` 底色上显示路径和行数，下方一条 `border` 线。摘要底色为 `background`，文字为 `muted-foreground` |
 
 <a id="props"></a>
 
