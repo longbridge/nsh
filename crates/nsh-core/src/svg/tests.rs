@@ -398,7 +398,7 @@ fn svg_safety_file_hrefs_are_not_read() {
         in_dir(usvg::Resolvers::default()),
         "the sentinel is reachable relatively"
     );
-    assert!(!in_dir(resolvers(false)), "the resolver reads nothing");
+    assert!(!in_dir(resolvers()), "the resolver reads nothing");
     assert!(
         transparent(&rasterize(&relative, 10).unwrap()),
         "relative path"
@@ -996,7 +996,7 @@ fn svg_a_glow_over_a_4k_canvas_draws() {
     let tree = parse_with(
         doc.as_bytes(),
         &usvg::Options::default(),
-        &super::resolvers(false),
+        &super::resolvers(),
     )
     .unwrap();
     let pixels =
@@ -1189,7 +1189,7 @@ fn svg_text_draws_with_the_font_database() {
     let fonts = usvg::FontdbResolver::new(move || fontdb);
     let resolvers = usvg::Resolvers {
         font: &fonts,
-        ..resolvers(false)
+        ..resolvers()
     };
     let options = usvg::Options {
         font_family: "Pacifico".into(),
