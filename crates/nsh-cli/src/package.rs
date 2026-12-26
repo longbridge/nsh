@@ -2840,7 +2840,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             return crate::windows::package(&options, config, &name, &id, &built);
         }
         PackageTarget::Web => {
-            return crate::web::package(&options, config, &name, &id, &built);
+            return crate::web::package(&options, config, &name, &id, built);
         }
         PackageTarget::Tui => unreachable!("packaged above"),
         PackageTarget::Gpui => unreachable!("refused above"),

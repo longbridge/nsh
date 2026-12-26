@@ -51,6 +51,7 @@ use crate::{
 };
 
 mod compress;
+mod extensions;
 mod prune;
 mod split;
 
@@ -91,7 +92,7 @@ pub(crate) fn package(
     config: &AppConfig,
     name: &str,
     id: &str,
-    built: &Built,
+    mut built: Built,
 ) -> anyhow::Result<()> {
     // Before the runtime is built and the previous package removed.
     let base = page_base(config.web.base.as_deref())?;
@@ -113,6 +114,15 @@ pub(crate) fn package(
     // and the app's own UI sets it does not use are left out.
     let linkable =
         fs::read(&runtime.wasm).with_context(|| format!("read {}", runtime.wasm.display()))?;
+    let exports = prune::exports(&linkable)?;
+    let extensions = extensions::add(
+        &crate::package::config_dir(options.entry),
+        config,
+        id,
+        &exports,
+        &mut built,
+    )?;
+    let built = &built;
     // A runtime whose crates call JS through wasm-bindgen: it runs on the
     // main module once it is split ([`link`]).
     let bindgen = crate::bindgen::needs(&linkable)
@@ -172,18 +182,18 @@ pub(crate) fn package(
     // An app with Rust components of its own has a runtime built for it,
     // linkable as nsh's own, with a gate per UI set (`nsh_ui_set_*`).
     let (linked, glue, has_math, has_emoji) = {
-        let plan = if shared {
+        let mut plan = if shared {
             GatePlan::of_shared(built)
         } else {
             GatePlan::of(built)
         };
+        plan.place_woff_files(built, &extensions.woff, true);
         if let Some(whole) = &plan.whole {
             ui::warn(whole);
         }
         for warning in plan.warnings() {
             ui::warn(warning);
         }
-        let exports = prune::exports(&linkable)?;
         // `EmojiPicker`'s emoji, fetched by the first picker, wherever it is.
         let has_emoji = exports.iter().any(|e| e == EMOJI_GATE)
             && (plan.main.iter().any(|g| g == EMOJI_GATE) || plan.lazy().contains(&EMOJI_GATE));
@@ -258,13 +268,20 @@ pub(crate) fn package(
     } = modules;
     let mut assets = serde_json::Map::new();
     let mut fonts = Vec::new();
+    let mut publish_asset = |path: String, bytes: &[u8]| -> anyhow::Result<()> {
+        let url = site.add(&format!("assets/{path}"), bytes)?;
+        if is_font(&path) {
+            fonts.push(path.clone());
+        }
+        assets.insert(path, url.into());
+        Ok(())
+    };
     for asset in built.assets_for(Some(nsh_core::platform::Os::Web)) {
         let bytes = fs::read(&asset.source).with_context(|| format!("read {}", asset.path))?;
-        let url = site.add(&format!("assets/{}", asset.path), &bytes)?;
-        if is_font(&asset.path) {
-            fonts.push(asset.path.clone());
-        }
-        assets.insert(asset.path.clone(), url.into());
+        publish_asset(asset.path.clone(), &bytes)?;
+    }
+    for (path, bytes) in extensions.assets {
+        publish_asset(path, &bytes)?;
     }
     // The page imports it as it is: one module, its imports absolute URLs.
     let host = match &config.web.host {
@@ -303,6 +320,9 @@ pub(crate) fn package(
         "entryChunks": built.entry_imports,
         "host": host.map(|host| site.module(&host)),
     });
+    if !extensions.list.is_empty() {
+        app["extensions"] = extensions.list.into();
+    }
     if let Some(glue) = &glue {
         app["glue"] = glue.as_str().into();
     }
@@ -1513,7 +1533,15 @@ impl GatePlan {
             .filter(|asset| is_font(&asset.path) && is_woff_file(&asset.source))
             .map(|asset| asset.path.clone())
             .collect();
-        let (eager, by_chunk) = font_loads(&woff, &built.code, &built.chunks);
+        self.place_woff_files(built, &woff, per_chunk);
+        self.woff_later = built.rust_root || uses.iter().any(|u| registers_fonts(u, app_sets));
+    }
+
+    fn place_woff_files(&mut self, built: &Built, woff: &[String], per_chunk: bool) {
+        if woff.is_empty() || self.main.iter().any(|g| g == WOFF_GATE) {
+            return;
+        }
+        let (eager, by_chunk) = font_loads(woff, &built.code, &built.chunks);
         let at_start = !eager.is_empty()
             || by_chunk
                 .keys()
@@ -1528,7 +1556,6 @@ impl GatePlan {
                 gates.push(WOFF_GATE.to_owned());
             }
         }
-        self.woff_later = built.rust_root || uses.iter().any(|u| registers_fonts(u, app_sets));
     }
 
     /// Every gate some chunk loads later, each once, sorted.

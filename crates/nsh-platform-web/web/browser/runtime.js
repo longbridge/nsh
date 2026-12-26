@@ -107,7 +107,7 @@ export function createBrowserHost(player) {
     // their files (a published app's, `web::publish_modules`), so the realm
     // needs no import map and no blob URL, which a strict `script-src`
     // refuses; its chunk loader still maps chunk ids to `chunks`.
-    async run(entry, { appId = "", capabilities = "", imports: moduleMap = {}, chunks = {}, nativeExports = {}, linked = false, params } = {}, owned = []) {
+    async run(entry, { appId = "", capabilities = "", imports: moduleMap = {}, chunks = {}, extensions = [], nativeExports = {}, linked = false, params } = {}, owned = []) {
       if (current?.stopping) throw new Error("cannot start an app during disposal");
       const [width, height] = player.reset();
       let values;
@@ -370,6 +370,7 @@ export function createBrowserHost(player) {
           return hot.hot;
         } });
         for (const [specifier, namespace] of Object.entries(env.modules)) namespaces.set(specifier, namespace);
+        namespaces.set("nsh/extensions", { Extensions: scope.createExtensions(extensions, id => realm.__nsh_import(id)) });
         namespaces.set("nsh/i18n", i18n.api);
         namespaces.set("nsh/host", { host: nsh.host });
         namespaces.set("nsh/native", { nativeComponent: nsh.nativeComponent, nativeModule: nsh.nativeModule });

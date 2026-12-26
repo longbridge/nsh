@@ -133,7 +133,7 @@ try {
   const params = served ? JSON.parse(served.textContent) : undefined;
   await entrySides;
   if (app.rust) player.runRust();
-  else await player.runModule(app.code, { capabilities: app.capabilities ?? "", appId: app.id ?? "", chunks: app.chunks, nativeExports: app.nativeExports, linked: app.linked, params });
+  else await player.runModule(app.code, { capabilities: app.capabilities ?? "", appId: app.id ?? "", chunks: app.chunks, extensions: app.extensions, nativeExports: app.nativeExports, linked: app.linked, params });
   if (status.className !== "failed") status.hidden = true;
   player.preloadSides(app.sides);
 } catch (err) {

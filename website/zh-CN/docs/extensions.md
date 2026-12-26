@@ -72,7 +72,7 @@ nsh publish Tools.tsx --extension --host com.example.notes --api 1.0 \
 
 为 API `1.2` 构建的扩展，可以在提供 `1.2`、`1.3` 或 `1.9` 的应用里运行，不能在提供 `1.1` 或 `2.0` 的应用里运行。NSH 只检查声明的版本号，API 的实际形状由你负责保持稳定：如果 API 对象在 `1.5` 去掉了一个函数，为 `1.2` 构建的扩展就会出错。
 
-`nsh package` 会把 `"extensions"` 和 `"updater"` 一起写进应用。应用只从构建时的配置读取它，从不从包里读取。
+打包原生应用时，`nsh package` 会把 `"extensions"` 和 `"updater"` 一起写进应用。应用只从构建时的配置读取它，从不从包里读取。
 
 ### 发布 API 的类型
 
@@ -141,7 +141,9 @@ valid: com.example.notes.tools (an extension of com.example.notes, API 1.0) 1.0.
 
 ## 随应用分发
 
-把扩展包放进 `nsh.json` 旁边的 `extensions/` 目录。`nsh package` 会像应用那样逐个检查：由 `extensions.roots` 签名、属于这个应用、API 在应用支持的范围内。检查通过后随应用一起打包，应用第一次启动时安装它们。这样应用发版时就能直接带上附加功能，用户无需另外下载。
+把扩展包放进 `nsh.json` 旁边的 `extensions/` 目录。`nsh package` 会像应用那样逐个检查：由 `extensions.roots` 签名、属于这个应用、API 在应用支持的范围内。原生应用在第一次启动时安装随包分发的扩展，用户无需另外下载。
+
+对于 TSX 应用，`nsh package --target web` 在构建时验签，把每个扩展中构建号最高的版本发布为 JavaScript 模块。`Extensions.list()` 可以列出扩展，无需加载代码。`Extensions.activate(api)` 按 id 顺序加载扩展，资源路径仍为 `asset:/ext/<id>/`。浏览器像信任应用代码一样信任站点提供的扩展。要添加、更新或移除扩展，请重新打包并部署站点。下文的运行时安装、更新和回滚只适用于原生应用。
 
 ## 更新
 
