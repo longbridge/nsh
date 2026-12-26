@@ -280,9 +280,11 @@ function Quantity() {
 | `magicTap` | 双指双击 | |
 | `escape` | 双指 Z 字形擦除 | |
 
-带有 `increment` 或 `decrement` 的元素，不论角色如何都是可调整的：图表保持 `"image"` 角色，同样能用 VoiceOver 的轻扫和 TalkBack 的滚动逐个切换数据点，每一步之后读出它的 `accessibilityValue`。
+在 iOS 和 Android 上，带有 `increment` 或 `decrement` 的元素，不论角色如何都是可调整的：图表保持 `"image"` 角色，同样能用 VoiceOver 的轻扫和 TalkBack 的滚动逐个切换数据点，每一步之后读出它的 `accessibilityValue`。
 
 在 macOS 上，`activate` 是元素的按下操作，`increment` / `decrement` 是它的标准可调整操作。
+
+在 Windows 上，屏幕阅读器通过 UI Automation 的 `RangeValue.SetValue` 请求 `increment` 或 `decrement`。目标值与当前值相差不超过 `SmallChange`（取值范围的二十分之一）时，NSH 请求向对应方向增减一步，实际步长由你的处理函数决定。差值更大时，NSH 会拒绝请求。
 
 其他名称都成为自定义操作，以 `label`（或名称）列在 VoiceOver 的操作转子和 TalkBack 的操作菜单中。自定义操作是滑动删除之类手势的无障碍替代：
 
