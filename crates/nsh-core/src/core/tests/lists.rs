@@ -1318,6 +1318,135 @@ fn a_list_in_a_page_of_a_hidden_stack_keeps_its_window_and_cells() {
 }
 
 #[test]
+fn a_cell_leaves_its_list_under_a_layout_animation() {
+    let mut c = core();
+    thousand_rows(&mut c);
+    c.commit();
+    let cell = bind_cell_with_child(&mut c);
+    c.begin_mount_turn();
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: ROOT_ID,
+                command: Command::LayoutAnimation(crate::LayoutAnimation::EASE_IN_EASE_OUT),
+            },
+            // What it shows goes first, then the cell itself.
+            Op::Remove {
+                parent: cell,
+                child: 200,
+            },
+            Op::Remove {
+                parent: 2,
+                child: cell,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let removed: Vec<_> = (batch.items.iter())
+        .filter_map(|m| match m {
+            MountItem::Remove { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removed, [200, cell]);
+}
+
+/// What a cell without its row showed goes at once, and together: the views
+/// that go one after another share one empty layout animation, and none is
+/// sent where the turn's fades nothing out.
+#[test]
+fn what_a_left_cell_showed_goes_together() {
+    let fading = crate::LayoutAnimation::EASE_IN_EASE_OUT;
+    let moving = crate::LayoutAnimation {
+        delete: None,
+        ..fading
+    };
+    for (animation, sent) in [(fading, 3), (moving, 1)] {
+        let mut c = core();
+        thousand_rows(&mut c);
+        c.commit();
+        let cell = bind_cell_with_child(&mut c);
+        for id in [201, 202] {
+            apply(
+                &mut c,
+                tagged(id, cell, Tag::View, &placed(11.0, 13.0, 24.0, 18.0)),
+            );
+        }
+        c.commit();
+        c.begin_mount_turn();
+        let mut ops = vec![
+            Op::Command {
+                id: ROOT_ID,
+                command: Command::LayoutAnimation(animation),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(0),
+            },
+        ];
+        for child in [200, 201, 202] {
+            ops.push(Op::Remove {
+                parent: cell,
+                child,
+            });
+            ops.push(Op::Release { id: child });
+        }
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        let (mut fades, mut animations, mut removed) = (false, 0, Vec::new());
+        for item in &batch.items {
+            match item {
+                MountItem::LayoutAnimation(a) => {
+                    fades = a.delete.is_some();
+                    animations += 1;
+                }
+                MountItem::Remove { id } => {
+                    assert!(!fades, "view {id} fades out");
+                    removed.push(*id);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((animations, removed), (sent, vec![200, 201, 202]));
+    }
+}
+
+/// The rows that stay as their list scrolls are sent to where they showed
+/// and on to their place only by an animation that moves frames.
+#[test]
+fn a_fade_sends_no_frames_to_the_rows_that_stay() {
+    let moving = crate::LayoutAnimation::EASE_IN_EASE_OUT;
+    let fading = crate::LayoutAnimation {
+        update: None,
+        ..moving
+    };
+    for (animation, sent) in [(moving, 2), (fading, 0)] {
+        let (mut c, _) = list_following_its_end(false);
+        let stays = cell_showing(&c, 2, 95);
+        c.begin_mount_turn();
+        apply(
+            &mut c,
+            vec![
+                Op::Command {
+                    id: ROOT_ID,
+                    command: Command::LayoutAnimation(animation),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Splice(100, 0, 1),
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(scrolled(&batch, 0.0), 50.0);
+        let frames = batch.items.iter();
+        let frames = frames.filter(|m| matches!(m, MountItem::Frame { id, .. } if *id == stays));
+        assert_eq!(frames.count(), sent);
+    }
+}
+
+#[test]
 fn list_cells_unbound_before_they_are_placed_are_hidden() {
     let mut c = core();
     thousand_rows(&mut c);

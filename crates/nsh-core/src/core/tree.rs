@@ -979,6 +979,9 @@ impl<M: TextEngine> Core<M> {
                 .root
                 .as_mut()
                 .is_some_and(|r| std::mem::take(&mut r.held));
+            if created {
+                self.note_taken_out(parent, id);
+            }
             if emit_remove
                 && created
                 && !held

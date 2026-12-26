@@ -118,6 +118,9 @@ impl<M: TextEngine> Core<M> {
                 self.flush_dirty();
             }
         }
+        // Before the shared elements pair: an old view that fades out on its
+        // way from such a cell does so with an animation of its own.
+        self.drop_left_rows();
         // The shared elements pair once the commit is laid out: the copies
         // of their content laid out at their other ends take the states
         // equal texts shared in its rounds.
