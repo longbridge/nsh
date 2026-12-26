@@ -1194,9 +1194,20 @@ fn md_inlines(inlines: &[Inline], out: &mut String) {
 
 fn md_inline(inline: &Inline, out: &mut String) {
     let wrap = |mark: &str, content: &[Inline], out: &mut String| {
+        let mut text = String::new();
+        md_inlines(content, &mut text);
+        // Asterisks beside a space are no mark: the spaces and breaks at
+        // the edges go outside it.
+        let inner = without_edges(&text);
+        if inner.is_empty() {
+            out.push_str(&text);
+            return;
+        }
+        out.push_str(&text[..inner.start]);
         out.push_str(mark);
-        md_inlines(content, out);
+        out.push_str(&text[inner.clone()]);
         out.push_str(mark);
+        out.push_str(&text[inner.end..]);
     };
     let tag = |name: &str, content: &[Inline], out: &mut String| {
         let _ = write!(out, "<{name}>");
@@ -1286,6 +1297,26 @@ fn md_inline(inline: &Inline, out: &mut String) {
                 md_inlines(&node.content, out);
             }
         }
+    }
+}
+
+/// Where `text`, written as Markdown, is without the spaces and the breaks
+/// (`\` at the end of a line) at its edges.
+fn without_edges(text: &str) -> std::ops::Range<usize> {
+    let mut inner = text.trim_start();
+    while let Some(rest) = inner.strip_prefix("\\\n") {
+        inner = rest.trim_start();
+    }
+    let start = text.len() - inner.len();
+    loop {
+        let trimmed = inner.trim_end();
+        // An odd backslash before the line's end is a break's own, not an
+        // escaped one of the text.
+        let slashes = trimmed.len() - trimmed.trim_end_matches('\\').len();
+        if slashes.is_multiple_of(2) {
+            return start..start + trimmed.len();
+        }
+        inner = &trimmed[..trimmed.len() - 1];
     }
 }
 
@@ -1655,6 +1686,29 @@ mod tests {
             sel(md, "is pa", TextSelectionFormat::Html),
             "<p><strong>is</strong> pa</p>"
         );
+    }
+
+    #[test]
+    fn marks_leave_the_spaces_at_their_edges_out() {
+        // As a page or a rich editor writes it: `**Note: **` is no mark in
+        // Markdown but its asterisks.
+        let html = "<p>So <b>Note: </b>read<i> this </i>or<s> that<br></s>one</p>";
+        let source = Parser::new().html(html);
+        let copy = |text: &str| {
+            let reported = Reported {
+                text: text.to_owned(),
+                start: None,
+            };
+            let format = TextSelectionFormat::Markdown;
+            selected(&source, &Source::Html(html.to_owned()), &reported, format)
+        };
+        assert_eq!(copy("Note: read this"), "**Note:** read *this*");
+        let all = copy("So Note: read this or that\none");
+        assert_eq!(all, "So **Note:** read *this* or ~~that~~\\\none");
+        assert_eq!(doc(&all).plain_text(), source.plain_text());
+        // A mark of spaces alone writes them alone.
+        let source = Parser::new().html("<p>a<b> </b>b</p>");
+        assert_eq!(to_markdown(&source), "a b");
     }
 
     #[test]
