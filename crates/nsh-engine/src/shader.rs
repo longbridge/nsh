@@ -1296,7 +1296,10 @@ impl ShaderView {
         if elapsed >= duration || self.collapsed() || !self.has_input(ShaderInput::To) {
             return false;
         }
-        self.transition = Some((now - (duration - elapsed), duration));
+        // A clock may not reach back past the computer's start (Windows): a
+        // longer run starts over.
+        let since = now.checked_sub(duration - elapsed).unwrap_or(now);
+        self.transition = Some((since, duration));
         self.backwards = !self.backwards;
         self.to_held = !self.to_held;
         self.dirty = true;
