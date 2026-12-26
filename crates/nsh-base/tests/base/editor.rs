@@ -1121,7 +1121,9 @@ fn RegexSearchHarness(props: RegexSearchProps) -> impl IntoElement {
                 .child(button(
                     "find-prev",
                     Box::new(|a| a.run(EditorCommand::FindPrevious)),
-                )),
+                ))
+                .child(button("suffix", Box::new(|a| a.replace("!".into()))))
+                .child(button("empty", Box::new(|a| a.replace("".into())))),
         )
 }
 
@@ -1141,6 +1143,31 @@ fn start_regex_search(text: &str, query: &str) -> Headless {
     let mut app = Headless::start(config).expect("the engine starts");
     app.wait_for("text:Matches 0 -").unwrap();
     app
+}
+
+#[test]
+fn replace_advances_past_a_zero_length_match_at_the_new_caret() {
+    let mut app = start_regex_search("one\n二", "$");
+    app.press("id:search").unwrap();
+    app.press("id:find-next").unwrap();
+    see(&mut app, "Sel 0:3");
+    app.press("id:suffix").unwrap();
+    see(&mut app, "Sel 1:1");
+    app.press("id:suffix").unwrap();
+    see(&mut app, "Sel 0:4");
+    see(&mut app, "one!");
+    see(&mut app, "二!");
+
+    // Even a no-op replacement steps to the next match.
+    app.press("id:empty").unwrap();
+    see(&mut app, "Sel 1:2");
+
+    // The insertion can expose a non-empty match right at its end.
+    let mut app = start_regex_search("x\nx", "^|x");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 2 0");
+    app.press("id:suffix").unwrap();
+    see(&mut app, "Sel 0:1-0:2");
 }
 
 #[test]
