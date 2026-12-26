@@ -927,7 +927,7 @@ fn key_pressed(
     let Some(view) = target else {
         return false;
     };
-    shared::desktop_key_scroll(&Host::new(surface, &view), m, false);
+    shared::desktop_key_scroll(&Host::new(surface, &view), m, horizontal);
     true
 }
 
@@ -948,11 +948,15 @@ fn nearest_view(widget: &gtk::Widget) -> Option<NshView> {
 /// The scroll view a key moving by `(dx, dy)` moves, from `view` outwards:
 /// the one a wheel there would ([`scroll_target`]).
 fn key_scroll_view(view: &NshView, dx: f32, dy: f32) -> Option<NshView> {
+    // Zoomed content scrolls along both axes.
+    let axis = |s: &ScrollState| {
+        if s.zooms() { dx != 0.0 } else { s.horizontal }
+    };
     scroll_target(
         successors(Some(view.clone()), NshView::parent_view).collect(),
         Points(dx),
         Points(dy),
-        |v| v.state().scroll.as_ref().map(|s| s.horizontal),
+        |v| v.state().scroll.as_deref().map(axis),
         |v| v.kind() == ViewKind::Scroll && can_scroll(v, dx, dy),
     )
 }
@@ -1103,48 +1107,72 @@ mod tests {
         assert_eq!(key_move(Key::a, M::empty()), None);
     }
 
-    #[test]
-    fn vertical_keys_leave_a_row_to_its_page() {
+    /// A scroll view (node 2) and one in it (node 4), 300 points wide, each
+    /// of the height and with content of the size in `views`.
+    fn nested(surface: &Rc<Surface>, views: [(f32, (f32, f32)); 2]) -> (NshView, NshView) {
         use nsh_core::{MountItem, ROOT_ID, geometry::size};
 
-        use crate::gtk_test::{apply, frame, run, surface, view};
+        use crate::gtk_test::{apply, frame, view};
 
-        run(|| {
-            let surface = surface();
-            for (id, parent, height, content) in [
-                (2, ROOT_ID, 400.0, (300.0, 1000.0)),
-                (4, 2, 100.0, (1000.0, 100.0)),
-            ] {
-                apply(
-                    &surface,
-                    &[
-                        MountItem::Create {
-                            id,
-                            kind: ViewKind::Scroll,
-                        },
-                        MountItem::Insert {
-                            parent,
-                            child: id,
-                            before: None,
-                        },
-                        MountItem::Frame {
-                            id,
-                            frame: frame(0.0, 0.0, 300.0, height),
-                        },
-                        MountItem::ScrollContent {
-                            id,
-                            size: size(Points(content.0), Points(content.1)),
-                        },
-                    ],
-                );
-            }
-            let (page, row) = (view(&surface, 2), view(&surface, 4));
+        for ((id, parent), (height, content)) in [(2, ROOT_ID), (4, 2)].into_iter().zip(views) {
+            apply(
+                surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Scroll,
+                    },
+                    MountItem::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: frame(0.0, 0.0, 300.0, height),
+                    },
+                    MountItem::ScrollContent {
+                        id,
+                        size: size(Points(content.0), Points(content.1)),
+                    },
+                ],
+            );
+        }
+        (view(surface, 2), view(surface, 4))
+    }
+
+    #[test]
+    fn vertical_keys_leave_a_row_to_its_page() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let views = [(400.0, (300.0, 1000.0)), (100.0, (1000.0, 100.0))];
+            let (page, row) = nested(&surface, views);
             row.state_mut().scroll.as_mut().unwrap().horizontal = true;
             assert_eq!(key_scroll_view(&row, 0.0, 1.0), Some(page.clone()));
             // Not when the page is at its end either.
             page.state_mut().scroll.as_mut().unwrap().y = Points(600.0);
             assert_eq!(key_scroll_view(&row, 0.0, 1.0), None);
             assert_eq!(key_scroll_view(&row, 1.0, 0.0), Some(row));
+        });
+    }
+
+    #[test]
+    fn horizontal_keys_move_a_zoomed_photo_in_a_pager_at_its_end() {
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let (pager, photo) = nested(&surface, [(400.0, (300.0, 400.0)); 2]);
+            pager.state_mut().scroll.as_mut().unwrap().horizontal = true;
+            {
+                let state = &mut *photo.state_mut();
+                let s = state.scroll.as_mut().unwrap();
+                s.behavior.max_zoom = 3.0;
+                s.zoom = 3.0;
+            }
+            assert_eq!(key_scroll_view(&photo, 1.0, 0.0), Some(photo.clone()));
+            assert_eq!(key_scroll_view(&photo, 0.0, 1.0), Some(photo.clone()));
+            // At its right edge there is nothing left for Right to move.
+            photo.state_mut().scroll.as_mut().unwrap().x = Points(600.0);
+            assert_eq!(key_scroll_view(&photo, 1.0, 0.0), None);
         });
     }
 

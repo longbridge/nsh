@@ -823,11 +823,16 @@ impl ScrollState {
 
     /// Where the offset is headed: the end of a running animated scroll,
     /// else the offset (a key repeat or a reveal continues from there).
-    fn goal(&self) -> f32 {
+    fn headed(&self) -> Offset {
         match self.live.phase {
-            Phase::Animate { to, .. } => to.along(self.horizontal),
-            _ => self.offset(),
+            Phase::Animate { to, .. } => to,
+            _ => self.pos(),
         }
+    }
+
+    /// [`ScrollState::headed`] along the main axis.
+    fn goal(&self) -> f32 {
+        self.headed().along(self.horizontal)
     }
 
     /// The viewport's length along the main axis, in a view of `size`.
@@ -2639,7 +2644,7 @@ fn key_target(m: KeyMove, base: f32, viewport: f32, min: f32, max: f32) -> f32 {
 
 /// Scrolls by a key on an NSH desktop surface. Vertical document edges go
 /// through the engine so it can mount the destination before exposing it.
-pub fn desktop_key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
+pub fn desktop_key_scroll(host: &impl ScrollHost, m: KeyMove, horizontal: bool) {
     if matches!(m, KeyMove::Start | KeyMove::End)
         && host
             .scroll(|s, _| !s.horizontal && !s.behavior.zooms())
@@ -2649,19 +2654,26 @@ pub fn desktop_key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
         report(host);
         host.key_scrolled(m);
     } else {
-        key_scroll(host, m, flip);
+        key_scroll(host, m, horizontal);
     }
 }
 
-/// Scrolls the view by the key move `m`, animated; a repeat continues
-/// from where the running scroll goes. With `flip`, a move by points goes
-/// the other way in a mirrored view (Left and Right follow what they show
-/// in a right-to-left list). Tells the host the key's move once the
-/// scroll started ([`ScrollHost::key_scrolled`]).
-pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
-    let Some((base, viewport, min, max, flip)) = host.scroll(|s, size| {
-        let (min, max) = s.limits(size);
-        (s.goal(), s.viewport(size), min, max, flip && s.mirrored)
+/// Scrolls the view by the key move `m` of a key along the `horizontal`
+/// axis (Left, Right) or the vertical one, animated; a repeat continues
+/// from where the running scroll goes. Zoomed content moves along the
+/// key's axis, any other along its own. Left and Right go the other way in
+/// a mirrored view: they follow what they show in a right-to-left list.
+/// Tells the host the key's move once the scroll started
+/// ([`ScrollHost::key_scrolled`]).
+pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, horizontal: bool) {
+    let Some((base, axis, viewport, (min, max), flip)) = host.scroll(|s, size| {
+        let (axis, flip) = if s.zooms() {
+            (horizontal, false)
+        } else {
+            (s.horizontal, horizontal && s.mirrored)
+        };
+        let viewport = if axis { size.width.0 } else { size.height.0 };
+        (s.headed(), axis, viewport, s.range(size), flip)
     }) else {
         return;
     };
@@ -2669,22 +2681,22 @@ pub fn key_scroll(host: &impl ScrollHost, m: KeyMove, flip: bool) {
         KeyMove::Points(d) if flip => KeyMove::Points(-d),
         m => m,
     };
-    let to = key_target(moved, base, viewport, min, max);
+    let from = base.along(axis);
+    let to = key_target(moved, from, viewport, min.along(axis), max.along(axis));
     interrupt(host);
     // Home and End from far away jump: an animation would fly through
     // content that is not made yet (culled views, estimated text), blank
     // for each of its frames. The core makes what shows at the edge in
     // the batch its report brings (`edge_pin.rs`).
     let far = matches!(moved, KeyMove::Start | KeyMove::End)
-        && (to - base).abs() > KEY_JUMP_PAGES * viewport;
+        && (to - from).abs() > KEY_JUMP_PAGES * viewport;
+    let to = base.with(axis, to);
     if far {
-        if let Some(to) = host.scroll(|s, _| s.pos().with(s.horizontal, to)) {
-            moved_to(host, to);
-            emit(host, EventKind::ScrollEnd);
-            report(host);
-        }
+        moved_to(host, to);
+        emit(host, EventKind::ScrollEnd);
+        report(host);
     } else {
-        animate_along(host, to, KEY_ANIMATION, false, true);
+        animate_to(host, to, KEY_ANIMATION, false, true);
     }
     // A list follows its real end from here on (rows never rendered are
     // only estimated), and the other keys leave it. The key's own move,
@@ -4402,6 +4414,20 @@ mod tests {
         command(&host, &zoom_to(2.0, None, false));
         assert_eq!(zoom_and_offset(&host), (2.0, 150.0, 250.0));
         assert_eq!(*host.reports.borrow(), ["zoom 2", "scroll 150 250"]);
+    }
+
+    #[test]
+    fn keys_move_zoomed_content_along_their_own_axis() {
+        let host = zooming((300.0, 500.0));
+        command(&host, &zoom_to(2.0, None, false));
+        assert_eq!(zoom_and_offset(&host), (2.0, 150.0, 250.0));
+        key_scroll(&host, KeyMove::Points(KEY_LINE), true);
+        assert_eq!(host.state.borrow().headed(), Offset::new(190.0, 250.0));
+        // The next key goes on from where that one is headed.
+        key_scroll(&host, KeyMove::Points(KEY_LINE), false);
+        assert_eq!(host.state.borrow().headed(), Offset::new(190.0, 290.0));
+        key_scroll(&host, KeyMove::End, false);
+        assert_eq!(host.state.borrow().headed(), Offset::new(190.0, 500.0));
     }
 
     #[test]

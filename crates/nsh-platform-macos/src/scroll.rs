@@ -56,8 +56,8 @@
 //!
 //! Mirrored (right to left) horizontal lists keep their offsets left to
 //! right: [`NshView::place`] puts each child at the mirror image of its
-//! frame, so the shown origin is the offset negated, and wheels and the
-//! indicator are mirrored here.
+//! frame, so the shown origin is the offset negated, and wheels, keys and
+//! the indicator are mirrored here.
 
 use std::{f32::consts::PI, iter::successors, rc::Rc};
 
@@ -4463,7 +4463,7 @@ pub(crate) fn key_scroll(
     let Some(view) = key_scroll_view(from, dx, dy) else {
         return false;
     };
-    let (base, viewport, min, max, axis) = {
+    let (base, viewport, min, max, axis, flip) = {
         let state = view.state();
         let Some(s) = &state.scroll else {
             return false;
@@ -4475,18 +4475,22 @@ pub(crate) fn key_scroll(
             Phase::Coast { x, y, .. } => Offset::new(x.target(), y.target()),
             _ => pos(s),
         };
-        // Zoomed content moves along the key's axis.
-        let axis = if s.behavior.zooms() {
-            horizontal
+        // Zoomed content moves along the key's axis; Left and Right follow
+        // what they show in a right-to-left list.
+        let (axis, flip) = if s.behavior.zooms() {
+            (horizontal, false)
         } else {
-            s.horizontal
+            (s.horizontal, horizontal && s.mirrored)
         };
-        (base, viewport(&state, axis), min, max, axis)
+        (base, viewport(&state, axis), min, max, axis, flip)
     };
     let to = base.with(
         axis,
         key_target(
-            m,
+            match m {
+                KeyMove::Points(d) if flip => KeyMove::Points(-d),
+                m => m,
+            },
             base.along(axis),
             viewport,
             min.along(axis),
