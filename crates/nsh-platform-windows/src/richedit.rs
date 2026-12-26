@@ -593,6 +593,8 @@ struct Host {
     props: RefCell<Props>,
     caret: Cell<Caret>,
     notes: Cell<Notes>,
+    /// The field undoes corrections: only then a timer looks for one.
+    keeps_typed: Cell<bool>,
     /// Set synchronously on `EN_STARTCOMPOSITION` and cleared on
     /// `EN_ENDCOMPOSITION`, before the deferred `NOTES_LATER` timer reaches
     /// `InputState::process`.
@@ -723,6 +725,7 @@ impl Editor {
             props: RefCell::new(props),
             caret: Cell::new(Caret::default()),
             notes: Cell::new(Notes::default()),
+            keeps_typed: Cell::new(false),
             en_composing: Cell::new(false),
             active_comp: Cell::new(None),
             ime_composing: Cell::new(false),
@@ -834,6 +837,17 @@ impl Editor {
     #[cfg(test)]
     pub(crate) fn client_transform(&self) -> ClientTransform {
         self.host().client_transform.get()
+    }
+
+    /// Whether the field keeps words as typed, so that a correction one of
+    /// RichEdit's own timers makes is noted ([`Notes::changed_by_timer`]).
+    pub(crate) fn set_keeps_typed(&self, on: bool) {
+        self.host().keeps_typed.set(on);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keeps_typed(&self) -> bool {
+        self.host().keeps_typed.get()
     }
 
     /// Starts a timer as the services do, too late to fire by itself.
@@ -2630,8 +2644,9 @@ unsafe extern "system" fn timer_proc(_: HWND, _: u32, id: usize, _: u32) {
             }
             // The field takes an edit it has not seen yet first, so what this
             // timer changes is told apart from it.
-            let notes = host.notes.get();
-            if notes.changed || notes.composition_end {
+            let keeps_typed = host.keeps_typed.get();
+            let unseen = |notes: Notes| notes.changed || notes.composition_end;
+            if keeps_typed && unseen(host.notes.get()) {
                 (host.after_timer)();
                 // Taking it may have replaced the editor or killed the timer.
                 let live = TIMERS
@@ -2644,17 +2659,19 @@ unsafe extern "system" fn timer_proc(_: HWND, _: u32, id: usize, _: u32) {
             let services_ref = ITextServices2::from_raw_borrowed(&services)
                 .expect("services")
                 .clone();
-            let selection = raw_selection_of(services);
+            let selection = keeps_typed.then(|| raw_selection_of(services));
             send_raw(
                 services_ref.as_raw(),
                 WM_TIMER,
                 WPARAM(re_id as usize),
                 LPARAM(0),
             );
-            let mut notes = host.notes.get();
-            if notes.changed {
-                notes.changed_by_timer = Some(selection);
-                host.notes.set(notes);
+            if selection.is_some() {
+                let mut notes = host.notes.get();
+                if notes.changed {
+                    notes.changed_by_timer = selection;
+                    host.notes.set(notes);
+                }
             }
             (host.after_timer)();
         }

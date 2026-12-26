@@ -1472,6 +1472,7 @@ impl InputState {
         );
         let spell = config.checks_spelling(Os::Windows);
         drop(config);
+        e.set_keeps_typed(keeps_typed(self));
         if !composing && self.applied_lcid.get() != target_lcid {
             apply_lcid_to(e, target_lcid.unwrap_or(0));
             self.applied_lcid.set(target_lcid);
@@ -7288,12 +7289,17 @@ mod tests {
                 != 0
         };
 
+        // Only then a timer of RichEdit's looks for a correction to undo.
+        let keeps = || input.with_editor(Editor::keeps_typed).expect("RichEdit");
+
         config(surface, &view, &cfg);
+        assert!(!keeps());
         assert!(spell_on(), "unset follows autoCorrect on");
 
         cfg.auto_correct = false;
         config(surface, &view, &cfg);
         assert!(!spell_on(), "unset follows autoCorrect off");
+        assert!(!keeps());
 
         cfg.spell_check = Some(true);
         config(surface, &view, &cfg);
@@ -7301,10 +7307,15 @@ mod tests {
             spell_on(),
             "spellCheck on with autoCorrect off still checks"
         );
+        assert!(keeps());
+        input.ensure_editor_mode(true);
+        input.apply_formats();
+        assert!(keeps(), "a replacement editor too");
 
         cfg.auto_correct = true;
         config(surface, &view, &cfg);
         assert!(spell_on());
+        assert!(!keeps());
 
         cfg.spell_check = Some(false);
         config(surface, &view, &cfg);
