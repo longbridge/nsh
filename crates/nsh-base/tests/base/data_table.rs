@@ -3214,6 +3214,142 @@ fn has_move_indicator(app: &Headless) -> bool {
         .any(|n| (n.bounds.size.width.0 - 2.0).abs() < 0.01 && n.bounds.size.height.0 >= 20.0)
 }
 
+/// Four of the twelve scrolling columns fit between the two fixed ones.
+#[component]
+fn WideColumnDrag() -> impl IntoElement {
+    use nsh_base::data_table::ColumnFixed;
+
+    let rename = signal(false);
+    on_key("f8", move |_| rename.set(true));
+    let offset = signal(Points::ZERO);
+    let moves = signal(0);
+    let last = signal(String::new());
+    view()
+        .child(
+            data_table()
+                .h(px(140.0))
+                .row_header(false)
+                .row_count(Some(2))
+                .columns(move || {
+                    let mut columns: Vec<_> = (0..14)
+                        .map(|i| {
+                            let mut c = column(&format!("c{i}"));
+                            c.width = Some(px(100.0));
+                            c
+                        })
+                        .collect();
+                    columns[0].fixed = ColumnFixed::Left;
+                    columns[13].fixed = ColumnFixed::Right;
+                    if rename.get() {
+                        columns[0].title = Some("Left".into());
+                    }
+                    columns
+                })
+                .on_scroll(move |event: &nsh_base::DataTableEvent| {
+                    if let nsh_base::DataTableEvent::Scroll(at, ..) = event {
+                        offset.set(at.x);
+                    }
+                })
+                .on_column_move(move |e: &DataTableColumnMove| {
+                    moves.update(|n| *n += 1);
+                    last.set(format!("{} {}->{}", e.key, e.from, e.to));
+                }),
+        )
+        .child(text(move || format!("Offset {}", offset.get().0)))
+        .child(text(move || format!("Moves {}", moves.get())))
+        .child(text(move || last.get()))
+}
+
+fn start_wide_column_drag() -> Headless {
+    let mut app = desktop(EngineConfig {
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<WideColumnDrag>())
+    });
+    app.pause_clock().unwrap();
+    app
+}
+
+fn hold_title(app: &mut Headless, title: &str, x: f32) {
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: format!("text:{title}"),
+                position: Some(point(px(20.0), px(10.0))),
+            },
+            TouchAction::Move {
+                position: point(px(x), px(10.0)),
+            },
+        ],
+    )])
+    .unwrap();
+}
+
+#[test]
+fn a_held_title_scrolls_to_both_ends_and_drops_once() {
+    use std::time::Duration;
+
+    let mut app = start_wide_column_drag();
+    hold_title(&mut app, "c0", 496.0);
+    app.run_for(Duration::from_millis(160)).unwrap();
+    assert!(app.shows("Offset 0"), "a fixed column never scrolls");
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+        .unwrap();
+
+    // Four points inside the scrolling area's right edge. No further
+    // moves: the original title scrolls well outside the column window.
+    hold_title(&mut app, "c1", 396.0);
+    app.run_for(Duration::from_secs(2)).unwrap();
+    assert!(app.shows("Offset 800"));
+    assert!(app.shows("Moves 0"));
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+        .unwrap();
+    assert!(app.shows("Moves 1"));
+    assert!(app.shows("c1 1->12"));
+    assert!(!has_move_indicator(&app));
+
+    // The same title is now against the right fixed column.
+    hold_title(&mut app, "c1", -296.0);
+    app.run_for(Duration::from_secs(2)).unwrap();
+    assert!(app.shows("Offset 0"));
+    app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+        .unwrap();
+    assert!(app.shows("Moves 2"));
+    assert!(app.shows("c1 12->1"));
+}
+
+#[test]
+fn cancelling_a_title_drag_or_changing_columns_stops_edge_scrolling() {
+    use std::time::Duration;
+
+    for rename in [false, true] {
+        let mut app = start_wide_column_drag();
+        hold_title(&mut app, "c1", 396.0);
+        app.run_for(Duration::from_millis(160)).unwrap();
+        if rename {
+            app.press_key("f8").unwrap();
+            app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+                .unwrap();
+        } else {
+            app.touch(&[TouchPointer::new(1, vec![TouchAction::Cancel])])
+                .unwrap();
+        }
+        let offset = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find(|s| s.starts_with("Offset "))
+            .unwrap()
+            .to_owned();
+        assert_ne!(offset, "Offset 0");
+        assert_ne!(offset, "Offset 800");
+        app.run_for(Duration::from_secs(1)).unwrap();
+        assert!(app.shows(&offset));
+        assert!(app.shows("Moves 0"));
+        assert!(!has_move_indicator(&app));
+    }
+}
+
 #[test]
 fn hiding_columns_during_column_drag_cancels_drag_without_panicking() {
     let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<

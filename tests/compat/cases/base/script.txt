@@ -5501,6 +5501,13 @@ expect Body 0,3999840 3500000x4000000 in 300x160
 tap id:read
 expect Read 0,3999840
 covers [events] onScroll
+# E starts off screen. Holding A at the right edge brings E under the pointer.
+touch start text:A 20 10
+touch move 376 10
+wait 500
+touch end 376 10
+expect Moved B,C,D,E,A
+covers [events] DataTable.onColumnMove
 
 # base-data-table-fit-grow
 tap id:case-base-data-table-fit-grow

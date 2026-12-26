@@ -38,7 +38,9 @@ use super::{
     DataTableAlign, DataTableCell, DataTableCellPosition, DataTableCellRange, DataTableHeaderCell,
     DataTablePart, DataTableProps, DataTableSortDirection,
     columns::Columns,
-    controller::{CustomCell, Dt, Geo, MOVE_SLOP, PressRegion, SORT_WIDTH, secondary_modifier},
+    controller::{
+        CustomCell, Dt, Geo, MOVE_SLOP, MoveDrag, PressRegion, SORT_WIDTH, secondary_modifier,
+    },
     selection::Selection,
 };
 use crate::{
@@ -2026,8 +2028,28 @@ fn header_row(
         ))
         .child(when(titles, move || {
             let titles_dt = titles_dt.clone();
+            if which == Region::Scroll {
+                titles_dt.watch_move();
+            }
+            let window = titles_dt.clone();
             each(
-                list,
+                move || {
+                    let mut defs = list.get();
+                    // Keep the responder, not its whole column of cells,
+                    // when the scrolling window leaves the title behind.
+                    if which == Region::Scroll
+                        && let Some(drag) = window.column_drag.get()
+                    {
+                        let st = window.st.borrow();
+                        if !st.columns.is_fixed(drag.from) {
+                            let def = st.columns.def(drag.from);
+                            if !defs.contains(&def) {
+                                defs.push(def);
+                            }
+                        }
+                    }
+                    defs
+                },
                 |def: &usize| *def,
                 move |def, _| {
                     let def = def.get_untracked();
@@ -2139,7 +2161,7 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
         computed(move || {
             dt.column_drag
                 .get()
-                .is_some_and(|d| d.moving && dt.st.borrow().columns.display_of(def) == Some(d.from))
+                .is_some_and(|d| dt.st.borrow().columns.display_of(def) == Some(d.from))
         })
     };
     let list = move || {
@@ -2227,23 +2249,22 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
                 }
             }))
             .keep_touches(true)
-            .on_responder_grant(move |_: &ResponderEvent| {
+            .on_responder_grant(move |e: &ResponderEvent| {
                 down_moved.set(true);
-                let display = grant_dt.st.borrow().columns.display_of(def);
-                if let Some(display) = display {
-                    grant_dt.move_start(display);
-                }
+                let g = grant_dt.geo();
+                let st = grant_dt.st.borrow();
+                let Some(from) = st.columns.display_of(def) else {
+                    return;
+                };
+                let origin = px(column_x(&st.columns, &g, from)) + e.location.x;
+                grant_dt.move_x.set(origin);
+                grant_dt.column_drag.set(Some(MoveDrag { from, origin }));
             })
             .on_responder_move(move |e: &ResponderEvent| {
-                let g = move_dt.geo();
-                let at = {
-                    let st = move_dt.st.borrow();
-                    let display = st.columns.display_of(def).unwrap_or(0);
-                    column_x(&st.columns, &g, display)
-                };
-                // The pointer in the table: where the title starts and the
-                // pointer in it.
-                move_dt.move_to(at + e.location.x.0, e.gesture.delta.x.0);
+                // The title itself moves as the table scrolls.
+                if let Some(drag) = move_dt.column_drag.get_untracked() {
+                    move_dt.move_x.set(drag.origin + e.gesture.delta.x);
+                }
             })
             .on_responder_release(move |_: &ResponderEvent| up_dt.move_end(true))
             .on_responder_terminate(move |_: &ResponderEvent| end_dt.move_end(false)),
@@ -2494,7 +2515,7 @@ fn move_line(dt: Dt) -> impl IntoElement {
     let props = dt.props;
     let shown = {
         let dt = dt.clone();
-        move || dt.column_drag.get().is_some_and(|d| d.moving)
+        move || dt.column_drag.get().is_some()
     };
     when(shown, move || {
         let dt = dt.clone();
@@ -2508,15 +2529,11 @@ fn move_line(dt: Dt) -> impl IntoElement {
                     let Some(drag) = dt.column_drag.get() else {
                         return Length::from(px(0.0));
                     };
-                    dt.layout_rev.get();
                     let g = dt.geo();
+                    let to = dt.move_target(&g, drag.from);
                     let st = dt.st.borrow();
                     // At the trailing edge of the target when moving right.
-                    let display = if drag.to > drag.from {
-                        drag.to + 1
-                    } else {
-                        drag.to
-                    };
+                    let display = if to > drag.from { to + 1 } else { to };
                     let display = display.min(st.columns.len());
                     let x = if display <= st.columns.fixed_len() || display > st.columns.end_start()
                     {
