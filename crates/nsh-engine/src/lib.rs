@@ -7354,10 +7354,11 @@ fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::Mount
 /// Of the items of a frame merged from several commits that set one part
 /// of a view whole (its frame, style, text, ...), keeps the last: the
 /// platform would apply each in one pass, and a list's rounds (binds, then
-/// the paced ones) relay and restyle the same cells. Of a view's frames
-/// under different layout animations it keeps the last of each: the
-/// platform animates a frame with the one before it (a list's rows set
-/// where they showed, then slide: `nsh_core`'s `list_motion.rs`). A view
+/// the paced ones) relay and restyle the same cells. Frames apart from
+/// each other by a layout animation are all kept: the platform animates
+/// each with the one before it (a list's rows set where they showed, then
+/// slide: `nsh_core`'s `list_motion.rs`). But an animation that goes on
+/// after something was applied at once is still the one before. A view
 /// focused in between keeps what was last set before its focus too: a
 /// platform may refuse a focus to a view without an area, or one that takes
 /// no focus yet, and nothing asks again once the later item places it. Once
@@ -7366,32 +7367,36 @@ fn keep_last_sets(
     frame: &mut Vec<nsh_core::MountItem>,
     last: &mut FxHashMap<(u8, NodeId, u32), usize>,
 ) {
-    use nsh_core::{Command, MountItem};
+    use nsh_core::{Command, LayoutAnimation, MountItem};
     last.clear();
-    // The layout animations so far, equal ones once: frames go by which one
-    // they are under, from 1 (0 before any).
-    let mut animations = Vec::new();
-    let mut under = 0;
+    // The run of items under one layout animation, by number, and the one
+    // it interrupts to apply something at once.
+    let mut run = (0, None);
+    let mut interrupted = None;
+    let mut runs = 0;
     let mut replaced = Vec::new();
     for (k, item) in frame.iter().enumerate() {
         if let MountItem::LayoutAnimation(animation) = item {
-            let known = animations.iter().position(|a| a == animation);
-            let at = known.unwrap_or_else(|| {
-                animations.push(*animation);
-                animations.len() - 1
+            let animation = Some(*animation);
+            let goes_on = interrupted.take().filter(|&(_, a)| a == animation);
+            let next = goes_on.unwrap_or_else(|| {
+                runs += 1;
+                (runs, animation)
             });
-            under = at as u32 + 1;
-        } else if let Some(key) = sets_whole(item, under) {
+            if animation == Some(LayoutAnimation::default()) {
+                interrupted = Some(run);
+            }
+            run = next;
+        } else if let Some(key) = sets_whole(item, run.0) {
             replaced.extend(last.insert(key, k));
         } else if let MountItem::Command {
             id,
             command: Command::Focus | Command::FocusInPlace,
         } = *item
         {
-            // Its frame (under any of them), style and events: what a focus
-            // depends on.
-            let frames = (0..=animations.len() as u32).map(|under| (0, id, under));
-            for key in frames.chain([(2, id, 0), (4, id, 0)]) {
+            // Its frame, style and events: what a focus depends on.
+            let around = interrupted.unwrap_or(run);
+            for key in [(0, id, run.0), (0, id, around.0), (2, id, 0), (4, id, 0)] {
                 last.remove(&key);
             }
         }
@@ -7409,12 +7414,12 @@ fn keep_last_sets(
 }
 
 /// The part of a view an item sets whole, and the view: of two such items
-/// the later is all the view ends up with. Frames also by the layout
-/// animation they are `under`.
-fn sets_whole(item: &nsh_core::MountItem, under: u32) -> Option<(u8, nsh_core::NodeId, u32)> {
+/// the later is all the view ends up with. Frames also by the `run` of
+/// layout animation they are in.
+fn sets_whole(item: &nsh_core::MountItem, run: u32) -> Option<(u8, nsh_core::NodeId, u32)> {
     use nsh_core::MountItem;
     Some(match *item {
-        MountItem::Frame { id, .. } => (0, id, under),
+        MountItem::Frame { id, .. } => (0, id, run),
         MountItem::Overflow { id, .. } => (1, id, 0),
         MountItem::ViewStyle { id, .. } => (2, id, 0),
         MountItem::Text { id, .. } => (3, id, 0),
@@ -7973,10 +7978,9 @@ mod tests {
 
         // Frames of two rounds under one animation are of one move, with
         // what applied at once between them.
-        let moved = |update| -> Vec<(u32, f32)> {
+        let moved = |update, between: Vec<MountItem>| -> Vec<(u32, f32)> {
             let mut frame = vec![animation(update), at(4, 50.0)];
-            let applied = [animation(None), at(6, 9.0), at(6, 0.0)];
-            super::extend_frame(&mut frame, applied.into());
+            super::extend_frame(&mut frame, between);
             super::extend_frame(&mut frame, vec![animation(update), at(4, 20.0)]);
             super::keep_last_sets(&mut frame, &mut Default::default());
             frame
@@ -7987,13 +7991,17 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(moved(eased), [(6, 0.0), (4, 20.0)]);
-        // An app's `NaN` equals nothing: its frames are all kept.
+        let applied = || vec![animation(None), at(6, 9.0), at(6, 0.0)];
+        assert_eq!(moved(eased, applied()), [(6, 0.0), (4, 20.0)]);
+        // An animation set again is another move, and so is one that equals
+        // nothing (an app's `NaN`).
+        assert_eq!(moved(eased, Vec::new()), [(4, 50.0), (4, 20.0)]);
         let not_a_number = eased.map(|t| nsh_core::LayoutTransition {
             duration_ms: f32::NAN,
             ..t
         });
-        assert_eq!(moved(not_a_number), [(4, 50.0), (6, 0.0), (4, 20.0)]);
+        let frames = moved(not_a_number, applied());
+        assert_eq!(frames, [(4, 50.0), (6, 0.0), (4, 20.0)]);
     }
 
     #[test]
@@ -8066,12 +8074,12 @@ mod tests {
             kept(frame),
             [('f', 4, 2.0), ('e', 4, 0.0), ('c', 4, 0.0), ('c', 4, 0.0)]
         );
-        // Whichever layout animation the focus comes under.
+        // Also what an animation set that goes on after the focus.
         let [at_once, eased] = [Default::default(), nsh_core::LayoutAnimation::LINEAR];
-        let mut frame = vec![MountItem::LayoutAnimation(at_once)];
+        let mut frame = vec![MountItem::LayoutAnimation(eased)];
         frame.extend(set(4, 1.0));
-        frame.extend([MountItem::LayoutAnimation(eased), focus(4)]);
-        frame.push(MountItem::LayoutAnimation(at_once));
+        frame.extend([MountItem::LayoutAnimation(at_once), focus(4)]);
+        frame.push(MountItem::LayoutAnimation(eased));
         frame.extend(set(4, 2.0));
         let frames: Vec<_> = kept(frame).into_iter().filter(|m| m.0 == 'f').collect();
         assert_eq!(frames, [('f', 4, 1.0), ('f', 4, 2.0)]);

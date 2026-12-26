@@ -53,6 +53,9 @@ pub(super) struct ListMotion {
     appeared: FxHashSet<Key>,
     /// The views taken out of a cell in the commit, each with that cell.
     taken_out: Vec<(NodeId, Key)>,
+    /// The parent the last view was taken out of in the commit, and the cell
+    /// it is in.
+    taken_from: Option<(Key, Option<Key>)>,
 }
 
 impl ListMotion {
@@ -80,6 +83,7 @@ impl<M: TextEngine> Core<M> {
         motion.scrolled.clear();
         motion.appeared.clear();
         motion.taken_out.clear();
+        motion.taken_from = None;
     }
 
     /// The commit animates its layout with `animation`.
@@ -88,14 +92,22 @@ impl<M: TextEngine> Core<M> {
             (animation.update.is_some() || animation.delete.is_some()).then_some(animation);
     }
 
-    /// View `id` is taken out of `parent`: noted when that is in a list's
-    /// cell, which the commit may give to another row.
-    pub(super) fn note_taken_out(&mut self, parent: Key, id: NodeId) {
-        if self.lists.is_empty() || (self.layout_animation.is_none() && !self.list_motion.active())
-        {
+    /// View `key` is about to leave its parent: noted when it fades out and is
+    /// in a list's cell, which the commit may give to another row.
+    pub(super) fn note_taken_out(&mut self, key: Key) {
+        let fades = |a: &Option<LayoutAnimation>| a.as_ref().is_some_and(|a| a.delete.is_some());
+        let node = &self.nodes[key as usize];
+        let (id, parent) = (node.id, node.parent);
+        if !node.created || !(fades(&self.layout_animation) || fades(&self.list_motion.layout)) {
             return;
         }
-        if let Some(cell) = self.row_cell(parent) {
+        // Views that go together share their parent.
+        let cell = match self.list_motion.taken_from {
+            Some((from, cell)) if from == parent => cell,
+            _ => self.row_cell(parent),
+        };
+        self.list_motion.taken_from = Some((parent, cell));
+        if let Some(cell) = cell {
             self.list_motion.taken_out.push((id, cell));
         }
     }
@@ -105,31 +117,48 @@ impl<M: TextEngine> Core<M> {
     /// another share the animations around them, so that the platforms can
     /// take them out together (`detach_batch.rs`).
     pub(super) fn drop_left_rows(&mut self) {
-        let taken_out = std::mem::take(&mut self.list_motion.taken_out);
-        let Some(mut current) = self.list_motion.layout.filter(|a| a.delete.is_some()) else {
-            return;
-        };
-        // Each of those views, and whether it is out yet.
-        let mut left: FxHashMap<NodeId, bool> = taken_out
-            .into_iter()
-            .filter(|&(_, cell)| self.left_its_place(cell))
-            .map(|(id, _)| (id, false))
-            .collect();
-        if left.is_empty() {
+        self.list_motion.taken_from = None;
+        if self.list_motion.taken_out.is_empty() {
             return;
         }
+        let mut left = std::mem::take(&mut self.list_motion.taken_out);
+        if let Some(animation) = self.list_motion.layout.filter(|a| a.delete.is_some()) {
+            let mut last = (NO_KEY, false);
+            left.retain(|&(_, cell)| {
+                if last.0 != cell {
+                    last = (cell, self.left_its_place(cell));
+                }
+                last.1
+            });
+            if !left.is_empty() {
+                left.sort_unstable();
+                self.take_out_at_once(&mut left, animation);
+            }
+        }
+        left.clear();
+        self.list_motion.taken_out = left;
+    }
+
+    /// Takes the views `left` (sorted) out at once, and leaves the rest of
+    /// the commit to the layout animations it has, `current` first.
+    fn take_out_at_once(&mut self, left: &mut [(NodeId, Key)], mut current: LayoutAnimation) {
         let mut at_once = false;
-        for item in std::mem::take(&mut self.mount) {
+        // Two layout animations at most around each.
+        let more = Vec::with_capacity(self.mount.len() + 2 * left.len());
+        for item in std::mem::replace(&mut self.mount, more) {
             let out = match item {
-                MountItem::Remove { id } | MountItem::Delete { id } => left.get_mut(&id),
+                MountItem::Remove { id } | MountItem::Delete { id } => {
+                    left.binary_search_by_key(&id, |&(id, _)| id).ok()
+                }
                 _ => None,
             };
             if let MountItem::LayoutAnimation(animation) = item {
                 current = animation;
                 at_once = false;
-            } else if let Some(out) = out {
+            } else if let Some(at) = out {
                 // Once it is out, deleting it animates nothing.
-                if !std::mem::replace(out, true) && !at_once && current.delete.is_some() {
+                let out = std::mem::replace(&mut left[at].1, NO_KEY) == NO_KEY;
+                if !out && !at_once && current.delete.is_some() {
                     at_once = true;
                     self.mount
                         .push(MountItem::LayoutAnimation(LayoutAnimation::default()));

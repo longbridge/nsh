@@ -815,6 +815,9 @@ impl<M: TextEngine> Core<M> {
             self.nodes[key as usize].dirty &= !(dirty::SCREEN | dirty::SCREEN_ANIMATION);
         }
         self.note_departure(key);
+        if !self.lists.is_empty() {
+            self.note_taken_out(key);
+        }
         self.unlink_inner(key, emit_remove, false, true)
     }
 
@@ -979,9 +982,6 @@ impl<M: TextEngine> Core<M> {
                 .root
                 .as_mut()
                 .is_some_and(|r| std::mem::take(&mut r.held));
-            if created {
-                self.note_taken_out(parent, id);
-            }
             if emit_remove
                 && created
                 && !held
