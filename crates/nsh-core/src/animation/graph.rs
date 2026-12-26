@@ -2685,19 +2685,10 @@ fn interpolate(
     match output {
         Output::Numbers(v) => AnimationValue::Number(v[seg] + (v[seg + 1] - v[seg]) * t),
         Output::Colors(v) => {
-            AnimationValue::Color(lerp_color(v[seg], v[seg + 1], t.clamp(0.0, 1.0)))
+            let (from, to) = (crate::Color(v[seg]), crate::Color(v[seg + 1]));
+            AnimationValue::Color(crate::effects::mix(from, to, t.clamp(0.0, 1.0)).0)
         }
     }
-}
-
-fn lerp_color(a: u32, b: u32, t: f32) -> u32 {
-    let mut out = 0u32;
-    for shift in [24, 16, 8, 0] {
-        let ca = ((a >> shift) & 0xff) as f32;
-        let cb = ((b >> shift) & 0xff) as f32;
-        out |= ((ca + (cb - ca) * t).round() as u32 & 0xff) << shift;
-    }
-    out
 }
 
 #[cfg(test)]
@@ -2762,6 +2753,13 @@ mod tests {
         assert_eq!(
             interpolate(0.5, &[0.0, 1.0], &colors, CLAMP, Easing::Linear),
             AnimationValue::Color(0x8000_00ff)
+        );
+        // A color that fades keeps its hue, as in a transition: `transparent`
+        // is black, and mixing its channels would darken the way there.
+        let fade = Output::Colors(vec![0xff00_00ff, 0x0000_0000]);
+        assert_eq!(
+            interpolate(0.5, &[0.0, 1.0], &fade, CLAMP, Easing::Linear),
+            AnimationValue::Color(0xff00_0080)
         );
     }
 

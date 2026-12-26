@@ -418,7 +418,7 @@ An input's ref has:
 | `focus()` | `focus()` | Focuses the input and shows the keyboard. |
 | `blur()` | `blur()` | Unfocuses it. |
 | `set_selection(start, end)` | `setSelection(start, end?)` | Selects `start..end` (UTF-16 units); a caret when they are equal (TSX: without `end`). |
-| `insert_text(text)` | `insertText(text)` | Inserts `text` in place of the selection as the user's edit: one step of the input's undo history, reported by `onChange`; iOS, macOS, Linux, the web and headless tests ([pasting](#pasting-images-and-files)). |
+| `insert_text(text)` | `insertText(text)` | Inserts `text` in place of the selection as the user's edit: one step of the input's undo history, reported by `onChange`; iOS, macOS, Linux, Windows, Android, the web and headless tests ([pasting](#pasting-images-and-files)). |
 | `commit_composition()` | `commitComposition()` | Ends an input method's composition as the user's commit would and applies a value set during it now ([input methods](#input-methods)). |
 
 On macOS, the web and Android, `focus()` and `blur()` on the ref of a view that takes presses move the keyboard focus as Tab does ([keyboard focus](../elements/index.md#keyboard-focus)); on Android the view is focusable in touch mode for that focus session, and a default button is touch-neutral again once it blurs.
@@ -571,7 +571,8 @@ The paste event (`.on_paste(..)`, TSX `onPaste`) tells what the user pasted, fro
 Paste or a keyboard's image: `text`, `html`, `files` and `uris`. `html` is the same content with its formatting, as a
 browser, an office suite or a rich text editor copied it (on Linux and the web). `files` are what the clipboard held as data, such as a
 screenshot or an image copied from a page or another app: `File`s whose bytes the app can upload or show, named
-`image.png` (or the type it is). `uris` are the `file:` URLs of files copied in a file manager, as a file drop's.
+`image.png` (or the type it is). `uris` are the `file:` URLs of files copied in a file manager, as a file drop's;
+Android gives copied files as `files`, and no `uris`.
 The platform reads the clipboard as the user pastes, and only then.
 
 The input inserts the pasted text by itself, as it always does: the event comes before the `onChange` of that text.
@@ -581,8 +582,8 @@ The input decides at once, from the prop, because the system asks it on the spot
 
 The event then comes before anything is inserted, so the app can allow the paste, cancel it or rewrite it. The
 ref's `insertText` (Rust `insert_text`) puts the text it allows in place of the selection as the user's edit:
-`maxLength` and the line rules apply, `onChange` reports it, and on Linux, Windows and the web it is one step of the input's
-undo history, so Ctrl+Z takes it out again. A new `value` replaces the text instead.
+`maxLength` and the line rules apply, `onChange` reports it, and on macOS, Linux, Windows, Android and the web it is one step
+of the input's undo history, so one undo takes it out again. A new `value` replaces the text instead.
 
 On macOS, an input that lost the focus takes the text too, over the selection it had, and stays unfocused. A menu or a
 button can therefore insert into the field the user was editing. A single-line input keeps an undo history only while

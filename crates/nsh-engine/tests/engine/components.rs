@@ -729,6 +729,34 @@ fn a_components_event_handler_error_is_reported() {
     );
 }
 
+/// Items without an end (one holding itself, a tree of data that nests
+/// thousands deep) are a prop refused with a warning, not the end of the
+/// app's process.
+#[test]
+fn items_nested_without_an_end_are_refused() {
+    let (_engine, rx) = start(
+        r#"import { mount, Text, View } from "nsh";
+import { MenuButton, Tree } from "nsh/base";
+const circle: any = { id: "a", label: "a" };
+circle.children = [circle];
+let deep: any = { id: "end", label: "end" };
+for (let i = 0; i < 5000; i++) deep = { id: `${i}`, label: "a", children: [deep] };
+const menu: any = { id: "a", label: "a" };
+menu.items = [menu];
+mount(() => (
+  <View>
+    <Tree items={[circle]} />
+    <Tree items={[deep]} />
+    <MenuButton items={[menu]}><Text>More</Text></MenuButton>
+    <Text>ready</Text>
+  </View>
+));
+"#,
+    );
+    let batches = until(&rx, |b| shows(b, "ready"));
+    assert!(batches.iter().any(|b| shows(b, "ready")));
+}
+
 const LAZY_SHEET: &str = r#"import { mount, signal, untracked, Text } from "nsh";
 import { Sheet } from "test/ui";
 

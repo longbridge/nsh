@@ -5,6 +5,7 @@ import android.app.Instrumentation;
 import android.content.Intent;
 import android.os.Bundle;
 import android.text.InputType;
+import android.view.KeyEvent;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -13,7 +14,8 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Native instrumentation: an input whose look changes while an input method composes in it (a field that turns red as
- * its text changes) keeps the composition, and still takes the changes its keyboard depends on.
+ * its text changes) keeps the composition, and still takes the changes its keyboard depends on. An editor's hidden
+ * input takes the text before the caret after each step of a held Delete without a restart of its keyboard.
  */
 public final class InputCompositionRegression extends Instrumentation {
     /** Starts the native regression on the instrumentation thread. */
@@ -35,6 +37,7 @@ public final class InputCompositionRegression extends Instrumentation {
             onMain(() -> {
                 for (boolean multiline : new boolean[] {false, true}) composes(host, multiline);
                 changesType(host);
+                refills(host);
             });
             result.putString("stream", "InputCompositionRegression: PASS\n");
         } catch (Throwable error) {
@@ -82,6 +85,48 @@ public final class InputCompositionRegression extends Instrumentation {
             configure(input, color, false, true, true);
             check(input.edit.getKeyListener() != null && !input.edit.isSingleLine(), "a multiline input stayed read-only");
         }
+    }
+
+    /**
+     * `setText` makes a new `Editable` and restarts the keyboard's input, which ends a held Delete: an editor's
+     * hidden input keeps its own as the text before its caret comes back, and any other value replaces it.
+     */
+    private static void refills(HostActivity host) {
+        InputBox sink = input(host);
+        configure(sink, 0, false, true, true);
+        sink.edit.setCursorVisible(false);
+        sink.setValue("ab", 0);
+        InputConnection method = sink.edit.onCreateInputConnection(new EditorInfo());
+        android.text.Editable held = sink.edit.getText();
+        method.deleteSurroundingText(1, 0);
+        method.deleteSurroundingText(1, 0);
+        sink.setValue("one two", 2);
+        check(sink.edit.getText() == held, "refilling an editor's emptied input restarts its keyboard");
+        check(held.toString().equals("one two") && sink.edit.getSelectionStart() == 7 && sink.edit.getSelectionEnd() == 7,
+                "a refilled input holds " + held + " with its caret at " + sink.edit.getSelectionStart());
+        sink.edit.onTextContextMenuItem(android.R.id.undo);
+        check(held.toString().equals("one two"), "an undo changed a refilled input to " + held);
+        method.deleteSurroundingText(1, 0);
+        check(held.toString().equals("one tw"), "a Delete after a refill leaves " + held);
+        // A keyboard that sends the Delete as a key: the editor takes it, and the input still holds the text deleted.
+        method.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL));
+        method.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL));
+        // The line's start, a line longer than what the input holds, its last character gone, and the line before it.
+        for (String next : new String[] {"one t", " one ", "", "before"}) {
+            sink.setValue(next, 3);
+            check(sink.edit.getText() == held, "a Delete key's text restarts the keyboard at \"" + next + "\"");
+            check(held.toString().equals(next) && sink.edit.getSelectionStart() == next.length()
+                    && sink.edit.getSelectionEnd() == next.length(), "after a Delete key the input holds \"" + held + "\"");
+        }
+        method.commitText("!", 1);
+        sink.setValue("else", 4);
+        check(sink.edit.getText() != held && sink.edit.getText().toString().equals("else"), "another value holds " + sink.edit.getText());
+
+        InputBox field = input(host);
+        configure(field, 0xff000000, false, true, true);
+        android.text.Editable was = field.edit.getText();
+        field.setValue("one", 0);
+        check(field.edit.getText() != was && field.edit.getText().toString().equals("one"), "an input with a caret kept its undo history");
     }
 
     private static InputBox input(HostActivity host) {
