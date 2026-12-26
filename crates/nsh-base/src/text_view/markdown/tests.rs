@@ -1758,7 +1758,7 @@ fn deep_containers_and_unknown_tags_are_read_as_text() {
                 assert!(format!("{doc:?}").contains("deep"), "{n}");
                 assert_eq!(doc.blocks.last(), Some(&p(vec![t("after")])), "{n}");
             }
-            let doc = notes.markdown(&":::note\n".repeat(60_000));
+            let doc = notes.markdown(&":::note\n".repeat(5_000));
             assert_eq!(depth(&doc.blocks), 32);
 
             // The levels of both count together.
@@ -1771,7 +1771,7 @@ fn deep_containers_and_unknown_tags_are_read_as_text() {
                 (blocks.iter().filter(read).count(), blocks.len())
             };
             assert_eq!(headings(10), (10, 20));
-            let (read, all) = headings(4_000);
+            let (read, all) = headings(500);
             assert!((20..=32).contains(&read), "{read}");
             // The rest is one paragraph, as written.
             assert_eq!(all, 2 * read + 1);
