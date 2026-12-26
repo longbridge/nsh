@@ -202,6 +202,13 @@ const results = await Extensions.activate(api); // [{ id, version, ok, error? }]
   `extensions/` directory beside `nsh.json` as the asset `extensions/<file>` (beside `nsh-updater.json`), after
   checking it as the launcher will: signed under `extensions.roots`, `host` the app's id, `api` one the app offers
   (`updater.rs`, `shipped_extensions`).
+- For a TSX web app, `web/extensions.rs` takes the verified packages from the same check, checks their
+  requirements against the linkable runtime and their declared capabilities against the app's, and keeps
+  the highest build per id. Only metadata, ES modules and assets ship. The site is trusted as a unit: the
+  browser does not verify or install packages. The first import of `nsh/extensions` loads the catalog and
+  its loader, through a static link or the page's import map. `Extensions.activate` imports each module in
+  the app's realm through the [web chunk loader](web.md). A failed import or activation logs the extension
+  id and error and does not stop the next extension.
 
 ### CLI
 

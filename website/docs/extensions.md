@@ -79,7 +79,7 @@ An extension built for API `1.2` runs in an app offering `1.2`, `1.3` or `1.9`. 
 `1.1` or `2.0`. NSH checks the declared versions only. Keeping the API's shape stable is your job: an API object
 that drops a function at `1.5` breaks the extensions built for `1.2`.
 
-`nsh package` writes `"extensions"` into the app, beside `"updater"`. An app reads it from what it was built with,
+For native apps, `nsh package` writes `"extensions"` into the app, beside `"updater"`. An app reads it from what it was built with,
 never from a package.
 
 ### Publish the API's types
@@ -162,8 +162,14 @@ valid: com.example.notes.tools (an extension of com.example.notes, API 1.0) 1.0.
 ## Ship it with the app
 
 Put extension packages in `extensions/` beside the app's `nsh.json`. `nsh package` checks each one as the app will:
-signed under `extensions.roots`, an extension of this app, built for an API it offers. Then it ships them with the
-app, which installs them at its first start. An app release can carry an add-on this way, without a download.
+signed under `extensions.roots`, an extension of this app, built for an API it offers. A native app installs them
+at its first start, without a download.
+
+For a TSX app, `nsh package --target web` verifies the packages at build time and publishes the newest build of
+each extension as a JavaScript module. `Extensions.list()` lists them without loading their code.
+`Extensions.activate(api)` loads them in id order, with their assets under `asset:/ext/<id>/`. The browser trusts
+the site like the rest of the app. To add, update or remove an extension, rebuild and redeploy the site.
+Runtime installation, updates and rollback below apply to native apps only.
 
 ## Update it
 

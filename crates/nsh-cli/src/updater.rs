@@ -108,7 +108,7 @@ pub(crate) fn android_update_platforms(abis: &[String]) -> Vec<&'static str> {
 }
 
 /// The checked configuration of an app with `"updater"` or `"extensions"`.
-fn runtime_config(config: &AppConfig, id: &str) -> anyhow::Result<Option<Config>> {
+pub(crate) fn runtime_config(config: &AppConfig, id: &str) -> anyhow::Result<Option<Config>> {
     let extensions = config
         .extensions
         .as_ref()
@@ -216,6 +216,16 @@ pub(crate) fn add_config(
 /// the app (`runtime`) checks one at its first start: an extension of this
 /// app, signed by a key its `extensions.roots` certify, for an API it offers.
 fn shipped_extensions(dir: &Path, runtime: &Config) -> anyhow::Result<Vec<PathBuf>> {
+    map_shipped_extensions(dir, Some(runtime), |path, _| path)
+}
+
+/// Native hosts ship the files. The web packager needs the verified contents
+/// of those same files, without reading or trusting them a second time.
+pub(crate) fn map_shipped_extensions<T>(
+    dir: &Path,
+    runtime: Option<&Config>,
+    mut map: impl FnMut(PathBuf, nsh_package::VerifiedPackage) -> T,
+) -> anyhow::Result<Vec<T>> {
     let Ok(entries) = fs::read_dir(dir.join(SHIPPED_EXTENSIONS)) else {
         return Ok(Vec::new());
     };
@@ -226,9 +236,14 @@ fn shipped_extensions(dir: &Path, runtime: &Config) -> anyhow::Result<Vec<PathBu
         .collect();
     packages.sort();
     if packages.is_empty() {
-        return Ok(packages);
+        return Ok(Vec::new());
     }
-    let Some(extensions) = &runtime.extensions else {
+    let Some(Config {
+        id,
+        extensions: Some(extensions),
+        ..
+    }) = runtime
+    else {
         bail!(
             "{}: the app ships extension packages but declares no extension API (nsh.json \"extensions\")",
             dir.join(SHIPPED_EXTENSIONS).display()
@@ -238,8 +253,9 @@ fn shipped_extensions(dir: &Path, runtime: &Config) -> anyhow::Result<Vec<PathBu
     for root in &extensions.roots {
         trust.add_root(nsh_package::PublicKey::from_base64(root)?);
     }
-    for package in &packages {
-        let bytes = fs::read(package).with_context(|| format!("read {}", package.display()))?;
+    let mut checked = Vec::with_capacity(packages.len());
+    for package in packages {
+        let bytes = fs::read(&package).with_context(|| format!("read {}", package.display()))?;
         let file = package.display();
         let verified = trust
             .verify(&bytes, "")
@@ -247,11 +263,10 @@ fn shipped_extensions(dir: &Path, runtime: &Config) -> anyhow::Result<Vec<PathBu
         let Some(extension) = &verified.extension else {
             bail!("{file} is a package of an app, not an extension");
         };
-        if extension.host != runtime.id {
+        if &extension.host != id {
             bail!(
-                "{file} is an extension of {}, the app is {}",
-                extension.host,
-                runtime.id
+                "{file} is an extension of {}, the app is {id}",
+                extension.host
             );
         }
         if !extensions.api.accepts(extension.api) {
@@ -261,8 +276,9 @@ fn shipped_extensions(dir: &Path, runtime: &Config) -> anyhow::Result<Vec<PathBu
                 extensions.api
             );
         }
+        checked.push(map(package, verified));
     }
-    Ok(packages)
+    Ok(checked)
 }
 
 /// `<name>-<version>-<os>-<arch>.<extension>`: what a release publishes, one
