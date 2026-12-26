@@ -421,3 +421,143 @@ fn a_flood_of_pongs_cannot_hold_one_turn() {
     drop(host);
     server.join().unwrap();
 }
+
+/// Pieces of a text without an end: the reader hears of no frame.
+const PIECES: [&[u8]; 2] = [&[0x00, 0x00], &[0x00, 0x01, b'a']];
+
+#[test]
+fn pieces_of_an_unfinished_message_cannot_hold_a_turn() {
+    use std::io::Write;
+    // The app closes at once, or once its timers ran during the flood.
+    // Without an end to it, only empty pieces last until closing gives up.
+    for (piece, closing) in [(PIECES[0], false), (PIECES[1], false), (PIECES[0], true)] {
+        const FLOOD: Duration = Duration::from_secs(15);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut ws = tokio_tungstenite::tungstenite::accept(tcp).unwrap();
+            let _ = ws.read();
+            ws.get_mut().write_all(&[0x01, 0x00]).unwrap();
+            let burst = piece.repeat(16 * 1024);
+            let end = Instant::now() + FLOOD;
+            while Instant::now() < end {
+                if ws.get_mut().write_all(&burst).is_err() {
+                    return false;
+                }
+            }
+            true
+        });
+        let host = host(true);
+        host.eval_source(&format!(
+            "globalThis.ticks = 0; globalThis.events = []; globalThis.socket = new WebSocket('ws://{address}/');
+            socket.onopen = () => {{ socket.send('go'); globalThis.wsDone = true; setInterval(() => ticks++, 1); if ({closing}) socket.close(); }};
+            socket.onerror = (e) => events.push(e.message); socket.onclose = (e) => events.push(e.code, e.wasClean);"
+        ))
+        .unwrap();
+        finish(&host);
+        let done = if closing {
+            "events.length === 3"
+        } else {
+            "ticks >= 10"
+        };
+        let end = Instant::now() + FLOOD + Duration::from_secs(5);
+        while host
+            .eval_source(&format!("if (!({done})) throw Error('pending');"))
+            .is_err()
+        {
+            assert!(Instant::now() < end, "never: {done}");
+            host.run_jobs();
+            host.run_timers(nsh_core::time::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if closing {
+            host.eval_source("if (JSON.stringify(events) !== '[\"WebSocket close timed out\",1006,false]') throw Error(JSON.stringify(events));").unwrap();
+        }
+        drop(host);
+        assert!(
+            !server.join().unwrap(),
+            "{piece:?}, closing {closing}: a turn lasted as long as the flood"
+        );
+    }
+}
+
+#[test]
+fn pieces_of_an_unfinished_message_cannot_hold_a_poll_over_tls() {
+    use std::{future::Future, io::Write, task::Context};
+
+    use futures_util::StreamExt;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::WebSocketConfig};
+
+    use super::{READ_SHARE, ReadShare, handshake};
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let certificate = CertificateDer::from_pem_slice(UNTRUSTED_CERTIFICATE.as_bytes()).unwrap();
+    let key = PrivateKeyDer::from_pem_slice(UNTRUSTED_KEY.as_bytes()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate.clone()).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+        let tls = rustls::ServerConnection::new(std::sync::Arc::new(config)).unwrap();
+        let mut ws =
+            tokio_tungstenite::tungstenite::accept(rustls::StreamOwned::new(tls, tcp)).unwrap();
+        ws.get_mut().write_all(&[0x01, 0x00]).unwrap();
+        let burst = PIECES[0].repeat(16 * 1024);
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end {
+            if ws.get_mut().write_all(&burst).is_err() {
+                return false;
+            }
+        }
+        true
+    });
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let url = url::Url::parse(&format!("wss://{address}/")).unwrap();
+    let share = ReadShare::new(READ_SHARE);
+    let request = url.as_str().into_client_request().unwrap();
+    let tls = tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(client));
+    let (mut socket, _) = runtime
+        .block_on(share.run(handshake(
+            &url,
+            request,
+            WebSocketConfig::default(),
+            tls,
+            &share,
+        )))
+        .unwrap();
+    let _io = runtime.enter();
+    let mut reading = Box::pin(share.run(socket.next()));
+    // QuickJS' scheduler polls without tokio's budget, as here.
+    for _ in 0..20 {
+        let polled = reading
+            .as_mut()
+            .poll(&mut Context::from_waker(std::task::Waker::noop()));
+        assert!(polled.is_pending(), "{polled:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(reading);
+    drop(socket);
+    assert!(
+        !server.join().unwrap(),
+        "a poll lasted as long as the flood"
+    );
+}
