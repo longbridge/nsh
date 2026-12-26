@@ -35,9 +35,9 @@ const LEVEL: i32 = 19;
 /// The largest window a patch may need, 2 GiB (`--long=31`).
 const WINDOW_LOG_MAX: u32 = 31;
 
-/// The largest app, as a `.tar`, a desktop installs from a patch, as large
-/// as the largest window. `nsh update-manifest` writes no patch over it.
-pub const APP_PATCH_LIMIT: u64 = 1 << WINDOW_LOG_MAX;
+/// The largest app, as a `.tar`, a desktop installs from a patch: as large
+/// as the largest window. [`make`] writes no patch over it.
+const APP_PATCH_LIMIT: u64 = 1 << WINDOW_LOG_MAX;
 
 /// The window that reaches from the end of a result of `result` bytes to
 /// the start of its base of `base` bytes, as far as one may reach.
@@ -46,8 +46,15 @@ fn window_log(base: u64, result: u64) -> u32 {
     (64 - (span - 1).leading_zeros()).clamp(20, WINDOW_LOG_MAX)
 }
 
-/// Writes into `out` the patch that makes `result` from `base`.
+/// Writes into `out` the patch that makes `result` from `base`; fails for a
+/// result over 2 GiB, which no device patches to.
 pub fn make(base: &[u8], result: &[u8], out: impl Write) -> Result<(), Error> {
+    let size = result.len() as u64;
+    if size > APP_PATCH_LIMIT {
+        return Err(Error::Download(format!(
+            "devices patch apps of at most {APP_PATCH_LIMIT} bytes unpacked, this is {size}"
+        )));
+    }
     let mut encoder = zstd::stream::write::Encoder::with_ref_prefix(out, LEVEL, base)?;
     encoder.long_distance_matching(true)?;
     encoder.window_log(window_log(base.len() as u64, result.len() as u64))?;
@@ -58,18 +65,25 @@ pub fn make(base: &[u8], result: &[u8], out: impl Write) -> Result<(), Error> {
 }
 
 /// Applies `patch` to `base` into `out`; fails unless what it wrote has the
-/// SHA-256 `result`. For a patch from the publisher itself: one a device
-/// downloaded goes through [`apply_within`].
+/// SHA-256 `result`. A package ([`package_base`]) is patched to at most
+/// [`PACKAGE_PATCH_LIMIT`] bytes, an app to at most 2 GiB: a patch that makes
+/// more is refused there.
 pub fn apply(base: &[u8], patch: impl Read, out: impl Write, result: &str) -> Result<(), Error> {
-    apply_within(base, patch, out, result, u64::MAX)
+    // A package's raw encoding starts with its magic, an app's `.tar` with
+    // the name `app/`.
+    let limit = if base.starts_with(b"NSHP") {
+        PACKAGE_PATCH_LIMIT
+    } else {
+        APP_PATCH_LIMIT
+    };
+    apply_within(base, patch, out, result, limit)
 }
 
-/// As [`apply`], for a patch that may make at most `limit` bytes
-/// ([`PACKAGE_PATCH_LIMIT`], [`APP_PATCH_LIMIT`]). A patch that
-/// makes more is refused where it passes `limit`, and one that asks for a
-/// larger window than [`make`] gives a result of `limit` bytes before
-/// anything is decompressed: a few bytes can ask for 2 GiB of memory.
-pub fn apply_within(
+/// [`apply`], for a patch that may make at most `limit` bytes. One that asks
+/// for a larger window than [`make`] gives a result of `limit` bytes is
+/// refused before anything is decompressed: a few bytes can ask for 2 GiB of
+/// memory.
+fn apply_within(
     base: &[u8],
     patch: impl Read,
     out: impl Write,
@@ -460,6 +474,9 @@ mod tests {
         let sha = crate::sha256(b"A");
         let mut out = Vec::new();
         assert!(apply_within(b"base", &frame[..], &mut out, &sha, PACKAGE_PATCH_LIMIT).is_err());
+        assert!(out.is_empty());
+        // `apply` knows a package by its base.
+        assert!(apply(b"NSHP base", &frame[..], &mut out, &sha).is_err());
         assert!(out.is_empty());
 
         // 64 MiB is what the largest base and result need.

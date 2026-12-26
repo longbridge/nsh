@@ -438,13 +438,12 @@ fn write_delta(
             let sha = nsh_updater::delta::tree(&new, &mut tar)?;
             (tar, sha)
         };
-        let size = result.len() as u64;
-        if size > nsh_updater::delta::APP_PATCH_LIMIT {
-            return Ok(Err(size));
-        }
         let mut patch = Vec::new();
-        nsh_updater::delta::make(&base, &result, &mut patch)?;
-        Ok(Ok((base_sha, result_sha, patch)))
+        match nsh_updater::delta::make(&base, &result, &mut patch) {
+            Ok(()) => Ok(Ok((base_sha, result_sha, patch))),
+            Err(nsh_updater::Error::Download(too_large)) => Ok(Err(too_large)),
+            Err(e) => Err(e.into()),
+        }
     })();
     let _ = fs::remove_dir_all(&scratch);
     let made = made.with_context(|| format!("a patch from {}", previous.display()))?;
@@ -454,12 +453,8 @@ fn write_delta(
         .context("the archive has no file name")?;
     let (base, result, patch) = match made {
         Ok(made) => made,
-        Err(size) => {
-            ui::warn(format!(
-                "no patch from {from} for {file}: devices patch apps of at most {} bytes \
-                 unpacked, this is {size}",
-                nsh_updater::delta::APP_PATCH_LIMIT
-            ));
+        Err(too_large) => {
+            ui::warn(format!("no patch from {from} for {file}: {too_large}"));
             return Ok(None);
         }
     };
