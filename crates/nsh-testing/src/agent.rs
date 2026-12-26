@@ -36,6 +36,7 @@ use nsh_core::time::Instant;
 use nsh_core::{
     MountBatch, NodeId,
     geometry::{Bounds, Point, Points, Size, point, px},
+    platform::Os,
 };
 use nsh_dev::protocol::{
     AccessibilityNode, LayoutNode, PickTarget, SceneQuery, SpanStyle, StepOutcome,
@@ -332,7 +333,6 @@ struct Setup {
     viewport: Option<Size<Points>>,
 }
 
-#[derive(Default)]
 struct State {
     screen: Screen,
     /// Batches applied so far.
@@ -347,6 +347,36 @@ struct State {
     /// without a step looking.
     errors: Vec<String>,
 }
+
+impl Default for State {
+    fn default() -> Self {
+        let mut screen = Screen::default();
+        screen.set_os(OS);
+        State {
+            screen,
+            batches: 0,
+            last: None,
+            started_at: 0,
+            errors: Vec::new(),
+        }
+    }
+}
+
+/// The platform of the host a [`Model`] is built into: on the web the page
+/// has it, not the process that runs the tests.
+const OS: Os = if cfg!(target_arch = "wasm32") {
+    Os::Web
+} else if cfg!(target_os = "android") {
+    Os::Android
+} else if cfg!(target_os = "ios") {
+    Os::Ios
+} else if cfg!(target_os = "macos") {
+    Os::MacOs
+} else if cfg!(target_os = "windows") {
+    Os::Windows
+} else {
+    Os::Linux
+};
 
 /// How many of the app's errors a [`Model`] keeps for the next step.
 const KEPT_ERRORS: usize = 64;

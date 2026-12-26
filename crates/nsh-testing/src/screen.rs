@@ -2063,13 +2063,14 @@ impl Screen {
     }
 
     /// A screen for the app that replaces this one's (a reload), in the
-    /// same window: its viewport and system bar, none of its views.
+    /// same window: its platform, viewport and system bar, none of its views.
     #[cfg(feature = "agent")]
     pub(crate) fn restarted(&self) -> Screen {
         Screen {
             viewport: self.viewport,
             system_bar: self.system_bar,
             native_header: self.native_header,
+            os: self.os,
             ..Screen::default()
         }
     }
@@ -5964,6 +5965,34 @@ mod tests {
             screen.apply(&batch(vec![above(90.0)]));
             assert_eq!(screen.scroll(2).unwrap().y, Points(then));
         }
+    }
+
+    #[test]
+    #[cfg(feature = "agent")]
+    fn a_reloaded_app_is_still_in_the_browser() {
+        let mut screen = Screen::default();
+        screen.set_os(Os::Web);
+        let mut screen = screen.restarted();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Scroll),
+            create(4, ViewKind::View),
+            frame(2, 0.0, 0.0, 390.0, 800.0),
+            frame(4, 0.0, 0.0, 390.0, 20.0),
+            insert(1, 2),
+            insert(2, 4),
+            MountItem::ScrollBehavior {
+                id: 2,
+                behavior: Box::new(nsh_core::ScrollBehavior {
+                    content_inset: nsh_core::EdgeInsets {
+                        top: Points(40.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            },
+        ]));
+        // Its scroll views keep no room before their content.
+        assert_eq!(screen.bounds_in_root(4).unwrap().origin.y, Points::ZERO);
     }
 
     #[test]
