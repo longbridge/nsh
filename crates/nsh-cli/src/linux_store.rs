@@ -995,8 +995,7 @@ pub(crate) fn doctor(entry: &Path) -> anyhow::Result<()> {
             Err(e) => r.fail(format!("icon {}: {e}", icon.display())),
         },
     }
-    let tmp = std::env::temp_dir().join(format!("nsh-doctor-{}", std::process::id()));
-    fs::create_dir_all(&tmp)?;
+    let tmp = crate::temp::dir("doctor")?;
     let linux = LinuxApp {
         name: &app.name,
         localized_names: &app.config.localized_names,
