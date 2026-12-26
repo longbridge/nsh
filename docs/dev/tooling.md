@@ -411,8 +411,11 @@ visibility): with an area (a `display: none` view has none), outside `visibility
 clipped away by `overflow: hidden`, a scroll view the user cannot scroll (`ScrollBehavior::enabled`) or the window
 (`Screen::set_viewport`: the headless viewport; on a host the platform's, which `Agent::sync_viewport` tells the model
 before each step). A scroll view the user can scroll shows all of its content (scrolling brings it in), a modal shows
-over the window wherever it is in the tree, header items and input accessories wherever the platform puts them;
-`opacity` and transforms aside. The spans of a text that take presses (`AttributedText::links`: a nested
+over the window wherever it is in the tree, header items and input accessories wherever the platform puts them.
+`Screen::shown` checks each box and clip after applying the view's and its ancestors' transforms, regardless of
+`opacity`. It keeps the matrices on the current path and projects the four corners as `drawn_bounds_in_root` does.
+The start of scrollable content is measured along the scroll view's own axis.
+The spans of a text that take presses (`AttributedText::links`: a nested
 `<Text onPress>`, a `TextView`'s links) are views of the model too (`Screen::set_spans`), inside their text view (or
 the span around them), found by their characters (`text:`, a bare string) and pressed as the platform presses them:
 the events go to the span's node; they are not texts of their own (`texts()` lists the text view's).

@@ -449,10 +449,15 @@ prefixes arrive.
 inside what the part before matched (`id:cart >> role:button[Remove]`), and `nth=<n>` keeps one of the matches, from 0
 (`text:Delete >> nth=1`). A selector finds the views a user would look at first: in the top modal, then on screen,
 and of a navigation stack only the top screen; the content of a scroll view or a list comes in the order it is on
-screen, top to bottom (left to right in a horizontal one), as Tab and screen readers go through it. It matches what the user sees: views with an area, outside `visibility: hidden`, inside the window and
-the views that clip them (`overflow: hidden`), or anywhere in the content of a scroll view the user can scroll, which
-scrolling brings in (`opacity` and transforms aside, as in Playwright). A step that acts on a view (`press`, `type`, `clear`, `submit`, `scroll`, `longPress`) needs exactly
-one: a selector matching several fails the step, and the error says how to narrow it.
+screen, top to bottom (left to right in a horizontal one), as Tab and screen readers go through it.
+
+Selectors check where a view is drawn, including transforms on the view and its parents. Its box must have some area
+inside the window and any views that clip it (`overflow: hidden`). Scrollable content also matches if scrolling can
+bring it into view. `visibility: hidden` hides a view and its children from selectors, but `opacity` has no effect.
+For example, a button scaled into the window matches even though `app.layout()` reports its original position.
+
+A step that acts on a view (`press`, `type`, `clear`, `submit`, `scroll`, `longPress`) needs exactly one match.
+If a selector matches several views, the step fails and the error says how to narrow it.
 
 | Step | Description |
 |---|---|

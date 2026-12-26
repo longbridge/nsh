@@ -5442,6 +5442,10 @@ mod tests {
         let mut app =
             Headless::start(EngineConfig::new(crate::windowed_root::<MovedCells>())).unwrap();
         app.first_render().unwrap();
+        // At 390 points wide, the window shows part of the first cell and none of the second.
+        assert_eq!(app.screen().matches("id:cell-a1"), Ok(true));
+        assert_eq!(app.screen().matches("id:cell-b1"), Ok(false));
+        app.set_viewport(Size::new(px(600.0), px(844.0))).unwrap();
         app.wait_for("id:cell-b1").unwrap();
         app.press("id:cell-b1").unwrap();
         app.wait_for("text:pressed: 1").unwrap();

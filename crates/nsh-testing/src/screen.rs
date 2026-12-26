@@ -588,10 +588,11 @@ enum Clip {
 
 impl Clip {
     fn shows(self, bounds: &Bounds<Points>) -> bool {
-        match self {
-            Clip::All => true,
-            Clip::Within(clip) => clip.intersects(bounds),
-        }
+        !bounds.is_empty()
+            && match self {
+                Clip::All => true,
+                Clip::Within(clip) => !clip.is_empty() && clip.intersects(bounds),
+            }
     }
 
     fn within(self, bounds: Bounds<Points>) -> Clip {
@@ -1877,7 +1878,7 @@ impl Screen {
     /// The views of [`Screen::attached`] a user sees, in tree order: those
     /// with an area that no view around them hides (`visibility: hidden`)
     /// or clips away (`overflow: hidden`, a scroll view the user cannot
-    /// scroll, the window), transforms aside. A scroll view the user can
+    /// scroll, the window) after transforms. A scroll view the user can
     /// scroll shows all of its content: it scrolls into view. The views a
     /// platform places show where it puts them: modals over the window,
     /// screens in their stack, header items, input accessories and
@@ -1890,8 +1891,11 @@ impl Screen {
         // A view, the origin of its parent's content and its clip in the
         // root's points, whether a view around it is hidden, whether its
         // parent shows, and whether it is in a window of the app's own.
-        let mut stack = vec![(ROOT, Point::default(), window, false, true, false)];
-        while let Some((id, origin, clip, hidden, parent_shown, own)) = stack.pop() {
+        // Keep just the transforms on the current path. Siblings share
+        // their parents' matrices, and an untransformed tree needs none.
+        let mut transforms = Vec::new();
+        let mut stack = vec![(ROOT, Point::default(), window, false, true, false, 0..0)];
+        while let Some((id, origin, clip, hidden, parent_shown, own, mut path)) = stack.pop() {
             if self.closed.contains(&id) || self.hidden_windows.contains(&id) {
                 continue;
             }
@@ -1914,6 +1918,7 @@ impl Screen {
                 let clip = self.window_sizes.get(&window_id).map_or(window, |size| {
                     Clip::Within(Bounds::new(Point::default(), *size))
                 });
+                path.start = path.end;
                 (Point::default(), clip)
             } else if view.beyond_root {
                 // Shown in a popup window of its own past its window's
@@ -1923,10 +1928,28 @@ impl Screen {
             } else {
                 (origin, clip)
             };
-            let bounds = Bounds::new(
+            let frame = Bounds::new(
                 origin + view.frame.origin + self.sticky_shift_of(id),
                 view.frame.size,
             );
+            transforms.truncate(path.end);
+            if let Some(matrix) = Self::transform(view) {
+                transforms.push((frame.origin, matrix));
+                path.end += 1;
+            }
+            // Children still start at the layout origin. Project the four
+            // corners through all transforms before taking their bounds.
+            let bounds = if path.is_empty() || frame.is_empty() {
+                frame
+            } else {
+                Self::projected_bounds(frame, |mut p| {
+                    for (origin, matrix) in transforms[path.clone()].iter().rev() {
+                        p = *origin + project(matrix, p - *origin)?;
+                    }
+                    Some(p)
+                })
+                .unwrap_or_default()
+            };
             let placed = matches!(
                 view.kind,
                 Some(
@@ -1940,7 +1963,7 @@ impl Screen {
                 // Where its text view is.
                 parent_shown
             } else {
-                !hidden && (placed || (!bounds.is_empty() && clip.shows(&bounds)))
+                !hidden && (placed || clip.shows(&bounds))
             };
             if id != ROOT && shows && self.on_screen(own) {
                 out.push(id);
@@ -1953,7 +1976,7 @@ impl Screen {
             } else {
                 clip
             };
-            let mut content = bounds.origin;
+            let mut content = frame.origin;
             if let Some(scroll) = &view.scroll {
                 content -= Point::new(scroll.x, scroll.y);
                 inner = if scroll.locked {
@@ -1963,6 +1986,9 @@ impl Screen {
                     // its start along its axis: lists park the cells they do
                     // not use there. Across it nothing is clipped (the
                     // headless text engine puts inline views on one line).
+                    // The scroll axis and its start are in the scroll
+                    // view's own space, even when the view is turned.
+                    path.start = path.end;
                     let far = Points(f32::MAX / 4.0);
                     let start = if scroll.horizontal {
                         Point::new(content.x, -far)
@@ -1979,12 +2005,17 @@ impl Screen {
             } else if view.clips && id != ROOT {
                 inner = inner.within(bounds);
             }
-            stack.extend(
-                self.reading_children(id)
-                    .into_iter()
-                    .rev()
-                    .map(|child| (child, content, inner, hidden, shows || id == ROOT, own)),
-            );
+            stack.extend(self.reading_children(id).into_iter().rev().map(|child| {
+                (
+                    child,
+                    content,
+                    inner,
+                    hidden,
+                    shows || id == ROOT,
+                    own,
+                    path.clone(),
+                )
+            }));
         }
         out
     }
@@ -3919,15 +3950,15 @@ impl Screen {
         Some(Bounds::new(origin, view.frame.size))
     }
 
-    /// View `id`'s transform as the platforms draw it: its `transform`,
+    /// The view's transform as the platforms draw it: its `transform`,
     /// the entries native animations drive at their value now, around its
     /// `transformOrigin`, as a row-vector matrix about its top left corner.
     /// `None` without one.
-    fn transform(&self, id: NodeId) -> Option<nsh_core::Matrix> {
-        let view = self.nodes.get(&id)?;
-        let animated = view.animated_transform.iter().any(Option::is_some);
+    fn transform(view: &View) -> Option<nsh_core::Matrix> {
         let t = &view.transform;
-        if t.ops().is_empty() || (!animated && t.is_identity()) {
+        if t.ops().is_empty()
+            || (t.is_identity() && view.animated_transform.iter().all(Option::is_none))
+        {
             return None;
         }
         let m = t.matrix(|i| view.animated_transform.get(i).copied().flatten());
@@ -3958,7 +3989,7 @@ impl Screen {
         {
             local += Point::new(scroll.x, scroll.y);
         }
-        match self.transform(child) {
+        match Self::transform(view) {
             Some(m) => unproject(&m, local),
             None => Some(local),
         }
@@ -3989,7 +4020,7 @@ impl Screen {
             return self.point_in_root(text, p);
         }
         let view = self.nodes.get(&id)?;
-        let mut at = match self.transform(id) {
+        let mut at = match Self::transform(view) {
             Some(m) => project(&m, p)?,
             None => p,
         };
@@ -4027,14 +4058,22 @@ impl Screen {
             return self.drawn_bounds_in_root(text);
         }
         let size = self.nodes.get(&id)?.frame.size;
-        let local = Bounds::new(Point::default(), size);
+        Self::projected_bounds(Bounds::new(Point::default(), size), |p| {
+            self.point_in_root(id, p)
+        })
+    }
+
+    fn projected_bounds(
+        local: Bounds<Points>,
+        project: impl Fn(Point<Points>) -> Option<Point<Points>>,
+    ) -> Option<Bounds<Points>> {
         let corners = [
             local.origin,
             local.top_right(),
             local.bottom_right(),
             local.bottom_left(),
         ]
-        .map(|corner| self.point_in_root(id, corner));
+        .map(project);
         let mut corners = corners.into_iter();
         let first = corners.next()??;
         let (mut min, mut max) = (first, first);
@@ -6291,6 +6330,43 @@ mod tests {
         );
         screen.apply(&batch(vec![style(2, |s| s.hidden = true)]));
         assert_eq!(shown(&screen), "");
+    }
+
+    #[test]
+    fn a_transformed_clip_and_its_contents_move_together() {
+        use nsh_core::TransformKind::{Scale, TranslateY};
+
+        let mut screen = Screen::default();
+        screen.set_viewport(Size::new(Points(400.0), Points(300.0)));
+        screen.apply(&batch(vec![
+            create(2, ViewKind::Scroll),
+            create(4, ViewKind::Text),
+            create(6, ViewKind::Text),
+            frame(2, 0.0, 500.0, 200.0, 100.0),
+            style(2, |s| {
+                s.transform.push(TranslateY, -400.0);
+            }),
+            text(4, "row"),
+            frame(4, 0.0, 200.0, 100.0, 20.0),
+            text(6, "parked"),
+            frame(6, 0.0, -50.0, 100.0, 20.0),
+            insert(1, 2),
+            insert(2, 4),
+            insert(2, 6),
+        ]));
+        // The viewport moved on screen. Only rows after its start can scroll in.
+        assert_eq!(screen.texts(), ["row"]);
+        screen.scroll_mut(2).unwrap().locked = true;
+        assert!(screen.texts().is_empty());
+        screen.apply(&batch(vec![style(4, |s| {
+            s.transform.push(TranslateY, -150.0);
+        })]));
+        assert_eq!(screen.texts(), ["row"]);
+        screen.apply(&batch(vec![style(4, |s| {
+            s.transform.push(TranslateY, -150.0);
+            s.transform.push(Scale, 0.0);
+        })]));
+        assert!(screen.texts().is_empty());
     }
 
     #[test]
