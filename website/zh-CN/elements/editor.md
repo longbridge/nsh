@@ -34,7 +34,7 @@ mount(() => (
 ```
 
 ```rust tabs
-use nsh_base::editor;
+use nsh_base::{EditorChange, editor};
 use nsh_core::prelude::*;
 
 const MAIN: &str = "fn main() {\n    println!(\"Hello, world!\");\n}\n";
@@ -44,12 +44,14 @@ fn code() -> impl IntoElement {
     editor()
         .value(move || Some(source.get()))
         .language("rust")
-        .on_change(move |value: &SharedString| source.set(value.clone()))
+        .on_change(move |change: &EditorChange| source.set(change.value.clone()))
         .flex_1()
 }
 ```
 
 编辑器填满应用给它的盒子（`flex-1`、一个高度），在其中滚动文本：纵向总是可以滚动；行比盒子长时可以横向滚动；开启 `softWrap` 后长行在编辑器的宽度处换行，不再横向滚动。代码和拉丁文字在空格处换行，`->` 这样的运算符和路径不会被拆开；中日韩文字按 Unicode 的断行规则换行，与其他文本一致：可以在字与字之间换行，`，`、`）` 等收尾标点不会出现在行首，`「` 等开头标点不会留在行尾。
+
+特别长的行（例如压缩后的代码文件只有一行）打开和编辑时与普通行一样快。不开启 `softWrap` 时，这样的行显示前 10,000 个字符，后面跟一个 `⋯`；开启 `softWrap` 后显示整行。文本本身始终完整：选择、复制、查找、编辑和保存都包含行尾，位于行尾的光标或匹配显示在 `⋯` 处。超过 20,000 个字符的行不使用内置语法高亮。
 
 <a id="the-text"></a>
 
@@ -57,6 +59,27 @@ fn code() -> impl IntoElement {
 
 - **受控**：传入 `value`，并在 `onChange` 中重新设置它，`onChange` 报告完整的新文本。应用修改的 `value`（加载了文件、格式化工具的输出）会作为一次可撤销的编辑替换文本，远离修改处的光标和折叠保持原位。
 - **非受控**：传入 `defaultValue`，从 `onChange` 或 ref 的 `value()` 读取文本。
+
+如果应用自己保存一份文本（语法树、语言服务器的文档等），可以用 `onChange` 的 `edits` 更新它，不必对比前后两份文本：
+
+```tsx
+<Editor
+  defaultValue={text}
+  onChange={({ edits }) => {
+    for (const { range, text } of edits) copy.replace(range.start, range.end, text);
+  }}
+/>
+```
+
+```rust tabs
+editor().default_value(text).on_change(move |change: &EditorChange| {
+    for edit in &change.edits {
+        copy.replace(edit.range.start, edit.range.end, &edit.text);
+    }
+})
+```
+
+每处编辑包含改变前文本中的 `range`，以及替换它的 `text`。每个光标、`replaceAll` 替换的每处匹配各有一处编辑（相接的编辑合并为一处），撤销和重做也会报告。编辑从文本末尾向前排列，依次应用即可，不需要调整位置。“改变前的文本”是 `onChange` 上次报告的文本，或应用在那之后设置的 `value`。如果应用在 `onChange` 中设置了另一个 `value`，应以下一次报告的 `value` 重建自己的文本，因为期间发生的编辑针对的是更早的文本。
 
 换行符是 `\n`：传入文本中的 `\r\n` 和 `\r` 都变成 `\n`。
 
@@ -441,6 +464,48 @@ const folded = new Map<string, EditorFoldRange[]>();
 
 在设置 `value` 后立即调用 `setFolds(ranges)`，即可在新文本的首帧恢复折叠。传入空数组可清除折叠。调用 `revealLineAtTop(line)` 可恢复顶部行。
 
+<a id="line-numbers"></a>
+
+## 行号
+
+`lineNumbers={false}` 隐藏行号。
+
+传入函数可以自定义每一行显示的文字，适合保留原文件行号的代码片段，或者相对行号。函数的参数是从 0 开始的行，与 `onLineNumberPress` 报告的一致，返回值就是要显示的文字：
+
+```tsx tabs
+const caret = signal(0);
+const relative = (at: number) => (line: number) => `${line === at ? line + 1 : Math.abs(line - at)}`;
+
+<Editor
+  value={source()}
+  lineNumbers={relative(caret())}
+  onSelectionChange={({ selections }) => caret.set(selections.at(-1)!.head.line)}
+/>
+```
+
+```rust tabs
+// `caret` 变化时会再次运行。
+let caret = signal(0u32);
+let relative = EditorLineNumbers::from_fn(move |line| match caret.get() {
+    at if at == line => (line + 1).to_string(),
+    at => at.abs_diff(line).to_string(),
+});
+
+editor()
+    .value(move || Some(source.get()))
+    .line_numbers(relative)
+    .on_selection_change(move |all: &Vec<EditorSelection>| {
+        caret.set(all.last().map_or(0, |s| s.head.line));
+    })
+```
+
+- **更新**：在 TSX 中，要显示不同的文字，就传入另一个函数。像 `relative(caret())` 这样，在设置属性的地方读取 signal；在函数内部读取的 signal 变化时，函数不会再次运行。Rust 函数读取的 signal 变化时会自动再次运行，但不能在函数里写入 signal。
+- **调用**：编辑器只为视口内和附近的行、第一行和最后一行调用函数。文本再长，也不会逐行调用。
+- **宽度**：行号栏能容纳显示过的最宽的文字，至少两位数字宽，按编辑器的字体计算。更宽的文字滚动到视口内时，行号栏会变宽；滚出视口后宽度不变。只有文字、函数或行数变化时才会变窄。
+- **首次显示**：Rust 函数的文字从第一帧就有。TSX 函数的文字在编辑器刚显示后才到，行号栏这时可能变宽一次，正文随之右移。
+- **出错**：TSX 函数在某一行抛出错误时，该行不显示文字，错误会写入日志。
+- **自动换行**：一行自动换行成多行显示时，只有第一行有文字。
+
 <a id="breakpoints-and-context-menus"></a>
 
 ## 断点和上下文菜单
@@ -792,7 +857,7 @@ let editor!: EditorRef;
 | `placeholder` | `.placeholder(..)` | `string` | | 文本为空时显示。 |
 | `readOnly` | `.read_only(..)` | `boolean` | `false` | 文本可以选择和复制，不能修改。 |
 | `autoFocus` | `.auto_focus(..)` | `boolean` | `false` | 出现时获得焦点。 |
-| `lineNumbers` | `.line_numbers(..)` | `boolean` | `true` | 行号栏中的行号。 |
+| `lineNumbers` | `.line_numbers(..)` | `boolean \| ((line: number) => string)` | `true` | 行号栏中的行号。传入函数时，由它返回每一行的文字，行从 0 开始（[行号](#line-numbers)）。 |
 | `softWrap` | `.soft_wrap(..)` | `boolean` | `false` | 长行在编辑器的宽度处换行。 |
 | `tabSize` | `.tab_size(..)` | `number` | 语言的设置 | 一个制表符和一级缩进的列数。 |
 | `hardTabs` | `.hard_tabs(..)` | `boolean` | 语言的设置 | 用制表符缩进。 |
@@ -834,7 +899,7 @@ let editor!: EditorRef;
 
 | 事件 | Rust | 说明 |
 |---|---|---|
-| `onChange` | `.on_change(\|value: &SharedString\| ..)` | 文本改变了：`{ value }`，完整的新文本。 |
+| `onChange` | `.on_change(\|change: &EditorChange\| ..)` | 文本改变了：`{ value, edits }`，完整的新文本，以及产生它的[各处编辑](#the-text)。 |
 | `onSelectionChange` | `.on_selection_change(\|selections: &Vec<EditorSelection>\| ..)` | 选区改变了：`{ selections }`，所有选区，主选区在最后。 |
 | `onFocus`、`onBlur` | `.on_focus(\|\| ..)`、`.on_blur(\|\| ..)` | 编辑器获得或失去焦点。 |
 | `onSearchChange` | `.on_search_change(\|result: &EditorSearchResult\| ..)` | 搜索的匹配项改变了：`{ result }`，即 `{ count, current, error }`。 |

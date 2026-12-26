@@ -9,7 +9,15 @@
 //! `nested`, `canvas`, `shared`, `shader_effect`, `grown`, `momentum_stop`); none runs all.
 
 #[cfg(target_os = "macos")]
+#[path = "support/display.rs"]
+mod display;
+
+#[cfg(target_os = "macos")]
 fn main() {
+    if display::asleep() {
+        println!("draw_on_show: skipped, the display is asleep");
+        return;
+    }
     macos::run();
 }
 
@@ -1194,7 +1202,7 @@ mod macos {
             let mut bright = 0usize;
             for y in 0..h {
                 let row = &data[y * stride..y * stride + w * 4];
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     if px[3] > 0 && (px[0] > 30 || px[1] > 30 || px[2] > 30) {
                         bright += 1;
                     }

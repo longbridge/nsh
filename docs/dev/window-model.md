@@ -289,7 +289,9 @@ Events:
 - `Application.on("reopen", () => { ... })` runs when the OS asks the app to
   show itself: a macOS Dock or Finder reopen, or a second launch on
   Windows/Linux. The app opens the window it wants. There is no implicit
-  "show the main window" step.
+  "show the main window" step. On macOS, AppKit also brings a minimized
+  window back when no other window is on screen, as in any Mac app, with or
+  without a listener.
 - `Application.on("quitRequest")` keeps its meaning: while a listener exists,
   the Quit item and the platform quit key ask the app instead of quitting.
 - `Application.on("quit")` remains a best-effort cleanup hook with the
@@ -305,6 +307,8 @@ Events:
 - `nsh.json`'s `"window"` block supplies optional launch defaults for the
   first window (size, position, title bar) before JS runs; it does not create
   a window. The app declares the window explicitly.
+  A hot update that opens this window anew keeps its defaults; a window
+  opened after it closed opens as it asks.
 - An app can start with zero visible windows (macOS), one window, or several
   windows created from app-level code.
 - `defaultVisible` is retired: it is ignored with a build warning. The host

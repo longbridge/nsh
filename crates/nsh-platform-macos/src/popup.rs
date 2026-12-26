@@ -243,7 +243,7 @@ fn work_area(root: &NshView) -> Option<Bounds<Points>> {
 /// the screen's edge, so a tooltip of a button over the Dock stays next to
 /// the button. Above the menu bar too, they reach the screen's top, less
 /// what the camera housing takes (`safe`, the screen's safe area).
-fn overlay_area(
+pub(crate) fn overlay_area(
     frame: NSRect,
     visible: NSRect,
     safe: NSEdgeInsets,
@@ -372,14 +372,15 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         .panel
         .setInitialFirstResponder(Some(keeps.as_deref().unwrap_or(&popup.host)));
     sync_pointer(&popup, NSEvent::mouseLocation());
+    // AppKit does not leave a child window out of screen captures with its
+    // parent. A spare panel may be behind too: a host changes its window's
+    // sharing type without telling.
+    let sharing = crate::window::overlay_sharing_type(surface, popup.root_id, owner);
+    if popup.panel.sharingType() != sharing {
+        popup.panel.setSharingType(sharing);
+    }
     // A spare panel is ordered in already.
     if !shown {
-        // AppKit does not leave a child window out of screen captures with
-        // its parent.
-        let sharing = crate::window::overlay_sharing_type(surface, popup.root_id, owner);
-        if popup.panel.sharingType() != sharing {
-            popup.panel.setSharingType(sharing);
-        }
         // A child window stays above its parent and moves with it.
         // SAFETY: both windows are AppKit's, alive while this runs.
         unsafe {
@@ -679,6 +680,15 @@ pub(crate) fn is_host_of(root: &NshView, view: &NSView) -> bool {
     })
 }
 
+/// The overlay whose panel's host is `view`.
+pub(crate) fn overlay_in(view: &NSView) -> Option<NshView> {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .find(|p| std::ptr::eq::<NSView>(&**p.host, view))
+            .map(|p| p.view.clone())
+    })
+}
+
 /// The window an overlay's panel `window` belongs to, else `window`
 /// itself: the window whose group of panels holds its keyboard focus.
 pub(crate) fn key_window(window: Retained<NSWindow>) -> Retained<NSWindow> {
@@ -846,7 +856,9 @@ fn follow_while_open() {
 }
 
 /// Installs `monitors` for the events of `mask` while `on`, and removes them
-/// otherwise: `local` hears this app's events, `global` another app's.
+/// otherwise: `local` hears this app's events, `global` another app's. A
+/// headless app hears only its own: its panels are under every other
+/// window, so what the user does there is never about them.
 fn watch(
     monitors: &mut Vec<Retained<AnyObject>>,
     on: bool,
@@ -869,10 +881,13 @@ fn watch(
         local(unsafe { event.as_ref() });
         event.as_ptr()
     });
-    let global = RcBlock::new(move |_: NonNull<NSEvent>| global());
     // SAFETY: the block returns the event it got; the monitor is removed
     // once `on` is false.
     monitors.extend(unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &local) });
+    if nsh_platform_apple::headless::is_enabled() {
+        return;
+    }
+    let global = RcBlock::new(move |_: NonNull<NSEvent>| global());
     monitors.extend(NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
         mask, &global,
     ));
@@ -949,10 +964,15 @@ fn on_press(e: &NSEvent) {
 
 /// A press in this app, in `window`: beyond the root views of the panels'
 /// windows unless it is on one of those panels or inside its own root view.
+/// The user's own is none in an app a test drives
+/// ([`crate::view::not_the_tests`]).
 fn pressed(window: Option<&NSWindow>, e: &NSEvent) {
     let open: Vec<Rc<Popup>> = OPEN.with_borrow(|o| o.clone());
     let mut told: Vec<(u64, NodeId)> = Vec::new();
     for popup in open {
+        if Surface::with_key(popup.surface).is_some_and(|s| crate::view::not_the_tests(&s, e)) {
+            continue;
+        }
         let on_panel = OPEN.with_borrow(|o| {
             o.iter().any(|p| {
                 p.surface == popup.surface && window.is_some_and(|w| is_panel(&p.panel, w))
@@ -974,13 +994,17 @@ fn pressed(window: Option<&NSWindow>, e: &NSEvent) {
     }
 }
 
-/// A press in another app: beyond every root view.
+/// A press in another app: beyond every root view, but those of an app a
+/// test drives, where only the agent presses.
 fn press_beyond_all() {
     let mut told: Vec<(u64, NodeId)> =
         OPEN.with_borrow(|o| o.iter().map(|p| (p.surface, p.root_id)).collect());
     told.sort_unstable();
     told.dedup();
     for (surface, root) in told {
+        if Surface::with_key(surface).is_some_and(|s| s.testing()) {
+            continue;
+        }
         press_beyond(surface, root);
     }
 }

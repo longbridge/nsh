@@ -53,6 +53,12 @@
   `ListState::reorder`): a row that stays keeps its cell, its content and its measured size wherever it moves, and so
   do the rows a moved row passes (a window of rows that slides, an item sorted to the top); only new keys need cells.
   The visible rows stay in place, anchored on the first of them, from that row, that kept its order.
+- **Rust row lifetimes**: before a cell's queued computations run, the reactive runtime settles its list's bound count
+  and keys. Removed cells are disposed before their computations start; retained cells read their updated
+  positions. Nested lists settle the outer list first, even when the inner list's own rows did not change.
+  This also applies to components built on Rust lists, such as `Tree`. The scheduler does not pre-settle
+  list structure on direct memo reads in a running handler or effect. A computation that itself changes the
+  list and then reads `Position::index()` may still dispose itself while running; this ordering covers queued work only.
 - **Input**: fingers (and pens) drag scroll views; on the desktop backends and the web the mouse never does (dragging
   the content is a touchscreen's way to scroll): it scrolls with the wheel, the touchpad, the keyboard and the
   indicator (a scroll bar), and its drags are the app's (pans, responders, text selection). On Linux, Windows and desktop Web, the indicator shows while scrolling or when the pointer reaches its draggable thumb;
@@ -65,10 +71,26 @@
   on macOS and Linux, a short glide on Windows) unless the view sets `smoothWheel`: then each notch glides on
   Chromium's curve (`nsh_core::scroll::wheel_glide`; `wheel_smooth` for the shared backends, macOS's `scroll.rs` for
   its own), a run of notches one motion, except where notches step through snap points or pages, zoom, or the system
-  reduces motion. `wheelLineHeight` sets a wheel line's length in points instead of the platform's (each backend
-  hands `wheel_line` its own line). iOS, Android and the web ignore both: their scroll views are the system's and the
-  browser's, whose wheels already scroll as theirs do. With a
+  reduces motion. `wheelMomentum` glides them with momentum in its place, under the same conditions (`Glide::notch`):
+  a notch moves part of its way at once and decays over the rest, a run's speed lengthens its notches (`FEELS`), and
+  a fast run coasts on for a time at its speed (`COAST_*`), critically damped, so the speed only falls after the last
+  notch; a turn drops what is left, and a pause (`RUN_GAP`) starts a new run. Speeds and a run's length are in notches,
+  not points, so a slow wheel goes line by line however long a line is (a tenth of a window on Linux, `wheelLineHeight`
+  anywhere). Each backend hands the glide how many notches an event turned and when (`Notches`: the event's own time,
+  except on GPUI, whose events have none); the parts a high-resolution wheel sends count once they add up to a notch.
+  `wheelLineHeight` sets a wheel line's length in points instead of the platform's (each backend hands `wheel_line`
+  its own line). iOS, Android and the web ignore all three: their scroll views are the system's and the browser's,
+  whose wheels already scroll as theirs do. With a
   mouse alone, pull to refresh needs a touchpad that rubber-bands (macOS): apps offer another way on the desktop.
+- **Diagonal touchpad scrolls**: a scroll view scrolls along one axis, so a gesture over one in another across it
+  (columns in rows, a code block in a page) goes to two. The first view (`scroll_target`) keeps its axis to the end of
+  the gesture; `nsh_core::input::CrossScroll` gives the other axis to the innermost view that was under the pointer
+  when the gesture began, scrolls that way and can move, once the fingers move there by half as much. A scroll that
+  drifts by less moves nothing else, and views that snap, page or zoom never share a gesture (`pans_freely`). Each
+  view begins, glides and ends by itself, and fingers resting on the touchpad stop both glides. So components leave the
+  wheel to their scroll views instead of listening to `onWheel`, which would take it from the page around them. Linux,
+  Windows, macOS and GPUI; mouse notches go to one view, and iOS, Android and the web scroll as the system and the
+  browser do.
 - **Scroll bars of the app's own** (`nsh/base`'s `Scrollbar`, `docs/dev/components.md` "Scroll bars"): a view the
   app places that names a scroll view or a list (`scroll={ref}`), with its look (`class`, `thumbClass`) and `mode`;
   the target's own indicator off with `scrollbar={false}`. It follows the target through the core
@@ -110,7 +132,10 @@
   zoom scale (AppKit shows it as the container layer's scale, and hit tests and converts the zoomed children), committed
   on every move; the offset is UIKit's zoomed `contentOffset`, along both axes; trackpad pinches and Control + wheel zoom
   the innermost zoomable view around the pointer (`scroll.rs`'s `pinch`), wheels and trackpads scroll it both ways, and
-  texts and canvases are drawn again at the zoomed resolution when a zoom ends. GPUI: the zoom is `nsh_core::scroll`'s
+  texts and canvases are drawn again at the zoomed resolution when a zoom ends, and the still images in
+  sight that need no download are decoded again at their zoomed size, then and when a pan ends (`image::sharpen_in`); a
+  zoom raises none past about 64 MiB of pixels.
+  GPUI: the zoom is `nsh_core::scroll`'s
   (`ScrollState::zoom`, offsets along both axes, `pinch`, `zoomTo`), on for the backends that set
   `ScrollState::can_zoom` (GPUI, Windows and Linux); the children are drawn scaled by the zoom (`ViewState::child_matrix`,
   which hit tests follow), glyphs at the zoomed size every frame. Windows draws, hit tests and exposes to UI Automation
@@ -141,7 +166,7 @@
   `viewabilityConfig` (`itemVisibleThreshold` / `viewAreaCoverageThreshold` / `minimumViewTime`), `keyExtractor`,
   `refreshing` / `onRefresh`, `refreshIndicator`, `pullValue`, `scrollValue`. Every other prop (`testID`, accessibility, `class`, `onLayout`, touch
   props, ...) goes to the scroll view as on a `<Scroll>` (`list.rs` `OWN`: the names are read once, when the list is
-  made; their values follow their getters). Positions, columns, sticky travel and viewability are all computed in the core; sticky cells
+  made; their values follow their getters, in one effect but for an element, a `tooltip`'s: `docs/dev/elements.md`). Positions, columns, sticky travel and viewability are all computed in the core; sticky cells
   are pinned natively on every scroll (`MountItem::StickyCells`: a pinned cell anchors the two-dimensional content
 origin, while an ordinary one translates by `clamp(offset + value - start, 0, end - start)` along the scroll axis,
 `value` the cell's animated offset or 0);
@@ -200,6 +225,8 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   belong to an inverted list whose content length changed (shifting inverted coordinates relative to mounted frames),
   or the items changed, and shows them as it places them; the few untouched cells the window leaves behind while
   scrolling stay shown (skipped by screen readers via `Core::set_left_behind`).
+  Those in the render window, and those past the end of content that got shorter, also move out of the way: even a
+  hidden view keeps a browser's scroll range as long as it reaches, and the list would stay scrolled past its rows.
   If a spare cell still shows a previously measured row, the list measures it with the bound rows before
   anchoring, resolving scroll commands and choosing the window.
   A row coming back into the window takes back the spare cell that still shows it (the window shrank and grew back

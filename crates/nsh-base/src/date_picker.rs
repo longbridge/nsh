@@ -921,7 +921,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                     // End) move between the presets, Return / Space
                     // chooses one (WAI-ARIA's dialog has every control in
                     // the tab sequence).
-                    let group = Roving::new(Pattern::Toolbar(Axis::Vertical));
+                    let group = Roving::new(Pattern::Toolbar(Axis::Vertical), None);
                     let buttons = presets
                         .into_iter()
                         .map(|p| {

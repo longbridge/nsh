@@ -5098,6 +5098,14 @@ expect Tabbed: "\t"
 # Moving the caret down keeps two rows below it in view.
 tap id:surround
 expect Read: scroll 160
+# A function gives the line numbers' texts, and another one replaces them;
+# the press still reports the editor's line.
+expect here 0
+expect away 2
+tap text:away 2
+expect here 2
+expect away 2
+absent here 0
 covers [props] Editor.fontFamily
 covers [props] Editor.fontSize
 covers [props] Editor.lineHeight
@@ -5144,6 +5152,20 @@ expect Offset: 30
 scroll id:scroll 0 0
 tap id:query
 expect Offset: 12
+covers [nsh/base] Editor
+
+# base-editor-edits
+tap id:case-base-editor-edits
+expect Edits: none
+# Two carets, the last in the text first.
+tap id:carets
+expect Edits: 2:3-2:3=! 0:3-0:3=!
+# Undo reports what it took back.
+tap id:undo
+expect Edits: 2:3-2:4=- 0:3-0:4=-
+# One edit for every match replaced.
+tap id:replace-all
+expect Edits: 2:0-2:3=quux 0:0-0:3=quux
 covers [nsh/base] Editor
 
 # base-diff
@@ -5495,6 +5517,7 @@ expect Schema: doc,paragraph,text 0 doc
 expect Parse: 2 heading
 expect References: [Guide](/guide)
 expect Nested emphasis: Note[bold,italic]: save[bold]
+expect Unicode spaces: true Plan bold
 expect Link label: https://example.org /guide Guide
 expect URL labels: true /doc true /map.png
 expect Destinations: docs\#intro My Docs\#1.png
@@ -5540,6 +5563,7 @@ expect Dispatch: all xy
 expect Node: true node
 expect Items: true true
 expect Takeover: true 1 ba
+expect Hooks: true filter:a append:a ba
 expect Empty: true
 expect Page: null null ab
 expect Positions: paragraph true RangeError RangeError RangeError RangeError TypeError TypeError

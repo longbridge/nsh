@@ -58,6 +58,7 @@ impl<M: TextEngine> Core<M> {
             default_quit_mode: crate::desktop::QuitMode::Explicit,
             main_window_options: None,
             launch_defaults_applied: false,
+            launch_window: None,
             first_window_size: None,
             keep_main_placement: false,
             main_shown: false,
@@ -102,6 +103,7 @@ impl<M: TextEngine> Core<M> {
             attachments_resized: false,
             attachments_fitted: Vec::new(),
             containers: Vec::new(),
+            left_containers: 0,
             outer_asked: Vec::new(),
             edge_pinned: Vec::new(),
             sticky_views: Vec::new(),
@@ -114,6 +116,8 @@ impl<M: TextEngine> Core<M> {
             measure_ran: Vec::new(),
             measure_runs: Vec::new(),
             fitted_pending: Vec::new(),
+            font_sized_pending: Vec::new(),
+            font_sized_readers: 0,
             decorated: Vec::new(),
             sticky_changed: false,
             followers: Vec::new(),
@@ -166,6 +170,8 @@ impl<M: TextEngine> Core<M> {
             commands: Vec::new(),
             focus_back: None,
             focus_origins: Vec::new(),
+            hot_updates: false,
+            hot_focus: None,
             pointer_focus_back: None,
             layout_animation: None,
             scoped_layout: Vec::new(),
@@ -187,6 +193,7 @@ impl<M: TextEngine> Core<M> {
             focus_scratch: Vec::new(),
             focus_moved: false,
             blur_held: false,
+            disabled_focus: false,
             blur_told: None,
             focus_within_changed: false,
             modality: None,
@@ -234,6 +241,12 @@ impl<M: TextEngine> Core<M> {
             overlays: Vec::new(),
             overlay_state: overlay::Overlays::default(),
             drag: drag::DragState::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            videos: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            audio_players: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            temp_session: None,
         }
     }
 
@@ -399,6 +412,7 @@ impl<M: TextEngine> Core<M> {
         }
         self.font_scale = scale;
         self.ch_changed(self.root);
+        self.font_sized_changed(self.root);
         self.relayout_text();
     }
 

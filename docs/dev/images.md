@@ -12,11 +12,17 @@
   view is laid out larger than it was decoded for (a thumbnail that opens, a Markdown image whose box grows once its size
   is known) decodes again (iOS `Mounter::queue_sharper_image`, Android `Mounter.sharpenImage`): the one shown stays until
   then, and the app gets no load events for it. On Android an animated image is a new drawable and plays from its first
-  frame again, and one the decoder's budgets keep smaller than asked for (a long SVG) is not asked for again. Android's
+  frame again, and one the decoder's budgets keep smaller than asked for (a long SVG) is not asked for again. Its
+  decode threads have a stack of 8 MB (`Images.DECODE_STACK`), for an SVG as deeply nested as `nsh_core::svg` reads. Android's
   reusable bitmaps are entries of the process
   image budget, charged at `Bitmap.getAllocationByteCount()`. A view, cross-fade, video poster or canvas holds
   its entry until it replaces or releases the image. Android memory pressure clears idle entries, prefetched bytes,
-  baked shadows and menu icons (`Caches.java`). Run the ARM64 device regression with
+  baked shadows and menu icons (`Caches.java`). A file's bitmaps are kept under its size, inode and modification time as
+  well (`Images.stamp`): a view that finds one shows it at once, a decode thread then looks at the file, and one written
+  again since replaces the picture without a fade or load events (`Mounter.imageChanged`). A file just decoded is looked at
+  once more, for one written while it was read. A view already showing a file
+  does not follow it, and a canvas, a placeholder or a notification that got the old picture keeps it; the next one gets
+  the new. Run the ARM64 device regression with
   `python3 crates/nsh-platform-android/tests/image-budget/run.py` (Android SDK 35, NDK, JDK 17 and the
   `aarch64-linux-android` Rust target; `ANDROID_SERIAL` selects a device). During development `asset:/path` goes through the dev
   server's `/assets/`; `nsh build` copies assets to `out/assets/`, `nsh package` puts them in the app. Cache keys include the decode
@@ -53,7 +59,7 @@
 - **Loading and memory** (`nsh_core::image`, the design in `image-loading-design.md`; Linux, Windows, macOS, the terminal and
   GPUI: iOS and Android keep their own loaders, above). One loader per process (`image::loader`) reads every view's, canvas's, `getSize` / `prefetch`'s and `element::svg`'s bytes: a
   `Location` (`http(s)`, a file, `asset:/` by the surface's `AssetBase` — the dev server, a directory, or
-  `Directories` looked in in order — or the engine's `Assets` reader, bytes in memory) named by one source key (`Location::key`); one read per key in flight, later requests waiting on it; reads
+  `Directories` looked in in order — or the engine's `Assets` reader, bytes in memory) named by one source key (`Location::key`; a file outside `AssetBase` stamps its cache key with its size and modification time, and its cache entries stay bound to that key until a dedicated `nsh-image-stat` check thread — separate from the download slots — finds a new size or mtime, retires the old L3/L4 entries, and swaps in the reloaded picture. Nothing watches files: a file is looked at when a view mounts or loads its picture. A picture whose bytes are in L3 but not decoded at the size asked for goes through that thread too, not a download slot. Already-mounted views keep their picture until mounted or reloaded again, one-shot loads — canvas bitmaps, menu/tray/notification icons, and placeholders — and uncached macOS filtered variants answer with the cached file while scheduling a passive metadata check so a change made just before the load is picked up on the next load, iOS and Android keep their own native loaders and do not get this check, and an in-place rewrite with the exact same byte size and modification time is not detected); one read per key in flight, later requests waiting on it; reads
   and downloads on their own threads apart from decodes, both highest `Priority` first (`Visible`, `Normal`, `Prefetch`; `Ticket::set_priority` moves
   a waiting one); the download itself is a `Transport` (`Context::transport`, else the process's
   `set_transport`, else ureq with feature `loader`): macOS sets an `NSURLSession` one and builds without ureq (the system's proxies,
@@ -91,16 +97,20 @@
   which then adds its bytes to the entry (`add_cost`, once: one made again after a device loss or `gfx::trim` replaces it);
   `gfx::trim` drops cached bitmaps while every window on the thread is hidden and they are recreated lazily on redraw;
   evicting the entry releases its bitmaps (`on_evict`). macOS (`nsh-platform-macos` `image.rs`): ImageIO thumbnails
-  (`CGImageSourceCreateThumbnailAtIndex`, `ThumbnailMaxPixelSize` the bucket's side when it shrinks) and the bucket's
-  SVG raster; static single-frame 8-bit sRGB / Display P3 images (and SVG / transparent RGBA decodes) are backed by a
+  (`CGImageSourceCreateThumbnailAtIndex`, `ThumbnailMaxPixelSize` the bucket's side when it shrinks; an upright image
+  at its own size draws straight into its surface, with no thumbnail in between) and the bucket's SVG raster; each
+  frame of an 8-bit sRGB / Display P3 image, still or animated (and SVG / transparent RGBA decodes), is backed by a
   single non-volatile `'BGRA'` `IOSurface` handed directly to Core Animation (tagged with `kIOSurfaceColorSpace`),
-  reserving one page-rounded store instead of two; animated, HDR / >8-bit, non-sRGB/P3, zero-copy opaque RGBA, and
+  reserving one page-rounded store instead of two, for at most `MAX_SURFACES` (12,000) frames at once: macOS gives a
+  process 16,384 surfaces, and one-page frames would take nearly all of them as they fill the budget; frames past it,
+  HDR / >8-bit, non-sRGB/P3, zero-copy opaque RGBA, and
   filtered pictures keep `CGImage` backing and reserve two page-rounded stores per frame (decoded pixels plus Core
   Animation's display copy, a conservative estimate, not a process footprint cap); a tint mask shows the same surface;
   secondary consumers (filters, canvas, menu icons) materialize a `CGImage` on demand;
   a blur and the view's color matrix are baked into a variant (an entry of its own in the same budget, keyed by the decoded entry
   and the look) on a GCD queue; a view starts once its decoration sees a size and loads a larger bucket when it
-  grows; it downloads through `UrlSession` (the shared `NSURLSession`, a task delegate per download handing the
+  grows or its window moves to a denser screen;
+  it downloads through `UrlSession` (the shared `NSURLSession`, a task delegate per download handing the
   response and data to the loader thread, which cancels the task when its ticket is dropped, past `TIMEOUT` or past
   `MAX_BYTES`; every redirect checked by `loader::redirect`, at most `MAX_REDIRECTS`). GPUI (`nsh-platform-gpui` `image.rs`): the decoded `RenderImage` and, on the main thread, its picture
   (`PICTURES`, dropped when the entry is evicted, so its textures leave the atlases once no view shows them); the
@@ -195,9 +205,9 @@
   key another surface's image uses (the caches are per process). The access check lets `data:` and `blob:` through
   (bytes the app has); only `Image`'s `src` and `placeholder` and Rust components' image props (an `ImageSrc`,
   whose decoding asks `JsHost::image_blob`, which `nsh-js` answers with the same `blob::resolve_image_url`, so an
-  `Avatar`'s `src` and an `<Image>`'s of one URL share their key and bytes) resolve a `blob:` URL, and a video or a
-  canvas image given one report the platform's error. `Image.getSize` of a `blob:` URL reads the size from its bytes'
-  header in the core (`runtime/image.rs`, `picker::image_size`), with no platform request, so it answers in headless
+  `Avatar`'s `src` and an `<Image>`'s of one URL share their key and bytes) resolve a `blob:` URL to an image, a
+  native `<Video>` to a file (below), and a canvas image given one reports the platform's error. `Image.getSize` of a
+  `blob:` URL reads the size from its bytes' header in the core (`runtime/image.rs`, `picker::image_size`), with no platform request, so it answers in headless
   runs too; `prefetch` of one resolves at once. A `data:` URI that does not decode becomes `data:,`
   (shows nothing, `onError`): an app writing a key itself never reaches another surface's cache entry. A `blob:`
   URL keeps the key and bytes it resolved to (`BlobUrls`), so setting it again hashes nothing and sends nothing new.
@@ -208,6 +218,14 @@
   through `Native.imageBytes`, the web runtime gets them once per key (`image_bytes`) as a browser blob URL that
   `asset()` maps the key to, revoked (`release_image`) when no source holds them. `Image.getSize` / `prefetch` of a
   `data:` URI decode it on the platform (`nsh_core::image::decode_data_uri`, the one decoder every backend uses).
+- **Videos from memory** (`core/video_source.rs`, `core/temp_media.rs`; not on the web): players open neither a
+  `blob:` URL nor a `data:` URI, so the core writes the bytes to a temporary file on a blocking thread and mounts its
+  plain path. `nsh-js` gives a `<Video>`'s `blob:` URL the blob's bytes when the prop is set, so revoking it later
+  changes nothing; the core decodes a `data:` URI on the same thread. The video has no source until the file is
+  written, and the last `seek` asked meanwhile follows the source. The file goes with the source, the node or the
+  core. Files are in `<app cache>/media/` (else the system's temporary folder), one locked directory per core; the
+  next start removes those of processes that died, and nothing the app keeps in that folder. A malformed URI or a
+  failed write is the video's `onError`. `AudioPlayer`s use the same files (`core/audio_source.rs`, `audio-design.md`).
 - **Pixel buffers** (`ImageSrc::rgba`, Rust only): an `ImageData` made by `ImageData::from_rgba` keeps the app's
   straight RGBA buffer (no copy) and reports it through `ImageData::rgba()`. The source goes by a fresh
   `data:image/png;nsh-key=<random>` key per buffer (no digest of megabytes of pixels per frame; the key's form is one
@@ -340,16 +358,32 @@
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each
   reference counts what it copies; a clip path, mask, pattern, marker or filter lays out its text where it is used,
   and a marker once per vertex), and it is nested at most 1024 elements deep: usvg lays out and outlines every glyph
-  while parsing, before the layer estimate runs. The system font database is scanned only when a document actually
-  lays out text; an icon without `<text>` parses without it. A raster is at most
+  while parsing, before the layer estimate runs. usvg and resvg recurse into nested elements and references, and a
+  stack overflow ends the process, so `svg/nesting.rs` first bounds how deep: over 48 levels a document is drawn on a
+  thread with a stack for them (GCD workers have 512 KiB), over 32 Ki it is refused. The bound may count too much but
+  must never count too little: anything that could be a reference is one. The system font database is scanned only
+  when a document actually lays out text; an icon without `<text>` parses without it. A raster is at most
   `svg::MAX_SIDE` (8192) pixels a side and `svg::MAX_PIXELS` (16 Mi, 64 MiB of RGBA: a full-screen image on a 5K
   display fits) in all; a larger one is drawn smaller. resvg draws each isolated group (opacity, a mask, a clip path,
-  filters, a blend mode) into a layer of its own, up to 5 × the canvas each way, and nested layers live at once, so a
-  few hundred bytes of nested groups would take gigabytes: before drawing, `svg/layers.rs` walks the tree as resvg
-  0.46 draws it and adds up, along every nesting path, the layers, clip and mask pixmaps, filter regions (a pixmap per
-  primitive, not clamped), pattern tiles (not clamped) and each inline raster image's decoded area alive at once (a
+  filters, a blend mode) into a layer of its own, up to the canvas (with filters, about 5 × the canvas each way), and
+  nested layers live at once, so a few hundred bytes of nested groups would take gigabytes: before drawing,
+  `svg/layers.rs` walks the tree as resvg 0.51 draws it and adds up, along every nesting path, the layers, clip and
+  mask pixmaps, the buffers of each filter (as many as filtra's own plan of it, a row of the image for each row of a
+  convolve matrix), pattern tiles (not clamped) and each inline raster image's decoded area alive at once (a
   GIF's first frame, which may be larger than its logical screen, with its decoder buffers), and
   an SVG over `svg::MAX_LAYER_PIXELS` (64 Mi, four rasters' worth) or whose drawing visits more than a million nodes
   (shared patterns count each time they are drawn) is refused with an `svg::Error`. A panic in usvg or resvg is an
   `svg::Error` too (`catch_unwind`): the decoders run in GCD blocks and JNI functions, where an unwinding panic aborts.
   Android's decode threads also catch `OutOfMemoryError`, so a load that runs out of memory fails instead of hanging.
+  For a character the text's font lacks, usvg reads the character map of every installed face, for each piece of text
+  again. `svg/fonts.rs` picks the same face and remembers for the process what the faces have: the first searches
+  (as many as go through the faces four times), then an index of every face's characters (about 100 KB). A thread makes
+  the index, as that takes 25 to 60 ms and layout may be waiting for an inline SVG's size; until it is done, faces it
+  has not reached are read as before. When usvg is upgraded, compare it with `text/fontdb.rs` there.
+  usvg keeps the whole file of each face a document uses until the document is drawn. The faces of a collection, and the
+  documents in memory at once, share one copy of a file. Once a document holds 128 MB of files beside its largest one
+  (an emoji font may be more than that), the closest face it has stands in for one of another file, unless that is at
+  most 2 MB, and another file is read only for a character none of them has. For a cluster its fonts have only the first
+  character of (a letter with a mark, joined emoji), usvg tries every font with that character: up to 160 MB of files
+  are read for that and for the small ones, and a document may do it some fifty times. Then the rest of the cluster is
+  left out. On Apple's systems, whose fonts are larger, these are 320, 8 and 352 MB.

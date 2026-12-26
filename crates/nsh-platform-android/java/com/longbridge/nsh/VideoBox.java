@@ -20,7 +20,7 @@ import java.util.Objects;
 /**
  * `<video>`: a {@code MediaPlayer} drawing into a {@code TextureView} (which,
  * unlike a SurfaceView, transforms, clips and animates like any view).
- * `controls` attaches the platform's {@code MediaController}.
+ * `controls` adds a control bar inside it ({@link VideoControls}).
  */
 @SuppressLint("ViewConstructor")
 final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureListener,
@@ -38,6 +38,8 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     /** The video drew a frame since it was opened. */
     private boolean framed;
     private boolean prepared;
+    /** Where the app last sought before the player was prepared, in milliseconds (-1: nowhere): it is done then. */
+    private long pendingSeek = -1;
     private boolean paused, muted, repeat;
     /** It played to its end and stopped there, though the app has not paused it: until it plays again. */
     private boolean ended;
@@ -57,7 +59,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     /** Pauses it, as the controller does, when its sound would move to the speaker. */
     private final NoisyAudio noisy;
     private int videoWidth, videoHeight;
-    private MediaController controller;
+    private VideoControls controller;
     private final Runnable progress = this::progress;
 
     VideoBox(Context context, Mounter mounter, NshView host, int id) {
@@ -65,6 +67,9 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         this.host = host;
         noisy = new NoisyAudio(context, this::pause);
         texture = (TextureView) widget;
+        // The system draws an opaque one without blending, so where a view around it hands its opacity to what is in
+        // it (`Box.hasOverlappingRendering`: an outer shadow, an outline), the video fades to black, not to what is behind.
+        texture.setOpaque(false);
         texture.setSurfaceTextureListener(this);
         poster = new ImageView(context);
         poster.setVisibility(GONE);
@@ -106,19 +111,26 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             showPoster();
         }
         if (controls && controller == null) {
-            controller = new MediaController(getContext());
-            controller.setMediaPlayer(this);
-            controller.setAnchorView(this);
-        } else if (!controls && controller != null) {
-            controller.hide();
-            controller = null;
+            controller = new VideoControls(getContext(), this);
+            container().addView(controller);
+            controller.place(getWidth(), getHeight());
+        } else if (!controls) {
+            removeController();
         }
         if (!Objects.equals(source, this.source) || reopen) {
+            // A seek is for the source it was asked of.
+            if (!Objects.equals(source, this.source)) pendingSeek = -1;
             this.source = source;
             open();
         } else {
             apply(toggled);
         }
+    }
+
+    private void removeController() {
+        if (controller == null) return;
+        controller.remove();
+        controller = null;
     }
 
     private void open() {
@@ -133,8 +145,15 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         p.setOnPreparedListener(mp -> {
             if (mp != player || silenced) return;
             prepared = true;
-            // A paused player draws nothing until it seeks: show the first frame.
-            if (paused) mp.seekTo(0);
+            if (pendingSeek >= 0) {
+                // Past its last frame a paused player draws nothing: stop just before the end, to show that frame.
+                if (paused) pendingSeek = Math.max(0, Math.min(pendingSeek, mp.getDuration() - 100));
+                if (seekable(mp)) mp.seekTo(pendingSeek, MediaPlayer.SEEK_CLOSEST);
+                pendingSeek = -1;
+            } else if (paused && seekable(mp)) {
+                // A paused player draws nothing until it seeks: show the first frame.
+                mp.seekTo(0);
+            }
             mounter.eventMap(id, Native.LOAD, new String[] {"duration", "width", "height"},
                     new Object[] {mp.getDuration() / 1000.0, (double) mp.getVideoWidth(), (double) mp.getVideoHeight()});
             apply(true);
@@ -155,7 +174,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
             }
             mounter.event(id, Native.END);
             if (repeat) {
-                mp.seekTo(0);
+                if (seekable(mp)) mp.seekTo(0);
                 mp.start();
             } else {
                 // It stopped: the other apps' audio may play again.
@@ -237,10 +256,20 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
                 new Object[] {position / 1000.0, duration / 1000.0});
     }
 
+    /** Whether a prepared player can seek. A live stream has no duration: a seek is an error there, which ends it. */
+    private static boolean seekable(MediaPlayer p) {
+        return p.getDuration() >= 0;
+    }
+
     /** Jumps to a time; from the end it plays on from there unless the app paused it, as on Apple platforms. */
     void seek(float seconds) {
-        if (player == null || !prepared) return;
-        player.seekTo((long) (seconds * 1000), MediaPlayer.SEEK_CLOSEST);
+        if (player == null) return;
+        long to = (long) (seconds * 1000);
+        if (!prepared) {
+            pendingSeek = Math.max(0, to);
+            return;
+        }
+        if (seekable(player)) player.seekTo(to, MediaPlayer.SEEK_CLOSEST);
         if (ended && !paused) start();
     }
 
@@ -266,6 +295,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         super.onSizeChanged(w, h, oldw, oldh);
         fit();
         fillPoster(w, h);
+        if (controller != null) controller.place(w, h);
         if (posterVisible && poster.getDrawable() == null) showPoster();
     }
 
@@ -352,6 +382,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
     private void playingChanged() {
         updateFocus();
         keepAwake();
+        if (controller != null) controller.update();
     }
 
     /**
@@ -439,10 +470,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
         paused = true;
         muted = true;
         repeat = false;
-        if (controller != null) {
-            controller.hide();
-            controller = null;
-        }
+        removeController();
         MediaPlayer p = player;
         if (p != null && prepared) {
             p.setVolume(0, 0);
@@ -527,7 +555,7 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
 
     @Override
     public void seekTo(int pos) {
-        if (player != null && prepared) player.seekTo(pos);
+        if (player != null && prepared && seekable(player)) player.seekTo(pos);
     }
 
     @Override

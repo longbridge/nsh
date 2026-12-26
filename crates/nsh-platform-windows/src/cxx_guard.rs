@@ -110,3 +110,16 @@ mod tests {
         assert_eq!(guarded("after", || 4), Some(4));
     }
 }
+
+// Checked at test run time rather than `const { assert!(...) }` so
+// non-Windows `cargo check --all-targets --target x86_64-pc-windows-msvc`
+// still compiles when `cxx_guard.cpp` is skipped.
+#[cfg(all(test, windows, target_env = "msvc"))]
+#[test]
+#[allow(clippy::assertions_on_constants)]
+fn msvc_builds_enable_the_cxx_guard_barrier() {
+    assert!(
+        cfg!(nsh_cxx_guard),
+        "Windows MSVC builds must compile cxx_guard.cpp and set nsh_cxx_guard"
+    );
+}

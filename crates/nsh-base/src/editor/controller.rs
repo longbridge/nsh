@@ -10,8 +10,8 @@ use std::{
 use nsh_core::{element::Os, keymap::When, prelude::*};
 
 use super::{
-    EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange, EditorPosition,
-    EditorProps, EditorSelection,
+    EditorChange, EditorCommand, EditorContextMenuEvent, EditorEvent, EditorFoldRange,
+    EditorPosition, EditorProps, EditorSelection,
     commands::{Case, Command, EditOptions, Outcome},
     diagnostics,
     fold::FoldRange,
@@ -23,7 +23,7 @@ use super::{
     state::{Composing, Font, State},
     types::{Selection, Selections},
 };
-use crate::sink_text::{sink_edit, utf16_to_byte};
+use crate::sink_text::{COMPOSITION_END_WAIT, HeldPress, sink_edit, utf16_to_byte};
 
 /// The sink is emptied once it holds this many bytes (and no composition
 /// is in progress).
@@ -159,6 +159,8 @@ pub(crate) struct Ed {
     /// What the sink input holds (its controlled value).
     pub(crate) sink_value: Signal<String>,
     sink: Rc<RefCell<Sink>>,
+    /// The press that waits for a composition to end.
+    held_press: HeldPress<Ed>,
     drag: Rc<Cell<Option<Drag>>>,
     /// The last text copied from carets (whole lines), to paste it as
     /// lines again.
@@ -271,6 +273,7 @@ impl Ed {
             blink: signal(true),
             sink_value: signal(String::new()),
             sink: Rc::default(),
+            held_press: HeldPress::default(),
             drag: Rc::default(),
             line_copy: Rc::default(),
             highlighting: Rc::default(),
@@ -432,12 +435,16 @@ impl Ed {
             }
         });
         let ed = self.clone();
-        effect(move || {
-            let wrap = ed.props.soft_wrap.get();
+        // Lines that do not wrap keep their layout at any width.
+        let wrap_width = computed(move || {
             let width = ed.text_width.get();
+            (ed.props.soft_wrap.get() && width.0 > 0.0).then_some(width)
+        });
+        let ed = self.clone();
+        effect(move || {
+            let wrap_width = wrap_width.get();
             let mut st = ed.st.borrow_mut();
             let st = &mut *st;
-            let wrap_width = (wrap && width.0 > 0.0).then_some(width);
             st.display.set_wrap_width(wrap_width);
             st.display.rebuild(&st.buffer);
             ed.bump_text();
@@ -558,11 +565,20 @@ impl Ed {
             }
             // A text reported before the last one, from an app that passes
             // `onChange` back: an older report, the newer ones on their way.
-            // (An app that does not pass reports back sets its own texts.)
-            let key = (st.echoes && !st.unechoed.is_empty()).then(|| echo_key(value));
-            if let Some(i) = key.and_then(|key| st.unechoed.iter().position(|k| *k == key)) {
-                st.unechoed.drain(..=i);
-                return;
+            // Until a report has come back (`!st.echoes`), only the oldest
+            // pending report (`front`) counts, so an app that does not pass
+            // reports back still sets its own texts.
+            if !st.unechoed.is_empty() {
+                let key = echo_key(value);
+                let at = match st.echoes {
+                    true => st.unechoed.iter().position(|k| *k == key),
+                    false => (st.unechoed.front() == Some(&key)).then_some(0),
+                };
+                if let Some(i) = at {
+                    st.unechoed.drain(..=i);
+                    st.echoes = true;
+                    return;
+                }
             }
             st.unechoed.clear();
             let before = st.selections.clone();
@@ -570,6 +586,8 @@ impl Ed {
             st.changed(&changes);
             st.reported = Some((st.buffer.version(), value.to_owned().into()));
             st.reported_pending = false;
+            let st = &mut *st;
+            st.edit_log.reset(&st.buffer);
             changes
         };
         if !changes.is_empty() {
@@ -1200,6 +1218,28 @@ impl Ed {
             self.composition_rev.update(|r| *r += 1);
         }
         self.bump_selection();
+        if !composing && let Some(turn) = self.held_press.turn() {
+            self.held_press.make(self, &turn);
+        }
+    }
+
+    /// Makes `press` once what an input method composes, if anything, has
+    /// ended where it was typed ([`HeldPress`]).
+    pub(super) fn after_composition(&self, press: impl FnOnce(&Self) + 'static) {
+        if !(self.sink.borrow().composing) {
+            return press(self);
+        }
+        let turn = self.held_press.hold(press);
+        let ed = self.clone();
+        self.owner.run(|| {
+            drop(set_timeout(COMPOSITION_END_WAIT, move || {
+                ed.held_press.make(&ed, &turn);
+            }));
+        });
+        // Now, not with the press: a browser's touch closes the keyboard
+        // unless the press that starts it focuses the field.
+        self.focus();
+        self.input.commit_composition();
     }
 
     /// A key the sink reports (soft keyboards: Backspace in an empty
@@ -1358,6 +1398,9 @@ impl Ed {
 
     /// The pointer moved to `page` (in the root view) while pressed.
     pub(crate) fn drag_to(&self, page: Point<Points>) {
+        if self.held_press.is_held() {
+            return;
+        }
         let Some(drag) = self.drag.get() else { return };
         let at = page + drag.shift + (self.scroll_offset() - drag.scroll);
         if let Some(from) = drag.block {
@@ -1407,6 +1450,9 @@ impl Ed {
 
     /// The press ended.
     pub(crate) fn release(&self) {
+        if self.held_press.let_go(Self::release) {
+            return;
+        }
         self.autoscroll.borrow_mut().stop();
         if self.drag.take().is_some() {
             // What the drag selected is a step `undoSelection` goes back from.
@@ -1467,6 +1513,7 @@ impl Ed {
             EditorEvent::Blur
         });
         if !focused {
+            self.held_press.forget();
             self.drag.set(None);
             self.completion_blurred();
         }
@@ -1737,7 +1784,7 @@ impl Ed {
     }
 
     fn report_text(&self) {
-        let text = {
+        let change = {
             let mut st = self.st.borrow_mut();
             let version = st.buffer.version();
             if st.reported.as_ref().is_some_and(|(v, _)| *v == version) {
@@ -1758,9 +1805,13 @@ impl Ed {
                 st.unechoed.push_back(echo_key(&last));
             }
             st.reported_pending = true;
-            text
+            let st = &mut *st;
+            EditorChange {
+                value: text,
+                edits: st.edit_log.take(&st.buffer),
+            }
         };
-        self.cx.emit(EditorEvent::Change(text));
+        self.cx.emit(EditorEvent::Change(change));
     }
 
     pub(crate) fn report_selections(&self) {
@@ -1799,6 +1850,11 @@ impl Ed {
 
     /// Scrolls the primary caret into view.
     pub(crate) fn show_caret(&self) {
+        // The press that ended a composition shows the caret where it lands,
+        // not where the commit leaves it.
+        if self.held_press.is_held() {
+            return;
+        }
         let (point, height) = {
             let st = self.st.borrow();
             st.caret_box(st.primary_head())

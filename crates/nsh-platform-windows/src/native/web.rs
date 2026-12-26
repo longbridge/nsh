@@ -862,6 +862,9 @@ fn remove_script(webview: &ICoreWebView2, id: &str) {
     let _ = unsafe { webview.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id)) };
 }
 
+/// Rebind attempts against one window before giving up for that move.
+const MAX_REBIND_ATTEMPTS: u8 = 3;
+
 /// A web view: its visuals and, once made, its controller.
 pub(crate) struct WebItem {
     emitter: Emitter,
@@ -1114,7 +1117,7 @@ impl WebItem {
             1
         };
         self.rebind_retry.set((owner, next));
-        if next < 3 && !self.closed.get() && !self.closing.get() {
+        if next < MAX_REBIND_ATTEMPTS && !self.closed.get() && !self.closing.get() {
             view.changed();
         }
     }
@@ -1130,7 +1133,7 @@ impl WebItem {
             return false;
         };
         let (last_target, attempts) = self.rebind_retry.get();
-        if last_target == owner && attempts >= 3 {
+        if last_target == owner && attempts >= MAX_REBIND_ATTEMPTS {
             return false;
         }
         let window = crate::app_window::window_of(surface, &view);
@@ -1217,8 +1220,29 @@ impl WebItem {
         };
         match made.and_then(|(hwnd, c)| Ok((hwnd, Portal::new(c)?))) {
             Ok((hwnd, portal)) => {
+                // A controller that already exists (a rebind after
+                // [`Self::rebind_to`] failed) attaches to the new portal
+                // here; a fresh one attaches when it is made
+                // (`sync_ready_host`).
+                if self.composition.borrow().is_some() {
+                    let (prev, attempts) = self.rebind_retry.get();
+                    if prev == hwnd && attempts >= MAX_REBIND_ATTEMPTS {
+                        return false;
+                    }
+                    if let Err(err) = self.attach_target(hwnd, portal.target()) {
+                        log::warn!("web view: cannot compose it: {err}");
+                        self.record_rebind_failure(&view, hwnd);
+                        return false;
+                    }
+                    if !self.is_active() {
+                        self.record_rebind_failure(&view, hwnd);
+                        return false;
+                    }
+                    portal.commit();
+                }
                 *self.portal.borrow_mut() = Some(portal);
                 self.host.set(Some((window, hwnd)));
+                self.rebind_retry.set((HWND::default(), 0));
                 true
             }
             Err(err) => {
@@ -1227,6 +1251,58 @@ impl WebItem {
                 false
             }
         }
+    }
+
+    /// Points the page's controller at `target` in `hwnd`: the parent
+    /// window first, then the root visual target. A later retry redoes
+    /// both calls.
+    fn attach_target(
+        &self,
+        hwnd: HWND,
+        target: &IDCompositionVisual2,
+    ) -> Result<(), windows::core::Error> {
+        let Some(controller) = self.composition.borrow().clone() else {
+            return Ok(());
+        };
+        // SAFETY: WebView2 calls on the live controller on its UI thread.
+        controller
+            .cast::<ICoreWebView2Controller>()
+            .and_then(|c| unsafe { c.SetParentWindow(hwnd) })
+            .and_then(|()| unsafe { controller.SetRootVisualTarget(target) })
+    }
+
+    /// Rebinds a bound page to `composition` (its surface's tree moved
+    /// into a host window's composition, or back onto its own window):
+    /// WebView2 draws into a new portal there. No controller yet: the
+    /// next frame's [`Self::bind`] makes the portal on the same
+    /// composition. A failure drops the binding (logged) so the next
+    /// frame binds again, rather than leave the old portal installed on
+    /// a detached composition.
+    pub(crate) fn rebind_to(&self, composition: Rc<crate::compose::Composition>) {
+        if self.closed.get() || self.closing.get() || self.host.get().is_none() {
+            return;
+        }
+        let failed = |err: &windows::core::Error| {
+            log::warn!("web view: cannot rebind composition: {err}");
+            self.portal.borrow_mut().take();
+            self.host.set(None);
+            self.at.set(None);
+            self.bounds.set(None);
+        };
+        let portal = match Portal::new(composition) {
+            Ok(portal) => portal,
+            Err(err) => return failed(&err),
+        };
+        let target = portal.target().clone();
+        let hwnd = self.host.get().map(|(_, h)| h).unwrap_or_default();
+        if let Err(err) = self.attach_target(hwnd, &target) {
+            return failed(&err);
+        }
+        portal.commit();
+        *self.portal.borrow_mut() = Some(portal);
+        self.at.set(None);
+        self.bounds.set(None);
+        self.rebind_retry.set((HWND::default(), 0));
     }
 
     /// Its view changed how it draws: the window it is in draws again.
@@ -3730,6 +3806,9 @@ impl WebItem {
         }
         // Its visuals leave the composition (gone with the last web view).
         self.portal.borrow_mut().take();
+        if let Some(surface) = self.surface.upgrade() {
+            surface.note_host_closed();
+        }
         self.invalidate();
     }
 
@@ -4113,11 +4192,20 @@ impl Hosted for WebItem {
         !self.failed.get() && !self.closed.get() && !self.closing.get()
     }
 
+    fn wants_clips(&self) -> bool {
+        true
+    }
+
     fn visual(&self) -> Option<IDCompositionVisual2> {
         self.portal.borrow().as_ref().map(|p| p.visual().clone())
     }
 
-    fn compose_at_in(&self, owner: HWND, at: Option<&Placement>) -> bool {
+    fn compose_at_in(
+        &self,
+        owner: HWND,
+        at: Option<&Placement>,
+        clips: &[crate::compose::RoundedClip],
+    ) -> bool {
         // Ignore a late `compose_at_in(old_owner, None)` after another window
         // has already adopted this web view.
         if at.is_none() && self.host.get().is_some_and(|(_, h)| h != owner) {
@@ -4177,7 +4265,7 @@ impl Hosted for WebItem {
         }
         if let Some(portal) = &*self.portal.borrow() {
             match at {
-                Some(p) => portal.place(p),
+                Some(p) => portal.place(p, clips),
                 None => portal.hidden(),
             }
         }
@@ -4193,7 +4281,7 @@ impl Hosted for WebItem {
         at.is_some() && self.host.get().is_some_and(|(_, h)| h == owner)
     }
 
-    fn compose_at(&self, at: Option<&Placement>) {
+    fn compose_at(&self, at: Option<&Placement>, clips: &[crate::compose::RoundedClip]) {
         let owner = self
             .surface
             .upgrade()
@@ -4203,7 +4291,7 @@ impl Hosted for WebItem {
             })
             .or_else(|| self.hwnd())
             .unwrap_or_default();
-        let _ = self.compose_at_in(owner, at);
+        let _ = self.compose_at_in(owner, at, clips);
     }
 
     fn raw(&self) -> bool {
@@ -5022,6 +5110,34 @@ thread_local! {
     static ENVIRONMENTS: RefCell<HashMap<String, EnvState>> = RefCell::default();
 }
 
+/// Lets go of this UI thread's environments once its last surface closes. A
+/// web view opened later asks for a new one.
+pub(super) fn clear_thread_cache() {
+    // Taken out first: releasing a proxy of the browser process may run the
+    // message loop, which must not find the map borrowed.
+    let environments = ENVIRONMENTS.try_with(|envs| std::mem::take(&mut *envs.borrow_mut()));
+    drop(environments);
+}
+
+/// Records `env` as the answer for profile `folder`, and returns who waits
+/// for it. Nobody does once the thread's surfaces closed
+/// ([`clear_thread_cache`]): the late environment is then not kept.
+fn answer_environment(folder: &str, env: Option<&ICoreWebView2Environment>) -> Vec<EnvCallback> {
+    ENVIRONMENTS.with_borrow_mut(|envs| match envs.get_mut(folder) {
+        Some(state @ EnvState::Pending(_)) => {
+            let answered = match env {
+                Some(env) => EnvState::Ready(env.clone()),
+                None => EnvState::Failed,
+            };
+            match std::mem::replace(state, answered) {
+                EnvState::Pending(waiting) => waiting,
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    })
+}
+
 /// Calls `f` with the environment of profile `folder` once it is made
 /// (`None` when it cannot be).
 fn with_environment(folder: &str, f: impl FnOnce(Option<ICoreWebView2Environment>) + 'static) {
@@ -5058,18 +5174,7 @@ fn start_environment(folder: &str) {
                 log::warn!("web view: no WebView2 environment: {err}");
             }
             let env = result.ok().and(env);
-            let waiting = ENVIRONMENTS.with(|envs| {
-                let mut envs = envs.borrow_mut();
-                let state = match &env {
-                    Some(env) => EnvState::Ready(env.clone()),
-                    None => EnvState::Failed,
-                };
-                match envs.insert(key.clone(), state) {
-                    Some(EnvState::Pending(waiting)) => waiting,
-                    _ => Vec::new(),
-                }
-            });
-            for f in waiting {
+            for f in answer_environment(&key, env.as_ref()) {
                 f(env.clone());
             }
             Ok(())
@@ -5092,16 +5197,7 @@ fn start_environment(folder: &str) {
     };
     if let Err(err) = result.ok() {
         log::warn!("web view: cannot start WebView2: {err}");
-        let waiting = ENVIRONMENTS.with(|envs| {
-            match envs
-                .borrow_mut()
-                .insert(folder.to_string(), EnvState::Failed)
-            {
-                Some(EnvState::Pending(waiting)) => waiting,
-                _ => Vec::new(),
-            }
-        });
-        for f in waiting {
+        for f in answer_environment(&folder.to_string(), None) {
             f(None);
         }
     }
@@ -8085,6 +8181,95 @@ mod tests {
             // SAFETY: destroys this test's own hidden host window.
             let _ = unsafe { DestroyWindow(app.hwnd()) };
         }
+    }
+
+    /// Asks for `folder`'s environment and waits for the answer (`None`
+    /// where the WebView2 runtime is not installed).
+    fn wait_for_environment(folder: &str) -> Option<ICoreWebView2Environment> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+
+        let answer = Rc::new(RefCell::new(None));
+        let slot = answer.clone();
+        with_environment(folder, move |env| *slot.borrow_mut() = Some(env));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let mut msg = MSG::default();
+            // SAFETY: a message loop on the test's own thread.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            if let Some(env) = answer.borrow_mut().take() {
+                return env;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "WebView2 did not answer"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn dropping_the_last_surface_releases_the_environments() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+
+        let folder =
+            std::env::temp_dir().join(format!("nsh-test-environment-{}", std::process::id()));
+        let profile = folder.to_string_lossy().into_owned();
+        std::thread::spawn(move || {
+            // SAFETY: the test's own thread, paired below.
+            unsafe { OleInitialize(None) }.expect("OLE");
+            // Twice: a web view opened after the release gets an environment.
+            for _ in 0..2 {
+                let surface = Surface::new(nsh_core::platform::Environment::default());
+                let made = wait_for_environment(&profile).is_some();
+                ENVIRONMENTS.with_borrow(|envs| match envs.get(&profile) {
+                    Some(EnvState::Ready(_)) => assert!(made),
+                    Some(EnvState::Failed) => assert!(!made),
+                    _ => panic!("the answer is kept"),
+                });
+                drop(surface);
+                assert!(ENVIRONMENTS.with_borrow(HashMap::is_empty));
+            }
+            // SAFETY: pairs the call above; the environments are gone.
+            unsafe { OleUninitialize() };
+        })
+        .join()
+        .expect("isolated WebView2 thread panicked");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn an_environment_made_after_the_last_surface_is_not_kept() {
+        std::thread::spawn(|| {
+            let surface = Surface::new(nsh_core::platform::Environment::default());
+            let called = Rc::new(Cell::new(0));
+            let wait = || {
+                let called = called.clone();
+                EnvState::Pending(vec![Box::new(move |_| called.set(called.get() + 1))])
+            };
+            ENVIRONMENTS.with_borrow_mut(|envs| envs.insert("p".into(), wait()));
+            drop(surface);
+            assert!(answer_environment("p", None).is_empty());
+            assert!(ENVIRONMENTS.with_borrow(HashMap::is_empty));
+
+            // While a surface waits, its answer is kept and handed over once.
+            ENVIRONMENTS.with_borrow_mut(|envs| envs.insert("p".into(), wait()));
+            for f in answer_environment("p", None) {
+                f(None);
+            }
+            assert_eq!(called.get(), 1);
+            assert!(answer_environment("p", None).is_empty());
+            assert!(
+                ENVIRONMENTS.with_borrow(|envs| matches!(envs.get("p"), Some(EnvState::Failed)))
+            );
+        })
+        .join()
+        .expect("isolated environment thread panicked");
     }
 
     fn test_web_item() -> (Rc<Surface>, Rc<WebItem>) {

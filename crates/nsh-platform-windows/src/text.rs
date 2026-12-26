@@ -189,6 +189,24 @@ pub(crate) fn font_generation() -> u64 {
     FONT_GENERATION.load(Ordering::Acquire)
 }
 
+/// The tests share the process's registered fonts: each registration holds this
+/// exclusively, a test that needs the fonts to stay the same holds it shared.
+#[cfg(test)]
+static TEST_FONTS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Keeps parallel tests from registering a font until dropped. A test holds
+/// one at a time, and registers none itself meanwhile (it would wait forever).
+#[cfg(test)]
+pub(crate) fn hold_fonts() -> std::sync::RwLockReadGuard<'static, ()> {
+    TEST_FONTS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits until no test holds the fonts, and keeps them from it until dropped.
+#[cfg(test)]
+fn hold_fonts_exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
+    TEST_FONTS.write().unwrap_or_else(|e| e.into_inner())
+}
+
 fn hash(data: &[u8]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -313,6 +331,8 @@ fn add_font(data: &[u8]) -> Result<(), String> {
         .cast()
         .map_err(|_| "custom fonts need Windows 10 1803 or later".to_owned())?;
     let key = hash(data);
+    #[cfg(test)]
+    let _fonts = hold_fonts_exclusive();
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let r = &mut registry.0;
     if r.files.contains(&key) {
@@ -398,6 +418,8 @@ fn add_font_file(path: &Path) -> Result<bool, String> {
         .cast()
         .map_err(|_| "custom fonts need Windows 10 1803 or later".to_owned())?;
 
+    #[cfg(test)]
+    let _fonts = hold_fonts_exclusive();
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let r = &mut registry.0;
     if r.files.contains(&key) {
@@ -886,6 +908,18 @@ impl PresentationFonts {
 
 thread_local! {
     static PRESENTATION_FONTS: RefCell<Option<Option<PresentationFonts>>> = const { RefCell::new(None) };
+}
+
+/// Drops the system fonts this UI thread keeps for emoji presentation. They
+/// belong to DirectWrite, not to the graphics device, so losing the device
+/// keeps them.
+pub(crate) fn clear_presentation_fonts() {
+    let _ = PRESENTATION_FONTS.try_with(|fonts| fonts.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn presentation_fonts_cached() -> bool {
+    PRESENTATION_FONTS.with_borrow(Option::is_some)
 }
 
 #[derive(Debug)]
@@ -7252,7 +7286,9 @@ pub(crate) fn key(
     }) else {
         return false;
     };
-    let ctrl = event.modifiers.ctrl && !event.modifiers.alt;
+    let m = event.modifiers;
+    let ctrl = m.ctrl && !m.alt && !m.shift && !m.meta;
+    let plain = !m.ctrl && !m.alt && !m.shift && !m.meta;
     match event.vk {
         VK_C | VK_INSERT if ctrl => {
             if let Some(text) = selected_text(&view) {
@@ -7263,7 +7299,7 @@ pub(crate) fn key(
             let len = view.state().text.as_ref().map_or(0, |t| t.text.len_utf16());
             select(surface.key(), &view, Some((0, len)));
         }
-        VK_ESCAPE => select(surface.key(), &view, None),
+        VK_ESCAPE if plain => select(surface.key(), &view, None),
         _ => return false,
     }
     true
@@ -11284,6 +11320,8 @@ mod tests {
     #[test]
     fn prepared_lazily_builds_and_releases_dwrite_state_after_layout() {
         let engine = engine();
+        // So that no retained layout expires on a runner that stalls.
+        engine.set_hot_reflow_clock(Instant::now());
         let t = text(&[(
             "Lazy DirectWrite state should not sit on resting text nodes",
             plain(14.0),
@@ -11400,25 +11438,13 @@ mod tests {
         // nodes. The loop stamps each retention touch with a pinned clock:
         // on a busy runner it can outlast `HOT_REFLOW_TTL`, and wall-clock
         // stamps would let early entries expire before the loop ends.
-        // A parallel test's font registration bumps `FONT_GENERATION` and
-        // clears `hot_reflow`; retry if the generation moved mid-loop.
-        let mut reflow_clock = Instant::now();
-        loop {
-            engine.set_hot_reflow_clock(reflow_clock);
-            let generation = font_generation();
-            for p in &nodes {
-                let m = engine.measure(p, Some(px(300.0)));
-                let _ = engine.layout(p, m);
-            }
-            if font_generation() == generation {
-                break;
-            }
-            for p in &nodes {
-                let m = engine.measure(p, Some(px(180.0)));
-                let _ = engine.layout(p, m);
-            }
-            reflow_clock += HOT_REFLOW_TTL + Duration::from_secs(1);
-            engine.sweep_hot_reflow_at(reflow_clock);
+        // A parallel test's font registration would clear `hot_reflow`.
+        let _fonts = hold_fonts();
+        let reflow_clock = Instant::now();
+        engine.set_hot_reflow_clock(reflow_clock);
+        for p in &nodes {
+            let m = engine.measure(p, Some(px(300.0)));
+            let _ = engine.layout(p, m);
         }
         engine.clear_hot_reflow_clock();
         assert_eq!(
@@ -11807,10 +11833,187 @@ mod tests {
             assert_eq!(commands(&surface), 1);
             assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
             assert_eq!(commands(&surface), 1);
+
+            let field = crate::text_input::focused(&surface).expect("focused editor sink");
+            let apply_selection = |selection: Option<(u32, u32)>, text_val: &str| {
+                let mut props = field.state().props.clone();
+                props.accessibility.value = Some(nsh_core::AccessibilityValue {
+                    text: Some(text_val.into()),
+                    text_selection: selection,
+                    ..Default::default()
+                });
+                let old = std::mem::replace(&mut field.state_mut().props, props.clone());
+                crate::text_input::props_changed(&surface, &field, &old, &props);
+            };
+
+            // Direction 1 (editor selected first, then outside text selected — nsh#6663):
+            // keeping the editor's non-empty selection unchanged must NOT override
+            // the newer surrounding text selection.
+            apply_selection(Some((0, 6)), "Editor text");
+            select(surface.key(), &text_a, Some((0, 5)));
+            apply_selection(Some((0, 6)), "Editor text");
+            surface.take_events();
+            assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
+            assert_eq!(crate::system::clipboard_text().as_deref(), Some("Hello"));
+            assert_eq!(commands(&surface), 0);
+            assert_eq!(range(), Some((0, 5)));
+
+            // Direction 2 (outside text selected first, then editor selection changes to a
+            // new non-empty range): the newer editor selection clears the stale outside
+            // selection so Ctrl+C fires the editor's focus binding.
+            apply_selection(Some((7, 11)), "Editor text");
+            assert_eq!(range(), None);
+            assert!(!crate::text_input::copies_around(
+                &surface,
+                surface.input_root().id()
+            ));
+            surface.take_events();
+            assert!(crate::keymap::key(&surface, &key_down(0x43, true, false)));
+            assert_eq!(commands(&surface), 1);
             crate::text_input::stopped(&surface);
         })
         .join()
         .expect("editor copy selection thread panicked");
+    }
+
+    #[test]
+    fn editor_selection_props_update_scopes_clearing_to_its_own_window() {
+        std::thread::spawn(|| {
+            use nsh_core::{
+                EventKind, MountItem, ViewKind,
+                keymap::{KeyBinding, Keymap, Keystroke, When},
+                platform::Os,
+            };
+
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            surface.record_events();
+            let _ = crate::app_window::tests::open_test_window(surface, 7, None);
+            let _ = crate::app_window::tests::open_test_window(surface, 8, None);
+            let win7 = crate::app_window::root_view(surface, 7).unwrap();
+            let win8 = crate::app_window::root_view(surface, 8).unwrap();
+
+            // Mount the editor input sink in secondary window 7 through Mounter.
+            {
+                let mut mounter = surface.mounter.borrow_mut();
+                for item in [
+                    MountItem::Create {
+                        id: 41,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: 7,
+                        child: 41,
+                        before: None,
+                    },
+                    MountItem::Input {
+                        id: 41,
+                        config: Default::default(),
+                    },
+                ] {
+                    mounter.apply(surface, &item);
+                }
+            }
+            let field = win7
+                .with_children(|children| children.iter().find(|v| v.id() == 41).cloned())
+                .expect("mounted input");
+            crate::text_input::focus(&field);
+
+            let engine = engine();
+            let make_text = |id: u32, parent: &NshView| {
+                let view = NshView::new(id, ViewKind::Text);
+                view.state_mut().frame = crate::geom::rect(10.0, 10.0, 200.0, 40.0);
+                let mut content = text(&[("Hello selectable world", plain(15.0))]);
+                content.selectable = Some(true);
+                let content = Arc::new(content);
+                let (size, layout) = layout_of(&engine, &content, None);
+                set(
+                    &view,
+                    &content,
+                    &layout,
+                    Bounds::new(nsh_core::Point::default(), size),
+                );
+                view.insert_before(parent, None);
+                view
+            };
+            let text_7 = make_text(70, &win7);
+            let text_8 = make_text(80, &win8);
+
+            let binding = KeyBinding::new(
+                1,
+                Keystroke::parse("ctrl+c", Os::Windows).unwrap(),
+                When::Always,
+                true,
+            )
+            .focus_keys(true);
+            crate::keymap::set(surface, Arc::new(Keymap::new(vec![binding])));
+            let commands = || {
+                surface
+                    .take_events()
+                    .into_iter()
+                    .filter(|(_, kind, _)| *kind == EventKind::KeyCommand)
+                    .count()
+            };
+            let apply_selection = |selection: Option<(u32, u32)>, text_val: &str| {
+                let mut props = field.state().props.clone();
+                props.accessibility.value = Some(nsh_core::AccessibilityValue {
+                    text: Some(text_val.into()),
+                    text_selection: selection,
+                    ..Default::default()
+                });
+                surface
+                    .mounter
+                    .borrow_mut()
+                    .apply(surface, &MountItem::ViewProps { id: 41, props });
+            };
+
+            // With input_root still at ROOT_ID (as during WM_NSH_WAKE):
+            // 1. A selection in another window (window 8) must stay intact.
+            select(surface.key(), &text_8, Some((0, 5)));
+            apply_selection(Some((0, 6)), "Editor text");
+            assert_eq!(view_selection(&text_8).unwrap().range.get(), Some((0, 5)));
+
+            // 2. Selecting outside text in window 7 after the editor already had a
+            //    selection keeps the outside selection across unchanged prop updates (nsh#6663).
+            select(surface.key(), &text_7, Some((0, 5)));
+            apply_selection(Some((0, 6)), "Editor text");
+            assert_eq!(view_selection(&text_7).unwrap().range.get(), Some((0, 5)));
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                surface.take_events();
+                assert!(crate::keymap::key(surface, &key_down(0x43, true, false)));
+                assert_eq!(crate::system::clipboard_text().as_deref(), Some("Hello"));
+                assert_eq!(commands(), 0);
+            }
+
+            // 3. Programmatic edits that shift text_selection along with a text change
+            //    (e.g. inserting before the selection) must leave the outside selection intact.
+            apply_selection(Some((2, 8)), "xxEditor text");
+            assert_eq!(view_selection(&text_7).unwrap().range.get(), Some((0, 5)));
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                surface.take_events();
+                assert!(crate::keymap::key(surface, &key_down(0x43, true, false)));
+                assert_eq!(crate::system::clipboard_text().as_deref(), Some("Hello"));
+                assert_eq!(commands(), 0);
+            }
+
+            // 4. Updating the editor selection to a new non-empty range with unchanged text
+            //    via MountItem::ViewProps while input_root is ROOT_ID clears window 7's
+            //    outside selection.
+            assert_eq!(surface.input_root().id(), nsh_core::ROOT_ID);
+            apply_selection(Some((9, 13)), "xxEditor text");
+            assert_eq!(view_selection(&text_7).unwrap().range.get(), None);
+            {
+                let _win7 = crate::app_window::enter(surface, 7);
+                surface.take_events();
+                assert!(crate::keymap::key(surface, &key_down(0x43, true, false)));
+                assert_eq!(commands(), 1);
+            }
+            crate::text_input::stopped(surface);
+        })
+        .join()
+        .expect("secondary window editor selection thread panicked");
     }
 
     #[test]
@@ -11937,13 +12140,102 @@ mod tests {
                 );
             }
 
-            // 4. In window 7, Ctrl+A expands and Escape clears as expected.
+            // 4. In window 7, modified shortcuts pass through while Ctrl+A and plain Escape work.
             select(surface.key(), &text_a, Some((0, 5)));
             {
                 let _win7 = crate::app_window::enter(surface, 7);
+                let with_mods = |vk: u16, modifiers: crate::input::Modifiers| crate::input::KeyEvent {
+                    vk,
+                    down: true,
+                    repeat: false,
+                    modifiers,
+                    scan: 0,
+                    extended: false,
+                    sys: false,
+                    translated: false,
+                    time: None,
+                };
+                let ctrl_shift = crate::input::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                };
+                let ctrl_alt = crate::input::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..Default::default()
+                };
+                let ctrl_meta = crate::input::Modifiers {
+                    ctrl: true,
+                    meta: true,
+                    ..Default::default()
+                };
+                let shift_only = crate::input::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                };
+                assert!(!key(surface, &with_mods(0x41, ctrl_shift))); // Ctrl+Shift+A
+                assert!(!key(surface, &with_mods(0x43, ctrl_shift))); // Ctrl+Shift+C
+                assert!(!key(surface, &with_mods(0x2D, ctrl_shift))); // Ctrl+Shift+Insert
+                assert!(!key(surface, &with_mods(0x41, ctrl_meta))); // Ctrl+Win+A
+                assert!(!key(surface, &with_mods(0x43, ctrl_meta))); // Ctrl+Win+C
+                assert!(!key(surface, &with_mods(0x43, ctrl_alt))); // Ctrl+Alt+C
+                assert!(!key(surface, &with_mods(0x1B, shift_only))); // Shift+Escape
+                assert!(!key(surface, &key_down(0x1B, true))); // Ctrl+Escape
+                assert_eq!(range(), Some((0, 5)));
+
                 assert!(key(surface, &key_down(0x41, true)));
                 assert_eq!(range(), Some((0, full_len)));
                 assert!(key(surface, &key_down(0x1B, false)));
+                assert_eq!(range(), None);
+
+                // 5. Through full input::key dispatch: with a focused field (empty selection)
+                // and surrounding selected text, modified shortcuts pass through intact;
+                // after blurring the field, modified Escape/Copy/Select All also pass through
+                // while exact Ctrl+A and plain Escape still act.
+                let field = NshView::new(73, ViewKind::Input);
+                crate::text_input::create(surface, &field);
+                field.insert_before(&win7, None);
+                crate::text_input::focus(&field);
+                crate::text_input::value(&field, "draft", 0);
+                select(surface.key(), &text_a, Some((0, 5)));
+                assert!(crate::text_input::copies_around(surface, 7));
+                let ctrl_only = crate::input::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                };
+                for (vk, mods) in [
+                    (0x41, ctrl_shift),
+                    (0x41, ctrl_meta),
+                    (0x43, ctrl_shift),
+                    (0x43, ctrl_meta),
+                    (0x43, ctrl_alt),
+                    (0x2D, ctrl_shift),
+                    (0x2D, ctrl_meta),
+                    (0x1B, ctrl_only),
+                ] {
+                    assert!(!crate::input::key(surface, with_mods(vk, mods)));
+                    assert_eq!(range(), Some((0, 5)));
+                }
+                crate::text_input::blur(&field);
+                assert!(!crate::text_input::copies_around(surface, 7));
+                for (vk, mods) in [
+                    (0x41, ctrl_shift),
+                    (0x41, ctrl_meta),
+                    (0x43, ctrl_shift),
+                    (0x43, ctrl_meta),
+                    (0x43, ctrl_alt),
+                    (0x2D, ctrl_shift),
+                    (0x2D, ctrl_meta),
+                    (0x1B, shift_only),
+                    (0x1B, ctrl_only),
+                ] {
+                    assert!(!crate::input::key(surface, with_mods(vk, mods)));
+                    assert_eq!(range(), Some((0, 5)));
+                }
+                assert!(crate::input::key(surface, key_down(0x41, true)));
+                assert_eq!(range(), Some((0, full_len)));
+                assert!(crate::input::key(surface, key_down(0x1B, false)));
                 assert_eq!(range(), None);
             }
 

@@ -137,6 +137,8 @@ final class ScrollBox extends FrameLayout implements Node {
     String hostKey;
     /** It was deleted, or its app stopped. */
     boolean unmounted;
+    /** Deleted, and only its removal animation still shows it: touches go to the views below. */
+    boolean retired;
     /** Hear every offset and content size change. */
     final java.util.List<NshScrollListener> hostListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     /** A transparent navigation header following this scroll view (`headerBackgroundOnScroll`). */
@@ -185,6 +187,28 @@ final class ScrollBox extends FrameLayout implements Node {
             int h = Math.max(contentHeight, MeasureSpec.getSize(heightSpec));
             super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
         }
+    }
+
+    /** The native scroll view. */
+    ViewGroup scroller() {
+        return scroller;
+    }
+
+    /** The table's rows this view scrolls, drawn in a box under it ({@link Box#rowsLayer}), or null. */
+    private Box rowsUnder() {
+        if (horizontal || !(getParent() instanceof ViewGroup)) return null;
+        ViewGroup parent = (ViewGroup) getParent();
+        for (int i = parent.indexOfChild(this) - 1; i >= 0; i--) {
+            View v = parent.getChildAt(i);
+            if (v instanceof Box && ((Box) v).rowsScroll() == this && v.getVisibility() == VISIBLE) return (Box) v;
+        }
+        return null;
+    }
+
+    /** A finger that explores for a screen reader reads the rows under this view, which take no touch themselves. */
+    @Override
+    protected boolean dispatchHoverEvent(MotionEvent e) {
+        return !(Box.explores(e) && rowsUnder() != null) && super.dispatchHoverEvent(e);
     }
 
     ScrollBox(Context context, Mounter mounter, int id) {
@@ -237,6 +261,8 @@ final class ScrollBox extends FrameLayout implements Node {
                 mounter.zoom(id, 1);
             }
         }
+        // The new one has no edge effect yet, and a zoomed one never.
+        stretching = false;
         scroller = zooms ? new ZScroll(getContext()) : horizontal ? new HScroll(getContext()) : new VScroll(getContext());
         scroller.setOverScrollMode(bounces ? OVER_SCROLL_IF_CONTENT_SCROLLS : OVER_SCROLL_NEVER);
         scroller.setPadding(insetLeft, insetTop, insetRight, insetBottom + keyboardPadding);
@@ -313,6 +339,7 @@ final class ScrollBox extends FrameLayout implements Node {
             content.measure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
             content.layout(0, 0, w, h);
             content.requestLayout();
+            if (height < oldHeight) oweShrinking();
         }
         if (width != oldWidth || height != oldHeight) {
             for (NshScrollListener l : hostListeners) l.onContentSizeChange(hostContentWidth(), hostContentHeight());
@@ -505,6 +532,19 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.invalidate();
     }
 
+    /** The scroller draws itself, not into a backdrop's picture. */
+    private boolean drawing;
+    /**
+     * Whether the scroller's edge effect showed as it was last drawn: held past an end, or going back from there. The
+     * platform has no way to ask, but asks for the next frame while it draws the effect, and for nothing else then.
+     */
+    private boolean stretching;
+
+    /** Whether the scroller shows stretched, which only its render node does ({@link #inPicture}). */
+    boolean stretching() {
+        return stretching;
+    }
+
     /**
      * Whether `canvas` is a backdrop's picture ({@link Backdrop#recording} in software). Android 12's stretch
      * ({@link android.widget.EdgeEffect}) draws only into a render node's canvas: drawn anywhere else it ends
@@ -518,7 +558,8 @@ final class ScrollBox extends FrameLayout implements Node {
     /**
      * Draws scroll view {@code v} as {@code View.draw} does (its background, its children: {@code children}, its
      * scroll bars), leaving out the edge effects {@code ScrollView.draw} adds after it: a picture cannot show the
-     * stretch anyway, and drawing it there ends it ({@link #inPicture}).
+     * stretch anyway, and drawing it there ends it ({@link #inPicture}). A backdrop over a scroll view that shows
+     * stretched uses no picture, but for the frame the stretch starts on ({@link #stretching}).
      */
     private static void drawWithoutEdgeEffects(View v, Canvas canvas, Runnable children) {
         android.graphics.drawable.Drawable background = v.getBackground();
@@ -546,7 +587,9 @@ final class ScrollBox extends FrameLayout implements Node {
             return;
         }
         int x = v.getScrollX(), y = v.getScrollY(), w = v.getWidth(), h = v.getHeight();
-        FadingEdges.edges(fadeStart, fadeEnd, horizontal ? w : h, range, horizontal ? x : y, fades);
+        // A mirrored list is drawn flipped: its left is at the right here.
+        boolean flip = mounter.mirrored(id);
+        FadingEdges.edges(flip ? fadeEnd : fadeStart, flip ? fadeStart : fadeEnd, horizontal ? w : h, range, horizontal ? x : y, fades);
         boolean start = FadingEdges.visible(fades, FadingEdges.START_LENGTH);
         boolean end = FadingEdges.visible(fades, FadingEdges.END_LENGTH);
         if (start || end) {
@@ -767,6 +810,18 @@ final class ScrollBox extends FrameLayout implements Node {
             glide = new Glide(context);
         }
 
+        boolean scrollsRows() {
+            return rowsUnder() != null;
+        }
+
+        /** The rows it scrolls, drawn under it, come before its own children (none that is read, in a table). */
+        @Override
+        public void addChildrenForAccessibility(java.util.ArrayList<View> out) {
+            Box rows = rowsUnder();
+            if (rows != null) out.add(rows);
+            super.addChildrenForAccessibility(out);
+        }
+
         @Override
         public void requestDisallowInterceptTouchEvent(boolean disallow) {
             childClaimed = disallow;
@@ -938,9 +993,18 @@ final class ScrollBox extends FrameLayout implements Node {
             if (inPicture(canvas)) {
                 drawWithoutEdgeEffects(this, canvas, () -> dispatchDraw(canvas));
             } else {
+                drawing = true;
+                stretching = false;
                 super.draw(canvas);
+                drawing = false;
             }
             frames++;
+        }
+
+        @Override
+        public void postInvalidateOnAnimation() {
+            if (drawing) stretching = true;
+            super.postInvalidateOnAnimation();
         }
 
         @Override
@@ -965,6 +1029,20 @@ final class ScrollBox extends FrameLayout implements Node {
         HScroll(Context context) {
             super(context);
             glide = new Glide(context);
+        }
+
+        /**
+         * One that scrolls the columns of rows drawn beside it ({@link #rowsUnder}) holds nothing to read: no stop,
+         * though services still scroll it.
+         */
+        @Override
+        public void onInitializeAccessibilityNodeInfo(android.view.accessibility.AccessibilityNodeInfo info) {
+            super.onInitializeAccessibilityNodeInfo(info);
+            for (ViewParent p = getParent(); p != null; p = p.getParent()) {
+                if (!(p instanceof VScroll)) continue;
+                if (((VScroll) p).scrollsRows()) info.setFocusable(false);
+                return;
+            }
         }
 
         @Override
@@ -1047,9 +1125,18 @@ final class ScrollBox extends FrameLayout implements Node {
             if (inPicture(canvas)) {
                 drawWithoutEdgeEffects(this, canvas, () -> dispatchDraw(canvas));
             } else {
+                drawing = true;
+                stretching = false;
                 super.draw(canvas);
+                drawing = false;
             }
             frames++;
+        }
+
+        @Override
+        public void postInvalidateOnAnimation() {
+            if (drawing) stretching = true;
+            super.postInvalidateOnAnimation();
         }
 
         @Override
@@ -1368,6 +1455,8 @@ final class ScrollBox extends FrameLayout implements Node {
      * scrolls.
      */
     private int owedX, owedY;
+    /** Some of it is a {@code scrollToPx}'s, which may wait for content to come. */
+    private boolean owedToCommand;
 
     void scrollByPx(int dx, int dy) {
         applied++;
@@ -1376,11 +1465,13 @@ final class ScrollBox extends FrameLayout implements Node {
             rescaledY += dy;
             return;
         }
+        if (owedX == 0 && owedY == 0) owedToCommand = false;
         int fromX = scroller.getScrollX(), fromY = scroller.getScrollY();
         int x = fromX + dx + owedX, y = fromY + dy + owedY;
         scroller.scrollTo(x, y);
         owedX = x - scroller.getScrollX();
         owedY = y - scroller.getScrollY();
+        capOwed();
         // A fling in flight moves with the view: its next frame continues from here
         if (scroller instanceof VScroll) ((VScroll) scroller).glide.shift(scroller.getScrollY() - fromY);
         else if (scroller instanceof HScroll) ((HScroll) scroller).glide.shift(scroller.getScrollX() - fromX);
@@ -1507,6 +1598,39 @@ final class ScrollBox extends FrameLayout implements Node {
         }
     }
 
+    /** The end of the vertical scroll range once the view's layout animation ends. */
+    private int laidOutEnd() {
+        int view = scroller.getHeight() - scroller.getPaddingTop() - scroller.getPaddingBottom();
+        return Math.max(0, content.contentHeight - view + getHeight() - Mounter.laidOutHeight(this));
+    }
+
+    /**
+     * The core sends the content before a {@code ScrollBy} that needs it: only the view, still moving to its layout,
+     * can keep one from its place. What goes past the end there would move the view as content comes later.
+     */
+    private void capOwed() {
+        if (owedToCommand || owedY <= 0 || scroller instanceof ZScroll) return;
+        owedY = Math.max(0, Math.min(owedY, laidOutEnd() - scroller.getScrollY()));
+    }
+
+    /**
+     * The content got shorter while a layout animation still holds the view
+     * taller than its layout: the scroll view clamps to the end it has at
+     * that height, short of the one it will have. What lies between is owed
+     * and paid as the view shrinks.
+     */
+    private void oweShrinking() {
+        if (rescaling || getHeight() <= Mounter.laidOutHeight(this)) return;
+        if (owedX == 0 && owedY == 0) owedToCommand = false;
+        int view = scroller.getHeight() - scroller.getPaddingTop() - scroller.getPaddingBottom();
+        int end = Math.max(0, content.contentHeight - view);
+        int past = scroller.getScrollY() + owedY - end;
+        if (past <= 0) return;
+        scroller.scrollTo(scroller.getScrollX(), end);
+        owedY = past;
+        capOwed();
+    }
+
     /** Pays what clamping kept back, as far as the current size allows. */
     private void payOwed() {
         if (rescaling || (owedX == 0 && owedY == 0)) return;
@@ -1514,6 +1638,7 @@ final class ScrollBox extends FrameLayout implements Node {
         scroller.scrollTo(x, y);
         owedX = x - scroller.getScrollX();
         owedY = y - scroller.getScrollY();
+        capOwed();
     }
 
     void scrollToPx(int x, int y, boolean animated) {
@@ -1535,6 +1660,7 @@ final class ScrollBox extends FrameLayout implements Node {
         int toX = Math.max(0, Math.min(x, maxX)), toY = Math.max(0, Math.min(y, maxY));
         owedX = x - toX;
         owedY = y - toY;
+        owedToCommand = true;
         // A glide in flight (a fling, an earlier command) gives way to the command.
         Glide glide = scroller instanceof VScroll ? ((VScroll) scroller).glide
                 : scroller instanceof HScroll ? ((HScroll) scroller).glide : null;
@@ -2198,6 +2324,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
+        if (retired) return false;
         int action = e.getActionMasked();
         // Where its clip path cuts it away, the touch goes to the views below.
         if (action == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) return false;

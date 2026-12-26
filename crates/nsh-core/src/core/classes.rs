@@ -215,6 +215,15 @@ impl Part {
     }
 }
 
+/// The header colors resolved from a screen's `Part::Header` classes and
+/// inline style, cached so unchanged restyles do not resend `ScreenConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeaderColors {
+    pub(super) background: Option<Color>,
+    pub(super) title: Option<Color>,
+    pub(super) tint: Option<Color>,
+}
+
 /// What only some nodes have ([`super::Node`]'s `parts`).
 #[derive(Debug, Default)]
 pub(super) struct NodeParts {
@@ -232,6 +241,8 @@ pub(super) struct NodeParts {
     /// `contentClass`; a typed list has none): they are parsed again when
     /// the theme or the design tokens they read change.
     class_names: Vec<(Part, Box<str>)>,
+    /// The last resolved colors of [`Part::Header`].
+    header: Option<HeaderColors>,
     /// The group whose press it shows as a part (`Prop::ProjectedActive`).
     active_group: Option<&'static str>,
     /// It was last styled with that group's press.
@@ -432,7 +443,6 @@ impl<M: TextEngine> Core<M> {
             self.all_hero_links_changed();
         }
         self.restyle_where(changed);
-        self.parts_restyled();
     }
 
     /// The platform reports interaction states of view `id` (`active:`,
@@ -800,6 +810,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn update_focus_within(&mut self) {
         self.focus_moved = false;
         self.blur_held = false;
+        self.disabled_focus = true;
         let focus = self
             .focus
             .filter(|&(k, id)| self.nodes.get(k as usize).is_some_and(|n| n.id == id));
@@ -907,7 +918,7 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Whether `key` is in a subtree that no window shows.
-    fn out_of_window(&self, mut key: Key) -> bool {
+    pub(super) fn out_of_window(&self, mut key: Key) -> bool {
         while self.nodes[key as usize].parent != NO_KEY {
             key = self.nodes[key as usize].parent;
         }
@@ -952,6 +963,7 @@ impl<M: TextEngine> Core<M> {
             node.states &= !state::DISABLED;
         }
         if node.states != before {
+            self.disabled_focus |= disabled;
             if disabling_changes(node.events) {
                 self.mark(key, dirty::EVENTS);
             }
@@ -1316,7 +1328,13 @@ impl<M: TextEngine> Core<M> {
         match part {
             Part::Header => {
                 if self.nodes[key as usize].kind == Kind::Screen {
-                    self.mark(key, dirty::SCREEN);
+                    let colors = self.header_colors(key);
+                    if let Some(parts) = self.nodes[key as usize].parts.as_deref_mut()
+                        && parts.header != colors
+                    {
+                        parts.header = colors;
+                        self.mark(key, dirty::SCREEN);
+                    }
                 }
             }
             Part::Content => {
@@ -1329,6 +1347,18 @@ impl<M: TextEngine> Core<M> {
             }
             _ => {}
         }
+    }
+
+    /// The background, title and tint colors resolved from `key`'s
+    /// `Part::Header` classes and inline style; `None` when it has neither.
+    pub(super) fn header_colors(&self, key: Key) -> Option<HeaderColors> {
+        let style = self.part_resolved(key, Part::Header)?;
+        let background = style.view.background_color;
+        Some(HeaderColors {
+            background: (background.0 & 0xff != 0).then_some(background),
+            title: style.text.color,
+            tint: style.view.tint_color,
+        })
     }
 
     /// The padding, gaps and cell alignment a list's `contentClass` sets.
@@ -1434,20 +1464,6 @@ impl<M: TextEngine> Core<M> {
         }
         if content {
             self.part_changed(key, Part::Content);
-        }
-    }
-
-    /// The parts whose classes resolve again when the environment changes
-    /// (a header's `dark:` colors).
-    fn parts_restyled(&mut self) {
-        let keys: Vec<(Key, Part)> = self
-            .nodes
-            .iter()
-            .filter_map(|(k, n)| Some((k as Key, n.parts.as_deref()?)))
-            .flat_map(|(k, p)| p.classes.iter().map(move |(part, _)| (k, *part)))
-            .collect();
-        for (key, part) in keys {
-            self.part_changed(key, part);
         }
     }
 
@@ -1751,19 +1767,30 @@ impl<M: TextEngine> Core<M> {
         self.components.environment.window
     }
 
-    /// Restyles the nodes whose classes depend on any of `changed`.
+    /// Restyles the nodes and node parts whose classes depend on any of `changed`.
     pub(super) fn restyle_where(&mut self, changed: u16) {
         if changed == 0 {
             return;
         }
-        let keys: Vec<Key> = self
-            .nodes
-            .iter()
-            .filter(|(_, n)| n.classes.as_ref().is_some_and(|c| c.deps() & changed != 0))
-            .map(|(k, _)| k as Key)
-            .collect();
+        let mut keys = Vec::new();
+        let mut parts = Vec::new();
+        for (k, n) in self.nodes.iter() {
+            if n.classes.as_ref().is_some_and(|c| c.deps() & changed != 0) {
+                keys.push(k as Key);
+            }
+            if let Some(node_parts) = n.parts.as_deref() {
+                for (part, classes) in &node_parts.classes {
+                    if classes.deps() & changed != 0 {
+                        parts.push((k as Key, *part));
+                    }
+                }
+            }
+        }
         for key in keys {
             self.restyle(key);
+        }
+        for (key, part) in parts {
+            self.part_changed(key, part);
         }
     }
 
@@ -2410,7 +2437,12 @@ impl<M: TextEngine> Core<M> {
     /// The nearest ancestor of `key` that is `@container` `name` (`""`:
     /// any container).
     fn container_of(&self, key: Key, name: &str) -> Option<Key> {
-        let mut k = self.nodes[key as usize].parent;
+        self.container_from(self.nodes[key as usize].parent, name)
+    }
+
+    /// The nearest node from `k` upward (inclusive) that is `@container`
+    /// `name` (`""`: any container).
+    fn container_from(&self, mut k: Key, name: &str) -> Option<Key> {
         while k != NO_KEY {
             let node = &self.nodes[k as usize];
             if node.classes.as_ref().is_some_and(|c| {
@@ -2445,11 +2477,62 @@ impl<M: TextEngine> Core<M> {
         self.content_width(self.container_of(key, name)?)
     }
 
-    /// `key` was inserted: its classes and those under it were resolved
-    /// where it was (detached, before the insert, no container around), so
-    /// those reading a container now in an `@container` resolve again.
-    pub(super) fn container_moved(&mut self, key: Key) {
-        if self.container_of(key, "").is_none() {
+    /// Whether `k` or any ancestor of `k` is an `@container` or was detached
+    /// from one (`Node::left_container`).
+    fn has_container_or_left(&self, mut k: Key) -> bool {
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.left_container()
+                || node
+                    .classes
+                    .as_ref()
+                    .is_some_and(|c| !c.containers().is_empty())
+            {
+                return true;
+            }
+            k = node.parent;
+        }
+        false
+    }
+
+    fn set_left_container(&mut self, key: Key, on: bool) {
+        let node = &mut self.nodes[key as usize];
+        if node.left_container() != on {
+            node.positional.set(Positional::LEFT_CONTAINER, on);
+            if on {
+                self.left_containers += 1;
+            } else {
+                self.left_containers -= 1;
+            }
+        }
+    }
+
+    /// `key` was detached from `old_parent`: remember if it left an
+    /// `@container` subtree so the next insert resolves its `@*` classes
+    /// without restyling during detach, closing animations, or unmount.
+    pub(super) fn container_detached(&mut self, key: Key, old_parent: Key) {
+        if self.has_container_or_left(old_parent) {
+            self.set_left_container(key, true);
+        }
+    }
+
+    /// `key` moved from `old_parent` to its current parent: its classes and
+    /// those under it were resolved under its previous containers, so if it
+    /// was detached from a container, or either `old_parent` or its new parent
+    /// sits in an `@container`, those reading a container resolve again.
+    pub(super) fn container_moved(&mut self, key: Key, old_parent: Key) {
+        let new_parent = self.nodes[key as usize].parent;
+        if old_parent == new_parent {
+            return;
+        }
+        let left = self.nodes[key as usize].left_container();
+        if left {
+            self.set_left_container(key, false);
+        }
+        if !left
+            && !self.has_container_or_left(old_parent)
+            && self.container_from(new_parent, "").is_none()
+        {
             return;
         }
         if self.nodes[key as usize]

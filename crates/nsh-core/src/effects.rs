@@ -12,6 +12,7 @@ use crate::{
         REM_SIZE, Radians, Size, deg, point, size,
     },
     style::{BorderStyle, Color, CornerRadii},
+    transition::Mix,
 };
 
 /// `clipPath`'s [`ClipPath::Inset`]: CSS's `inset()` shape, a rectangle inset from the view's
@@ -219,28 +220,34 @@ impl ClipInset {
     /// corner by corner (`t` beyond 0..1 overshoots, radii stay at 0 or
     /// more).
     pub fn lerp(&self, to: &Self, t: f32) -> Self {
-        let l = |a: f32, b: f32| a + (b - a) * t;
-        let lp = |a: Points, b: Points| Points(l(a.0, b.0));
-        let lf = |a: Percentage, b: Percentage| Percentage(l(a.0, b.0));
+        self.mix(to, &mut Mix::at(t))
+    }
+
+    fn mix(&self, to: &Self, mix: &mut Mix) -> Self {
+        let mut l = |a: Points, b: Points| mix.points(a, b);
+        let offsets = Edges {
+            top: l(self.offsets.top, to.offsets.top),
+            right: l(self.offsets.right, to.offsets.right),
+            bottom: l(self.offsets.bottom, to.offsets.bottom),
+            left: l(self.offsets.left, to.offsets.left),
+        };
+        let radii = Corners {
+            top_left: l(self.radii.top_left, to.radii.top_left).max(Points::ZERO),
+            top_right: l(self.radii.top_right, to.radii.top_right).max(Points::ZERO),
+            bottom_right: l(self.radii.bottom_right, to.radii.bottom_right).max(Points::ZERO),
+            bottom_left: l(self.radii.bottom_left, to.radii.bottom_left).max(Points::ZERO),
+        };
+        let mut l = |a: Percentage, b: Percentage| Percentage(mix.number(a.0, b.0));
+        let fractions = Edges {
+            top: l(self.fractions.top, to.fractions.top),
+            right: l(self.fractions.right, to.fractions.right),
+            bottom: l(self.fractions.bottom, to.fractions.bottom),
+            left: l(self.fractions.left, to.fractions.left),
+        };
         Self {
-            offsets: Edges {
-                top: lp(self.offsets.top, to.offsets.top),
-                right: lp(self.offsets.right, to.offsets.right),
-                bottom: lp(self.offsets.bottom, to.offsets.bottom),
-                left: lp(self.offsets.left, to.offsets.left),
-            },
-            fractions: Edges {
-                top: lf(self.fractions.top, to.fractions.top),
-                right: lf(self.fractions.right, to.fractions.right),
-                bottom: lf(self.fractions.bottom, to.fractions.bottom),
-                left: lf(self.fractions.left, to.fractions.left),
-            },
-            radii: Corners {
-                top_left: lp(self.radii.top_left, to.radii.top_left).max(Points::ZERO),
-                top_right: lp(self.radii.top_right, to.radii.top_right).max(Points::ZERO),
-                bottom_right: lp(self.radii.bottom_right, to.radii.bottom_right).max(Points::ZERO),
-                bottom_left: lp(self.radii.bottom_left, to.radii.bottom_left).max(Points::ZERO),
-            },
+            offsets,
+            fractions,
+            radii,
         }
     }
 }
@@ -358,13 +365,17 @@ impl ClipPath {
     /// do not interpolate: an inset and a polygon, or polygons that differ in
     /// their fill rule or number of points.
     pub fn lerp(&self, to: &Self, t: f32) -> Option<Self> {
+        self.mix(to, &mut Mix::at(t))
+    }
+
+    pub(crate) fn mix(&self, to: &Self, mix: &mut Mix) -> Option<Self> {
         if !self.interpolates(to) {
             return None;
         }
         Some(match (self, to) {
-            (Self::Inset(a), Self::Inset(b)) => Self::Inset(a.lerp(b, t)),
+            (Self::Inset(a), Self::Inset(b)) => Self::Inset(a.mix(b, mix)),
             (Self::Polygon { fill_rule, points }, Self::Polygon { points: to, .. }) => {
-                let l = |a: f32, b: f32| a + (b - a) * t;
+                let mut l = |a: f32, b: f32| mix.number(a, b);
                 Self::Polygon {
                     fill_rule: *fill_rule,
                     points: points
@@ -630,10 +641,14 @@ impl Gradient {
     /// stop placed in one and not the other, or as a fraction in one and a
     /// length in the other.
     pub fn lerp(&self, to: &Self, t: f32) -> Option<Self> {
+        self.mix(to, &mut Mix::at(t))
+    }
+
+    pub(crate) fn mix(&self, to: &Self, mix: &mut Mix) -> Option<Self> {
         if self.repeating != to.repeating || self.stops.len() != to.stops.len() {
             return None;
         }
-        let l = |a: f32, b: f32| a + (b - a) * t;
+        let mut l = |a: f32, b: f32| mix.number(a, b);
         let kind = match (self.kind, to.kind) {
             (GradientKind::Linear { angle: a }, GradientKind::Linear { angle: b }) => {
                 GradientKind::Linear {
@@ -686,18 +701,18 @@ impl Gradient {
                 let position = match (a.position, b.position) {
                     (None, None) => None,
                     (Some(DefiniteLength::Fraction(pa)), Some(DefiniteLength::Fraction(pb))) => {
-                        Some(DefiniteLength::Fraction(Percentage(l(pa.0, pb.0))))
+                        Some(DefiniteLength::Fraction(Percentage(mix.number(pa.0, pb.0))))
                     }
                     (Some(DefiniteLength::Absolute(pa)), Some(DefiniteLength::Absolute(pb))) => {
                         let (pa, pb) = (pa.to_points(REM_SIZE), pb.to_points(REM_SIZE));
-                        Some(DefiniteLength::Absolute(AbsoluteLength::Points(Points(l(
-                            pa.0, pb.0,
-                        )))))
+                        Some(DefiniteLength::Absolute(AbsoluteLength::Points(
+                            mix.points(pa, pb),
+                        )))
                     }
                     _ => return None,
                 };
                 Some(ColorStop {
-                    color: crate::transition::lerp_color(a.color, b.color, t),
+                    color: mix.color(a.color, b.color),
                     position,
                 })
             })
@@ -1559,6 +1574,9 @@ pub enum Cursor {
     SeResize,
     /// Move the southwest corner (`sw-resize`).
     SwResize,
+    /// Select vertical text (`vertical-text`): [`Cursor::Text`]'s I-beam
+    /// lying on its side.
+    VerticalText,
 }
 
 impl Cursor {
@@ -1594,6 +1612,7 @@ impl Cursor {
             Cursor::NwResize => "nw-resize",
             Cursor::SeResize => "se-resize",
             Cursor::SwResize => "sw-resize",
+            Cursor::VerticalText => "vertical-text",
         }
     }
 
@@ -1603,7 +1622,8 @@ impl Cursor {
             "auto" => Cursor::Auto,
             "default" | "context-menu" | "alias" | "copy" | "cell" => Cursor::Default,
             "pointer" => Cursor::Pointer,
-            "text" | "vertical-text" => Cursor::Text,
+            "text" => Cursor::Text,
+            "vertical-text" => Cursor::VerticalText,
             "wait" => Cursor::Wait,
             "progress" => Cursor::Progress,
             "help" => Cursor::Help,
@@ -1684,7 +1704,7 @@ pub struct Transition {
     /// ([`Spring::settle_ms`](crate::element::Spring::settle_ms)), so
     /// `duration` is not used, nor the spring's `velocity` and
     /// `frame_rate`. A change that arrives mid-way starts again from what
-    /// is on screen, at rest.
+    /// is on screen, at the speed it moves at.
     pub spring: Option<crate::element::Spring>,
 }
 

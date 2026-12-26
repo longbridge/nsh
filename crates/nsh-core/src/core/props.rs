@@ -171,16 +171,37 @@ impl<M: TextEngine> Core<M> {
 
     /// `icon` as the app may load it; one it may not is dropped.
     fn check_menu_icon(&mut self, icon: &mut Option<crate::ImageSource>) {
+        self.check_icon("the menu icon", icon);
+    }
+
+    /// `icon`, which messages call `what`, as the app may load it; one it
+    /// may not is dropped.
+    fn check_icon(&mut self, what: &str, icon: &mut Option<crate::ImageSource>) {
         let Some(source) = icon else { return };
         match self.media_source(&source.uri) {
             Some(Some(url)) => source.uri = url,
             Some(None) => {}
             None => {
-                let message =
-                    media_not_granted("the menu icon", &source.uri, self.base_url.as_deref());
+                let message = media_not_granted(what, &source.uri, self.base_url.as_deref());
                 *icon = None;
                 self.deny(message);
             }
+        }
+    }
+
+    /// `notification`'s icon as the platform loads it: what the check
+    /// granted, the file for the screen's density. One the app may not load
+    /// is dropped, and the notification shows without it.
+    pub(super) fn resolve_notification_icon(
+        &mut self,
+        notification: &mut crate::notifications::Notification,
+    ) {
+        if !self.access.is_unrestricted() {
+            self.check_icon("the notification's icon", &mut notification.icon);
+        }
+        let ratio = self.pixel_ratio();
+        if let Some(icon) = &mut notification.icon {
+            *icon = icon.resolved(ratio);
         }
     }
 
@@ -285,7 +306,12 @@ impl<M: TextEngine> Core<M> {
                     Prop::Source(Some(source))
                 }
                 None => {
-                    refuse_media(self, "the image", &source.uri);
+                    let what = if kind == Kind::Video {
+                        "the video"
+                    } else {
+                        "the image"
+                    };
+                    refuse_media(self, what, &source.uri);
                     Prop::Source(None)
                 }
             },
@@ -1229,7 +1255,10 @@ impl<M: TextEngine> Core<M> {
                     // where it is, over the time it has run so far.
                     Some((left, since, d)) if state.value.as_ref() == Some(&left) => {
                         let elapsed = now.saturating_duration_since(since);
-                        state.run = Some((before, now - (d - elapsed), d));
+                        // A clock may not reach back past the computer's
+                        // start (Windows): a longer run starts over.
+                        let since = now.checked_sub(d - elapsed).unwrap_or(now);
+                        state.run = Some((before, since, d));
                         self.transition_starts.push(MountItem::ShaderTransition {
                             id,
                             duration,
@@ -1396,6 +1425,16 @@ impl<M: TextEngine> Core<M> {
             prop => prop,
         };
         let prop = self.check_prop(key, prop);
+        // After the check: a refused source never reaches a file.
+        #[cfg(not(target_arch = "wasm32"))]
+        let prop = if self.nodes[key as usize].kind == Kind::Video {
+            match self.video_source(key, prop) {
+                Some(prop) => prop,
+                None => return Ok(()),
+            }
+        } else {
+            prop
+        };
         if let Prop::ShaderSource(_)
         | Prop::Shader(_)
         | Prop::Uniforms(_)
@@ -1555,6 +1594,7 @@ impl<M: TextEngine> Core<M> {
                         ScrollProp::Bounces(on) => b.bounces = on,
                         ScrollProp::ScrollsToTop(on) => b.scrolls_to_top = on,
                         ScrollProp::SmoothWheel(on) => b.smooth_wheel = on,
+                        ScrollProp::WheelMomentum(on) => b.wheel_momentum = on,
                         ScrollProp::WheelLineHeight(h) => b.wheel_line_height = h.max(Points::ZERO),
                         ScrollProp::ContentInset(i) => b.content_inset = i,
                         ScrollProp::ScrollbarInset(i) => {
@@ -1833,6 +1873,28 @@ impl<M: TextEngine> Core<M> {
                 if props.context_menu_trigger != value {
                     props.context_menu_trigger = value;
                     flags |= dirty::VIEW_PROPS;
+                }
+            }
+            Prop::CanvasFontSize(base) => {
+                if node.kind == Kind::Canvas {
+                    let next = (base.0.is_finite() && base.0 > 0.0).then_some(base);
+                    let was = node.rare().canvas_font_size;
+                    if was != next {
+                        node.set_rare(next, |r| &mut r.canvas_font_size);
+                        if next.is_some() && was.is_none() {
+                            self.font_sized_readers += 1;
+                        } else if next.is_none() && was.is_some() {
+                            self.font_sized_readers -= 1;
+                        }
+                        if next.is_some() {
+                            self.font_sized_pending.push(key);
+                        }
+                        if let Some(drawing) = self.nodes[key as usize].rare().drawing.clone()
+                            && self.sync_canvas_natural_size(key, &drawing)
+                        {
+                            flags |= dirty::CANVAS;
+                        }
+                    }
                 }
             }
             Prop::PinchValue(value) => {

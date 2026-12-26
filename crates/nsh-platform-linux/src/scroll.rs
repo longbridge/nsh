@@ -27,7 +27,10 @@ use nsh_core::{
     Command, EventKind, EventPayload, NodeId, Point, Points, ScrollBehavior, Size, StickyCell,
     ViewKind,
     geometry::{Percentage, Radians, point},
-    scroll::{self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState},
+    scroll::{
+        self as shared, EdgeFade, INDICATOR_THICK, KeyMove, ScrollHost, ScrollState,
+        wheel_glide::Notches,
+    },
 };
 use rustc_hash::FxHashSet;
 
@@ -171,7 +174,7 @@ impl ScrollHost for Host<'_> {
     }
 
     fn dark(&self) -> bool {
-        self.surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark
+        crate::system::dark(self.surface)
     }
 }
 
@@ -238,7 +241,7 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
     let value = |n| anim.as_ref().map_or(0.0, |a| a.value(n));
     let origin = s.origin();
     for c in &s.sticky {
-        let extra = c.offset.map_or(0.0, &value);
+        let extra = c.offset.map_or(0.0, value);
         let mut shift = c.shift(origin, s.horizontal, Points(extra));
         if c.pinned {
             shift.x += bar_shift.x;
@@ -549,8 +552,9 @@ pub(crate) type ContentFade = (bool, f32, FadeStops);
 /// content at the ends of its axis (`fadingEdgeLength`), as it is
 /// scrolled now, with the axis (`true` along x) and the viewport's length
 /// along it: positions run over the viewport from the view's own edges
-/// (not the content inset). `None` when neither end fades, so nothing is
-/// pushed.
+/// (not the content inset). A mirrored view's offset counts from the right:
+/// what lies past its left edge is the content past its far end. `None` when
+/// neither end fades, so nothing is pushed.
 pub(crate) fn content_fade(state: &ViewState) -> Option<ContentFade> {
     let s = state.scroll.as_ref()?;
     let fade = s.behavior.fading_edge;
@@ -560,7 +564,8 @@ pub(crate) fn content_fade(state: &ViewState) -> Option<ContentFade> {
     let size = state.frame.size;
     let max = s.max(size);
     let (viewport, max, offset) = if s.horizontal {
-        (size.width, max.x, s.x)
+        let offset = if s.mirrored { max.x - s.x } else { s.x };
+        (size.width, max.x, offset)
     } else {
         (size.height, max.y, s.y)
     };
@@ -693,6 +698,12 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
     shared::wheel_begin(&Host::new(surface, view));
 }
 
+/// Fingers came to rest on the touchpad: a glide of `view` stops where it
+/// is. Whether it glided.
+pub(crate) fn catch(surface: &Rc<Surface>, view: &NshView) -> bool {
+    shared::catch(&Host::new(surface, view))
+}
+
 /// A wheel or touchpad scroll by `(dx, dy)` points (positive: content
 /// moves up / left, as GTK reports wheel deltas). Without [`wheel_begin`]
 /// it is a mouse wheel, which settles when idle.
@@ -700,10 +711,11 @@ pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
     shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
-/// A mouse wheel's notch of `(dx, dy)` points, `line` points a line along
-/// each axis: in the view's own lines (`wheelLineHeight`), gliding on a
-/// `smoothWheel` view or on discrete whole-notch steps unless the system
-/// reduces motion (while fractional high-resolution deltas stay direct).
+/// A mouse wheel's notch of `(dx, dy)` points (`notches` of them, or a part
+/// of one), `line` points a line along each axis: in the view's own lines
+/// (`wheelLineHeight`), gliding on a `smoothWheel` or `wheelMomentum` view
+/// or on discrete whole-notch steps unless the system reduces motion (while
+/// fractional high-resolution deltas stay direct).
 /// `None` once it glides, else the notch for the platform's own wheel to
 /// take.
 pub(crate) fn wheel_notch(
@@ -712,6 +724,7 @@ pub(crate) fn wheel_notch(
     dx: f32,
     dy: f32,
     line: Point<Points>,
+    notches: Notches,
 ) -> Option<(f32, f32)> {
     let host = Host::new(surface, view);
     let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
@@ -723,7 +736,7 @@ pub(crate) fn wheel_notch(
     if !surface.environment.get().reduce_motion
         && (shared::smooth_wheel(&host) || (discrete && can_glide))
     {
-        shared::wheel_smooth(&host, d);
+        shared::wheel_smooth(&host, d, notches);
         return None;
     }
     Some((d.x.0, d.y.0))
@@ -1031,6 +1044,39 @@ mod tests {
     }
 
     #[test]
+    fn a_right_to_left_list_fades_the_side_its_content_goes_on() {
+        crate::gtk_test::run(|| {
+            let view = NshView::new(2, ViewKind::Scroll);
+            let opacities = |x: f32| {
+                let mut state = view.state_mut();
+                state.frame = crate::gtk_test::frame(0.0, 0.0, 100.0, 40.0);
+                let s = state.scroll.as_mut().unwrap();
+                s.content = nsh_core::geometry::size(Points(300.0), Points(40.0));
+                s.horizontal = true;
+                s.mirrored = true;
+                s.x = Points(x);
+                s.behavior.fading_edge = nsh_core::FadingEdge {
+                    start: Points(20.0),
+                    end: Points(40.0),
+                };
+                drop(state);
+                let [left, a, b, right] = content_fade(&view.state()).unwrap().2;
+                assert_eq!(
+                    (a.1, b.1),
+                    (0.2, 0.6),
+                    "`start` is the left, `end` the right"
+                );
+                (left.0, right.0)
+            };
+            // It starts at its right: more of it lies to the left only.
+            assert_eq!(opacities(0.0), (0.0, 1.0));
+            assert_eq!(opacities(100.0), (0.0, 0.0));
+            assert_eq!(opacities(190.0), (0.5, 0.0), "near its left end");
+            assert_eq!(opacities(200.0), (1.0, 0.0));
+        });
+    }
+
+    #[test]
     fn keypad_space_scrolls_like_space() {
         use gdk::{Key, ModifierType as M};
         for modifiers in [M::empty(), M::SHIFT_MASK, M::CONTROL_MASK] {
@@ -1095,11 +1141,14 @@ mod tests {
             let line = point(Points(40.0), Points(50.0));
 
             // Whole discrete notch glides by default when reduce_motion is off.
-            assert_eq!(wheel_notch(&surface, &scroll, 0.0, 50.0, line), None);
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line, Notches::new(1.0, 0.0)),
+                None
+            );
 
             // Fractional hi-res wheel step (1/8 notch) stays direct unless smoothWheel is set.
             assert_eq!(
-                wheel_notch(&surface, &scroll, 0.0, 6.25, line),
+                wheel_notch(&surface, &scroll, 0.0, 6.25, line, Notches::new(0.125, 0.0)),
                 Some((0.0, 6.25))
             );
 
@@ -1109,7 +1158,10 @@ mod tests {
                 ..Default::default()
             };
             behavior(&surface, &scroll, &smooth);
-            assert_eq!(wheel_notch(&surface, &scroll, 0.0, 6.25, line), None);
+            assert_eq!(
+                wheel_notch(&surface, &scroll, 0.0, 6.25, line, Notches::new(0.125, 0.0)),
+                None
+            );
 
             // Paging disables smooth gliding so notches snap directly.
             let paging = ScrollBehavior {
@@ -1118,7 +1170,7 @@ mod tests {
             };
             behavior(&surface, &scroll, &paging);
             assert_eq!(
-                wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line, Notches::new(1.0, 0.0)),
                 Some((0.0, 50.0))
             );
 
@@ -1128,7 +1180,7 @@ mod tests {
             env.reduce_motion = true;
             surface.environment.set(env);
             assert_eq!(
-                wheel_notch(&surface, &scroll, 0.0, 50.0, line),
+                wheel_notch(&surface, &scroll, 0.0, 50.0, line, Notches::new(1.0, 0.0)),
                 Some((0.0, 50.0))
             );
         });

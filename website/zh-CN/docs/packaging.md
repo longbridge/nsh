@@ -265,6 +265,8 @@ platform（`sdkmanager "platforms;android-36"`）。不通过 Google Play 分发
 目标 API 36 对 NSH 应用的影响：在宽度至少 600 dp 的屏幕上（平板、展开的折叠屏），Android 会忽略 `screenOrientation`，让应用以任意方向
 铺满窗口（见[屏幕方向](#屏幕方向)）。返回手势和返回键本来就以 Android 13 的返回回调交给应用，应用也已经按 API 35 的要求 edge-to-edge 绘制。
 
+目标低于 API 33 的应用以返回键的形式收到返回手势，没有预测性返回动画。
+
 ### 最低 API 级别
 
 Android 包运行在 API 26（Android 8）及以上，这是 NSH 运行时支持的级别。应用的 [Java 库](#java-代码)需要更新的 Android 时，用
@@ -363,6 +365,25 @@ Android 自己的权限（`android.permission.<NAME>`），带点的名字按原
 
 每一项可以是权限名称字符串，也可以是带 `name` 和可选 `<uses-permission>` 属性的对象：`maxSdkVersion`（`android:maxSdkVersion`，正整数 API 级别）与 `usesPermissionFlags`（`android:usesPermissionFlags`，例如 `"neverForLocation"`；NSH 校验标志位语法，打包时由 `aapt2` 对照目标 Android SDK 校验具体标志名）。`nsh.json` 里显式声明的权限优先于 crate 和 AAR 库（并可裁决它们之间的 `usesPermissionFlags` 冲突）；NSH 自身内置功能所需的权限（`INTERNET`、`ACCESS_NETWORK_STATE`，以及启用时的 `POST_NOTIFICATIONS`、`RECORD_AUDIO` 和 `CAMERA`）始终保持无条件声明。`ACCESS_WIFI_STATE` 这样的普通权限在安装应用时授予。运行时权限（例如 `ACCESS_FINE_LOCATION`）只是被声明：仍需应用自己的代码向用户
 申请。`nsh run --target android` 也会声明这些额外权限。
+
+### 硬件特性
+
+Google Play 会把一些权限视为对相应硬件的要求：声明了 `CAMERA` 的应用只提供给有相机且支持自动对焦的设备，除非 manifest 说明这两项都是可选的。`android.features` 用完整名称声明应用用到的特性（`<uses-feature>`）：
+
+```json
+{
+  "android": {
+    "permissions": ["CAMERA"],
+    "features": [
+      { "name": "android.hardware.camera", "required": false },
+      { "name": "android.hardware.camera.autofocus", "required": false },
+      "android.hardware.nfc"
+    ]
+  }
+}
+```
+
+字符串，或没有写 `required` 的对象，表示应用必需的特性：Google Play 只把应用提供给具备它的设备。写了 `"required": false` 时，没有该特性的设备也能获得应用，由应用的代码判断特性是否存在。各权限对应哪些特性见 Android 文档的[列表](https://developer.android.com/guide/topics/manifest/uses-feature-element#permissions)。应用的 crate 和 Java 库也会声明自己的特性：其中任何一个要求某个特性，它就是必需的；应用在 `nsh.json` 里写的条目则有最终决定权，必需或可选都由它定。
 
 ### Java 代码
 
@@ -751,8 +772,9 @@ nsh package --target linux --format rpm
 在目录和归档之外写出 `.nsh/out/<name>_<version>_<arch>.deb`（Debian、Ubuntu）或 `.nsh/out/<name>-<version>-1.<arch>.rpm`
 （Fedora、openSUSE），不需要安装其他工具。`<name>` 是小写的应用名；预发布版本（`1.2.0-beta.1`）写成 `1.2.0~beta.1`，两种包管理器都把它排在
 `1.2.0` 之前。包把应用装到 `/usr/lib/<id>`，从 `/usr/bin` 链接可执行文件，并把桌面条目、256×256 图标和 AppStream metainfo 装到
-`/usr/share` 下。包依赖 GTK 4（`libgtk-4-1`；`gtk4`）；应用可能创建 Web 视图，或它的 `nsh.json` 授予了
-[`webview`](./sandbox-and-capabilities.md#webview) 时，还依赖 WebKitGTK 6.0（`libwebkitgtk-6.0-4`；`webkitgtk6.0`）。包管理器会一并安装它们。
+`/usr/share` 下。包依赖 GTK 4.14 或更高版本（`libgtk-4-1`；`gtk4`）和运行器所需的 glibc（`libc6`；`glibc`）；应用可能创建 Web 视图，或它的 `nsh.json` 授予了
+[`webview`](./sandbox-and-capabilities.md#webview) 时，还依赖 WebKitGTK 6.0：`.deb` 依赖 `libwebkitgtk-6.0-4`，
+`.rpm` 依赖库文件 `libwebkitgtk-6.0.so.4`，因为它的包在 Fedora 和 openSUSE 上名称不同。包管理器会一并安装它们。
 如果 TSX 应用没有声明 capabilities，而第一个 Web 视图可能随 [OTA 更新](./ota-updates.md)到来，请在
 [`nsh.json` 的 `features`](./project-structure.md#nshjson) 中写上 `"webview"`：
 
@@ -807,6 +829,7 @@ nsh package --target linux
 |---|---|
 | Debian、Ubuntu | `sudo apt install libgtk-4-1 libwebkitgtk-6.0-4` |
 | Fedora | `sudo dnf install gtk4 webkitgtk6.0` |
+| openSUSE | `sudo zypper install gtk4 libwebkitgtk-6_0-4` |
 | Arch | `sudo pacman -S gtk4 webkitgtk-6.0` |
 
 为单个用户安装分四步，可以由安装脚本完成：把目录解压到一个固定的位置，把可执行文件链接到 `PATH` 上，再把桌面条目和图标复制到桌面环境查找它们的位置。
@@ -832,7 +855,7 @@ nsh update-manifest *.tar.gz *.zip --notes CHANGES.md --key keys/update.secret
 | 问题 | 处理方法 |
 |---|---|
 | `error while loading shared libraries: libgtk-4.so.1`（或 `libwebkitgtk-6.0.so.4`） | 安装上文列出的运行时库。 |
-| `version 'GLIBC_2.39' not found` | 应用在比用户更新的发行版上打包：换一个较旧的发行版打包。 |
+| `version 'GLIBC_2.41' not found` | 应用在比用户更新的发行版上打包：换一个较旧的发行版打包。 |
 | 应用没有出现在启动器中 | 桌面条目不在 `~/.local/share/applications` 中，或它的 `Exec` 找不到可执行文件：把可执行文件链接到 `PATH` 上。 |
 | 启动器显示通用图标，或应用运行时出现第二个图标 | 图标不在图标主题目录中，或桌面条目被改了名：保持文件名为 `<id>.desktop`，`StartupWMClass` 与它对应。 |
 | `exec format error` | 归档是为另一种处理器构建的：在 `x86_64` 和 `aarch64` 上分别打包。 |
@@ -1077,7 +1100,7 @@ NSH 根据 `nsh.json` 其他键设置的键、以及打包后的应用所依赖�
 | `CFBundleShortVersionString`、`CFBundleVersion` | `version`、`build` |
 | `CFBundleURLTypes` | `schemes` |
 | `CFBundleDocumentTypes` | `fileTypes`（见[打开文件](../modules/nsh-desktop.md#打开文件)） |
-| iOS：`CFBundleIcons`、`CFBundleIcons~ipad`、`CFBundleIconName`；macOS：`CFBundleIconFile` | `icon` |
+| iOS：`CFBundleIcons`、`CFBundleIcons~ipad`、`CFBundleIconName`；macOS：`CFBundleIconFile` | `icon`；iOS 上还有 `ios/Assets.xcassets`（[备用图标](#ios-资源与备用图标)） |
 | iOS：`UIUserInterfaceStyle` | `appearance` |
 | iOS：`UIStatusBarStyle`、`UIStatusBarHidden` | `statusBar` |
 | iOS：`UILaunchScreen`（设置了 `ios.launchScreen` 时） | `ios.launchScreen`（[启动画面](#启动画面)） |
@@ -1225,6 +1248,36 @@ iOS 开发宿主会打包编译后的资源目录，整套测试共用项目的�
 ```json
 { "icon": { "ios": "Notes.icon", "macos": "Notes.icon", "android": "icon.png" } }
 ```
+
+### iOS 资源与备用图标
+
+应用自己的 iOS 资源目录放在 `nsh.json` 旁的 `ios/Assets.xcassets` 文件夹里。打包和 iOS 开发宿主会把它和应用的图标、启动画面一起编译进 `Assets.car`。
+
+其中每个图标集（`.appiconset`）都是一个备用图标，名字就是图标集的名字，供允许用户更换图标的应用使用：
+
+```text
+nsh.json
+icon.png
+ios/Assets.xcassets/
+  Sunset.appiconset/
+    Contents.json
+    sunset.png
+```
+
+`Contents.json` 指定一张 1024×1024 的 PNG，Xcode 由它生成各种尺寸：
+
+```json
+{
+  "images": [
+    { "filename": "sunset.png", "idiom": "universal", "platform": "ios", "size": "1024x1024" }
+  ],
+  "info": { "author": "xcode", "version": 1 }
+}
+```
+
+Rust 代码（[nshm](./nshm.md) 或应用自己的代码）调用 `UIApplication` 的 `setAlternateIconName` 更换图标，这里传 `"Sunset"`；传 `nil` 恢复应用自己的图标。应用自己的图标仍由 `icon` 指定，有备用图标时必须设置它。`AppIcon`（或 `.icon` 文档的名字）、`LaunchBackground` 和 `LaunchImage` 这几个名字留给 NSH 根据 `icon` 和 `ios.launchScreen` 写入的资源。
+
+### Android 自适应图标
 
 `icon.android` 也可以是自适应图标，启动器会把它的各层裁成自己的形状（圆形、圆角方形等）。每层 108×108dp，中间 72×72dp 显示在遮罩内，四周各 18dp 留给启动器做视觉效果。图案放在中心直径 66dp 的圆内：约为宽度的 61%，432 像素的图层上是 264 像素。
 

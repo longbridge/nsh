@@ -43,7 +43,7 @@ mount(() => (
 ```
 
 ```rust tabs
-use nsh_base::editor;
+use nsh_base::{EditorChange, editor};
 use nsh_core::prelude::*;
 
 const MAIN: &str = "fn main() {\n    println!(\"Hello, world!\");\n}\n";
@@ -53,7 +53,7 @@ fn code() -> impl IntoElement {
     editor()
         .value(move || Some(source.get()))
         .language("rust")
-        .on_change(move |value: &SharedString| source.set(value.clone()))
+        .on_change(move |change: &EditorChange| source.set(change.value.clone()))
         .flex_1()
 }
 ```
@@ -64,12 +64,43 @@ width. Code and Latin text wrap at spaces, so operators such as `->` and paths s
 Korean text wraps where Unicode's line breaking rules allow, as text elsewhere does: between characters, and never
 before closing punctuation such as `，` or `）` or after opening punctuation such as `「`.
 
+A very long line, such as a minified file's, opens and edits as quickly as any other. Without `softWrap` it shows its
+first 10,000 characters and a `⋯`; with `softWrap` it shows whole. The text itself is always complete: the end of the
+line is selected, copied, found, edited and saved with the rest, and a caret or a match there shows at the `⋯`. Lines
+of more than 20,000 characters show without the built-in highlighting.
+
 ## The text
 
 - **Controlled**: pass `value` and set it again in `onChange`, which reports the whole new text. A `value` the app
   changes (a file loaded, a formatter's output) replaces the text as one edit undo takes back, and the carets and
   folds away from what changed stay where they are.
 - **Uncontrolled**: pass `defaultValue` and read the text from `onChange` or the ref's `value()`.
+
+An app that keeps its own copy of the text, such as a syntax tree or a language server's document, updates it from
+`onChange`'s `edits` instead of comparing the two texts:
+
+```tsx
+<Editor
+  defaultValue={text}
+  onChange={({ edits }) => {
+    for (const { range, text } of edits) copy.replace(range.start, range.end, text);
+  }}
+/>
+```
+
+```rust tabs
+editor().default_value(text).on_change(move |change: &EditorChange| {
+    for edit in &change.edits {
+        copy.replace(edit.range.start, edit.range.end, &edit.text);
+    }
+})
+```
+
+Each edit is a `range` of the text before the change and the `text` that takes its place. There is one for every caret
+and for every match `replaceAll` replaced (edits that touch are joined into one), and undo and redo report theirs too.
+The last in the text comes first, so applying them in order needs no adjusting. The text before is the last one
+`onChange` reported, or the `value` the app set since then. An app that sets another `value` from inside `onChange`
+starts its copy again from the next `value` reported, since edits made in the meantime are of the earlier text.
 
 Line breaks are `\n`: `\r\n` and `\r` in a text that comes in become `\n`.
 
@@ -548,6 +579,54 @@ const folded = new Map<string, EditorFoldRange[]>();
 Call `setFolds(ranges)` right after setting `value` to restore folds in the new text’s first frame.
 Pass an empty array to clear the folds. Call `revealLineAtTop(line)` to restore the top line.
 
+## Line numbers
+
+`lineNumbers={false}` hides the line numbers.
+
+Pass a function to show your own text for each line instead. Use it for an excerpt that keeps the line numbers of its
+file, or for relative line numbers. The function takes a line from 0, the same line `onLineNumberPress` reports, and
+returns the text to show:
+
+```tsx tabs
+const caret = signal(0);
+const relative = (at: number) => (line: number) => `${line === at ? line + 1 : Math.abs(line - at)}`;
+
+<Editor
+  value={source()}
+  lineNumbers={relative(caret())}
+  onSelectionChange={({ selections }) => caret.set(selections.at(-1)!.head.line)}
+/>
+```
+
+```rust tabs
+// Runs again when `caret` changes.
+let caret = signal(0u32);
+let relative = EditorLineNumbers::from_fn(move |line| match caret.get() {
+    at if at == line => (line + 1).to_string(),
+    at => at.abs_diff(line).to_string(),
+});
+
+editor()
+    .value(move || Some(source.get()))
+    .line_numbers(relative)
+    .on_selection_change(move |all: &Vec<EditorSelection>| {
+        caret.set(all.last().map_or(0, |s| s.head.line));
+    })
+```
+
+- **Updates.** In TSX, pass another function to show other texts. Read the signal where you set the prop, as
+  `relative(caret())` does. A signal read inside the function does not run it again. A Rust function runs again when a
+  signal it read changes; it must not write signals.
+- **Calls.** The editor calls the function for the lines in and near the view, the first line and the last line. It
+  never calls it for every line of a long text.
+- **Width.** The gutter fits the widest text it has shown, and at least two digits, in the editor's font. It gets wider
+  when a wider text scrolls into view, and stays that wide when the text scrolls away. It gets narrower only when the
+  texts, the function or the number of lines change.
+- **First texts.** A Rust function's texts are there from the first frame. A TSX function's come just after the editor
+  first shows, so the gutter can widen once then and move the text to the right.
+- **Errors.** If a TSX function throws for a line, that line shows no text and the error is logged.
+- **Wrapped lines.** Only the first row of a wrapped line shows its text.
+
 ## Breakpoints and context menus
 
 A press on a line number reports `onLineNumberPress({ line })`, the place for a breakpoint the app draws as a decoration.
@@ -960,7 +1039,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `placeholder` | `.placeholder(..)` | `string` | | Shown while the text is empty. |
 | `readOnly` | `.read_only(..)` | `boolean` | `false` | The text is selected and copied, not changed. |
 | `autoFocus` | `.auto_focus(..)` | `boolean` | `false` | Takes the focus when it appears. |
-| `lineNumbers` | `.line_numbers(..)` | `boolean` | `true` | The gutter's line numbers. |
+| `lineNumbers` | `.line_numbers(..)` | `boolean \| ((line: number) => string)` | `true` | The gutter's line numbers. A function returns the text of each line, from 0 ([Line numbers](#line-numbers)). |
 | `softWrap` | `.soft_wrap(..)` | `boolean` | `false` | Long lines wrap at the editor's width. |
 | `tabSize` | `.tab_size(..)` | `number` | the language's | The columns of a tab and of an indentation level. |
 | `hardTabs` | `.hard_tabs(..)` | `boolean` | the language's | Indents with tabs. |
@@ -1000,7 +1079,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 
 | Event | Rust | Description |
 |---|---|---|
-| `onChange` | `.on_change(\|value: &SharedString\| ..)` | The text changed: `{ value }`, the whole new text. |
+| `onChange` | `.on_change(\|change: &EditorChange\| ..)` | The text changed: `{ value, edits }`, the whole new text and the [separate edits](#the-text) that made it. |
 | `onSelectionChange` | `.on_selection_change(\|selections: &Vec<EditorSelection>\| ..)` | The selections changed: `{ selections }`, every one, the primary last. |
 | `onFocus`, `onBlur` | `.on_focus(\|\| ..)`, `.on_blur(\|\| ..)` | The editor took or lost the focus. |
 | `onSearchChange` | `.on_search_change(\|result: &EditorSearchResult\| ..)` | The search's matches changed: `{ result }`, a `{ count, current, error }`. |

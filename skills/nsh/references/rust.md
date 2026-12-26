@@ -788,6 +788,9 @@ Do not guess these APIs; read the doc first.
   `website/docs/rust.md`, "Files and folders". They answer an error on iOS, Android and the web.
 - Exporting components, modules and classes to TSX: `website/docs/rust.md`, "Extending a Rust app with TSX", and
   `examples/rust-exports`.
+- Shipping your own Windows executable (`src/main.rs` calling `nsh_platform_windows::run_app`):
+  `website/docs/windows.md`, "Using your own Rust executable" (manifest and resources, `std::process::exit` cleanup in
+  `on_app_quit`, `--nsh-unregister`).
 
 ## Before finishing
 

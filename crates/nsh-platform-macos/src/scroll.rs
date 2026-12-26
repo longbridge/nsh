@@ -9,10 +9,11 @@
 //! (`x` / `y`, 0 showing the start of the content inset; UIKit's zoomed
 //! `contentOffset`) and is shown by its container's layer's
 //! `sublayerTransform` while it moves; the container's bounds origin (as
-//! `NSClipView` scrolls) takes it once the view and the display link rest
-//! ([`commit_due`]), as `setBoundsOrigin:` walks the whole subtree. Inputs
-//! at rest ride the transform too (fields draw whole, and a text area lays
-//! out what its own scroll view shows, not only what the window does).
+//! `NSClipView` scrolls) takes it once the view rests ([`commit_due`]).
+//! As `setBoundsOrigin:` walks the whole subtree, the commit normally
+//! waits for the display link to rest too. Unedited inputs ride the same
+//! transform but need the bounds at rest even if an animation continues:
+//! AppKit can otherwise leave a newly visible field's text blank.
 //! Scroll views around an input being edited (or a pad hosted above
 //! transforms), and zoomable ones, instead update the bounds each frame:
 //! the caret and the input method's window follow AppKit's geometry, and a
@@ -66,7 +67,8 @@ use nsh_core::{
     scroll::{
         EdgeFade, ease_out, fading_edges, indicator_alpha, indicator_hold_left,
         indicator_span_within, projected, rate, reveal_focus_delta, snap_duration, thumb_place,
-        thumb_scroll, visible_bar_shift, visible_edges, wheel_glide::Glide,
+        thumb_scroll, visible_bar_shift, visible_edges,
+        wheel_glide::{Glide, Notches},
     },
 };
 use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, rc::Retained};
@@ -406,8 +408,8 @@ pub(crate) struct Live {
     /// their layers moved, their `NSView` frames wait for the bounds
     /// commit ([`pin_sticky`], [`place_shifted`]).
     shifted: Shifted,
-    /// Since when the armed commit found the view at rest (ms): it waits
-    /// for the display link to rest at most [`REST_WAIT`] from then.
+    /// Since when the armed commit found the view at rest (ms). Without
+    /// inputs it waits at most [`REST_WAIT`] from then for the display link.
     rested_at: Option<f64>,
     /// The zoom a pinch began at (a Control + wheel one's moves on at the
     /// limits, [`pinch`]).
@@ -1194,6 +1196,8 @@ fn emit(surface: &Rc<Surface>, view: &NshView, kind: EventKind) {
         if surface.anim.borrow_mut().scroll_ended(id) {
             surface.ensure_ticking();
         }
+        // A pan brought other images into sight.
+        sharpen_images(view);
     }
     let (id, x, y) = {
         let state = view.state();
@@ -1306,10 +1310,10 @@ const COMMIT_MS: u64 = 140;
 /// views' geometry, which the layer transform does not move; so does an
 /// input whose pad is hosted above transforms outside this view (it does
 /// not ride this view's layer), and a zoomable view, whose zoom is the
-/// bounds' size. Inputs at rest ride the transform like any other view:
-/// a field AppKit sees as clipped away still has its text drawn (its
-/// `visibleRect` counts it as shown, nsh#7123), so revealing one draws
-/// nothing new.
+/// bounds' size. Unedited inputs ride the transform like any other view
+/// until the scroll settles (see [`commit_due`]): a field AppKit sees as
+/// clipped away still has its text drawn (its `visibleRect` counts it as
+/// shown, nsh#7123), so revealing one draws nothing new.
 fn apply_offset(surface: &Rc<Surface>, view: &NshView) {
     let origin = bounds_origin(view);
     // Every offset, inset, zoom and mirroring change comes through here:
@@ -1379,22 +1383,22 @@ pub(crate) fn place_shifted(view: &NshView) {
     }
 }
 
-/// The longest a bounds commit waits for the display link to rest once the
-/// view is at rest (ms): past the indicator's fade, so a scroll alone
-/// commits when nothing draws, while an animation that keeps the link
-/// running (a spinner) does not hold AppKit's model back for long.
+/// The longest a scroll view without inputs waits for the display link
+/// after coming to rest (ms): past the indicator's fade, but bounded even
+/// when an animation (a spinner) keeps the link running.
 const REST_WAIT: f64 = 1000.0;
 
 /// Whether the armed bounds commit lands at `t` (ms): the offset has not
 /// moved for [`COMMIT_MS`] (`commit_at`) and no scroll phase runs (`idle`;
 /// input and glides go on as long as they last, each frame moving only the
-/// layer transform), then once the display link rests (`link_busy` false)
-/// or [`REST_WAIT`] after the view came to rest (`rested_at`, kept here).
+/// layer transform). Only views without inputs wait further for the display
+/// link to rest (`link_busy` false) or [`REST_WAIT`] to pass (`rested_at`).
 fn commit_due(
     t: f64,
     commit_at: f64,
     idle: bool,
     link_busy: bool,
+    holds_inputs: bool,
     rested_at: &mut Option<f64>,
 ) -> bool {
     if commit_at - t > 1.0 || !idle {
@@ -1402,7 +1406,7 @@ fn commit_due(
         return false;
     }
     let since = *rested_at.get_or_insert(t);
-    !link_busy || t - since >= REST_WAIT
+    holds_inputs || !link_busy || t - since >= REST_WAIT
 }
 
 /// Commits every pending scroll offset of `surface` to its container's
@@ -1478,17 +1482,25 @@ fn commit(key: u64, id: nsh_core::NodeId) {
     drop(mounter);
     // `setBoundsOrigin` walks the whole subtree (descendants' window
     // geometry, tracking areas, cursor rects, hosted views' remote
-    // state): on a live frame that walk drops it, so the commit waits
-    // for the display link to rest — the input ended and nothing draws.
+    // state). Prefer a quiet frame unless that would leave newly visible
+    // fields waiting for an unrelated animation to end.
     let idle = phase(&view) == Phase::Idle;
     let link_busy = surface.wants_frames();
     let delay = {
         let mut state = view.state_mut();
+        let holds_inputs = state.input_count != 0;
         let Some(s) = state.scroll.as_mut() else {
             return;
         };
         let t = real_now();
-        let due = commit_due(t, s.live.commit_at, idle, link_busy, &mut s.live.rested_at);
+        let due = commit_due(
+            t,
+            s.live.commit_at,
+            idle,
+            link_busy,
+            holds_inputs,
+            &mut s.live.rested_at,
+        );
         if due {
             s.live.commit_armed = false;
             s.live.rested_at = None;
@@ -1545,7 +1557,7 @@ fn shown_at_with(surface: &Rc<Surface>, view: &NshView, to: Offset, wake: bool) 
         if s.indicator && visible.and_then(|v| thumb(s, w, h, v)).is_some() {
             s.live.shown = now(surface);
             s.live.alpha = 1.0;
-            s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
+            s.live.dark = crate::system::dark(surface);
         } else {
             s.live.alpha = 0.0;
         }
@@ -3647,19 +3659,72 @@ pub(crate) fn pinch_end(surface: &Rc<Surface>, view: &NshView, at: (f32, f32)) {
 /// pictures (and back at the screen's once it is not zoomed in).
 fn sharpen(view: &NshView) {
     view.sharpen();
+    sharpen_images(view);
+}
+
+/// Decodes the images in sight in `view` at the size they show at, if it or
+/// a scroll view around it zooms, or else those in the zoomable ones in it.
+fn sharpen_images(view: &NshView) {
+    let zooms = |view: &NshView| {
+        let state = view.state();
+        state.scroll.as_ref().is_some_and(|s| s.behavior.zooms())
+    };
+    if zooms(view) || ancestors(view).any(|v| zooms(&v)) {
+        crate::image::sharpen_in(view);
+    } else if view.scroll_count() > 1 {
+        visit_nested_scrolls(view, &mut |child| {
+            if zooms(child) {
+                crate::image::sharpen_in(child);
+            }
+        });
+    }
+}
+
+/// The scale the zooms of the scroll views around `view` show it at.
+/// AppKit multiplies them as `f64` too, so its scale divided by this is the
+/// unzoomed one to the last `f32` digit.
+pub(crate) fn zoom_around(view: &NshView) -> f64 {
+    ancestors(view).map(|v| f64::from(zoom(&v))).product()
+}
+
+fn ancestors(view: &NshView) -> impl Iterator<Item = NshView> {
+    std::iter::successors(view.parent_view(), |v| v.parent_view())
 }
 
 // Pointer drags.
 
-/// The mouse went down in `view`: a snap after a fling stops where it is,
-/// as a finger catches one on iOS. Whether it caught one.
-pub(crate) fn catch(surface: &Rc<Surface>, view: &NshView) -> bool {
-    let moving = matches!(phase(view), Phase::Animate { momentum: true, .. });
-    if moving {
+/// Stops a momentum snap, smooth mouse-wheel glide, or coast in `view` at its
+/// current visual offset so a mouse press inside it lands on a stationary
+/// control without interrupting programmatic or keyboard scroll animations.
+pub(crate) fn stop_for_press(surface: &Rc<Surface>, view: &NshView) {
+    let active = match phase(view) {
+        Phase::Animate { momentum: true, .. } => true,
+        Phase::Wheel {
+            gesture: false,
+            glide,
+            ..
+        } => now(surface) < glide.end(),
+        Phase::Coast { momentum: true, .. } => {
+            momentum_end(surface, view);
+            return;
+        }
+        _ => false,
+    };
+    if active {
         interrupt(surface, view);
         emit(surface, view, EventKind::ScrollEnd);
     }
-    moving
+}
+
+/// How a pointer at `(x, y)` hits a scroll view's scrollbar thumb.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ThumbHit {
+    /// Outside the thumb grab region.
+    None,
+    /// On the drawn indicator, or anywhere in a legacy scrollbar's grab band.
+    Drawn,
+    /// Only in the invisible extra slop around a visible overlay thumb.
+    Slop { horizontal: bool, cross_size: f32 },
 }
 
 /// Whether a release of `view` at its offset starts a refresh (pulled far
@@ -3684,33 +3749,36 @@ fn pulled_to_refresh(surface: &Surface, view: &NshView) -> bool {
     refresh
 }
 
-/// Whether a mouse press at `(x, y)` (view coordinates) grabs `view`'s
+/// Whether a mouse press at `(x, y)` (view coordinates) hits `view`'s
 /// indicator: on the desktop it is a scroll bar, faded out or not with
-/// legacy scrollers, only while it shows with overlay ones.
-pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
+/// legacy scrollers, only while it shows with overlay ones. Distinguishes
+/// direct hits on the drawn bar from the extra invisible slop halo on
+/// overlay scrollers so callers can yield that halo to compact controls.
+pub(crate) fn thumb_hit(view: &NshView, x: f32, y: f32) -> ThumbHit {
     let state = view.state();
     let Some(s) = &state.scroll else {
-        return false;
+        return ThumbHit::None;
     };
     if !s.indicator || !s.behavior.enabled {
-        return false;
+        return ThumbHit::None;
     }
+    let overlay = overlay_scrollers(view);
     // An overlay scroller that is not showing takes no clicks (AppKit's
     // pass to the content under them): nothing is drawn there, and in a
     // short strip the band covers its controls. Legacy scrollers are always
     // there, and the indicator shows while the pointer is over the view
     // ([`hovered`]).
-    if s.live.alpha <= 0.0 && overlay_scrollers(view) {
-        return false;
+    if s.live.alpha <= 0.0 && overlay {
+        return ThumbHit::None;
     }
     let visible = view.visible_bounds();
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     let Some((right, bottom)) = visible_edges(state.frame.size, visible) else {
-        return false;
+        return ThumbHit::None;
     };
     let (right, bottom) = (right.0, bottom.0);
     let Some((frame, _)) = thumb(s, w, h, visible) else {
-        return false;
+        return ThumbHit::None;
     };
     // The edge the indicator runs along, moved in by its inset.
     let bar = s.behavior.scrollbar_inset.map(|v| v.0.max(0.0));
@@ -3733,8 +3801,80 @@ pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
             visible.size.width.0,
         )
     };
-    (edge - grab_band(size)..=edge).contains(&across)
-        && (start - THUMB_SLOP..=start + len + THUMB_SLOP).contains(&along)
+    let band = grab_band(size);
+    if !((edge - band..=edge).contains(&across)
+        && (start - THUMB_SLOP..=start + len + THUMB_SLOP).contains(&along))
+    {
+        return ThumbHit::None;
+    }
+    if !overlay {
+        return ThumbHit::Drawn;
+    }
+    let drawn = (INDICATOR_THICK + INDICATOR_EDGE).min(band);
+    if (edge - drawn..=edge).contains(&across) && (start..=start + len).contains(&along) {
+        ThumbHit::Drawn
+    } else {
+        ThumbHit::Slop {
+            horizontal: s.horizontal,
+            cross_size: size,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_start_animate(
+    surface: &Surface,
+    view: &NshView,
+    to_y: f32,
+    duration: f64,
+    momentum: bool,
+) {
+    let from = current(view);
+    set_phase(
+        view,
+        Phase::Animate {
+            from,
+            to: Offset::new(from.x, to_y),
+            start: now(surface),
+            duration,
+            momentum,
+            end: true,
+        },
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn test_start_wheel_glide(surface: &Surface, view: &NshView, to_y: f32) {
+    let from = current(view);
+    let to = Offset::new(from.x, to_y);
+    let at = now(surface);
+    let glide = Glide::new(from.into(), to.into(), at);
+    set_phase(
+        view,
+        Phase::Wheel {
+            last: at,
+            total: to_y - from.y,
+            gesture: false,
+            raw: to,
+            glide,
+        },
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn test_is_idle(view: &NshView) -> bool {
+    matches!(phase(view), Phase::Idle)
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_indicator_alpha(view: &NshView, alpha: f32) {
+    if let Some(s) = view.state_mut().scroll.as_mut() {
+        s.indicator = true;
+        s.live.alpha = alpha;
+        if s.live.indicator.is_none() {
+            s.live.indicator = Some(CALayer::new());
+        }
+    }
 }
 
 /// How close to its edge (points) a press grabs the indicator of a view
@@ -3750,7 +3890,21 @@ fn grab_band(size: f32) -> f32 {
 /// rather than as legacy bars that stay where they are. Asked at each use:
 /// AppKit follows the setting and the pointing devices that come and go.
 fn overlay_scrollers(view: &NshView) -> bool {
+    #[cfg(test)]
+    if let Some(overlay) = TEST_OVERLAY_SCROLLER.get() {
+        return overlay;
+    }
     NSScroller::preferredScrollerStyle(view.mtm()) == NSScrollerStyle::Overlay
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OVERLAY_SCROLLER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_overlay_scroller(overlay: Option<bool>) {
+    TEST_OVERLAY_SCROLLER.set(overlay);
 }
 
 /// Reveal the indicator on hover, as legacy scrollers are always there;
@@ -3782,7 +3936,7 @@ pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView) {
             return;
         }
         s.live.alpha = 1.0;
-        s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
+        s.live.dark = crate::system::dark(surface);
     }
     update_overlays_with(view, Some(visible));
     ensure_ticking(surface, view);
@@ -3807,7 +3961,7 @@ pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
         s.live.phase = Phase::Thumb { start };
         s.live.shown = now(surface);
         s.live.alpha = 1.0;
-        s.live.dark = surface.environment.get().color_scheme == nsh_engine::ColorScheme::Dark;
+        s.live.dark = crate::system::dark(surface);
     }
     update_overlays_with(view, Some(visible));
     emit(surface, view, EventKind::ScrollDragStart);
@@ -3930,8 +4084,9 @@ pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
 /// A wheel or trackpad scroll by `(dx, dy)` points (positive: the content
 /// moves up / left). Without [`wheel_begin`] it is a mouse wheel, which
 /// settles by itself once it stops; a `notched` one on a `smoothWheel`
-/// view glides there as Chromium's does ([`nsh_core::scroll::wheel_glide`]), others
-/// land at once as AppKit's.
+/// view glides there as Chromium's does, on a `wheelMomentum` one with
+/// momentum ([`nsh_core::scroll::wheel_glide`]), others land at once as
+/// AppKit's.
 pub(crate) fn wheel(
     surface: &Rc<Surface>,
     view: &NshView,
@@ -3957,14 +4112,14 @@ pub(crate) fn wheel(
         }
     };
     let at = now(surface);
-    let (pos, total, raw, smooth) = {
+    let (pos, total, raw, smooth, glide) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         let (min, max) = limits(&state);
         let b = &s.behavior;
         let smooth = notched
             && !gesture
-            && b.smooth_wheel
+            && (b.smooth_wheel || b.wheel_momentum)
             && !b.zooms()
             && !b.snaps()
             && !b.paging
@@ -3997,22 +4152,44 @@ pub(crate) fn wheel(
                 max.y.max(min.y),
                 Rubber::of(&state, s, false),
             );
-            (Offset::new(x, y), total, Offset::new(rx, ry), false)
+            (
+                Offset::new(x, y),
+                total,
+                Offset::new(rx, ry),
+                false,
+                Glide::default(),
+            )
+        } else if smooth && b.wheel_momentum {
+            let (glide, to) = Glide::notch(
+                glide.map(|glide| (glide, prev.into())),
+                pos(s).into(),
+                d.into(),
+                // A mouse's lines are its notches, more of them in one
+                // event as the system accelerates.
+                Notches::new(
+                    d.along(s.horizontal).abs() / (crate::input::WHEEL_LINE * k),
+                    time,
+                ),
+                at,
+                |from, d| stop_at_edges(from.into(), d.into(), (min, max)).into(),
+            );
+            let to = Offset::from(to);
+            (to, total, to, true, glide)
         } else {
             // A smooth wheel's steps add up from where the last one
             // pointed, not from where its glide has got to. Past an edge
             // (the refresh space) wheels only move back.
             let from = if smooth { prev } else { pos(s) };
             let to = stop_at_edges(from, d, (min, max));
-            (to, total, to, smooth)
+            // It glides there, in the frames ([`tick`]): on from the glide
+            // in flight, or anew from where it is.
+            let glide = match glide {
+                _ if !smooth => Glide::default(),
+                Some(g) if at < g.end() => g.retargeted(prev.into(), to.into(), at),
+                _ => Glide::new(pos(s).into(), to.into(), at),
+            };
+            (to, total, to, smooth, glide)
         }
-    };
-    // A smooth wheel glides there, in the frames ([`tick`]): on from the
-    // glide in flight, or anew from where it is.
-    let glide = match glide {
-        _ if !smooth => Glide::default(),
-        Some(g) if at < g.end() => g.retargeted(prev.into(), raw.into(), at),
-        _ => Glide::new(current(view).into(), raw.into(), at),
     };
     set_phase(
         view,
@@ -4625,26 +4802,38 @@ mod tests {
     #[test]
     fn a_long_scroll_commits_only_when_it_ends() {
         let mut rested = None;
+        let mut due = |t, at, idle, busy| commit_due(t, at, idle, busy, false, &mut rested);
         // Ten seconds of input or glide: never mid-scroll.
         for t in (0..10_000).step_by(16) {
             let t = t as f64;
-            assert!(!commit_due(t, t + 140.0, false, true, &mut rested));
+            assert!(!due(t, t + 140.0, false, true));
         }
         // The offset still moved recently: not yet.
-        assert!(!commit_due(10_000.0, 10_100.0, true, false, &mut rested));
+        assert!(!due(10_000.0, 10_100.0, true, false));
         // At rest, with the display link resting too.
-        assert!(commit_due(10_200.0, 10_100.0, true, false, &mut rested));
+        assert!(due(10_200.0, 10_100.0, true, false));
+    }
+
+    #[test]
+    fn a_running_animation_does_not_delay_inputs_at_rest() {
+        let deadline = COMMIT_MS as f64;
+        let mut rested = None;
+        let mut due = |t, idle| commit_due(t, deadline, idle, true, true, &mut rested);
+        assert!(!due(deadline - 2.0, true));
+        assert!(!due(deadline, false));
+        assert!(due(deadline, true));
     }
 
     #[test]
     fn a_running_animation_holds_a_commit_only_briefly() {
         let mut rested = None;
-        assert!(!commit_due(1000.0, 900.0, true, true, &mut rested));
+        assert!(!commit_due(1000.0, 900.0, true, true, false, &mut rested));
         assert!(!commit_due(
             1000.0 + REST_WAIT - 32.0,
             900.0,
             true,
             true,
+            false,
             &mut rested
         ));
         assert!(commit_due(
@@ -4652,11 +4841,12 @@ mod tests {
             900.0,
             true,
             true,
+            false,
             &mut rested
         ));
         // Input again starts the wait over.
         let mut rested = Some(0.0);
-        assert!(!commit_due(5000.0, 4900.0, false, true, &mut rested));
+        assert!(!commit_due(5000.0, 4900.0, false, true, false, &mut rested));
         assert_eq!(rested, None);
     }
 

@@ -1029,6 +1029,9 @@ mod imp {
             {
                 return false;
             }
+            if let Some(moved) = crate::key_focus::tab_through_overlays(&view, direction) {
+                return moved;
+            }
             match crate::native::traverse(&view, direction) {
                 crate::native::Traversal::Default => {}
                 crate::native::Traversal::Within => return self.parent_focus(direction),
@@ -1089,6 +1092,10 @@ mod imp {
                 if let Some(rect) = natives.iter().find(|n| n.widget == widget).map(|n| n.rect) {
                     let t = placement(rect.origin.x.0, rect.origin.y.0, 1.0, None, scale);
                     widget.measure(gtk::Orientation::Horizontal, -1);
+                    // `GtkText` centers its line by the ascent and descent of
+                    // its last vertical measure, and an input's was taken
+                    // before GTK applied its style sheet's font.
+                    widget.measure(gtk::Orientation::Vertical, -1);
                     widget.allocate(
                         rect.size.width.0.ceil().max(0.0) as i32,
                         rect.size.height.0.ceil().max(0.0) as i32,

@@ -339,6 +339,48 @@ fn menu_and_tray_icons_load_what_the_check_granted() {
     assert_eq!(icons(checked).len(), 3);
 }
 
+/// A notification's icon loads what the check granted too; one refused
+/// leaves the notification without it.
+#[test]
+fn a_notification_icon_loads_what_the_check_granted() {
+    use crate::notifications::Notification;
+    let shown = |c: &mut Core<FakeEngine>, uri: &str| {
+        let mut notification = Notification::new("a", "T", "B").icon(uri.to_owned());
+        c.resolve_notification_icon(&mut notification);
+        assert_eq!(notification.title, "T");
+        notification.icon.map(|i| i.uri.to_string())
+    };
+    let (granted, refused) = (
+        "https://cdn.example.com/a.png",
+        "https://evil.example/a.png",
+    );
+    let mut c = core();
+    assert_eq!(shown(&mut c, refused).as_deref(), Some(refused));
+    c.set_access(Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(
+            &serde_json::json!({ "network": { "hosts": ["cdn.example.com"] } }),
+        )
+        .unwrap(),
+        granted: None,
+    }));
+    assert_eq!(shown(&mut c, granted).as_deref(), Some(granted));
+    assert_eq!(shown(&mut c, refused), None);
+    // An asset in several densities loads the one for the screen.
+    c.set_environment(crate::element::Environment {
+        pixel_ratio: 2.0,
+        ..Default::default()
+    });
+    let mut notification = Notification::new("a", "T", "").icon(crate::element::ImageAsset {
+        url: "asset:/ada.png",
+        size: Size::new(px(8.0), px(8.0)),
+        scales: &[1.0, 2.0],
+    });
+    c.resolve_notification_icon(&mut notification);
+    let icon = notification.icon.expect("an icon");
+    assert_eq!(&*icon.uri, "asset:/ada@2x.png");
+    assert!(icon.scales.is_empty());
+}
+
 #[test]
 fn context_menus_reach_rust_listeners_with_their_positions() {
     use crate::prelude::*;
@@ -870,6 +912,177 @@ fn overlays_held_to_the_room_they_were_told_flip_at_their_natural_size() {
     );
     let batch = c.commit().unwrap();
     assert_eq!(frame_of(&batch, 10), Some(rect(0.0, 276.0, 120.0, 100.0)));
+}
+
+#[test]
+fn closing_anchored_overlay_keeps_its_side_while_resizing_until_reopened() {
+    use StyleValue::Number;
+
+    use crate::{OverlayProp, overlay::OverlayAnchor};
+
+    let mut c = core();
+    c.set_overlay_area(Some(rect(0.0, 0.0, 320.0, 480.0)));
+    add(&mut c, 2, Tag::Overlay, ROOT_ID, &[]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(120.0)), ("height", Number(100.0))],
+    );
+    apply(
+        &mut c,
+        vec![overlay_prop(
+            2,
+            OverlayProp::Anchor(OverlayAnchor::Point(point(px(160.0), px(440.0)))),
+        )],
+    );
+    let batch = c.commit().unwrap();
+    // Default placement is Bottom, flipped to Top because 100pt does not fit below y=440.
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 340.0, 120.0, 100.0)));
+
+    // Shrinking while closing stays on Top anchored at y=440 instead of flipping below.
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(true)),
+            style_op(4, &[("width", Number(120.0)), ("height", Number(20.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 420.0, 120.0, 20.0)));
+
+    // Growing while closing expands upward above y=440 rather than covering the trigger.
+    apply(
+        &mut c,
+        vec![style_op(
+            4,
+            &[("width", Number(120.0)), ("height", Number(200.0))],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 240.0, 120.0, 200.0)));
+
+    // Reopening lets placement choose sides normally again.
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(false)),
+            style_op(4, &[("width", Number(120.0)), ("height", Number(20.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 440.0, 120.0, 20.0)));
+}
+
+#[test]
+fn closing_anchored_overlay_keeps_last_anchor_when_trigger_is_removed() {
+    use StyleValue::Number;
+
+    use crate::{OverlayProp, overlay::OverlayAnchor};
+
+    let mut c = core();
+    c.set_overlay_area(Some(rect(0.0, 0.0, 320.0, 480.0)));
+    add(
+        &mut c,
+        3,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("position", StyleValue::Str("absolute")),
+            ("left", Number(120.0)),
+            ("top", Number(440.0)),
+            ("width", Number(80.0)),
+            ("height", Number(20.0)),
+        ],
+    );
+    add(&mut c, 2, Tag::Overlay, ROOT_ID, &[]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(120.0)), ("height", Number(100.0))],
+    );
+    apply(
+        &mut c,
+        vec![overlay_prop(2, OverlayProp::Anchor(OverlayAnchor::Node(3)))],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 340.0, 120.0, 100.0)));
+
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(true)),
+            Op::Remove {
+                parent: ROOT_ID,
+                child: 3,
+            },
+            style_op(4, &[("width", Number(120.0)), ("height", Number(20.0))]),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(100.0, 420.0, 120.0, 20.0)));
+}
+
+#[test]
+fn closing_unanchored_overlay_keeps_following_its_insets_and_size() {
+    use StyleValue::Number;
+
+    use crate::OverlayProp;
+
+    let mut c = core();
+    c.set_viewport(Size::new(px(320.0), px(480.0)));
+    add(
+        &mut c,
+        2,
+        Tag::Overlay,
+        ROOT_ID,
+        &[
+            ("left", Number(0.0)),
+            ("right", Number(0.0)),
+            ("bottom", Number(200.0)),
+        ],
+    );
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        2,
+        &[("width", Number(320.0)), ("height", Number(100.0))],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 180.0, 320.0, 100.0)));
+
+    // Docked panel with bottom: 200 -> 0 (keyboard leaving) while closing.
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(2, OverlayProp::Closing(true)),
+            style_op(
+                2,
+                &[
+                    ("left", Number(0.0)),
+                    ("right", Number(0.0)),
+                    ("bottom", Number(0.0)),
+                ],
+            ),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 380.0, 320.0, 100.0)));
+
+    // Docked panel at bottom: 0 whose content shrinks 100 -> 60 stays on the bottom edge.
+    apply(
+        &mut c,
+        vec![style_op(
+            4,
+            &[("width", Number(320.0)), ("height", Number(60.0))],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 420.0, 320.0, 60.0)));
 }
 
 #[test]

@@ -261,7 +261,7 @@ export function createBrowserHost(player) {
         const reactive = createReactive(call, active, values);
         const dom = createDom(call, values, reactive, active, requestPump);
         dom.setBase(player.baseURL);
-        const hot = app.hot = createHot(reactive, report);
+        const hot = app.hot = createHot(reactive, report, { takeHotUpdates: () => call(411, []), hotUpdate: () => call(412, []) });
         dom.setHot(hot);
         const env = createEnvironment(reactive, call, dom, requestPump);
         dom.setPlatform(env.api.platform);
@@ -282,6 +282,7 @@ export function createBrowserHost(player) {
             case "reply": modules?.reply(...args); break;
             case "component": components.component(...args); break;
             case "children": components.children(...args); break;
+            case "typed": components.typed(...args); break;
             case "render": components.render(...args); break;
             case "unrender": components.unrender(...args); break;
             case "environment": env.update(args[0]); break;

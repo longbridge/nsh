@@ -83,10 +83,39 @@ pub fn set_ui_sets(sets: Vec<nsh_core::element::Registry>) {
     *UI_SETS.write().unwrap_or_else(|e| e.into_inner()) = Some(sets);
 }
 
+/// The sets [`init_logger`] built, for the first engine: the app's code runs
+/// no more often than engines ask for it.
+static FIRST_SETS: std::sync::Mutex<Option<Vec<nsh_core::element::Registry>>> =
+    std::sync::Mutex::new(None);
+
+/// Installs NSH's logger as the first view is made, after the app's code had
+/// the chance to install its own ([`logger`]).
+pub(crate) fn init_logger() {
+    if logger::ready() {
+        return;
+    }
+    let sets = ui_sets();
+    *FIRST_SETS.lock().unwrap_or_else(|e| e.into_inner()) = Some(sets);
+}
+
 /// The UI sets engines serve: [`set_ui_sets`]'s, else those of an app
 /// library built with [`ui_sets!`], else [`fallback_sets`].
 fn ui_sets() -> Vec<nsh_core::element::Registry> {
+    let first = FIRST_SETS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let sets = make_ui_sets(first);
+    logger::init();
+    sets
+}
+
+/// [`ui_sets`], with the ones built already (`first`) in place of building
+/// the app library's.
+fn make_ui_sets(
+    first: Option<Vec<nsh_core::element::Registry>>,
+) -> Vec<nsh_core::element::Registry> {
     if let Some(sets) = UI_SETS.read().unwrap_or_else(|e| e.into_inner()).clone() {
+        return sets;
+    }
+    if let Some(sets) = first {
         return sets;
     }
     // SAFETY: looks up a symbol of the loaded libraries; [`ui_sets!`]
@@ -210,7 +239,7 @@ use jni::{JavaVM, sys::jint};
 /// Called by the VM when `System.loadLibrary("nsh")` runs.
 #[unsafe(no_mangle)]
 pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jint {
-    logger::init();
+    logger::log_panics();
     match java::init(vm) {
         // Chinese and Japanese words for long presses and double taps.
         Ok(()) => {
@@ -218,7 +247,7 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _: *mut c_void) -> jint {
             #[cfg(feature = "updater")]
             nsh_core::runtime::set_android_updater(std::sync::Arc::new(updater::AndroidUpdater));
         }
-        Err(err) => log::error!("nsh: JNI setup failed: {err}"),
+        Err(err) => logger::early_error!("nsh: JNI setup failed: {err}"),
     }
     jni::sys::JNI_VERSION_1_6
 }

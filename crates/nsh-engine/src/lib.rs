@@ -966,7 +966,18 @@ pub fn verify_package(
         .verify(bytes, BYTECODE_VERSION)
         .map_err(|e| e.to_string())?;
     runs_on(&package, host).map_err(|e| e.to_string())?;
-    unpack_verified_package(package, assets_root)
+    unpack_verified_package(package, assets_root).map_err(|e| match e {
+        UnpackError::Bundle(e) | UnpackError::Write(e) => e,
+    })
+}
+
+/// Why [`unpack_verified_package`] failed.
+#[cfg(feature = "js-core")]
+pub(crate) enum UnpackError {
+    /// The package's bundle cannot be read.
+    Bundle(String),
+    /// Its assets could not be written: they may be another time.
+    Write(String),
 }
 
 /// Whether `host` meets `package`'s requirements. Its minimum runtime was
@@ -980,30 +991,43 @@ pub(crate) fn runs_on(
     host.check(&package.requirements)
 }
 
+/// Held while a package's assets are written or deleted: callers at once do
+/// not write, or delete, the same ones.
+#[cfg(feature = "js-core")]
+pub(crate) static UNPACKED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// In the directory of a package's assets once they are all written.
+#[cfg(feature = "js-core")]
+pub(crate) const COMPLETE: &str = ".complete";
+
 /// Writes the assets of `package`, already verified, under `assets_root`
 /// (`<root>/<app id>/<package identity>/`, once per package): the second half
 /// of [`verify_package`], for callers that check the verified header first
-/// (`updates::open`) and so verify once.
+/// (`updates::open`) and so verify once. What a failure leaves there is not
+/// [`COMPLETE`]; it is not deleted, as another process may be writing it.
 #[cfg(feature = "js-core")]
 pub(crate) fn unpack_verified_package(
     package: nsh_package::VerifiedPackage,
     assets_root: &std::path::Path,
-) -> Result<LoadedPackage, String> {
-    let bundle = Bundle::from_package(&package)?;
+) -> Result<LoadedPackage, UnpackError> {
+    let bundle = Bundle::from_package(&package).map_err(UnpackError::Bundle)?;
     let dir = assets_root.join(&package.app.id).join(&package.sha256);
-    let done = dir.join(".complete");
+    let done = dir.join(COMPLETE);
+    let _unpacked = UNPACKED.lock().unwrap_or_else(|e| e.into_inner());
     if !done.exists() {
-        let assets = dir.join("assets");
-        for (path, data) in &package.assets {
-            // Paths were checked (relative, no `..`) when the package was read.
-            let dest = assets.join(path);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&dest, data).map_err(|e| format!("{}: {e}", dest.display()))?;
-        }
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(&done, b"").map_err(|e| e.to_string())?;
+        let write = |path: &std::path::Path, data: &[u8]| {
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(path, data))
+                .map_err(|err| format!("{}: {err}", path.display()))
+        };
+        // Paths were checked (relative, no `..`) when the package was read.
+        package
+            .assets
+            .iter()
+            .try_for_each(|(path, data)| write(&dir.join("assets").join(path), data))
+            .and_then(|()| write(&done, b""))
+            .map_err(UnpackError::Write)?;
     }
     Ok(LoadedPackage {
         bundle,
@@ -4858,7 +4882,12 @@ impl<M: TextEngine + 'static> Driver<M> {
         // renders in the commit.
         let tasks = turn_start.map(|s| s.elapsed());
         state.load_fonts(script, assets.as_deref(), &**sink);
+        // Only here: the pages this leaves are released below, before
+        // another message can reach what is in them (while quitting, by the
+        // next commit or with the core).
+        state.core.set_page_parting(true);
         let batch = state.commit(script);
+        state.core.set_page_parting(false);
         if !self.quitting
             && state.submit_mount(&**sink, batch)
             && let (Some(start), Some(tasks)) = (turn_start, tasks)
@@ -4869,6 +4898,12 @@ impl<M: TextEngine + 'static> Driver<M> {
                 start.elapsed().as_micros(),
                 tasks.as_micros(),
             );
+        }
+        // The page this turn's batch replaced is freed now that the batch is
+        // on its way (`Core::set_page_parting`).
+        if !self.quitting && state.core.has_parted_pages() {
+            let batch = state.commit(script);
+            state.submit_mount(&**sink, batch);
         }
         // The trial's period is over: the main thread answers after this
         // turn's batch, and the answer tells the trial the app is healthy
@@ -5556,17 +5591,21 @@ impl Net {
             self.asset(who, request);
             return Ok(());
         }
-        if self.access.is_unrestricted() {
-            self.start(who, request, None);
-            return Ok(());
+        let unrestricted = self.access.is_unrestricted();
+        if !unrestricted {
+            // The request goes out with the URL the check granted: Rust's and
+            // `registerFont`'s URLs come as written, `fetch`'s already parsed.
+            match self.access.http_url(&request.method, &request.url) {
+                Some(url) => request.url = url.into_owned(),
+                None => return Err(access::refused(&request.method, &request.url)),
+            }
         }
-        // The request goes out with the URL the check granted: Rust's and
-        // `registerFont`'s URLs come as written, `fetch`'s already parsed.
-        match self.access.http_url(&request.method, &request.url) {
-            Some(url) => request.url = url.into_owned(),
-            None => return Err(access::refused(&request.method, &request.url)),
-        }
-        if request.follow_redirects {
+        // Followed here, by the same rules on every platform: their stacks
+        // disagree on methods, bodies and credentials. A browser follows as
+        // Fetch says and hides the redirects it does not follow, so on the
+        // web only hops to check are followed here.
+        let browser_follows = unrestricted && cfg!(target_arch = "wasm32");
+        if request.follow_redirects && !browser_follows {
             let hop = access::hop(&request);
             let followed = access::Followed { request, hops: 0 };
             self.start(who, hop, Some(followed));
@@ -5779,7 +5818,11 @@ impl Net {
                     return Some(Ok(FetchEvent::Head(head)));
                 };
                 match access::next(&self.access, followed, head) {
-                    access::Next::Done(head) => Some(Ok(FetchEvent::Head(head))),
+                    access::Next::Done(head) => {
+                        // Frees the request's body while the response's comes.
+                        inflight.followed = None;
+                        Some(Ok(FetchEvent::Head(head)))
+                    }
                     access::Next::Fail(message) => {
                         if let Some(i) = self.inflight.remove(&id) {
                             i.task.cancel();
@@ -6321,6 +6364,7 @@ impl<M: TextEngine> State<M> {
                 break;
             }
         }
+        self.core.end_hot_update();
         self.leftover_turns = if self.work_left_over(script) {
             self.leftover_turns.saturating_add(1)
         } else {
@@ -6907,6 +6951,7 @@ fn handle<M: TextEngine>(
             // the runtime the keys of its lists' items; rows of other
             // lists go by their index.
             if event == EventKind::SelectionChange {
+                state.core.input_selected(id, &payload);
                 state.core.locate_selection(id, &mut payload);
                 state.core.name_selection_ends(&mut payload, |list, index| {
                     script.map_or(nsh_core::selection::ListItemKey::NotMine, |s| {
@@ -7312,19 +7357,32 @@ fn extend_frame(frame: &mut Vec<nsh_core::MountItem>, items: Vec<nsh_core::Mount
 /// the paced ones) relay and restyle the same cells. Frames apart from
 /// each other by a layout animation are all kept: the platform animates
 /// each with the one before it (a list's rows set where they showed, then
-/// slide: `nsh_core`'s `list_motion.rs`). Once per turn, with `last` the
+/// slide: `nsh_core`'s `list_motion.rs`). A view focused in between keeps
+/// what was last set before its focus too: a platform may refuse a focus to
+/// a view without an area, or one that takes no focus yet, and nothing asks
+/// again once the later item places it. Once per turn, with `last` the
 /// reused buffer.
 fn keep_last_sets(
     frame: &mut Vec<nsh_core::MountItem>,
     last: &mut FxHashMap<(u8, NodeId, u32), usize>,
 ) {
+    use nsh_core::{Command, MountItem};
     last.clear();
+    let mut before_focus = Vec::new();
     let mut repeated = false;
     let mut run = 0;
     for (k, item) in frame.iter().enumerate() {
-        run += matches!(item, nsh_core::MountItem::LayoutAnimation(_)) as u32;
+        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
         if let Some(key) = sets_whole(item, run) {
             repeated |= last.insert(key, k).is_some();
+        } else if let MountItem::Command {
+            id,
+            command: Command::Focus | Command::FocusInPlace,
+        } = *item
+        {
+            // Its frame, style and events: what a focus depends on.
+            let sets = [(0, id, run), (2, id, 0), (4, id, 0)];
+            before_focus.extend(sets.iter().filter_map(|key| last.remove(key)));
         }
     }
     if !repeated {
@@ -7333,8 +7391,9 @@ fn keep_last_sets(
     let (mut k, mut run) = (0, 0);
     frame.retain(|item| {
         k += 1;
-        run += matches!(item, nsh_core::MountItem::LayoutAnimation(_)) as u32;
-        sets_whole(item, run).is_none_or(|key| last[&key] == k - 1)
+        run += matches!(item, MountItem::LayoutAnimation(_)) as u32;
+        sets_whole(item, run)
+            .is_none_or(|key| last.get(&key) == Some(&(k - 1)) || before_focus.contains(&(k - 1)))
     });
 }
 
@@ -7900,6 +7959,77 @@ mod tests {
             })
             .collect();
         assert_eq!(frames, [50.0, 20.0]);
+    }
+
+    #[test]
+    fn a_focused_view_keeps_what_was_set_before_its_focus() {
+        use nsh_core::{Bounds, Command, EventMask, Point};
+        let set = |id, y: f32| {
+            [
+                MountItem::Frame {
+                    id,
+                    frame: Bounds::new(
+                        Point::new(Points(0.0), Points(y)),
+                        Size::new(Points(10.0), Points(10.0)),
+                    ),
+                },
+                MountItem::Events {
+                    id,
+                    events: EventMask::default(),
+                },
+            ]
+        };
+        let focus = |id| MountItem::Command {
+            id,
+            command: Command::Focus,
+        };
+        // Each item as its view, and where its frame is (`None`: events,
+        // or the focus).
+        let kept = |mut frame: Vec<MountItem>| -> Vec<(char, u32, f32)> {
+            super::keep_last_sets(&mut frame, &mut Default::default());
+            frame
+                .iter()
+                .map(|m| match m {
+                    MountItem::Frame { id, frame } => ('f', *id, frame.origin.y.0),
+                    MountItem::Events { id, .. } => ('e', *id, 0.0),
+                    MountItem::Command { id, .. } => ('c', *id, 0.0),
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        // Only the last set before the focus and the last of all, and only
+        // for the view focused.
+        let mut frame = Vec::new();
+        for y in [1.0, 2.0] {
+            frame.extend(set(4, y));
+            frame.extend(set(6, y));
+        }
+        frame.push(focus(4));
+        for y in [3.0, 4.0] {
+            frame.extend(set(4, y));
+            frame.extend(set(6, y));
+        }
+        assert_eq!(
+            kept(frame),
+            [
+                ('f', 4, 2.0),
+                ('e', 4, 0.0),
+                ('c', 4, 0.0),
+                ('f', 4, 4.0),
+                ('e', 4, 0.0),
+                ('f', 6, 4.0),
+                ('e', 6, 0.0),
+            ]
+        );
+        // Nothing set after the focus: nothing sent twice.
+        let mut frame = Vec::new();
+        frame.extend(set(4, 1.0));
+        frame.extend(set(4, 2.0));
+        frame.extend([focus(4), focus(4)]);
+        assert_eq!(
+            kept(frame),
+            [('f', 4, 2.0), ('e', 4, 0.0), ('c', 4, 0.0), ('c', 4, 0.0)]
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

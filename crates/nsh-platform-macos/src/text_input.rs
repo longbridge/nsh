@@ -5952,6 +5952,11 @@ fn place_pad(
                     && l.anchor
                         .load()
                         .is_some_and(|v| std::ptr::eq(&*v, lifted.anchor.ns()))
+                    // Its overlay went into a panel of its own after the
+                    // batch that raised the pad above it (`crate::popup`),
+                    // or out of it again: following it there ends the
+                    // editing, as any other move does.
+                    && input.pad.window() == lifted.anchor.ns().window()
             }
             _ => false,
         }
@@ -5989,9 +5994,7 @@ fn place_pad(
         if let Some(lifted) = &target {
             let mut current = input.lift.borrow_mut();
             if let Some(current) = current.as_mut() {
-                // Its anchor can move without the pad: an overlay goes into
-                // a panel of its own after the batch that raised the pad
-                // above it (`crate::popup`), or out of it again.
+                // Its anchor can move without the pad, within the window.
                 let beside = crate::view::superview(&input.pad).is_some_and(|s| {
                     crate::view::superview(lifted.anchor.ns())
                         .is_some_and(|a| std::ptr::eq::<NSView>(&*a, &*s))
@@ -6022,8 +6025,9 @@ fn place_pad(
         fit_bounds();
         return;
     }
-    // Another host: move it, and put the field editor back if the move
-    // took the focus off the window.
+    // Another host, or the same one's overlay in another window: move it,
+    // and put the field editor back if the move took the focus off the
+    // window.
     let (focused, selection) = {
         let editor = input.editor.borrow();
         (editor.focused(), editor.selection())
@@ -6536,6 +6540,26 @@ fn fitting_text<'a>(
     clip_chars(text, (max as usize).saturating_sub(kept))
 }
 
+/// The range `start..end` of `string` without cutting a character it starts or
+/// ends in (an emoji is two UTF-16 units or more): a range takes the whole
+/// character, a caret goes before it.
+fn whole_characters(string: &NSString, start: usize, end: usize) -> (usize, usize) {
+    let around = |at: usize| {
+        if at < string.length() {
+            string.rangeOfComposedCharacterSequenceAtIndex(at)
+        } else {
+            NSRange::new(at, 0)
+        }
+    };
+    let first = around(start).location;
+    if start == end {
+        return (first, first);
+    }
+    let last = around(end);
+    let end = if last.location < end { last.end() } else { end };
+    (first, end)
+}
+
 /// Inserts text into a field that is not edited, which has neither an editor
 /// nor an undo history: over the selection the app set since, else the one it
 /// had when its editing ended, else at the end. The caret goes after the text,
@@ -6556,7 +6580,7 @@ fn insert_unedited(input: &InputState, field: &NSTextField, text: &str) {
         .or(input.left_selection.get())
         .map_or((len, len), |(start, end)| {
             let start = (start as usize).min(len);
-            (start, (end as usize).clamp(start, len))
+            whole_characters(&string, start, (end as usize).clamp(start, len))
         });
     let text = nsh_core::text_edit::pasted(text, false);
     let before = input_text(&string, NSRange::new(0, start));

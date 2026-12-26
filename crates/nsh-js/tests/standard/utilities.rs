@@ -51,6 +51,66 @@ fn buffer_byte_length_counts_utf16_code_units_for_all_utf16_labels() {
 }
 
 #[test]
+fn buffer_single_byte_labels_encode_and_decode_single_bytes() {
+    let out = run(r#"
+        import { Buffer } from 'buffer';
+        const latin1 = ['latin1', ' LAT1N1 '.replace('1N', 'IN'), 'iso-8859-1', 'l1'].map((label) => {
+            const fromText = Buffer.from('tést', label);
+            const raw = Buffer.from('\x00\x80\x9f\xff', label);
+            const round = [...raw.toString(label)].map((c) => c.charCodeAt(0));
+            const filled = Buffer.alloc(3, 'é', label);
+            const emptyFill = Buffer.alloc(2, '', label);
+            const target = Buffer.alloc(5);
+            const written = target.subarray(1, 4).write('tést', 0, 2, label);
+            return [
+                Buffer.byteLength('é', label),
+                Buffer.byteLength('tést', label),
+                Buffer.byteLength('A中🌍', label),
+                fromText.toString('hex'),
+                raw.toString('hex'),
+                round,
+                btoa(raw.toString(label)),
+                filled.toString('hex'),
+                emptyFill.toString('hex'),
+                written,
+                target.toString('hex'),
+                target.toString(label, 1, 3),
+                target.toString(label, 3, 1),
+            ];
+        });
+        const ascii = Buffer.from('tést\x80\xff', 'ascii');
+        const win = Buffer.from('€é“”', 'windows-1252');
+        const nonString = [
+            Buffer.byteLength(Buffer.alloc(3), 'latin1'),
+            Buffer.byteLength(new Uint8Array(5), 'ascii'),
+            Buffer.from([0x80, 0xe9], 'latin1').toString('hex'),
+        ];
+        globalThis.out = {
+            latin1,
+            ascii: [
+                Buffer.byteLength('tést', 'ascii'),
+                ascii.toString('hex'),
+                [...ascii.toString('ascii')].map((c) => c.charCodeAt(0)),
+            ],
+            win: [
+                Buffer.byteLength('€é“”', 'windows-1252'),
+                win.toString('hex'),
+                win.toString('windows-1252'),
+            ],
+            nonString,
+        };
+    "#);
+    let latin1_row = r#"[1,4,4,"74e97374","00809fff",[0,128,159,255],"AICf/w==","e9e9e9","0000",2,"0074e90000","té",""]"#;
+    let latin1_rows = [latin1_row; 4].join(",");
+    assert_eq!(
+        out,
+        format!(
+            r#"{{"latin1":[{latin1_rows}],"ascii":[4,"74e9737480ff",[116,105,115,116,0,127]],"win":[4,"80e99394","€é“”"],"nonString":[3,5,"80e9"]}}"#
+        )
+    );
+}
+
+#[test]
 fn buffers_round_trip_cjk_and_binary_without_losing_zero_bytes() {
     let out = run(r#"
         import { Buffer } from 'buffer';
@@ -187,4 +247,57 @@ fn zlib_callback_settles_once_with_binary_result_in_the_same_vm() {
         globalThis.out = [calls, Buffer.isBuffer(result), gunzipSync(result).toString('hex')];
     "#);
     assert_eq!(out, r#"[1,true,"00ff8041"]"#);
+}
+
+/// LLRT divides by the fill's length: a fill of no bytes ended the process.
+#[test]
+fn buffer_alloc_repeats_its_fill_and_takes_one_of_no_bytes() {
+    let out = run(r#"
+        import { Buffer } from 'buffer';
+        const tried = (f) => { try { return f().toString('hex'); } catch (e) { return e.name; } };
+        let reads = 0;
+        const none = [
+            () => Buffer.alloc(2, ''),
+            () => Buffer.alloc(2, '', 'utf8'),
+            () => Buffer.alloc(2, '', 'hex'),
+            () => Buffer.alloc(2, '', 'base64'),
+            () => Buffer.alloc(2, ' \n', 'base64'),
+            () => Buffer.alloc(2, new Uint8Array(0)),
+            () => Buffer.alloc(2, new ArrayBuffer(0)),
+            () => Buffer.alloc(2, new Float32Array(0)),
+            () => Buffer.alloc(2, {}),
+            () => Buffer.alloc(2, { get buffer() { return reads++ ? new ArrayBuffer(0) : undefined; } }),
+        ].map(tried);
+        const filled = [
+            () => Buffer.alloc(7, 'abc'),
+            () => Buffer.alloc(2, 'abc'),
+            () => Buffer.alloc(3, 'a'),
+            () => Buffer.alloc(0, 'abc'),
+            () => Buffer.alloc(3, 'ff01', 'hex'),
+            () => Buffer.alloc(3, '_-8=', 'base64'),
+            () => Buffer.alloc(3, 'a', 'utf16be'),
+            () => Buffer.alloc(3, 'a', ' UTF-16LE '),
+            () => Buffer.alloc(3, new Uint8Array([9, 1, 2]).subarray(1)),
+            () => Buffer.alloc(5, new Uint16Array([0x201])),
+            () => Buffer.alloc(3, new DataView(new Uint8Array([9, 1, 2]).buffer, 1)),
+            () => Buffer.alloc(2, 7),
+        ].map(tried);
+        const refused = [
+            () => Buffer.alloc(2, 'a', 'nope'),
+            () => Buffer.alloc(2, 'abc', 'hex'),
+            () => Buffer.alloc(2, 'a', 1),
+            () => Buffer.alloc(2 ** 45, 'a'),
+        ].map(tried);
+        const own = Buffer.alloc(2, 'a');
+        own.write('b');
+        globalThis.out = { none, filled, refused, own: own instanceof Buffer && own.toString() };
+    "#);
+    assert_eq!(
+        out,
+        concat!(
+            r#"{"none":["0000","0000","0000","0000","0000","0000","0000","0000","0000","0000"],"#,
+            r#""filled":["61626361626361","6162","616161","","ff01ff","ffefff","006100","610061","010201","0102010201","010201","0707"],"#,
+            r#""refused":["Error","Error","TypeError","RangeError"],"own":"ba"}"#
+        )
+    );
 }

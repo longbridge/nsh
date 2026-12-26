@@ -68,6 +68,7 @@ const FORWARDED: &[&str] = &[
     "bounces",
     "scrollsToTop",
     "smoothWheel",
+    "wheelMomentum",
     "wheelLineHeight",
     "contentInset",
     "scrollbarInset",
@@ -1254,7 +1255,8 @@ unsafe extern "C" fn forward_run(
 }
 
 /// Sends prop `wire` of the list (`props[atom]`) when it changed from the
-/// value kept at `prev[at]`.
+/// value kept at `prev[at]`; an element (a `tooltip`) follows a binding of
+/// its own, not to be built again when another prop changes.
 fn forward(
     cx: *mut JsContext,
     node: JsValue,
@@ -1264,6 +1266,9 @@ fn forward(
     wire: &str,
     atom: qjs::JSAtom,
 ) -> Result<(), JsValue> {
+    if dom::takes_element(wire) {
+        return dom::bind_element_once(cx, node, props, (wire, atom), prev, at);
+    }
     let mut value = get_atom(cx, props, atom);
     // SAFETY: inline checks and reads of live values; `prev` keeps the
     // value, the old one is freed.
@@ -2524,6 +2529,59 @@ mod tests {
                 },
             ]
         ));
+    }
+
+    /// A list's `tooltip` is built once, whatever its other props do, and
+    /// follows what it reads.
+    #[test]
+    fn a_list_builds_its_tooltip_again_only_for_what_it_reads() {
+        let host = Host::with_options(HostOptions::default()).unwrap();
+        host.eval_source(
+            r#"
+            import { List, signal } from "nsh";
+            import { element, text } from "nsh:rt";
+            const id = signal("a");
+            const on = signal(true);
+            let built = 0;
+            List({
+                each: [],
+                children: () => null,
+                get testID() { return id(); },
+                get tooltip() {
+                    if (!on()) return undefined;
+                    built++;
+                    return element("view");
+                },
+            });
+            id.set("b");
+            id.set("c");
+            const kept = built;
+            on.set(false);
+            on.set(true);
+            text(`${kept} ${built}`);
+            "#,
+        )
+        .unwrap();
+        let mut ops = Vec::new();
+        ops.extend(host.take_ops().ops);
+        let tooltips = ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    nsh_core::Op::SetProp {
+                        prop: nsh_core::Prop::Tooltip(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(tooltips, 3, "set, unset and set again: {ops:?}");
+        assert!(
+            ops.iter()
+                .any(|op| matches!(op, nsh_core::Op::CreateText { text, .. } if text == "1 2")),
+            "{ops:?}"
+        );
     }
 
     #[test]

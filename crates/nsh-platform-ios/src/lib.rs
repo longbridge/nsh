@@ -94,6 +94,7 @@ mod selectable_view;
 mod shader;
 mod sight;
 mod split;
+mod spring;
 mod state_words;
 // Sound (`Sound`, `AudioPlayer`), system media controls and the notification
 // center, shared with macOS.
@@ -106,6 +107,8 @@ mod system_context_menu;
 mod system_menu_button;
 mod system_tab_bar;
 mod target;
+#[cfg(test)]
+mod test_tree;
 mod text;
 mod text_access;
 mod text_selection;
@@ -117,7 +120,9 @@ mod visual;
 mod web;
 mod zoom;
 
-pub use nsh_engine::{Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Root};
+pub use nsh_engine::{
+    AppError, AppErrorKind, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Root,
+};
 pub use picker::prepare_image;
 pub use presenting::{native_view, presenting_controller};
 

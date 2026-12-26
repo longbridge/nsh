@@ -702,7 +702,8 @@ pub(crate) struct RichDecoration {
     pub(crate) to: Option<usize>,
     /// What it draws.
     pub(crate) kind: RichDecorationKind,
-    /// `inline` and `node`: the attributes it gives (`class`, `style`).
+    /// `inline` and `node`: the attributes it gives, `class` and `style`
+    /// (CSS declarations, `"color: #f00"`, over the classes).
     #[prop(skip_none)]
     pub(crate) attrs: Option<AttrsJson>,
     /// `view`: the component drawn at `from`.
@@ -738,6 +739,12 @@ impl RichDecoration {
     /// The kernel's decoration, for an editor of `parts`.
     fn to_kernel(&self, parts: impl FnOnce() -> SessionParts) -> Result<Decoration, String> {
         let attrs = attrs_of(&self.attrs)?.unwrap_or_default();
+        if attrs
+            .get("style")
+            .is_some_and(|v| !v.is_string() && !v.is_null())
+        {
+            log::warn!("a decoration's `style` is a string of CSS declarations");
+        }
         let to = self.to.unwrap_or(self.from);
         let decoration = match self.kind {
             RichDecorationKind::Inline => Decoration::inline(self.from, to, attrs).inclusive(
@@ -1038,7 +1045,8 @@ impl RichEditorPlugin {
 
     /// Asks `hook` to handle a paste itself (ProseMirror's `handlePaste`):
     /// `true` when it did (the editor inserts nothing), with what the
-    /// clipboard held.
+    /// clipboard held. The slice has no `content` when there is nothing to
+    /// insert, such as an image pasted in a terminal.
     pub(crate) fn handle_paste(
         this: Instance<Self>,
         #[args(slice, clipboard)] hook: Callback<(SliceJson, RichClipboardContent), bool>,
