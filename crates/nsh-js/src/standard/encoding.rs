@@ -158,30 +158,37 @@ fn alloc_filled<'js>(
                     .or_throw(cx)?,
             },
         })
-    } else if let Some(object) = fill.as_object()
-        && let Some(bytes) = ObjectBytes::from_array_buffer(object)?
-    {
-        bytes
+    } else if let Some(object) = fill.as_object() {
+        // An object without bytes fills nothing. Not LLRT's: it would read
+        // the object's `buffer` again and may find an empty one.
+        ObjectBytes::from_array_buffer(object)?.unwrap_or_else(|| ObjectBytes::Vec(Vec::new()))
     } else {
         return Ok(None);
     };
     let buffer: TypedArray<'js, u8> = alloc.call((params.arg(0),))?;
-    let bytes = bytes.as_bytes(cx)?;
-    if !bytes.is_empty()
-        && let Some(raw) = buffer.as_raw()
-    {
+    if let Some(raw) = buffer.as_raw() {
         // SAFETY: the new buffer's own memory, which nothing else refers to
         // yet; no JS runs until it is filled.
-        let target = unsafe { &mut *raw.as_ptr() };
-        let mut filled = bytes.len().min(target.len());
-        target[..filled].copy_from_slice(&bytes[..filled]);
-        while filled < target.len() {
-            let more = filled.min(target.len() - filled);
-            target.copy_within(..more, filled);
-            filled += more;
-        }
+        repeat(bytes.as_bytes(cx)?, unsafe { &mut *raw.as_ptr() });
     }
     Ok(Some(buffer.into_value()))
+}
+
+/// Writes `bytes` over and over until `target` is full; none leave it as is.
+fn repeat(bytes: &[u8], target: &mut [u8]) {
+    match bytes {
+        [] => {}
+        [byte] => target.fill(*byte),
+        _ => {
+            let mut filled = bytes.len().min(target.len());
+            target[..filled].copy_from_slice(&bytes[..filled]);
+            while filled < target.len() {
+                let more = filled.min(target.len() - filled);
+                target.copy_within(..more, filled);
+                filled += more;
+            }
+        }
+    }
 }
 
 /// The label LLRT knows for `label`.

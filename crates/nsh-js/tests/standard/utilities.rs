@@ -255,6 +255,7 @@ fn buffer_alloc_repeats_its_fill_and_takes_one_of_no_bytes() {
     let out = run(r#"
         import { Buffer } from 'buffer';
         const tried = (f) => { try { return f().toString('hex'); } catch (e) { return e.name; } };
+        let reads = 0;
         const none = [
             () => Buffer.alloc(2, ''),
             () => Buffer.alloc(2, '', 'utf8'),
@@ -265,10 +266,12 @@ fn buffer_alloc_repeats_its_fill_and_takes_one_of_no_bytes() {
             () => Buffer.alloc(2, new ArrayBuffer(0)),
             () => Buffer.alloc(2, new Float32Array(0)),
             () => Buffer.alloc(2, {}),
+            () => Buffer.alloc(2, { get buffer() { return reads++ ? new ArrayBuffer(0) : undefined; } }),
         ].map(tried);
         const filled = [
             () => Buffer.alloc(7, 'abc'),
             () => Buffer.alloc(2, 'abc'),
+            () => Buffer.alloc(3, 'a'),
             () => Buffer.alloc(0, 'abc'),
             () => Buffer.alloc(3, 'ff01', 'hex'),
             () => Buffer.alloc(3, '_-8=', 'base64'),
@@ -292,8 +295,8 @@ fn buffer_alloc_repeats_its_fill_and_takes_one_of_no_bytes() {
     assert_eq!(
         out,
         concat!(
-            r#"{"none":["0000","0000","0000","0000","0000","0000","0000","0000","0000"],"#,
-            r#""filled":["61626361626361","6162","","ff01ff","ffefff","006100","610061","010201","0102010201","010201","0707"],"#,
+            r#"{"none":["0000","0000","0000","0000","0000","0000","0000","0000","0000","0000"],"#,
+            r#""filled":["61626361626361","6162","616161","","ff01ff","ffefff","006100","610061","010201","0102010201","010201","0707"],"#,
             r#""refused":["Error","Error","TypeError","RangeError"],"own":"ba"}"#
         )
     );
