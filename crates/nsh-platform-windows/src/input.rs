@@ -4837,13 +4837,18 @@ fn wheel_input(
                 let delta = nsh_core::geometry::point(Points(dx), Points(dy));
                 (w.view.clone(), w.cross.step(delta, takes_delta))
             };
-            if let Some(by) = step.turned {
-                let turned = input.wheel.borrow_mut().take();
-                if let Some(w) = turned {
-                    settle_wheel(surface, &w);
+            if let Some(next) = &step.turned {
+                if view.kind() == ViewKind::Scroll {
+                    crate::scroll::wheel_settle(surface, &view);
                 }
-                return wheel_input(surface, x, y, by.x.0, by.y.0, time, kind);
+                if next.kind() == ViewKind::Scroll {
+                    crate::scroll::wheel_begin(surface, next);
+                }
+                if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                    w.view = next.clone();
+                }
             }
+            let view = step.turned.unwrap_or(view);
             if step.own != nsh_core::Point::default() {
                 scroll_wheel(surface, &view, step.own.x.0, step.own.y.0);
             }
@@ -6677,8 +6682,10 @@ mod tests {
             ([(0.0, 1.0), (2.0, 0.0), (12.0, 0.0)], (14.0, 1.0)),
         ] {
             let (surface, list, row) = two_axes();
-            let state = &mut *row.state_mut();
-            state.scroll.as_mut().unwrap().behavior.snap_offsets = vec![Points(0.0)];
+            {
+                let mut state = row.state_mut();
+                state.scroll.as_mut().unwrap().behavior.snap_offsets = vec![Points(0.0)];
+            }
             for (i, (dx, dy)) in events.into_iter().enumerate() {
                 let time = 1000.0 + i as f64;
                 let touchpad = WheelInput::Touchpad;

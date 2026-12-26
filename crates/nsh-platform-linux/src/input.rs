@@ -4146,11 +4146,14 @@ fn wheel_input(
                 w.moved = time;
                 (w.view.clone(), step)
             };
-            if let Some(by) = step.turned {
-                input.wheel.borrow_mut().take();
+            if let Some(next) = &step.turned {
                 crate::scroll::wheel_end(surface, &view, 0.0, 0.0);
-                return wheel_input(surface, x, y, by.x.0, by.y.0, time, kind);
+                crate::scroll::wheel_begin(surface, next);
+                if let Some(w) = input.wheel.borrow_mut().as_mut() {
+                    w.view = next.clone();
+                }
             }
+            let view = step.turned.unwrap_or(view);
             if step.own != Point::default() {
                 crate::scroll::wheel(surface, &view, step.own.x.0, step.own.y.0);
             }
@@ -4703,13 +4706,18 @@ mod tests {
                     .behavior
                     .snap_offsets = vec![Points(0.0)];
                 for (i, (dx, dy)) in events.into_iter().enumerate() {
-                    let time = 1000.0 + i as f64;
+                    let time = 1000.0 + 16.0 * i as f64;
                     let touchpad = WheelInput::Touchpad;
                     assert!(wheel_input(&surface, 100.0, 100.0, dx, dy, time, touchpad));
                 }
                 let x = row.state().scroll.as_ref().unwrap().x.0;
                 let y = list.state().scroll.as_ref().unwrap().y.0;
                 assert_eq!((x, y), moved);
+                // As fast as the fingers went from the first event on: 14 points
+                // in 32 ms.
+                let wheel = surface.input.wheel.borrow();
+                let (vx, vy) = wheel.as_ref().unwrap().velocity.velocity();
+                assert_eq!(vx.max(vy), 437.5);
             }
         });
     }

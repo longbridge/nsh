@@ -1299,9 +1299,10 @@ pub struct CrossStep<V> {
     pub across: Option<(V, Point<Points>)>,
     /// That view joins with this event: its scroll begins.
     pub joins: bool,
-    /// The scroll is not the first view's after all: its ends here, and one
-    /// begins anew by this, all the fingers moved so far.
-    pub turned: Option<Point<Points>>,
+    /// The scroll is not the first view's after all, but this one's from now
+    /// on: the first one's ends here, and `own` moves this one, by all the
+    /// fingers moved its way so far.
+    pub turned: Option<V>,
 }
 
 impl<V> CrossStep<V> {
@@ -1367,33 +1368,33 @@ impl<V: Clone> CrossScroll<V> {
         };
         self.recent.0 = self.recent.0 * CROSS_DECAY + along.abs();
         self.recent.1 = self.recent.1 * CROSS_DECAY + by.abs();
-        if self.gated && self.recent.0 < self.recent.1 * CROSS_KEEP {
-            own = Point::default();
-        }
         if self.slop < CROSS_SLOP {
             self.slop += along.abs() + by.abs();
             self.moved += delta;
             if self.slop < CROSS_SLOP {
-                return CrossStep::own(if self.alone { Point::default() } else { own });
+                let rests = self.alone || self.rests();
+                return CrossStep::own(if rests { Point::default() } else { own });
             }
             // The event that ends the slop brings what came before it too.
             let (first, other) = self.split(self.moved);
             let length = |p: Point<Points>| p.x.0.abs() + p.y.0.abs();
-            if length(other) > length(first) {
-                let next = self.across.iter().find(|(v, _)| takes(v, other));
-                if self.alone || next.is_some_and(|(_, shares)| !shares) {
-                    return CrossStep {
-                        turned: Some(self.moved),
-                        ..CrossStep::own(Point::default())
-                    };
-                }
+            let turns = length(other) > length(first);
+            if turns && let Some(view) = self.turn(other, &takes) {
+                return CrossStep {
+                    turned: Some(view),
+                    ..CrossStep::own(other)
+                };
             }
-            if self.alone {
+            let alone = self.alone;
+            if alone {
+                self.gated = turns;
                 own = first;
-                self.across.clear();
             }
-            self.across.retain(|(_, shares)| *shares);
+            self.across.retain(|(_, shares)| *shares && !alone);
             across = other;
+        }
+        if self.rests() {
+            own = Point::default();
         }
         let share = if self.moving { CROSS_KEEP } else { CROSS_JOIN };
         self.moving = self.recent.1 >= self.recent.0 * share;
@@ -1411,6 +1412,26 @@ impl<V: Clone> CrossScroll<V> {
             across: self.joined.clone().map(|view| (view, across)),
             turned: None,
         }
+    }
+
+    /// Whether the first view rests, as the fingers hardly move along it.
+    fn rests(&self) -> bool {
+        self.gated && self.recent.0 < self.recent.1 * CROSS_KEEP
+    }
+
+    /// The view that has a scroll that went `by` across the first one, if
+    /// one of the two shares none: it alone, from now on.
+    fn turn(&mut self, by: Point<Points>, takes: impl Fn(&V, Point<Points>) -> bool) -> Option<V> {
+        let next = self.across.iter().find(|(v, _)| takes(v, by));
+        let (view, _) = next.filter(|(_, shares)| self.alone || !shares)?;
+        let view = view.clone();
+        *self = Self {
+            horizontal: self.horizontal.map(|h| !h),
+            alone: true,
+            slop: self.slop,
+            ..Self::default()
+        };
+        Some(view)
     }
 
     /// The view that joined, if one did.
@@ -2656,25 +2677,19 @@ mod tests {
 
     #[test]
     fn the_first_points_say_which_view_has_a_scroll_two_do_not_share() {
-        // Where the scroll ends up, and what its view moved.
+        // Whose the scroll is in the end, and what that view moved.
         let scroll = |views: &[Across], events: &[(f32, f32)]| {
-            let mut to: Option<(Across, CrossScroll<Across>)> = None;
+            let (mut view, mut cross) = touchpad(views, events[0].0, events[0].1).unwrap();
             let mut moved = (0.0, 0.0);
             for &(dx, dy) in events {
-                let mut delta = point(Points(dx), Points(dy));
-                loop {
-                    let begins = || touchpad(views, delta.x.0, delta.y.0).unwrap();
-                    let (_, cross) = to.get_or_insert_with(begins);
-                    let step = cross.step(delta, |v, _| v.2);
-                    let Some(all) = step.turned else {
-                        moved = (moved.0 + step.own.x.0, moved.1 + step.own.y.0);
-                        assert_eq!(step.across, None);
-                        break;
-                    };
-                    (to, moved, delta) = (None, (0.0, 0.0), all);
+                let step = cross.step(point(Points(dx), Points(dy)), |v, _| v.2);
+                assert_eq!(step.across, None);
+                if let Some(next) = step.turned {
+                    (view, moved) = (next, (0.0, 0.0));
                 }
+                moved = (moved.0 + step.own.x.0, moved.1 + step.own.y.0);
             }
-            (to.unwrap().0.0, moved)
+            (view.0, moved)
         };
         // A row that swipes, in a page: a vertical scroll whose first event
         // is sideways is the page's, with all of what it moved.
@@ -2689,9 +2704,12 @@ mod tests {
         // And one whose first event is vertical is not lost to the page.
         let aside = [(0.0, 1.0), (6.0, 1.0), (20.0, 3.0)];
         assert_eq!(scroll(&row, &aside), ("pager", (26.0, 0.0)));
-        // A row that cannot go that way leaves it to the page.
+        // A row that cannot go that way leaves it to the page, and rests in
+        // a page that cannot.
         let still = ("pager", true, false, ScrollShare::Alone);
         assert_eq!(scroll(&[still, PAGE], &aside), ("page", (0.0, 5.0)));
+        let end = ("page", false, false, ScrollShare::Axis);
+        assert_eq!(scroll(&[PAGER, end], &down), ("pager", (0.0, 0.0)));
     }
 
     #[test]

@@ -4928,15 +4928,15 @@ fn gesture_event(
             })
         };
         if let Some((view, step)) = moved {
-            if let Some(by) = step.turned {
+            if let Some(next) = &step.turned {
                 let still = crate::scroll::Offset::default();
                 crate::scroll::wheel_end(surface, &view, still, time);
+                crate::scroll::wheel_begin(surface, next);
                 if let Some(w) = input.wheel.borrow_mut().as_mut() {
-                    w.view = None;
+                    w.view = Some(next.clone());
                 }
-                let (dx, dy) = (by.x.0, by.y.0);
-                return gesture_event(surface, NSEventPhase::Changed, x, y, dx, dy, time);
             }
+            let view = step.turned.unwrap_or(view);
             if step.own != Point::default() {
                 let (dx, dy) = (step.own.x.0, step.own.y.0);
                 crate::scroll::wheel(surface, &view, dx, dy, false, time);
