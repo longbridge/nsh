@@ -8,21 +8,27 @@ import java.util.Arrays;
  * A text in one style that fits its box is a {@code PlainLine}, without spans or line breaking. It is the same text as
  * the {@code StaticLayout} of its runs ({@code TextLayouts.prepareRuns}): its measured sizes, its line, carets, hits,
  * ranges and ink, and its pixels. So is one that is cut with an ellipsis at the end of its only line. Where a text does
- * not fit otherwise, and for any other text, that layout is still made.
+ * not fit otherwise, and for any other text, such as one that may wrap, that layout is still made.
  *
  * <p>An instrumentation on a device or emulator, built and run as {@link SelectionGeometryTest} (package
  * {@code com.longbridge.nsh.plainlinetest}). It prints {@code PASS} or {@code FAIL} per check and {@code ok} when all
  * pass.
  */
 public final class PlainLineTest extends android.app.Instrumentation {
-    private static final String[] PLAIN = {"+1,234.56", "A", "Two words", "AVATAR To. fi", "腾讯控股 00700", "ＡＢＣ，１２３",
-            "naïve café", "e\u0301 a\u030a", "Привет, мир", "ไทย ภาษา", "नमस्ते", " led, trailed ", "   ", "a\u00a0b",
-            "so\u00adft", "3 < 4 && 5 > 2", "€ £ ¥ ₿ → ✓",
-            // The longest there are ({@code PLAIN_EMS}).
-            "Fourteen chars", "八个汉字长的文字"};
+    /** Texts with no place to wrap, plain lines on any number of lines. */
+    private static final String[] PLAIN = {"+1,234.56", "(-12.34%)", "A", "股", "AVATAR,To.fi", "naïvecafé", "e\u0301a\u030a",
+            "Привет,мир", "नमस्ते", "a\u00a0b", "3<4&&5>2", "€£¥₿→✓", "2026-12-26", "12/26", "15:30:00", "well-",
+            // The longest there is ({@code PLAIN_EMS}).
+            "Fourteen_chars"};
+    /** Texts with a place to wrap, which are plain lines only on a single line. */
+    private static final String[] WRAPS = {"Two words", "AVATAR To. fi", "腾讯控股 00700", "ＡＢＣ，１２３", "naïve café",
+            "e\u0301 a\u030a", "Привет, мир", "ไทย", "ไทย ภาษา", "नमस्ते दु", "3 < 4 && 5 > 2", "€ £ ¥ ₿ → ✓", "100 shares", "买入",
+            "カナ", "한글", "BRK-B", "USD/HKD", "a\u2009b", "Fourteen chars", "八个汉字长的文字"};
     private static final String[] RUNS = {"", "two\nlines", "a\tb", "مرحبا", "שלום 12", "OK 👍", "a\u200fb", "a\u2028b", "a\u200bb",
-            // A letter and an ideograph more, and texts that are likely to wrap.
-            "Fifteen letters", "九个汉字长的文字吗", "A title that may well wrap", "一行里多半放不下的较长标题文字"};
+            // These cannot be cut either.
+            " led, trailed ", "   ", "so\u00adft",
+            // A letter more, and texts that are likely to wrap.
+            "Fifteen_letters", "A title that may well wrap", "一行里多半放不下的较长标题文字"};
     /** Longer ones, which are plain lines where they are cut on their only line. */
     private static final String[] CUT = {"A name of twenty letters or more", "长桥证券（香港）有限公司 02588", "Cache layer for the  catalogue",
             "WAVE To. AVATAR fi ffl Ty", "a\u00a0b\u00a0c no\u00a0break", "Привет, мир и все остальные", "ภาษาไทย ที่ยาวกว่ากล่อง", "नमस्ते दुनिया कैसे हो",
@@ -121,6 +127,18 @@ public final class PlainLineTest extends android.app.Instrumentation {
         }
     }
 
+    /** Every text that can be a plain line, on as many lines as it can be one. */
+    private static java.util.List<Text> plain() {
+        java.util.List<Text> all = new java.util.ArrayList<>();
+        for (String text : PLAIN) all.add(new Text(text));
+        for (String text : WRAPS) {
+            Text t = new Text(text);
+            t.maxLines = 1;
+            all.add(t);
+        }
+        return all;
+    }
+
     private static float width(long size) {
         return Float.intBitsToFloat((int) (size >>> 32));
     }
@@ -188,10 +206,11 @@ public final class PlainLineTest extends android.app.Instrumentation {
     }
 
     private static String sameAsRuns() {
-        for (String text : PLAIN) for (float density : new float[] {2, 2.625f, 2.75f, 3.5f}) {
+        for (Text plain : plain()) for (float density : new float[] {2, 2.625f, 2.75f, 3.5f}) {
             for (float size : new float[] {9.5f, 12, 15, 17.3f, 28}) for (float height : new float[] {0, 0.8f, 1.2f, 1.47f}) {
                 for (int align : ALIGNS) {
-                    Text t = new Text(text);
+                    Text t = new Text(plain.text);
+                    t.maxLines = plain.maxLines;
                     t.density = density;
                     t.size = size;
                     t.lineHeight = size * height;
@@ -206,9 +225,10 @@ public final class PlainLineTest extends android.app.Instrumentation {
     }
 
     private static String styles() {
-        for (String text : PLAIN) for (int weight : new int[] {100, 400, 500, 700, 900}) for (int italic = 0; italic < 2; italic++) {
+        for (Text plain : plain()) for (int weight : new int[] {100, 400, 500, 700, 900}) for (int italic = 0; italic < 2; italic++) {
             for (int style = 0; style < 11; style++) {
-                Text t = new Text(text);
+                Text t = new Text(plain.text);
+                t.maxLines = plain.maxLines;
                 t.weight = weight;
                 t.flags = italic;
                 t.align = TextLayouts.ALIGN_RIGHT;
@@ -268,6 +288,7 @@ public final class PlainLineTest extends android.app.Instrumentation {
 
     private static String cut() {
         java.util.List<String> texts = new java.util.ArrayList<>(Arrays.asList(PLAIN));
+        texts.addAll(Arrays.asList(WRAPS));
         texts.addAll(Arrays.asList(CUT));
         int all = 0, spaces = 0;
         for (String text : texts) for (int style = 0; style < 7; style++) {
@@ -326,11 +347,17 @@ public final class PlainLineTest extends android.app.Instrumentation {
 
     private static String otherTexts() {
         for (String text : RUNS) if (!fromRuns(new Text(text))) return "\"" + text + "\" is a plain line";
-        Text leftToRight = new Text("Two words");
+        for (String text : WRAPS) for (int lines = 0; lines < 3; lines++) for (int ellipsize = 0; ellipsize < 4; ellipsize++) {
+            Text t = new Text(text);
+            t.maxLines = lines;
+            t.ellipsize = ellipsize;
+            if (fromRuns(t) == (lines == 1 && ellipsize == 0)) return t + (fromRuns(t) ? " is not a plain line" : " is a plain line");
+        }
+        Text leftToRight = new Text("Two_words");
         leftToRight.align = 1 << 4;
         if (fromRuns(leftToRight)) return "a text written from left to right is not a plain line";
         for (int style = 0; style < 12; style++) {
-            Text t = new Text("Two words");
+            Text t = new Text("Two_words");
             if (style == 0) t.spacing = 1;
             if (style == 1) t.indent = 4;
             if (style == 2) t.flags = 2;
@@ -369,7 +396,7 @@ public final class PlainLineTest extends android.app.Instrumentation {
     private static boolean fromRuns(int[] runs) {
         float[] floats = new float[runs.length / 12 * 9];
         for (int i = 0; i < floats.length; i += 9) floats[i] = 15;
-        return TextLayouts.prepare("Two words", runs, floats, new String[0], TextLayouts.ALIGN_LEFT, 0, 0, 2.625f, 0, 0, 0,
+        return TextLayouts.prepare("Two_words", runs, floats, new String[0], TextLayouts.ALIGN_LEFT, 0, 0, 2.625f, 0, 0, 0,
                 0, 0, new float[0], null, 400, false, 15, 0) instanceof TextLayouts.Prepared;
     }
 

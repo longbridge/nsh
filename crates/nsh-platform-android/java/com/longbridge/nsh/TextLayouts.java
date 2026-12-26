@@ -870,9 +870,9 @@ final class TextLayouts {
     }
 
     /**
-     * Texts about this many times as wide as their font is high, or wider, often wrap. Their runs are prepared at once,
-     * on the text workers, and not on the engine thread once the box is known. Not those a plain line cuts itself
-     * ({@link #cuts}).
+     * Texts about this many times as wide as their font is high, or wider, often do not fit. Their runs are prepared at
+     * once, on the text workers, and not on the engine thread once the box is known. So are those of a text that has a
+     * place to wrap ({@link #wraps}), but not of one a plain line cuts itself ({@link #cuts}).
      */
     private static final int PLAIN_EMS = 8;
     /** The most characters of a text a plain line cuts itself: each one's advance is kept for it. */
@@ -893,9 +893,24 @@ final class TextLayouts {
     }
 
     /**
+     * Whether a text may wrap at its character {@code i}: at a space, a soft hyphen, a hyphen or slash before a letter,
+     * or anywhere in the scripts that wrap without spaces. Whether it does is up to {@code StaticLayout}: this only says
+     * whose runs to prepare at once.
+     */
+    private static boolean wraps(String text, int i) {
+        char c = text.charAt(i);
+        if (c == ' ' || c == '\u00ad' || (c >= 0x2000 && c <= 0x200a && c != 0x2007)) return true;
+        if (c == '-' || c == '/') return i + 1 < text.length() && Character.isLetter(text.charAt(i + 1));
+        // Thai and Lao, Burmese, Hangul's letters, Khmer, then ideographs, kana and Hangul.
+        return ((c >= 0x0e00 && c <= 0x0eff) || (c >= 0x1000 && c <= 0x109f) || (c >= 0x1100 && c <= 0x11ff)
+                || (c >= 0x1780 && c <= 0x17ff) || c >= 0x2e80) && text.length() > 1;
+    }
+
+    /**
      * Whether a text can be a {@link PlainLine}: one run of a style a paint holds, left to right without looking
      * (Android's own test, {@code TextUtils.couldAffectRtl}, which takes surrogates for right to left), and nothing
-     * that breaks or moves its line. {@code cuts}: it cuts itself where it does not fit ({@link #cuts}).
+     * that breaks or moves its line. {@code cuts}: it cuts itself where it does not fit ({@link #cuts}). One that does
+     * not is a plain line only when it is short and has no place to wrap.
      */
     private static boolean plain(String text, int[] ints, float[] floats, int align, float indent,
                                  float[] attachments, boolean cuts) {
@@ -917,9 +932,10 @@ final class TextLayouts {
                 // Fullwidth forms are left to right.
                 if (c < 0xff00 || c > 0xffef) return false;
             }
-            // Hangul, kana and ideographs are an em wide. Symbols above U+1100 count as one too: at worst a text that
-            // would fit is laid out from its runs.
-            if (!cuts) ems += c >= 0x1100 ? 1 : 0.55f;
+            if (cuts) continue;
+            if (wraps(text, i)) return false;
+            // Symbols are up to an em wide: at worst a text that would fit is laid out from its runs.
+            ems += c >= 0x1100 ? 1 : 0.55f;
         }
         return cuts || ems <= PLAIN_EMS;
     }
