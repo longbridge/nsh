@@ -216,14 +216,14 @@ pub(crate) fn add_config(
 /// the app (`runtime`) checks one at its first start: an extension of this
 /// app, signed by a key its `extensions.roots` certify, for an API it offers.
 fn shipped_extensions(dir: &Path, runtime: &Config) -> anyhow::Result<Vec<PathBuf>> {
-    map_shipped_extensions(dir, runtime, |path, _| path)
+    map_shipped_extensions(dir, Some(runtime), |path, _| path)
 }
 
 /// Native hosts ship the files. The web packager needs the verified contents
 /// of those same files, without reading or trusting them a second time.
 pub(crate) fn map_shipped_extensions<T>(
     dir: &Path,
-    runtime: &Config,
+    runtime: Option<&Config>,
     mut map: impl FnMut(PathBuf, nsh_package::VerifiedPackage) -> T,
 ) -> anyhow::Result<Vec<T>> {
     let Ok(entries) = fs::read_dir(dir.join(SHIPPED_EXTENSIONS)) else {
@@ -238,7 +238,12 @@ pub(crate) fn map_shipped_extensions<T>(
     if packages.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(extensions) = &runtime.extensions else {
+    let Some(Config {
+        id,
+        extensions: Some(extensions),
+        ..
+    }) = runtime
+    else {
         bail!(
             "{}: the app ships extension packages but declares no extension API (nsh.json \"extensions\")",
             dir.join(SHIPPED_EXTENSIONS).display()
@@ -258,11 +263,10 @@ pub(crate) fn map_shipped_extensions<T>(
         let Some(extension) = &verified.extension else {
             bail!("{file} is a package of an app, not an extension");
         };
-        if extension.host != runtime.id {
+        if &extension.host != id {
             bail!(
-                "{file} is an extension of {}, the app is {}",
-                extension.host,
-                runtime.id
+                "{file} is an extension of {}, the app is {id}",
+                extension.host
             );
         }
         if !extensions.api.accepts(extension.api) {

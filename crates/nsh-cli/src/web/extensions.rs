@@ -54,13 +54,14 @@ pub(super) fn add(
     built: &mut Built,
 ) -> anyhow::Result<Shipped> {
     let mut shipped = Shipped::default();
-    if config.extensions.is_none() {
-        return Ok(shipped);
-    }
-    let Some(runtime) = updater::runtime_config(config, id)? else {
-        return Ok(shipped);
+    // Web apps need no updater. Still check for packages when the app
+    // declares no extension API, so they cannot be silently left out.
+    let runtime = if config.extensions.is_some() {
+        updater::runtime_config(config, id)?
+    } else {
+        None
     };
-    let packages = updater::map_shipped_extensions(dir, &runtime, |_, package| package)?;
+    let packages = updater::map_shipped_extensions(dir, runtime.as_ref(), |_, package| package)?;
     if packages.is_empty() {
         return Ok(shipped);
     }
@@ -201,7 +202,16 @@ mod tests {
         built.capabilities = Some(Capabilities::default());
         let load = |built: &mut Built| add(&dir, &config, host, &[], built);
         assert!(load(&mut built).unwrap().list.is_empty());
+        let plain = AppConfig::default();
+        assert!(
+            add(&dir, &plain, host, &[], &mut built)
+                .unwrap()
+                .list
+                .is_empty()
+        );
         write("tools.nshpkg", package(tools, 1, code).part("editor"));
+        let error = add(&dir, &plain, host, &[], &mut built).unwrap_err();
+        assert!(error.to_string().contains("declares no extension API"));
         assert!(format!("{:#}", load(&mut built).unwrap_err()).contains("editor"));
         write(
             "tools.nshpkg",

@@ -23,7 +23,7 @@
 const app = JSON.parse(document.getElementById("nsh-app").textContent);
 const url = (path) => new URL(path, document.baseURI).href;
 for (const key of ["wasm", "glue", "code", "host"]) if (app[key]) app[key] = url(app[key]);
-for (const urls of [app.assets, app.data, app.chunks]) for (const key in urls) urls[key] = url(urls[key]);
+for (const urls of [app.assets, app.data, app.chunks, app.imports]) for (const key in urls) urls[key] = url(urls[key]);
 for (const name in app.sides) app.sides[name].url = url(app.sides[name].url);
 const status = document.getElementById("status");
 const fonts = new Map();
@@ -133,7 +133,7 @@ try {
   const params = served ? JSON.parse(served.textContent) : undefined;
   await entrySides;
   if (app.rust) player.runRust();
-  else await player.runModule(app.code, { capabilities: app.capabilities ?? "", appId: app.id ?? "", chunks: app.chunks, extensions: app.extensions, nativeExports: app.nativeExports, linked: app.linked, params });
+  else await player.runModule(app.code, { ...app, capabilities: app.capabilities ?? "", appId: app.id, params });
   if (status.className !== "failed") status.hidden = true;
   player.preloadSides(app.sides);
 } catch (err) {
