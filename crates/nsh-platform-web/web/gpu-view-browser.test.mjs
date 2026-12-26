@@ -145,7 +145,7 @@ test('a GPU view draws its renderer\'s frames into a WebGPU canvas in its rounde
     }
   });
 
-test('a renderer that starts to animate while it renders a change gets its next frames',
+test('a renderer can start animating in render and schedule its last frame after stopping',
   { skip: (!chromium || !site) && 'needs NSH_GPU_VIEW_SITE (a packaged tests/web/gpu-view) and a Chromium' }, async () => {
     const server = await serve(site);
     try {

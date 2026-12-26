@@ -49,6 +49,9 @@ struct Runtime {
     frame_requested: Cell<bool>,
     /// The `requestAnimationFrame` callback, made once.
     on_frame: RefCell<Option<OnFrame>>,
+    /// One timer for the earliest request among the visible renderers.
+    timer: Cell<Option<i32>>,
+    on_timer: RefCell<Option<Closure<dyn FnMut()>>>,
     /// Renderer generations: a waker of a replaced renderer does nothing.
     generation: Cell<u64>,
 }
@@ -81,6 +84,7 @@ struct View {
     hidden: bool,
     dirty: bool,
     made: Instant,
+    next_frame: Option<Instant>,
 }
 
 impl View {
@@ -97,6 +101,8 @@ thread_local! {
         woken: RefCell::default(),
         frame_requested: Cell::new(false),
         on_frame: RefCell::default(),
+        timer: Cell::default(),
+        on_timer: RefCell::default(),
         generation: Cell::new(0),
     }));
 }
@@ -235,6 +241,39 @@ impl Runtime {
         }
     }
 
+    fn cancel_timer(&self) {
+        if let Some(id) = self.timer.take()
+            && let Some(window) = web_sys::window()
+        {
+            window.clear_timeout_with_handle(id);
+        }
+    }
+
+    fn request_at(&'static self, at: Instant) {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let delay = at.saturating_duration_since(Instant::now());
+        if delay.is_zero() {
+            self.request_frame();
+            return;
+        }
+        let mut on_timer = self.on_timer.borrow_mut();
+        let callback = on_timer.get_or_insert_with(|| {
+            Closure::new(move || {
+                self.timer.set(None);
+                self.request_frame();
+            })
+        });
+        let ms = (delay.as_secs_f64() * 1000.0).ceil() as i32;
+        if let Ok(id) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            callback.as_ref().unchecked_ref(),
+            ms,
+        ) {
+            self.timer.set(Some(id));
+        }
+    }
+
     /// Renders view `id` at once, when it can be: its canvas was just
     /// resized, which clears it, and the next animation frame would come
     /// after the browser painted it blank.
@@ -270,7 +309,9 @@ impl Runtime {
         let Some(gpu) = self.ready() else { return };
         let woken = std::mem::take(&mut *self.woken.borrow_mut());
         let mut events: Vec<(NodeId, GpuEvent)> = Vec::new();
+        self.cancel_timer();
         let mut again = false;
+        let mut next: Option<Instant> = None;
         {
             let mut views = self.views.borrow_mut();
             for (id, generation) in woken {
@@ -285,7 +326,11 @@ impl Runtime {
                     continue;
                 }
                 if !(view.dirty || view.animating()) {
-                    continue;
+                    let Some(at) = view.next_frame else { continue };
+                    if at > Instant::now() {
+                        next = Some(next.map_or(at, |t| t.min(at)));
+                        continue;
+                    }
                 }
                 let mut out = Vec::new();
                 if render(&gpu, view, &mut out) {
@@ -298,6 +343,9 @@ impl Runtime {
                 // Asked again: a renderer may start or stop animating as it
                 // renders.
                 again |= view.animating();
+                if let Some(at) = view.next_frame {
+                    next = Some(next.map_or(at, |t| t.min(at)));
+                }
                 events.extend(out.into_iter().map(|e| (id, e)));
             }
         }
@@ -320,6 +368,8 @@ impl Runtime {
                 self.attach(id);
             }
             self.request_frame();
+        } else if let Some(at) = next {
+            self.request_at(at);
         }
     }
 }
@@ -391,6 +441,9 @@ fn render(gpu: &Gpu, view: &mut View, events: &mut Vec<GpuEvent>) -> bool {
         events,
     ));
     renderer.render(&mut frame);
+    view.next_frame = renderer
+        .next_frame()
+        .and_then(|time| view.made.checked_add(time));
     let on_gpu_done = frame.take_on_gpu_done();
     gpu.queue.submit([encoder.finish()]);
     gpu.queue.present(texture);
@@ -416,6 +469,7 @@ impl WebGpuViews for Runtime {
     fn clear(&self) {
         // Keep the device and the generation counter: old wakers must
         // never target a new renderer with the same node id.
+        self.cancel_timer();
         self.views.take();
         self.woken.borrow_mut().clear();
     }
@@ -424,7 +478,14 @@ impl WebGpuViews for Runtime {
         // SAFETY of `'static`: the runtime is leaked once per thread.
         let this: &'static Runtime = RUNTIME.with(|rt| *rt);
         let Some(source) = source else {
-            this.views.borrow_mut().remove(&id);
+            if this
+                .views
+                .borrow_mut()
+                .remove(&id)
+                .is_some_and(|v| v.next_frame.is_some())
+            {
+                this.request_frame();
+            }
             return;
         };
         let generation = this.generation.get() + 1;
@@ -444,11 +505,13 @@ impl WebGpuViews for Runtime {
                 hidden: false,
                 dirty: true,
                 made: Instant::now(),
+                next_frame: None,
             });
             view.renderer = renderer;
             view.generation = generation;
             view.prepared = false;
             view.made = Instant::now();
+            view.next_frame = None;
             view.dirty = true;
         }
         this.request_device();
@@ -513,9 +576,7 @@ impl WebGpuViews for Runtime {
         if let Some(view) = this.views.borrow_mut().get_mut(&id) {
             view.hidden = hidden;
         }
-        if !hidden {
-            this.request_frame();
-        }
+        this.request_frame();
     }
 
     fn set_event_sink(&self, sink: EventSink) {

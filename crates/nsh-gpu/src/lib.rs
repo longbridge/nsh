@@ -118,6 +118,17 @@ pub trait GpuRenderer: Send + 'static {
         false
     }
 
+    /// When to draw one more frame, on the same clock as [`GpuFrame::time`].
+    /// For example, a clock that just showed second 12 can ask for second
+    /// 13. A time already reached asks for the next display frame.
+    ///
+    /// Called after rendering. A change or a wake can draw sooner; the new
+    /// request replaces the old one. `None` (the default) cancels it.
+    /// [`Self::animating`] takes precedence.
+    fn next_frame(&self) -> Option<Duration> {
+        None
+    }
+
     /// Encodes a frame into [`GpuFrame::target`].
     fn render(&mut self, frame: &mut GpuFrame<'_>);
 }

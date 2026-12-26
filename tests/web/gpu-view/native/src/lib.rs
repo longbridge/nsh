@@ -3,6 +3,8 @@
 //! does too, and takes a few more frames after each change, which it only
 //! asks for while rendering.
 
+use std::time::Duration;
+
 use nsh_core::{JsonValue, prelude::*};
 use nsh_gpu::{GpuFrame, GpuRegistry, GpuRenderer, wgpu};
 
@@ -51,6 +53,7 @@ struct Settle {
     color: String,
     changed: bool,
     remaining: u32,
+    last: Option<Duration>,
 }
 
 impl GpuRenderer for Settle {
@@ -65,7 +68,12 @@ impl GpuRenderer for Settle {
     }
 
     fn animating(&self) -> bool {
-        self.remaining > 0
+        self.remaining > 1
+    }
+
+    // Stop animating one frame early. Only the timer can finish the sequence.
+    fn next_frame(&self) -> Option<Duration> {
+        self.last
     }
 
     fn render(&mut self, frame: &mut GpuFrame<'_>) {
@@ -73,6 +81,7 @@ impl GpuRenderer for Settle {
             self.remaining = SETTLE_FRAMES;
         }
         self.remaining = self.remaining.saturating_sub(1);
+        self.last = (self.remaining == 1).then(|| frame.time() + Duration::from_millis(100));
         clear(frame, &self.color);
         frame.emit(
             "drawn",

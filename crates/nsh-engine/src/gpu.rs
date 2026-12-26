@@ -791,6 +791,7 @@ struct RenderView {
     /// `None` too once it panicked ([`Self::call`]).
     renderer: Option<Renderer>,
     made: Instant,
+    next_frame: Option<Instant>,
     pixels: (u32, u32),
     scale: f32,
     /// Something changed since its last frame.
@@ -830,6 +831,7 @@ impl RenderView {
                     "GPU views: view {view}'s renderer panicked in `{method}` and draws no more: {message}"
                 );
                 self.renderer = None;
+                self.next_frame = None;
                 // `dirty` stays: a collapsed view's frame is still to clear.
                 self.shared.waker_gen.fetch_add(1, Ordering::AcqRel);
                 self.shared.external_dirty.store(false, Ordering::Release);
@@ -937,12 +939,19 @@ impl Drop for Worker {
     }
 }
 
+enum Wait {
+    /// Only after the last GPU callback.
+    Idle(Duration),
+    /// Even while polling GPU callbacks.
+    Frame(Instant),
+}
+
 /// Waits for the next render-thread command. While `on_gpu_done` callbacks are
 /// pending on a live device, polls with bounded exponential backoff
 /// (`2 -> 4 -> 8 -> 16 -> max_backoff_ms`) until every pending callback has run
 /// or the device is lost, so long GPU submissions never lose callbacks even
-/// after the display clock stops. With none pending, `idle` bounds the wait:
-/// `Err(Timeout)` when no command came for that long. `Err(Disconnected)` once
+/// after the display clock stops. A frame deadline also bounds this polling;
+/// the idle timeout starts only once polling stops. `Err(Disconnected)` once
 /// the main thread's side is gone.
 fn recv_next_command(
     rx: &mpsc::Receiver<Command>,
@@ -950,15 +959,28 @@ fn recv_next_command(
     device_lost: Option<&AtomicBool>,
     poll_backoff_ms: &mut u64,
     max_backoff_ms: u64,
-    idle: Option<Duration>,
+    wait: Option<Wait>,
     mut poll_device: impl FnMut(),
 ) -> Result<Command, mpsc::RecvTimeoutError> {
     loop {
+        let remaining = match wait {
+            Some(Wait::Frame(at)) => Some(
+                at.checked_duration_since(Instant::now())
+                    .ok_or(mpsc::RecvTimeoutError::Timeout)?,
+            ),
+            Some(Wait::Idle(idle)) => Some(idle),
+            None => None,
+        };
         let should_poll = device_lost.is_some_and(|lost| !lost.load(Ordering::Acquire))
             && pending_gpu_done.load(Ordering::Acquire) > 0;
         if should_poll {
             let before = pending_gpu_done.load(Ordering::Acquire);
-            match rx.recv_timeout(Duration::from_millis(*poll_backoff_ms)) {
+            let poll = Duration::from_millis(*poll_backoff_ms);
+            let timeout = match (wait.as_ref(), remaining) {
+                (Some(Wait::Frame(_)), Some(left)) => left.min(poll),
+                _ => poll,
+            };
+            match rx.recv_timeout(timeout) {
                 Ok(cmd) => {
                     *poll_backoff_ms = 2;
                     return Ok(cmd);
@@ -976,8 +998,8 @@ fn recv_next_command(
             }
         } else {
             *poll_backoff_ms = 2;
-            return match idle {
-                Some(idle) => rx.recv_timeout(idle),
+            return match remaining {
+                Some(left) => rx.recv_timeout(left),
                 None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
             };
         }
@@ -1000,16 +1022,31 @@ fn run(
     // `None`: closed; `Some(None)`: there is no GPU.
     let mut opened: Option<Option<Device>> = None;
     let mut pending_gpu_done = Arc::new(AtomicUsize::new(0));
+    let notify = || {
+        let cb = wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    };
     let mut poll_backoff_ms: u64 = 2;
     loop {
         let device = opened.as_ref().and_then(Option::as_ref);
+        let wait = if views.is_empty() && opened.is_some() {
+            Some(Wait::Idle(idle_device))
+        } else {
+            views
+                .values()
+                .filter_map(|v| v.next_frame)
+                .min()
+                .map(Wait::Frame)
+        };
         let first = match recv_next_command(
             rx,
             &pending_gpu_done,
             device.map(|d| d.lost.as_ref()),
             &mut poll_backoff_ms,
             32,
-            (views.is_empty() && opened.is_some()).then_some(idle_device),
+            wait,
             || {
                 if let Some(device) = device {
                     let _ = device.device.poll(wgpu::PollType::Poll);
@@ -1017,6 +1054,18 @@ fn run(
             },
         ) {
             Ok(command) => command,
+            Err(mpsc::RecvTimeoutError::Timeout) if !views.is_empty() => {
+                let now = Instant::now();
+                for view in views.values_mut() {
+                    if view.next_frame.is_some_and(|at| at <= now) {
+                        view.next_frame = None;
+                        view.dirty = true;
+                        view.shared.due.store(true, Ordering::SeqCst);
+                    }
+                }
+                notify();
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 publish(shown, Opened::Closed);
                 opened = None;
@@ -1073,10 +1122,7 @@ fn run(
             ready = true;
         }
         if ready {
-            let cb = wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            if let Some(cb) = cb {
-                cb();
-            }
+            notify();
         }
     }
 }
@@ -1095,6 +1141,7 @@ fn apply(
                 shared,
                 renderer: None,
                 made: Instant::now(),
+                next_frame: None,
                 pixels: (0, 0),
                 scale: 1.0,
                 dirty: true,
@@ -1117,6 +1164,7 @@ fn apply(
                 presenter(None);
             }
             view.made = Instant::now();
+            view.next_frame = None;
             view.dirty = true;
             view.shared.external_dirty.store(false, Ordering::Release);
             if let Some(device) = device
@@ -1401,6 +1449,13 @@ fn render(
     }
     view.dirty = false;
     view.update_due();
+    view.next_frame = if view.shared.due.load(Ordering::Acquire) {
+        None
+    } else {
+        view.call("next_frame", |r| r.next_frame())
+            .flatten()
+            .and_then(|time| view.made.checked_add(time))
+    };
     // Nothing for the main thread to show.
     !presented
 }
@@ -2195,6 +2250,57 @@ mod tests {
             frames,
             gpu_done,
         }
+    }
+
+    #[test]
+    fn next_frame_wakes_a_sleeping_host_once() {
+        struct Clock {
+            times: mpsc::Sender<Duration>,
+            next: Option<Duration>,
+        }
+
+        impl GpuRenderer for Clock {
+            fn render(&mut self, frame: &mut GpuFrame<'_>) {
+                self.next = if self.next.is_none() {
+                    Some(frame.time() + Duration::from_millis(150))
+                } else {
+                    None
+                };
+                self.times.send(frame.time()).unwrap();
+            }
+
+            fn next_frame(&self) -> Option<Duration> {
+                self.next
+            }
+        }
+
+        let mut views = GpuViews::new(PixelFormat::Rgba);
+        let (times, frames) = mpsc::channel();
+        let (wake, wakes) = mpsc::channel();
+        views.on_ready(move || {
+            let _ = wake.send(());
+        });
+        views.set(
+            1,
+            Some(nsh_gpu::renderer_source(move || Clock {
+                times: times.clone(),
+                next: None,
+            })),
+        );
+        views.set_size(1, size(px(2.0), px(2.0)), 1.0);
+        if !wait_for_frame(&mut views) {
+            eprintln!("no GPU: skipped");
+            return;
+        }
+        let first = frames.try_recv().unwrap();
+        // No ticks until the deadline wakes the host. Ignore the notification
+        // for the first frame, which can also be in the channel.
+        while !views.wants_frame() {
+            wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        assert!(wait_for_frame(&mut views));
+        assert!(frames.try_recv().unwrap() >= first + Duration::from_millis(150));
+        assert!(!views.wants_frame());
     }
 
     #[test]

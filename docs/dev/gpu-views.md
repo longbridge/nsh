@@ -10,7 +10,7 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
 ## The pieces
 
 - **`nsh-gpu`** is what an app's crate depends on: the `GpuRenderer` trait (`prepare`, `set_prop`,
-  `set_animated_number` / `set_animated_color`, `animating`, `render`), `GpuContext` (device, queue, original
+  `set_animated_number` / `set_animated_color`, `animating`, `next_frame`, `render`), `GpuContext` (device, queue, original
   adapter and instance, cloneable `GpuWaker` via `waker()`), `GpuFrame` (device, queue, target view, format, pixel size, scale, time, encoder, `emit`,
   `on_gpu_done`), and the registration: `GpuRegistry::gpu_renderer(name, make)` on a UI
   set's `Registry` (from its `#[native_module]` function), `GpuViewExt::renderer(make)` on a Rust `gpu_view()`. It
@@ -42,6 +42,10 @@ handle) and `crates/nsh-engine/src/gpu.rs` (the runtime) are the reference; this
   next tick: the main thread never waits for the GPU or a renderer. Events the renderer emits come back with
   `take_events` and reach the view's `NativeEvent` listeners. A surface left without views closes its device after a
   while and gives its memory back; the next view opens another, so a renderer never relies on an earlier one's device.
+  A renderer that knows when it will next change returns that time from `next_frame` after rendering,
+  on the clock of `GpuFrame::time`. Each render replaces the request. The native render thread bounds its
+  command wait (including GPU polling) by the earliest deadline and wakes the host when it expires. The
+  browser uses one timeout to restart the display clock when no visible view is animating.
   Renderers that are driven by external threads (such as a media clock or off-screen producer) clone
   [`GpuContext::waker`] in `prepare` and call `GpuWaker::wake()` to schedule a single frame on demand without setting
   `animating() == true`; multiple wakes before the next render coalesce into
