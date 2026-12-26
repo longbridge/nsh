@@ -59,6 +59,10 @@ and installs as the app quits without asking. Without it, for a "Check for Updat
 that the app is up to date or that the check failed. It resolves once the prompt shows or there is nothing to show, and
 never rejects.
 
+The menu item works at any time. While another check runs (the one at startup, on a slow network), the prompt waits for
+it and then checks; choosing the item again meanwhile gives one answer. While an update downloads or installs, the
+prompt's window comes back to the front, or an alert says that an update is in progress.
+
 ```tsx
 promptForUpdate({ quiet: true }); // at startup
 <Button onPress={() => promptForUpdate()}><Text>Check for Updates…</Text></Button>;
@@ -411,8 +415,9 @@ not update.
 
 ## Calls in progress
 
-One check, download or install runs at a time: calling any of them while another is in progress rejects. Disable the
-button while one runs.
+One check, download or install runs at a time. A call made while a check runs waits for it to end, so a check at startup
+does not get in the way of the user's own. A call made while a download or an install runs rejects: disable the button
+while one runs.
 
 ```tsx
 import { openUrl, signal } from "nsh";
