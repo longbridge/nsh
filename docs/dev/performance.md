@@ -2637,34 +2637,34 @@ cargo test -p nsh-core --release bench_ticking_labels -- --ignored --nocapture
 
 ## Plain lines of text (Android)
 
-A text in one style that fits its box on one line is a `TextLayouts.PlainLine`: measured once and drawn with one
-`Canvas.drawText`, without spans, `PrecomputedText` or `StaticLayout`. Only Java changes: the ops and mount items of a
-commit are the same.
+A text in one style that fits its box on one line, or is cut off with an ellipsis at the end of its only line, is a
+`TextLayouts.PlainLine`: measured once and drawn with one `Canvas.drawText`, without spans, `PrecomputedText` or
+`StaticLayout`. Only Java changes: the ops and mount items of a commit are the same.
 
-Against `4e741f256`, 2026-12-26, release runtime, in an app that is not debuggable (a debuggable one takes about 1.9
-times as long on the Redmi, in one run) and is compiled ahead of time (`cmd package compile`, `-m speed`, and `-m
-everything` on the Huawei, which skips `speed`), in turn with two packages of `main`: ms from an update to Android's
-frame commit callback, with 95% intervals, 20 runs of four openings without the first, each page opened from a native
-one in a new `NshView`. The last three pages are stress tests of 240 texts:
+Against `64ccb79c3`, 2026-12-26, release runtime, in an app that is not debuggable (a debuggable one takes about 1.9
+times as long on the Redmi, in one run) and is compiled ahead of time (`cmd package compile -m speed`), in turn with
+two packages of `main`: ms from an update to Android's frame commit callback, with 95% intervals, 20 runs of four
+openings without the first, each page opened from a native one in a new `NshView`. The last four pages are stress tests
+of 240 texts:
 
-| Page | Honor BKQ-AN00, Android 17: before | Change | 95% | Redmi 26020RN1AC, Android 16: before | Change | 95% | Huawei WLZ-AL10, Android 12: before | Change | 95% |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 holdings rows, 176 texts | 59.1 | −8.0 (−14%) | −9.0 to −7.0 | 223.0 | −66.1 (−30%) | −68.1 to −64.2 | 208.8 | −16.7 (−8%) | −19.5 to −14.0 |
-| 16 watchlist rows, 64 texts | 22.5 | +0.4 (+2%) | −0.8 to 1.6 | 34.9 | −5.6 (−16%) | −6.7 to −4.5 | 63.9 | −3.8 (−6%) | −6.2 to −1.4 |
-| 40 cards, 80 texts | 26.6 | −0.1 (−0.3%) | −1.5 to 1.3 | 47.6 | −4.1 (−9%) | −5.3 to −2.9 | 75.3 | −4.3 (−6%) | −7.1 to −1.5 |
-| Two lines | 48.3 | +0.2 (+0.4%) | −0.9 to 1.3 | 167.7 | +1.8 (+1%) | −1.3 to 4.8 | 173.9 | +1.7 (+1.0%) | −2.9 to 6.2 |
-| Names of 20 characters, cut off | 34.9 | −0.7 (−2%) | −1.7 to 0.3 | 101.5 | +0.6 (+0.6%) | −2.0 to 3.1 | 138.4 | +2.1 (+2%) | −1.9 to 6.2 |
-| Names of 14 characters, cut off | 34.0 | +1.3 (+4%) | 0.2 to 2.5 | 100.0 | +7.7 (+8%) | 5.4 to 10.0 | 136.9 | +6.9 (+5%) | 3.3 to 10.5 |
+| Page | Honor BKQ-AN00, Android 17: before | Change | 95% | Redmi 26020RN1AC, Android 16: before | Change | 95% |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 holdings rows, 176 texts | 59.2 | −14.1 (−24%) | −15.0 to −13.2 | 224.0 | −99.6 (−44%) | −101.3 to −97.9 |
+| 16 watchlist rows, 64 texts | 21.9 | −1.8 (−8%) | −3.1 to −0.5 | 35.2 | −9.7 (−28%) | −10.6 to −8.8 |
+| 40 cards, 80 texts | 25.9 | +0.9 (+4%) | −0.1 to 2.0 | 46.9 | −6.0 (−13%) | −7.2 to −4.8 |
+| Names of 14 characters, cut off | 34.2 | −6.2 (−18%) | −7.5 to −4.9 | 101.5 | −48.8 (−48%) | −50.1 to −47.5 |
+| Names of 20 characters, cut off | 35.5 | −7.8 (−22%) | −9.5 to −6.0 | 101.1 | −46.4 (−46%) | −47.5 to −45.3 |
+| Names of 14 characters, on two lines | 35.3 | +2.9 (+8%) | 1.7 to 4.2 | 134.3 | +5.2 (+4%) | 2.3 to 8.0 |
+| Texts of about 45 characters, on two lines | 48.8 | −0.4 (−0.8%) | −2.3 to 1.5 | 166.8 | +2.2 (+1%) | −1.0 to 5.3 |
 
-Texts longer than `PLAIN_EMS` keep the path they had. One under it that does not fit is prepared again on the engine
-thread alone, once its box is known, and not on the four threads that prepare a batch: that is what the names of 14
-characters show. Of 240 such names, preparing took 10 ms instead of 30 on the Redmi, and what follows until they are
-laid out 66 ms instead of 37 (an earlier batch: just installed, pages in turn in one view).
+Texts longer than `PLAIN_EMS` that a plain line cannot cut keep the path they had. One under it that does not fit and
+cannot be cut is prepared again on the engine thread alone, once its box is known, and not on the four threads that
+prepare a batch: that is what the names of 14 characters on two lines show.
 
 Measure a page opened on its own as well as pages in turn in one view. In turn, after pages of plain lines, the page of
-two lines took 8.4 ms (5%) longer on the Huawei, though it runs the same code. A trace of the names of 20 characters,
-which are slower in the same way there, shows as many CPU cycles: the text workers had had less to do on the page
-before, and ran at 17 to 19% lower frequencies.
+texts of 45 characters took 8.4 ms (5%) longer on a Huawei WLZ-AL10 with Android 12, though it runs the same code (an
+earlier revision, which did not cut lines itself). A trace of another page that was slower in the same way there shows
+as many CPU cycles: the text workers had had less to do on the page before, and ran at 17 to 19% lower frequencies.
 
 ## The engine's turn under a stream of messages
 
