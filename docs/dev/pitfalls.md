@@ -690,6 +690,21 @@ Things that were found the hard way. Read the section of the area you change bef
   on, and a layout from such a builder breaks lines by the glyphs' ink, wider than the advances text is measured by
   ("Wor" / "k"): `TextLayouts` sets both to false on every builder (`examples/gallery/tests/text-bounds.test.tsx`, on a
   device with `--target android`).
+- **Android, plain lines**: a text in one style that fits its box on one line (most labels and numbers) is a
+  `TextLayouts.PlainLine`: a `Layout` over the `String` with the style in its paint, without spans, `PrecomputedText`
+  or line breaking. What a layout's text says must therefore not depend on its spans being there: check
+  `instanceof Spanned`. A style that a run gets by a span needs its place in both; `PlainLineTest` compares the two.
+  `TextLayouts.plain` says which texts can be one. `prepareRuns` lays out the others, and a plain text whose box is
+  too narrow, unless it cuts itself. A text that is likely to wrap (`PLAIN_EMS`) and that cannot cut itself is not
+  one: its runs would be prepared once its box is known, on the engine thread alone, and not on the text workers with
+  the others. Its paint has the size drawn, in whole pixels; `onTextLayout`'s cap and x heights are of the size asked
+  for (`fontSize`).
+- **Android, plain lines that are cut**: a text of up to `CUT_LENGTH` characters on a single line with an end ellipsis
+  stays a plain line where it does not fit. `Plain.cut` finds the cut from the characters' advances as `StaticLayout`
+  does, with the ellipsis measured in the size asked for and drawn in the whole one. A change to how `Prepared.build`
+  cuts needs the same there. The layout's text is then the cut one, filled up with U+FEFF to the length of the whole,
+  as `StaticLayout`'s. Measure a `Layout` before the UI thread has it: `getLineWidth` writes to the paint that
+  `draw` uses.
 - **Android, text hit testing**: `Layout.getOffsetForHorizontal` stops before the last cluster of a wrapped (non-last)
   line, so a hit past its end is snapped to the line's end (`TextLayouts.hitTest`, upstream); `getSelectionPath` adds
   margin rectangles when a range ends at a wrapped line's end, so range boxes come from the run's carets

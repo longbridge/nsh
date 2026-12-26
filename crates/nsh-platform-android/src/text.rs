@@ -1,9 +1,10 @@
 //! `StaticLayout` text engine, driven through JNI on the engine thread:
 //! `TextLayouts.prepare` builds the styled text once per content,
 //! `measure` lays it out at any width, `layout` makes the final
-//! `StaticLayout` that the UI thread only draws. Hit testing (`hitTest`,
-//! `caretRect`, `rangeRects`) asks that `StaticLayout` too, with the code
-//! the UI thread's selection, links and test agent call directly.
+//! `StaticLayout` that the UI thread only draws (a `PlainLine` for a line in
+//! one style that fits or is cut). Hit testing (`hitTest`, `caretRect`, `rangeRects`)
+//! asks that layout too, with the code the UI thread's selection, links and
+//! test agent call directly.
 
 use std::{
     ops::Range,
@@ -61,11 +62,12 @@ pub(crate) fn encode_align(align: TextAlign) -> i32 {
     }
 }
 
-/// A `TextLayouts.Prepared` object.
+/// A `TextLayouts.Prepared` or `TextLayouts.Plain` object.
 #[derive(Default)]
 pub(crate) struct Prepared(Option<GlobalRef>);
 
-/// A finished `StaticLayout`, drawn by `NshText.java`.
+/// A finished `StaticLayout` or `TextLayouts.PlainLine`, drawn by
+/// `TextBox.java`.
 pub(crate) struct AndroidLayout(pub(crate) GlobalRef);
 
 /// The display density (pixels per dp), shared by the host and its text
@@ -397,7 +399,8 @@ impl TextEngine for AndroidTextEngine {
     /// shaping) is most of a text's cost on Android, and texts do not
     /// depend on each other. Each is measured at its natural width there
     /// too, which builds the `StaticLayout` a text that fits keeps, so the
-    /// layout's own measurements of it find it built.
+    /// layout's own measurements of it find it built. (A `PlainLine` needs
+    /// no such layout.)
     fn prepare_batch(&self, texts: &[nsh_core::PrepareRequest<'_>]) -> Vec<Prepared> {
         fn warm(
             engine: &AndroidTextEngine,

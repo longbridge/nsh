@@ -143,10 +143,12 @@ public final class BoldTextRegression extends Instrumentation {
     /** What the text {@code shown} is laid out with. */
     private TextPaint paint(String shown) {
         TextBox box = text(shown);
-        Spanned text = (Spanned) box.layout().getText();
-        TextPaint paint = new TextPaint();
-        paint.setTypeface(Typeface.DEFAULT);
-        for (MetricAffectingSpan span : text.getSpans(0, 1, MetricAffectingSpan.class)) span.updateMeasureState(paint);
+        // A plain line's style is its paint's, and any other text's is in spans.
+        TextPaint paint = new TextPaint(box.layout().getPaint());
+        if (box.layout().getText() instanceof Spanned) {
+            Spanned text = (Spanned) box.layout().getText();
+            for (MetricAffectingSpan span : text.getSpans(0, 1, MetricAffectingSpan.class)) span.updateMeasureState(paint);
+        }
         return paint;
     }
 

@@ -16,7 +16,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import java.util.ArrayList;
 
 /**
- * Draws a StaticLayout made on the engine thread: no text layout here. A
+ * Draws a layout made on the engine thread: no text layout here. A
  * group: the views of its attachments (views and images inside the text)
  * are its children, placed on their placeholders by the core.
  */
@@ -696,12 +696,23 @@ final class TextBox extends android.view.ViewGroup implements Node {
     private static final android.graphics.Rect INK = new android.graphics.Rect();
     private static final android.text.TextPaint RUN = new android.text.TextPaint();
 
-    /**
-     * The glyphs' reach over the first {@code shown} lines: each run of one paint (its metric spans applied) measured
-     * by {@code Paint.getTextBounds}, which shapes as the layout did (Minikin's cache keeps what it shaped), at its
-     * position on its line.
-     */
     private float[] measureInk(int shown) {
+        float[] k = ink(layout, drawn(), shown);
+        if (k == null || k[0] == k[2]) return k;
+        k[0] += contentX;
+        k[1] += contentY;
+        k[2] += contentX;
+        k[3] += contentY;
+        return k;
+    }
+
+    /**
+     * The glyphs' reach over the first {@code shown} lines of {@code layout}, drawn with {@code drawn}: each run of one
+     * paint (its metric spans applied) measured by {@code Paint.getTextBounds}, which shapes as the layout did
+     * (Minikin's cache keeps what it shaped), at its position on its line. On the UI thread only: it measures with
+     * {@link #INK} and {@link #RUN}.
+     */
+    static float[] ink(Layout layout, Layout drawn, int shown) {
         if (android.os.Build.VERSION.SDK_INT < 29) return null;
         android.text.TextPaint base = layout.getPaint();
         if (base.getShadowLayerRadius() > 0) return null;
@@ -737,7 +748,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
                 }
                 tp.getTextBounds(text, at, next, INK);
                 if (!INK.isEmpty()) {
-                    float x = drawn().getPrimaryHorizontal(at);
+                    float x = drawn.getPrimaryHorizontal(at);
                     float y = baseline + tp.baselineShift;
                     left = Math.min(left, x + INK.left);
                     right = Math.max(right, x + INK.right);
@@ -748,7 +759,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
             }
         }
         if (left > right) return new float[] {0, 0, 0, 0};
-        return new float[] {contentX + left, contentY + top, contentX + right, contentY + bottom};
+        return new float[] {left, top, right, bottom};
     }
 
     /** Whether {@code chars} has a right-to-left character in [{@code start}, {@code end}): its runs reorder. */
