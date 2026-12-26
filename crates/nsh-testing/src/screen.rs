@@ -4768,9 +4768,9 @@ impl Screen {
     }
 
     /// Scroll view `id`'s `contentInset` changed, its first offset having
-    /// been `was`. One at its start stays there; any other stays as far from
-    /// it as it was, its content moving with the room before it, or keeps its
-    /// offset ([`Screen::set_keeps_offsets`]).
+    /// been `was`. One at its start stays there; any other, a pulled one
+    /// included, stays as far from it as it was, its content moving with the
+    /// room before it, or keeps its offset ([`Screen::set_keeps_offsets`]).
     fn start_moved(&mut self, id: NodeId, was: Points) {
         let (start, _) = self.scroll_range(id);
         let keeps = self.keeps_offsets;
@@ -4782,7 +4782,7 @@ impl Screen {
             } else {
                 &mut scroll.y
             };
-            if !keeps || *at <= was {
+            if !keeps || *at == was {
                 *at += start - was;
                 self.moved(id);
             }
@@ -5916,6 +5916,33 @@ mod tests {
         screen.apply(&batch(vec![content(2000.0)]));
         assert_eq!(screen.scroll(2).unwrap().y, Points(-40.0));
         assert!(screen.take_scrolled().is_empty());
+    }
+
+    #[test]
+    fn a_pulled_scroll_view_moves_with_its_content_inset_but_on_ios() {
+        let above = |top: f32| MountItem::ScrollBehavior {
+            id: 2,
+            behavior: Box::new(nsh_core::ScrollBehavior {
+                content_inset: nsh_core::EdgeInsets {
+                    top: Points(top),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        };
+        for (keeps, then) in [(false, -110.0), (true, -60.0)] {
+            let mut screen = Screen::default();
+            screen.set_keeps_offsets(keeps);
+            screen.apply(&batch(vec![
+                create(2, ViewKind::Scroll),
+                frame(2, 0.0, 0.0, 390.0, 800.0),
+                above(40.0),
+            ]));
+            // A finger holds it 20 points past its start.
+            screen.scroll_mut(2).unwrap().y = Points(-60.0);
+            screen.apply(&batch(vec![above(90.0)]));
+            assert_eq!(screen.scroll(2).unwrap().y, Points(then));
+        }
     }
 
     #[test]
