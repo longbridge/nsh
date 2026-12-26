@@ -61,6 +61,8 @@ const TITLE_E: &str = "NSH screen transition first frame";
 const TITLE_F_OUTER: &str = "NSH screen effect nested outer";
 const TITLE_F_INNER: &str = "NSH screen effect nested inner";
 const TITLE_H_MINIMIZED: &str = "NSH screen effect minimized";
+const TITLE_J_MINIMIZED: &str = "NSH screen effect minimized input";
+const TITLE_J_ANIMATED: &str = "NSH screen effect beside the input";
 const TITLE_H_ANIMATED: &str = "NSH screen effect animated";
 
 static OPEN_SECOND: AtomicBool = AtomicBool::new(false);
@@ -909,6 +911,100 @@ fn check_detached_surface(mtm: MainThreadMarker) {
     pump(50);
 }
 
+// --- (j) An input of a minimized <Window> that gets a paragraph, restored ---
+
+#[component]
+fn MinimizedInputApp() -> impl IntoElement {
+    let added = signal(false);
+    set_interval(Duration::from_millis(10), move || {
+        let want = OPEN_SECOND.load(SeqCst);
+        if added.get_untracked() != want {
+            added.set(want);
+        }
+    });
+    view()
+        .size_full()
+        .child(
+            desktop::window()
+                .id("minimized")
+                .title(TITLE_J_MINIMIZED)
+                .default_size(size(px(320.0), px(240.0)))
+                .content(move || {
+                    view()
+                        .flex_1()
+                        .bg(rgb(0xffffff))
+                        .child(screen_effect().source(Shader::compile(IDENTITY).unwrap()))
+                        .child(
+                            nsh_base::input()
+                                .multiline(true)
+                                .value(move || {
+                                    // The second paragraph's blocks cross
+                                    // the middle of the window.
+                                    let second = if added.get() { "\n███" } else { "" };
+                                    format!("███{second}")
+                                })
+                                .text_size(px(90.0))
+                                .line_height(px(100.0))
+                                .text_color(rgb(0x2080d0))
+                                .h(px(240.0)),
+                        )
+                }),
+        )
+        // Keeps frames running while the other window is off screen.
+        .child(
+            desktop::window()
+                .id("animated")
+                .title(TITLE_J_ANIMATED)
+                .default_size(size(px(200.0), px(150.0)))
+                .content(|| {
+                    view()
+                        .flex_1()
+                        .bg(rgb(0x8030c0))
+                        .child(screen_effect().source(Shader::compile(ANIMATED).unwrap()))
+                }),
+        )
+}
+
+fn check_restored_input(mtm: MainThreadMarker, app: &NSApplication) {
+    OPEN_SECOND.store(false, SeqCst);
+    let (host, surface) = make_host(mtm, "NSH screen effect host j", (320, 240));
+    surface.load(platform::App::Rust(
+        platform::Root::of::<MinimizedInputApp>(),
+    ));
+
+    let win = until("window j must appear", || {
+        find_window(app, TITLE_J_MINIMIZED)
+    });
+    let wroot = window_root(&win);
+    until("window j must show its first paragraph", || {
+        (masked(&wroot) && is_blue(sample_rgba(&wroot, 0.3, 0.25))).then_some(())
+    });
+    assert!(
+        !is_blue(sample_rgba(&wroot, 0.3, 0.65)),
+        "window j must have one paragraph"
+    );
+
+    win.miniaturize(None);
+    until("window j must leave the screen", || {
+        (!win.isVisible()).then_some(())
+    });
+    pump(300);
+    OPEN_SECOND.store(true, SeqCst);
+    pump(500);
+    assert!(!win.isVisible(), "window j must still be minimized");
+
+    // As the Dock restores it: nothing in it changes.
+    win.deminiaturize(None);
+    until("restored window j must show the paragraph added", || {
+        is_blue(sample_rgba(&wroot, 0.3, 0.65)).then_some(())
+    });
+    println!("window_screen_effect [j]: restored input ok");
+
+    surface.stop();
+    host.close();
+    pump(50);
+}
+
 pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -923,4 +1019,5 @@ pub(super) fn run() {
     check_nested_window(mtm, &app, true);
     check_restored_window(mtm, &app);
     check_detached_surface(mtm);
+    check_restored_input(mtm, &app);
 }
