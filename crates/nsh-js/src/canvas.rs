@@ -490,13 +490,23 @@ fn classes(cx: *mut JsContext) -> Classes {
 
 /// A new object of `class` with an empty recording (owned).
 fn new_recording(cx: *mut JsContext, class: qjs::JSClassID) -> JsValue {
+    recording_with(cx, class, Vec::new(), 0)
+}
+
+/// A new object of `class` whose recording starts as `out` (owned).
+fn recording_with(
+    cx: *mut JsContext,
+    class: qjs::JSClassID,
+    out: Vec<Rec>,
+    svg_values: usize,
+) -> JsValue {
     // SAFETY: an object of a canvas class owning its recording.
     unsafe {
         let obj = qjs::JS_NewObjectClass(cx, class);
         if !qjs::JS_IsException(obj) {
             let data = Box::into_raw(Box::new(Recording {
-                out: Vec::new(),
-                svg_values: 0,
+                out,
+                svg_values,
                 used: Vec::new(),
                 state: DrawState::default(),
                 stack: Vec::new(),
@@ -646,6 +656,10 @@ fn record_args(
     if r.closed {
         return UNDEFINED;
     }
+    if len == 0 {
+        record_code(cx, r, code);
+        return UNDEFINED;
+    }
     // SAFETY: inline tag checks.
     if (0..len).any(|i| unsafe { qjs::JS_IsObject(arg(i)) }) {
         // SAFETY: a live object's recording, borrowed no more.
@@ -746,6 +760,16 @@ fn record(cx: *mut JsContext, this: JsValue, code: i32, args: &[JsValue]) -> JsV
     record_args(cx, this, code, args.len(), |i| args[i], |_| None)
 }
 
+/// [`record`] without arguments, on a recording already looked up.
+fn record_code(cx: *mut JsContext, r: &mut Recording, code: i32) {
+    if r.closed {
+        return;
+    }
+    let start = r.out.len();
+    r.out.push(Rec::Num(code as f64));
+    offscreen::recorded(cx, r, start);
+}
+
 fn free_values(cx: *mut JsContext, values: impl IntoIterator<Item = JsValue>) {
     for v in values {
         // SAFETY: owned values.
@@ -793,19 +817,24 @@ unsafe extern "C" fn record_method(
     )
 }
 
-/// Property `magic`'s name, code (`None`: hand-written) and initial value.
-fn property_of(magic: c_int) -> (&'static str, Option<i32>, Rec) {
+/// Property `magic`'s name and code (`None`: hand-written).
+fn property_of(magic: c_int) -> (&'static str, Option<i32>) {
     let s = specs();
     match s.properties.get(magic as usize) {
-        Some(p) => (p.name, Some(p.code), literal(p.initial)),
-        None => {
-            let name = OWN_PROPERTIES[magic as usize - s.properties.len()];
-            let initial = match name {
-                "fillStyle" | "strokeStyle" => Rec::Str("#000".into()),
-                _ => Rec::Num(0.0),
-            };
-            (name, None, initial)
-        }
+        Some(p) => (p.name, Some(p.code)),
+        None => (OWN_PROPERTIES[magic as usize - s.properties.len()], None),
+    }
+}
+
+/// Property `magic`'s value until it is set (parsed: only for a read of it).
+fn initial_of(magic: c_int) -> Rec {
+    let s = specs();
+    match s.properties.get(magic as usize) {
+        Some(p) => literal(p.initial),
+        None => match OWN_PROPERTIES[magic as usize - s.properties.len()] {
+            "fillStyle" | "strokeStyle" => Rec::Str("#000".into()),
+            _ => Rec::Num(0.0),
+        },
     }
 }
 
@@ -827,11 +856,11 @@ unsafe extern "C" fn property_get(
     magic: c_int,
     _data: *mut JsValue,
 ) -> JsValue {
-    let (name, _, initial) = property_of(magic);
+    let (name, _) = property_of(magic);
     match recording(cx, this).and_then(|r| r.state.get(name)) {
         // SAFETY: a dup of the kept value.
         Some(v) => unsafe { qjs::JS_DupValue(cx, v) },
-        None => rec_to_js(cx, &initial),
+        None => rec_to_js(cx, &initial_of(magic)),
     }
 }
 
@@ -857,7 +886,7 @@ unsafe extern "C" fn property_set(
     magic: c_int,
     _data: *mut JsValue,
 ) -> JsValue {
-    let (name, code, _) = property_of(magic);
+    let (name, code) = property_of(magic);
     let value = arg(argc, argv, 0);
     let Some(r) = recording(cx, this) else {
         return throw_not_recording(cx);
@@ -923,6 +952,16 @@ fn at(args: &[JsValue], i: usize) -> JsValue {
 }
 
 fn number(cx: *mut JsContext, v: JsValue) -> f64 {
+    // SAFETY: inline checks and reads of a live value.
+    unsafe {
+        let tag = qjs::JS_VALUE_GET_TAG(v);
+        if tag == qjs::JS_TAG_INT {
+            return qjs::JS_VALUE_GET_INT(v) as f64;
+        }
+        if qjs::JS_TAG_IS_FLOAT64(tag) {
+            return qjs::JS_VALUE_GET_FLOAT64(v);
+        }
+    }
     let mut n = 0f64;
     // SAFETY: converting a live value (a throwing `valueOf` gives NaN).
     if unsafe { qjs::JS_ToFloat64(cx, &mut n, v) } < 0 {
@@ -1027,17 +1066,19 @@ native!(
 );
 
 native!(save, |cx, this, _a| {
-    if let Some(r) = recording(cx, this) {
-        // SAFETY: dups for the saved state.
-        let copy = r
-            .state
-            .0
-            .iter()
-            .map(|&(k, v)| (k, unsafe { qjs::JS_DupValue(cx, v) }));
-        let copy = DrawState(copy.collect());
-        r.stack.push(copy);
-    }
-    record(cx, this, CV_SAVE, &[])
+    let Some(r) = recording(cx, this) else {
+        return throw_not_recording(cx);
+    };
+    // SAFETY: dups for the saved state.
+    let copy = r
+        .state
+        .0
+        .iter()
+        .map(|&(k, v)| (k, unsafe { qjs::JS_DupValue(cx, v) }));
+    let copy = DrawState(copy.collect());
+    r.stack.push(copy);
+    record_code(cx, r, CV_SAVE);
+    UNDEFINED
 });
 
 native!(restore, |cx, this, _a| {
@@ -1048,8 +1089,9 @@ native!(restore, |cx, this, _a| {
         return UNDEFINED;
     };
     let old = std::mem::replace(&mut r.state, saved);
+    record_code(cx, r, CV_RESTORE);
     free_values(cx, old.0.into_iter().map(|(_, v)| v));
-    record(cx, this, CV_RESTORE, &[])
+    UNDEFINED
 });
 
 native!(reset_transform, |cx, this, _a| {
@@ -1062,26 +1104,30 @@ native!(reset_transform, |cx, this, _a| {
     )
 });
 
-/// The numbers of array `v` (anything else: none).
-fn numbers(cx: *mut JsContext, v: JsValue) -> Vec<f64> {
-    let mut out = Vec::new();
+/// The numbers of array `v` (anything else: none), as JS numbers: they own
+/// nothing, so dropping them is freeing them.
+fn numbers(cx: *mut JsContext, v: JsValue) -> Vec<JsValue> {
     // SAFETY: reads of a live array; items are freed.
     unsafe {
-        if qjs::JS_IsArray(v) {
-            let mut len: i64 = 0;
-            qjs::JS_GetLength(cx, v, &mut len);
-            for i in 0..len.clamp(0, 1 << 16) {
-                let item = qjs::JS_GetPropertyInt64(cx, v, i);
-                out.push(number(cx, item));
-                qjs::JS_FreeValue(cx, item);
-            }
+        if !qjs::JS_IsArray(v) {
+            return Vec::new();
         }
+        let mut len: i64 = 0;
+        qjs::JS_GetLength(cx, v, &mut len);
+        let len = len.clamp(0, 1 << 16);
+        // Room for the second half `getLineDash` adds to an odd count.
+        let mut out = Vec::with_capacity((len + len % 2 * len) as usize);
+        for i in 0..len {
+            let item = qjs::JS_GetPropertyInt64(cx, v, i);
+            out.push(new_number(number(cx, item)));
+            qjs::JS_FreeValue(cx, item);
+        }
+        out
     }
-    out
 }
 
-fn number_array(cx: *mut JsContext, values: &[f64]) -> JsValue {
-    let mut items: Vec<JsValue> = values.iter().map(|&n| new_number(n)).collect();
+/// A JS array of `items`, from [`numbers`].
+fn number_array(cx: *mut JsContext, mut items: Vec<JsValue>) -> JsValue {
     // SAFETY: the array takes the items.
     unsafe { qjs::JS_NewArrayFrom(cx, items.len() as c_int, items.as_mut_ptr()) }
 }
@@ -1090,7 +1136,7 @@ native!(
     /// `setLineDash(segments)`: a copy is kept for `getLineDash`.
     set_line_dash,
     |cx, this, a| {
-        let copy = number_array(cx, &numbers(cx, at(a, 0)));
+        let copy = number_array(cx, numbers(cx, at(a, 0)));
         if let Some(r) = recording(cx, this) {
             keep(cx, r, "lineDash", copy);
         }
@@ -1113,7 +1159,7 @@ native!(
         if d.len() % 2 == 1 {
             d.extend_from_within(..);
         }
-        number_array(cx, &d)
+        number_array(cx, d)
     }
 );
 
@@ -1230,9 +1276,13 @@ fn point_in(cx: *mut JsContext, this: JsValue, a: &[JsValue], stroke: bool) -> J
         number(cx, at(rest, 0)) as f32,
         number(cx, at(rest, 1)) as f32,
     );
-    let rule = match dom::string_arg(cx, at(rest, 2)).as_deref() {
-        Some("evenodd") => FillRule::EvenOdd,
-        _ => FillRule::NonZero,
+    let rule = at(rest, 2);
+    // Left out, it needs no string to compare.
+    let even_odd = !is_undefined(rule) && dom::with_str(cx, rule, |s| s == "evenodd") == Some(true);
+    let rule = if even_odd {
+        FillRule::EvenOdd
+    } else {
+        FillRule::NonZero
     };
     let path = path.and_then(|p| {
         let rec = Rec::List(Rc::new(recording(cx, p)?.out.clone()));
@@ -1266,15 +1316,11 @@ native!(is_point_in_stroke, |cx, this, a| point_in(
 /// numbers of `a`: its recording is `[kind, ...geometry, stops]`, the
 /// stops list filled by `addColorStop`.
 fn gradient(cx: *mut JsContext, kind: f64, a: &[JsValue], count: usize) -> JsValue {
-    let c = classes(cx);
-    let g = new_recording(cx, c.gradient);
-    let geometry: Vec<Rec> = (0..count).map(|i| Rec::Num(number(cx, at(a, i)))).collect();
-    if let Some(r) = recording(cx, g) {
-        r.out.push(Rec::Num(kind));
-        r.out.extend(geometry);
-        r.out.push(Rec::List(Rc::new(Vec::new())));
-    }
-    g
+    let mut out = Vec::with_capacity(count + 2);
+    out.push(Rec::Num(kind));
+    out.extend((0..count).map(|i| Rec::Num(number(cx, at(a, i)))));
+    out.push(Rec::List(Rc::new(Vec::new())));
+    recording_with(cx, classes(cx).gradient, out, 0)
 }
 
 native!(linear_gradient, |cx, _this, a| gradient(cx, 0.0, a, 4));
@@ -1372,23 +1418,23 @@ unsafe extern "C" fn path_2d(
     argv: *mut JsValue,
 ) -> JsValue {
     let c = classes(cx);
-    let path = new_recording(cx, c.path);
     let from = arg(argc, argv, 0);
     // SAFETY: an inline tag check.
     if unsafe { qjs::JS_IsString(from) } {
         let source = rc_str(cx, from);
-        if let Some(r) = recording(cx, path) {
-            // One value however long, but decoding a path of several segments
-            // copies what each parsed to. A number of it is about four bytes.
-            r.svg_values = source.len() / 4;
-            r.out.push(Rec::Num(CV_SVG_PATH as f64));
-            r.out.push(Rec::Svg(Rc::new(SvgPath {
-                source,
-                parsed: OnceCell::new(),
-            })));
-        }
+        // One value however long, but decoding a path of several segments
+        // copies what each parsed to. A number of it is about four bytes.
+        let svg_values = source.len() / 4;
+        let svg = Rec::Svg(Rc::new(SvgPath {
+            source,
+            parsed: OnceCell::new(),
+        }));
+        let out = vec![Rec::Num(CV_SVG_PATH as f64), svg];
+        return recording_with(cx, c.path, out, svg_values);
+    }
+    let path = new_recording(cx, c.path);
     // SAFETY: as above.
-    } else if unsafe { qjs::JS_IsObject(from) } {
+    if unsafe { qjs::JS_IsObject(from) } {
         let added = append_path(cx, recording_ptr(cx, path), from);
         // SAFETY: a tag check; the path is owned here.
         if unsafe { qjs::JS_IsException(added) } {
@@ -1913,5 +1959,38 @@ mod tests {
             }
             cx = null;
         "#);
+    }
+
+    /// What the calls written for speed answer: defaults of properties never
+    /// set, a dash's second half, a rule left out, saved states.
+    #[test]
+    fn state_and_hit_tests_answer_as_in_canvas() {
+        run(r##"
+            import { OffscreenCanvas, Path2D } from "nsh";
+            const cx = new OffscreenCanvas(9, 9).getContext("2d");
+            const is = (got, want) => {
+              if (JSON.stringify(got) !== JSON.stringify(want)) throw Error(`${JSON.stringify(got)}, not ${JSON.stringify(want)}`);
+            };
+            is([cx.lineWidth, cx.fillStyle, cx.shadowOffsetX], [1, "#000", 0]);
+            cx.lineWidth = 3;
+            cx.save();
+            cx.lineWidth = 5;
+            cx.fillStyle = "red";
+            cx.restore();
+            cx.restore();
+            is([cx.lineWidth, cx.fillStyle], [3, "#000"]);
+            cx.setLineDash([1, 2.5, { valueOf: () => 4 }]);
+            is(cx.getLineDash(), [1, 2.5, 4, 1, 2.5, 4]);
+            cx.setLineDash([1, 2]);
+            is(cx.getLineDash(), [1, 2]);
+            cx.setLineDash([]);
+            is(cx.getLineDash(), []);
+            // A square in a square, drawn the same way around.
+            const path = new Path2D("M0 0H8V8H0Z M2 2H6V6H2Z");
+            is(cx.isPointInPath(path, 4, 4), true);
+            is(cx.isPointInPath(path, 4, 4, "nonzero"), true);
+            is(cx.isPointInPath(path, 4, 4, "evenodd"), false);
+            is(cx.isPointInPath(path, "1", 1, "evenodd"), true);
+        "##);
     }
 }
