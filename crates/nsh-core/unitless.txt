@@ -392,6 +392,7 @@ time::unix_ms ->                                                 # time
 transform::Decomposed.scale                                      # a scale factor
 transform::Matrix.0                                              # a transform operand (any of its kinds' units)
 transform::Matrix::of(v)                                         # a transform operand (any of its kinds' units)
+transform::Transform::animated_ops(animated)                     # transform operands (any of their kinds' units)
 transform::Transform::matrix(value)                              # a transform operand (any of its kinds' units)
 transform::Transform::push(value)                                # a transform operand (any of its kinds' units)
 transform::TransformKind::identity ->                            # a transform operand (any of its kinds' units)
