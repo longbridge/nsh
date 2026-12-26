@@ -118,7 +118,7 @@ nsh update nsh-omarchy     # 只更新这一个
 nsh remove nsh-omarchy     # 从 nsh.json、nsh.lock 和应用的 crate 中移除
 ```
 
-每个版本在一台机器上只安装一次，放在 `~/.nsh/nshms`（`NSH_HOME` 可以改 `~/.nsh` 的位置），所有用到它的应用共享这一份：来自 crates.io 的是 `nsh-omarchy/0.3.2/`，来自标签的是 `github.com/acme/ui/1.4.0/`，来自提交的是 `github.com/acme/ui/<提交>/`。用 `--path` 添加的目录就地读取。
+每个版本在一台机器上只安装一次，放在 `~/.nsh/nshms`（`NSH_HOME` 可以改 `~/.nsh` 的位置），所有用到它的应用共享这一份：来自 crates.io 的是 `nsh-omarchy/0.3.2/`，来自 Git 的是 `github.com/acme/ui/<提交>/`。Git nshm 按提交安装，所以即使标签后来移动过，每次构建用的仍是 `nsh.lock` 锁定的提交。用 `--path` 添加的目录就地读取。
 
 如果某个目标平台的 Rust 依赖全部来自已安装的 nshm，框架会在 `~/.nsh/builds` 中以优化方式构建一次，供使用相同 nshm 的应用共享。第一次 `nsh run` 之后，直到 nshm 或 nsh 有更新才需要重新编译。切换到这个平台时，其他平台链接应用自有 crate 所用的本地 Cargo 工作区会保留。共享构建连续 30 天未使用后会被清理。
 

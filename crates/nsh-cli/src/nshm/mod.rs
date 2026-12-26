@@ -273,7 +273,7 @@ pub(crate) fn untagged_commit(root: &Path, n: &LockedRust) -> Option<String> {
     };
     let commit = n.commit.as_deref()?;
     let repo = root.join(".git").join(fetch::repo_dir(&url));
-    if !repo.is_dir() {
+    if !fetch::is_clone_of(&repo, &url) {
         return None;
     }
     for tag in [format!("v{}", n.version), n.version.clone()] {
@@ -654,10 +654,13 @@ fn add_to(app: &mut App, backup: &mut Backup, added: Added) -> anyhow::Result<()
     let versioned = match &this.origin {
         _ if this.own => true,
         Origin::Registry => true,
-        Origin::Git { .. } => this
-            .dir
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy() == this.locked.version),
+        // A version's tag named the commit it took.
+        Origin::Git { .. } => {
+            use fetch::Fetch as _;
+            net.candidates(&name, &this.origin)?
+                .iter()
+                .any(|c| c.version.is_some() && c.commit == this.locked.commit)
+        }
         Origin::Path(_) => false,
     };
     if req.is_none() && versioned {
@@ -1536,12 +1539,8 @@ mod tests {
         commit("1.1.0");
         update(&app, &[]).unwrap();
         assert_eq!(Lock::read(&app).unwrap().packages[0].version, "1.1.0");
-        assert!(
-            base.join("home/nshms")
-                .join(repo_rel(&url))
-                .join("1.0.0")
-                .is_dir()
-        );
+        // The earlier version's copy stays, for other apps.
+        assert!(installed.is_dir());
         remove(&app, &["acme-ui".into()]).unwrap();
         let config: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(app.join("nsh.json")).unwrap()).unwrap();
@@ -1551,10 +1550,6 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var("NSH_HOME") };
         fs::remove_dir_all(&base).unwrap();
-    }
-
-    fn repo_rel(url: &str) -> String {
-        fetch::repo_dir(url)
     }
 
     #[test]
