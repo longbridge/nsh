@@ -288,7 +288,9 @@ Rust 中，在外层视图的 `ElementRef` 上注册 `on_focus_in` / `on_focus_o
 
 ## 调整和移动列
 
-拖动列的尾部边缘会在 `minWidth` 和 `maxWidth` 之内调整宽度，`onColumnResize({ key, width })` 报告每一步。连续按两次边缘会把该列适配到最宽的文本和标题。拖动标题会移动列，并用一条线显示将放下的位置；`onColumnMove` 报告 `{ key, from, to, order }`，其中 `order` 按当前顺序包含所有列的 `key`，包括隐藏列。固定列只能在同一侧的固定列之间移动。`resizableColumns` 和 `movableColumns` 对整个表格开关这两项，列自己的 `resizable` 和 `movable` 优先。
+拖动列的尾部边缘会在 `minWidth` 和 `maxWidth` 之内调整宽度，`onColumnResize({ key, width })` 报告每一步。连续按两次边缘会把该列适配到最宽的文本和标题。
+
+拖动标题即可移动列，指示线标出放下的位置。如果目标列还没露出来，把指针停在滚动区的左边缘或右边缘，表格就会自动横向滚动。移开指针或松手即可停止。列移动后，`onColumnMove` 报告 `{ key, from, to, order }`，其中 `order` 按当前顺序包含所有列的 `key`，包括隐藏列。固定列只能在同一侧的固定列之间移动。`resizableColumns` 和 `movableColumns` 对整个表格开关这两项，列自己的 `resizable` 和 `movable` 优先。
 
 改变 `columns` 中 `key` 的顺序，表格会在各分区内按新顺序排列，列宽、标题、排序按钮和调整列宽的手柄都跟随 `key`。如果键的顺序不变，只改标题或显隐状态会保留用户拖动后的顺序。若要在拖动后重置或恢复列顺序，请在 `onColumnMove` 中按 `event.order` 同步调整 `columns` 中的列定义；重复传入上一次的键顺序不会重置表格。
 

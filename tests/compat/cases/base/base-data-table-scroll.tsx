@@ -6,6 +6,7 @@ export default function BaseDataTableScroll() {
   let table!: DataTableRef;
   const body = signal("");
   const read = signal("");
+  const moved = signal("");
   return (
     <View style={{ paddingTop: 20 }}>
       <View style={{ width: 380, height: 200 }}>
@@ -34,6 +35,15 @@ export default function BaseDataTableScroll() {
         const { x, y } = await table.scrollOffset();
         read.set(`Read ${x},${y}`);
       }} />
+      <View style={{ width: 380, height: 100 }}>
+        <DataTable
+          columns={["A", "B", "C", "D", "E"].map(key => ({ key, width: 96 }))}
+          data={[]}
+          onColumnMove={({ order }) => moved.set(order.join(","))}
+          style={{ flex: 1 }}
+        />
+      </View>
+      <Text>{() => `Moved ${moved()}`}</Text>
     </View>
   );
 }
