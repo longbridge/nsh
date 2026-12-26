@@ -1007,8 +1007,10 @@ Things that were found the hard way. Read the section of the area you change bef
   when they set what is already set: `InputBox.configure` calls them only as the type, `multiline` or `editable`
   changes, so a field restyled while an input method composes keeps the composition
   (`tests/input-composition/run.py`). A restart also ends the repeat of a held Delete in Gboard, so an editor's hidden
-  input takes the text before the caret back by an insertion once a Delete emptied it (`InputBox.growBefore`): with
-  `setText`, a held Delete stopped at each 128 bytes and at the start of each textblock.
+  input takes the text before the caret after a Delete as an edit of its own text (`InputBox.refill`). Some versions and
+  layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
+  stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
+  the input still holds the text deleted: with `setText`, it stopped after one character.
 - **Android, input selection after attachment**: a navigation screen can be measured while detached. `TextView` then
   caches disabled cursor controllers because its root has no window parameters; attachment alone does not refresh
   them, and another `requestLayout` may reuse the text layout. `InputBox` reapplies the current break strategy on

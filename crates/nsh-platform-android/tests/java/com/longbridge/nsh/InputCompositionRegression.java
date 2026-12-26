@@ -5,6 +5,7 @@ import android.app.Instrumentation;
 import android.content.Intent;
 import android.os.Bundle;
 import android.text.InputType;
+import android.view.KeyEvent;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -14,7 +15,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /**
  * Native instrumentation: an input whose look changes while an input method composes in it (a field that turns red as
  * its text changes) keeps the composition, and still takes the changes its keyboard depends on. An editor's hidden
- * input that a held Delete emptied takes the text before the caret without a restart of its keyboard.
+ * input takes the text before the caret after each step of a held Delete without a restart of its keyboard.
  */
 public final class InputCompositionRegression extends Instrumentation {
     /** Starts the native regression on the instrumentation thread. */
@@ -107,7 +108,18 @@ public final class InputCompositionRegression extends Instrumentation {
         check(held.toString().equals("one two"), "an undo changed a refilled input to " + held);
         method.deleteSurroundingText(1, 0);
         check(held.toString().equals("one tw"), "a Delete after a refill leaves " + held);
-        sink.setValue("else", 3);
+        // A keyboard that sends the Delete as a key: the editor takes it, and the input still holds the text deleted.
+        method.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL));
+        method.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL));
+        // The line's start, a line longer than what the input holds, its last character gone, and the line before it.
+        for (String next : new String[] {"one t", " one ", "", "before"}) {
+            sink.setValue(next, 3);
+            check(sink.edit.getText() == held, "a Delete key's text restarts the keyboard at \"" + next + "\"");
+            check(held.toString().equals(next) && sink.edit.getSelectionStart() == next.length()
+                    && sink.edit.getSelectionEnd() == next.length(), "after a Delete key the input holds \"" + held + "\"");
+        }
+        method.commitText("!", 1);
+        sink.setValue("else", 4);
         check(sink.edit.getText() != held && sink.edit.getText().toString().equals("else"), "another value holds " + sink.edit.getText());
 
         InputBox field = input(host);
