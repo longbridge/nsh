@@ -62,8 +62,8 @@
   A cut line is never drawn wider than its box. `CTLineCreateTruncatedLine` picks the cut as if the text ended there,
   where the system font sets a fullwidth mark (`，`, `。`) of a Chinese or Japanese text half as wide, then draws the
   mark whole before the ellipsis, half an em too far: macOS and iOS cut with `core_text::truncated_line`, which moves
-  the cut back until the line fits. It also lets the line be wider by the whitespace that ends the text: a line to be
-  cut at its end is typeset without it (`core_text::rest_line`), and one cut in its middle moves back by it.
+  the cut back until the line fits. It also lets the line be wider by the whitespace that ends the text: a line cut
+  at its end is cut to a width less by it (`core_text::truncated_rest`), and one cut in its middle moves back by it.
   On CoreText a line cut before another paragraph ends with its own (`clamped_last_line`, for measuring and drawing):
   the break has no width, so the next paragraph would continue on the line. `"First\nSecond"` in one line is `First…`,
   though `First` fits, and `First` with `"clip"`; an empty line is a bare `…`, as with `-webkit-line-clamp`.

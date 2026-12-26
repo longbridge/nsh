@@ -1042,75 +1042,62 @@ pub fn line_has_ellipsis_token(line: &CTLine) -> bool {
     false
 }
 
-/// The line's typographic width without its trailing whitespace, as drawn.
-pub fn trimmed_line_width(line: &CTLine) -> CGFloat {
-    // SAFETY: `line` is a live CTLine.
-    let w = unsafe {
+/// The line's typographic width with its trailing whitespace.
+fn line_width(line: &CTLine) -> CGFloat {
+    // SAFETY: `line` is a live CTLine; null out-params.
+    unsafe {
         line.typographic_bounds(
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         )
-    };
-    w - unsafe { line.trailing_whitespace_width() }
+    }
 }
 
-/// Where `start..end` of `source` ends without the whitespace at its end.
-fn trimmed_end(source: &CFAttributedString, start: CFIndex, mut end: CFIndex) -> CFIndex {
-    let chars = source.string();
-    // SAFETY: read below `end`, which is within the string.
-    let unit = |i: CFIndex| chars.as_ref().map(|c| unsafe { c.character_at_index(i) });
-    while end > start
-        && unit(end - 1)
-            .and_then(|u| char::from_u32(u32::from(u)))
-            .is_some_and(char::is_whitespace)
-    {
-        end -= 1;
-    }
-    end
+/// The line's typographic width without its trailing whitespace, as drawn.
+pub fn trimmed_line_width(line: &CTLine) -> CGFloat {
+    // SAFETY: `line` is a live CTLine.
+    line_width(line) - unsafe { line.trailing_whitespace_width() }
 }
 
-/// The text of `source` from `start` on, in one line for [`truncated_line`]
-/// to cut as `ellipsize` says. For `Tail` without the whitespace at its end,
-/// by which CoreText would let the cut line be wider.
-pub fn rest_line(
-    source: &CFAttributedString,
-    typesetter: &objc2_core_text::CTTypesetter,
-    start: CFIndex,
-    ellipsize: nsh_core::EllipsizeMode,
-) -> CFRetained<CTLine> {
-    let mut end = source.length();
-    if ellipsize == nsh_core::EllipsizeMode::Tail {
-        end = trimmed_end(source, start, end);
-    }
-    // SAFETY: `start..end` lies within `source`; an empty range is all of
-    // the rest, which is then whitespace.
-    unsafe {
-        typesetter.line(CFRange {
-            location: start,
-            length: end - start,
-        })
-    }
+/// How many UTF-16 units of whitespace `text` ends with.
+pub fn trailing_whitespace(text: &str) -> CFIndex {
+    // Every whitespace character is one unit.
+    text[text.trim_end().len()..].chars().count() as CFIndex
+}
+
+/// A line as cut to a box, and its typographic width with its trailing
+/// whitespace: read to cut it, so its caller need not read it again.
+pub type CutLine = (CFRetained<CTLine>, CGFloat);
+
+fn with_width(line: CFRetained<CTLine>) -> CutLine {
+    let width = line_width(&line);
+    (line, width)
 }
 
 /// `line` cut to `width` with `token` where `CTLineCreateTruncatedLine` cuts
 /// it, but never drawn wider than `width`. CoreText looks for the cut as if
 /// the text ended there, where the system font sets a fullwidth mark (`，`,
 /// `。`) of a Chinese or Japanese text half as wide, then draws the mark
-/// whole before the token. It also lets a line cut at its end ([`rest_line`])
-/// or in its middle be wider by the whitespace that ends `line`. The cut
-/// moves back until the line fits.
-pub fn truncated_line(
+/// whole before the token. It also lets a line cut in its middle be wider by
+/// the whitespace that ends `line`, and one cut at its end
+/// ([`truncated_rest`]). The cut moves back until the line fits.
+fn truncated_line(
     line: &CTLine,
     width: CGFloat,
     kind: objc2_core_text::CTLineTruncationType,
     token: &CTLine,
-) -> Option<CFRetained<CTLine>> {
+) -> Option<CutLine> {
     let mut limit = width;
     // SAFETY: valid lines.
-    let mut cut = unsafe { line.truncated_line(limit, kind, Some(token)) }?;
+    let mut cut = unsafe { line.truncated_line(limit, kind, Some(token)) }.map(with_width)?;
     loop {
-        let over = trimmed_line_width(&cut) - width;
+        let mut over = cut.1 - width;
+        if over > 0.01 {
+            // The whitespace at its end is not drawn.
+            // SAFETY: valid line.
+            over -= unsafe { cut.0.trailing_whitespace_width() };
+        }
         if over <= 0.01 {
             return Some(cut);
         }
@@ -1123,11 +1110,49 @@ pub fn truncated_line(
         }
         // SAFETY: valid lines.
         match unsafe { line.truncated_line(limit, kind, Some(token)) } {
-            Some(shorter) => cut = shorter,
+            Some(shorter) => cut = with_width(shorter),
             // Too narrow for the token alone.
             None => return Some(cut),
         }
     }
+}
+
+/// `rest`, the text of `typesetter` from some character on in one line, cut
+/// to `width` with `token` and never drawn wider. `trailing` is how many
+/// units of whitespace end the text ([`trailing_whitespace`]). CoreText lets
+/// a line cut at its end be wider by them, so `rest` is cut to that much
+/// less. Only where that leaves no line that fits (a box barely wider than
+/// the token), or the text fits without them, is it typeset without them.
+pub fn truncated_rest(
+    typesetter: &objc2_core_text::CTTypesetter,
+    rest: &CTLine,
+    trailing: CFIndex,
+    width: CGFloat,
+    kind: objc2_core_text::CTLineTruncationType,
+    token: &CTLine,
+) -> Option<CutLine> {
+    if trailing == 0 || kind != objc2_core_text::CTLineTruncationType::End {
+        return truncated_line(rest, width, kind, token);
+    }
+    // SAFETY: valid lines.
+    let spaces = unsafe { rest.trailing_whitespace_width() };
+    if line_width(rest) - spaces > width
+        && let Some(cut) =
+            unsafe { rest.truncated_line(width - spaces, kind, Some(token)) }.map(with_width)
+        && cut.1 <= width + 0.01
+    {
+        return Some(cut);
+    }
+    // SAFETY: a valid line of the typesetter's; an empty range is all of the
+    // rest, which is then whitespace.
+    let content = unsafe {
+        let CFRange { location, length } = rest.string_range();
+        typesetter.line(CFRange {
+            location,
+            length: (length - trailing).max(0),
+        })
+    };
+    truncated_line(&content, width, kind, token)
 }
 
 /// Whether a last line starting at `start` is cut in `Tail` mode right before
@@ -1154,11 +1179,12 @@ pub fn cuts_before_paragraph(
 
 /// The last line of a text cut by `numberOfLines` or the box's height, shared
 /// by `truncate` and `truncation_growth` so what is measured is what is drawn.
-/// `start` is the cut line's source start.
+/// `start` is the cut line's source start, `trailing` how many units of
+/// whitespace end the text ([`trailing_whitespace`]).
 ///
 /// - Without another paragraph after the line's own (a break that ends the
 ///   text starts none), and always for `Head` and `Middle`: the rest of the
-///   text ([`rest_line`]), cut by [`truncated_line`] (`Clip`: not cut).
+///   text, cut by [`truncated_rest`] (`Clip`: not cut).
 /// - Before another paragraph, which would continue on the line as its break
 ///   has no width: the line's own paragraph without its trailing whitespace.
 ///   `Tail` cuts it to `width`, or puts one `…` after it if it fits, as text
@@ -1168,10 +1194,11 @@ pub fn clamped_last_line(
     source: &CFAttributedString,
     typesetter: &objc2_core_text::CTTypesetter,
     start: CFIndex,
+    trailing: CFIndex,
     ellipsize: nsh_core::EllipsizeMode,
     attr_index: CFIndex,
     width: CGFloat,
-) -> Option<CFRetained<CTLine>> {
+) -> Option<CutLine> {
     use objc2_core_foundation::CFNumber;
     use objc2_core_text::CTLineTruncationType;
 
@@ -1189,7 +1216,13 @@ pub fn clamped_last_line(
             nsh_core::EllipsizeMode::Head | nsh_core::EllipsizeMode::Middle
         )
     {
-        let rest = rest_line(source, typesetter, start, ellipsize);
+        // SAFETY: `start..len` lies within `source`.
+        let rest = unsafe {
+            typesetter.line(CFRange {
+                location: start,
+                length: len - start,
+            })
+        };
         let kind = match ellipsize {
             nsh_core::EllipsizeMode::Tail => Some(CTLineTruncationType::End),
             nsh_core::EllipsizeMode::Head => Some(CTLineTruncationType::Start),
@@ -1197,22 +1230,29 @@ pub fn clamped_last_line(
             nsh_core::EllipsizeMode::Clip => None,
         };
         let Some(kind) = kind else {
-            return Some(rest);
+            return Some(with_width(rest));
         };
         // SAFETY: valid token index.
         let token = unsafe { ellipsis_token(source, attr_index) };
-        return truncated_line(&rest, width, kind, &token);
+        return truncated_rest(typesetter, &rest, trailing, width, kind, &token);
     }
 
-    let trim_end = trimmed_end(source, start_c, seg_end);
+    let mut trim_end = seg_end;
+    while trim_end > start_c
+        && unit(trim_end - 1)
+            .and_then(|u| char::from_u32(u32::from(u)))
+            .is_some_and(char::is_whitespace)
+    {
+        trim_end -= 1;
+    }
     if ellipsize == nsh_core::EllipsizeMode::Clip {
         // SAFETY: `start_c..trim_end` lies within `source`.
-        return Some(unsafe {
+        return Some(with_width(unsafe {
             typesetter.line(CFRange {
                 location: start_c,
                 length: trim_end - start_c,
             })
-        });
+        }));
     }
     // `Tail`: cut `base` (`start_c..trim_end`) to `width` with CoreText first;
     // when `base` is wider than the box it adds the token itself.
@@ -1228,7 +1268,7 @@ pub fn clamped_last_line(
         )
     };
     if let Some(cut) = truncated_line(&base, width, CTLineTruncationType::End, &token)
-        && line_has_ellipsis_token(&cut)
+        && line_has_ellipsis_token(&cut.0)
     {
         return Some(cut);
     }
@@ -1287,26 +1327,18 @@ pub fn clamped_last_line(
         );
     }
     // SAFETY: `start_c..trim_end + 1` lies within `string`.
-    let joined = unsafe {
+    let joined = with_width(unsafe {
         CTFramesetter::with_attributed_string(&string)
             .typesetter()
             .line(CFRange {
                 location: start_c,
                 length: trim_end + 1 - start_c,
             })
-    };
-    // SAFETY: valid line and out pointers.
-    let jw = unsafe {
-        joined.typographic_bounds(
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    if jw <= width {
+    });
+    if joined.1 <= width {
         return Some(joined);
     }
-    truncated_line(&joined, width, CTLineTruncationType::End, &token).or(Some(joined))
+    truncated_line(&joined.0, width, CTLineTruncationType::End, &token).or(Some(joined))
 }
 
 /// A strong right-to-left character (Hebrew, Arabic and the scripts near
@@ -2822,8 +2854,10 @@ mod tests {
     /// fits.
     #[test]
     fn a_line_cut_after_a_fullwidth_mark_fits_its_width() {
-        use nsh_core::EllipsizeMode;
         use objc2_core_text::{CTLineTruncationType, CTTypesetter, kCTLanguageAttributeName};
+
+        // A text on one line, and what it takes to cut it.
+        type Rest = (CFRetained<CTTypesetter>, CFRetained<CTLine>, CFIndex);
 
         // In Chinese whatever the machine's language is: the marks are as
         // wide everywhere in an English text.
@@ -2848,46 +2882,49 @@ mod tests {
             }
             attr
         };
-        // The text on one line, to be cut in `mode`.
-        let rest = |text: &str, mode| {
-            let source = source(text);
-            // SAFETY: valid attributed string.
-            let typesetter = unsafe { CTTypesetter::with_attributed_string(&source) };
-            rest_line(&source, &typesetter, 0, mode)
+        let rest = |text: &str| -> Rest {
+            // SAFETY: valid attributed string; an empty range is all of it.
+            unsafe {
+                let typesetter = CTTypesetter::with_attributed_string(&source(text));
+                let line = typesetter.line(CFRange {
+                    location: 0,
+                    length: 0,
+                });
+                (typesetter, line, trailing_whitespace(text))
+            }
         };
-        let whole = |text: &str| rest(text, EllipsizeMode::Clip);
-        let token = whole("\u{2026}");
+        let token = rest("\u{2026}").1;
+        let cut = |(typesetter, line, trailing): &Rest, width, kind| {
+            truncated_rest(typesetter, line, *trailing, width, kind, &token).map(|cut| cut.0)
+        };
         // SAFETY: valid line.
         let glyphs = |line: &CTLine| unsafe { line.glyph_count() };
         let text = "收到，谢谢。你的帮助：我们明天见！";
-        for (mode, kind) in [
-            (EllipsizeMode::Tail, CTLineTruncationType::End),
-            (EllipsizeMode::Head, CTLineTruncationType::Start),
-            (EllipsizeMode::Middle, CTLineTruncationType::Middle),
+        let lines = ["", " ", "  "].map(|spaces| rest(&format!("{text}{spaces}")));
+        for kind in [
+            CTLineTruncationType::End,
+            CTLineTruncationType::Start,
+            CTLineTruncationType::Middle,
         ] {
-            let lines = ["", " ", "  "].map(|spaces| rest(&format!("{text}{spaces}"), mode));
             for quarter in 60..1000 {
                 let width = f64::from(quarter) / 4.0;
-                let shown = lines
-                    .each_ref()
-                    .map(|line| truncated_line(line, width, kind, &token));
+                let shown = lines.each_ref().map(|line| cut(line, width, kind));
                 for shown in shown.iter().flatten() {
                     let drawn = trimmed_line_width(shown);
                     assert!(drawn <= width + 0.01, "{kind:?}: {drawn}pt in {width}pt");
                 }
-                if kind == CTLineTruncationType::End {
+                let [plain, one, two] = shown.map(|line| line.map(|l| glyphs(&l)));
+                if kind == CTLineTruncationType::End && plain != Some(glyphs(&lines[0].1)) {
                     // The spaces change nothing of the cut.
-                    let [plain, one, two] = shown.map(|line| line.map(|l| glyphs(&l)));
                     assert_eq!([one, two], [plain; 2], "{width}pt");
                 }
             }
         }
         // Without room for the whole mark, the two characters before it stay.
-        let without_mark = trimmed_line_width(&whole("收到\u{2026}"));
-        let with_mark = trimmed_line_width(&whole("收到，\u{2026}"));
+        let without_mark = trimmed_line_width(&rest("收到\u{2026}").1);
+        let with_mark = trimmed_line_width(&rest("收到，\u{2026}").1);
         for (width, count) in [(without_mark, 3), (with_mark - 0.25, 3), (with_mark, 4)] {
-            let line = rest(text, EllipsizeMode::Tail);
-            let shown = truncated_line(&line, width + 0.01, CTLineTruncationType::End, &token)
+            let shown = cut(&lines[0], width + 0.01, CTLineTruncationType::End)
                 .expect("wider than the token");
             assert_eq!(glyphs(&shown), count, "{width}pt");
         }
@@ -4640,8 +4677,9 @@ mod hard_break_clamp_tests {
         for width in [200.0, 60.0, 34.0, 20.0] {
             // SAFETY: valid source.
             let ts = unsafe { CTFramesetter::with_attributed_string(&s).typesetter() };
-            let l =
-                clamped_last_line(&s, &ts, 13, nsh_core::EllipsizeMode::Tail, 17, width).unwrap();
+            let (l, _) =
+                clamped_last_line(&s, &ts, 13, 0, nsh_core::EllipsizeMode::Tail, 17, width)
+                    .unwrap();
             let info = runs_info(&l);
             let tokens = info.iter().filter(|r| r.2).count();
             assert_eq!(tokens, 1, "one token at width {width}: {info:?}");
@@ -4675,7 +4713,7 @@ mod hard_break_clamp_tests {
         let base = unsafe {
             ts.line(CFRange {
                 location: 0,
-                length: text.trim_end().len() as CFIndex,
+                length: text.len() as CFIndex,
             })
         };
         let token = unsafe { ellipsis_token(&s, 10) };
@@ -4687,7 +4725,17 @@ mod hard_break_clamp_tests {
             )
         }
         .unwrap();
-        let got = clamped_last_line(&s, &ts, 0, nsh_core::EllipsizeMode::Tail, 10, 60.0).unwrap();
+        let trailing = trailing_whitespace(text);
+        let (got, _) = clamped_last_line(
+            &s,
+            &ts,
+            0,
+            trailing,
+            nsh_core::EllipsizeMode::Tail,
+            10,
+            60.0,
+        )
+        .unwrap();
         // SAFETY: valid lines.
         let (w1, w2) = unsafe {
             (
@@ -4713,7 +4761,8 @@ mod hard_break_clamp_tests {
         let s = attributed("First \nSecond");
         // SAFETY: valid source.
         let ts = unsafe { CTFramesetter::with_attributed_string(&s).typesetter() };
-        let l = clamped_last_line(&s, &ts, 0, nsh_core::EllipsizeMode::Tail, 4, 200.0).unwrap();
+        let (l, _) =
+            clamped_last_line(&s, &ts, 0, 0, nsh_core::EllipsizeMode::Tail, 4, 200.0).unwrap();
         for (a, b, is_token) in runs_info(&l) {
             if !is_token {
                 assert!(a >= 0 && b <= 5, "space before break drawn: {a}..{b}");

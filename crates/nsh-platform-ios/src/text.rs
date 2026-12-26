@@ -9,13 +9,13 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     core_text::{
-        DeviceScale, TruncationGrowthCache, background_key, clamped_last_line,
+        CutLine, DeviceScale, TruncationGrowthCache, background_key, clamped_last_line,
         cuts_before_paragraph, decoration_key, ellipsis_key, ellipsis_reaching_past,
         ellipsis_token, fixed_line_tops, is_near_natural_line_height, line_ends_paragraph,
         line_metrics, measure_last_line_deficit, paragraph_is_rtl, placed_line_ascent,
-        reaches_past, rest_line, segment_content_end, slant_fallbacks, starts_rtl,
-        strikethrough_key, strut_baseline, styled_face, trimmed_line_width, truncated_line,
-        truncated_line_growth, truncated_line_x, underline_key,
+        reaches_past, segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key,
+        strut_baseline, styled_face, trailing_whitespace, trimmed_line_width,
+        truncated_line_growth, truncated_line_x, truncated_rest, underline_key,
     },
     generations::Generations,
 };
@@ -330,6 +330,8 @@ pub struct Prepared {
     string: CFRetained<CFMutableAttributedString>,
     /// String length in UTF-16 units.
     length: CFIndex,
+    /// How many of them are whitespace that ends the text.
+    trailing: CFIndex,
     max_lines: u32,
     ellipsize: EllipsizeMode,
     align: TextAlign,
@@ -1501,7 +1503,10 @@ impl Prepared {
                 location: line.start,
                 length: line.end - line.start,
             });
-            let rest = rest_line(&self.string, &typesetter, line.start, self.ellipsize);
+            let rest = typesetter.line(CFRange {
+                location: line.start,
+                length: self.length - line.start,
+            });
             // The ellipsis can be taller than the font CoreText fell back
             // to for the source characters. Skip truncating only if both
             // the rest of the text and the token fit the set line.
@@ -1524,14 +1529,15 @@ impl Prepared {
                     &self.string,
                     &typesetter,
                     line.start,
+                    self.trailing,
                     self.ellipsize,
                     index,
                     width,
                 )
             } else {
-                truncated_line(&rest, width, kind, &token)
+                truncated_rest(&typesetter, &rest, self.trailing, width, kind, &token)
             };
-            let Some(shown) = shown else {
+            let Some((shown, _)) = shown else {
                 return (0.0, 0.0);
             };
             truncated_line_growth(&self.framesetter, &self.string, &set, &shown, cache)
@@ -1542,12 +1548,13 @@ impl Prepared {
     /// standing for the text after it ([`clamped_last_line`]): text without a
     /// hard break after `start` takes the original path; a cut line stops at a
     /// hard break before the next paragraph instead of joining it.
-    fn truncate(&self, range: CFRange, width: f64) -> Option<CFRetained<CTLine>> {
+    fn truncate(&self, range: CFRange, width: f64) -> Option<CutLine> {
         let (index, _) = self.ellipsis_attr_index(range.location);
         clamped_last_line(
             &self.string,
             &self.typesetter(),
             range.location,
+            self.trailing,
             self.ellipsize,
             index,
             width,
@@ -1658,6 +1665,7 @@ fn prepare_options(
         framesetter,
         typesetting: RefCell::default(),
         length: text.text.encode_utf16().count() as CFIndex,
+        trailing: trailing_whitespace(&text.text),
         string,
         max_lines: text.max_lines,
         ellipsize: text.ellipsize,
@@ -1782,7 +1790,7 @@ impl TextEngine for CoreTextEngine {
         // the single pass above.
         if let (Some(last), Some(_)) = (&last, &cut)
             && cuts_before_paragraph(&prepared.string, last.start, prepared.ellipsize)
-            && let Some(line) = prepared.truncate(
+            && let Some((line, _)) = prepared.truncate(
                 CFRange {
                     location: last.start,
                     length: last.end - last.start,
@@ -1920,7 +1928,7 @@ impl TextEngine for CoreTextEngine {
             // SAFETY: a valid line.
             let range = unsafe { last.line.string_range() };
             if range.location + range.length < prepared.length
-                && let Some(truncated) = prepared.truncate(range, width)
+                && let Some((truncated, _)) = prepared.truncate(range, width)
             {
                 let paragraph_rtl = paragraph_is_rtl(
                     prepared.writing_direction,
@@ -3428,7 +3436,7 @@ mod frame_measure {
         if let Some(last) = last
             .as_ref()
             .filter(|last| cuts_before_paragraph(&p.string, last.start, p.ellipsize))
-            && let Some(line) = p.truncate(
+            && let Some((line, _)) = p.truncate(
                 CFRange {
                     location: last.start,
                     length: last.end - last.start,
