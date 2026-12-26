@@ -43,6 +43,7 @@ mod keys;
 mod link;
 mod link_hint;
 mod listbox;
+mod mdast_parse;
 mod mdast_tree;
 mod menu;
 mod menu_button;
@@ -301,15 +302,15 @@ pub use crate::{
         DiffViewStyles, DiffVisibleLines, DiffVisibleRange, diff_view,
     },
     editor::{
-        Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorClasses,
-        EditorCommand, EditorContextMenuEvent, EditorDecoration, EditorDiagnostic,
+        Editor, EditorApi, EditorBlock, EditorBlockPlacement, EditorBounds, EditorChange,
+        EditorClasses, EditorCommand, EditorContextMenuEvent, EditorDecoration, EditorDiagnostic,
         EditorDiagnosticCodeDescription, EditorDiagnosticRelatedInformation,
-        EditorDiagnosticSeverity, EditorDiagnosticTag, EditorElement, EditorEvent, EditorFoldRange,
-        EditorGutterMark, EditorGutterPlacement, EditorHoverEvent, EditorLocation,
-        EditorOverviewRulerLane, EditorOverviewRulerMark, EditorPart, EditorPosition, EditorProps,
-        EditorRange, EditorRect, EditorReplaceAll, EditorScrollBeyond, EditorSearch,
-        EditorSearchResult, EditorSelection, EditorStyles, EditorTextPressEvent, EditorToken,
-        editor,
+        EditorDiagnosticSeverity, EditorDiagnosticTag, EditorEdit, EditorElement, EditorEvent,
+        EditorFoldRange, EditorGutterMark, EditorGutterPlacement, EditorHoverEvent,
+        EditorLineNumbers, EditorLocation, EditorOverviewRulerLane, EditorOverviewRulerMark,
+        EditorPart, EditorPosition, EditorProps, EditorRange, EditorRect, EditorReplaceAll,
+        EditorScrollBeyond, EditorSearch, EditorSearchResult, EditorSelection, EditorStyles,
+        EditorTextPressEvent, EditorToken, editor,
     },
 };
 

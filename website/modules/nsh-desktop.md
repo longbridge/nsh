@@ -199,7 +199,7 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Chrome | `title` | Shown in the title bar, the taskbar, the window switcher and to assistive technologies. In a browser there is no window: the page's title is its [`Head`](./nsh-web.md#head)'s, shown on its tab. |
 | | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset?; controls?: "system" \| "app" }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controls: "app"` hides the system's window buttons in a hidden title bar, for an app that draws its own ([below](#window-buttons-of-your-own)); `"system"` (the default) keeps them. `controlsOffset` (`{ x, y }`) places macOS's traffic lights in a hidden title bar; on Windows it moves the caption buttons `x` in from the top right corner and `y` down, with the same inset below them, so their hover fill stays inside an inset header; it has no effect on Linux (GTK follows the desktop's button layout). |
 | | `frame` | `"default"`, or `"none"`: no title bar or border, the app draws everything. |
-| Size | `minSize`, `maxSize` | The least and largest content size the user may give it, `{ width, height }` in points; `null` clears it. |
+| Size | `minSize`, `maxSize` | The least and largest content size the user or `sizeToContent` may give it, `{ width, height }` in points; `null` clears it. |
 | | `aspectRatio` | The shape the user's resizes keep the content at: width divided by height (`16 / 9`), so a video or a canvas fills the window as the user drags an edge or a corner. `null` clears it. It limits only the user's resizes: `setBounds`, `sizeToContent` and maximizing do not keep it, and the window keeps its current size until the user resizes it. Windows and macOS keep it (in GPUI apps, macOS only); Linux does not yet ([below](#aspect-ratio)). |
 | | `sizeToContent` | `true`, `"width"` or `"height"`: the window follows its content's laid-out size, natively, without JS on the path. |
 | Behavior | `resizable`, `movable`, `minimizable`, `maximizable`, `closable` | What the user may do with it. The app's requests are not limited by them. |
@@ -445,7 +445,7 @@ const Application: {
 | `on("openText", listener)` | `next_open_text()` | Another app shared text to this one ([Shared text](#shared-text)). |
 | `on("quit", listener)` | `on_app_quit(f)` | The app is quitting: its cleanup runs ([Quitting](#quitting)). |
 | `on("quitRequest", listener)` | `on_quit_request(f)` | The user asked to quit; while it listens, the app decides when to quit ([Quitting](#quitting)). |
-| `on("reopen", listener)` | `on_reopen(f)` | The OS asked the app to show itself: a macOS Dock/Finder reopen, or a later launch on Windows and Linux. The app opens or focuses the window it wants; nothing shows implicitly. |
+| `on("reopen", listener)` | `on_reopen(f)` | The OS asked the app to show itself: a macOS Dock/Finder reopen, a later launch on Windows and Linux, or a notification press on Linux. The app opens or focuses the window it wants; nothing shows implicitly. |
 | `on("lastWindowClosed", listener)` | `on_last_window_closed(f)` | The app's last window closed, after its own close path. Rust listeners run synchronously before the mode acts; JS listeners are posted asynchronously, after the decision. An app that stays alive with no windows sets `quitMode: "explicit"` at startup. |
 | `setQuitMode(quitMode)` | `set_quit_mode(QuitMode)` | When closing the last window quits: `"platform"` (macOS stays; Windows and Linux quit), `"lastWindowClosed"` (every platform quits), `"explicit"` (the app decides) ([Quitting](#quitting)). |
 
@@ -487,7 +487,7 @@ or calls `Application.setQuitMode`. The app sets it with `Application.setQuitMod
 `Application.on("lastWindowClosed")` hears the last window go, after its close path. Rust listeners run synchronously
 before the quit mode acts; JS listeners run in a later commit, after the decision.
 
-A macOS Dock or Finder reopen, or a later launch on Windows and Linux, reaches `Application.on("reopen")` (Rust:
+A macOS Dock or Finder reopen, a later launch on Windows and Linux, or a notification press on Linux reaches `Application.on("reopen")` (Rust:
 `on_reopen`): the app opens or focuses the window it wants. NSH never shows a window of its own.
 
 The application menu's `{ role: "quit" }` item and the platform's quit key (Cmd+Q, Ctrl+Q) quit at once while nothing

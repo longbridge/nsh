@@ -425,6 +425,7 @@ impl Native for GpuiNative {
                         dx: dx / n as f32,
                         dy: dy / n as f32,
                         precise: true,
+                        notches: 0.0,
                         modifiers: Modifiers::default(),
                         time: surface.clock(),
                     },

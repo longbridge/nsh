@@ -79,6 +79,7 @@ const SHADER_INPUT: i32 = 37;
 const NAV_SHADER: i32 = 38;
 const GPU_VIEW: i32 = 39;
 const FRAME_CONTENT: i32 = 40;
+const FRAME_FROM: i32 = 41;
 
 /// An entry of the object table.
 pub(crate) enum Obj {
@@ -200,6 +201,19 @@ pub(crate) fn encode(
                     e.float(v);
                 }
             }
+            MountItem::FrameFrom { id, from, by } => {
+                e.int(FRAME_FROM);
+                e.int(id as i32);
+                e.int(from as i32);
+                e.int(match by.side {
+                    None => 0,
+                    Some(nsh_core::geometry::Axis::Horizontal) => 1,
+                    Some(nsh_core::geometry::Axis::Vertical) => 2,
+                });
+                for rate in by.rates {
+                    e.float(rate);
+                }
+            }
             MountItem::FrameContent { id, resize, size } => {
                 e.int(FRAME_CONTENT);
                 e.int(id as i32);
@@ -236,13 +250,14 @@ pub(crate) fn encode(
                     e.float(v);
                 }
                 // Pressable spans: start, end, node, events (four ints,
-                // lowest first).
+                // lowest first), whether it is a stop of Tab.
                 e.int(text.links.len() as i32);
                 for l in &text.links {
                     e.int(l.start as i32);
                     e.int(l.end as i32);
                     e.int(l.node as i32);
                     mask(&mut e, l.events);
+                    e.bool(l.focus_stop);
                 }
                 // `selectable`: 1 asked for, 0 refused (`false`: out of
                 // selectable views too), 2 unset.
@@ -749,6 +764,12 @@ pub(crate) fn encode(
                         e.int(start as i32);
                         e.int(end as i32);
                     }
+                    // `InputBox.placeCaret`: the point in the input.
+                    Command::SetSelectionAt(at) => {
+                        e.int(76);
+                        e.float(at.x.0);
+                        e.float(at.y.0);
+                    }
                     Command::Announce(text) => {
                         e.int(17);
                         e.string(text);
@@ -903,8 +924,6 @@ pub(crate) fn encode(
                     Command::LayoutAnimation(_)
                     | Command::SetStatusBar(_)
                     | Command::CancelPress
-                    // The caret stays where the focus before it put it.
-                    | Command::SetSelectionAt(_)
                     | Command::ScrollToIndex { .. }
                     | Command::Reveal(_)
                     | Command::Measure { .. }
@@ -1095,6 +1114,19 @@ pub(crate) fn encode(
                                 e.bool(notification.silent);
                                 // The app's sound as a raw resource name, "" for none.
                                 e.string(sound);
+                                e.int(notification.actions.len() as i32);
+                                for action in notification.actions {
+                                    e.string(action.id);
+                                    e.string(action.label);
+                                }
+                                // Its icon ("" for none), and whether that is a
+                                // pixel buffer, as an image's source has it.
+                                let icon = notification.icon.as_ref();
+                                let pixels = icon
+                                    .and_then(|i| i.data.as_ref())
+                                    .is_some_and(|d| d.rgba().is_some());
+                                e.string(icon.map_or_else(String::new, |i| i.uri.to_string()));
+                                e.bool(pixels);
                             }
                             N::Close(id) => {
                                 e.int(2);
@@ -1563,6 +1595,7 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::None => 16,
         Cursor::NwseResize | Cursor::NwResize | Cursor::SeResize => 17,
         Cursor::NeswResize | Cursor::NeResize | Cursor::SwResize => 18,
+        Cursor::VerticalText => 19,
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.
@@ -1875,8 +1908,19 @@ fn view_props(e: &mut Encoded, p: &ViewProps) {
         }
         None => e.int(0),
     }
+    // Beside the accessibility state's: that one is also set by an
+    // `accessibilityState` alone, which keeps no focus from an input.
+    e.bool(p.disabled);
+    // A slider's thumb, dragged sideways: `Box.java` `keepsEdgeSwipe`.
+    e.bool(
+        a.role == AccessibilityRole::Adjustable
+            && a.orientation == Some(nsh_core::geometry::Axis::Horizontal)
+            && !p.disabled,
+    );
     e.bool(p.selectable_view);
     e.bool(p.continues_text);
+    e.float(p.selection_margins.0.0);
+    e.float(p.selection_margins.1.0);
     // A selectable view's document (0 none) and the line of it a text
     // shows (-1 none): `SelectableView.java` hands both back.
     e.int(p.selection_document.as_ref().map_or(0, |d| d.token()));
@@ -1973,9 +2017,6 @@ fn role_index(role: AccessibilityRole) -> i32 {
     }
 }
 
-/// The intervals a physical spring's progress is sampled in for Java's interpolator.
-const SPRING_SAMPLES: usize = 64;
-
 fn layout_transition(e: &mut Encoded, t: Option<LayoutTransition>) {
     let Some(t) = t else {
         return e.int(0);
@@ -1994,15 +2035,9 @@ fn layout_transition(e: &mut Encoded, t: Option<LayoutTransition>) {
     e.int(curve);
     e.float(damping);
     if let LayoutCurve::Spring(spring) = t.curve {
-        // The spring's progress, sampled evenly over the time it settles in: Java draws it
-        // piecewise linear (`Mounter.Transition`), so the physics stays in Rust.
-        e.int(SPRING_SAMPLES as i32 + 1);
-        for i in 0..=SPRING_SAMPLES {
-            e.float(if i == SPRING_SAMPLES {
-                1.0
-            } else {
-                spring.progress(spring.settle_ms() * i as f32 / SPRING_SAMPLES as f32)
-            });
+        // Java's `Spring` of the same physics.
+        for v in [spring.stiffness, spring.damping, spring.mass] {
+            e.float(v);
         }
     }
     if let LayoutCurve::Bezier(points) = t.curve {
@@ -2546,6 +2581,36 @@ mod tests {
         }
     }
 
+    /// The move a view goes on with reaches Java in its own words
+    /// (`Mounter.java` `FRAME_FROM`).
+    #[test]
+    fn a_carried_frame_goes_to_java() {
+        let e = encode(
+            MountBatch {
+                items: vec![MountItem::FrameFrom {
+                    id: 7,
+                    from: 5,
+                    by: nsh_core::FrameCarry {
+                        side: Some(nsh_core::geometry::Axis::Vertical),
+                        rates: [0.5, 1.0, -2.0, 0.0],
+                    },
+                }],
+            },
+            0,
+            &mut FxHashSet::default(),
+        );
+        let words: Vec<u32> = e
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(&words[..4], &[FRAME_FROM as u32, 7, 5, 2]);
+        let rates: Vec<f32> = words[4..].iter().map(|w| f32::from_bits(*w)).collect();
+        assert_eq!(rates, [0.5, 1.0, -2.0, 0.0]);
+    }
+
     /// How a shared element's content follows its frame reaches Java in
     /// its own words (`Mounter.java` `FRAME_CONTENT`), before the frame.
     #[test]
@@ -2708,6 +2773,31 @@ mod tests {
         };
         assert_eq!(ints(Command::Focus), vec![COMMAND, 3, 0]);
         assert_eq!(ints(Command::FocusInPlace), vec![COMMAND, 3, 72]);
+    }
+
+    #[test]
+    fn a_press_passed_on_to_an_input_carries_its_point() {
+        use nsh_core::geometry::{point, px};
+
+        // `Mounter.command`: op 76, the point in the input.
+        let batch = MountBatch {
+            items: vec![MountItem::Command {
+                id: 3,
+                command: Command::SetSelectionAt(point(px(20.5), px(5.0))),
+            }],
+        };
+        let bytes = encode(batch, 0, &mut Default::default()).bytes;
+        let words: Vec<_> = bytes.as_chunks::<4>().0.to_vec();
+        assert_eq!(
+            words,
+            [
+                COMMAND.to_le_bytes(),
+                3i32.to_le_bytes(),
+                76i32.to_le_bytes(),
+                20.5f32.to_le_bytes(),
+                5f32.to_le_bytes(),
+            ]
+        );
     }
 
     #[test]
@@ -2977,6 +3067,32 @@ mod tests {
                 Some(&i32::to_le_bytes(expected)),
             );
         }
+    }
+
+    #[test]
+    fn only_an_enabled_horizontal_slider_keeps_the_edge_swipe() {
+        use nsh_core::geometry::Axis;
+
+        let encoded = |role, orientation, disabled| {
+            let mut props = ViewProps {
+                disabled,
+                ..ViewProps::default()
+            };
+            props.accessibility.role = role;
+            props.accessibility.orientation = orientation;
+            let mut encoded = Encoded::default();
+            view_props(&mut encoded, &props);
+            // Nine words follow it by default.
+            let ints = encoded.bytes.as_chunks::<4>().0;
+            i32::from_le_bytes(ints[ints.len() - 10])
+        };
+        let (slider, tabs) = (AccessibilityRole::Adjustable, AccessibilityRole::Tablist);
+        let (sideways, upright) = (Some(Axis::Horizontal), Some(Axis::Vertical));
+        assert_eq!(encoded(slider, sideways, false), 1);
+        assert_eq!(encoded(slider, sideways, true), 0);
+        assert_eq!(encoded(slider, upright, false), 0);
+        assert_eq!(encoded(slider, None, false), 0);
+        assert_eq!(encoded(tabs, sideways, false), 0);
     }
 
     #[test]

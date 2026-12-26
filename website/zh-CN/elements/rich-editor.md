@@ -212,6 +212,8 @@ const editor = createRichEditor({ schema, doc: schema.parse("Hello") });
 
 粗体和斜体可以从同一处开始，在不同位置结束。例如，`**_重要_：请保存**` 导出为 Markdown 再导入后，整句仍为粗体，只有“重要”两个字同时为斜体。
 
+导出 Markdown 时，文字首尾的 Unicode 空格会移到粗体、斜体和删除线标记外。例如，`**&#160;计划**` 会导出为一个不换行空格，后面紧跟 `**计划**`。
+
 导入 `[https://example.org](/guide "Guide")` 时，链接显示 `https://example.org`，跳转地址是 `/guide`，标题是 `Guide`。
 链接文字或图片替代文字中的网址（例如 `https://example.org/file_name`）在导出 Markdown 再导入后保持原样。
 引用式链接和图片可以使用文档中任意位置的定义。导出 Markdown 时，目标地址和可选标题会写在链接或图片旁边。
@@ -431,7 +433,7 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 
 - `captureKeys(keys, handler)`：`capturing` 为 true 时，编辑器消费这些按键，并随即告诉 `handler` 按下的是哪一个；键盘响应与没有插件时一样快。handler 返回 `false` 时把按键交回（对应 ProseMirror 的 `handleKeyDown` 返回 `false`）：编辑器随后像没有捕获这个键一样移动光标或删除。返回值在下一个 JS 轮次才到，期间文档或选区变了（先输入了别的键），这次交回就会丢弃。
 - `editor.setDecorations(key, decorations)`：不改变文档就能绘制的行内属性、节点属性和[文字里的组件](#components-in-the-text)。它们随每次修改移动，直到再次设置。属性有 `class`，以及与 ProseMirror 一样的 `style`：写成 CSS 声明（`"color: #f00; font-size: 20px"`），可用元素 `style` 支持的属性，并覆盖类名。
-- `filterTransaction(hook)` 和 `appendTransaction(hook)` 在应用自己的调用（`run`、`dispatch`、`setContent`……）中看到这些调用产生的事务：`filterTransaction` 可以丢弃一个事务，`appendTransaction` 可以返回一个与之一起应用的事务。`on("revision", …)` 收到每次修改，包括输入。
+- `filterTransaction(hook)` 和 `appendTransaction(hook)` 在应用自己的调用（`run`、`dispatch`、`setContent`……）中看到这些调用产生的事务：`filterTransaction` 可以丢弃一个事务，`appendTransaction` 可以返回一个与之一起应用的事务。两者都可以读取编辑器（`editor.selection`、`editor.getJSON()`……），在它们返回之前，读到的是事务应用前的状态。要修改编辑器，请从 `appendTransaction` 返回事务：在这两个钩子里直接修改编辑器会被拒绝（`run`、`insertContent`、`pasteText` 和 `pasteHTML` 返回 `false`，`dispatch`、`setContent` 和 `setDecorations` 抛出错误）。`on("revision", …)` 收到每次修改，包括输入。
 
 #### 文字里的组件
 
@@ -493,7 +495,7 @@ const paste = new RichEditorPlugin("paste")
 ```
 
 - `transformPasted(slice)` 在内容插入前修改它，各插件依次运行。内容是 `RichSliceJSON`（`{ content, openStart, openEnd }`），优先按 schema 的规则从剪贴板的 HTML 解析，没有 HTML 时从纯文本解析。
-- `handlePaste(slice, clipboard)` 返回 `true` 表示应用已经处理了这次粘贴，编辑器不再插入内容。`clipboard` 是 `{ text, html }`，即剪贴板里的内容。应用如果要按自己的方式读取 Word 或 Google Docs 的 HTML、Markdown 或链接，就自己插入结果（`editor.run(insertContent(...))`）并返回 `true`。
+- `handlePaste(slice, clipboard)` 返回 `true` 表示应用已经处理了这次粘贴，编辑器不再插入内容。`clipboard` 是 `{ text, html }`，即剪贴板里的内容。应用如果要按自己的方式读取 Word 或 Google Docs 的 HTML、Markdown 或链接，就自己插入结果（`editor.run(insertContent(...))`）并返回 `true`。没有可插入内容的粘贴也会调用它：此时 `slice` 没有 `content`，`transformPasted` 不会运行。剪贴板里只有图片时，有些终端会发送这样的粘贴，`text` 和 `html` 都为空。
 
 应用自己清洗剪贴板里的 HTML（Word 的列表、Google Docs 的外壳、转成 HTML 的 Markdown）时，用 `editor.pasteHTML(html)`
 把结果接着粘贴进去并返回 `true`；纯文本用 `editor.pasteText(text)`。它们就是 ProseMirror 的 `pasteHTML` 和 `pasteText`：

@@ -52,7 +52,8 @@ permissions:
 
 concurrency:
   group: core-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Main's runs finish: with hours of queue, each would cancel the last.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
   # CI builds each crate once: no incremental state and no debug info
@@ -61,6 +62,9 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   # The toolchain file's iOS and Android targets are only the release's.
   RUSTUP_TOOLCHAIN: stable
+  # The tests run longer than they compile (docs/dev/workflow.md "CI").
+  # Overflow checks and debug assertions stay on.
+  CARGO_PROFILE_DEV_OPT_LEVEL: "1"
   # The bundler as the command line builds it (`bundle`: rolldown and the
   # whole pipeline), so its tests all run.
   PACKAGES: >-
@@ -124,6 +128,10 @@ jobs:
         uses: ./.github/actions/cargo
         with:
           cache: core
+          # And this file: a cache is saved once, with the profile set above.
+          lockfiles: |
+            Cargo.lock
+            .github/workflows/core.yml
 
       - name: Clippy
         run: cargo clippy --all-targets $PACKAGES -- -D warnings
@@ -136,5 +144,11 @@ jobs:
       # crc32fast, httpdate). A misplaced `cfg` broke every web build once
       # (#2684) and only the website's main-only workflow could notice; a
       # check here catches it on the pull request, on Linux only.
+      #
+      # With the taffy features an app's other dependencies may turn on: Cargo
+      # builds one taffy with all of them, and they add variants to the enums
+      # nsh-core matches (#966, #8052). The steps above check without them.
       - name: Check WebAssembly
-        run: cargo check -p nsh-core -p nsh-base --all-features --target wasm32-unknown-unknown
+        run: >-
+          cargo check -p nsh-core -p nsh-base --all-features --target wasm32-unknown-unknown
+          --features taffy/calc,taffy/flexbox_balance,taffy/float_layout,taffy/grid_lanes

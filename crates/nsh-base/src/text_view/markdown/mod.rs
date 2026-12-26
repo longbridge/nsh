@@ -19,7 +19,7 @@
 
 mod autolink;
 mod cjk;
-mod container;
+pub(crate) mod container;
 mod incremental;
 mod latex;
 mod offsets;
@@ -45,12 +45,15 @@ use super::{
     common::{self, Slugger},
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, Inline,
-        ListItem, Table, TableCell, inline_text,
+        ListItem, Table, TableCell, fill_row, inline_text,
     },
     extension::{ConversionId, ParseContext, ReadChildren},
     html,
 };
-use crate::mdast_tree::{Mdast, plain_text};
+use crate::{
+    mdast_parse::to_mdast,
+    mdast_tree::{Mdast, plain_text},
+};
 
 /// How deep blocks and inline content are read: deeper content is text.
 const MAX_DEPTH: usize = 32;
@@ -70,6 +73,16 @@ pub(crate) fn parse_whole(parser: &Parser, source: &str) -> Document {
 /// [`parse_whole`] as part of conversion `conversion` (what plugins are
 /// told).
 fn parse_whole_in(parser: &Parser, source: &str, conversion: ConversionId) -> Document {
+    parse_whole_at(parser, source, conversion, 0)
+}
+
+/// [`parse_whole_in`] for a text inside `depth` levels of another.
+fn parse_whole_at(
+    parser: &Parser,
+    source: &str,
+    conversion: ConversionId,
+    depth: usize,
+) -> Document {
     let source = if source.contains('\r') {
         Cow::Owned(source.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
@@ -79,7 +92,7 @@ fn parse_whole_in(parser: &Parser, source: &str, conversion: ConversionId) -> Do
     let source = source.as_ref();
 
     let segments = if parser.extensions.iter().any(|e| e.container.is_some()) {
-        container::split(source, &parser.extensions)
+        container::split(source, &parser.extensions, depth)
     } else {
         vec![Segment::Markdown(0..source.len())]
     };
@@ -108,6 +121,7 @@ fn parse_whole_in(parser: &Parser, source: &str, conversion: ConversionId) -> Do
     }
 
     let mut converter = Converter::new(parser, &trees, conversion);
+    converter.depth = depth;
     let mut blocks = Vec::new();
     let mut next = 0;
     converter.segments(&segments, &trees, &mut next, &mut blocks);
@@ -278,6 +292,9 @@ thread_local! {
     static LONGEST_PARSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many bytes `markdown-rs` parses read on this thread, in all.
     static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many texts were shown as their source ([`source_tree`]) on this
+    /// thread.
+    static SOURCES_SHOWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
@@ -287,26 +304,46 @@ fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
         PARSED_BYTES.with(|bytes| bytes.set(bytes.get() + text.len()));
     }
     let mdx = parser.options.mdx;
-    match markdown::to_mdast(text, &options(parser, first, mdx)) {
-        Ok(root) => root,
-        // Only MDX fails (JSX not closed yet, a stray `{`): the text is
-        // then read as Markdown.
-        Err(err) => {
-            log::debug!("TextView: MDX not read ({err}), read as Markdown");
-            markdown::to_mdast(text, &options(parser, first, false)).unwrap_or_else(|_| {
-                Node::Root(mdast::Root {
-                    children: vec![Node::Paragraph(mdast::Paragraph {
-                        children: vec![Node::Text(mdast::Text {
-                            value: text.to_owned(),
-                            position: None,
-                        })],
-                        position: None,
-                    })],
-                    position: None,
-                })
-            })
+    let read = to_mdast(text, options(parser, first, mdx)).or_else(|error| {
+        if !mdx {
+            return Err(error);
         }
-    }
+        // JSX not closed yet or a stray `{`: the text is then read as
+        // Markdown.
+        log::debug!("TextView: MDX not read ({error}), read as Markdown");
+        to_mdast(text, options(parser, first, false))
+    });
+    read.unwrap_or_else(|error| {
+        log::warn!("TextView: Markdown shown as its source: {error}");
+        source_tree(text)
+    })
+}
+
+/// `text` as one paragraph of it as it is.
+fn source_tree(text: &str) -> Node {
+    #[cfg(test)]
+    SOURCES_SHOWN.with(|shown| shown.set(shown.get() + 1));
+    let last = text.rfind('\n').map_or(0, |i| i + 1);
+    let position = Some(markdown::unist::Position::new(
+        1,
+        1,
+        0,
+        1 + text.bytes().filter(|&b| b == b'\n').count(),
+        1 + text.len() - last,
+        text.len(),
+    ));
+    let text = Node::Text(mdast::Text {
+        value: text.to_owned(),
+        position: position.clone(),
+    });
+    let paragraph = Node::Paragraph(mdast::Paragraph {
+        children: vec![text],
+        position: position.clone(),
+    });
+    Node::Root(mdast::Root {
+        children: vec![paragraph],
+        position,
+    })
 }
 
 /// `markdown-rs`'s options for `parser`'s.
@@ -573,7 +610,9 @@ impl<'a> Converter<'a> {
                 }
                 Segment::Container(container) => {
                     let mut children = Vec::new();
+                    self.depth += 1;
                     self.segments(&container.children, trees, next, &mut children);
+                    self.depth -= 1;
                     out.push(Block::Custom(CustomNode {
                         name: container.name.clone(),
                         attributes: container.attributes.clone(),
@@ -760,13 +799,13 @@ impl<'a> Converter<'a> {
             Node::Html(h) => {
                 if self.parser.options.html && !self.is_tag(&h.value) {
                     // `<US tech>` alone on its line: the lines it starts are
-                    // Markdown, the tag text.
+                    // Markdown, the tag text. They may start another such
+                    // line, so their depth goes on from this one's.
                     if self.depth < MAX_DEPTH {
-                        out.extend(
-                            self.parser
-                                .markdown(&format!("\\{}", h.value.trim_start()))
-                                .blocks,
-                        );
+                        let source = format!("\\{}", h.value.trim_start());
+                        let conversion = ConversionId::next();
+                        let read = parse_whole_at(self.parser, &source, conversion, self.depth);
+                        out.extend(read.blocks);
                     } else {
                         out.push(Block::Paragraph {
                             content: literal_lines(&h.value),
@@ -861,7 +900,8 @@ impl<'a> Converter<'a> {
         let rows = rows
             .map(|row| {
                 let mut cells = self.row(row);
-                cells.resize_with(width, TableCell::default);
+                cells.truncate(width);
+                fill_row(&mut cells, width);
                 cells
             })
             .collect();

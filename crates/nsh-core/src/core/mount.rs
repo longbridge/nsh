@@ -5,6 +5,7 @@ use super::*;
 impl<M: TextEngine> Core<M> {
     /// Moves `key` (and its subtree) into or out of an inline context.
     pub(super) fn set_inline(&mut self, key: Key, inline: bool) {
+        let merge_paint_spans = self.merge_paint_spans();
         let node = &mut self.nodes[key as usize];
         if node.inline == inline {
             return;
@@ -43,13 +44,17 @@ impl<M: TextEngine> Core<M> {
                         .map(|b| *b)
                 }
                 .unwrap_or_default();
-                let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
+                let cx = LeafContext::Text(Box::new(TextContext::new_for(
+                    Arc::default(),
+                    merge_paint_spans,
+                )));
                 let layout = self.layout.new_leaf_with_context(style, cx);
                 self.layout.set_tag(layout, key);
                 node.layout = Some(layout);
                 self.mark(key, dirty::TEXT_BUILD);
             }
             self.invalidate_parent_column(key);
+            self.font_sized_changed(key);
         }
         self.sync_reclaim_self(key);
         // Other elements inside text are not supported; they are ignored. A
@@ -129,6 +134,7 @@ impl<M: TextEngine> Core<M> {
             // The new native view counts the core's scrolls from zero.
             scroll.issued = 0;
             scroll.target = None;
+            scroll.landing = None;
             scroll.pending.clear();
         }
         // A list in its parent's viewport is a plain view clipping its
@@ -416,6 +422,7 @@ impl<M: TextEngine> Core<M> {
             || node.hidden_in_text
             || node.list.as_ref().is_some_and(|l| l.parent)
             || node.has_overlay_props()
+            || node.rare().selection_margins != (Points::ZERO, Points::ZERO)
         {
             flags |= dirty::VIEW_PROPS;
         }
@@ -941,7 +948,10 @@ impl<M: TextEngine> Core<M> {
         } else {
             // Measured once per placeholder and style.
             let hash = cx.layout_hash;
-            let mut empty = TextContext::new(Arc::new(self.input_text(key, "", false)));
+            let mut empty = TextContext::new_for(
+                Arc::new(self.input_text(key, "", false)),
+                self.merge_paint_spans(),
+            );
             let size = measure_text(&self.text_engine, &mut self.measure_cache, &mut empty, max);
             let input = self.nodes[key as usize]
                 .input

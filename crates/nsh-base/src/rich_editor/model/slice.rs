@@ -45,13 +45,41 @@ impl Slice {
     pub fn size(&self) -> usize {
         self.content
             .size()
-            .saturating_sub(self.open_start + self.open_end)
+            .saturating_sub(self.open_start)
+            .saturating_sub(self.open_end)
+    }
+
+    /// Whether its open depths are levels its content has: `open_start`
+    /// nodes that take content down its first children, `open_end` down
+    /// its last ones.
+    pub(crate) fn opens_its_content(&self) -> bool {
+        fn spine(content: &Fragment, depth: usize, child: fn(&Fragment) -> Option<&Node>) -> bool {
+            let mut content = content;
+            (0..depth).all(|_| match child(content) {
+                Some(node) if !node.is_leaf() => {
+                    content = node.content();
+                    true
+                }
+                _ => false,
+            })
+        }
+        spine(&self.content, self.open_start, Fragment::first_child)
+            && spine(&self.content, self.open_end, Fragment::last_child)
     }
 
     /// The slice with `fragment` inserted at `pos` (in its own coordinates);
-    /// none when the parent there does not accept it.
+    /// none when the parent there is a whole node that does not accept it.
+    /// A node the slice cuts through takes any content: only part of its
+    /// content is here, so it is checked once the slice is in a document.
     pub fn insert_at(&self, pos: usize, fragment: &Fragment) -> Option<Slice> {
-        let content = insert_into(&self.content, pos + self.open_start, fragment, None)?;
+        let content = insert_into(
+            &self.content,
+            pos + self.open_start,
+            fragment,
+            self.open_start,
+            self.open_end,
+            None,
+        )?;
         Some(Slice::new(content, self.open_start, self.open_end))
     }
 
@@ -106,7 +134,8 @@ impl Slice {
         Value::Object(obj)
     }
 
-    /// Reads ProseMirror's JSON (null is the empty slice).
+    /// Reads ProseMirror's JSON (null, or no content, is the empty slice);
+    /// an error when it is open deeper than its content goes.
     pub fn from_json(schema: &Schema, json: &Value) -> Result<Slice, SchemaError> {
         if json.is_null() {
             return Ok(Slice::empty());
@@ -118,11 +147,20 @@ impl Slice {
                 .map(|n| n as usize)
                 .ok_or_else(|| SchemaError::Json("Invalid input for Slice.fromJSON".into())),
         };
-        Ok(Slice::new(
+        let slice = Slice::new(
             Fragment::from_json(schema, json.get("content").unwrap_or(&Value::Null))?,
             open("openStart")?,
             open("openEnd")?,
-        ))
+        );
+        if slice.content.size() == 0 {
+            return Ok(Slice::empty());
+        }
+        if !slice.opens_its_content() {
+            return Err(SchemaError::Json(
+                "Invalid input for Slice.fromJSON: open deeper than its content".into(),
+            ));
+        }
+        Ok(slice)
     }
 }
 
@@ -152,10 +190,14 @@ fn remove_range(content: &Fragment, from: usize, to: usize) -> Result<Fragment, 
     ))
 }
 
+// `open_start` and `open_end` are how many levels of `content` are open at
+// its start and end; `parent` is the node `content` is in when it is whole.
 fn insert_into(
     content: &Fragment,
     dist: usize,
     insert: &Fragment,
+    open_start: usize,
+    open_end: usize,
     parent: Option<&Node>,
 ) -> Option<Fragment> {
     let (index, offset) = content.find_index(dist, -1);
@@ -172,7 +214,20 @@ fn insert_into(
         );
     }
     let child = child?;
-    let inner = insert_into(child.content(), dist - offset - 1, insert, Some(child))?;
+    let child_start = if index == 0 { open_start } else { 0 };
+    let child_end = if index + 1 == content.child_count() {
+        open_end
+    } else {
+        0
+    };
+    let inner = insert_into(
+        child.content(),
+        dist - offset - 1,
+        insert,
+        child_start.saturating_sub(1),
+        child_end.saturating_sub(1),
+        (child_start == 0 && child_end == 0).then_some(child),
+    )?;
     Some(content.replace_child(index, child.copy(inner)))
 }
 
@@ -212,8 +267,16 @@ mod tests {
             "<paragraph(\"c\"), paragraph(\"de\")>(1,1)"
         );
         assert!(sl.remove_between(2, 6).is_err(), "crosses paragraphs");
-        // A paragraph does not fit inside a paragraph.
-        assert!(sl.insert_at(1, &Fragment::from(p(&s, vec![]))).is_none());
+        // A paragraph does not fit inside a whole paragraph; one the slice
+        // cuts through is checked when the slice is in a document.
+        let para = Fragment::from(p(&s, vec![]));
+        assert!(sl.insert_at(1, &para).is_some());
+        let whole = Slice::new(sl.content.clone(), 0, 0);
+        assert!(whole.insert_at(1, &para).is_none());
+        // Open at the end alone, only the last paragraph is cut through.
+        let open_end = Slice::new(sl.content.clone(), 0, 1);
+        assert!(open_end.insert_at(2, &para).is_none());
+        assert!(open_end.insert_at(7, &para).is_some());
     }
 
     #[test]
@@ -229,5 +292,27 @@ mod tests {
         assert_eq!(Slice::from_json(&s, &j).unwrap(), sl);
         assert_eq!(Slice::from_json(&s, &Value::Null).unwrap(), Slice::empty());
         assert_eq!(Slice::empty().to_json(), Value::Null);
+    }
+
+    #[test]
+    fn json_open_deeper_than_its_content_is_an_error() {
+        let s = schema();
+        let read = |content: Value, start: u64, end: u64| {
+            let json = serde_json::json!({"content": content, "openStart": start, "openEnd": end});
+            Slice::from_json(&s, &json)
+        };
+        let text = serde_json::json!([{"type": "text", "text": "x"}]);
+        let para = serde_json::json!([{"type": "paragraph"}]);
+        for (content, start, end) in [
+            (&text, 1, 1),
+            (&para, 2, 0),
+            (&para, 0, 2),
+            (&para, u64::MAX, u64::MAX),
+        ] {
+            assert!(read(content.clone(), start, end).is_err());
+        }
+        assert_eq!(read(para, 1, 1).unwrap().size(), 0);
+        // With no content nothing is open.
+        assert_eq!(read(serde_json::json!([]), 1, 1).unwrap(), Slice::empty());
     }
 }

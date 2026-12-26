@@ -2941,6 +2941,7 @@ mod tests {
             dy,
             time,
             precise,
+            notches: if precise { 0.0 } else { 1.0 },
             modifiers: Modifiers::default(),
         }
     }

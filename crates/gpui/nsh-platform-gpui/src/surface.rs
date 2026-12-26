@@ -227,9 +227,15 @@ pub(crate) struct Surface {
     pub(crate) environment: Cell<Environment>,
     /// Kept out of the environment reported back to the engine.
     app_font_scale: Cell<Option<f32>>,
-    /// The app's appearance (`nsh.json`, `setColorScheme`): the color
-    /// scheme is the system's resolved with it ([`crate::system`]).
+    /// The app's appearance (`nsh.json`, `setColorScheme`): what is drawn
+    /// follows it over the environment's color scheme, which stays the
+    /// system's ([`crate::system::dark`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    /// Whether the running app set `appearance` itself. Until then it is the
+    /// launch value (`AppOptions::appearance`, or what an app before it
+    /// left), which the engine does not know: it hears that one as the
+    /// system's.
+    pub(crate) appearance_set: Cell<bool>,
     /// JS asked for a display frame.
     js_frame: Cell<bool>,
     /// Extra frame clients (transitions, glides, spinners), called on every
@@ -354,6 +360,7 @@ impl Surface {
             environment: Cell::new(environment),
             app_font_scale: Cell::default(),
             appearance: Cell::default(),
+            appearance_set: Cell::new(false),
             js_frame: Cell::new(false),
             frame_clients: RefCell::default(),
             last_tick: Cell::new(f64::NEG_INFINITY),
@@ -460,7 +467,13 @@ impl Surface {
             nsh_engine::App::Js(bundle) => bundle.policy.access(),
             nsh_engine::App::Rust(_) => nsh_engine::Policy::default().access(),
         });
-        let env = self.environment.get();
+        let mut env = self.environment.get();
+        // The app that ran may have left an appearance it forced, which is a
+        // launch value to the one that starts.
+        if self.appearance_set.replace(false) {
+            env.color_scheme = self.appearance.get().resolve(env.color_scheme);
+            self.environment.set(env);
+        }
         config.viewport = Size::new(env.window.width, env.window.height);
         config.environment = env;
         // A test session's app: the test's storage, network and trace.
@@ -922,7 +935,8 @@ impl Surface {
                 return true;
             }
             let Some(parent) = cur.parent_view() else {
-                return false;
+                // App-window roots leave the shared tree when they open.
+                return crate::window::is_root(self, cur.id());
             };
             cur = parent;
         }

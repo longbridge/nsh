@@ -44,6 +44,7 @@ on:
       - "tests/compat/rust/tagged-enum/**"
       - "tests/web/by-name/**"
       - "tests/web/set-shader/**"
+      - "tests/web/tree/**"
       - ".github/ci/wasi-test.mjs"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -60,7 +61,8 @@ permissions:
 
 concurrency:
   group: rust-app-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Main's runs finish: with hours of queue, each would cancel the last.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
 
 env:
   # CI builds each crate once: no incremental state and no debug info
@@ -170,6 +172,10 @@ jobs:
       name: ci-debounce
       deployment: false
     runs-on: ubuntu-24.04
+    env:
+      # Each web runtime below compiles NSH's crates for its own features on
+      # all cores; fat link-time optimization still joins them into one.
+      CARGO_PROFILE_WEB_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v6
       - name: Set up temporary files
@@ -193,6 +199,10 @@ jobs:
         uses: ./.github/actions/cargo
         with:
           cache: rust-app-web
+          # And this file: a cache is saved once, with the profile set above.
+          lockfiles: |
+            Cargo.lock
+            .github/workflows/rust-app.yml
       # nsh-extra's web code (the browser's geolocation, Web Share and Web
       # Speech APIs), which no other job compiles: the native jobs build it
       # empty.
@@ -212,6 +222,8 @@ jobs:
         run: cargo test -p nsh-platform-web --target wasm32-wasip1 --lib --locked -- --nocapture
       - name: Build the command line
         run: cargo build -p nsh-cli --locked
+      - name: Test Tree row disposal in Chrome
+        run: ./target/debug/nsh test tests/web/tree --target web
       - name: Publish the Rust gallery for the web
         run: |
           # nsh.json "root": a Rust app, mounted with no QuickJS.

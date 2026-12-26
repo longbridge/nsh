@@ -133,9 +133,10 @@ pub struct DataTableColumn {
     /// a column the user or the app resizes keeps that width instead.
     #[prop(skip_none)]
     pub grow: Option<f32>,
-    /// Fits it to its widest text and title, as the ref's `fitColumn` does,
-    /// once the table first holds rows with text in it (default false). Later data
-    /// leaves the width as it is; it grows from the fitted width.
+    /// Fits it once to its widest text and title, as the ref's `fitColumn`
+    /// does (default false). If the sample is empty, it tries again when
+    /// text scrolls into view or new data arrives. The column grows from
+    /// the fitted width.
     #[prop(default)]
     pub auto_fit: bool,
     /// Whether a drag of its edge resizes it (default the table's
@@ -634,8 +635,8 @@ pub enum DataTableEvent {
     #[args(range)]
     VisibleColumnsChange(DataTableRange),
     /// The rows in view came within `loadMoreThreshold` of the last while
-    /// `hasMore` and not `loading`: load more (once for each number of
-    /// rows).
+    /// `hasMore` and not `loading`: load more (once until the
+    /// number of rows changes).
     LoadMore,
     /// The scrolling body after layout and whenever its offset, content
     /// size or viewport changes. All three are in logical points, excluding

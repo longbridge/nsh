@@ -2367,6 +2367,13 @@ pub enum ScrollProp {
     /// they do when the system reduces motion.
     #[prop(js = "smoothWheel", on = SCROLLING)]
     SmoothWheel(bool),
+    /// `wheelMomentum`: a mouse wheel scrolls with momentum: a notch moves
+    /// at once and eases to rest, a fast run goes farther by the notch and
+    /// coasts on a little once it stops, and turning back stops it (default
+    /// false). In place of `smoothWheel`'s glide, on the same platforms and
+    /// likewise not while the system reduces motion.
+    #[prop(js = "wheelMomentum", on = SCROLLING)]
+    WheelMomentum(bool),
     /// `wheelLineHeight`: how far a mouse wheel's line scrolls, in points (0,
     /// the default: the platform's own, 10 on macOS, 16 on Windows, a
     /// notch's length after the view's on Linux). A line is the platform's:
@@ -3281,7 +3288,9 @@ pub enum Command {
     PushAppUrl(String),
     /// What the back button does when none of the app's listeners took
     /// it: the innermost stack pops (or asks, with `popOnBack` false); with
-    /// none, the app leaves on Android (on the root).
+    /// none, the app leaves on Android (on the root). On the root of a
+    /// window of the app's own, a desktop goes back in that window: an
+    /// Escape in its newest dialog that a view passed on and nothing took.
     Back,
     /// Reload a web view.
     Reload,
@@ -3400,8 +3409,9 @@ pub enum Command {
     /// Put an input's caret where a press at this point (the input's
     /// coordinates) would: a press a component passes on to the input
     /// (`ElementRef::press_at`), sent after [`Command::FocusInPlace`].
-    /// Platforms that cannot place it leave the caret where the focus put
-    /// it.
+    /// Nothing while the input is not edited, nor over the text its focus
+    /// just selected (`selectTextOnFocus`), as a click's. The GPUI
+    /// backend leaves the caret where the focus put it.
     SetSelectionAt(Point<Points>),
     /// Insert text into an input in place of its selection, as the user's
     /// edit: the input's `maxLength` and line rules apply, `onChangeText`
@@ -4347,6 +4357,10 @@ pub enum Prop {
     /// which a plain view's `onContextMenu` leaves to the browser.
     #[doc(hidden)]
     ContextMenuTrigger(bool),
+    /// Internal (components): scales a fitted canvas's natural size by
+    /// its resolved font size over this reference font size.
+    #[doc(hidden)]
+    CanvasFontSize(Points),
     /// `activeStyle`: the style while pressed (and not disabled), over the
     /// view's style; applied natively, no JS round trip.
     ActiveStyle(Option<std::rc::Rc<StylePatch>>),
@@ -4969,6 +4983,13 @@ impl Template {
 /// A mutation produced by the JS renderer.
 #[derive(Debug)]
 pub enum Op {
+    /// The app is a development bundle that takes hot updates: sent before
+    /// its first views (`core/hot_focus.rs`).
+    #[doc(hidden)]
+    TakeHotUpdates,
+    /// A hot update runs: sent before the ops of the modules it runs again.
+    #[doc(hidden)]
+    HotUpdate,
     /// `ref.evaluate(script, { timeout })` of a web view, in order with
     /// the UI's ops: JS promise `call` settles with its result.
     Evaluate {

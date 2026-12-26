@@ -413,6 +413,7 @@ fn screen_config(config: &mut ScreenConfig, s: f32) {
 
 fn view_props(props: &mut crate::props::ViewProps, s: f32, ratio: f32) {
     props.hit_slop = edges(props.hit_slop, s);
+    props.selection_margins = (props.selection_margins.0 * s, props.selection_margins.1 * s);
     if let Some(anchor) = &mut props.overlay_anchor {
         // Root coordinates, rounded on device pixels like `MountItem::Frame` so
         // the gap between the overlay and its anchor stays in whole pixels.
@@ -494,6 +495,8 @@ fn scale_item(item: &mut MountItem, s: f32, ratio: f32) {
         M::Command { command: c, .. } => command(c, s),
         // Handled by `Core::scale_mount`, which knows the views' bindings.
         M::AnimationBindings { .. } | M::StickyCells { .. } | M::Animation(_) => {}
+        // How far one frame goes by another, both at the scale.
+        M::FrameFrom { .. } => {}
         // No lengths: ids, states, events, colors, sources, configs of
         // what the platform sizes itself, values of the app's own
         // components (a native component's props are the app's).

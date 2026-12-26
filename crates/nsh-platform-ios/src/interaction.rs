@@ -117,13 +117,15 @@ fn change(
     a
 }
 
-/// One property's change on `spring`'s physics, from rest, lasting until it
-/// settles as the core's transitions do.
+/// One property's change on `spring`'s physics, starting at `velocity`
+/// ([`crate::spring::carried`]), lasting until it settles from rest as the
+/// core's transitions do.
 fn spring_change(
     key: &NSString,
     from: &AnyObject,
     to: &AnyObject,
     spring: Spring,
+    velocity: f64,
 ) -> Retained<CABasicAnimation> {
     let a = CASpringAnimation::animationWithKeyPath(Some(key));
     // SAFETY: values read from the property this animation drives.
@@ -134,7 +136,7 @@ fn spring_change(
     a.setMass(spring.mass as CGFloat);
     a.setStiffness(spring.stiffness as CGFloat);
     a.setDamping(spring.damping as CGFloat);
-    a.setInitialVelocity(0.0);
+    a.setInitialVelocity(velocity);
     a.setDuration(spring.settle_ms() as f64 / 1000.0);
     Retained::into_super(a)
 }
@@ -163,7 +165,10 @@ pub(crate) fn animate_geometry(layer: &CALayer, key: &NSString, apply: impl FnOn
         return;
     }
     let animation = match SPRING.get() {
-        Some(spring) => spring_change(key, &from, &to, spring),
+        Some(spring) => {
+            let velocity = crate::spring::carried(layer, key, &from, &to);
+            spring_change(key, &from, &to, spring, velocity)
+        }
         None => change(
             key,
             &from,
@@ -215,7 +220,15 @@ pub(crate) fn transition(view: &UIView, t: &Transition, apply: impl FnOnce()) {
             continue;
         }
         let a = match spring {
-            Some(spring) => spring_change(key, &from, &to, spring),
+            Some(spring) => {
+                // After a delay the value has stood still.
+                let velocity = if t.delay > 0.0 {
+                    0.0
+                } else {
+                    crate::spring::carried(&layer, key, &from, &to)
+                };
+                spring_change(key, &from, &to, spring, velocity)
+            }
             None => change(key, &from, &to, duration, Some(&curve)),
         };
         if t.delay > 0.0 {
@@ -457,10 +470,16 @@ pub(crate) fn pointer_style(
     Some(match cursor {
         Cursor::Auto | Cursor::Default => return None,
         Cursor::None => UIPointerStyle::hiddenPointerStyle(mtm),
-        Cursor::Text => {
+        Cursor::Text | Cursor::VerticalText => {
+            let size = view.bounds().size;
+            let (length, axis) = if cursor == Cursor::Text {
+                (size.height, UIAxis::Vertical)
+            } else {
+                (size.width, UIAxis::Horizontal)
+            };
             let beam = UIPointerShape::beamWithPreferredLength_axis(
-                (view.bounds().size.height as CGFloat).min(24.0),
-                UIAxis::Vertical,
+                (length as CGFloat).min(24.0),
+                axis,
                 mtm,
             );
             UIPointerStyle::styleWithShape_constrainedAxes(&beam, UIAxis::empty())

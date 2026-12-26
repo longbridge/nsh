@@ -260,7 +260,10 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   `android::Reverse`) and removes that rule, and only that one (`adb reverse --remove tcp:<port>`), however the run
   ends: normally, by an error, by Ctrl-C or SIGTERM, or for a restart of an app with a Rust crate (`rust_app::Restart`;
   the next run sets it again). Otherwise a host left on the device keeps reaching whatever dev server listens on that port
-  next, of any app. Ctrl-C reaches the run through `element::Stoppable`: while one is held, the signal handler records
+  next, of any app. Host-process Android runtimes (`apksim` / `droidsim`, identified by `ro.droidsim=1`) share this
+  machine's `127.0.0.1` directly (`DevRoute::HostLoopback`) and skip `adb reverse`; the run still holds
+  `ui::Stoppable`, so Ctrl-C or SIGTERM stops the host app before exiting. Ctrl-C reaches the run through
+  `element::Stoppable`: while one is held, the signal handler records
   SIGINT / SIGTERM instead of ending the process, the dev session's watch loop returns, the command undoes what it set
   up, and `main` then ends the process by the same signal; a second signal ends it at once. `nsh dev --server-only` serves hosts started separately. Mobile targets
   use an explicit `--target ios` or `--target android`.
@@ -270,7 +273,7 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   `icon.stamp` and `icon.plist` in `.nsh/ios`); `--target android` installs it under the package derived from that id
   (`android::derive_application_id`), with the `name` as its label and the Android `icon`, both in the APK's build
   stamp (`android_host_version`). Extensions keep their identifiers under the app's.
-  The Android host merges the app's `permissions`, `queries`, `application` and
+  The Android host merges the app's `permissions`, `features`, `queries`, `application` and
   `libraries` with its crates' entries in package order (`ModuleMeta::apply_android`). The same merged entries
   feed the stamp and the APK. The shared Android test host takes only the crates' entries. An app without an `id`, and
   `nsh test` (`test_ios.rs`, `test_android.rs`), which runs every app its tests open, use the shared host
@@ -313,7 +316,8 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   bytecode does not compile, the patch went out already: the build's error is shown and the next build's patch
   applies to it. The runtime runs the changed modules again, plus the importers of modules
   that do not accept their own updates, up to the entry. The bundler's hot transform (`crates/nsh-bundler/src/hot.rs`,
-  before the JSX is compiled) wraps top-level components (capitalized functions whose body has JSX) in stable proxies
+  before the JSX is compiled) wraps top-level components (capitalized functions with JSX, other than factories that
+  only return functions) in stable proxies
   keyed by module and name, with a signature of their code plus the module's other code: a proxy is a memo over a
   version signal, so instances render again only when their signature changed (or a dependency module changed) and the
   rest of the app keeps its state. Top-level `context()` results keep their identity (taking the new default), and
@@ -322,7 +326,13 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   starts afresh). A function passed to a top-level `mount()` is a component too (`mount#<n>`). When a module runs
   again, a `mount` call with the same component as its previous run's next one (the same proxy: `mount(App)`, or the
   inline function's) and no props keeps that mount; from the first one that differs, the rest of the previous run's
-  mounts are undone and mounted anew (`hot.rs` `reuse`). So what an update keeps:
+  mounts are undone and mounted anew (`hot.rs` `reuse`). What a run's top-level code made has no owner to go with.
+  Its effects are disposed before the module runs again (`undo_on_rerun`). Its computeds and resources may still be
+  followed by a component whose code did not change, or held by a kept signal: each stops after the first update that
+  leaves nothing following it (`park_superseded`), and runs again if it is read after that (by a timer of the old
+  code), which gives its current value. A computed that made a computation or a cleanup of its own goes on, as what it
+  made may be in use. The browser host has a runtime of its own (`crates/nsh-platform-web/web/browser/hot.js`), which
+  ends none of these. So what an update keeps:
   - an edit of a component (in any module, the entry too) renders its instances again: their own signals start
     afresh, and so does the state of the components they render (rendering a component again makes its children
     anew); everything outside them keeps its state;
@@ -330,7 +340,14 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
     and of the modules importing it up to the ones made only of components;
   - a navigator made at the top of a module keeps its routes, so a stack rendered again shows the same screens (the
     screens' contents render anew); a top-level signal keeps its value;
-  - a changed `mount` call (another component, props) mounts the app again.
+  - a changed `mount` call (another component, props) mounts the app again;
+  - the input being typed in keeps the focus and the caret, though rendering its component again makes another input:
+    the runtime sends `Op::HotUpdate` ahead of the update's ops, the core notes the inputs then and, once the commit
+    made the new ones, focuses the one in the same place in the batch that removes the old one, so a phone's keyboard
+    stays up (`nsh-core` `core/hot_focus.rs`). An input the new code no longer has gives its focus to no other,
+    unless the two cannot be told apart (both empty, without an id, a label or a placeholder). The platform
+    alone knows the caret: inputs of a development bundle (`Op::TakeHotUpdates`) report their selection whether or not
+    the app listens, those of a released app do not.
   `crates/nsh-engine/tests/engine/hot.rs` covers each case. A component that throws reports the error and renders
   nothing until the fix. A patch that throws shows the error and the next save recovers; a patch that cannot be applied (`false`)
   makes the host reload. Verified on the iOS simulator, the Android emulator and Mac Catalyst.
@@ -514,8 +531,17 @@ views that report it:
 - `press_key` (`headless/keyboard.rs`, `app.keyboard.press`): the keystroke as `nsh`'s `keymap` parses it for the
   environment's OS; on every environment (a hardware keyboard: phones and tablets have one too) the root's keymap
   (`MountItem::Keymap`, `Screen::keymap`) finds the binding that fires where the focus is, among the focused
-  window's and those of no window (`Keymap::find_in`), and the root hears `KeyCommand`; then, on a desktop, the
-  application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`) chooses its item with that shortcut
+  window's and those of no window (`Keymap::find_in`), and the root hears `KeyCommand`; then, on every platform but in a
+  terminal, whose host delivers its own (`Headless::delivers_raw_input`), the focused view hears `KeyDown`, which the
+  core bubbles, and nothing below runs for a key a rule captures (`Headless::captures_key`). `KeyUp` comes last, after
+  what the key does below, to the view focused by then (`Headless::send_release`), and also for a keystroke the keymap
+  took. iOS and Android do this for a hardware keyboard's keys too, as UIKit and Android report them: iOS sends a held
+  key's `KeyDown` once, and no `KeyUp` of a keystroke the keymap took or of a captured Tab; on both a focused input
+  keeps every key, where the desktops and the web pass a function key and a single-line input's Tab on to the views
+  around it (`Headless::input_passes_key`). Text typed into a view with `onTextInput` sends no `KeyDown`, only `KeyUp`,
+  and on Android neither, and does nothing below; focused native content (a web view) hears neither, and on Linux keeps
+  every key. Any other key goes on: on a desktop, the application menu (`DesktopCommand::SetMenu`, `Screen::app_menu`)
+  chooses its item with that shortcut
   (`MenuItem::find_shortcut`, keeping `MenuAction::fires_while_editing` while an input has the focus) and the root
   hears `Menu`, as the platforms' menus do after the keymap; else, on the desktops (macOS, Windows, Linux), the web and in a
   terminal, Tab / Shift+Tab move the keyboard focus between the stops
@@ -1051,8 +1077,10 @@ the header's back button (the bar button carrying the back chevron's mask); dial
 The system's appearance is the simulator's: the CLI switches it (`simctl ui appearance`) and restores it after the
 app; the screen keeps its device's size. Android (`nsh-platform-android`, feature `dev`; `TestAgent.java`;
 `nsh-cli/src/test_android.rs`): the CLI installs the host on the device `--device` or `ANDROID_SERIAL` names, else the
-first one `adb devices` lists (`android::device`). Local Android Emulator tests (`emulator-<port>`) reach the
-loopback server at `10.0.2.2` for the test WebSocket and HTTP assets. Other devices use `adb reverse` and
+first one `adb devices` lists (`android::device`). Host-process runtimes (`apksim` / `droidsim`, `ro.droidsim=1`)
+share this machine's `127.0.0.1` directly without `adb reverse`, even when their `adbd` serial is `emulator-<port>`,
+and use the same `"loopback"` cleartext stamp as `adb reverse` devices. Local Android Emulator tests (`emulator-<port>`)
+reach the loopback server at `10.0.2.2` for the test WebSocket and HTTP assets. Other devices use `adb reverse` and
 `127.0.0.1`. The route selects the test APK's network security configuration and is part of its build stamp.
 Each `open` starts the host with a data directory of its own in the host's cache
 (`dataDir`, emptied as it starts and kept when Android restores the activity after killing its process). As `nsh run --target android` does for a TSX app, it passes the variables of its
@@ -1445,12 +1473,12 @@ binaries, cleaning old versions, per-target support checks and an OTA check of t
 
 `crates/nsh-cli/src/module_meta.rs`. A crate the app links (an nshm, the app's own crate or anything they depend on)
 may declare what the packaged app needs, for itself or per feature: `Info.plist` keys, their translations and
-entitlements on iOS and macOS, linker arguments on iOS, permissions, queries and components on Android. The CLI reads them from the app's dependency graph with the features
+entitlements on iOS and macOS, linker arguments on iOS, permissions, features, queries and components on Android. The CLI reads them from the app's dependency graph with the features
 Cargo turns on (for each architecture of a macOS package, in one `cargo metadata` run with `--filter-platform` once per
 triple) and adds them to iOS, macOS and Android packages; `nsh run`'s development hosts get the iOS `Info.plist`
 keys, the Android entries and the linker arguments, not the entitlements. The app's `nsh.json` wins and settles what two crates disagree on
 (checked per target platform: an iOS clash never stops a macOS or Android package, nor does a macOS clash stop an iOS or
-Android one); keys NSH sets itself stay NSH's. Android permissions are checked and spelled out as `nsh.json`'s are. Keys
+Android one); keys NSH sets itself stay NSH's. Android permissions are checked and spelled out as `nsh.json`'s are; an Android feature is required when any crate or library requires it, unless `nsh.json` lists it. Keys
 this CLI does not know are reported and left out, so the format can grow.
 
 Linker arguments (`ios.linkerArgs`) are one per array entry and reach the link of the app's iOS binary
@@ -1610,11 +1638,9 @@ Some checks run on the organization's self-hosted runners, which keep their buil
 `runs-on` says where it runs. On a self-hosted runner a job installs its toolchain without making it the machine's
 default (`RUSTUP_TOOLCHAIN` picks it) and skips the dependency caches. The Linux ones (`public`, `Linux`, `X64`) take
 one job each and run a job more slowly than GitHub's runners, but a pull request's job waits less for them: they take
-the Linux runs of Core, Compat, Examples, TUI, Rust application's `check` and GPUI. Linux's `check` and
-`gpui-gallery` stay on GitHub's runners: the examples' tests in windows run in real time, and on the slower machines
-they time out waiting for what they press. The `examples` jobs run the TSX examples' tests beside the lints and unit
-tests, in a job of their own, because they spend minutes building what they run; the two examples with Rust crates
-stay in `check`, where those steps already built their hosts. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
+the Linux runs of Core, Compat, Examples, TUI, Rust application's `check` and GPUI. Linux's and Windows' `check` stay
+on GitHub's runners: the examples' tests in windows run in real time, and on the slower machines they time out waiting
+for what they press. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
 on `main` run every check on GitHub's runners.
 
 Distribution and crate publication use GitHub-hosted runners in native-shell/publisher.

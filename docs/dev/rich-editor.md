@@ -58,6 +58,12 @@ marks and keeps schema order for ties. Closing both and reopening bold would wri
 literal asterisks on import. If a link or strikethrough splits the run, a character reference keeps an
 internal space or tab inside the reopened emphasis.
 
+The Markdown writer moves leading and trailing Unicode spaces outside emphasis and strikethrough
+delimiters, as it does for spaces and tabs. The delimiters then touch the text, and adjacent words
+stay searchable in the Markdown source. If a delimiter would touch a soft break, a character
+reference keeps the space next to the break inside the mark. A link whose label consists of
+Unicode spaces moves with its label when the enclosing mark has to close before it.
+
 ## Steps and transactions
 
 Every change is a step: it applies to a document or fails, has a `StepMap` that maps positions across it, inverts
@@ -89,7 +95,11 @@ leaves its letter too. They are counted in the textblock's text before the caret
 text deleted, since the sink can start inside a cluster of it, and in the sink's text otherwise, as for
 a range iOS announces away from the caret; the last of them takes the rest of a cluster that goes whole.
 A text selection's head has an `Affinity` (upstream, downstream) that says on which side of a
-line wrap or a bidi boundary the caret shows. Positions shift with every change: anything that must outlive edits
+line wrap or a bidi boundary the caret shows. Left and Right (with
+Shift too) go through the text in its stored order, except on Linux in a textblock with right-to-left text:
+there the caret goes the way the key points on screen, as in `GtkTextView` (`Geometry::visual_step`, from the
+painted carets), and leaves a line at the side its paragraph reads to. Deleting and moving by words keep the
+stored order. Positions shift with every change: anything that must outlive edits
 (comments, anchors, collaboration) keeps an id in a node's attributes or a mark, never a position, or maps its
 positions through each transaction's `mapping`.
 
@@ -209,7 +219,10 @@ Long documents (`render.rs`, `doc_blocks`): past 300 top-level blocks the view m
 spacers whose heights come from the blocks' last measured frames (the measured average where a block was never
 mounted). Shorter documents mount every block. The window follows document changes, the selection, the scroll offset,
 and the viewport. It takes new top-level frames and the content inset together after layout (`doc_frames_rev`).
-Gap estimates use adjacent mounted blocks, whose frames share the same spacers.
+Each block's height and its distance to the next (`Geometry::measure_blocks`) are kept while it is not mounted. One that
+changes by no more than a device pixel keeps its old value: frames are rounded to device pixels where they are, the
+spacers decide where that is, and following the rounding never comes to rest. The upper spacer leaves out the space
+above the first mounted block (its margin and the gap), which stands there already.
 
 Geometry (`geometry.rs`): maps document positions to laid-out coordinates and back by querying each textblock's
 `TextGeometry` (`Text::on_text_layout`, which translates UTF-16 offsets across synthetic span-padding spacers
@@ -328,8 +341,12 @@ start stays on that line. Left or Right onto a selectable inline atom a node vie
 first and the next press moves past it (`inline_node_beside`, prosemirror-view's `selectHorizontally`): the node view
 shows it as `selected`, the caret being hidden. An atom drawn without a node view (a built-in image), or whose spec
 turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
-a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it (Escape
-stays bound for the plugins' own, a suggestion's). What follows the plugins is `key_default`. A key a JS plugin
+a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it, and elsewhere it
+passes the key on to the binding below the editor's (`KeyBindingHandle::pass_on`), so the app's Escape shortcut
+runs (Escape stays bound for the plugins' own, a suggestion's). With no such binding, an Escape inside a dialog goes
+back in its window (`Command::Back` to the window's root, from the core's `pass_key`), as one nothing used would: the
+platform took the key for the editor's. Any other key left at the end goes on to the app's bindings the same way, an app's
+Command+S, unless it repeats while held (`Rv::pass_on`). What follows the plugins is `key_default`. A key a JS plugin
 captured (`captureKeys`) is taken at once, so the press never waits for JS; `hand_back_later` awaits the handler's
 answer and, when it is `false` (ProseMirror's `handleKeyDown` returning `false`), runs `key_default` for the key in
 the focused view, outside a composition, unless the document or selection changed meanwhile (a key typed after it):
@@ -358,11 +375,14 @@ a drag extends through `create_selection_between`, and past the viewport's top o
 a drag from a press that selected a node keeps the node selected, and moves nothing, until the pointer gets past the
 node (`at_pressed_node`), so a click whose pointer wobbles is still a click. Paste: HTML through `transform_pasted_html` and the
 `clipboard_parser` (else the schema's), read by `DomParser::parse_from_clipboard`: HTML an editor copied carries
-`data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again),
+`data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again,
+at most as deep as HTML is read),
 other HTML is fitted to the selection (`parse_with_context`); else text through `transform_pasted_text`,
 `clipboard_text_parser` (else `slice_from_text`, its text with the stored marks when set and only else the marks at the
 selection: a format chosen with nothing selected goes on pasted text as on typed text, where ProseMirror's paste takes
 only the latter); then `transform_pasted`, `handle_paste`, else a replace of the selection (origin `Paste`).
+A paste with nothing in it (a terminal's, with only an image on the clipboard) asks `handle_paste` alone, with an empty
+slice, as ProseMirror does; unhandled, it changes nothing.
 A JS plugin's paste hooks (`RichEditorPlugin.transformPasted` / `handlePaste`; `PluginSpec::__js_hooks` hands them
 to the view) cannot run in the paste event, where JS is not running: when a plugin has one, pastes queue
 (`Rv::pastes`) and one task (`drain_pastes`) takes them in order through the same steps, awaiting each JS hook
@@ -523,7 +543,8 @@ editor.dispatchTransaction = (tr) => editor.applyTransaction(tr);
   `dispatchTransaction` may commit the transaction later) beside the JSON the hooks see, and the plugin maps them
   natively; `filterTransaction` / `appendTransaction` are called
   with `Callback::call` only inside the app's own synchronous calls (`CallGuard`), so the platform's input never
-  waits for JS. `dispatchTransaction` is called in the app's calls and posted for input; the Rust transaction waits
+  waits for JS. They run outside the session's lock, so they may read the editor (the state from before the
+  transaction); a dispatch from inside one is refused (`StateError::DispatchInHook`). `dispatchTransaction` is called in the app's calls and posted for input; the Rust transaction waits
   under its `id` until `applyTransaction` takes it, keeping its Rust metadata (history).
 - Methods that may run JS hooks (`run`, `dispatch`, `setContent`, ...) take `this: Instance<Self>` rather than a
   borrow, so a hook calling the editor again (`applyTransaction` from `dispatchTransaction`) is not re-entrant.
@@ -725,7 +746,9 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `t
   prosemirror-tables does with its `problems` (`TableProblem`: collisions, missing cells, overlong row spans,
   disagreeing column widths, zero size). Spans read clamped to HTML's bounds (`colspan` 1..=1000, `rowspan`
   1..=65534), and a grid past `TableMap::MAX_SLOTS` (2^20) maps empty with `TableProblem::TooLarge`, which
-  `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. `TableMap::get` computes it on every call so
+  `fix_tables` leaves alone, so untrusted JSON cannot size an allocation. What makes or grows a table refuses to go
+  past it too: `create_table`, adding a row or column, a paste of cells (its content then goes in as any other), a
+  repair, and the empty cells that fill a Markdown table's short rows. `TableMap::get` computes it on every call so
   no process-wide cache keeps table subtrees and schemas alive; `EditorState::table_map` (`state/editor_state.rs`)
   caches up to two recent tables by node identity across calls on the same document (shared across `fix_tables`,
   commands, `can()` checks, and view seeding), and the view keeps each drawn table's `TableData` (`TableMemo`) per

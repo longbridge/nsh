@@ -31,6 +31,7 @@ use crate::{
         virtual_list::{self, RowFn, SeparatorFn, VirtualListEl},
     },
     geometry::Points,
+    keymap::{KeyFocus, KeyMatch},
     list_diff::{ListDiff, longest_increasing},
     tailwind::ClassList,
 };
@@ -38,6 +39,10 @@ use crate::{
 /// Lowered styles kept for reuse (many elements have the same styles);
 /// cleared when full.
 const STYLE_CACHE: usize = 4096;
+
+/// The fewest nodes a page has for its release to wait for the next commit
+/// ([`Core::can_part`]): under it, a commit of its own costs more.
+const MIN_PARTED: usize = 64;
 
 /// Rounds of polls and updates per run of the tasks, at most.
 const MAX_TASK_ROUNDS: u32 = 64;
@@ -1237,14 +1242,16 @@ struct Notifications {
     next: u32,
     /// Permission requests waiting for the platform's answer.
     permissions: FxHashMap<u32, AnswerSlot<crate::notifications::NotificationPermission>>,
-    /// Notifications waiting for the platform's answer.
-    shows: FxHashMap<u32, AnswerSlot<bool>>,
+    /// Notifications waiting for the platform's answer, with the bytes of an
+    /// icon that is in memory: Android and the browser load it by its URI
+    /// ([`crate::image::InlineImages`]), which finds them while one is held.
+    shows: FxHashMap<u32, (AnswerSlot<bool>, Option<crate::ImageData>)>,
     /// The platform was told to report presses.
     listening: bool,
     /// Presses no listener took yet.
-    presses: std::collections::VecDeque<String>,
+    presses: std::collections::VecDeque<crate::notifications::NotificationPress>,
     /// The listener waiting for a press.
-    next_press: Option<AnswerSlot<String>>,
+    next_press: Option<AnswerSlot<crate::notifications::NotificationPress>>,
 }
 
 /// One registered [`crate::media_session::MediaSessionAction`] handler and its generation id.
@@ -1565,6 +1572,12 @@ pub(super) struct Components {
     /// itself): slot nodes as JS's are, their props going to the fill's one
     /// element ([`Core::reconcile_wrapper`]).
     pub(super) fill_holders: FxHashSet<NodeId>,
+    /// Pages out of the tree, to release in the next commit
+    /// ([`Core::can_part`]).
+    pub(super) parted: Vec<Expanded>,
+    /// The engine commits again right after a commit that left some
+    /// ([`Core::set_page_parting`]).
+    pub(super) parts_pages: bool,
     styles: FxHashMap<StyleRefinement, std::rc::Rc<ClassList>>,
     /// The styles a component on another's host gets from each above it,
     /// merged (by the lists', which the entry keeps).
@@ -1847,6 +1860,8 @@ impl Default for Components {
             slot_placement_generation: 0,
             adopted: FxHashMap::default(),
             fill_holders: FxHashSet::default(),
+            parted: Vec::new(),
+            parts_pages: false,
             styles: FxHashMap::default(),
             merges: FxHashMap::default(),
             filling: None,
@@ -5884,6 +5899,7 @@ impl<M: TextEngine> Core<M> {
         // joins the nested host as JS children and slots do, so the nested
         // component's view places it.
         let nested = parent != host && self.is_host(parent);
+        let part = !nested && self.can_part(&old);
         for o in old.into_iter().flatten() {
             // What fills a slot this view placed there stays (another
             // view's): it leaves first.
@@ -5899,7 +5915,11 @@ impl<M: TextEngine> Core<M> {
                 }
             }
             self.unplace_children(&o, inst);
-            self.release_expanded(o);
+            if part {
+                self.part_with(o);
+            } else {
+                self.release_expanded(o);
+            }
         }
         (out, placeholder)
     }
@@ -7902,6 +7922,95 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether `old`, what a parent no longer has, only leaves the tree now
+    /// and is released by the next commit, which the engine runs once this
+    /// one is on its way to the screen: a large plain page, the one a tab
+    /// switch leaves. Freeing a thousand nodes is work the new page need not
+    /// wait for. (A page's own view often becomes the next page's: what is
+    /// left of the old one is then its rows, so they count together.)
+    fn can_part(&self, old: &[Option<Expanded>]) -> bool {
+        if !self.components.parts_pages
+            // A shared element's move and an animated removal read how a
+            // view goes (deleted, with what it holds).
+            || self.has_shared_ends()
+            || self.layout_animation.is_some()
+        {
+            return false;
+        }
+        let mut nodes = 0;
+        old.iter().flatten().all(|e| self.parts_with(e, &mut nodes))
+            && nodes >= MIN_PARTED
+            // The focus in the page is dropped with its view: a blur of a
+            // view out of the window goes round the app first, the release
+            // with it. (Freed earlier in this commit, the focused view is
+            // still named here.)
+            && self
+                .focus
+                .filter(|&(k, id)| self.nodes.get(k as usize).is_some_and(|n| n.id == id))
+                .is_none_or(|(focus, _)| {
+                    old.iter().flatten().all(|e| {
+                        self.placed(e)
+                            .into_iter()
+                            .all(|id| self.key(id).is_ok_and(|k| !self.is_within(focus, k)))
+                    })
+                })
+    }
+
+    /// Takes `e` out of the tree, for the next commit to release
+    /// ([`Self::can_part`]).
+    fn part_with(&mut self, e: Expanded) {
+        for id in self.placed(&e) {
+            if let Ok(key) = self.key(id)
+                && self.nodes[key as usize].parent != NO_KEY
+            {
+                self.unlink(key, true);
+            }
+        }
+        self.components.parted.push(e);
+    }
+
+    /// Whether `e` is views and texts of its own view only, none of them
+    /// reachable from the app (a ref) or with more to it than its node:
+    /// nothing can tell when they are freed. An alert can: one deleted in
+    /// the batch that shows its text again is not read twice. Counts them
+    /// into `nodes`.
+    fn parts_with(&self, e: &Expanded, nodes: &mut usize) -> bool {
+        *nodes += 1;
+        match e.part {
+            Part::Raw => true,
+            Part::Region(region) => self.components.regions.get(&region).is_none_or(|r| {
+                r.fill.is_none() && r.children.iter().all(|c| self.parts_with(c, nodes))
+            }),
+            Part::Node => {
+                matches!(e.tag, Tag::View | Tag::Text)
+                    && !self.is_alias(e.id)
+                    && e.attrs.element_ref().is_none()
+                    && e.attrs.component_ref().is_none()
+                    && !self.components.fill_holders.contains(&e.id)
+                    && !self.is_alert(e.id)
+                    && e.children.iter().all(|c| self.parts_with(c, nodes))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_alert(&self, id: NodeId) -> bool {
+        self.key(id).is_ok_and(|key| {
+            self.nodes[key as usize]
+                .props
+                .as_ref()
+                .is_some_and(|p| p.accessibility.role == crate::AccessibilityRole::Alert)
+        })
+    }
+
+    /// Releases the pages the last commit took out of the tree
+    /// ([`Self::can_part`]).
+    pub(super) fn release_parted(&mut self) {
+        for e in std::mem::take(&mut self.components.parted) {
+            self.release_expanded(e);
+        }
+    }
+
     /// Frees an expanded element and what it rendered (a slot's node is
     /// JS's: it only leaves the tree).
     pub(super) fn release_expanded(&mut self, e: Expanded) {
@@ -8468,6 +8577,13 @@ impl<M: TextEngine> Core<M> {
         // handlers were registered on: only this dispatch can make one.
         let _target = matches!(kind, EventKind::DownloadPending | EventKind::Download)
             .then(|| crate::element::download_target(id, Rc::downgrade(&self.components.executor)));
+        // Only the core knows how far it moved a scroll on its way.
+        let _landed = match payload {
+            EventPayload::Scroll(offset) if kind == EventKind::ScrollEnd => Some(
+                crate::element::with_scroll_landed(self.scroll_landed(id, *offset)),
+            ),
+            _ => None,
+        };
         // A list that follows its end tracks the scroll lifecycle for
         // itself (`SCROLL_OWNERSHIP_EVENTS` are mounted for it): JS still
         // hears the event when it subscribed to it, but it is never the
@@ -8747,15 +8863,15 @@ impl<M: TextEngine> Core<M> {
     /// Applies what the app asks about notifications: granted and where
     /// the platform shows them, the platform answers with
     /// [`EventKind::Notification`]; otherwise the answer is given here.
-    fn notification_action(&mut self, action: crate::element::NotificationAction) {
+    fn notification_action(&mut self, action: crate::element::NotificationRequest) {
         use crate::{
-            element::NotificationAction,
+            element::NotificationRequest,
             notifications::{NotificationCommand, NotificationPermission},
         };
         let allowed = self.access.allows_notifications();
         let available = allowed && self.components.environment.notifications;
         let command = match action {
-            NotificationAction::Permission { ask, answer } => {
+            NotificationRequest::Permission { ask, answer } => {
                 if !available {
                     answer
                         .borrow_mut()
@@ -8768,7 +8884,7 @@ impl<M: TextEngine> Core<M> {
                 state.permissions.insert(id, answer);
                 NotificationCommand::Permission { id, ask }
             }
-            NotificationAction::Show {
+            NotificationRequest::Show {
                 notification,
                 answer,
             } => {
@@ -8779,28 +8895,29 @@ impl<M: TextEngine> Core<M> {
                 let state = &mut self.components.notifications;
                 let id = state.next;
                 state.next = id.wrapping_add(1);
-                state.shows.insert(id, answer);
+                let icon = notification.icon.as_ref().and_then(|i| i.data.clone());
+                state.shows.insert(id, (answer, icon));
                 NotificationCommand::Show { id, notification }
             }
-            NotificationAction::Close(id) => {
+            NotificationRequest::Close(id) => {
                 if !available {
                     return;
                 }
                 NotificationCommand::Close(id)
             }
-            NotificationAction::CloseAll => {
+            NotificationRequest::CloseAll => {
                 if !available {
                     return;
                 }
                 NotificationCommand::CloseAll
             }
-            NotificationAction::SetBadge(count) => {
+            NotificationRequest::SetBadge(count) => {
                 if !allowed {
                     return;
                 }
                 NotificationCommand::SetBadge(count)
             }
-            NotificationAction::NextPress(answer) => {
+            NotificationRequest::NextPress(answer) => {
                 let state = &mut self.components.notifications;
                 if let Some(pressed) = state.presses.pop_front() {
                     answer.borrow_mut().deliver(pressed);
@@ -9050,7 +9167,9 @@ impl<M: TextEngine> Core<M> {
 
     /// Answers what waits for the platform's [`EventKind::Notification`].
     fn notification_event(&mut self, payload: &EventPayload) {
-        use crate::notifications::{NotificationEvent as Field, NotificationPermission};
+        use crate::notifications::{
+            NotificationEvent as Field, NotificationPermission, NotificationPress,
+        };
         let EventPayload::Map(entries) = payload else {
             return;
         };
@@ -9069,14 +9188,21 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
                 (Field::SHOWN, crate::PayloadValue::Bool(shown)) => {
-                    if let Some(answer) = id.and_then(|id| state.shows.remove(&id)) {
+                    if let Some((answer, _)) = id.and_then(|id| state.shows.remove(&id)) {
                         answer.borrow_mut().deliver(*shown);
                     }
                 }
                 (Field::PRESSED, crate::PayloadValue::Str(pressed)) => {
+                    let action = entries.iter().find_map(|(k, v)| match v {
+                        crate::PayloadValue::Str(action) if *k == Field::ACTION => {
+                            Some(action.clone())
+                        }
+                        _ => None,
+                    });
+                    let press = NotificationPress::new(pressed.clone(), action);
                     match state.next_press.take() {
-                        Some(answer) => answer.borrow_mut().deliver(pressed.clone()),
-                        None => state.presses.push_back(pressed.clone()),
+                        Some(answer) => answer.borrow_mut().deliver(press),
+                        None => state.presses.push_back(press),
                     }
                 }
                 _ => {}
@@ -9101,7 +9227,11 @@ impl<M: TextEngine> Core<M> {
                 answer.borrow_mut().deliver(available);
                 return;
             }
-            AudioAction::Open { mut command, sink } => {
+            AudioAction::Open {
+                mut command,
+                sink,
+                blob,
+            } => {
                 debug_assert!(matches!(
                     command,
                     AudioCommand::Load { .. }
@@ -9155,6 +9285,13 @@ impl<M: TextEngine> Core<M> {
                     return;
                 }
                 self.components.audio.insert(command.id(), sink.clone());
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.open_from_file(&command, blob, &sink) {
+                    return;
+                }
+                // The browser fetches its own URLs.
+                #[cfg(target_arch = "wasm32")]
+                drop(blob);
                 (command, sink)
             }
             AudioAction::Command(command) => {
@@ -9171,11 +9308,30 @@ impl<M: TextEngine> Core<M> {
                 if command.ends() {
                     sink.close();
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.hold_audio(&command) {
+                    return;
+                }
                 (command, sink)
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let ended = command.ends().then(|| command.id());
+        self.send_audio(command, &sink);
+        // After the close left: its file goes.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(id) = ended {
+            self.release_audio(id);
+        }
+    }
+
+    pub(super) fn send_audio(
+        &mut self,
+        command: crate::audio::AudioCommand,
+        sink: &crate::audio::AudioSink,
+    ) {
         match self.audio.clone() {
-            Some(backend) => backend.command(command, &sink),
+            Some(backend) => backend.command(command, sink),
             None => {
                 let _ = self.apply_op(Op::Command {
                     id: crate::ROOT_ID,
@@ -9183,6 +9339,128 @@ impl<M: TextEngine> Core<M> {
                 });
             }
         }
+    }
+
+    /// Runs the handler of a view's binding, with the text typed or else the
+    /// keystroke as written.
+    fn run_view_key(&mut self, binding: u32, typed: Option<String>) {
+        let found = self.components.executor.keys.borrow().handler(binding);
+        // A binding removed since the platform matched it.
+        if let Some((text, handler)) = found {
+            let text = typed.map_or(text, Rc::from);
+            let result = caught(|| handler(&text));
+            self.apply_actions();
+            if let Err(message) = result {
+                log::error!(target: "js", "a keyboard shortcut failed: {message}");
+            }
+        }
+    }
+
+    /// The key that fired `binding` goes on to the bindings below it, as if
+    /// that one were not there.
+    fn pass_key(&mut self, binding: u32) {
+        let _entered = self.components.runtime.enter();
+        let keymap = self.keymap();
+        let Some((keystroke, bound)) =
+            keymap.bindings().iter().find(|b| b.id == binding).map(|b| {
+                (
+                    b.keystroke,
+                    b.window.or_else(|| self.window_of_binding(b.id)),
+                )
+            })
+        else {
+            return;
+        };
+        let focused = self
+            .focus
+            .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id));
+        // The key was pressed in the window of the view that passes it on.
+        // The focus last reported may be another window's: GTK reports none
+        // when a window that kept its own is made active again.
+        let window = bound
+            .or_else(|| focused.map(|(key, _)| self.key_window(key)))
+            .unwrap_or(crate::ROOT_ID);
+        let focused = focused.filter(|&(key, _)| self.key_window(key) == window);
+        let focus = KeyFocus {
+            editing: focused.is_some_and(|(key, _)| self.nodes[key as usize].kind == Kind::Input),
+            ..KeyFocus::default()
+        };
+        let mut below = binding;
+        loop {
+            let found = keymap.find_below(below, window, keystroke, focus, false);
+            let (KeyMatch::Fire(id) | KeyMatch::Notify(id)) = found else {
+                break;
+            };
+            if id < crate::element::keys::FIRST_ID {
+                self.events.push(JsEvent::Event(
+                    crate::ROOT_ID,
+                    EventKind::KeyCommand,
+                    EventPayload::Value(crate::PayloadValue::Number(f64::from(id))),
+                ));
+            } else {
+                self.run_view_key(id, None);
+            }
+            if matches!(found, KeyMatch::Fire(_)) {
+                return;
+            }
+            below = id;
+        }
+        // The platform took the key as used, so an Escape in a dialog, which
+        // closes it unused, goes back from here, in the dialog's window.
+        let escape = crate::keymap::Keystroke {
+            modifiers: crate::keymap::Modifiers::default(),
+            key: crate::keymap::Key::Escape,
+        };
+        let in_dialog = match focused {
+            Some((key, _)) => self.in_modal(key, window),
+            None => self.has_dialog(window),
+        };
+        if keystroke == escape && in_dialog {
+            let _ = self.apply_op(Op::Command {
+                id: window,
+                command: Command::Back,
+            });
+        }
+    }
+
+    /// The window the view that made binding `id` shows in; `None` for an
+    /// app-wide binding and JS's. ([`crate::keymap::KeyBinding::window`] is
+    /// `None` for the main window's views too.)
+    fn window_of_binding(&self, id: u32) -> Option<NodeId> {
+        let owner = {
+            let keys = self.components.executor.keys.borrow();
+            let key = keys.list.iter().find(|k| k.binding.id == id && !k.app)?;
+            key.owner
+        };
+        self.host_and_window_of_owner(owner).1
+    }
+
+    /// Whether `window` shows a dialog, which has the keyboard then.
+    fn has_dialog(&self, window: NodeId) -> bool {
+        self.roots.iter().any(|&key| {
+            let node = &self.nodes[key as usize];
+            node.kind == Kind::Modal
+                && node.id != window
+                && self.key_window(key) == window
+                && self.displayed_in_tree(key)
+        })
+    }
+
+    /// Whether `key` is inside a dialog of `window`, its window (whose own
+    /// root is a modal too, but no dialog).
+    fn in_modal(&self, key: Key, window: NodeId) -> bool {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            let node = &self.nodes[k as usize];
+            if node.id == window {
+                return false;
+            }
+            if node.kind == Kind::Modal {
+                return true;
+            }
+            k = node.parent;
+        }
+        false
     }
 
     fn apply_action(&mut self, action: Action) {
@@ -9201,6 +9479,7 @@ impl<M: TextEngine> Core<M> {
             }
             Action::FocusBack { to, from, past } => self.focus_back = Some((to, from, past)),
             Action::FocusOrigin { to } => self.note_focus_origin(to),
+            Action::PassKey { binding } => self.pass_key(binding),
             Action::Dialog(mut dialog, answer) => {
                 dialog.id = self.components.next_dialog;
                 self.components.next_dialog += 1;
@@ -9268,6 +9547,10 @@ impl<M: TextEngine> Core<M> {
             Action::Locale(locale) => self.components.locale_request = Some(locale),
             Action::FontScale(scale) => self.components.font_scale_request = Some(scale),
             Action::MainThread(task) => self.components.main_thread.push(task),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::VideoWritten(written) => self.video_written(written),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::AudioWritten(written) => self.audio_written(written),
             Action::BuiltInScrollbars(source, theme) => {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))
             }
@@ -10331,16 +10614,7 @@ impl<M: TextEngine> Core<M> {
                     }
                     return true;
                 }
-                let found = self.components.executor.keys.borrow().handler(binding);
-                // A binding removed since the platform matched it.
-                if let Some((text, handler)) = found {
-                    let text = typed.map_or(text, Rc::from);
-                    let result = caught(|| handler(&text));
-                    self.apply_actions();
-                    if let Err(message) = result {
-                        log::error!(target: "js", "a keyboard shortcut failed: {message}");
-                    }
-                }
+                self.run_view_key(binding, typed);
                 true
             }
             // A view's menu item runs here; JS's go to JS. A context menu
@@ -10883,9 +11157,10 @@ impl<M: TextEngine> Core<M> {
             keys.clear_host_windows();
             return self.components.js_keymap.clone();
         }
+        let desktop = self.components.environment.os.is_desktop();
         let (views, typed) = {
             let _entered = self.components.runtime.enter();
-            keys.bindings(|owner| self.host_and_window_of_owner(owner))
+            keys.bindings(desktop, |owner| self.host_and_window_of_owner(owner))
         };
         drop(keys);
         // The overlays' Escape ids, counting down from `u32::MAX` by window
@@ -11426,6 +11701,9 @@ fn row_position(
 ) -> Position {
     match count_signal {
         Some(count) => {
+            if let Some(moves) = moves {
+                moves.before_children();
+            }
             let index = crate::element::signal(index);
             made.set(Some(index));
             Position::of_row(index.node(), count.node(), moves)

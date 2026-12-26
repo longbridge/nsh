@@ -442,9 +442,8 @@ fn number_format(cx: Ctx, options: Raw) -> R<number::Format> {
 /// The number `v` stands for: a BigInt or a decimal string exactly, else
 /// `ToNumber`.
 fn number_value(cx: Ctx, v: Raw) -> R<number::Value> {
-    // SAFETY: an inline tag read.
-    let tag = unsafe { qjs::JS_VALUE_GET_TAG(v) };
-    if tag == qjs::JS_TAG_BIG_INT || tag == qjs::JS_TAG_SHORT_BIG_INT || tag == qjs::JS_TAG_STRING {
+    // SAFETY: inline tag reads.
+    if unsafe { qjs::JS_IsBigInt(v) || qjs::JS_IsString(v) } {
         let text = js::to_string(cx, v)?;
         return Ok(number::Value::parse(&text).unwrap_or(number::Value::Nan));
     }

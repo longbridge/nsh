@@ -21,6 +21,7 @@ mod data;
 mod definition;
 mod diagnostics;
 mod display;
+mod edit_log;
 mod fold;
 mod fold_set;
 pub(crate) mod highlight;
@@ -31,6 +32,7 @@ pub(crate) mod language;
 pub(crate) mod languages;
 pub(crate) mod layout;
 pub(crate) mod line_break;
+mod line_numbers;
 mod movement;
 mod parts;
 mod search;
@@ -46,7 +48,7 @@ pub use completion::{
     EditorCompletionRequest, EditorCompletionTrigger, EditorInlineCompletionRequest,
 };
 pub use data::{
-    EditorBlock, EditorBlockPlacement, EditorDecoration, EditorDiagnostic,
+    EditorBlock, EditorBlockPlacement, EditorChange, EditorDecoration, EditorDiagnostic,
     EditorDiagnosticCodeDescription, EditorDiagnosticRelatedInformation, EditorDiagnosticSeverity,
     EditorDiagnosticTag, EditorEdit, EditorFoldRange, EditorGutterMark, EditorGutterPlacement,
     EditorLocation, EditorOverviewRulerLane, EditorOverviewRulerMark, EditorPosition, EditorRange,
@@ -59,6 +61,7 @@ pub use highlighter::{
 pub use hooks::{EditorBounds, EditorHoverEvent, EditorTextPressEvent};
 pub use languages::{EditorLanguage, register_highlighter, register_language};
 pub use layout::EditorScrollBeyond;
+pub use line_numbers::EditorLineNumbers;
 use nsh_core::prelude::*;
 pub use parts::{EditorClasses, EditorPart, EditorStyles};
 pub use touch::EditorRect;
@@ -92,9 +95,10 @@ pub struct EditorProps {
     /// The editor takes the focus when it appears.
     #[prop(default)]
     pub auto_focus: Prop<bool>,
-    /// The gutter's line numbers (default true).
-    #[prop(default = true)]
-    pub line_numbers: Prop<bool>,
+    /// The gutter's line numbers (default true), or the text a function
+    /// gives each line, counted from 0.
+    #[prop(default)]
+    pub line_numbers: Prop<EditorLineNumbers>,
     /// Long lines wrap at the editor's width, rather than scrolling
     /// sideways.
     #[prop(default)]
@@ -235,9 +239,9 @@ pub struct EditorProps {
 /// The events of an [`Editor`].
 #[derive(Debug, Clone, PartialEq, Event)]
 pub enum EditorEvent {
-    /// The text changed (the whole new text).
-    #[args(value)]
-    Change(SharedString),
+    /// The text changed: the whole new text, and the edits that made it.
+    #[args(event)]
+    Change(EditorChange),
     /// The selections changed: every one, the primary (newest) last.
     #[args(selections)]
     SelectionChange(Vec<EditorSelection>),

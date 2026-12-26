@@ -4,6 +4,22 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Prepare a paragraph of many spans in linear time (`nsh-platform-linux` `text.rs`, 2026-12-24, Linux x86_64, this crate
+optimized, against `f8eb299a8`): `natural_line_heights` walked every span, placeholder and fallback run for each run and span,
+and inserted each line height into a `PangoAttrList` out of order, which walks the list from its start. The ranges are searched
+now, and from 256 line heights on the list is made anew in order. A paragraph with nothing to add is no longer laid out twice.
+
+`cargo test -p nsh-platform-linux --lib bench_prepare_many_spans -- --ignored --nocapture` (prepare and measure one paragraph,
+middle of three runs' medians of 15):
+
+| Spans | Latin with `lineHeight`, before | After | Chinese and Latin, before | After |
+|---:|---:|---:|---:|---:|
+| 1 | 3.6 µs | 3.5 µs | 9.5 µs | 9.7 µs |
+| 10 | 37.9 µs | 25.1 µs | 52.9 µs | 52.9 µs |
+| 100 | 0.33 ms | 0.21 ms | 0.49 ms | 0.48 ms |
+| 1,000 | 3.4 ms | 2.1 ms | 7.3 ms | 4.8 ms |
+| 2,000 | 7.2 ms | 4.3 ms | 22.1 ms | 10.8 ms |
+
 Prepare a paragraph with several fonts in linear time (`nsh-platform-linux` `text.rs`, 2026-12-23, Linux x86_64, this crate
 optimized, against `26ac11e21`): `natural_line_heights` asked Pango for the extents of the whole line once per font run, and
 Pango walks every run for them, so the time grew with the square of the length. It now takes the line's baseline from the
@@ -2024,6 +2040,11 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   backdrops went back to render nodes, and each walked the ~230 views behind it: 260 ms a frame, 115 ms of it in
   `prepareTree`. Weighing the picture against that walk (`Backdrop.costly`): 40 ms, `prepareTree` 5 ms (the UI thread 7.2
   → 9.5 ms). The canvas under the blurs (47.8 → 47.3 ms) and the plain rows (11.4 → 11.6 ms) keep their paths.
+- Android, a page scrolling under blurs (Pixel 10 Pro, Android 17, 120 Hz, packaged release, two alternating runs of
+  each build, `gfxinfo framestats` medians): the 30 cards with shadows of the entry above 50.4 → 14.7 ms a frame
+  (RenderThread 22.4 → 10.2 ms, before drawing on the UI thread 5.9 → 3.6 ms), janky frames 40 % → 0.5 %; a fling of a
+  three-column grid of image cards under one blurred bar (#8020), before drawing 1.42 → 0.80 ms, a frame 7.5 → 6.9 ms.
+  Cards are drawn into the backdrop from pictures kept of them (`Backdrop.drawKept`), shadows from bitmaps.
 - Android emulator (arm64, release): rebinding one gallery row while scrolling ~0.3–0.4ms (JS ~60µs); text costs per new
   text: `PrecomputedText` ~120µs, measure ~50µs, final layout reused. First gallery frame 20–50ms (noisy on the emulator).
 

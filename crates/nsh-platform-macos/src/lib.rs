@@ -60,6 +60,7 @@ mod presenting;
 mod screen_color;
 mod scroll;
 mod selectable_view;
+mod selection_menu;
 mod shader;
 mod sight;
 // Shared with iOS.

@@ -579,6 +579,91 @@ test("a picture taken after a color's transition ended shows it in the text that
   assert.equal(got[2], '0,0,255,255');
 });
 
+test("a picture is taken again when a transition in it or behind it ends", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    // An image that fades in as it loads.
+    const image = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="#f00"/></svg>');
+    const box = add(root, [0, 0, 40, 40], '', '<img src="' + image + '" style="position:absolute;left:0;top:0;width:40px;height:40px;opacity:0">');
+    const glass = mount(add(root, [0, 0, 40, 40]), 0, 1);
+    const card = add(root, [100, 0, 40, 40], '', '<div style="left:0;top:0;width:40px;height:40px;background:rgb(0,0,255);opacity:0;transition:opacity 150ms linear"></div>');
+    const effect = mount(card, 1, 0);
+    await frames(4);
+    const img = box.firstChild;
+    img.style.transition = 'opacity 150ms linear';
+    img.style.opacity = '';
+    card.firstChild.style.opacity = '1';
+    await wait(400);
+    return [pixel(glass._shader.pictures[1], 20, 20), pixel(effect._shader.pictures[0], 20, 20)];
+  `);
+  assert.deepEqual(got, ['255,0,0,255', '0,0,255,255']);
+});
+
+test("a transition of what an effect holds takes no pictures at rest", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    runtimeSheet('hidden', '.nsh-fx > :not(canvas) { opacity: 0 !important; } .nsh-painting, .nsh-painting * { transition: none !important; }');
+    const child = '<div style="left:0;top:0;width:40px;height:40px;background:rgb(0,0,255);transition:opacity 50ms linear"></div>';
+    // An effect, one with a glass in it, and a glass elsewhere.
+    mount(add(root, [0, 0, 40, 40], '', child), 1, 0);
+    const outer = add(root, [100, 0, 40, 40], '', child);
+    mount(add(outer.firstChild, [0, 0, 20, 20]), 0, 1);
+    mount(outer, 1, 0);
+    mount(add(root, [200, 0, 40, 40]), 0, 1);
+    await wait(500);
+    let taken = 0;
+    const paint = player.paintHost;
+    player.paintHost = function (...a) { taken++; return paint.apply(this, a); };
+    await wait(700);
+    return [taken, root.querySelectorAll('.nsh-fx').length];
+  `);
+  assert.deepEqual(got, [0, 2]);
+});
+
+test("a canvas icon stays in a shader's picture at rest and redraws after zoom", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    const scroll = add(root, [0, 0, 50, 50]);
+    scroll._behavior = { minZoom: 1, maxZoom: 3 };
+    const layer = scroll._layer = add(scroll, [0, 0, 50, 50]);
+    player.views = new Map();
+    player.op_c(['c', 1, 'canvas']);
+    const icon = player.view(1);
+    layer.append(icon);
+    icon.style.cssText = 'width:16px;height:16px;';
+    icon._frame = [0, 0, 16, 16];
+    icon._ops = [['=fillStyle', '#f00'], ['fillRect', 0, 0, 16, 16]];
+    player.draw(icon);
+    const color = () => pixel(picture(layer, 0), 5, 5);
+    const first = color();
+    while (!icon.querySelector('img')) await wait(20);
+    const still = color();
+    const released = !icon._canvas.width;
+    scroll._zoom = 2;
+    player.zoomEnded(scroll, 0, 0);
+    player.flushDraws();
+    const resolution = icon.querySelector('canvas').width / devicePixelRatio;
+    player.op_cv(['cv', 1, [['=fillStyle', '#00f'], ['fillRect', 0, 0, 16, 16]]]);
+    return [first, still, released, resolution, color()];
+  `);
+  assert.deepEqual(got, ['255,0,0,255', '255,0,0,255', true, 32, '0,0,255,255']);
+});
+
+test("a picture draws an image where its position puts it", { skip: !chromium }, async () => {
+  const got = await inPage(`
+    // Red, green, blue thirds; covering the box, a third of it shows.
+    const image = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="40" height="40" fill="#f00"/><rect x="40" width="40" height="40" fill="#0f0"/><rect x="80" width="40" height="40" fill="#00f"/></svg>');
+    const spots = [];
+    for (const position of ['', 'left', 'right', '100% 0', 'left -40px top 0px', 'right -20px top 0px']) {
+      const box = add(root, [0, 0, 40, 40], '', '<img src="' + image + '" style="position:absolute;width:40px;height:40px;object-fit:cover;object-position:' + position + '">');
+      await box.firstChild.decode();
+      const c = picture(box, 0);
+      spots.push([pixel(c, 5, 20), pixel(c, 35, 20)]);
+      box.remove();
+    }
+    return spots;
+  `);
+  const [red, green, blue] = ['255,0,0,255', '0,255,0,255', '0,0,255,255'];
+  assert.deepEqual(got, [[green, green], [red, red], [blue, blue], [blue, blue], [green, green], [green, blue]]);
+});
+
 test('a picture shows a scroll, a zoom, a pull and a pan where they are, beside a native animation', { skip: !chromium }, async () => {
   const got = await inPage(`
     // A spinner: the engine wants every frame, and moves nothing here.
@@ -676,4 +761,466 @@ test('a picture shows a view the engine scrolls at once in its frame where it is
   `);
   const still = [120, 0, 0, 0, 0];
   assert.deepEqual(got, { 'effect, scrollBy': still, 'effect, scrollTo': still, 'backdrop, scrollBy': still, 'backdrop, scrollTo': still });
+});
+
+// What the tests of still pictures share: a view of its own id for each shader, its output, and the wait after which a still picture has no canvas.
+const STILL = `
+  const mounted = [];
+  const show = (el, role, input, animated) => {
+    const id = mounted.push(el);
+    mount(el, role, input, animated);
+    player.view = (n) => mounted[n - 1];
+    return id;
+  };
+  const out = (el, x, y) => pixel(el._shaderCanvas, x, y);
+  const canvas = (el, input) => el._shader.pictures[input];
+  const still = async () => { await frames(3); await wait(1300); };
+  const redraw = async (el) => { player.shaderDirty(el); await frames(3); };
+`;
+const [RED, BLUE, GREEN, NONE] = ['255,0,0,255', '0,0,255,255', '0,255,0,255', '0,0,0,0'];
+
+test('content that stays the same keeps only its texture, and a change paints it again', { skip: !chromium }, async () => {
+  const got = await inPage(STILL + `
+    const el = add(root, [0, 0, 100, 60]);
+    const child = add(el, [0, 0, 50, 60], 'background:rgb(255,0,0)');
+    show(el, 1, 0);
+    await frames(3);
+    const first = canvas(el, 0);
+    const before = [Boolean(first), out(el, 20, 30), out(el, 80, 30)];
+    await still();
+    const size = first.width * first.height;
+    // Uniforms change, the content does not.
+    await redraw(el);
+    const alone = [canvas(el, 0), size, out(el, 20, 30), out(el, 80, 30)];
+    child.style.background = 'rgb(0,0,255)';
+    await frames(3);
+    const changed = [Boolean(canvas(el, 0)), out(el, 20, 30), out(el, 80, 30)];
+    await still();
+    await redraw(el);
+    const again = [canvas(el, 0), out(el, 20, 30)];
+    // A new source, over the same content.
+    player.op_sh(['sh', 1, { ...el._shader.layer, key: 'other' }]);
+    await still();
+    await redraw(el);
+    return { before, alone, changed, again, source: [canvas(el, 0), out(el, 20, 30)] };
+  `);
+  assert.deepEqual(got, {
+    before: [true, RED, NONE], alone: [null, 0, RED, NONE], changed: [true, BLUE, NONE], again: [null, BLUE], source: [null, BLUE],
+  });
+});
+
+test('a view that grows, shrinks or goes out of sight after its picture went shows it at its size', { skip: !chromium }, async () => {
+  const got = await inPage(STILL + `
+    const el = add(root, [0, 0, 100, 60]);
+    add(el, [0, 0, 50, 60], 'background:rgb(255,0,0)');
+    show(el, 1, 0);
+    const seen = [];
+    for (const w of [100, 200, 60]) {
+      el._frame = [0, 0, w, 60];
+      el.style.width = w + 'px';
+      await still();
+      await redraw(el);
+      // The child ends at 50 whatever the view's width: a stretched picture would move its edge.
+      seen.push([canvas(el, 0), el._shaderCanvas.width / devicePixelRatio, out(el, 45, 30), out(el, 55, 30)]);
+    }
+    // Out of sight while its picture goes, and back.
+    el.firstElementChild.style.background = 'rgb(0,0,255)';
+    await frames(3);
+    root.style.top = '-2000px';
+    await still();
+    const away = canvas(el, 0);
+    root.style.top = '0';
+    await frames(4);
+    return { seen, away, back: [out(el, 45, 30), out(el, 55, 30)] };
+  `);
+  assert.deepEqual(got, {
+    seen: [[null, 100, RED, NONE], [null, 200, RED, NONE], [null, 60, RED, NONE]], away: null, back: [BLUE, NONE],
+  });
+});
+
+test('content whose picture went is painted again when the WebGL context comes back', { skip: !chromium }, async () => {
+  const got = await inPage(STILL + `
+    const el = add(root, [0, 0, 100, 60], '', '<div style="left:0;top:0;width:50px;height:60px;background:rgb(255,0,0)"></div>');
+    const behind = add(root, [0, 100, 100, 60], 'background:rgb(0,0,255)');
+    const glass = add(root, [0, 100, 100, 60]);
+    show(el, 1, 0);
+    show(glass, 0, 1);
+    await still();
+    const gone = [canvas(el, 0), canvas(glass, 1)];
+    const lose = player._shaderGl.getExtension('WEBGL_lose_context');
+    lose.loseContext();
+    await wait(200);
+    const lost = [player._shaderLost, el.classList.contains('nsh-fx')];
+    lose.restoreContext();
+    await wait(300);
+    await frames(3);
+    const back = [out(el, 20, 30), out(el, 80, 30), out(glass, 20, 30)];
+    await still();
+    await redraw(el);
+    await redraw(glass);
+    return { gone, lost, back, after: [canvas(el, 0), canvas(glass, 1), out(el, 20, 30), out(glass, 20, 30)] };
+  `);
+  assert.deepEqual(got, { gone: [null, null], lost: [true, false], back: [RED, NONE, BLUE], after: [null, null, RED, BLUE] });
+});
+
+test('an effect in an effect shows after both pictures went, and when the inner content changes', { skip: !chromium }, async () => {
+  const got = await inPage(STILL + `
+    const outer = add(root, [0, 0, 120, 80]);
+    const inner = add(outer, [20, 20, 60, 40]);
+    const child = add(inner, [0, 0, 30, 40], 'background:rgb(255,0,0)');
+    show(outer, 1, 0);
+    show(inner, 1, 0);
+    await still();
+    const gone = [canvas(outer, 0), canvas(inner, 0)];
+    await redraw(inner);
+    await redraw(outer);
+    const kept = [out(outer, 30, 40), out(outer, 70, 40)];
+    // The outer one is painted again from the inner one's output, whose picture is gone.
+    await still();
+    add(outer, [100, 0, 20, 80], 'background:rgb(0,255,0)');
+    await frames(4);
+    const beside = [out(outer, 30, 40), out(outer, 110, 40)];
+    await still();
+    child.style.background = 'rgb(0,0,255)';
+    await frames(4);
+    return { gone, kept, beside, changed: [out(outer, 30, 40), out(outer, 110, 40)] };
+  `);
+  assert.deepEqual(got, { gone: [null, null], kept: [RED, NONE], beside: [RED, GREEN], changed: [BLUE, GREEN] });
+});
+
+test('a backdrop that stays the same keeps only its texture, and what moves behind it shows', { skip: !chromium }, async () => {
+  const got = await inPage(STILL + `
+    const back = add(root, [0, 0, 100, 60], 'background:rgb(255,0,0)');
+    // Two that share a painting, and one under a transform that has its own.
+    const views = [add(root, [0, 0, 40, 40]), add(root, [50, 0, 40, 40]), add(root, [0, 10, 40, 40], 'transform:rotate(180deg)')];
+    for (const el of views) show(el, 0, 1);
+    await still();
+    const read = async () => {
+      for (const el of views) await redraw(el);
+      return views.map((el) => [canvas(el, 1), out(el, 20, 20)]);
+    };
+    const kept = await read();
+    back.style.background = 'rgb(0,0,255)';
+    await frames(3);
+    const changed = views.map((el) => out(el, 20, 20));
+    await still();
+    return { kept, changed, again: await read() };
+  `);
+  assert.deepEqual(got, {
+    kept: [[null, RED], [null, RED], [null, RED]], changed: [BLUE, BLUE, BLUE], again: [[null, BLUE], [null, BLUE], [null, BLUE]],
+  });
+});
+
+test("a transition keeps its pictures while it runs, and pictures an effect whose own picture went", { skip: !chromium }, async () => {
+  const got = await inPage(STILL + `
+    const page = add(root, [0, 0, 120, 60]);
+    const effect = add(page, [0, 0, 60, 60], '', '<div style="left:0;top:0;width:60px;height:60px;background:rgb(255,0,0)"></div>');
+    show(effect, 1, 0);
+    const other = add(page, [60, 0, 60, 60], 'background:rgb(0,0,255)');
+    // Its shader shows what the change starts from.
+    const id = show(page, 2, 2);
+    await still();
+    const gone = canvas(effect, 0);
+    player.op_sht(['sht', id, 5000]);
+    other.style.background = 'rgb(0,255,0)';
+    await still();
+    await redraw(page);
+    const runs = [Boolean(page._shader.running), Boolean(canvas(page, 2)), out(page, 30, 30), out(page, 90, 30)];
+    // A second change while it runs starts from what shows; then it ends.
+    player.op_sht(['sht', id, 300]);
+    await frames(3);
+    const second = [out(page, 30, 30), out(page, 90, 30)];
+    await wait(500);
+    await redraw(effect);
+    return { gone, runs, second, ended: [page._shader.running, canvas(page, 2), page._shader.textures[2], out(effect, 30, 30)] };
+  `);
+  assert.deepEqual(got, { gone: null, runs: [true, true, RED, BLUE], second: [RED, BLUE], ended: [null, null, null, RED] });
+});
+
+test('a change that starts while one runs never shows the children of the one before', { skip: !chromium }, async () => {
+  const got = await inPage(STILL + `
+    const page = add(root, [0, 0, 60, 60]);
+    const child = add(page, [0, 0, 60, 60], 'background:rgb(255,0,0)');
+    // Its shader shows what the change ends at.
+    const id = show(page, 2, 3);
+    player.op_sht(['sht', id, 5000]);
+    await frames(4);
+    const first = out(page, 30, 30);
+    child.style.background = 'rgb(0,0,255)';
+    player.op_sht(['sht', id, 5000]);
+    // Drawn as it starts, its children not painted yet: nothing, not the red of before.
+    const start = out(page, 30, 30);
+    await frames(4);
+    return { first, start, then: out(page, 30, 30) };
+  `);
+  assert.deepEqual(got, { first: RED, start: NONE, then: BLUE });
+});
+
+test('content that changes on every frame keeps one canvas, which goes once it rests', { skip: !chromium }, async () => {
+  const got = await inPage(STILL + `
+    const moving = add(root, [0, 0, 100, 60]);
+    const bar = add(moving, [0, 0, 20, 60], 'background:rgb(255,0,0)');
+    const calm = add(root, [0, 100, 100, 60], '', '<div style="left:0;top:0;width:50px;height:60px;background:rgb(0,0,255)"></div>');
+    show(moving, 1, 0);
+    show(calm, 1, 0);
+    const canvases = new Set();
+    const end = performance.now() + 2600;
+    for (let i = 0; performance.now() < end; i++) {
+      bar.style.left = i % 80 + 'px';
+      await frames(1);
+      canvases.add(canvas(moving, 0));
+    }
+    // The still one beside it went meanwhile.
+    const during = [canvases.size, canvases.has(null), canvas(calm, 0)];
+    bar.style.left = '40px';
+    await still();
+    const timer = player.stillPicturesTimer;
+    await redraw(moving);
+    return { during, rests: [canvas(moving, 0), timer, out(moving, 50, 30), out(moving, 10, 30)] };
+  `);
+  assert.deepEqual(got, { during: [1, false, null], rests: [null, null, RED, NONE] });
+});
+
+/** For the pages about letters: `paints` lists where each picture was painted, the GPU or main memory, and when one from there came into use. */
+const LETTERS = `
+  const kept = (c) => Boolean(c.getContext('2d').getContextAttributes().willReadFrequently);
+  const RUN = (left, top = 10) => '<span class="nsh-run" style="left:' + left + 'px;top:' + top + 'px;font:30px Arial;color:#000">Letters</span>';
+  const paints = [];
+  const paintHost = player.paintHost;
+  player.paintHost = function (cx, ...rest) { paints.push(kept(cx.canvas) ? 'memory' : 'gpu'); return paintHost.call(this, cx, ...rest); };
+  const drawImage = CanvasRenderingContext2D.prototype.drawImage;
+  CanvasRenderingContext2D.prototype.drawImage = function (from, ...rest) { if (from instanceof OffscreenCanvas) paints.push('used'); return drawImage.call(this, from, ...rest); };
+  const taken = () => paints.splice(0).join();
+  /** Paints the pictures of \`el\` that came to rest. */
+  const settle = (el) => {
+    for (const c of el._shader.pictures) if (c) c._paintedAt = -1e6;
+    // Painted first, then in use.
+    player.settleLetters();
+    player.settleLetters();
+  };
+  const WRITE = [['=font', '30px Arial'], ['fillText', 'Letters', 10, 40]];
+  /** A \`<Canvas>\` with its drawing, on the page before a shader pictures it. */
+  const drawing = (parent, ops = WRITE, box = [0, 0, 160, 60]) => {
+    const el = add(parent, box);
+    el._canvas = document.createElement('canvas');
+    el._canvas.className = 'nsh-fill';
+    el.append(el._canvas);
+    el._slots = [];
+    const view = player.view;
+    player.view = () => el;
+    player.op_cv(['cv', 1, ops]);
+    player.view = view;
+    player.flushDraws();
+    return el;
+  };
+`;
+
+test('a picture with letters is painted on the GPU while it changes, and once in main memory when it rests', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const el = mount(add(root, [0, 0, 160, 60], '', RUN(10)), 1, 0);
+    const turning = [];
+    const box = add(el, [0, 50, 5, 5], 'background:rgb(255,0,0)');
+    for (const end = performance.now() + 600; performance.now() < end;) {
+      box.style.left = turning.length + 'px';
+      await frames(1);
+      turning.push(taken());
+    }
+    await frames(2);
+    turning.push(taken());
+    await wait(500);
+    const rested = taken();
+    await wait(500);
+    const still = taken();
+    box.style.left = '0px';
+    await frames(3);
+    const changed = taken();
+    await wait(500);
+    return { frames: turning.length > 5, turning: [...new Set(turning.filter(Boolean))], rested, still, changed, again: taken() };
+  `);
+  assert.deepEqual(got, { frames: true, turning: ['gpu'], rested: 'memory,used', still: '', changed: 'gpu', again: 'memory,used' });
+});
+
+test('only letters inside a picture have it painted again', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const host = (html) => add(root, [0, 0, 160, 60], '', html);
+    const written = host(''), filled = host(''), far = host('');
+    drawing(written);
+    drawing(filled, [['fillRect', 10, 10, 50, 30]]);
+    drawing(far, WRITE, [300, 0, 160, 60]);
+    return [host(RUN(10)), host(RUN(500)), host('<div style="width:50px;height:60px;background:rgb(255,0,0)"></div>'), written, filled, far].map((el) => {
+      picture(el, 0);
+      taken();
+      settle(el);
+      return taken();
+    });
+  `);
+  assert.deepEqual(got, ['memory,used', '', '', 'memory,used', '', '']);
+});
+
+test('a <Canvas> with letters is drawn again for the picture at rest alone, its own canvas stays', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const host = add(root, [0, 0, 160, 60]);
+    const view = drawing(host);
+    const own = view._canvas;
+    const drawn = [];
+    const draw = player.draw;
+    player.draw = function (el, ...rest) { draw.call(this, el, ...rest); drawn.push(kept(rest[0] ?? el._canvas) ? 'memory' : 'gpu'); };
+    const first = ink(picture(host, 0));
+    const moving = drawn.splice(0).join();
+    settle(host);
+    const picked = ink(host._shader.pictures[0]);
+    return { moving, resting: drawn.join(), same: first.every((v, i) => Math.abs(v - picked[i]) <= 1) && picked[2] > 0,
+      own: [view._canvas === own, own.isConnected, view.children.length, own.width > 0, kept(own)] };
+  `);
+  assert.deepEqual(got, { moving: '', resting: 'memory', same: true, own: [true, true, 1, true, false] });
+});
+
+test('a drawing tainted since the last frame stays out of the picture at rest', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const image = new Image();
+    image.src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"/>');
+    await image.decode();
+    const host = add(root, [0, 0, 160, 60]);
+    Object.assign(player, { images: new Map(), asset: (uri) => uri, canvasImage: () => null });
+    const view = drawing(host, [...WRITE, ['drawImage', 'x.svg', null, 0, 0, 20, 20]]);
+    const before = ink(picture(host, 0))[2] > 0;
+    // Its image is there by the time the picture rests, from another origin.
+    player.canvasImage = () => image;
+    player.paintable = () => false;
+    settle(host);
+    return [before, ink(host._shader.pictures[0])[2] > 0, Boolean(view._canvas._tainted)];
+  `);
+  assert.deepEqual(got, [true, false, false]);
+});
+
+test('backdrops that share a painting come to rest one by one, the first painted first, each painted before it is used', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    add(root, [0, 0, 400, 100], '', RUN(10) + RUN(200));
+    const glass = [0, 100, 200].map((x) => shader(add(root, [x, 0, 80, 60]), 1));
+    player.shaderDraws = () => true;
+    player.shaderDirty = () => {};
+    const share = () => { player.moving = undefined; player.shareBackdrops(); return taken(); };
+    const waits = () => glass.map((el) => Number(Boolean(el._shader.loose & 2))).join('');
+    const together = share();
+    glass.forEach((el, i) => { el._shader.pictures[1]._paintedAt = [-1e6, -3e6, -2e6][i]; });
+    const steps = [];
+    for (let i = 0; i < 7; i++) {
+      player.settleLetters();
+      steps.push([taken(), waits()].join(' '));
+    }
+    const shown = glass.map((el) => ink(el._shader.pictures[1])[2] > 0).join();
+    // One that changes when its painting is ready gives that up.
+    glass[0]._shader.pictures[1] = null;
+    glass[0]._shader.stale = 2;
+    player.paintInputs(glass[0]);
+    glass[0]._shader.pictures[1]._paintedAt = -1e6;
+    taken();
+    player.settleLetters();
+    const ready = player._settled.canvas;
+    const beside = [taken(), ready.width > 0, waits()];
+    glass[0]._shader.stale = 2;
+    player.settleLetters();
+    return { together, steps, shown, beside, given: [ready.width, player._settled, taken(), waits()] };
+  `);
+  assert.deepEqual(got, {
+    together: 'gpu',
+    steps: ['memory 111', 'used 101', 'memory 101', 'used 100', 'memory 100', 'used 000', ' 000'],
+    shown: 'true,true,true',
+    beside: ['memory', true, '100'],
+    given: [0, null, '', '100'],
+  });
+});
+
+test('a picture whose view was out of sight when it came to rest is painted in main memory when it is back', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const el = mount(add(root, [0, 0, 160, 60], '', RUN(10)), 1, 0);
+    await frames(3);
+    const first = taken();
+    el._shaderVisible = false;
+    await wait(400);
+    const away = taken();
+    el._shaderVisible = true;
+    player.shaderDirty(el);
+    await wait(500);
+    return [first, away, taken()];
+  `);
+  assert.deepEqual(got, ['gpu', '', 'memory,used']);
+});
+
+test('letters at rest are where they were, whatever the page says about its text', { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const html = document.documentElement;
+    const pixels = (c) => c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    /** How many pixels of the picture differ once it rested, and whether it has any. */
+    const moved = (content, css = '') => {
+      const host = add(root, [0, 0, 300, 60], css);
+      content(host);
+      const before = pixels(picture(host, 0));
+      settle(host);
+      const after = pixels(host._shader.pictures[0]);
+      let n = 0, ink = 0;
+      for (let i = 3; i < before.length; i += 4) { n += Math.abs(before[i] - after[i]) > 40; ink += before[i] > 40; }
+      host.remove();
+      return n + (ink ? '' : ' empty');
+    };
+    const canvas = (host) => drawing(host, [['=font', '30px sans-serif'], ['fillText', 'AV to\u9aa8\u76f4?', 150, 40]], [0, 0, 300, 60]);
+    const text = (host) => { host.innerHTML = '<span class="nsh-run" style="left:100px;top:10px;font:30px sans-serif;color:#000">AV to\u9aa8\u76f4?</span>'; };
+    const out = {};
+    const both = (name, css) => { out[name] = [moved(canvas, css), moved(text, css)].join(); };
+    both('plain');
+    root.dir = 'rtl';
+    both('app from right to left');
+    root.dir = 'ltr';
+    html.dir = 'rtl';
+    both('page from right to left');
+    html.dir = '';
+    html.lang = 'ja';
+    both('Japanese page');
+    html.lang = '';
+    root.lang = 'ja';
+    both('Japanese app');
+    root.lang = '';
+    both('letters apart', 'letter-spacing:5px');
+    both('words apart', 'word-spacing:9px');
+    both('smoothing', '-webkit-font-smoothing:antialiased');
+    both('ligatures', 'font-variant-ligatures:none');
+    both('features', 'font-feature-settings:"kern" 0');
+    return out;
+  `);
+  for (const [name, n] of Object.entries(got)) assert.equal(n, '0,0', name);
+});
+
+test("a transition's pictures stay on the GPU", { skip: !chromium }, async () => {
+  const got = await inPage(LETTERS + `
+    const page = add(root, [0, 0, 200, 100], '', RUN(10, 50));
+    drawing(page);
+    mount(page, 2, 2);
+    player.view = () => page;
+    player.op_sht(['sht', 1, 1500]);
+    await wait(700);
+    return [taken(), [2, 3].map((n) => kept(page._shader.pictures[n])).join()];
+  `);
+  assert.deepEqual(got, ['gpu,gpu', 'false,false']);
+});
+
+test('a tinted image under a shader effect keeps its shape and clear corners', { skip: !chromium }, async () => {
+  const got = await inPage(STILL + `
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+      + '<circle cx="40" cy="40" r="24" fill="#ffffff"/></svg>';
+    const src = 'data:image/svg+xml,' + encodeURIComponent(svg);
+    const host = add(root, [0, 0, 80, 80]);
+    const view = add(host, [0, 0, 80, 80]);
+    const img = document.createElement('img');
+    img.src = src;
+    view.append(img);
+    await img.decode();
+    Object.assign(view, {
+      _kind: 'image', _img: img, _src: src, _tint: '#3355ff', _fit: 'contain', _position: '', _loaded: true,
+    });
+    player.applyTint(view);
+    show(host, 1, 0);
+    await frames(4);
+    return { corner: out(host, 6, 6), center: out(host, 40, 40) };
+  `);
+  assert.deepEqual(got, { corner: NONE, center: '51,85,255,255' });
 });
