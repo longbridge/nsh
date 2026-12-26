@@ -110,7 +110,8 @@ identities, repeated start/stop, startup failures, cancellation/replacement duri
 await, facade-loading failures, and cleanup errors with a reentrant reset. A fetched bootstrap with a syntax
 error, a thrown exception or no initialization callback must reject startup, release its realm and allow a
 replacement to start. A second HTTP origin serves the runtime with CORS headers to check CDN bootstrap
-loading, execution errors and recovery. Each case has a fresh browser context and page; repeated
+loading, execution errors and recovery, and the same page in a sandboxed frame (an opaque origin), where `runSource`
+runs the app in the page's own document. Each case has a fresh browser context and page; repeated
 runs within a case reuse its Player. Request gates and explicit fixture events coordinate cancellation rather
 than fixed delays. Assertions cover public promise outcomes, cleanup and a usable replacement, independently
 of garbage-collection timing or whether a detached realm resumes its JavaScript continuation.
