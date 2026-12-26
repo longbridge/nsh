@@ -444,6 +444,9 @@ fn app_split<'a>(
         .filter_map(|gate| exports.iter().find(|e| *e == gate).map(String::as_str))
         .collect();
     lazy.extend(exports.iter().map(String::as_str).filter(|n| rust_part(n)));
+    if exports.iter().any(|e| e == GPU_GATE) {
+        lazy.push(GPU_GATE);
+    }
     if built.rust_root {
         let app_parts: Vec<&str> = lazy.iter().copied().filter(|g| app_part(g)).collect();
         let kept = prune::made_by_type(linkable, &keep, &app_parts)?;
@@ -723,6 +726,8 @@ const SHADER_GATE: &str = "nsh_feature_shader";
 /// What the page tells the runtime of the shader views it draws: exports
 /// only a runtime with shaders keeps.
 const SHADER_CALLBACKS: [&str; 2] = ["nsh_shader_pipeline_refused", "nsh_shader_first_frame"];
+/// The WebGPU device, requested by the page for its first GPU view.
+const GPU_GATE: &str = "nsh_feature_gpu";
 /// The decoder of WOFF and WOFF2 fonts (`nsh_core::woff`), which a font
 /// the app ships or registers needs ([`GatePlan::place_woff`]).
 const WOFF_GATE: &str = "nsh_feature_woff";
@@ -1591,8 +1596,8 @@ impl GatePlan {
 /// the native modules keeps: `nsh/base`'s core, the part of each other
 /// name it imports from `nsh/base` (`nsh/base/plot` is the plot part's),
 /// `zlib`'s operations when it imports `zlib`, shaders when it may
-/// make a shader or GPU view (`NativeUse::shader`, or an import of one of
-/// [`SHADER_EXPORTS`]), and image header inspection (`IMAGESIZE_GATE`) when
+/// make a shader or GPU view (`NativeUse::shader`, `gpuView` or an import
+/// of one of [`SHADER_EXPORTS`]), and image header inspection (`IMAGESIZE_GATE`) when
 /// it may render images, pick files, or handle file drops. What the bundler
 /// cannot tell apart (no analysis,
 /// `import * as` of a namespace used other than by reading its members by
@@ -1851,7 +1856,16 @@ pub(crate) fn linked_gates_of(
     uses: Option<&nsh_bundler::NativeUse>,
     app_sets: &[AppSet],
 ) -> Vec<String> {
-    gates_of(uses, app_sets, false)
+    let mut gates = gates_of(uses, app_sets, false);
+    // Native GPU views run on the shader feature (nsh_engine::gpu).
+    // The browser's WebGPU backend needs no shader translation to GLSL.
+    if let Some(nsh_bundler::Imported::Names(names)) = uses.and_then(|u| u.imports.get("nsh"))
+        && names.contains("gpuView")
+        && !gates.iter().any(|g| g == SHADER_GATE)
+    {
+        gates.push(SHADER_GATE.to_owned());
+    }
+    gates
 }
 
 /// [`linked_gates_of`], whose imported app sets keep the shader gate when
@@ -1912,7 +1926,7 @@ fn gates_of(
             // `domainToASCII` and `domainToUnicode`; `URL` is the browser's.
             "url" | "node:url" => add("nsh_std_url".into()),
             "fs/promises" | "node:fs/promises" => add("nsh_std_fs".into()),
-            // Shaders, GPU views, `Image`, `Picker`, audio, and `MediaSession` are `nsh`'s exports.
+            // Shaders, `Image`, `Picker`, audio, and `MediaSession` are `nsh`'s exports.
             "nsh" => match imported {
                 nsh_bundler::Imported::All => {
                     add("nsh_feature_shader".into());
@@ -2003,7 +2017,6 @@ const SHADER_EXPORTS: &[&str] = &[
     "ShaderTransition",
     "ScreenEffect",
     "ScreenTransition",
-    "gpuView",
 ];
 
 /// `nsh`'s audio classes, on the audio gate: an import of either keeps
@@ -2955,6 +2968,24 @@ mod tests {
         // What the engine runs from the start stays in the main module.
         assert!(!rust_on_demand("nsh_std_zlib"));
         assert!(!rust_on_demand(&ui_set_gate("app/charts")));
+    }
+
+    #[test]
+    fn a_gpu_backend_waits_for_a_view_even_when_the_app_registers_renderers_at_start() {
+        let gpu = uses(&[("nsh", Some(&["mount", "gpuView"]))]);
+        assert!(gates_of(Some(&gpu), &[], false).is_empty());
+        let both = uses(&[("nsh", Some(&["gpuView", "ShaderEffect"]))]);
+        assert_eq!(gates_of(Some(&both), &[], false), [SHADER_GATE]);
+
+        let wasm = prune::tests::module_named(GPU_GATE, "nsh_gpu::web::open");
+        let exports = prune::exports(&wasm).unwrap();
+        let built = crate::build::rust_root();
+        let plan = GatePlan::of(&built);
+        let AppSplit { keep, lazy, .. } = app_split(&built, &plan, &wasm, &exports).unwrap();
+        assert_eq!(keep, ["a"]);
+        assert_eq!(lazy, [GPU_GATE]);
+        let published = BTreeSet::from([GPU_GATE.to_owned()]);
+        assert!(plan.entry_sides(&published, true).is_empty());
     }
 
     #[test]

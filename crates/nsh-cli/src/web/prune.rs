@@ -1646,7 +1646,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn what_calls_js_through_wasm_bindgen_stays_in_the_main_module() {
+    fn a_side_calls_js_through_a_typed_forwarder_in_the_main_module() {
         let wasm = bindgen_module();
         Validator::new().validate_all(&wasm).unwrap();
 
@@ -1660,9 +1660,8 @@ pub(super) mod tests {
         let (_, imports, _) = outline(&side.bytes);
         assert!(imports.contains(&"main.__nsh_f0".to_owned()), "{imports:?}");
 
-        // Split for wasm-bindgen, which rewrites what calls its imports and
-        // the generic imports' shims: they stay in the main module, and the
-        // gate's module calls them there.
+        // With wasm-bindgen, h and k call forwarders to the JS import
+        // and the generic shim g, both in the main module.
         let split = split::split(&wasm, &["a", "memory"], &["b"], true).unwrap();
         let [side] = &split.sides[..] else {
             panic!("one side module")
@@ -1676,19 +1675,19 @@ pub(super) mod tests {
                 "main.memory",
                 "main.__nsh_table",
                 "main.__nsh_g0",
-                "main.__nsh_f3",
-                "main.__nsh_f4",
+                "main.__nsh_f0",
+                "main.__nsh_f5",
             ]
         );
         assert_eq!(exports, ["b"]);
-        // `b` and `p`.
+        // `b`, `h`, `k` and `p`.
         let mut bodies = 0;
         for payload in Parser::new(0).parse_all(&side.bytes) {
             if let Payload::CodeSectionEntry(_) = payload.unwrap() {
                 bodies += 1;
             }
         }
-        assert_eq!(bodies, 2);
+        assert_eq!(bodies, 4);
 
         let (customs, imports, exports) = outline(&split.main);
         // What wasm-bindgen reads: the features, the globals' names.
@@ -1700,8 +1699,13 @@ pub(super) mod tests {
                 "__wbindgen_placeholder__.__wbindgen_describe_generic_import"
             ]
         );
-        assert!(exports.contains(&"__nsh_f3".to_owned()), "{exports:?}");
-        assert!(!exports.contains(&"__nsh_f0".to_owned()), "{exports:?}");
+        assert!(!exports.contains(&"__nsh_f3".to_owned()), "{exports:?}");
+        let main = parts(&super::unlinked(&split.main).unwrap());
+        assert!(main.exports.contains(&("__nsh_f0".to_owned(), 4)));
+        assert!(main.exports.contains(&("__nsh_f5".to_owned(), 5)));
+        assert_eq!(main.bodies[2], [0, 0x10, 0, 0x0b]);
+        // g is now function 2, after the two imports.
+        assert_eq!(main.bodies[3], [0, 0x10, 2, 0x0b]);
         let mut names = None;
         let mut bodies = 0;
         for payload in Parser::new(0).parse_all(&split.main) {
@@ -1713,7 +1717,7 @@ pub(super) mod tests {
                 _ => {}
             }
         }
-        // `h`, `k`, `g` and `a`.
+        // `g`, `a` and the two forwarders.
         assert_eq!(bodies, 4);
         // The functions' names are gone with their indices.
         let mut globals = vec![7, 18, 1, 0];
@@ -1728,7 +1732,7 @@ pub(super) mod tests {
         let error = split::check_processed(&split.main, &plain.main)
             .unwrap_err()
             .to_string();
-        assert!(error.contains("`__nsh_f3`"), "{error}");
+        assert!(error.contains("`__nsh_f5`"), "{error}");
     }
 
     /// A main module as [`split::check_processed`] reads it: a table of

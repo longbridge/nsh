@@ -891,8 +891,8 @@ pub extern "C" fn probe() -> f64 {
     second(first(3.0))
 }
 
-// A part's gate, a side module once split: its own code, and a function
-// that calls JS, which stays in the main module wasm-bindgen runs on.
+// A part's gate, a side module once split: its own code and a function
+// that calls JS through the main module wasm-bindgen runs on.
 #[no_mangle]
 pub extern "C" fn nsh_part_probe() -> f64 {
     let sum = own(std::hint::black_box(2.0));

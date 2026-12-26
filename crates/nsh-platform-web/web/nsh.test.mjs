@@ -1676,7 +1676,10 @@ test("stopping a player releases GPU canvases and ignores queued observer callba
   const { player } = fakePlayer();
   const el = { _id: 2, insertBefore() {} };
   player.views = new Map([[2, el]]);
+  let requests = 0;
+  player.wasm.nsh_feature_gpu = () => { requests++; };
   player.op_gpu(["gpu", 2, true]);
+  assert.equal(requests, 1);
   player.stop();
   player.stop();
   assert.equal(removed, 1);
@@ -4917,6 +4920,31 @@ function withCanvases(f) {
     globalThis.document = document;
   }
 }
+
+test("one failed GPU load notifies the runtime once and a replacement renderer can retry", async (t) => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { gpu: {} } });
+  t.after(() => {
+    if (saved) Object.defineProperty(globalThis, "navigator", saved);
+    else delete globalThis.navigator;
+  });
+  t.mock.method(console, "warn", () => {});
+  const { player, compiled, gates } = sidePlayer((url, attempt) => attempt === 0);
+  player.options = { sides: { nsh_feature_gpu: { url: "gpu.wasm", gate: "g" } } };
+  let failures = 0;
+  player.wasm = { nsh_gpu_load_failed() { failures++; } };
+  const canvas = {};
+  player.views = new Map([[2, { _gpuCanvas: canvas }], [3, { _gpuCanvas: {} }]]);
+  player.op_gpu(["gpu", 2, true]);
+  player.op_gpu(["gpu", 3, true]);
+  await assert.rejects(player.sideLoads.get("nsh_feature_gpu"), /HTTP 503/);
+  assert.equal(failures, 1);
+  player.op_gpu(["gpu", 2, true]);
+  await player.sideLoads.get("nsh_feature_gpu");
+  assert.deepEqual(compiled, ["gpu.wasm", "gpu.wasm"]);
+  assert.deepEqual(gates, ["g"]);
+  assert.equal(player.view(2)._gpuCanvas, canvas);
+});
 
 test("two players can mount GPU canvases with the same view id", (t) => {
   const { document, ResizeObserver } = globalThis;
