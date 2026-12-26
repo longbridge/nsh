@@ -449,7 +449,9 @@ views that report it:
   test, and each view takes a pointer in its `hitSlop` too, cut where a view around it clips
   (`nsh_core::input::hit_area`, the desktops' own rule); presses of one view within 500 ms count up
   (`clicks` 2 is a double press), as the platforms count them; `TestStep::PressAt` carries a point to a real host,
-  `Headless::press_with` places it headless;
+  `Headless::press_with` places it headless. On Windows the pointer gives the keyboard focus to the nearest
+  stop at the hit before `PressDown` (`Screen::windows_press_focus`), unless the hit is in a
+  `focusable={false}` view. In a terminal the stop under the press takes the focus (`Screen::stop_around`);
 - `long_press`: the match or its nearest ancestor hearing long presses or presses gets `PressIn`, then after its
   `delayLongPress` (500 ms) `LongPress`, and `PressOut` once the finger lifted, at the match's center as `press` does. The finger either
   step sends to the views listening to touches (`Headless::send_touch`) counts its `timestamp` from when it went down,
@@ -552,7 +554,7 @@ views that report it:
   `Headless::modals_closed`; there a view a batch hides, `visibility: hidden` or `display: none` on it or around it,
   gives the focus up, `Headless::leave_hidden_views`), telling the
   views `Blur` / `Focus` and the view its `FOCUSED` state, and Return or Space presses the view it is on when it takes
-  presses (a press of the pointer takes it off; on such a view they reach only the focus' own bindings in the keymap
+  presses (on such a view they reach only the focus' own bindings in the keymap
   above, `Keymap::find_at`, and the application menu not at all), and on the web and Linux Shift+F10 raises `ContextMenu` with no pointer on
   the nearest view around it that listens (`pointerType: null`, at its bottom-start corner); else the focused input takes a character, Backspace or the return key, and
   on the desktops, the web and in a terminal Escape, which it reports (`KeyPress`) and which leaves it (`Blur`), as their

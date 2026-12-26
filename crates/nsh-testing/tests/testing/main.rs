@@ -1753,7 +1753,7 @@ fn desktop_back_dismisses_overlays_before_stacks_and_dialogs() {
     let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
     let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
     assert!(failed.is_empty(), "{failed:#?}");
-    assert_eq!(results.len(), 21);
+    assert_eq!(results.len(), 24);
 }
 
 #[test]

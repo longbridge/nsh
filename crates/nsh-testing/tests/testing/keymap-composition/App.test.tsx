@@ -55,6 +55,8 @@ for (const platform of ["macos", "windows"] as const) {
 
     await app.press("id:commit");
     await app.waitFor("text:composing=[]");
+    // commitComposition, not a blur, must commit the marked text.
+    expect(app.texts()).toContain("blurs=0");
     expect(app.value("id:field")).toBe("helni");
 
     await app.keyboard.press("escape");

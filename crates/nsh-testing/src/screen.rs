@@ -4576,6 +4576,30 @@ impl Screen {
         })
     }
 
+    /// On Windows the stop under the pointer takes the focus before
+    /// PressDown. It may be inside the view that hears the press.
+    pub(crate) fn windows_press_focus(&self, view: NodeId, at: Point<Points>) -> Option<NodeId> {
+        let hit = self.hit_pointer_for(view, at);
+        // A press can still reach a scrolled-out target. Never focus an
+        // unrelated view at its laid-out center.
+        let hit = if self.within(hit, view) { hit } else { view };
+        if self.native_host(hit).is_some() {
+            return None;
+        }
+        if self.input(hit).is_some() || self.keeps_focus(hit) {
+            return self.focused().or(self.key_focus());
+        }
+        self.window_chain(hit)
+            .into_iter()
+            .find(|&id| {
+                self.span(id).is_none()
+                    && self.is_tab_stop(id)
+                    && !self.in_hidden_view(id)
+                    && self.receives_pointer(id)
+            })
+            .or_else(|| self.key_focus())
+    }
+
     /// Whether `id` or a view it is in is `focusable={false}`: a press
     /// there leaves the focus where it is (a completion list, a toolbar).
     pub(crate) fn keeps_focus(&self, id: NodeId) -> bool {
