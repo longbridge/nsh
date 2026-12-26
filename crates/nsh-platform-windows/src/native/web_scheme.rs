@@ -74,12 +74,12 @@ use webview2_com::{
     ContentLoadingEventHandler, CoreWebView2CustomSchemeRegistration,
     CoreWebView2EnvironmentOptions,
     Microsoft::Web::WebView2::Win32::{
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
         COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2, ICoreWebView2_22,
         ICoreWebView2CustomSchemeRegistration, ICoreWebView2Deferral, ICoreWebView2Environment,
-        ICoreWebView2EnvironmentOptions, ICoreWebView2WebResourceRequestedEventArgs,
-        ICoreWebView2WebResourceResponse,
+        ICoreWebView2EnvironmentOptions, ICoreWebView2WebResourceRequest,
+        ICoreWebView2WebResourceRequestedEventArgs, ICoreWebView2WebResourceResponse,
     },
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     WebResourceRequestedEventHandler, take_pwstr,
@@ -220,7 +220,8 @@ struct Pending {
     deferral: ICoreWebView2Deferral,
     env: ICoreWebView2Environment,
     /// The origin whose scripts may read the answer ([`reader_origin`]);
-    /// `None` when none does (a document, an image shown as it is).
+    /// `None` for a document or an image shown as it is, asked for while a
+    /// navigation is under way: whose page it is of is not known.
     origin: Option<String>,
     /// The request waits for the page to be known ([`settle`]), with the
     /// app's answer once it came.
@@ -241,8 +242,8 @@ struct Pages {
 
 /// Whether a request of `asks` (its `Origin` header) waits for the
 /// navigation to `next`: `shown` is not its page, the next one may be.
-fn waits(asks: Option<&str>, shown: &str, next: Option<&str>) -> bool {
-    asks.is_some_and(|asks| asks != shown && next == Some(asks))
+fn waits(asks: Option<&str>, shown: &str, next: &str) -> bool {
+    asks.is_some_and(|asks| asks != shown && next == asks)
 }
 
 /// The origin of the page `webview` shows ([`reader_origin`]).
@@ -510,7 +511,7 @@ fn start(
     args: ICoreWebView2WebResourceRequestedEventArgs,
 ) {
     // SAFETY: WebView2 calls on the event's live objects.
-    let (url, method, asks) = unsafe {
+    let (request, url, method) = unsafe {
         let Ok(request) = args.Request() else {
             return;
         };
@@ -524,14 +525,7 @@ fn start(
             Ok(()) => take_pwstr(method),
             Err(_) => "GET".to_owned(),
         };
-        // Those of scripts and `crossorigin` images name one.
-        let mut asks = PWSTR::null();
-        let asks = request
-            .Headers()
-            .and_then(|headers| headers.GetHeader(w!("Origin"), &mut asks))
-            .ok()
-            .map(|()| take_pwstr(asks));
-        (url, method, asks)
+        (request, url, method)
     };
     let Some(scheme) = scheme_of(&url) else {
         return;
@@ -542,18 +536,24 @@ fn start(
     else {
         return;
     };
-    // Scripts read neither the documents a frame or the web view goes to
-    // (whose navigation would wait for itself) nor images shown as they are.
-    let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
-    // SAFETY: a WebView2 getter on the live event.
-    let _ = unsafe { args.ResourceContext(&mut context) };
-    let read = context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
-        && (context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE || asks.is_some());
+    // Who asks matters only while a navigation is under way: any other
+    // request is of the page shown, and costs nothing more to read.
+    let going = pages.borrow().next.is_some();
+    let asked = going.then(|| asked_by(&args, &request));
     let (origin, waits) = {
-        let pages = pages.borrow();
-        let next = pages.next.as_ref().map(|(_, origin)| origin.as_str());
-        let waits = read && waits(asks.as_deref(), &pages.shown, next);
-        (read.then(|| pages.shown.clone()), waits)
+        let Pages { shown, next } = &*pages.borrow();
+        match (asked, next) {
+            (Some((asks, context)), Some((_, next))) => {
+                // Scripts read neither the documents a frame or the web view
+                // goes to (whose navigation would wait for itself) nor
+                // images shown as they are.
+                let read = context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                    && (context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE || asks.is_some());
+                let waits = read && waits(asks.as_deref(), shown, next);
+                (read.then(|| shown.clone()), waits)
+            }
+            _ => (Some(shown.clone()), false),
+        }
     };
     // SAFETY: a WebView2 call on the live event: it stays open until the
     // deferral completes.
@@ -588,6 +588,27 @@ fn start(
         )
     });
     handler.handle(request);
+}
+
+/// The `Origin` header of `request` (those of scripts and `crossorigin`
+/// images name one) and what it is for.
+fn asked_by(
+    args: &ICoreWebView2WebResourceRequestedEventArgs,
+    request: &ICoreWebView2WebResourceRequest,
+) -> (Option<String>, COREWEBVIEW2_WEB_RESOURCE_CONTEXT) {
+    let mut asks = PWSTR::null();
+    let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+    // SAFETY: WebView2 getters on the event's live objects; the string is
+    // taken over.
+    unsafe {
+        let asks = request
+            .Headers()
+            .and_then(|headers| headers.GetHeader(w!("Origin"), &mut asks))
+            .ok()
+            .map(|()| take_pwstr(asks));
+        let _ = args.ResourceContext(&mut context);
+        (asks, context)
+    }
 }
 
 /// Answers the request `id`, if it is still under way.
@@ -800,14 +821,13 @@ mod tests {
     #[test]
     fn a_request_of_the_next_page_waits_for_it() {
         let (old, new) = ("https://old.example", "https://new.example");
-        assert!(waits(Some(new), old, Some(new)));
+        assert!(waits(Some(new), old, new));
         // The page shown reads at once, also while it goes elsewhere.
-        assert!(!waits(Some(old), old, Some(new)));
-        assert!(!waits(Some(new), new, Some(new)));
+        assert!(!waits(Some(old), old, new));
+        assert!(!waits(Some(new), new, new));
         // A frame of another site, and a request that names no origin.
-        assert!(!waits(Some("https://other.example"), old, Some(new)));
-        assert!(!waits(Some(new), old, None));
-        assert!(!waits(None, old, Some(new)));
+        assert!(!waits(Some("https://other.example"), old, new));
+        assert!(!waits(None, old, new));
     }
 
     #[test]
