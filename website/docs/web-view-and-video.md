@@ -25,7 +25,7 @@ own scripts.
 On [Linux](./linux.md) a web view is a WebKitGTK page drawn inside its view: NSH content over it (a dialog, a sheet)
 covers it, and its parents clip it. The `webview` capability also applies to the navigations of frames there (an
 `iframe` of a host that is not granted stays empty), and `scrollable: false` stops the page itself from scrolling
-(elements inside it still scroll). Apps need WebKitGTK 6.0 installed; a runtime built without it shows a neutral
+(elements inside it still scroll). Apps need WebKitGTK 6.0 installed; without it a web view shows a neutral
 placeholder. Videos play the formats the installed GStreamer plugins decode; `rate` is not supported (they
 play at 1×), and `onEnd` only comes for videos that do not loop.
 
@@ -518,7 +518,7 @@ The check covers the web view's `src` and every top-level navigation the page ma
 
 ### When there is no web engine
 
-A web view needs the platform's web engine, and some installs have none: a Linux runtime built without WebKitGTK, a
+A web view needs the platform's web engine, and some installs have none: a Linux system without WebKitGTK 6.0, a
 Windows machine without the WebView2 Runtime, an Android device without an enabled system WebView. The web view then
 shows a placeholder, and the app can show something else instead (a code block, a link, a file card) at once.
 
@@ -539,8 +539,8 @@ let web = signal(true);
 spawn(async move { web.set(web_view_available().await) });
 ```
 
-Some engines only fail once a web view starts (WebView2 on Windows), so a web view also tells: its `onError` comes with
-`code` `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` as soon as the platform knows.
+Some engines only fail once a web view starts (WebKitGTK on Linux, WebView2 on Windows), so a web view also tells: its
+`onError` comes with `code` `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"` as soon as the platform knows.
 
 ```tsx
 import { signal, Text, WebView } from "nsh";

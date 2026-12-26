@@ -58,8 +58,9 @@ WebKitGTK runs its web and D-Bus proxy processes in a bubblewrap sandbox and end
 to fully launch dbus-proxy") when bubblewrap cannot set one up, which happens where unprivileged user namespaces are
 restricted (Ubuntu 24.04's AppArmor, `kernel.apparmor_restrict_unprivileged_userns`). Before opening WebKitGTK,
 `native/webkit.rs` runs `bwrap` once as WebKit would (not under `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS`, nor in
-Flatpak, Snap or Docker, where WebKit does not use it); when that fails, web views are unavailable and the error log
-carries bubblewrap's reason, as when WebKitGTK is not installed.
+Flatpak, Snap or Docker, where WebKit does not use it). When that fails, or WebKitGTK is not installed, a web view
+shows its placeholder and reports `onError` with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` and the reason, which the error
+log carries too.
 
 ## Architecture
 

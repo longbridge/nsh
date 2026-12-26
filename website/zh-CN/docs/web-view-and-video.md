@@ -23,7 +23,7 @@ Web 视图和视频播放器把平台自己的网页引擎和媒体播放器作�
 
 在 [Linux](./linux.md) 上，Web 视图是绘制在它的视图之内的 WebKitGTK 页面：绘制在它上方的 NSH 内容（对话框、sheet）会遮住它，父视图会裁剪它。
 那里的 `webview` 权限同样作用于框架的导航（未获授权的主机的 `iframe` 保持空白），`scrollable: false` 让页面本身不滚动（页面中的元素仍可滚动）。
-应用需要装有 WebKitGTK 6.0；不带它构建的运行时显示中性的占位视图。视频能播放哪些格式取决于已安装的
+应用需要装有 WebKitGTK 6.0；没有它时，Web 视图显示中性的占位视图。视频能播放哪些格式取决于已安装的
 GStreamer 插件；不支持 `rate`（始终以 1× 播放），`onEnd` 只对不循环的视频触发。
 
 在 [Windows](./windows.md) 上，Web 视图是位于子窗口中的 WebView2 控件，跟随它的视图移动：它会被父视图和圆角裁剪，但绘制在它上方的
@@ -506,7 +506,7 @@ web_view("https://example.com/preview").incognito(true).flex_1()
 
 ### 没有网页引擎时
 
-网页视图依赖平台的网页引擎，而有些环境里没有：未带 WebKitGTK 构建的 Linux 运行时、没有安装 WebView2 Runtime 的 Windows、没有启用系统 WebView 的 Android 设备。这时网页视图显示占位内容，应用可以立刻改为显示别的东西（代码块、链接、文件卡片）。
+网页视图依赖平台的网页引擎，而有些环境里没有：没有 WebKitGTK 6.0 的 Linux 系统、没有安装 WebView2 Runtime 的 Windows、没有启用系统 WebView 的 Android 设备。这时网页视图显示占位内容，应用可以立刻改为显示别的东西（代码块、链接、文件卡片）。
 
 可以先用 `web_view_available()`（`WebView.available()`）询问：平台在启动时就知道自己无法显示网页视图时，或应用的能力未授予 `webview` 时，它得到 `false`。
 
@@ -524,7 +524,7 @@ let web = signal(true);
 spawn(async move { web.set(web_view_available().await) });
 ```
 
-有些引擎要到网页视图启动时才会失败（Windows 上的 WebView2），所以网页视图自己也会报告：平台一旦知道，就触发 `onError`，其 `code` 为 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`。
+有些引擎要到网页视图启动时才会失败（Linux 上的 WebKitGTK、Windows 上的 WebView2），所以网页视图自己也会报告：平台一旦知道，就触发 `onError`，其 `code` 为 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`。
 
 ```tsx
 import { signal, Text, WebView } from "nsh";
