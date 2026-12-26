@@ -127,21 +127,41 @@ struct Waiting {
     /// The window's frame clock, with the `after-paint` handler waiting.
     clock: gdk::FrameClock,
     handler: glib::SignalHandlerId,
+    /// The window's surface on Wayland, with the `layout` handler.
+    layouts: Option<(gdk::Surface, glib::SignalHandlerId)>,
     /// GTK's own menus opened meanwhile ([`popup_menu`]).
     menus: Vec<gtk::Popover>,
 }
 
 /// How far a window is to a frame the compositor answered: GDK draws no
 /// window again before the compositor took its last frame (`wl_surface.frame`),
-/// so one drawn twice shows. But at the same size: sway takes a hidden
-/// window's frame at once as it resizes the window.
+/// so one drawn twice shows. But sway takes a hidden window's frame at once
+/// as it resizes the window, and GDK lays the window out for that: only
+/// frames with no layout between them tell.
 struct Proof {
     root: glib::WeakRef<NshView>,
     /// The frames drawn since the wait began.
     drawn: Cell<u32>,
-    /// Those since the last that proves nothing, and their size.
+    /// Those since the window was last laid out.
+    still: Cell<u32>,
+    /// Those of the size it has now.
     same: Cell<u32>,
     size: Cell<(i32, i32)>,
+}
+
+impl Proof {
+    /// Whether the window shows. One the app lays out in every frame does
+    /// after some of one size: sway would have to resize a hidden window as
+    /// often, each time to a size GTK did not take.
+    fn shows(&self) -> bool {
+        self.still.get() >= 2 || self.same.get() >= 5
+    }
+
+    /// The frames so far prove nothing.
+    fn restart(&self) {
+        self.still.set(0);
+        self.same.set(0);
+    }
 }
 
 impl Popups {
@@ -189,6 +209,9 @@ impl Popups {
         let mut menus = Vec::new();
         for w in gone {
             w.clock.disconnect(w.handler);
+            if let Some((window, handler)) = w.layouts {
+                window.disconnect(handler);
+            }
             menus.extend(w.menus);
         }
         menus
@@ -227,11 +250,17 @@ fn wait(surface: &Rc<Surface>, root: &NshView, mapped: bool) {
         let proof = Rc::new(Proof {
             root: root.downgrade(),
             drawn: Cell::new(0),
+            still: Cell::new(0),
             same: Cell::new(0),
             size: Cell::new((0, 0)),
         });
         PROOFS.with_borrow_mut(|p| p.push(proof.clone()));
         proof
+    });
+    let window = root.native().and_then(|n| n.surface());
+    let layouts = proof.clone().zip(window).map(|(proof, window)| {
+        let handler = window.connect_layout(move |_, _, _| proof.still.set(0));
+        (window, handler)
     });
     // Mapped during a frame (a batch taken before the paint), that one
     // still ends, with nothing drawn for the window as mapped now.
@@ -249,14 +278,14 @@ fn wait(surface: &Rc<Surface>, root: &NshView, mapped: bool) {
             .is_some_and(|s| s.is_mapped());
         if Some(clock.frame_counter()) == mapped_in || !configured {
             if let Some(proof) = &proof {
-                proof.same.set(0);
+                proof.restart();
             }
             root.queue_draw();
             return;
         }
         if let Some(proof) = &proof {
             let drawn = proof.drawn.get();
-            if proof.same.get() < 2 {
+            if !proof.shows() {
                 // Once a frame: a window that does not show draws none,
                 // though its clock may tick for its popups.
                 if seen.replace(drawn) != drawn {
@@ -277,6 +306,7 @@ fn wait(surface: &Rc<Surface>, root: &NshView, mapped: bool) {
         root: root.downgrade(),
         clock,
         handler,
+        layouts,
         menus: Vec::new(),
     });
     root.queue_draw();
@@ -302,8 +332,9 @@ pub(crate) fn mark_frame(root: &NshView, snapshot: &gtk::Snapshot) {
         .map(|s| (s.width(), s.height()))
         .unwrap_or_default();
     if proof.size.replace(size) != size {
-        proof.same.set(0);
+        proof.restart();
     }
+    proof.still.set(proof.still.get() + 1);
     proof.same.set(proof.same.get() + 1);
     let drawn = proof.drawn.replace(proof.drawn.get() + 1);
     if drawn % 2 == 0 {
@@ -1391,6 +1422,7 @@ mod tests {
                     "[step] first: waited true, shown true",
                     "[step] again: waited true, shown true",
                     "[step] menu: waited true, shown true",
+                    "[step] fixed size: waited true, shown true",
                 ],
                 "{log}"
             );
@@ -1458,6 +1490,10 @@ mod tests {
             popup_menu(&surface, &menu);
             menu
         });
+        // GTK takes none of sway's sizes for it.
+        window.set_resizable(false);
+        settle(300);
+        step("fixed size", 580, overlay);
     }
 
     #[test]
