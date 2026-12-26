@@ -183,11 +183,66 @@ fn wide_cells_intact(row: &[Cell]) -> bool {
     })
 }
 
+/// The character sets printing uses: G0 and G1, each ASCII or DEC's line
+/// drawing set, and which of them is in use (SI and SO choose it).
+#[derive(Debug, Clone, Copy, Default)]
+struct Charsets {
+    /// Whether G0 and G1 are the line drawing set.
+    drawing: [bool; 2],
+    g1: bool,
+}
+
+impl Charsets {
+    /// The character `ch` prints: a line or a symbol for the letters of
+    /// DEC's special graphics, which programs draw their boxes with.
+    fn map(self, ch: char) -> char {
+        if !self.drawing[usize::from(self.g1)] {
+            return ch;
+        }
+        match ch {
+            '_' => ' ',
+            '`' => '◆',
+            'a' => '▒',
+            'b' => '␉',
+            'c' => '␌',
+            'd' => '␍',
+            'e' => '␊',
+            'f' => '°',
+            'g' => '±',
+            'h' => '␤',
+            'i' => '␋',
+            'j' => '┘',
+            'k' => '┐',
+            'l' => '┌',
+            'm' => '└',
+            'n' => '┼',
+            'o' => '⎺',
+            'p' => '⎻',
+            'q' => '─',
+            'r' => '⎼',
+            's' => '⎽',
+            't' => '├',
+            'u' => '┤',
+            'v' => '┴',
+            'w' => '┬',
+            'x' => '│',
+            'y' => '≤',
+            'z' => '≥',
+            '{' => 'π',
+            '|' => '≠',
+            '}' => '£',
+            '~' => '·',
+            ch => ch,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Saved {
     x: usize,
     y: usize,
     style: TerminalStyle,
+    charsets: Charsets,
 }
 
 struct State {
@@ -204,10 +259,13 @@ struct State {
     /// The last column was printed: the next character wraps first.
     wrap_pending: bool,
     style: TerminalStyle,
+    charsets: Charsets,
     saved: Saved,
     top: usize,
     bottom: usize,
     cursor_visible: bool,
+    /// The character printed last, which REP repeats.
+    last: Option<char>,
     auto_wrap: bool,
     modes: TerminalModes,
     events: Vec<TerminalEmulatorEvent>,
@@ -237,10 +295,12 @@ impl VtEmulator {
                 y: 0,
                 wrap_pending: false,
                 style: TerminalStyle::default(),
+                charsets: Charsets::default(),
                 saved: Saved::default(),
                 top: 0,
                 bottom: rows - 1,
                 cursor_visible: true,
+                last: None,
                 auto_wrap: true,
                 modes: TerminalModes::default(),
                 events: Vec::new(),
@@ -482,6 +542,24 @@ impl State {
         self.wrap_pending = false;
     }
 
+    /// The row `n` above the cursor: the scroll region's first at most,
+    /// from inside it or below it.
+    fn up(&self, n: usize) -> usize {
+        let top = if self.y >= self.top { self.top } else { 0 };
+        self.y.saturating_sub(n).max(top)
+    }
+
+    /// The row `n` below the cursor: the scroll region's last at most,
+    /// from inside it or above it.
+    fn down(&self, n: usize) -> usize {
+        let last = if self.y <= self.bottom {
+            self.bottom
+        } else {
+            self.rows - 1
+        };
+        (self.y + n).min(last)
+    }
+
     fn erase(&mut self, y: usize, from: usize, to: usize) {
         let to = to.min(self.cols);
         if from >= to {
@@ -561,6 +639,7 @@ impl State {
             x: self.x,
             y: self.y,
             style: self.style,
+            charsets: self.charsets,
         };
         match (on, self.primary.take()) {
             (true, None) => {
@@ -575,6 +654,7 @@ impl State {
                 if save_cursor {
                     self.goto(saved.x, saved.y);
                     self.style = saved.style;
+                    self.charsets = saved.charsets;
                 }
             }
             (_, primary) => {
@@ -621,6 +701,7 @@ fn arg(params: &Params, i: usize, default: usize) -> usize {
 
 impl Perform for State {
     fn print(&mut self, ch: char) {
+        let ch = self.charsets.map(ch);
         let width = ch.width().unwrap_or(0);
         if width == 0 {
             self.mark(ch);
@@ -673,6 +754,7 @@ impl Perform for State {
             };
         }
         self.check_row(y);
+        self.last = Some(ch);
         if self.x + width >= self.cols {
             self.x = self.cols - 1;
             self.wrap_pending = true;
@@ -698,14 +780,19 @@ impl Perform for State {
                 self.x = 0;
                 self.wrap_pending = false;
             }
+            0x0e => self.charsets.g1 = true,
+            0x0f => self.charsets.g1 = false,
             _ => {}
         }
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        if let [b"0" | b"2", title, ..] = params {
+        // The parser splits at every `;`: those of the title are its own.
+        if let [b"0" | b"2", title @ ..] = params
+            && !title.is_empty()
+        {
             self.events.push(TerminalEmulatorEvent::Title(
-                String::from_utf8_lossy(title).into_owned(),
+                String::from_utf8_lossy(&title.join(&b';')).into_owned(),
             ));
         }
     }
@@ -716,12 +803,14 @@ impl Perform for State {
         }
         let n = arg(params, 0, 1);
         match (intermediates, action) {
-            ([], 'A') => self.goto(self.x, self.y.saturating_sub(n)),
-            ([], 'B' | 'e') => self.goto(self.x, self.y + n),
+            ([], 'A') => self.goto(self.x, self.up(n)),
+            ([], 'B') => self.goto(self.x, self.down(n)),
+            // Unlike `B`, a place on the screen: no margin stops it.
+            ([], 'e') => self.goto(self.x, self.y + n),
             ([], 'C' | 'a') => self.goto(self.x + n, self.y),
             ([], 'D') => self.goto(self.x.saturating_sub(n), self.y),
-            ([], 'E') => self.goto(0, self.y + n),
-            ([], 'F') => self.goto(0, self.y.saturating_sub(n)),
+            ([], 'E') => self.goto(0, self.down(n)),
+            ([], 'F') => self.goto(0, self.up(n)),
             ([], 'G' | '`') => self.goto(n - 1, self.y),
             ([], 'd') => self.goto(self.x, n - 1),
             ([], 'H' | 'f') => self.goto(arg(params, 1, 1) - 1, n - 1),
@@ -778,6 +867,15 @@ impl Perform for State {
             ([], 'X') => {
                 let (x, y) = (self.x, self.y);
                 self.erase(y, x, x + n);
+            }
+            ([], 'b') => {
+                // The character printed last again, `n` times: a screen of
+                // it at most, as in xterm.
+                if let Some(ch) = self.last {
+                    for _ in 0..n.min(self.cols * self.rows) {
+                        self.print(ch);
+                    }
+                }
             }
             ([], '@') => {
                 // Cells from the cursor move right; those past the last
@@ -870,6 +968,8 @@ impl Perform for State {
                     self.y = self.y.saturating_sub(1);
                 }
             }
+            ([b'('], set) => self.charsets.drawing[0] = set == b'0',
+            ([b')'], set) => self.charsets.drawing[1] = set == b'0',
             ([], b'c') => {
                 let (cols, rows, max) = (self.cols, self.rows, self.max_scrollback);
                 let events = std::mem::take(&mut self.events);
@@ -898,6 +998,7 @@ impl State {
             x: self.x,
             y: self.y,
             style: self.style,
+            charsets: self.charsets,
         };
     }
 
@@ -905,6 +1006,7 @@ impl State {
         let saved = self.saved;
         self.goto(saved.x, saved.y);
         self.style = saved.style;
+        self.charsets = saved.charsets;
     }
 }
 
@@ -984,6 +1086,27 @@ mod tests {
     }
 
     #[test]
+    fn line_drawing_characters_draw_lines() {
+        // The top of a box as ncurses sends it with `TERM=xterm-256color`.
+        let mut t = term(8, 3);
+        t.feed(b"\x1b(0lqwqk\x1b(B lq\r\n\x1b(0x~`x\x1b(B|");
+        assert_eq!(screen(&t), ["┌─┬─┐ lq", "│·◆│|", ""]);
+        // As G1, between SO and SI (`TERM=screen` and `TERM=linux`).
+        t.feed(b"\r\n\x1b)0q\x0eqA\x0fq");
+        assert_eq!(screen(&t)[2], "q─Aq");
+        // A saved cursor keeps the character set, and a reset drops it.
+        t.feed(b"\x1b[3;1H\x1b(0\x1b7\x1b(Bq\x1b8q\x1bcq");
+        assert_eq!(screen(&t), ["q", "", ""]);
+    }
+
+    #[test]
+    fn a_saved_cursor_keeps_its_character_set() {
+        let mut t = term(4, 1);
+        t.feed(b"\x1b(0\x1b7\x1b(Bq\x1b8qq");
+        assert_eq!(screen(&t), ["──"]);
+    }
+
+    #[test]
     fn extended_colors_consume_only_their_arguments() {
         let mut t = term(10, 1);
         t.feed(b"\x1b[32;44;4mA\x1b[58;2;255;0;0mB\x1b[58;5;7mC\x1b[58;5;31mD");
@@ -1004,10 +1127,49 @@ mod tests {
     }
 
     #[test]
+    fn repeats_the_last_character() {
+        // How ncurses draws a rule with `TERM=xterm-256color`.
+        let mut t = term(8, 2);
+        t.feed(b"-\x1b[5b|");
+        assert_eq!(screen(&t), ["------|", ""]);
+        // Printed as if sent again: in the style of now, wrapping.
+        t.feed(b"\x1b[31m\x1b[b\x1b[2b");
+        assert_eq!(screen(&t), ["------||", "||"]);
+        assert_eq!(t.line(1).runs[0].style.fg, Some(TerminalColor::Indexed(1)));
+        // Nothing printed yet: nothing to repeat.
+        let mut t = term(8, 1);
+        t.feed(b"\x1b[5b");
+        assert_eq!(screen(&t), [""]);
+    }
+
+    #[test]
     fn alternate_screen_restores_the_primary() {
         let mut t = term(5, 2);
         t.feed(b"shell\x1b[?1049h\x1b[2Jvim\x1b[?1049l");
         assert_eq!(screen(&t)[0], "shell");
+    }
+
+    #[test]
+    fn cursor_moves_stop_at_the_scroll_region() {
+        let at = |t: &VtEmulator| t.cursor().map(|c| (c.col, c.row)).unwrap();
+        let mut t = term(4, 6);
+        // A status line under the region, as a package manager's progress.
+        t.feed(b"\x1b[6;1Hbar\x1b[2;5r\x1b[3;2H\x1b[99B");
+        assert_eq!(at(&t), (1, 4));
+        t.feed(b"\x1b[99A");
+        assert_eq!(at(&t), (1, 1));
+        t.feed(b"\x1b[9E");
+        assert_eq!(at(&t), (0, 4));
+        t.feed(b"\x1b[9F");
+        assert_eq!(at(&t), (0, 1));
+        // From outside it, up to the screen's edges.
+        t.feed(b"\x1b[6;1H\x1b[9B");
+        assert_eq!(at(&t), (0, 5));
+        t.feed(b"\x1b[1;1H\x1b[9A");
+        assert_eq!(at(&t), (0, 0));
+        // A place names a row of the screen.
+        t.feed(b"\x1b[6d");
+        assert_eq!(at(&t), (0, 5));
     }
 
     #[test]
@@ -1300,6 +1462,19 @@ mod tests {
                 TerminalEmulatorEvent::Title("hi".into()),
                 TerminalEmulatorEvent::Reply(b"\x1b[1;3R".to_vec()),
                 TerminalEmulatorEvent::Bell,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_title_keeps_its_semicolons() {
+        let mut t = term(5, 2);
+        t.feed(b"\x1b]0;make; ./run\x07\x1b]2;a;;b;\x1b\\");
+        assert_eq!(
+            t.take_events(),
+            [
+                TerminalEmulatorEvent::Title("make; ./run".into()),
+                TerminalEmulatorEvent::Title("a;;b;".into()),
             ]
         );
     }

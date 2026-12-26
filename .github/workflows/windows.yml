@@ -190,6 +190,21 @@ jobs:
             run "examples/gallery/tests/$file.test.tsx"
           done
 
+      # The steps below build NSH's crates twice more. A pull request that
+      # changes the lockfile also builds dependencies next to the ones it
+      # restored, and the disk ran out in the last step. Nothing below reads
+      # the builds of the crates above: the command line itself is in the
+      # checkout's `target`. The dependencies' builds stay, for the cache.
+      - name: Remove the builds the next steps do not use
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
+        shell: bash
+        run: |
+          df -h || true
+          targets="$(cygpath -u "${CARGO_HOME:-$HOME/.cargo}")/targets"
+          find "$targets" -mindepth 1 -maxdepth 1 ! -name shared-deps -exec rm -rf {} + ||
+            echo "::warning::Some builds could not be removed; the disk may run out below."
+          df -h || true
+
       # The release runner on x86_64-pc-windows-gnullvm (#1644): linked again
       # by `nsh package` from its link kit with only the parts an app imports,
       # with rust-lld and the mingw-w64 runtime alone (no Visual Studio).

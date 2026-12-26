@@ -6,8 +6,9 @@
 //! process-wide without this. The engine makes its context its thread's
 //! ([`EngineContext::enter`]) for its whole run, so module functions read
 //! it in the JS call, as ops and as `async` tasks (polled on that thread),
-//! and so do components. Work sent to other threads (`background`) does
-//! not see it: read it first and move the value there.
+//! and so do components. `blocking` takes it to its thread, for the work it
+//! runs there. `background` and threads the app starts do not see it: read
+//! it first and move the value there.
 
 use std::{
     any::{Any, TypeId},
@@ -104,10 +105,17 @@ impl Drop for EngineContextGuard {
 }
 
 /// The `T` the host gave the engine running this code
-/// ([`EngineContext::with`]); `None` without one, or off the engine's
-/// thread.
+/// ([`EngineContext::with`]), on the engine's thread and in the work it
+/// gives to `blocking`; `None` without one, or on another thread.
 pub fn engine_context<T: Send + Sync + 'static>() -> Option<Arc<T>> {
     CURRENT.with(|current| current.borrow().as_ref()?.get::<T>())
+}
+
+/// The engine's context on this thread, which `blocking` enters on the
+/// thread it runs its work on; `None` without one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn current_context() -> Option<EngineContext> {
+    CURRENT.with(|current| current.borrow().clone())
 }
 
 #[cfg(test)]
@@ -154,5 +162,20 @@ mod tests {
         drop(inner);
         assert!(released.load(Ordering::SeqCst));
         assert_eq!(engine_context::<u32>().as_deref(), Some(&7));
+    }
+
+    /// `blocking` takes the context to its thread: the work reads the
+    /// host's values (`data_dir`) there.
+    #[tokio::test]
+    async fn blocking_sees_the_context_it_was_spawned_with() {
+        let context = EngineContext::default().with(9_u32);
+        let _entered = context.enter();
+        let seen = crate::element::blocking(|| engine_context::<u32>().map(|v| *v))
+            .await
+            .expect("join");
+        assert_eq!(seen, Some(9));
+        // The engine thread's own context is untouched by the closure's
+        // guard dropping on the blocking thread.
+        assert_eq!(engine_context::<u32>().as_deref(), Some(&9));
     }
 }

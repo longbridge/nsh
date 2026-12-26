@@ -168,16 +168,77 @@ fn parsed(key: String, bytes: &ImageData) -> (Arc<Drawing>, Lease) {
         log::warn!("svg: {e}");
         Drawing::default()
     }));
-    let lease = if loader().claim_current_file_source(&key) {
-        drawings().insert(key, drawing.clone(), cost(&drawing))
-    } else {
-        drawings().insert_transient(key, drawing.clone(), cost(&drawing))
-    };
+    // Kept before its stamp is claimed: an eviction in between would drop the
+    // stamp of a drawing nobody holds yet.
+    let lease = drawings().insert(key.clone(), drawing.clone(), cost(&drawing));
+    if !loader().claim_current_file_source(&key) {
+        drawings().retire_where(|k| *k == key);
+    }
     (drawing, lease)
 }
 
-/// What a drawing costs, estimated from its operations (each with its share
-/// of path data).
-fn cost(drawing: &Drawing) -> usize {
-    256 + drawing.ops.len() * 2 * std::mem::size_of::<crate::canvas::CanvasOp>()
+/// What a drawing costs in heap bytes: its canvas operations plus each
+/// distinct `Arc<[PathOp]>`, `Arc<[Points]>`, and `Arc<CanvasGradient>`
+/// allocation it retains.
+pub(super) fn cost(drawing: &Drawing) -> usize {
+    use rustc_hash::FxHashSet;
+
+    use crate::{
+        canvas::{CanvasGradient, CanvasOp, Paint, Path, PathOp, ViewPaint},
+        geometry::Percentage,
+        style::Color,
+    };
+
+    let mut seen_paths = FxHashSet::default();
+    let mut seen_gradients = FxHashSet::default();
+    let mut path_bytes: usize = 0;
+    let mut dash_bytes: usize = 0;
+    let mut gradient_bytes: usize = 0;
+    let mut count_path = |path: &Path| {
+        if seen_paths.insert(Arc::as_ptr(path) as *const () as usize) {
+            path_bytes =
+                path_bytes.saturating_add(path.len().saturating_mul(std::mem::size_of::<PathOp>()));
+        }
+    };
+    for op in &drawing.ops {
+        match op {
+            CanvasOp::Fill(Some(p), _) | CanvasOp::Stroke(Some(p)) | CanvasOp::Clip(Some(p), _) => {
+                count_path(p);
+            }
+            CanvasOp::LineDash(d) => {
+                dash_bytes = dash_bytes.saturating_add(
+                    d.len()
+                        .saturating_mul(std::mem::size_of::<crate::geometry::Points>()),
+                );
+            }
+            CanvasOp::FillStyle(Paint::Gradient(g)) | CanvasOp::StrokeStyle(Paint::Gradient(g))
+                if seen_gradients.insert(Arc::as_ptr(g) as usize) =>
+            {
+                gradient_bytes = gradient_bytes
+                    .saturating_add(std::mem::size_of::<CanvasGradient>())
+                    .saturating_add(
+                        g.stops
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<(Percentage, Color)>()),
+                    );
+            }
+            _ => {}
+        }
+    }
+    256usize
+        .saturating_add(
+            drawing
+                .ops
+                .capacity()
+                .saturating_mul(std::mem::size_of::<CanvasOp>()),
+        )
+        .saturating_add(
+            drawing
+                .view_paints
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(u32, ViewPaint)>()),
+        )
+        .saturating_add(path_bytes)
+        .saturating_add(dash_bytes)
+        .saturating_add(gradient_bytes)
 }

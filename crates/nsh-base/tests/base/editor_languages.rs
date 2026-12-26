@@ -451,3 +451,135 @@ fn lines_a_fold_brings_into_view_are_highlighted() {
     })
     .unwrap();
 }
+
+/// A highlighter emitting `Bold`, `Italic`, `Keyword` and `Operator` tokens
+/// for fixed words.
+#[derive(Default)]
+struct StyledWords {
+    dirty: usize,
+}
+
+impl EditorHighlighter for StyledWords {
+    fn edited(&mut self, edit: &EditorTextEdit) {
+        self.dirty = self.dirty.min(edit.first_line);
+    }
+
+    fn highlight(
+        &mut self,
+        text: &EditorText,
+        _last_line: usize,
+        _budget: Duration,
+        tokens: &mut EditorTokens,
+    ) -> bool {
+        let mut line = String::new();
+        let (mut offset, mut index) = (0, 0);
+        loop {
+            let newline = text.read_line(offset, &mut line);
+            if index >= self.dirty {
+                let mut found: Vec<_> = [
+                    ("strong", EditorToken::Bold),
+                    ("slant", EditorToken::Italic),
+                    ("let", EditorToken::Keyword),
+                    ("as", EditorToken::Operator),
+                ]
+                .into_iter()
+                .flat_map(|(word, token)| {
+                    line.match_indices(word)
+                        .map(move |(at, _)| (at..at + word.len(), token))
+                })
+                .collect();
+                found.sort_by_key(|(r, _)| r.start);
+                tokens.line(index, found);
+            }
+            if !newline {
+                break;
+            }
+            offset += line.len();
+            index += 1;
+        }
+        self.dirty = usize::MAX;
+        true
+    }
+
+    fn frontier(&self) -> usize {
+        self.dirty
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct StyledProps {
+    theme_json: Option<String>,
+}
+
+#[component]
+fn StyledHarness(props: StyledProps) -> impl IntoElement {
+    if let Some(json) = props.theme_json.as_deref() {
+        let tokens = nsh_base::tokens_of(Some(json)).unwrap();
+        set_tokens(tokens);
+    }
+    register_language(&NOTES);
+    register_highlighter("notes", || Box::new(StyledWords::default()));
+    view().test_id("editor").w(px(600.0)).h(px(120.0)).child(
+        editor()
+            .language("notes")
+            .default_value("plain strong slant let as")
+            .size_full(),
+    )
+}
+
+#[test]
+fn bold_italic_and_operator_tokens_style_editor_spans() {
+    let start_styled = |theme_json: Option<&str>| {
+        let props = StyledProps {
+            theme_json: theme_json.map(str::to_owned),
+        };
+        let mut config = EngineConfig {
+            viewport: Size::new(px(800.0), px(200.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<StyledHarness>(
+                move || props.clone(),
+            ))
+        };
+        config.environment.os = Os::Linux;
+        config.environment.idiom = Idiom::Desktop;
+        Headless::start(config).expect("the engine starts")
+    };
+
+    let mut app = start_styled(None);
+    app.wait_until("tokens highlighted", Duration::from_secs(5), |screen| {
+        let bold = screen.span_style("id:editor >> text:strong");
+        let italic = screen.span_style("id:editor >> text:slant");
+        let plain = screen.span_style("id:editor >> text:plain");
+        let kw = screen.span_style("id:editor >> text:let");
+        let op = screen.span_style("id:editor >> text:as");
+        matches!(
+            (bold, italic, plain, kw, op),
+            (Ok(b), Ok(i), Ok(p), Ok(k), Ok(o))
+                if b.font_weight == 700
+                    && b.color == p.color
+                    && i.italic
+                    && i.color == p.color
+                    && o.color == k.color
+                    && o.color != p.color
+        )
+    })
+    .unwrap();
+
+    let mut themed = start_styled(Some(
+        r##"{ "cssVars": { "theme": { "syntax": {
+            "keyword": { "color": "#d73a49" },
+            "operator": { "color": "#123456" }
+        } } } }"##,
+    ));
+    themed
+        .wait_until("operator themed", Duration::from_secs(5), |screen| {
+            let kw = screen.span_style("id:editor >> text:let");
+            let op = screen.span_style("id:editor >> text:as");
+            matches!(
+                (kw, op),
+                (Ok(k), Ok(o))
+                    if k.color == nsh_core::Color::from(rgb(0xd73a49))
+                        && o.color == nsh_core::Color::from(rgb(0x123456))
+            )
+        })
+        .unwrap();
+}

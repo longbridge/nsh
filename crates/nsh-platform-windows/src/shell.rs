@@ -1294,10 +1294,23 @@ fn clamp_content_resize_frame(
 
 /// Sizes the window's content area: what `sizeToContent` asks for. A maximized
 /// window or one in full screen keeps the size its mode gives it.
-fn set_content_size(hwnd: HWND, width: Option<Points>, height: Option<Points>) {
+pub(crate) fn set_content_size(hwnd: HWND, width: Option<Points>, height: Option<Points>) {
     // SAFETY: plain queries.
-    let free = unsafe { !IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
-    if !free || crate::window::is_full_screen(hwnd) {
+    let (free, visible) = unsafe {
+        (
+            !IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool(),
+            IsWindowVisible(hwnd).as_bool(),
+        )
+    };
+    let mode_locked = !visible
+        && crate::window::held_placement(hwnd)
+            .is_some_and(|p| p.mode != nsh_core::desktop::WindowMode::Normal);
+    if !free || crate::window::is_full_screen(hwnd) || mode_locked {
+        return;
+    }
+    let req_w = width.filter(|w| w.0.is_finite() && w.0 > 0.0);
+    let req_h = height.filter(|h| h.0.is_finite() && h.0 > 0.0);
+    if req_w.is_none() && req_h.is_none() {
         return;
     }
     let mut rect = RECT::default();
@@ -1319,14 +1332,17 @@ fn set_content_size(hwnd: HWND, width: Option<Points>, height: Option<Points>) {
             top_extra.saturating_add(bottom_extra),
         ),
         (mt.clamp(0, top_extra), mb.clamp(0, bottom_extra)),
-        width,
-        height,
+        req_w,
+        req_h,
         scale,
         attrs.and_then(|a| a.min_size),
         attrs.and_then(|a| a.max_size),
         work,
     );
     if next == rect {
+        if !visible {
+            crate::window::hold_content_size(hwnd, req_w, req_h);
+        }
         return;
     }
     let flags = if next.left == rect.left && next.top == rect.top {
@@ -1335,7 +1351,7 @@ fn set_content_size(hwnd: HWND, width: Option<Points>, height: Option<Points>) {
         SWP_NOZORDER | SWP_NOACTIVATE
     };
     // SAFETY: a plain call on a live window.
-    let _ = unsafe {
+    let resized = unsafe {
         SetWindowPos(
             hwnd,
             None,
@@ -1346,6 +1362,9 @@ fn set_content_size(hwnd: HWND, width: Option<Points>, height: Option<Points>) {
             flags,
         )
     };
+    if resized.is_ok() && !visible {
+        crate::window::hold_content_size(hwnd, req_w, req_h);
+    }
 }
 
 /// Flashes the window's taskbar button: until the user comes to it when

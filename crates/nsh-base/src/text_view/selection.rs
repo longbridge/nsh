@@ -20,7 +20,9 @@ use std::fmt::Write as _;
 
 use nsh_core::prelude::*;
 
-use super::document::{Alert, Block, ColumnAlign, Document, Inline, ListItem, Table, TableCell};
+use super::document::{
+    Alert, Block, ColumnAlign, Document, Image, ImageLength, Inline, ListItem, Table, TableCell,
+};
 
 /// The form [`TextViewApi::selected_text`](super::TextViewApi::selected_text)
 /// gives the selection in.
@@ -1019,17 +1021,58 @@ fn md_blocks(blocks: &[Block], indent: &str, out: &mut String) {
     }
 }
 
+/// Whether `next` starts on the line right after `last`, with no empty
+/// line between them: under a paragraph, most blocks do, but of the lists
+/// only one with text in its first item, numbered from 1 if at all.
+fn continues(last: &Block, next: &Block) -> bool {
+    matches!(last, Block::Paragraph { .. })
+        && match next {
+            Block::List {
+                ordered,
+                start,
+                items,
+                ..
+            } => {
+                (!ordered || *start == 1)
+                    && items
+                        .first()
+                        .and_then(|item| item.children.first())
+                        .is_some_and(|b| !b.plain_text().is_empty())
+            }
+            Block::CodeBlock(_) | Block::Blockquote { .. } | Block::Heading { .. } => true,
+            _ => false,
+        }
+}
+
 fn md_block(block: &Block, indent: &str, out: &mut String) {
     match block {
         Block::Paragraph { content, .. } => {
             let from = out.len();
+            // A bare <img> on a line of its own starts an HTML block. Keep
+            // it inline so it cannot consume a following nested list or fence.
+            let standalone = !indent.is_empty()
+                && matches!(content.as_slice(),
+                [Inline::Image(image)] if image.width.is_some() || image.height.is_some());
+            if standalone {
+                out.push_str("<span>");
+            }
             md_inlines(content, out);
+            if standalone {
+                out.push_str("</span>");
+            }
             escape_block_start(out, from);
+            // A hard break keeps the rest of the paragraph inside the item
+            // or quote, even when the following line starts with an HTML tag.
+            if !indent.is_empty() && out[from..].contains('\n') {
+                let lines = out[from..].replace('\n', &format!("\n{indent}"));
+                out.truncate(from);
+                out.push_str(&lines);
+            }
         }
         Block::Heading { level, content, .. } => {
             out.push_str(&"#".repeat((*level).clamp(1, 6) as usize));
             out.push(' ');
-            md_inlines(content, out);
+            out.push_str(&md_line(content));
         }
         Block::Blockquote { children, alert } => {
             let inner = format!("{indent}> ");
@@ -1073,7 +1116,20 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                     None => {}
                 }
                 let inner = format!("{indent}{}", " ".repeat(marker.len()));
-                md_blocks(&item.children, &inner, out);
+                let mut last: Option<&Block> = None;
+                for b in &item.children {
+                    if let Some(last) = last {
+                        out.push('\n');
+                        // An empty line would make a tight list loose.
+                        if *loose || !continues(last, b) {
+                            out.push_str(inner.trim_end());
+                            out.push('\n');
+                        }
+                        out.push_str(&inner);
+                    }
+                    md_block(b, &inner, out);
+                    last = Some(b);
+                }
             }
         }
         Block::CodeBlock(code) => {
@@ -1111,8 +1167,7 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                 out.push('|');
                 for cell in cells {
                     out.push(' ');
-                    let mut text = String::new();
-                    md_inlines(&cell.content, &mut text);
+                    let text = md_line(&cell.content);
                     // Plain text is already escaped. Inline code and link
                     // destinations can still contain a bare separator.
                     let mut escaped = false;
@@ -1120,7 +1175,7 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                         if c == '|' && !escaped {
                             out.push('\\');
                         }
-                        out.push(if c == '\n' { ' ' } else { c });
+                        out.push(c);
                         escaped = c == '\\' && !escaped;
                     }
                     out.push_str(" |");
@@ -1141,6 +1196,11 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
                 false => (table.head.as_slice(), table.rows.as_slice()),
             };
             row(head, out);
+            // The reader leaves a row short that misses many cells: a header
+            // must have as many as the line under it, or it is no table.
+            for _ in head.iter().map(TableCell::span).sum::<usize>()..columns {
+                out.push_str("  |");
+            }
             out.push('\n');
             out.push_str(indent);
             out.push('|');
@@ -1181,6 +1241,40 @@ fn md_block(block: &Block, indent: &str, out: &mut String) {
     }
 }
 
+/// `inlines` as the one line a heading or a cell of a table is: a break,
+/// written as a backslash at the end of its line, is `<br>` there.
+fn md_line(inlines: &[Inline]) -> String {
+    let mut text = String::new();
+    md_inlines(inlines, &mut text);
+    if !text.contains('\n') {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut escaped = false;
+    for c in text.chars() {
+        match c {
+            '\n' if escaped => {
+                out.pop();
+                out.push_str("<br>");
+            }
+            '\n' => out.push(' '),
+            c => out.push(c),
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    out
+}
+
+/// A line ending in inline code or math is a space, not a hard break
+/// followed by a possible Markdown block marker.
+fn inline_source(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(['\r', '\n']) {
+        text.replace("\r\n", "\n").replace(['\r', '\n'], " ").into()
+    } else {
+        text.into()
+    }
+}
+
 fn md_inlines(inlines: &[Inline], out: &mut String) {
     for inline in inlines {
         md_inline(inline, out);
@@ -1189,9 +1283,20 @@ fn md_inlines(inlines: &[Inline], out: &mut String) {
 
 fn md_inline(inline: &Inline, out: &mut String) {
     let wrap = |mark: &str, content: &[Inline], out: &mut String| {
+        let mut text = String::new();
+        md_inlines(content, &mut text);
+        // Asterisks beside a space are no mark: the spaces and breaks at
+        // the edges go outside it.
+        let inner = without_edges(&text);
+        if inner.is_empty() {
+            out.push_str(&text);
+            return;
+        }
+        out.push_str(&text[..inner.start]);
         out.push_str(mark);
-        md_inlines(content, out);
+        out.push_str(&text[inner.clone()]);
         out.push_str(mark);
+        out.push_str(&text[inner.end..]);
     };
     let tag = |name: &str, content: &[Inline], out: &mut String| {
         let _ = write!(out, "<{name}>");
@@ -1204,7 +1309,11 @@ fn md_inline(inline: &Inline, out: &mut String) {
         Inline::Emphasis { content } => wrap("*", content, out),
         Inline::Strikethrough { content } => wrap("~~", content, out),
         Inline::Underline { content } => tag("u", content, out),
-        Inline::Highlight { content, .. } => tag("mark", content, out),
+        Inline::Highlight { content, color } => {
+            html_mark(color.as_deref(), out);
+            md_inlines(content, out);
+            out.push_str("</mark>");
+        }
         Inline::SearchMatch { content, .. } => md_inlines(content, out),
         // Markdown has no colors: a colored run is written as the HTML
         // span that carries its color, its content Markdown.
@@ -1222,6 +1331,7 @@ fn md_inline(inline: &Inline, out: &mut String) {
         Inline::Subscript { content } => tag("sub", content, out),
         Inline::Small { content } => tag("small", content, out),
         Inline::Code { code } => {
+            let code = inline_source(code);
             // The delimiter is longer than any run of backticks inside, and
             // a space on each side keeps a backtick from touching it or a
             // space of the code from being stripped as the span's own.
@@ -1255,6 +1365,17 @@ fn md_inline(inline: &Inline, out: &mut String) {
             }
             out.push(')');
         }
+        // Markdown's own image has no size.
+        Inline::Image(image) if image.width.is_some() || image.height.is_some() => {
+            let from = out.len();
+            html_image(image, out);
+            // A table's backslash escape would stay in the HTML attribute.
+            if out[from..].contains('|') {
+                let escaped = out[from..].replace('|', "&#124;");
+                out.truncate(from);
+                out.push_str(&escaped);
+            }
+        }
         Inline::Image(image) => {
             let _ = write!(
                 out,
@@ -1268,7 +1389,7 @@ fn md_inline(inline: &Inline, out: &mut String) {
             out.push(')');
         }
         Inline::Math { tex } => {
-            let _ = write!(out, "${tex}$");
+            let _ = write!(out, "${}$", inline_source(tex));
         }
         Inline::Break => out.push_str("\\\n"),
         Inline::FootnoteReference { label, .. } => {
@@ -1284,6 +1405,26 @@ fn md_inline(inline: &Inline, out: &mut String) {
     }
 }
 
+/// Where `text`, written as Markdown, is without the spaces and the breaks
+/// (`\` at the end of a line) at its edges.
+fn without_edges(text: &str) -> std::ops::Range<usize> {
+    let mut inner = text.trim_start();
+    while let Some(rest) = inner.strip_prefix("\\\n") {
+        inner = rest.trim_start();
+    }
+    let start = text.len() - inner.len();
+    loop {
+        let trimmed = inner.trim_end();
+        // An odd backslash before the line's end is a break's own, not an
+        // escaped one of the text.
+        let slashes = trimmed.len() - trimmed.trim_end_matches('\\').len();
+        if slashes.is_multiple_of(2) {
+            return start..start + trimmed.len();
+        }
+        inner = &trimmed[..trimmed.len() - 1];
+    }
+}
+
 fn md_url(url: &str) -> String {
     if url.contains([' ', '(', ')']) {
         format!("<{url}>")
@@ -1296,9 +1437,29 @@ fn md_url(url: &str) -> String {
 /// Escapes what would make the paragraph written from `from` in `out` a
 /// list item: a number and `.` or `)` (`2. place`), or `-` or `+`, then a
 /// space or the end (#3284). Other marks are escaped where they are
-/// written ([`escape_markdown`]).
+/// written ([`escape_markdown`]). A line after a break could start one too,
+/// or make a heading of those before it (`---`, `===`).
 fn escape_block_start(out: &mut String, from: usize) {
-    let line = &out[from..];
+    escape_line_start(out, from);
+    let mut at = from;
+    while let Some(end) = out[at..].find('\n') {
+        at += end + 1;
+        let line = out[at..].split('\n').next().unwrap_or_default().trim();
+        // A column alignment marker can turn the preceding line into a table.
+        let dashes = line.strip_prefix(':').unwrap_or(line);
+        let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+        if (!dashes.is_empty() && dashes.trim_matches('-').is_empty())
+            || (!line.is_empty() && line.trim_matches('=').is_empty())
+        {
+            out.insert(at, '\\');
+        } else {
+            escape_line_start(out, at);
+        }
+    }
+}
+
+fn escape_line_start(out: &mut String, from: usize) {
+    let line = out[from..].split('\n').next().unwrap_or_default();
     // Three dashes, even with spaces between them, would become a rule.
     if line.starts_with('-')
         && line.bytes().all(|b| matches!(b, b'-' | b' ' | b'\t'))
@@ -1382,8 +1543,8 @@ fn html_block(block: &Block, out: &mut String) {
         Block::List {
             ordered,
             start,
+            loose,
             items,
-            ..
         } => {
             if *ordered {
                 if *start == 1 {
@@ -1404,6 +1565,11 @@ fn html_block(block: &Block, out: &mut String) {
                 // A tight item's paragraph is its text.
                 match item.children.as_slice() {
                     [Block::Paragraph { content, .. }] => html_inlines(content, out),
+                    [Block::Paragraph { content, .. }, rest @ ..] if !loose => {
+                        html_inlines(content, out);
+                        out.push('\n');
+                        html_blocks(rest, out);
+                    }
                     children => html_blocks(children, out),
                 }
                 out.push_str("</li>");
@@ -1506,7 +1672,11 @@ fn html_inline(inline: &Inline, out: &mut String) {
         Inline::Emphasis { content } => tag("em", content, out),
         Inline::Strikethrough { content } => tag("del", content, out),
         Inline::Underline { content } => tag("u", content, out),
-        Inline::Highlight { content, .. } => tag("mark", content, out),
+        Inline::Highlight { content, color } => {
+            html_mark(color.as_deref(), out);
+            html_inlines(content, out);
+            out.push_str("</mark>");
+        }
         Inline::SearchMatch { content, .. } => html_inlines(content, out),
         Inline::TextStyle { content, color } => match style_color(color.as_deref()) {
             Some(color) => {
@@ -1548,19 +1718,7 @@ fn html_inline(inline: &Inline, out: &mut String) {
             html_inlines(content, out);
             out.push_str("</a>");
         }
-        Inline::Image(image) => {
-            out.push_str("<img src=\"");
-            escape(&image.src, out);
-            out.push_str("\" alt=\"");
-            escape(&image.alt, out);
-            out.push('"');
-            if let Some(title) = &image.title {
-                out.push_str(" title=\"");
-                escape(title, out);
-                out.push('"');
-            }
-            out.push('>');
-        }
+        Inline::Image(image) => html_image(image, out),
         Inline::Math { tex } => {
             out.push_str("<span class=\"math\">$");
             escape(tex, out);
@@ -1580,6 +1738,42 @@ fn html_inline(inline: &Inline, out: &mut String) {
             }
         }
     }
+}
+
+/// Opens a highlight, in its own background when it has one.
+fn html_mark(color: Option<&str>, out: &mut String) {
+    match style_color(color) {
+        Some(color) => {
+            out.push_str("<mark style=\"background-color: ");
+            escape(color, out);
+            out.push_str("\">");
+        }
+        None => out.push_str("<mark>"),
+    }
+}
+
+fn html_image(image: &Image, out: &mut String) {
+    out.push_str("<img src=\"");
+    escape(&image.src, out);
+    out.push_str("\" alt=\"");
+    escape(&image.alt, out);
+    out.push('"');
+    if let Some(title) = &image.title {
+        out.push_str(" title=\"");
+        escape(title, out);
+        out.push('"');
+    }
+    for (name, length) in [("width", image.width), ("height", image.height)] {
+        let _ = match length {
+            Some(ImageLength::Points(points)) => write!(out, " {name}=\"{}\"", points.0),
+            Some(ImageLength::Fraction(fraction)) => {
+                let percent = (f64::from(fraction.0) * 1_000_000.).round() / 10_000.;
+                write!(out, " {name}=\"{percent}%\"")
+            }
+            None => Ok(()),
+        };
+    }
+    out.push('>');
 }
 
 /// Writes `text` with HTML's special characters escaped.
@@ -1653,6 +1847,29 @@ mod tests {
     }
 
     #[test]
+    fn marks_leave_the_spaces_at_their_edges_out() {
+        // As a page or a rich editor writes it: `**Note: **` is no mark in
+        // Markdown but its asterisks.
+        let html = "<p>So <b>Note: </b>read<i> this </i>or<s> that<br></s>one</p>";
+        let source = Parser::new().html(html);
+        let copy = |text: &str| {
+            let reported = Reported {
+                text: text.to_owned(),
+                start: None,
+            };
+            let format = TextSelectionFormat::Markdown;
+            selected(&source, &Source::Html(html.to_owned()), &reported, format)
+        };
+        assert_eq!(copy("Note: read this"), "**Note:** read *this*");
+        let all = copy("So Note: read this or that\none");
+        assert_eq!(all, "So **Note:** read *this* or ~~that~~\\\none");
+        assert_eq!(doc(&all).plain_text(), source.plain_text());
+        // A mark of spaces alone writes them alone.
+        let source = Parser::new().html("<p>a<b> </b>b</p>");
+        assert_eq!(to_markdown(&source), "a b");
+    }
+
+    #[test]
     fn a_part_keeps_its_colors() {
         let md = r#"Quote <span style="color: #e54545">this **red**</span> part"#;
         assert_eq!(
@@ -1663,6 +1880,69 @@ mod tests {
             sel(md, "is red pa", TextSelectionFormat::Html),
             r#"<p><span style="color: #e54545">is <strong>red</strong></span> pa</p>"#
         );
+    }
+
+    #[test]
+    fn sized_images_after_a_break_stay_in_their_list_or_quote() {
+        for html in [
+            r#"<ul><li>Logo<br><img src="a.png" width="20"></li><li>next</li></ul>"#,
+            r#"<blockquote>Logo<br><img src="a.png" width="20"></blockquote><p>next</p>"#,
+        ] {
+            let source = Parser::new().html(html);
+            let copied = to_markdown(&source);
+            assert_eq!(doc(&copied), source, "{copied}");
+        }
+    }
+
+    #[test]
+    fn a_sized_image_leaves_the_following_block_intact() {
+        for next in [
+            "<ul><li>nested</li></ul>",
+            "<h2>Heading</h2>",
+            "<pre>code</pre>",
+        ] {
+            let html = format!(r#"<ul><li><img src="a.png" width="20">{next}</li></ul>"#);
+            let source = Parser::new().html(&html);
+            let copied = to_markdown(&source);
+            assert_eq!(doc(&copied).plain_text(), source.plain_text(), "{copied}");
+        }
+    }
+
+    #[test]
+    fn sized_images_keep_percentages_and_pipes_in_a_table() {
+        let source = Parser::new().html(
+            r#"<table><tr><th><img src="a.png" alt="x|y" title="A|B" width="30%" height="15%"></th></tr></table>"#,
+        );
+        let copied = to_markdown(&source);
+        assert!(
+            copied.contains(r#"alt="x&#124;y" title="A&#124;B" width="30%" height="15%""#),
+            "{copied}"
+        );
+        assert_eq!(to_markdown(&doc(&copied)), copied);
+    }
+
+    #[test]
+    fn a_part_keeps_its_highlight_color_and_image_size() {
+        let md = concat!(
+            r#"Quote <mark style="background-color: #ffd700">this</mark> "#,
+            r#"<img src="a.png" alt="logo" title="The &quot;logo&quot;" width="32" height="50%"> part"#
+        );
+        for (format, copied) in [
+            (TextSelectionFormat::Markdown, md.to_owned()),
+            (TextSelectionFormat::Html, format!("<p>{md}</p>")),
+        ] {
+            let source = doc(md);
+            let out = match format {
+                TextSelectionFormat::Html => to_html(&source),
+                _ => to_markdown(&source),
+            };
+            assert_eq!(out, copied);
+        }
+        assert_eq!(doc(md), Parser::new().html(&format!("<p>{md}</p>")));
+        // One of no size stays Markdown's own, a highlight of no color the
+        // view's.
+        let md = "<mark>a</mark> ![logo](a.png)";
+        assert_eq!(to_markdown(&doc(md)), md);
     }
 
     #[test]
@@ -1700,6 +1980,34 @@ mod tests {
     fn ordered_list_keeps_its_numbers() {
         let md = "1. a\n2. b\n3. c";
         assert_eq!(sel(md, "b\nc", TextSelectionFormat::Markdown), "2. b\n3. c");
+    }
+
+    #[test]
+    fn a_tight_list_stays_tight_around_the_lists_in_it() {
+        for md in [
+            "- a\n  - b\n    1. c\n    2. d\n- e",
+            "1. a\n   - [x] b\n2. c",
+        ] {
+            let copied = to_markdown(&doc(md));
+            assert_eq!(copied, md);
+            assert_eq!(doc(&copied), doc(md));
+        }
+        assert_eq!(
+            to_html(&doc("- a\n  - b\n- c")),
+            "<ul><li>a\n<ul><li>b</li></ul></li><li>c</li></ul>"
+        );
+        // A loose list keeps its empty lines, and its paragraphs.
+        let md = "- a\n\n  - b\n\n- c";
+        assert_eq!(to_markdown(&doc(md)), md);
+        assert_eq!(
+            to_html(&doc(md)),
+            "<ul><li><p>a</p>\n<ul><li>b</li></ul></li><li>c</li></ul>"
+        );
+        // A list that would not start right under the text it follows (it
+        // starts at another number) keeps the empty line.
+        let source = Parser::new().html("<ul><li>a<ol start=\"3\"><li>b</li></ol></li></ul>");
+        let copied = to_markdown(&source);
+        assert_eq!(doc(&copied).plain_text(), source.plain_text(), "{copied}");
     }
 
     // Platforms report a list item's marker before its text, a tab between.
@@ -1960,6 +2268,26 @@ mod tests {
         );
     }
 
+    /// The reader leaves a row short that misses many cells. Copied as the
+    /// header it is filled up: Markdown reads no table whose header has fewer
+    /// cells than the line under it.
+    #[test]
+    fn a_short_first_row_copies_as_a_full_header() {
+        let wide = "<td>b</td>".repeat(70);
+        for cell in ["td", "th"] {
+            let first = format!("<{cell}>a</{cell}>");
+            let html = format!("<table><tr>{first}</tr><tr>{wide}</tr></table>");
+            let md = to_markdown(&Parser::new().html(&html));
+            let copied = doc(&md);
+            let [Block::Table(table)] = &copied.blocks[..] else {
+                panic!("{cell}: {md}");
+            };
+            assert_eq!(table.head.len(), 70, "{cell}");
+            assert_eq!(table.rows.len(), 1, "{cell}");
+            assert_eq!(table.rows[0].len(), 70, "{cell}");
+        }
+    }
+
     #[test]
     fn copied_code_keeps_a_fence_inside_the_block() {
         for run in ["```", "````", "```````"] {
@@ -2003,6 +2331,31 @@ mod tests {
         assert_eq!(doc.plain_text(), "one\ntwo");
         assert_eq!(to_html(&doc), "<p>one<br>two</p>");
         assert_eq!(to_markdown(&doc), "one\\\ntwo");
+    }
+
+    #[test]
+    fn wrapped_code_and_math_keep_their_contents() {
+        for md in ["See `a\n2. b` here", "See $x =\n2. y$ here"] {
+            let copied = to_markdown(&doc(md));
+            assert_eq!(copied, md.replace('\n', " "), "{copied}");
+        }
+    }
+
+    #[test]
+    fn line_breaks_stay_in_their_cell_heading_and_paragraph() {
+        // A cell and a heading are one line in Markdown: a backslash at its
+        // end is no break there.
+        for md in ["| a<br>b |\n| --- |\n| c<br>**d<br>e** |", "# a<br>b\n\nc"] {
+            let copied = to_markdown(&doc(md));
+            assert_eq!(copied, md);
+            assert_eq!(doc(&copied), doc(md));
+        }
+        // A line after a break starts no list, heading or rule.
+        for text in ["- b", "+ b", "1. b", "---", "===", ":-:", ":--", "--:"] {
+            let source = Parser::new().html(&format!("<p>a<br>{text}</p>"));
+            let copied = to_markdown(&source);
+            assert_eq!(doc(&copied), source, "{copied}");
+        }
     }
 
     #[test]
