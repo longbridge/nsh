@@ -106,6 +106,10 @@ error 2 tests: 1 passed, 1 failed (0.9s)
 退出码结束。`nsh init` 会随应用创建一个 `App.test.tsx`，`nsh check` 会连同其他代码一起对测试文件做类型检查
 （`.nsh/types` 中声明了 `nsh/test`）。
 
+仓库里也可以有用其他测试工具的包。`nsh test` 查找测试文件时，会跳过导入 `bun:test`、`node:test`、`vitest`、`@jest/globals`
+或 `@playwright/test` 而没有导入 `nsh/test` 的文件，并说明跳过了多少个。命令行中写明的文件照常运行；`nsh.json` 的
+`resolve.alias` 替换了某个测试工具时，它的文件也照常运行。
+
 每个测试文件在各自的引擎上运行，文件中的测试按顺序逐个运行。`open` 在另一个全新的引擎上启动应用，因此测试之间从不
 共享状态；测试结束时，它打开的应用会被关闭。测试在抛出异常、返回的 promise 被 reject 或超时时失败：超时默认 30 秒，
 也可以用 `test` 的第三个参数按毫秒指定（`test("syncs", body, 60_000)`）；`open` 等待平台 host 启动的时间（见[在真实平台上运行](#在真实平台上运行)）不计入超时。带有自己

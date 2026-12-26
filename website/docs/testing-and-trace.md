@@ -114,6 +114,10 @@ are cut to a few KB (`… (<n> more characters)` marks what is left), so a long 
 shows all of them. Any failure makes `nsh test` exit with a non-zero code. `nsh init` creates an `App.test.tsx` with
 the app, and `nsh check` type checks test files with the rest (`.nsh/types` declares `nsh/test`).
 
+A repository can also hold a package with tests for another runner. When it looks for test files, `nsh test` leaves out
+those that import `bun:test`, `node:test`, `vitest`, `@jest/globals` or `@playwright/test` instead of `nsh/test`, and
+says how many. A file you name runs, and so do the files of a runner that `resolve.alias` in `nsh.json` replaces.
+
 Each test file runs on an engine of its own, and its tests run one after the other, in order. `open` starts the app on
 another engine, a fresh one each time, so tests never share state; the apps a test opened are closed when it ends. A
 test fails when it throws, when the promise it returns rejects, and after its timeout: 30 seconds, or the milliseconds
