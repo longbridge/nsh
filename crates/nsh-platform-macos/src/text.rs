@@ -19,13 +19,13 @@ use nsh_core::{
 };
 use nsh_platform_apple::{
     core_text::{
-        DeviceScale, TruncationGrowthCache, background_key, clamped_last_line,
-        cuts_before_paragraph, decoration_key, ellipsis_key, ellipsis_reaching_past,
-        ellipsis_token, ends_paragraph, fixed_line_tops, flush_factor, is_near_natural_line_height,
-        line_ends_paragraph, line_metrics, line_underlines, measure_last_line_deficit,
-        placed_line_ascent, reaches_past, run_visual_span, segment_content_end, slant_fallbacks,
-        starts_rtl, strikethrough_key, stroke_decoration, stroke_underline, strut_baseline,
-        styled_face, trimmed_line_width, truncated_line_growth, underline_key,
+        DeviceScale, TruncationGrowthCache, background_key, clamped_last_line, decoration_key,
+        ellipsis_key, ellipsis_reaching_past, ellipsis_token, ends_paragraph, fixed_line_tops,
+        flush_factor, is_near_natural_line_height, line_ends_paragraph, line_metrics,
+        line_underlines, measure_last_line_deficit, placed_line_ascent, reaches_past,
+        run_visual_span, segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key,
+        stroke_decoration, stroke_underline, strut_baseline, styled_face, trimmed_line_width,
+        truncated_line_growth, underline_key,
     },
     generations::Generations,
 };
@@ -1858,25 +1858,30 @@ impl TextEngine for CoreTextEngine {
                 size
             }
         };
-        // A last line cut before another paragraph draws that line plus `…`:
-        // the box must fit that ellipsized line's width AND the wider lines
-        // above it, not just the un-ellipsized prefix's width. Only this
-        // hard-break branch typesets one more CTLine; ordinary text keeps
-        // the single pass above.
-        if let (Some(last), Some(_)) = (&last, &cut)
-            && cuts_before_paragraph(&prepared.string, last.start, prepared.ellipsize)
-            && let Some(line) = prepared.truncate(
+        // The box must hold the cut last line as drawn, or drawing cuts it
+        // once more (`Notes on the h…` to `Notes…`). One that wraps holds the
+        // rest of its paragraph, cut at the box: it takes all the width
+        // there is, as on the web. One that ends at a break ends with `…`:
+        // it is typeset with it, the only text to need that, and the wider
+        // of the lines above it and of it counts.
+        if let Some(last) = cut
+            && prepared.ellipsize != EllipsizeMode::Clip
+        {
+            let wraps = segment_content_end(&prepared.string, last.start) >= last.end;
+            if wraps && max_width.is_some() {
+                size.width = width.max(0.0);
+            } else if let Some(line) = prepared.truncate(
                 CFRange {
                     location: last.start,
                     length: last.end - last.start,
                 },
                 width,
-            )
-        {
-            size.width = size
-                .width
-                .max(trimmed_line_width(&line) + 1e-4)
-                .min(width.max(0.0));
+            ) {
+                size.width = size
+                    .width
+                    .max(trimmed_line_width(&line) + 1e-4)
+                    .min(width.max(0.0));
+            }
         }
         let size = Size::new(Points(size.width as f32), Points(size.height as f32));
         // The last line as the box this returns lays it out: truncated as
@@ -9343,6 +9348,39 @@ mod frame_measure {
         }
     }
 
+    /// A line cut inside its paragraph is cut at the box, so the box takes
+    /// all the width there is; as wide as the words before the break, it
+    /// would cut the line a second time. Clipped text shows those words.
+    #[test]
+    fn a_line_cut_inside_its_paragraph_takes_the_width_there_is() {
+        let engine = CoreTextEngine::default();
+        let measured = |ellipsize, max_lines| {
+            let mut text = AttributedText {
+                max_lines,
+                ellipsize,
+                ..Default::default()
+            };
+            text.push(
+                "Notes on the history of the printing press",
+                ResolvedTextStyle {
+                    font_size: Points(14.0),
+                    ..Default::default()
+                },
+            );
+            engine.measure(&engine.prepare(&text), Some(Points(110.0)))
+        };
+        for max_lines in [1, 2] {
+            for ellipsize in [
+                EllipsizeMode::Tail,
+                EllipsizeMode::Head,
+                EllipsizeMode::Middle,
+            ] {
+                assert_eq!(measured(ellipsize, max_lines).width, Points(110.0));
+            }
+            assert!(measured(EllipsizeMode::Clip, max_lines).width < Points(108.0));
+        }
+    }
+
     /// The measure before it read the size from a frame: CoreText's own
     /// suggestion.
     fn suggested(p: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -9361,18 +9399,18 @@ mod frame_measure {
                 std::ptr::null_mut(),
             )
         };
-        if let Some(last) = last
-            .as_ref()
-            .filter(|last| cuts_before_paragraph(&p.string, last.start, p.ellipsize))
-            && let Some(line) = p.truncate(
+        if let Some(last) = last.as_ref().filter(|last| last.end < p.length) {
+            if segment_content_end(&p.string, last.start) >= last.end {
+                size.width = width;
+            } else if let Some(line) = p.truncate(
                 CFRange {
                     location: last.start,
                     length: last.end - last.start,
                 },
                 width,
-            )
-        {
-            size.width = size.width.max(trimmed_line_width(&line));
+            ) {
+                size.width = size.width.max(trimmed_line_width(&line) + 1e-4).min(width);
+            }
         }
         let (up, down) = last.map_or((0.0, 0.0), |last| {
             p.truncation_growth(last, size.width as f32 as CGFloat, None)
