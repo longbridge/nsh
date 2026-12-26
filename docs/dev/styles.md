@@ -196,8 +196,10 @@
   context isolates it); `block` boxes never collapse margins with their children (an unset `align-content` resolves to
   `flex-start`, which makes taffy's block a formatting context); strings keep their whitespace (`whitespace-*` sets
   wrapping only; the JSX compiler collapses literal JSX text); `transition` / `transition-all` animate their groups
-  (`TransitionProps`: colors, opacity, transform, shadows, shape; `transition-all` adds the clip path and the mask), and filters, backdrop filters, gradients and layout
-  take their new values at once; `focus-visible:` (`state::FOCUS_VISIBLE`) is the focus that shows, after the
+  (`TransitionProps`: colors, opacity, transform, shadows and filters; `transition-all` adds shape, clip path and mask).
+  Windows and Linux interpolate matching filter functions in order, using each function's identity for `none`;
+  the web delegates to CSS. Backdrop filters, gradients and layout take their new values at once;
+  `focus-visible:` (`state::FOCUS_VISIBLE`) is the focus that shows, after the
   browsers' `:focus-visible`: the platforms report only how the user last gave input (`InputModality`: a key, or a
   pointer, pen or finger going down; `EngineControl::set_input_modality`), and the core decides (`classes.rs`
   `focus_shows`): an input that edits always shows its focus, any other view unless the last input was a pointer, so

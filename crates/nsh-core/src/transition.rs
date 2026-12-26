@@ -49,9 +49,9 @@ use std::sync::Arc;
 use rustc_hash::FxHashMap;
 
 use crate::{
-    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Effects, Filter, FrameCarry,
-    Gradient, KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, NodeId,
-    Points, SharedResize, Transform, TransformKind, Transition, TransitionProps, ViewStyle,
+    AttributedText, Bounds, BoxShadow, Color, Corners, Edges, Filter, FrameCarry, Gradient,
+    KeyframeAnimation, Keyframes, LayoutCurve, LayoutProperty, LayoutTransition, NodeId, Points,
+    SharedResize, Transform, TransformKind, Transition, TransitionProps, ViewStyle,
     animation::first_frame_stall,
     element::spring_carry,
     geometry::{Percentage, Point, Radians, Size, deg},
@@ -1565,17 +1565,74 @@ fn box_shadows(s: &ViewStyle) -> &[BoxShadow] {
     s.effects.as_deref().map_or(&[], |e| &e.box_shadows)
 }
 
-/// Only a lone `blur()` (or `none`) has a scalar radius here; other filter
-/// lists apply at once.
-fn blur_radius(style: &ViewStyle) -> Option<Points> {
-    match style
-        .effects
-        .as_deref()
-        .map_or(&[][..], |e| e.filters.as_slice())
-    {
-        [] => Some(Points::ZERO),
-        [Filter::Blur(radius)] => Some(*radius),
-        _ => None,
+fn filters(s: &ViewStyle) -> &[Filter] {
+    s.effects.as_deref().map_or(&[], |e| &e.filters)
+}
+
+/// The function standing in for `none` at the other end of a transition.
+fn filter_identity(f: Filter) -> Filter {
+    use Filter::*;
+    match f {
+        Blur(_) => Blur(Points::ZERO),
+        Brightness(_) => Brightness(1.0),
+        Contrast(_) => Contrast(1.0),
+        Grayscale(_) => Grayscale(0.0),
+        HueRotate(_) => HueRotate(Radians::ZERO),
+        Invert(_) => Invert(0.0),
+        Opacity(_) => Opacity(1.0),
+        Saturate(_) => Saturate(1.0),
+        Sepia(_) => Sepia(0.0),
+        DropShadow { .. } => DropShadow {
+            offset_x: Points::ZERO,
+            offset_y: Points::ZERO,
+            blur: Points::ZERO,
+            color: Color::TRANSPARENT,
+        },
+    }
+}
+
+/// An empty list matches any list. Otherwise each function must have
+/// the same kind in the same place, or the whole list changes at once.
+fn filters_change(a: &[Filter], b: &[Filter]) -> bool {
+    use std::mem::discriminant;
+    match (a, b) {
+        ([], fs) | (fs, []) => fs.iter().any(|&f| f != filter_identity(f)),
+        _ => a != b && a.iter().map(discriminant).eq(b.iter().map(discriminant)),
+    }
+}
+
+fn mix_filter(a: Filter, b: Filter, mix: &mut Mix) -> Filter {
+    use Filter::*;
+    match (a, b) {
+        (Blur(a), Blur(b)) => Blur(mix.points(a, b).max(Points::ZERO)),
+        (Brightness(a), Brightness(b)) => Brightness(mix.number(a, b).max(0.0)),
+        (Contrast(a), Contrast(b)) => Contrast(mix.number(a, b).max(0.0)),
+        (Grayscale(a), Grayscale(b)) => Grayscale(mix.number(a, b).clamp(0.0, 1.0)),
+        (HueRotate(a), HueRotate(b)) => HueRotate(Radians(mix.number(a.0, b.0))),
+        (Invert(a), Invert(b)) => Invert(mix.number(a, b).clamp(0.0, 1.0)),
+        (Opacity(a), Opacity(b)) => Opacity(mix.number(a, b).clamp(0.0, 1.0)),
+        (Saturate(a), Saturate(b)) => Saturate(mix.number(a, b).max(0.0)),
+        (Sepia(a), Sepia(b)) => Sepia(mix.number(a, b).clamp(0.0, 1.0)),
+        (
+            DropShadow {
+                offset_x: ax,
+                offset_y: ay,
+                blur: ab,
+                color: ac,
+            },
+            DropShadow {
+                offset_x: bx,
+                offset_y: by,
+                blur: bb,
+                color: bc,
+            },
+        ) => DropShadow {
+            offset_x: mix.points(ax, bx),
+            offset_y: mix.points(ay, by),
+            blur: mix.points(ab, bb).max(Points::ZERO),
+            color: mix.color(ac, bc),
+        },
+        _ => unreachable!("filters_change checks the kinds"),
     }
 }
 
@@ -1608,8 +1665,7 @@ fn differs(a: &ViewStyle, b: &ViewStyle, props: TransitionProps) -> bool {
         || (props.has(TransitionProps::OPACITY) && a.opacity != b.opacity)
         || (props.has(TransitionProps::TRANSFORM) && a.transform != b.transform)
         || (props.has(TransitionProps::SHADOW) && box_shadows(a) != box_shadows(b))
-        || (props.has(TransitionProps::FILTER)
-            && matches!((blur_radius(a), blur_radius(b)), (Some(a), Some(b)) if a != b))
+        || (props.has(TransitionProps::FILTER) && filters_change(filters(a), filters(b)))
         // To or from `none`, or another kind of shape, it changes at once,
         // as in CSS.
         || (props.has(TransitionProps::CLIP_PATH)
@@ -1666,21 +1722,26 @@ fn mix_style(
             out.effects = Some(Arc::new(effects));
         }
     }
-    if props.has(TransitionProps::FILTER)
-        && let (Some(a), Some(b)) = (blur_radius(from), blur_radius(to))
-        && a != b
-    {
+    if props.has(TransitionProps::FILTER) && filters_change(filters(from), filters(to)) {
         mix.group(TransitionProps::FILTER);
-        // Preserve other effects already interpolated, including box shadows.
-        let radius = mix.points(a, b).max(Points::ZERO);
-        if radius > Points::ZERO {
-            Arc::make_mut(out.effects.get_or_insert_with(Default::default)).filters =
-                vec![Filter::Blur(radius)];
-        } else if let Some(effects) = out.effects.as_mut() {
-            Arc::make_mut(effects).filters.clear();
-            if **effects == Effects::default() {
+        let (a, b) = (filters(from), filters(to));
+        // Reuse the list across frames, keeping the other effects and
+        // leaving `none` empty during a delay.
+        let effects = Arc::make_mut(out.effects.get_or_insert_with(Default::default));
+        effects.filters.clear();
+        if a.is_empty() && mix.p == 0.0 {
+            if effects.is_empty() {
                 out.effects = None;
             }
+        } else {
+            let kinds = if a.is_empty() { b } else { a };
+            effects
+                .filters
+                .extend(kinds.iter().enumerate().map(|(i, &f)| {
+                    let from = a.get(i).copied().unwrap_or_else(|| filter_identity(f));
+                    let to = b.get(i).copied().unwrap_or_else(|| filter_identity(f));
+                    mix_filter(from, to, mix)
+                }));
         }
     }
     if props.has(TransitionProps::CLIP_PATH)
@@ -1857,16 +1918,64 @@ mod tests {
     }
 
     #[test]
+    fn foreground_filters_mix_matching_functions_and_reverse() {
+        let from = foreground_style("brightness(1) contrast(1)");
+        let mut style = foreground_style("brightness(0.5) contrast(2)");
+        let mut live = Live::default();
+        live.restyle(restyle(&from, &mut style, false).unwrap());
+        let mut frame = Bounds::default();
+        assert_eq!(style.effects, from.effects);
+        live.step(0.0, &mut frame, &mut style);
+        live.step(140.0, &mut frame, &mut style);
+        assert_eq!(
+            style.effects,
+            foreground_style("brightness(0.75) contrast(1.5)").effects
+        );
+
+        let mut reversed = foreground_style("none");
+        live.restyle(restyle(&style, &mut reversed, false).unwrap());
+        assert_eq!(reversed.effects, style.effects);
+        live.step(140.0, &mut frame, &mut reversed);
+        live.step(280.0, &mut frame, &mut reversed);
+        assert_eq!(
+            reversed.effects,
+            foreground_style("brightness(0.875) contrast(1.25)").effects
+        );
+        assert!(live.step(420.0, &mut frame, &mut reversed).finished);
+        assert!(reversed.effects.is_none());
+    }
+
+    #[test]
+    fn foreground_filters_start_at_their_own_identity() {
+        let old = foreground_style("none");
+        let mut style = foreground_style(
+            "grayscale(1) hue-rotate(180deg) invert(1) saturate(3) opacity(0.5) sepia(1) \
+             blur(6px) drop-shadow(-2px 4px 8px red)",
+        );
+        let mut live = Live::default();
+        live.restyle(restyle(&old, &mut style, false).unwrap());
+        assert!(style.effects.is_none());
+        let mut frame = Bounds::default();
+        live.step(0.0, &mut frame, &mut style);
+        live.step(140.0, &mut frame, &mut style);
+        let halfway = foreground_style(
+            "grayscale(0.5) hue-rotate(90deg) invert(0.5) saturate(2) opacity(0.75) sepia(0.5) \
+             blur(3px) drop-shadow(-1px 2px 4px #ff000080)",
+        );
+        assert_eq!(style.effects, halfway.effects);
+    }
+
+    #[test]
     fn foreground_blur_reaches_none_in_280ms() {
         let old = foreground_style("blur(18px)");
         let mut style = foreground_style("none");
         let mut live = Live::default();
         live.restyle(restyle(&old, &mut style, false).unwrap());
         let mut frame = Bounds::default();
-        assert_eq!(blur_radius(&style), Some(Points(18.0)));
+        assert_eq!(crate::blur_radius(filters(&style)), Points(18.0));
         live.step(0.0, &mut frame, &mut style);
         live.step(140.0, &mut frame, &mut style);
-        assert!(close(blur_radius(&style).unwrap().0, 9.0));
+        assert!(close(crate::blur_radius(filters(&style)).0, 9.0));
         assert!(live.step(280.0, &mut frame, &mut style).finished);
         assert!(style.effects.is_none());
     }
@@ -1882,25 +1991,31 @@ mod tests {
         live.step(140.0, &mut frame, &mut style);
         let mut reversed = foreground_style("blur(18px)");
         live.restyle(restyle(&style, &mut reversed, false).unwrap());
-        assert!(close(blur_radius(&reversed).unwrap().0, 9.0));
+        assert!(close(crate::blur_radius(filters(&reversed)).0, 9.0));
         live.step(140.0, &mut frame, &mut reversed);
         live.step(280.0, &mut frame, &mut reversed);
-        assert!(close(blur_radius(&reversed).unwrap().0, 13.5));
+        assert!(close(crate::blur_radius(filters(&reversed)).0, 13.5));
         assert!(live.step(420.0, &mut frame, &mut reversed).finished);
-        assert_eq!(blur_radius(&reversed), Some(Points(18.0)));
+        assert_eq!(crate::blur_radius(filters(&reversed)), Points(18.0));
     }
 
     #[test]
-    fn foreground_blur_skips_motion_when_reduced_or_unchanged() {
+    fn foreground_filters_skip_reduced_unchanged_or_mismatched_motion() {
         let mut initial = foreground_style("blur(18px)");
         assert!(restyle(&ViewStyle::default(), &mut initial, false).is_none());
-        assert_eq!(blur_radius(&initial), Some(Points(18.0)));
+        assert_eq!(crate::blur_radius(filters(&initial)), Points(18.0));
         let old = foreground_style("blur(18px)");
         let mut style = foreground_style("none");
         assert!(restyle(&old, &mut style, true).is_none());
-        assert_eq!(blur_radius(&style), Some(Points::ZERO));
+        assert_eq!(crate::blur_radius(filters(&style)), Points::ZERO);
         let old = foreground_style("none");
         let mut style = foreground_style("blur(0px)");
+        assert!(restyle(&old, &mut style, false).is_none());
+        let mut style = foreground_style("brightness(1) blur(0px)");
+        assert!(restyle(&old, &mut style, false).is_none());
+
+        let old = foreground_style("blur(18px) brightness(0.5)");
+        let mut style = foreground_style("blur(6px)");
         assert!(restyle(&old, &mut style, false).is_none());
         let mut style = foreground_style("brightness(0.5) blur(18px)");
         assert!(restyle(&old, &mut style, false).is_none());
@@ -1937,7 +2052,7 @@ mod tests {
         let mut frame = Bounds::default();
         live.step(0.0, &mut frame, &mut style);
         live.step(100.0, &mut frame, &mut style);
-        assert!(close(blur_radius(&style).unwrap().0, 8.0));
+        assert!(close(crate::blur_radius(filters(&style)).0, 8.0));
         let shadow = &style.effects.as_ref().unwrap().box_shadows[0];
         assert!(close(shadow.offset_y.0, 6.0));
         assert!(close(shadow.blur.0, 12.0));

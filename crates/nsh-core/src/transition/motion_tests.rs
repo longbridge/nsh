@@ -452,7 +452,7 @@ fn a_style_on_a_spring_keeps_its_speed() {
                 s.set("filter", StyleValue::Str(&format!("blur({v}px)")))
                     .unwrap()
             },
-            |s| blur_radius(s).unwrap().0,
+            |s| crate::blur_radius(filters(s)).0,
         ),
         (
             "clipPath",
@@ -748,7 +748,7 @@ fn numbers(s: &ViewStyle) -> Vec<f32> {
             out.push(at.0 * 100.0);
         }
     }
-    out.push(blur_radius(s).unwrap().0);
+    out.push(crate::blur_radius(filters(s)).0);
     out.extend(
         s.corner_radius
             .to_array()
