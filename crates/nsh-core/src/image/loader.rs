@@ -1229,10 +1229,12 @@ impl Loader {
             stale.retain(|c| c.strong_count() > 0);
             stale.iter().filter_map(Weak::upgrade).collect()
         };
+        // Under the lock: a decode ending meanwhile registers its hold, then
+        // claims the stamp, so it is either held here or recorded again after.
+        let mut files = lock(&self.files);
         if caches.iter().any(|c| c.holds(source)) {
             return;
         }
-        let mut files = lock(&self.files);
         if files.get(path).is_some_and(|current| current == source) {
             files.remove(path);
         }

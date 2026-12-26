@@ -168,11 +168,12 @@ fn parsed(key: String, bytes: &ImageData) -> (Arc<Drawing>, Lease) {
         log::warn!("svg: {e}");
         Drawing::default()
     }));
-    let lease = if loader().claim_current_file_source(&key) {
-        drawings().insert(key, drawing.clone(), cost(&drawing))
-    } else {
-        drawings().insert_transient(key, drawing.clone(), cost(&drawing))
-    };
+    // Kept before its stamp is claimed: an eviction in between would drop the
+    // stamp of a drawing nobody holds yet.
+    let lease = drawings().insert(key.clone(), drawing.clone(), cost(&drawing));
+    if !loader().claim_current_file_source(&key) {
+        drawings().retire_where(|k| *k == key);
+    }
     (drawing, lease)
 }
 
