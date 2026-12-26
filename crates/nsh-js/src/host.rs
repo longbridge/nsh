@@ -2205,7 +2205,15 @@ fn json_value<'js>(cx: &Ctx<'js>, value: &nsh_core::JsonValue) -> rquickjs::Resu
         J::Object(fields) => {
             let object = rquickjs::Object::new(cx.clone())?;
             for (key, item) in fields {
-                object.set(key.as_str(), json_value(cx, item)?)?;
+                let item = json_value(cx, item)?;
+                if key == "__proto__" {
+                    // A property as `JSON.parse` makes it: assigned, it
+                    // would be the object's prototype.
+                    let own = rquickjs::object::Property::from(item);
+                    object.prop(key.as_str(), own.writable().enumerable().configurable())?;
+                } else {
+                    object.set(key.as_str(), item)?;
+                }
             }
             object.into_value()
         }
@@ -5927,7 +5935,7 @@ source.set(2);"#,
                 globalThis.seen.push(`focus:${args.length}:${typeof args[0]}`);
             });
             prop(node, "onDetentChange", (e) => {
-                globalThis.seen.push(`detent:${e.detent}`);
+                globalThis.seen.push(`detent:${e.detent}:${e.admin}:${Object.keys(e)}`);
             });
             prop(node, "onContentSizeChange", (e) => {
                 globalThis.seen.push(
@@ -5951,7 +5959,10 @@ source.set(2);"#,
         host.dispatch_event(
             id,
             EventKind::DetentChange,
-            &EventPayload::Json(serde_json::json!({ "detent": "large" })),
+            &EventPayload::Json(serde_json::json!({
+                "detent": "large",
+                "__proto__": { "admin": true },
+            })),
         );
         host.dispatch_event(
             id,
@@ -5966,7 +5977,7 @@ source.set(2);"#,
             .with(|cx| cx.eval("globalThis.seen.join('|')").unwrap());
         assert_eq!(
             seen,
-            "focus:1:undefined|detent:large|size:size:width,height:320x48.5"
+            "focus:1:undefined|detent:large:undefined:__proto__,detent|size:size:width,height:320x48.5"
         );
     }
 
