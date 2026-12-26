@@ -244,6 +244,9 @@ panel where it was, and the app persists one layout.
 - `ResizeHandle` (Rust only) is the same band on a container's edge (`HandleEdge::Leading` / `Trailing` hug it from
   inside, as a clipping dock frame needs), reporting `on_drag_start`, `on_drag_move(offset)` and
   `on_drag_end(offset)`; the dock's edges use it.
+- A drag the system takes (a cancelled touch, a window that loses the pointer) goes back to where it started, on every
+  band: a move back to 0, then the end at 0 (`band`'s `on_responder_terminate`). A group reports nothing, a dock keeps
+  its size, a table's column takes its width again.
 - In a terminal a band is one Cell across, its line the terminal's own: `│` down a horizontal handle's column,
   `─` along a vertical one's row (`terminal::DIVIDER_VERTICAL` / `DIVIDER_HORIZONTAL`), muted, in the accent while
   the pointer is over it, holds it or the keyboard focus is on it: only the line's color changes, nothing is
