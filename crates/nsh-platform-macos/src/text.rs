@@ -25,7 +25,7 @@ use nsh_platform_apple::{
         line_ends_paragraph, line_metrics, line_underlines, measure_last_line_deficit,
         placed_line_ascent, reaches_past, run_visual_span, segment_content_end, slant_fallbacks,
         starts_rtl, strikethrough_key, stroke_decoration, stroke_underline, strut_baseline,
-        styled_face, trimmed_line_width, truncated_line_growth, underline_key,
+        styled_face, trimmed_line_width, truncated_line, truncated_line_growth, underline_key,
     },
     generations::Generations,
 };
@@ -1385,7 +1385,7 @@ impl Prepared {
                     width,
                 )
             } else {
-                rest.truncated_line(width, kind, Some(&token))
+                truncated_line(&rest, width, kind, &token)
             };
             let Some(shown) = shown else {
                 return (0.0, 0.0);

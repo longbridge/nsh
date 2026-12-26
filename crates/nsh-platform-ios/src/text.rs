@@ -14,8 +14,8 @@ use nsh_platform_apple::{
         ellipsis_token, fixed_line_tops, is_near_natural_line_height, line_ends_paragraph,
         line_metrics, measure_last_line_deficit, paragraph_is_rtl, placed_line_ascent,
         reaches_past, segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key,
-        strut_baseline, styled_face, trimmed_line_width, truncated_line_growth, truncated_line_x,
-        underline_key,
+        strut_baseline, styled_face, trimmed_line_width, truncated_line, truncated_line_growth,
+        truncated_line_x, underline_key,
     },
     generations::Generations,
 };
@@ -1532,7 +1532,7 @@ impl Prepared {
                     width,
                 )
             } else {
-                rest.truncated_line(width, kind, Some(&token))
+                truncated_line(&rest, width, kind, &token)
             };
             let Some(shown) = shown else {
                 return (0.0, 0.0);

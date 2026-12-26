@@ -59,6 +59,10 @@
   so the Linux engine drops the whitespace glyphs before the ellipsis from the recorded runs and moves the ellipsis up
   (the line moving on by its alignment's share of the room freed), and Android lays the line out again with an ellipsis
   width that ends it at the word. A cut after a hyphen (`14-…`) stays as each engine draws it.
+  A cut line is never drawn wider than its box. `CTLineCreateTruncatedLine` picks the cut as if the text ended there,
+  where the system font sets a fullwidth mark (`，`, `。`) of a Chinese or Japanese text half as wide, then draws the
+  mark whole before the ellipsis, half an em too far: macOS and iOS cut with `core_text::truncated_line`, which moves
+  the cut back until the line fits.
   On CoreText a line cut before another paragraph ends with its own (`clamped_last_line`, for measuring and drawing):
   the break has no width, so the next paragraph would continue on the line. `"First\nSecond"` in one line is `First…`,
   though `First` fits, and `First` with `"clip"`; an empty line is a bare `…`, as with `-webkit-line-clamp`.
