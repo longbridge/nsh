@@ -751,8 +751,8 @@ fn svg_safety_text_reference_fan_out_is_bounded() {
 
 #[test]
 fn svg_safety_text_reference_spelling_matches_usvg() {
-    // usvg takes `xlink:href` before `href`, and its IRI parser ignores spaces
-    // around the `#id`. The walk must resolve the same references, or 100 uses
+    // usvg takes `href` before `xlink:href`, but not for a `tref`, and its IRI
+    // parser ignores spaces around the `#id`. The walk must resolve the same references, or 100 uses
     // of a 1000-character text lay out 100 000 characters uncounted.
     let text = "a".repeat(1000);
     let doc = |uses: &str| {
@@ -763,7 +763,8 @@ fn svg_safety_text_reference_spelling_matches_usvg() {
     for uses in [
         r##"<use href=" #t"/>"##.repeat(100),
         r##"<use href="#t "/>"##.repeat(100),
-        r##"<use href="#e" xlink:href="#t"/>"##.repeat(100),
+        r##"<use xlink:href="#e" href="#t"/>"##.repeat(100),
+        r##"<text><tref href="#e" xlink:href="#t"/></text>"##.repeat(100),
     ] {
         assert_eq!(size(doc(&uses).as_bytes()), Err(Error::TooMuchText));
     }

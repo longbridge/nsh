@@ -357,7 +357,8 @@
   `svg/limits.rs` checks the text before the XML and CSS parsers, which have no limits of their own, read it: XML
   entities that repeat much text, elements of more than 1024 attributes, more than 64 namespace prefixes, stylesheets
   whose rules copy their declarations for very many selectors, and styles so long that simplecss reads them again for
-  seconds. Its `Css` reads as simplecss 0.2 does and must change with it. What usvg takes to convert shared resources is
+  seconds, also where each `<use>` copies them. Its `Css` reads as simplecss 0.2 does and `check_copies` follows a
+  `<use>` as usvg does, so both must change with them. What usvg takes to convert shared resources is
   not bounded.
   A document is at most `svg::MAX_BYTES` (16 MiB; a `.svgz` inflates that far and no further), its `<text>` is at
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each

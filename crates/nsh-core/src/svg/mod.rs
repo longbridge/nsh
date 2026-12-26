@@ -86,7 +86,10 @@ pub const MAX_TEXT_CHARS: usize = 64 * 1024;
 /// recurses through several of the walk's frames, so it must stop sooner.
 const MAX_DEPTH: u32 = 1024;
 
-/// The xlink namespace: `<use>` and `<tref>` take `xlink:href` over `href`.
+/// The namespace of SVG elements.
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+
+/// The xlink namespace, for `xlink:href`.
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 /// The longest side of a raster, in pixels: a sanity limit, as large as
@@ -133,7 +136,8 @@ pub enum Error {
     /// The bytes are no SVG document: not UTF-8, malformed XML or gzip
     /// data, or a root that is not `<svg>`; what the parser said.
     Invalid(String),
-    /// The document is larger than [`MAX_BYTES`] (a `.svgz` once inflated).
+    /// The document is larger than [`MAX_BYTES`] (a `.svgz` once inflated), or
+    /// its XML entities repeat too much text.
     TooLarge,
     /// The document holds more than [`MAX_TEXT_CHARS`] characters of text.
     TooMuchText,
@@ -151,7 +155,9 @@ pub enum Error {
     /// Walking or drawing it would visit more nodes than a document may
     /// hold, or nest deeper than 1024 elements: a `<use>` target counts at
     /// each use, and shared patterns, masks and clip paths count each time
-    /// they are drawn.
+    /// they are drawn. Also an element of more than 1024 attributes, more or
+    /// longer namespaces than a drawing needs, and styles that take the CSS
+    /// parser seconds.
     TooManyNodes,
     /// The parser or the renderer panicked on it.
     Panicked,
@@ -163,7 +169,8 @@ impl fmt::Display for Error {
             Error::Invalid(reason) => write!(f, "invalid SVG: {reason}"),
             Error::TooLarge => write!(
                 f,
-                "the SVG document is larger than {} MiB (a .svgz once inflated)",
+                "the SVG document is larger than {} MiB (a .svgz once inflated), or its entities \
+                 repeat too much text",
                 MAX_BYTES >> 20
             ),
             Error::TooMuchText => write!(
@@ -182,8 +189,9 @@ impl fmt::Display for Error {
             ),
             Error::TooManyNodes => write!(
                 f,
-                "walking or drawing the SVG would visit more than {} nodes, or nest more than \
-                 {MAX_DEPTH} elements deep",
+                "walking or drawing the SVG would visit more than {} nodes or nest more than \
+                 {MAX_DEPTH} elements deep, or its attributes, namespaces or styles take too long \
+                 to read",
                 layers::MAX_VISITS
             ),
             Error::Panicked => write!(f, "the SVG renderer panicked on this document"),
@@ -1161,13 +1169,20 @@ fn property_value<'a, 'input>(
 }
 
 /// The id a `<use>`, `<tref>` or resource `href` refers to, when it is in
-/// this document. usvg takes `xlink:href` before `href`, then parses the value
-/// as an IRI: spaces around it are ignored and the id runs to the first space.
+/// this document. usvg takes `href` before `xlink:href`, but not for a
+/// `<tref>`, then parses the value as an IRI: spaces around it are ignored and
+/// the id runs to the first space.
 fn href<'a, 'input>(node: roxmltree::Node<'a, 'input>) -> Option<&'a str> {
-    let value = node
-        .attribute((XLINK_NS, "href"))
-        .or_else(|| node.attribute("href"))?;
-    iri(value)
+    let named = |namespace| {
+        let mut attributes = node.attributes();
+        attributes.find(|a| a.name() == "href" && a.namespace() == namespace)
+    };
+    let value = if node.tag_name().name() == "tref" {
+        named(Some(XLINK_NS)).or_else(|| named(None))
+    } else {
+        named(None).or_else(|| named(Some(XLINK_NS)))
+    };
+    iri(value?.value())
 }
 
 fn iri(value: &str) -> Option<&str> {

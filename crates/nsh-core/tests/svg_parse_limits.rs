@@ -7,6 +7,7 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    time::{Duration, Instant},
 };
 
 use nsh_core::svg::{self, Error};
@@ -43,6 +44,10 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
+
+/// What refusing a document may take. Each takes two seconds at most in a debug
+/// build, and minutes when a check goes through the same elements again and again.
+const LONGEST: Duration = Duration::from_secs(60);
 
 /// The most reading a document may hold, beside the document.
 const LIMIT: usize = 512 << 20;
@@ -211,6 +216,32 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
                 "<use href='#a'/>"
             ),
         ),
+        (
+            "many uses of a large group",
+            format!(
+                "<g id='s' style='{}'>{shape}<use href='#s'/></g><g id='a'>{}</g>{}",
+                "fill:red;stroke:#abc;".repeat(10),
+                "<use href='#s'/>".repeat(100_000),
+                "<use href='#a'/>".repeat(100_000)
+            ),
+        ),
+        (
+            "uses of a long link",
+            format!(
+                "<g id='s' style='{}'><use href='#{}'/></g>{}",
+                "fill:red;stroke:#abc;".repeat(10),
+                "a".repeat(4_000_000),
+                format!("<g>{}</g>", "<use href='#s'/>".repeat(10)).repeat(40_000)
+            ),
+        ),
+        (
+            "copies of what holds a use of another namespace",
+            format!(
+                "<defs><g id='a'><g style='x:{}'/><other:use xmlns:other='x' href='#a'/></g></defs>{}",
+                "+".repeat(4_000),
+                "<use href='#a'/>".repeat(50_000)
+            ),
+        ),
         ("many namespaces", {
             let declared: String = (0..4_000).map(|i| format!("xmlns:n{i}='{i}' ")).collect();
             format!("<g {declared}>{}</g>", "<g xmlns:z=''/>".repeat(50_000))
@@ -226,14 +257,24 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
     ];
     for (name, content) in documents {
         let doc = document(&content);
+        let start = Instant::now();
         let (result, peak) = read(&doc);
+        let took = start.elapsed();
         assert_eq!(result, Err(Error::TooManyNodes), "{name}");
+        assert!(took < LONGEST, "{name} took {took:?}");
         // Little more than the XML tree.
         assert!(
             peak < 16 * doc.len() + (4 << 20),
             "{name} held {peak} bytes"
         );
     }
+
+    // usvg follows a use that leads back when no element has a namespace.
+    let plain = format!(
+        "<svg><g id='a' style='x:{}'><use href='#a'/></g></svg>",
+        "+".repeat(10_000)
+    );
+    assert_eq!(read(&plain).0, Err(Error::TooManyNodes));
 
     // An entity repeats its text before there is a tree, also one that holds
     // what looks like another or the end of the declarations.
@@ -305,6 +346,13 @@ fn large_drawings_are_read() {
             ),
         ),
         (
+            "uses that name each other, and one in what is no part of SVG",
+            format!(
+                "<g style='{}'>{shape}</g><use id='a' href='#b'/><use id='b' href='#a'/><use href='#c'/><other id='c'><use href='#d'/></other><g id='d'><use href='#c'/></g>",
+                "fill:red;stroke:#abc;stroke-width:1.5;".repeat(5),
+            ),
+        ),
+        (
             "a copy with both kinds of link",
             (1..25).fold(
                 format!("<g id='g0' style='x:{}'/>", "+".repeat(300)),
@@ -320,6 +368,33 @@ fn large_drawings_are_read() {
                 "<defs><rect id='a' style='{}'/></defs>{}",
                 "fill:red;stroke:#abc;stroke-width:1.5;".repeat(10),
                 "<use href='#a'/>".repeat(20_000)
+            ),
+        ),
+        (
+            "very many copies of a style",
+            format!(
+                "<defs><g id='a'>{}</g></defs>{}",
+                format!(
+                    "<g style='{}'/>",
+                    "fill:red;stroke:#abc;stroke-width:1.500;".repeat(6)
+                )
+                .repeat(10),
+                "<use href='#a'/>".repeat(28_000)
+            ),
+        ),
+        (
+            "a comment that holds a rule in a list of selectors",
+            format!(
+                "<style>.a, /* .b {{ fill:blue }} */ .c{{fill:red;src:url({})}}</style>{shape}",
+                "A".repeat(200_000)
+            ),
+        ),
+        (
+            "copies of a text with a title",
+            format!(
+                "<text id='a'>a<title style='x:{}'/></text>{}",
+                "+".repeat(40_000),
+                "<use href='#a'/>".repeat(20)
             ),
         ),
         (

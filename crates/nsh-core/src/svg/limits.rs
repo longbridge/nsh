@@ -4,9 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use resvg::usvg::roxmltree::{Document, Node, NodeId};
+use resvg::usvg::roxmltree::{Document, Node};
 
-use super::{Error, MAX_BYTES, MAX_DEPTH, XLINK_NS, iri, layers};
+use super::{Error, MAX_BYTES, MAX_DEPTH, SVG_NS, href, layers};
 
 /// The attributes of one element: the XML parser compares each with all the
 /// others, by the namespaces of those with one local name.
@@ -35,6 +35,14 @@ const MAX_RULES: u64 = 256 << 20;
 /// desktop core. simplecss 0.2 ends each declaration with an error that says
 /// where it is, for which it counts the lines from the start of the text.
 const MAX_REREAD: u64 = 8 << 30;
+
+/// What reading a byte once takes in the time of those.
+const READ: u64 = 8;
+
+/// The nodes gone through to find the styles that uses copy. usvg makes at
+/// most an eighth as many elements. It also goes through text and comments, and
+/// through all that a use copies once more, which seldom hold much else.
+const MAX_STEPS: u32 = 8 * layers::MAX_VISITS;
 
 /// Refuses XML the parser takes far more than its length for: entities that
 /// repeat much text, elements of many attributes, and many namespaces.
@@ -227,7 +235,14 @@ pub(super) fn check_css<'a>(
             _ => {}
         }
         if let Some(style) = node.attribute("style") {
-            let cost = style_cost(style);
+            let length = style.len() as u64;
+            let cost = if length < 256 {
+                // No byte makes more than one error. Reading most styles here
+                // would take as long as usvg does.
+                READ * length + length * length / 2
+            } else {
+                style_cost(style)
+            };
             longest = longest.max(cost);
             again = again.saturating_add(cost);
         }
@@ -235,110 +250,183 @@ pub(super) fn check_css<'a>(
             return Err(Error::TooManyNodes);
         }
     }
-    // The parser reads the style of an element again for each copy of it.
     // usvg makes no more elements than this.
     if uses && longest.saturating_mul(u64::from(layers::MAX_VISITS)) > MAX_REREAD {
-        // Uses that lead to themselves are rare, and finding them takes long.
-        let copied = Copies::new(ids, false)
-            .styles(doc.root(), 0)
-            .or_else(|_| Copies::new(ids, true).styles(doc.root(), 0))?;
-        if copied > MAX_REREAD {
+        check_copies(doc, ids)?;
+    }
+    Ok(())
+}
+
+/// What the CSS parser takes for a `style` attribute.
+fn style_cost(style: &str) -> u64 {
+    let mut css = Css::new(style);
+    css.declarations();
+    css.reread.saturating_add(READ * style.len() as u64)
+}
+
+/// Refuses the styles that uses copy, as the parser reads each again for every
+/// copy. This goes through the document as usvg does to copy them, so it ends
+/// where usvg would.
+fn check_copies<'a>(
+    doc: &'a Document<'a>,
+    ids: &HashMap<&'a str, Node<'a, 'a>>,
+) -> Result<(), Error> {
+    // Each is read once: an element may have many attributes, and long ones.
+    let mut targets = HashMap::new();
+    let mut target = |node: Node<'a, 'a>| {
+        *targets
+            .entry(node.id())
+            .or_insert_with(|| href(node).and_then(|id| ids.get(id).copied()))
+    };
+    let mut costs = HashMap::new();
+    let mut copied = 0u64;
+    let mut read = |node: Node<'a, 'a>| {
+        let cost = costs
+            .entry(node.id())
+            .or_insert_with(|| node.attribute("style").map_or(0, style_cost));
+        copied = copied.saturating_add(*cost);
+        (copied <= MAX_REREAD)
+            .then_some(())
+            .ok_or(Error::TooManyNodes)
+    };
+    let mut steps = 0;
+    let mut step = || {
+        steps += 1;
+        (steps <= MAX_STEPS)
+            .then_some(())
+            .ok_or(Error::TooManyNodes)
+    };
+    // For each level: the next element, whether it is the only one, the use
+    // it is copied for, and how deep it is.
+    let mut levels = vec![(doc.root().first_child(), false, None, 0)];
+    while let Some((next, only, origin, depth)) = levels.last_mut() {
+        let Some(node) = *next else {
+            levels.pop();
+            continue;
+        };
+        *next = node.next_sibling().filter(|_| !*only);
+        let (origin, depth) = (*origin, *depth);
+        step()?;
+        if !is_known(&node) {
+            continue;
+        }
+        if depth > MAX_DEPTH {
             return Err(Error::TooManyNodes);
+        }
+        let copy = origin.is_some();
+        if copy {
+            read(node)?;
+        }
+        match node.tag_name().name() {
+            "use" => {
+                let Some(link) = target(node) else { continue };
+                // usvg skips one that leads back to itself, but follows longer
+                // cycles until it is too deep.
+                let mut leads_back = link == node || Some(link) == origin;
+                if leads_back || !is_known(&link) {
+                    continue;
+                }
+                for inner in link.descendants().skip(1) {
+                    step()?;
+                    // Unlike elsewhere, usvg wants the namespace here.
+                    if inner.has_tag_name((SVG_NS, "use"))
+                        && let Some(inner) = target(inner)
+                        && (inner == node || inner == link)
+                    {
+                        leads_back = true;
+                        break;
+                    }
+                }
+                if !leads_back {
+                    levels.push((Some(link), true, Some(node), depth + 2));
+                }
+            }
+            // usvg reads only these in a text.
+            "text" if copy => {
+                let mut left = vec![node];
+                while let Some(parent) = left.pop() {
+                    for child in parent.children() {
+                        step()?;
+                        let name = child.tag_name().name();
+                        if is_known(&child) && matches!(name, "a" | "tspan" | "tref" | "textPath") {
+                            read(child)?;
+                            if name != "tref" {
+                                left.push(child);
+                            }
+                        }
+                    }
+                }
+            }
+            "text" => {}
+            _ => levels.push((node.first_child(), false, origin, depth + 1)),
         }
     }
     Ok(())
 }
 
-/// The bytes the CSS parser reads again for a `style` attribute, and what
-/// reading it once takes in the time of those.
-fn style_cost(style: &str) -> u64 {
-    let length = style.len() as u64;
-    let once = 8 * length;
-    if length < 256 {
-        // No byte makes more than one error.
-        return once + length * length / 2;
-    }
-    let mut css = Css::new(style);
-    css.declarations();
-    css.reread.saturating_add(once)
-}
-
-/// The styles in what the elements expand to.
-struct Copies<'a, 'm> {
-    ids: &'m HashMap<&'a str, Node<'a, 'a>>,
-    /// The cost of the elements that have an id, the only ones reached twice,
-    /// `None` while it is added up.
-    memo: HashMap<NodeId, Option<u64>>,
-    /// Whether to look for the uses that usvg skips.
-    skips: bool,
-}
-
-impl<'a, 'm> Copies<'a, 'm> {
-    fn new(ids: &'m HashMap<&'a str, Node<'a, 'a>>, skips: bool) -> Self {
-        Self {
-            ids,
-            memo: HashMap::new(),
-            skips,
+/// Whether usvg reads an element: it skips others with all they hold.
+fn is_known(node: &Node<'_, '_>) -> bool {
+    let tag = node.tag_name();
+    matches!(tag.namespace(), None | Some(SVG_NS))
+        && match tag.name().strip_prefix("fe") {
+            Some(filter) => matches!(
+                filter,
+                "Blend"
+                    | "ColorMatrix"
+                    | "ComponentTransfer"
+                    | "Composite"
+                    | "ConvolveMatrix"
+                    | "DiffuseLighting"
+                    | "DisplacementMap"
+                    | "DistantLight"
+                    | "DropShadow"
+                    | "Flood"
+                    | "FuncA"
+                    | "FuncB"
+                    | "FuncG"
+                    | "FuncR"
+                    | "GaussianBlur"
+                    | "Image"
+                    | "Merge"
+                    | "MergeNode"
+                    | "Morphology"
+                    | "Offset"
+                    | "PointLight"
+                    | "SpecularLighting"
+                    | "SpotLight"
+                    | "Tile"
+                    | "Turbulence"
+            ),
+            None => matches!(
+                tag.name(),
+                "a" | "circle"
+                    | "clipPath"
+                    | "defs"
+                    | "ellipse"
+                    | "filter"
+                    | "g"
+                    | "image"
+                    | "line"
+                    | "linearGradient"
+                    | "marker"
+                    | "mask"
+                    | "path"
+                    | "pattern"
+                    | "polygon"
+                    | "polyline"
+                    | "radialGradient"
+                    | "rect"
+                    | "stop"
+                    | "svg"
+                    | "switch"
+                    | "symbol"
+                    | "text"
+                    | "textPath"
+                    | "tref"
+                    | "tspan"
+                    | "use"
+            ),
         }
-    }
-
-    /// The element that a `<use>` copies. usvg takes `href` before
-    /// `xlink:href`.
-    fn target(&self, node: Node<'a, 'a>) -> Option<Node<'a, 'a>> {
-        let href = |namespace| {
-            let mut attributes = node.attributes();
-            attributes.find(|a| a.name() == "href" && a.namespace() == namespace)
-        };
-        let href = href(None).or_else(|| href(Some(XLINK_NS)))?;
-        self.ids.get(iri(href.value())?).copied()
-    }
-
-    /// Whether usvg skips a `<use>` of `target`, as a use in that leads back.
-    /// It follows longer cycles.
-    fn is_skipped(&self, node: Node<'a, 'a>, target: Node<'a, 'a>) -> bool {
-        let mut uses = target.descendants().skip(1).filter(is_use);
-        node == target
-            || uses.any(|inner| {
-                self.target(inner)
-                    .is_some_and(|inner| inner == node || inner == target)
-            })
-    }
-
-    fn styles(&mut self, node: Node<'a, 'a>, depth: u32) -> Result<u64, Error> {
-        if depth > MAX_DEPTH {
-            return Err(Error::TooManyNodes);
-        }
-        let shared = node.has_attribute("id");
-        if shared {
-            match self.memo.insert(node.id(), None) {
-                // A cycle, which usvg follows until it has too many nodes.
-                Some(None) => return Err(Error::TooManyNodes),
-                Some(known) => {
-                    self.memo.insert(node.id(), known);
-                    return Ok(known.unwrap_or(0));
-                }
-                None => {}
-            }
-        }
-        let mut cost = node.attribute("style").map_or(0, style_cost);
-        for child in node.children().filter(Node::is_element) {
-            cost = cost.saturating_add(self.styles(child, depth + 1)?);
-        }
-        if is_use(&node)
-            && let Some(target) = self.target(node)
-            && !(self.skips && self.is_skipped(node, target))
-        {
-            cost = cost.saturating_add(self.styles(target, depth + 1)?);
-        }
-        if shared {
-            self.memo.insert(node.id(), Some(cost));
-        }
-        Ok(cost)
-    }
-}
-
-fn is_use(node: &Node<'_, '_>) -> bool {
-    node.tag_name().name() == "use"
 }
 
 /// Reads CSS as simplecss 0.2 does and counts what that takes.
@@ -392,16 +480,22 @@ impl<'a> Css<'a> {
     /// Skips spaces and comments; `false` in a comment that does not end.
     fn spaces(&mut self) -> bool {
         loop {
-            self.skip(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C'));
+            self.skip(is_space);
             if !self.text.as_bytes()[self.at..].starts_with(b"/*") {
                 return true;
             }
-            let start = self.at;
-            self.at += 2;
-            if !self.skip_past("*/") {
-                return self.error(start);
+            if !self.comment() {
+                return false;
             }
         }
+    }
+
+    /// Skips a comment, or the slash of none.
+    fn comment(&mut self) -> bool {
+        let start = self.at;
+        self.at += 1;
+        let ends = self.next_is(b'*') && self.skip_past("*/");
+        ends || self.error(start)
     }
 
     fn name(&mut self) -> bool {
@@ -417,6 +511,20 @@ impl<'a> Css<'a> {
         let end = rest.find(|c: char| !(named(c) || c == '-' || c.is_ascii_digit()));
         self.at += end.unwrap_or(rest.len());
         true
+    }
+
+    /// Reads a string in quotes.
+    fn string(&mut self, quote: u8) -> bool {
+        self.at += 1;
+        let mut before = quote;
+        while let Some(next) = self.peek() {
+            self.at += 1;
+            if next == quote && before != b'\\' {
+                return true;
+            }
+            before = next;
+        }
+        false
     }
 
     /// Reads one term of a value.
@@ -441,18 +549,7 @@ impl<'a> Css<'a> {
                     self.name();
                 }
             }
-            b'\'' | b'"' => {
-                self.at += 1;
-                let mut before = byte;
-                while let Some(next) = self.peek() {
-                    self.at += 1;
-                    if next == byte && before != b'\\' {
-                        return true;
-                    }
-                    before = next;
-                }
-                return false;
-            }
+            b'\'' | b'"' => return self.string(byte),
             b',' => self.at += 1,
             _ => {
                 if !self.name() {
@@ -550,25 +647,92 @@ impl<'a> Css<'a> {
         }
     }
 
-    /// The next brace that no string, comment or function holds.
-    fn plain_brace(&self, start: usize) -> usize {
-        let mut css = Css::new(self.text);
-        css.at = start;
-        loop {
-            css.skip(|byte| !matches!(byte, b'{' | b'"' | b'\'' | b'/' | b'('));
-            match css.peek() {
-                Some(b'"' | b'\'') => {
-                    css.term();
+    /// Reads a selector as far as the parser does, which is to the first thing
+    /// it does not know.
+    fn selector(&mut self) {
+        // Whether a name may come next.
+        let mut open = true;
+        while let Some(byte) = self.peek() {
+            let read = match byte {
+                b'*' if open => {
+                    self.at += 1;
+                    open = false;
+                    true
                 }
-                Some(b'(') => {
-                    css.skip_past(")");
+                b'#' | b'.' => {
+                    self.at += 1;
+                    open = false;
+                    self.name()
                 }
-                Some(b'/') => {
-                    css.spaces();
-                    css.next_is(b'/');
+                b'[' => {
+                    self.at += 1;
+                    open = false;
+                    self.name() && self.attribute()
                 }
-                _ => return css.at,
+                b':' => {
+                    self.at += 1;
+                    open = false;
+                    self.pseudo_class()
+                }
+                b'>' | b'+' if !open => {
+                    self.at += 1;
+                    open = true;
+                    true
+                }
+                b' ' | b'\t' | b'\n' | b'\r' | b'\x0C' => {
+                    self.skip(is_space);
+                    let mut read = true;
+                    while !open && read && self.peek() == Some(b'/') {
+                        read = self.comment();
+                        if read {
+                            self.skip(is_space);
+                        }
+                    }
+                    open |= !matches!(self.peek(), None | Some(b'>' | b'+' | b',' | b'{'));
+                    read
+                }
+                b'/' if self.text.as_bytes()[self.at..].starts_with(b"/*") => self.comment(),
+                b'*' | b'>' | b'+' | b'/' | b',' | b'{' => false,
+                _ => self.name() && std::mem::take(&mut open),
+            };
+            if !read {
+                break;
             }
+        }
+    }
+
+    /// Reads the rest of `[name='value']`.
+    fn attribute(&mut self) -> bool {
+        if self.next_is(b']') {
+            return true;
+        }
+        let _ = self.next_is(b'~') || self.next_is(b'|');
+        if !self.next_is(b'=') {
+            return false;
+        }
+        let value = match self.peek() {
+            Some(quote @ (b'\'' | b'"')) => self.string(quote),
+            Some(_) => self.name(),
+            None => false,
+        };
+        value && self.next_is(b']')
+    }
+
+    /// Reads the name of a pseudo-class; `false` for one the parser skips.
+    fn pseudo_class(&mut self) -> bool {
+        let start = self.at;
+        if !self.name() {
+            return false;
+        }
+        match &self.text[start..self.at] {
+            "first-child" | "link" | "visited" | "hover" | "active" | "focus" => true,
+            "lang" if self.next_is(b'(') => {
+                let start = self.at;
+                self.skip(|byte| byte != b')');
+                let language = self.text[start..self.at].trim();
+                self.next_is(b')') && !language.is_empty()
+            }
+            _ => false,
         }
     }
 
@@ -581,27 +745,27 @@ impl<'a> Css<'a> {
         const DECLARATION: u64 = 48;
 
         let start = self.at;
-        self.skip(|byte| byte != b'{');
-        if self.at != self.plain_brace(start) {
-            // A string or a comment holds the brace: whether the parser goes
-            // on from it depends on errors before. Take the most of the rest.
-            let rest = &self.text[start..];
-            let count = |byte| rest.bytes().filter(|&b| b == byte).count() as u64 + 1;
-            let selectors = count(b',') + count(b'{');
-            self.rules = (self.rules)
-                .saturating_add(SELECTOR * selectors + BYTE * rest.len() as u64)
-                .saturating_add(DECLARATION * selectors * count(b':'));
-            self.error(rest.len().saturating_mul(self.text.len()));
-            self.at = self.text.len();
-            return;
+        let mut selectors = 0;
+        while selectors == 0 || self.next_is(b',') {
+            // The parser reads each as a text of its own.
+            let mut selector = Css::new(&self.text[self.at..]);
+            selector.selector();
+            self.reread = self.reread.saturating_add(selector.reread);
+            self.at += selector.at;
+            self.skip(is_space);
+            selectors += 1;
         }
-        let list = &self.text[start..self.at];
+        self.skip(|byte| byte != b'{');
+        let length = (self.at - start) as u64;
         self.next_is(b'{');
-        let selectors = list.bytes().filter(|&byte| byte == b',').count() as u64 + 1;
         let declarations = self.declarations();
         self.next_is(b'}');
         self.rules = (self.rules)
-            .saturating_add(SELECTOR * selectors + BYTE * list.len() as u64)
+            .saturating_add(SELECTOR * selectors + BYTE * length)
             .saturating_add(DECLARATION * declarations * (selectors + 2));
     }
+}
+
+fn is_space(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')
 }
