@@ -431,6 +431,12 @@ pub(crate) fn get_atom(cx: Ctx, obj: Raw, atom: qjs::JSAtom) -> R<V> {
 
 /// Defines data property `key` (writable, configurable; `enumerable`).
 pub(crate) fn define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -> R<()> {
+    try_define(cx, obj, key, value, enumerable).map(|_| ())
+}
+
+/// [`define`], and whether `obj` took the property: a frozen or a sealed one
+/// refuses, with no exception.
+fn try_define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -> R<bool> {
     let mut flags = qjs::JS_PROP_WRITABLE | qjs::JS_PROP_CONFIGURABLE;
     if enumerable {
         flags |= qjs::JS_PROP_ENUMERABLE;
@@ -443,7 +449,32 @@ pub(crate) fn define(cx: Ctx, obj: Raw, key: &str, value: V, enumerable: bool) -
         qjs::JS_FreeAtom(cx, atom);
         r
     };
+    if r < 0 { Err(Throw) } else { Ok(r > 0) }
+}
+
+/// Deletes `obj`'s own property `key`, unless it is not configurable.
+pub(crate) fn delete(cx: Ctx, obj: Raw, key: &str) -> R<()> {
+    let atom = new_atom(cx, key)?;
+    // SAFETY: a live object; the atom is ours to free.
+    let r = unsafe {
+        let r = qjs::JS_DeleteProperty(cx, obj, atom, 0);
+        qjs::JS_FreeAtom(cx, atom);
+        r
+    };
     if r < 0 { Err(Throw) } else { Ok(()) }
+}
+
+/// An app's assignment to lazy global `name`: a property in place of the
+/// accessor. Throws when the accessor cannot go, rather than lose the value
+/// (on a sealed `globalThis` too, where a plain property could be assigned).
+pub(crate) fn assign_global(cx: Ctx, name: &str, value: V, enumerable: bool) -> R<()> {
+    if try_define(cx, global(cx).raw(), name, value, enumerable)? {
+        return Ok(());
+    }
+    Err(type_error(
+        cx,
+        &format!("cannot assign to {name}: globalThis is frozen or sealed"),
+    ))
 }
 
 /// `{ value, done }`.

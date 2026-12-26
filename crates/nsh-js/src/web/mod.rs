@@ -243,6 +243,11 @@ pub(crate) struct Web {
     /// By [`Class`]: prototype and constructor.
     protos: Vec<V>,
     ctors: Vec<V>,
+    /// The globals' values, in [`global_names`]' order, once one was read.
+    globals: Vec<V>,
+    /// The lazy standard globals' values (`crate::standard`), by name, once
+    /// their group is installed.
+    pub(crate) standard_globals: Vec<(&'static str, V)>,
     /// The intrinsic `Promise.prototype.then`.
     then: V,
     /// The intrinsic `%IteratorPrototype%`.
@@ -277,6 +282,8 @@ impl Web {
     pub(crate) fn free_all(&mut self) {
         self.protos.clear();
         self.ctors.clear();
+        self.globals.clear();
+        self.standard_globals.clear();
         self.then = V::undefined();
         self.iterator_proto = V::undefined();
         self.data_view.clear();
@@ -804,10 +811,18 @@ fn global_names() -> impl Iterator<Item = &'static CStr> {
         .chain([INTL])
 }
 
-/// Replaces the lazy accessors still in place with the values.
+/// Makes the globals' values and replaces the lazy accessors still in place
+/// with them, once. An app that froze or sealed `globalThis` keeps the
+/// accessors, which go on giving these same values.
 fn materialize(cx: Ctx) -> R<()> {
+    if !web(cx).globals.is_empty() {
+        return Ok(());
+    }
+    web(cx).globals = global_names()
+        .map(|name| global_value(cx, name))
+        .collect::<R<_>>()?;
     let g = js::global(cx);
-    for name in global_names() {
+    for (i, name) in global_names().enumerate() {
         // SAFETY: reading an own property's descriptor of the global.
         let accessor = unsafe {
             let atom = qjs::JS_NewAtom(cx, name.as_ptr());
@@ -826,7 +841,7 @@ fn materialize(cx: Ctx) -> R<()> {
             accessor
         };
         if accessor {
-            let value = global_value(cx, name)?;
+            let value = web(cx).globals[i].clone_ref();
             js::define(cx, g.raw(), &name.to_string_lossy(), value, false)?;
         }
     }
@@ -834,7 +849,8 @@ fn materialize(cx: Ctx) -> R<()> {
 }
 
 /// The lazy accessor of the globals: makes everything, then returns
-/// global `magic`.
+/// global `magic`. Its value, not what the global object now has: that may
+/// still be this accessor.
 unsafe extern "C" fn lazy_get(
     cx: Ctx,
     _this: Raw,
@@ -843,17 +859,12 @@ unsafe extern "C" fn lazy_get(
     magic: c_int,
     _data: *mut Raw,
 ) -> Raw {
-    let Some(name) = global_names().nth(magic as usize) else {
-        return UNDEFINED;
-    };
-    let result = (|| {
-        materialize(cx)?;
-        let g = js::global(cx);
-        js::get(cx, g.raw(), &name.to_string_lossy())
-    })();
-    match result {
-        Ok(v) => v.take(),
-        Err(Throw) => qjs::JS_EXCEPTION,
+    if let Err(Throw) = materialize(cx) {
+        return qjs::JS_EXCEPTION;
+    }
+    match web(cx).globals.get(magic as usize) {
+        Some(value) => value.clone_ref().take(),
+        None => UNDEFINED,
     }
 }
 
@@ -871,14 +882,7 @@ unsafe extern "C" fn lazy_set(
     };
     // SAFETY: QuickJS passes `argc` live arguments.
     let value = unsafe { Args::new(argc, argv) }.get(0);
-    let g = js::global(cx);
-    match js::define(
-        cx,
-        g.raw(),
-        &name.to_string_lossy(),
-        V::dup(cx, value),
-        false,
-    ) {
+    match js::assign_global(cx, &name.to_string_lossy(), V::dup(cx, value), false) {
         Ok(()) => UNDEFINED,
         Err(Throw) => qjs::JS_EXCEPTION,
     }
