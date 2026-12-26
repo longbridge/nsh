@@ -37,10 +37,15 @@ use crate::{
 /// The most operations a drawing of an SVG may hold.
 const MAX_OPS: usize = 1 << 20;
 
-/// The most `PathOp`s recorded across paths and clip paths in one SVG drawing
-/// (including replayed shared clip paths), bounding both heap allocation and
-/// replay work.
-const MAX_PATH_OPS: usize = 1 << 20;
+/// The most `PathOp`s a drawing of an SVG may store, one that several
+/// operations share counted once (64 bytes each). A document of more bytes
+/// than this may store as many as it has bytes: paths written out take more
+/// than a byte a segment, so only copies (`<use>`) are refused.
+const MAX_STORED: usize = 1 << 20;
+
+/// The most `PathOp`s a drawing of an SVG may replay, a shared path counted
+/// for each operation that draws it or clips to it: what drawing it takes.
+const MAX_REPLAYED: usize = 1 << 23;
 
 /// Colors the root's `color` may get to find the paints that inherit it
 /// (`currentColor`): the first one the document does not write.
@@ -103,7 +108,10 @@ pub fn drawing(source: &str) -> Result<Drawing, Error> {
             drawing: Drawing::default(),
             current: usvg::Color::new_rgb(r, g, b),
             clips: FxHashMap::default(),
-            path_ops: 0,
+            left: PathOpsLeft {
+                stored: MAX_STORED.max(source.len()),
+                replayed: MAX_REPLAYED,
+            },
         };
         out.view_paint(
             ViewPaint::Fit(fit),
@@ -113,8 +121,6 @@ pub fn drawing(source: &str) -> Result<Drawing, Error> {
             out.transform(back);
         }
         out.group(tree.root(), 1.0)?;
-        out.drawing.ops.shrink_to_fit();
-        out.drawing.view_paints.shrink_to_fit();
         Ok(out.drawing)
     })
 }
@@ -169,8 +175,32 @@ struct Recorder {
     /// shared `userSpaceOnUse` `<clipPath>` is materialized once and shared via
     /// `Arc<[PathOp]>` across groups.
     clips: FxHashMap<usize, (Path, FillRule)>,
-    /// Total `PathOp`s emitted across paths and clip paths so far.
-    path_ops: usize,
+    left: PathOpsLeft,
+}
+
+/// How many more `PathOp`s a drawing may hold.
+struct PathOpsLeft {
+    /// Of [`MAX_STORED`].
+    stored: usize,
+    /// Of [`MAX_REPLAYED`].
+    replayed: usize,
+}
+
+impl PathOpsLeft {
+    /// Takes `count` new ones.
+    fn store(&mut self, count: usize) -> Result<(), Error> {
+        self.stored = self.stored.checked_sub(count).ok_or(Error::TooManyNodes)?;
+        self.replay(count)
+    }
+
+    /// Takes `count` stored ones that are replayed once more.
+    fn replay(&mut self, count: usize) -> Result<(), Error> {
+        self.replayed = self
+            .replayed
+            .checked_sub(count)
+            .ok_or(Error::TooManyNodes)?;
+        Ok(())
+    }
 }
 
 impl Recorder {
@@ -237,7 +267,7 @@ impl Recorder {
         }
         let key = clip as *const usvg::ClipPath as usize;
         let (path, rule) = if let Some((path, rule)) = self.clips.get(&key) {
-            consume_path_ops(&mut self.path_ops, path.len())?;
+            self.left.replay(path.len())?;
             (path.clone(), *rule)
         } else {
             let mut ops = Vec::new();
@@ -247,7 +277,7 @@ impl Recorder {
                 clip.transform(),
                 &mut ops,
                 &mut rules,
-                &mut self.path_ops,
+                &mut self.left,
             )?;
             let rule = match rules[..] {
                 [rule] => rule,
@@ -321,18 +351,18 @@ impl Recorder {
         self.op(CanvasOp::LineDashOffset(Num::Const(stroke.dashoffset())));
     }
 
-    /// Materializes `data` once into `shared`, charging the replay `path_ops`
-    /// budget for every emitted paint operation while reusing the `Arc<[PathOp]>`.
+    /// Materializes `data` once into `shared`, charging
+    /// [`MAX_REPLAYED`] for every operation that draws it.
     fn emit_path(
         &mut self,
         data: &tiny_skia_path::Path,
         shared: &mut Option<Path>,
     ) -> Result<Path, Error> {
         if let Some(path) = shared.as_ref() {
-            consume_path_ops(&mut self.path_ops, path.len())?;
+            self.left.replay(path.len())?;
             Ok(path.clone())
         } else {
-            let path = path_ops(data, &mut self.path_ops)?;
+            let path = path_ops(data, &mut self.left)?;
             *shared = Some(path.clone());
             Ok(path)
         }
@@ -395,7 +425,7 @@ impl Recorder {
                     let local = data
                         .clone()
                         .transform(back)
-                        .map(|p| path_ops(&p, &mut self.path_ops))
+                        .map(|p| path_ops(&p, &mut self.left))
                         .transpose()?;
                     self.op(CanvasOp::Save);
                     self.transform(ts);
@@ -563,14 +593,6 @@ fn composite(mode: usvg::BlendMode) -> Option<Composite> {
     })
 }
 
-fn consume_path_ops(used: &mut usize, add: usize) -> Result<(), Error> {
-    *used = used.saturating_add(add);
-    if *used > MAX_PATH_OPS {
-        return Err(Error::TooManyNodes);
-    }
-    Ok(())
-}
-
 /// The shapes of a clip path's `group`, mapped by `ts`, appended to `ops`
 /// with their clip rules.
 fn collect_clip(
@@ -578,15 +600,15 @@ fn collect_clip(
     ts: tiny_skia_path::Transform,
     ops: &mut Vec<PathOp>,
     rules: &mut Vec<FillRule>,
-    used: &mut usize,
+    left: &mut PathOpsLeft,
 ) -> Result<(), Error> {
     let ts = ts.pre_concat(group.transform());
     for node in group.children() {
         match node {
-            usvg::Node::Group(g) => collect_clip(g, ts, ops, rules, used)?,
+            usvg::Node::Group(g) => collect_clip(g, ts, ops, rules, left)?,
             usvg::Node::Path(p) if p.is_visible() => {
                 if let Some(data) = p.data().clone().transform(ts) {
-                    append_path(&data, ops, used)?;
+                    append_path(&data, ops, left)?;
                     rules.push(p.fill().map_or(FillRule::NonZero, |f| fill_rule(f.rule())));
                 }
             }
@@ -596,20 +618,20 @@ fn collect_clip(
     Ok(())
 }
 
-fn path_ops(data: &tiny_skia_path::Path, used: &mut usize) -> Result<Path, Error> {
+fn path_ops(data: &tiny_skia_path::Path, left: &mut PathOpsLeft) -> Result<Path, Error> {
     let mut ops = Vec::new();
-    append_path(data, &mut ops, used)?;
+    append_path(data, &mut ops, left)?;
     Ok(ops.into())
 }
 
 fn append_path(
     data: &tiny_skia_path::Path,
     ops: &mut Vec<PathOp>,
-    used: &mut usize,
+    left: &mut PathOpsLeft,
 ) -> Result<(), Error> {
     use tiny_skia_path::PathSegment as S;
     let count = data.verbs().len();
-    consume_path_ops(used, count)?;
+    left.store(count)?;
     ops.reserve(count);
     let n = |v: f32| Num::Const(v);
     for segment in data.segments() {

@@ -1421,7 +1421,7 @@ mod as_drawing {
     }
 
     /// A shared `userSpaceOnUse` `<clipPath>` referenced across `<use>` groups
-    /// is deduplicated via `Arc<[PathOp]>`, bounded by `MAX_PATH_OPS`, and
+    /// is deduplicated via `Arc<[PathOp]>`, bounded by `MAX_STORED` and `MAX_REPLAYED`, and
     /// accounted for by `drawings::cost()`.
     #[test]
     fn svg_drawing_dedups_and_bounds_shared_clip_path_ops_and_cache_cost() {
@@ -1451,7 +1451,7 @@ mod as_drawing {
             )
         };
 
-        // 2,000 segments × 3^5 (243) groups = ~486k emitted PathOps (within 1M cap):
+        // 2,000 segments × 3^5 (243) groups = ~486k emitted PathOps:
         // succeeds, deduplicates all 243 clips onto one shared `Arc<[PathOp]>`,
         // and reports accurate cache cost charging that shared clip exactly once.
         let within_cap = make_dag(2_000, 5);
@@ -1510,35 +1510,54 @@ mod as_drawing {
             "cache cost {single_cost} must include path bytes {single_path_bytes}"
         );
 
-        // 10,000 segments × 3^5 (243) groups = 2.43M emitted PathOps (> 1M cap):
-        // rejected with `Error::TooManyNodes` instead of blowing memory/replay budget.
-        let over_cap = make_dag(10_000, 5);
-        let err = drawing(&over_cap).unwrap_err();
+        // 10,000 segments x 243 groups replay 2.43M PathOps but store one
+        // clip path: drawn. 40,000 segments replay 9.7M: refused.
+        assert!(drawing(&make_dag(10_000, 5)).is_ok());
+        let err = drawing(&make_dag(40_000, 5)).unwrap_err();
         assert!(matches!(err, Error::TooManyNodes), "{err}");
 
-        // Fill + stroke replays the path twice (2 × 600,001 > 1M cap) and must
-        // be rejected, while a fill-only stretched radial gradient emits only
-        // the transformed path once (600,001 <= 1M cap) and must succeed.
-        let mut half_cap_d = String::from("M0 0");
-        for i in 0..600_000 {
-            let x = (i % 10) + 1;
-            let y = if i == 0 { 2 } else { 1 };
-            half_cap_d.push_str(&format!(" L{x} {y}"));
-        }
-        let fill_and_stroke = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="{half_cap_d}" fill="red" stroke="black"/></svg>"##
-        );
+        // `<use>` copies a path's segments: 6,000 x 243 store 1.46M. A fill and
+        // a stroke share one copy, and a stretched radial gradient stores only
+        // the transformed one: 3,000 x 243 store 729k either way.
+        let copied = |segments: usize, paint: &str| {
+            let d = "l1 1-1 2".repeat(segments / 2);
+            let mut defs = format!(
+                r##"<radialGradient id="rg"><stop offset="0" stop-color="red"/><stop offset="1" stop-color="blue"/></radialGradient><g id="g0"><path d="M0 0{d}" {paint}/></g>"##
+            );
+            for level in 1..=5 {
+                let used = format!(r##"<use href="#g{}"/>"##, level - 1).repeat(3);
+                defs.push_str(&format!(r##"<g id="g{level}">{used}</g>"##));
+            }
+            drawing(&format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs>{defs}</defs><use href="#g5"/></svg>"##
+            ))
+        };
         assert!(matches!(
-            drawing(&fill_and_stroke),
+            copied(6_000, r##"fill="red""##),
             Err(Error::TooManyNodes)
         ));
+        assert!(copied(3_000, r##"fill="red" stroke="black""##).is_ok());
+        assert!(copied(3_000, r##"fill="url(#rg)""##).is_ok());
+    }
 
-        let stretched_radial = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><radialGradient id="rg"><stop offset="0%" stop-color="red"/><stop offset="100%" stop-color="blue"/></radialGradient></defs><path d="{half_cap_d}" fill="url(#rg)"/></svg>"##
+    /// A large document that repeats nothing is drawn, however many segments
+    /// it writes out: the limit on stored segments grows with its length.
+    #[test]
+    fn svg_drawing_keeps_large_documents_without_repeats() {
+        let line = format!(r##"<path d="M0 0{}"/>"##, "l1 1-1 2".repeat(1_000));
+        let map = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><g fill="red" stroke="black">{}</g></svg>"##,
+            line.repeat(600)
         );
-        assert!(
-            drawing(&stretched_radial).is_ok(),
-            "stretched radial gradient fill should not double-charge unused original path"
-        );
+        let stored: usize = drawing(&map)
+            .unwrap()
+            .ops
+            .iter()
+            .map(|op| match op {
+                CanvasOp::Fill(Some(p), _) => p.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(stored > 1 << 20, "{stored}");
     }
 }
