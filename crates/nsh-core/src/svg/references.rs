@@ -11,7 +11,7 @@ use std::{collections::HashMap, ops::Range};
 
 use resvg::usvg::roxmltree::{Attribute, Document, NS_XML_URI, Node, NodeId};
 
-use super::{XLINK_NS, href};
+use super::{SVG_NS, XLINK_NS, href};
 
 /// The resource elements whose content usvg lays out away from where it is
 /// written.
@@ -356,7 +356,7 @@ impl<'a, 'input> References<'a, 'input> {
 fn is_read(attribute: &Attribute<'_, '_>) -> bool {
     matches!(
         attribute.namespace(),
-        None | Some("http://www.w3.org/2000/svg" | XLINK_NS | NS_XML_URI)
+        None | Some(SVG_NS | XLINK_NS | NS_XML_URI)
     )
 }
 

@@ -54,6 +54,7 @@ mod drawing;
 pub(crate) mod drawings;
 mod fonts;
 mod layers;
+mod limits;
 mod nesting;
 mod references;
 mod sniff;
@@ -88,7 +89,10 @@ pub const MAX_TEXT_CHARS: usize = 64 * 1024;
 /// recurses through several of the walk's frames, so it must stop sooner.
 const MAX_DEPTH: u32 = 1024;
 
-/// The namespace of `xlink:href`.
+/// The namespace of SVG elements.
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+
+/// The xlink namespace, for `xlink:href`.
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
 /// The longest side of a raster, in pixels: a sanity limit, as large as
@@ -135,7 +139,8 @@ pub enum Error {
     /// The bytes are no SVG document: not UTF-8, malformed XML or gzip
     /// data, or a root that is not `<svg>`; what the parser said.
     Invalid(String),
-    /// The document is larger than [`MAX_BYTES`] (a `.svgz` once inflated).
+    /// The document is larger than [`MAX_BYTES`] (a `.svgz` once inflated), or
+    /// its XML entities repeat too much text.
     TooLarge,
     /// The document holds more than [`MAX_TEXT_CHARS`] characters of text.
     TooMuchText,
@@ -153,7 +158,10 @@ pub enum Error {
     /// Walking or drawing it would visit more nodes than a document may
     /// hold, or nest deeper than 1024 elements or than its references may
     /// lead: a `<use>` target counts at each use, and shared patterns, masks
-    /// and clip paths count each time they are drawn.
+    /// and clip paths count each time they are drawn. Also an element of more
+    /// than 1024 attributes, more or longer namespaces than a drawing needs,
+    /// and styles that take the CSS parser seconds. Its [`drawing`] may also
+    /// exceed the limit on path segments stored or replayed.
     TooManyNodes,
     /// The parser or the renderer panicked on it.
     Panicked,
@@ -165,7 +173,8 @@ impl fmt::Display for Error {
             Error::Invalid(reason) => write!(f, "invalid SVG: {reason}"),
             Error::TooLarge => write!(
                 f,
-                "the SVG document is larger than {} MiB (a .svgz once inflated)",
+                "the SVG document is larger than {} MiB (a .svgz once inflated), or its entities \
+                 repeat too much text",
                 MAX_BYTES >> 20
             ),
             Error::TooMuchText => write!(
@@ -184,8 +193,9 @@ impl fmt::Display for Error {
             ),
             Error::TooManyNodes => write!(
                 f,
-                "walking or drawing the SVG would visit more than {} nodes, or nest more than \
-                 {MAX_DEPTH} elements deep",
+                "walking or drawing the SVG would visit more than {} nodes or too many path \
+                 segments, or nest more than {MAX_DEPTH} elements deep, or its attributes, \
+                 namespaces or styles take too long to read",
                 layers::MAX_VISITS
             ),
             Error::Panicked => write!(f, "the SVG renderer panicked on this document"),
@@ -394,9 +404,11 @@ fn parse(doc: roxmltree::Document<'_>, text: &str) -> Result<usvg::Tree, Error> 
 }
 
 /// Parses an SVG for a canvas drawing, which drops text, without loading the
-/// system fonts.
+/// system fonts. `text` is one that [`guarded`] checked, but for an attribute.
 pub(crate) fn parse_drawing(text: &str) -> Result<usvg::Tree, Error> {
-    parse_text(text, &usvg::Options::default(), &resolvers())
+    let doc = xml_checked(text)?;
+    check_text(&doc)?;
+    parse_tree(doc, text, &usvg::Options::default(), &resolvers())
 }
 
 /// The document's text, decompressed and validated: a `.svgz` is inflated.
@@ -420,14 +432,7 @@ fn parse_with(
     options: &usvg::Options,
     resolvers: &usvg::Resolvers<'_>,
 ) -> Result<usvg::Tree, Error> {
-    parse_text(&text_of(bytes)?, options, resolvers)
-}
-
-fn parse_text(
-    text: &str,
-    options: &usvg::Options,
-    resolvers: &usvg::Resolvers<'_>,
-) -> Result<usvg::Tree, Error> {
+    let text = &*text_of(bytes)?;
     let doc = xml(text)?;
     check_text(&doc)?;
     parse_tree(doc, text, options, resolvers)
@@ -453,7 +458,7 @@ fn parse_tree(
         None => side.given(convert(&doc, options, resolvers)?.size()),
     };
     let completed = side.completed(text, given);
-    let doc = xml(&completed)?;
+    let doc = xml_checked(&completed)?;
     check_text(&doc)?;
     convert(&doc, options, resolvers)
 }
@@ -975,8 +980,10 @@ impl<'a, 'input> TextScan<'a, 'input> {
 }
 
 /// The id a `<use>`, `<tref>` or resource `href` refers to, when it is in
-/// this document. usvg takes `href` before `xlink:href`, and the reverse for a
-/// `<tref>`, then parses the value as an IRI: spaces around it are ignored and the id runs to the first space.
+/// this document. usvg takes `href` before `xlink:href`; for a `<tref>` it takes
+/// `xlink:href` first, then the first `href` in any namespace. It parses the
+/// value as an IRI: spaces around it are ignored and the id runs to the first
+/// space.
 fn href<'a, 'input>(node: roxmltree::Node<'a, 'input>) -> Option<&'a str> {
     let value = |namespace| {
         node.attributes()
@@ -1002,7 +1009,20 @@ fn iri(value: &str) -> Option<&str> {
     Some(id)
 }
 
+/// Parses the document's XML. What simplecss would take for its styles is
+/// checked here, as [`Nesting`] reads them before usvg does.
 fn xml(text: &str) -> Result<roxmltree::Document<'_>, Error> {
+    if limits::is_short(text) {
+        return xml_checked(text);
+    }
+    limits::check_xml(text)?;
+    let doc = xml_checked(text)?;
+    limits::check_css(&doc)?;
+    Ok(doc)
+}
+
+/// Parses XML whose text [`xml`] checked, before an attribute was added to it.
+fn xml_checked(text: &str) -> Result<roxmltree::Document<'_>, Error> {
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
         ..roxmltree::ParsingOptions::default()
