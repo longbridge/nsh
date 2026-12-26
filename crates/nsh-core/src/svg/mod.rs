@@ -27,9 +27,11 @@
 //! [`MAX_LAYER_PIXELS`] at once by a conservative estimate made before
 //! drawing (`layers.rs`). The text limit applies before usvg lays the text
 //! out, which it does while parsing; the system font database is scanned only
-//! when a document lays out text. A panic in the parser or the renderer is an
-//! [`Error`] too: the backends call these functions where an unwinding panic
-//! would abort the process (GCD blocks, JNI functions).
+//! when a document lays out text, and the installed fonts are searched for a
+//! character the text's font lacks a few times in a process (`fonts.rs`). A
+//! panic in the parser or the renderer is an [`Error`] too: the backends call
+//! these functions where an unwinding panic would abort the process (GCD
+//! blocks, JNI functions).
 //!
 //! Sizes are in points: a CSS pixel of the SVG (its root `width` / `height`,
 //! else its `viewBox`) is one point. Icons and logos carry a `viewBox`; one
@@ -50,6 +52,7 @@ use crate::geometry::{DevicePixels, Points, Size};
 mod drawing;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod drawings;
+mod fonts;
 mod layers;
 mod nesting;
 mod sniff;
@@ -339,9 +342,9 @@ const TEXT_FAMILIES: &[&str] = &[
     "Times New Roman",
 ];
 
-/// [`SYSTEM_FONTS`] as usvg takes them, indexed once.
-static FONTS: std::sync::LazyLock<usvg::FontdbResolver> =
-    std::sync::LazyLock::new(|| usvg::FontdbResolver::new(|| SYSTEM_FONTS.clone()));
+/// What is known of [`SYSTEM_FONTS`], for every document.
+static FONTS: std::sync::LazyLock<fonts::Fonts> =
+    std::sync::LazyLock::new(|| fonts::Fonts::new(|| SYSTEM_FONTS.clone()));
 
 /// The safe resolvers: `<image>` `href`s that are not inline raster `data:`
 /// never load (and the default options name no resources directory). A canvas
@@ -351,8 +354,10 @@ static FONTS: std::sync::LazyLock<usvg::FontdbResolver> =
 /// still resolve to nothing. A nested SVG would hide its own tree and images
 /// from [`layers`]' budget and from [`MAX_BYTES`], so it is refused rather
 /// than drawn unbounded.
-fn resolvers(with_text: bool) -> usvg::Resolvers<'static> {
-    let mut resolvers = usvg::Resolvers {
+///
+/// They have no fonts: [`parse`] adds those of its document.
+fn resolvers<'a>() -> usvg::Resolvers<'a> {
+    usvg::Resolvers {
         image_href: usvg::ImageHrefResolver {
             resolve_data: Box::new(|mime, data, _, _| match mime {
                 // Only the MIME the document declares: sniffing a
@@ -367,26 +372,27 @@ fn resolvers(with_text: bool) -> usvg::Resolvers<'static> {
             resolve_string: Box::new(|_, _, _| None),
         },
         ..usvg::Resolvers::default()
-    };
-    // Loading the system fonts maps every font file; a document with no text
-    // (an icon, a logo) must not pay that on its first parse.
-    if with_text {
-        resolvers.font = &*FONTS;
     }
-    resolvers
 }
 
 /// Parses the SVG `doc`, whose text is `text`, loading the system fonts only
 /// when the document actually lays out text.
 fn parse(doc: roxmltree::Document<'_>, text: &str) -> Result<usvg::Tree, Error> {
     let has_text = check_text(&doc)?;
-    parse_tree(doc, text, &usvg::Options::default(), &resolvers(has_text))
+    let fonts = fonts::DocumentFonts::new(&FONTS);
+    let mut resolvers = resolvers();
+    // Loading the system fonts maps every font file; a document with no text
+    // (an icon, a logo) must not pay that on its first parse.
+    if has_text {
+        resolvers.font = &fonts;
+    }
+    parse_tree(doc, text, &usvg::Options::default(), &resolvers)
 }
 
 /// Parses an SVG for a canvas drawing, which drops text, without loading the
 /// system fonts.
 pub(crate) fn parse_drawing(text: &str) -> Result<usvg::Tree, Error> {
-    parse_text(text, &usvg::Options::default(), &resolvers(false))
+    parse_text(text, &usvg::Options::default(), &resolvers())
 }
 
 /// The document's text, decompressed and validated: a `.svgz` is inflated.

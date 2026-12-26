@@ -398,7 +398,7 @@ fn svg_safety_file_hrefs_are_not_read() {
         in_dir(usvg::Resolvers::default()),
         "the sentinel is reachable relatively"
     );
-    assert!(!in_dir(resolvers(false)), "the resolver reads nothing");
+    assert!(!in_dir(resolvers()), "the resolver reads nothing");
     assert!(
         transparent(&rasterize(&relative, 10).unwrap()),
         "relative path"
@@ -476,7 +476,7 @@ fn svg_safety_gif_area_uses_the_frame_not_the_screen() {
         encoder.write_frame(&frame).unwrap();
     }
     let doc = image_href(&data_uri("image/gif", &bytes));
-    let tree = parse_with(&doc, &usvg::Options::default(), &super::resolvers(false)).unwrap();
+    let tree = parse_with(&doc, &usvg::Options::default(), &super::resolvers()).unwrap();
     let pixels = super::layers::peak(&tree, tiny_skia::Transform::identity(), (10, 10)).unwrap();
     // 1000x1000 at 9 bytes a pixel is 2.25M layer pixels.
     assert!(pixels >= 2_250_000.0, "{pixels}");
@@ -996,7 +996,7 @@ fn svg_a_glow_over_a_4k_canvas_draws() {
     let tree = parse_with(
         doc.as_bytes(),
         &usvg::Options::default(),
-        &super::resolvers(false),
+        &super::resolvers(),
     )
     .unwrap();
     let pixels =
@@ -1858,7 +1858,7 @@ fn svg_text_draws_with_the_font_database() {
     let fonts = usvg::FontdbResolver::new(move || fontdb);
     let resolvers = usvg::Resolvers {
         font: &fonts,
-        ..resolvers(false)
+        ..resolvers()
     };
     let options = usvg::Options {
         font_family: "Pacifico".into(),
