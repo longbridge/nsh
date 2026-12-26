@@ -110,6 +110,12 @@ fn format_number(n: f64) -> String {
     }
 }
 
+/// Most cells (`rows × columns`) [`DataTableRows::from_js`] allocates across
+/// its dense columns, matching the JS entry budget (`1 << 20`) so a sparse
+/// array or wide row cannot multiply a small JS payload into gigabytes on the
+/// Rust heap.
+const MAX_TABLE_CELLS: usize = 1 << 20;
+
 /// The rows of a table: columns of cells by field name and by position.
 #[derive(Debug, Clone, Default)]
 pub struct DataTableRows {
@@ -219,6 +225,17 @@ impl DataTableRows {
         h.finish()
     }
 
+    fn check_cell_budget(&self, total_columns: usize) -> Result<(), PropError> {
+        let total_cells = total_columns.checked_mul(self.len);
+        if total_cells.is_none_or(|n| n > MAX_TABLE_CELLS) {
+            return Err(PropError(format!(
+                "table data exceeds the maximum of {MAX_TABLE_CELLS} cells ({} rows × {total_columns} columns)",
+                self.len
+            )));
+        }
+        Ok(())
+    }
+
     fn named_column(&mut self, key: &str) -> &mut Vec<Cell> {
         let at = match self.names.get(key) {
             Some(&at) => at,
@@ -231,11 +248,55 @@ impl DataTableRows {
         &mut self.named[at]
     }
 
+    fn try_named_column(&mut self, key: &str) -> Result<&mut Vec<Cell>, PropError> {
+        let at = match self.names.get(key) {
+            Some(&at) => at,
+            None => {
+                let total_columns = self
+                    .named
+                    .len()
+                    .checked_add(self.indexed.len())
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or_else(|| {
+                        PropError(format!(
+                            "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
+                        ))
+                    })?;
+                self.check_cell_budget(total_columns)?;
+                self.named.push(vec![Cell::Empty; self.len]);
+                self.names.insert(key.to_owned(), self.named.len() - 1);
+                self.named.len() - 1
+            }
+        };
+        Ok(&mut self.named[at])
+    }
+
+    #[cfg(test)]
     fn indexed_column(&mut self, position: usize) -> &mut Vec<Cell> {
         while self.indexed.len() <= position {
             self.indexed.push(vec![Cell::Empty; self.len]);
         }
         &mut self.indexed[position]
+    }
+
+    fn try_indexed_column(&mut self, position: usize) -> Result<&mut Vec<Cell>, PropError> {
+        if position >= self.indexed.len() {
+            let new_indexed = position.checked_add(1).ok_or_else(|| {
+                PropError(format!(
+                    "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
+                ))
+            })?;
+            let total_columns = self.named.len().checked_add(new_indexed).ok_or_else(|| {
+                PropError(format!(
+                    "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
+                ))
+            })?;
+            self.check_cell_budget(total_columns)?;
+            while self.indexed.len() <= position {
+                self.indexed.push(vec![Cell::Empty; self.len]);
+            }
+        }
+        Ok(&mut self.indexed[position])
     }
 
     /// Rows made of `rows`, each a list of cells by position.
@@ -331,20 +392,57 @@ impl RowCells {
 }
 
 impl DataTableRows {
-    /// Puts `cells` in row `r`.
-    fn put(&mut self, r: usize, cells: &RowCells) {
+    /// Puts `cells` in row `r`, refusing dense allocations past [`MAX_TABLE_CELLS`].
+    fn try_put(&mut self, r: usize, cells: &RowCells) -> Result<(), PropError> {
         match cells {
             RowCells::Array(cells) => {
+                if let Some(max_col) = cells.iter().map(|(c, _)| *c).max()
+                    && max_col >= self.indexed.len()
+                {
+                    let new_indexed = max_col.checked_add(1).ok_or_else(|| {
+                        PropError(format!(
+                            "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
+                        ))
+                    })?;
+                    let total_columns =
+                        self.named.len().checked_add(new_indexed).ok_or_else(|| {
+                            PropError(format!(
+                                "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
+                            ))
+                        })?;
+                    self.check_cell_budget(total_columns)?;
+                }
                 for (c, cell) in cells {
-                    self.indexed_column(*c)[r] = cell.clone();
+                    self.try_indexed_column(*c)?[r] = cell.clone();
                 }
             }
             RowCells::Object(cells) => {
+                // Pre-check all newly introduced columns before allocating any
+                // dense column vector, so a wide first row on a huge sparse
+                // array allocates zero column buffers before failing.
+                let new_cols = cells
+                    .iter()
+                    .filter(|(key, _)| !self.names.contains_key(key.as_str()))
+                    .count();
+                if new_cols > 0 {
+                    let total_columns = self
+                        .named
+                        .len()
+                        .checked_add(self.indexed.len())
+                        .and_then(|n| n.checked_add(new_cols))
+                        .ok_or_else(|| {
+                            PropError(format!(
+                                "table data exceeds the maximum of {MAX_TABLE_CELLS} cells"
+                            ))
+                        })?;
+                    self.check_cell_budget(total_columns)?;
+                }
                 for (key, cell) in cells {
-                    self.named_column(key)[r] = cell.clone();
+                    self.try_named_column(key)?[r] = cell.clone();
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -449,7 +547,7 @@ impl JsValue for DataTableRows {
                     (JsKind::Array | JsKind::Object, None) => Rc::new(RowCells::read(row)?),
                     _ => continue,
                 };
-                data.put(r, &cells);
+                data.try_put(r, &cells)?;
             }
             if let Some(cache) = &mut cache {
                 cache.evict();
@@ -576,18 +674,24 @@ mod tests {
             len: 3,
             ..Default::default()
         };
-        mixed.put(0, &RowCells::Array(vec![(0, Cell::Text("Fig".into()))]));
-        mixed.put(
-            1,
-            &RowCells::Object(vec![
-                ("name".into(), Cell::Text("Apple".into())),
-                ("price".into(), Cell::Number(1.0)),
-            ]),
-        );
-        mixed.put(
-            2,
-            &RowCells::Object(vec![("price".into(), Cell::Number(2.0))]),
-        );
+        mixed
+            .try_put(0, &RowCells::Array(vec![(0, Cell::Text("Fig".into()))]))
+            .unwrap();
+        mixed
+            .try_put(
+                1,
+                &RowCells::Object(vec![
+                    ("name".into(), Cell::Text("Apple".into())),
+                    ("price".into(), Cell::Number(1.0)),
+                ]),
+            )
+            .unwrap();
+        mixed
+            .try_put(
+                2,
+                &RowCells::Object(vec![("price".into(), Cell::Number(2.0))]),
+            )
+            .unwrap();
 
         assert_eq!(mixed.cell(0, "name", 0).text(), "Fig");
         assert_eq!(mixed.cell(0, "price", 1), &Cell::Empty);
@@ -597,5 +701,92 @@ mod tests {
         assert_eq!(mixed.cell(2, "name", 0), &Cell::Empty);
         assert_eq!(mixed.cell(2, "price", 1), &Cell::Number(2.0));
         assert_eq!(mixed.cell(2, "missing", 0), &Cell::Empty);
+    }
+
+    #[test]
+    fn sparse_wide_rows_are_rejected_before_allocating_past_cell_cap() {
+        // Repro from #8140: 400 keys on row 0 of a 10,000-row sparse array (4M cells > cap).
+        let mut data = DataTableRows {
+            len: 10_000,
+            ..Default::default()
+        };
+        let wide_obj = RowCells::Object(
+            (0..400)
+                .map(|i| (format!("c{i}"), Cell::Number(1.0)))
+                .collect(),
+        );
+        let err = data.try_put(0, &wide_obj).unwrap_err();
+        assert!(err.0.contains("maximum"), "{err}");
+        assert!(
+            data.named.is_empty(),
+            "must reject before allocating columns"
+        );
+
+        // Huge sparse array with a single populated wide row (500,000 × 4,096 would be ~45.8 GiB).
+        let mut huge = DataTableRows {
+            len: 500_000,
+            ..Default::default()
+        };
+        let huge_obj = RowCells::Object(
+            (0..4_096)
+                .map(|i| (format!("k{i}"), Cell::Number(1.0)))
+                .collect(),
+        );
+        assert!(huge.try_put(0, &huge_obj).is_err());
+        assert!(huge.named.is_empty());
+
+        // Sparse array row with a high column index (10,000 × 201 > cap).
+        let mut sparse_arr = DataTableRows {
+            len: 10_000,
+            ..Default::default()
+        };
+        assert!(
+            sparse_arr
+                .try_put(0, &RowCells::Array(vec![(200, Cell::Number(1.0))]))
+                .is_err()
+        );
+        assert!(sparse_arr.indexed.is_empty());
+
+        // Overflowing row count × column count must not wrap or panic.
+        let mut overflow = DataTableRows {
+            len: usize::MAX,
+            ..Default::default()
+        };
+        assert!(
+            overflow
+                .try_put(0, &RowCells::Object(vec![("a".into(), Cell::Number(1.0))]))
+                .is_err()
+        );
+        assert!(
+            overflow
+                .try_put(0, &RowCells::Array(vec![(0, Cell::Number(1.0))]))
+                .is_err()
+        );
+
+        // Exact cap (1,024 × 1,024 = 1,048,576) succeeds; adding 1 more column fails.
+        let mut at_cap = DataTableRows {
+            len: 1_024,
+            ..Default::default()
+        };
+        let cap_obj = RowCells::Object(
+            (0..1_024)
+                .map(|i| (format!("c{i}"), Cell::Number(1.0)))
+                .collect(),
+        );
+        at_cap.try_put(0, &cap_obj).unwrap();
+        assert_eq!(at_cap.named.len(), 1_024);
+        assert!(
+            at_cap
+                .try_put(
+                    0,
+                    &RowCells::Object(vec![("extra".into(), Cell::Number(1.0))]),
+                )
+                .is_err()
+        );
+        assert!(
+            at_cap
+                .try_put(0, &RowCells::Array(vec![(0, Cell::Number(1.0))]))
+                .is_err()
+        );
     }
 }
