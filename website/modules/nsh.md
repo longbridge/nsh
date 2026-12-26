@@ -2864,16 +2864,18 @@ the app's `network` capability grants or, on Android, a MediaStore item (`conten
 `mediaLibrary`), or from a sound file's bytes (a `Uint8Array` the app made or downloaded; in
 Rust also bytes it embeds, `load_sound(include_bytes!("tick.wav"))`), and decodes it into memory. The bytes' format
 (WAV, AAC, MP3, ...) is read from the bytes themselves. A source the engine loaded already is shared, and so are equal
-bytes: two components loading the same click cost one decode. The sound is freed by `dispose()`, or when what loaded it goes (a
-component unmounts). A sound is at most 8 MB encoded and 5 seconds long, and an app holds at most 64 sounds and 16 MB
-of decoded audio at once; past them `load` rejects with `code` `"ERR_NSH_QUOTA_EXCEEDED"`. Longer audio is an
-`AudioPlayer`'s.
+bytes: two components loading the same click cost one decode. `dispose()` stops the sound's plays and frees it,
+unless another `Sound` holds the same source. It is also freed when nothing refers to it any more or what loaded it
+goes (a component unmounts), after the plays under way end: `Sound.load(src).then((s) => s.play())` is heard whole.
+A sound is at most 8 MB encoded and 5 seconds long, and an app holds at most 64 sounds and 16 MB of decoded audio at
+once; past them `load` rejects with `code` `"ERR_NSH_QUOTA_EXCEEDED"`. Longer audio is an `AudioPlayer`'s.
 
 ### Sound.play
 
 Starts a play over the ones playing (up to 32 at once; past them the oldest stops) at `volume` (0 to 1) and `rate`
 (0.5 to 2; the pitch goes with it). It returns nothing and never fails for a device that is muted or has no output:
-that is silence. A value out of range throws a `RangeError`. `stop()` stops every play of the sound.
+that is silence. A value out of range throws a `RangeError`. `stop()` stops every play of the sound. In Rust, dropping
+the last `Sound` over a source lets its plays end; call `stop()` first to cut them.
 
 ```tsx
 import { Sound, View } from "nsh";
