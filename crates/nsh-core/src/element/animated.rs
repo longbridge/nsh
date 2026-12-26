@@ -802,7 +802,7 @@ impl Spring {
 
     /// The damping ratio and the natural angular frequency (radians per
     /// second); `None` when it never settles.
-    pub(crate) fn oscillator(self) -> Option<(f32, f32)> {
+    fn oscillator(self) -> Option<(f32, f32)> {
         let Spring {
             stiffness,
             damping,
@@ -842,23 +842,6 @@ const SETTLE: f32 = 6.907_755;
 /// How close to 1 a damping ratio is taken as critical, where the
 /// underdamped and overdamped forms divide by almost 0.
 const CRITICAL: f32 = 1e-3;
-
-/// How far (in ms, times the speed) a value that left its target at a unit
-/// of speed is from it `t` ms later, on a spring of the damping ratio
-/// `zeta` and natural angular frequency `omega` (per ms): what a starting
-/// speed adds to the motion from rest.
-pub(crate) fn spring_carry(zeta: f32, omega: f32, t: f32) -> f32 {
-    if (zeta - 1.0).abs() < CRITICAL {
-        return t * (-omega * t).exp();
-    }
-    if zeta < 1.0 {
-        let wd = omega * (1.0 - zeta * zeta).sqrt();
-        return (-zeta * omega * t).exp() * (wd * t).sin() / wd;
-    }
-    let root = omega * (zeta * zeta - 1.0).sqrt();
-    let (slow, fast) = (zeta * omega - root, zeta * omega + root);
-    ((-slow * t).exp() - (-fast * t).exp()) / (fast - slow)
-}
 
 /// The values `driver` moves a value through from `from`, one per frame at
 /// `fps` (1 to 1000), until it ends: the exact curve the graph runs.

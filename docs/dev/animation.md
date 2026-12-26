@@ -165,8 +165,7 @@
   and after), the way it draws an animated `color`, so no frame typesets the text again; `nsh_core::animation::Animator` holds the graph with its bindings to views, gestures and scroll views
   and hands each bound view its `AnimValues`.
 - **Style transitions on a spring** (`Transition::spring`: `transitionTimingFunction: "spring(k, c, m)"`, the class
-  `ease-spring-[k,c,m]`, `Styled::ease_spring`): the same `Spring` a layout spring takes, released at rest (but see
-  the next item), lasting
+  `ease-spring-[k,c,m]`, `Styled::ease_spring`): the same `Spring` a layout spring takes, released at rest, lasting
   `Spring::settle_ms` (`Transition::run_ms`, which `transition::restyle` / `recolor`, the exit's
   `ElementRef::transition_time` and the platforms time by; `transitionDuration` is not used). The desktops step
   `Spring::progress` (`Curve::Physical`); iOS gives the physics to a `CASpringAnimation` per layer property (sublayer
@@ -174,12 +173,6 @@
   overshoot); Android interpolates the closed form in `Effects.transitionInterpolator` over the settle time it is
   sent; the web a CSS `linear()` of its samples. Keyframes take no spring. A `cubic-bezier()` whose `y` leaves 0..1
   overshoots everywhere (nothing clamps `y`; colors and opacity clamp their values, as CSS does).
-- **A spring that interrupts a spring** keeps the speed on the desktops: `Timing::take_over` in `transition.rs`, for
-  layout animations, style transitions, a text's color and a view removed while it appears. Each number goes on from
-  the last frame at the speed it had there (`Mix` interpolates the numbers of a change in a fixed order, and notes
-  their speeds when it is replaced), so a target set again changes nothing and one set back turns smoothly. A curve,
-  or a spring with a delay, starts from rest. The other platforms' springs start from rest each time (iOS's style
-  transitions but for a text's color, Android, the web). `transition/motion_tests.rs` films such motions and checks them frame by frame.
 - **Mobile backends**: style transitions are the platform's (Core Animation on iOS, `ValueAnimator`s in
   `Mounter.java` on Android), and a view's first style does not transition (the desktops' `transition::restyle` skips it,
   iOS waits for a view it has styled before, Android for one with a style to transition from). A text's color follows the same rules as on the desktops and is drawn the same way,
