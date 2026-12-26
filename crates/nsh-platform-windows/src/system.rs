@@ -4612,7 +4612,7 @@ fn finalize_straight_bgra_dib_pixels(pixels: &mut [u8], row_bytes: usize) {
 /// Runs `f` with COM initialized on this thread when needed, balancing
 /// `CoUninitialize` after `f` returns (and its local COM objects drop) so
 /// caller threads never retain TLS COM objects or alter their COM apartment.
-fn with_com_mta<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_com_mta<T>(f: impl FnOnce() -> T) -> T {
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     // SAFETY: initializes COM on this thread when needed; balanced below if
     // it succeeded (`S_OK` or `S_FALSE`), after all local COM objects drop.

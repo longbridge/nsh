@@ -619,6 +619,7 @@ impl From<windows::core::Error> for EmbedRefusal {
 impl Surface {
     /// A surface with no app and no window yet.
     pub(crate) fn new(environment: Environment) -> Rc<Surface> {
+        nsh_core::words::install(crate::words::word_at);
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         let root = NshView::new(ROOT_ID, nsh_core::ViewKind::View);
         let mounter = Mounter::new(root.clone());

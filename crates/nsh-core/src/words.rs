@@ -1,8 +1,8 @@
 //! Words in text written without spaces between them (Chinese, Japanese):
 //! the platform's own segmenter finds them, with its dictionary, so that a
 //! double click or a long press selects 选择 in 选择这一句话 as the system's
-//! text views do, not 择 alone. Apple platforms and Android install one at
-//! startup (`CFStringTokenizer`, `BreakIterator`); elsewhere, and before one
+//! text views do, not 择 alone. Apple platforms, Android and Windows install one
+//! at startup (`CFStringTokenizer`, `BreakIterator`, ICU); elsewhere, and before one
 //! is installed, each caller keeps its own rule.
 
 use std::{ops::Range, sync::OnceLock};
