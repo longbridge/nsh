@@ -6,6 +6,8 @@
 //! shown lines and one separator, never a walk over every hidden line, so
 //! a big text with few changes lays out in time proportional to its rows.
 
+use nsh_core::prelude::SharedString;
+
 use super::model::DiffModel;
 
 /// What a row of lines shows.
@@ -53,6 +55,8 @@ pub(crate) enum Row {
     /// The header of file `file` of a patch of several files (`files.rs`):
     /// its rows follow unless it is collapsed.
     File { file: usize },
+    /// A file change with no source lines, outside the selectable code.
+    Summary { text: SharedString },
 }
 
 /// How the two texts show.

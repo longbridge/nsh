@@ -5259,6 +5259,7 @@ expect line TWENTY-FIVE
 # changed only there counts no change.
 tap id:whitespace
 expect Whitespace: 0 0 0
+expect R100  old.ts → new.ts
 covers [props] DiffView.softWrap
 covers [props] DiffView.annotations
 covers [props] DiffView.renderAnnotation
