@@ -31,7 +31,8 @@ colored with the theme's tokens; the app restyles each part over it.
   Markdown is read to a depth (32 levels of blocks and inline content): what lies deeper is its text, gathered without
   recursion, and markdown-rs's tree, as deep as the input nests, is dropped without it (`mdast_tree.rs`, which
   `RichEditor`'s Markdown format uses too), so a reply of thousands of nested quotes or lists cannot run the stack
-  out. Both read through `mdast_parse.rs`: markdown-rs ends a block left open in a list item (fenced code, math, an
+  out. Containers (`:::`) nest to the same depth, and a line of a tag that is text, whose rest is parsed again, goes
+  on from the depth it is at. Both read through `mdast_parse.rs`: markdown-rs ends a block left open in a list item (fenced code, math, an
   HTML comment) one line late and panics when a list of another kind starts there, so the text is split before that
   line and read in parts. Front matter that nothing closes, which makes markdown-rs lose or panic on the lists and
   quotes after it, is read as Markdown. A text it still panics on is shown as its source by `TextView` and an error of
@@ -397,7 +398,8 @@ paragraphs), collapses whitespace as a browser does except in `<pre>`, skips wha
 metadata, scripts, styles, form controls, embedded media; elements `hidden`, `aria-hidden="true"` or inline
 `display: none`, such as KaTeX's HTML beside its MathML), and reads GitHub's own markup back (alerts, task list
 checkboxes, `<math>` with a TeX annotation or LaTeXML `alttext`, `language-*` classes of code). Depth is bounded (256) and `colspan` too
-(64): the input is untrusted.
+(64): the input is untrusted. For the same reason a table's short row (Markdown's too) is filled up with 64 empty
+cells at most: one that misses more stays short, and shows the rest as one empty cell (`placed_cells`).
 
 Text colors are read where rich text editors write them (Tiptap's `textStyle`, which `RichEditor` writes too): a
 `<span>` whose style has a `color`, or a `<font>` with a `color` style or attribute (the style first, as a browser
