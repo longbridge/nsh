@@ -355,8 +355,12 @@ impl Editor {
             // AppKit can start editing in a new panel before autoFocus runs.
             // Give the panel the keyboard through its current editor: asking
             // the field to edit again would report a spurious blur.
+            let owner = crate::popup::key_window(window.clone());
+            if crate::popup::focus_window(&owner) == window {
+                return;
+            }
             if let Some(editor) = self.editing() {
-                crate::popup::make_first_responder(&window, Some(&editor));
+                crate::popup::make_first_responder(&owner, Some(&editor));
             }
         } else {
             crate::popup::make_first_responder(&window, Some(&responder));
