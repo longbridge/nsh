@@ -565,6 +565,10 @@ views that report it:
   batch; what `waitUntil` waits for between calls there until the frames' time reaches its timeout), `idle`
   (until quiet for a while).
 
+On `DesktopCommand::Quit` the headless desktop stops the engine after applying the batch, not when the test
+drops the app. `Engine::__quit` gives the app's quit listeners the same time as on shutdown. The test keeps
+the window model and the storage, so it can check `app.quit()` and read what the listeners saved with `app.storage()`.
+
 A step first applies the batches that came since the last one (they belong to it), then, on the system's clock, has
 the engine run what the step sent (`EngineControl::flush`, again while the batches applied send more back:
 `Headless::caught_up`), so an engine slower than the quiet window still finishes a step before the next one acts, and
