@@ -15,8 +15,8 @@
 //!
 //! WebKit follows a download's redirects itself, after the navigation
 //! delegate checked only where the download began. The delegate asks
-//! [`Allows`] before each redirect is requested and refuses one the app's
-//! `webview` grant does not allow; the core still checks the response's
+//! [`Allows`] before each redirect is requested and refuses one the web
+//! view may not navigate to; the core still checks the response's
 //! final URL in the offer.
 //!
 //! This crate never decides a state, names a destination or touches a file
@@ -59,8 +59,19 @@ use objc2_foundation::{NSData, NSError, NSString, NSURL, NSURLRequest, NSURLResp
 pub type Emit = Rc<dyn Fn(EventKind, EventPayload)>;
 
 /// Whether a download may follow a redirect to a URL: what the app's
-/// `webview` grant allows a top-level navigation to.
+/// `webview` grant and the web view's own `allowOrigin` and
+/// `allowNavigation` allow a top-level navigation to.
 pub type Allows = Rc<dyn Fn(&str) -> bool>;
+
+/// What a web view's own props say about the hosts it may show, from its
+/// latest props: its navigation delegate and its [`Allows`] share it.
+#[derive(Default)]
+pub struct WebLimits {
+    /// Its `allowOrigin`.
+    pub origin: RefCell<Option<nsh_core::access::WebOrigin>>,
+    /// Its `allowNavigation`.
+    pub navigation: RefCell<Option<nsh_core::access::WebHosts>>,
+}
 
 /// The `WKDownload`s of one web view, with WebKit's download delegate.
 ///

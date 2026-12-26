@@ -458,6 +458,34 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Why web view `id` may not download from `url`, which reaches a host:
+    /// what a page there would be refused for (`None`: it may).
+    #[cfg(not(all(target_arch = "wasm32", feature = "webview-no-downloads")))]
+    pub(super) fn refuses_download(&self, id: NodeId, url: &str) -> Option<String> {
+        let key = self.key(id).ok();
+        let props = key.and_then(
+            |key| match self.nodes[key as usize].rare().control.as_deref() {
+                Some(NativeProps::WebView(p)) => Some(p),
+                _ => None,
+            },
+        );
+        // It only narrows, also for an app that declares no capabilities.
+        if let Some(hosts) = props.and_then(|p| p.allow_navigation.as_ref())
+            && !hosts.allows(url)
+        {
+            return Some(format!(
+                "the download {url} is not granted: the web view's `allowNavigation` does not \
+                 name its host"
+            ));
+        }
+        let granted = self.access.is_unrestricted()
+            || self
+                .access
+                .allows_webview_with(url, props.and_then(|p| p.allow_origin.as_ref()))
+            || key.is_some_and(|key| self.serves_web_url(key, url));
+        (!granted).then(|| super::not_granted("the download", url, "webview.hosts"))
+    }
+
     /// Whether the platform's web views serve URL schemes: Android's and
     /// the browser's do not, so a page of one is refused here rather than
     /// handed to an engine that cannot load it.

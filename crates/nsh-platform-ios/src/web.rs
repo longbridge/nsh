@@ -62,10 +62,8 @@ pub(crate) struct WebIvars {
     events_downloads: Cell<bool>,
     /// The core asked the view to hold downloads (`defer_downloads`).
     defer_downloads: Cell<bool>,
-    /// The web view's `allowOrigin`, from its latest props.
-    allow_origin: RefCell<Option<nsh_core::access::WebOrigin>>,
-    /// The web view's `allowNavigation`, from its latest props.
-    allow_navigation: RefCell<Option<nsh_core::access::WebHosts>>,
+    /// The web view's `allowOrigin` and `allowNavigation`.
+    limits: Rc<web_download::WebLimits>,
     /// The page of a URL scheme the web view serves that the app itself
     /// opened last, if it did: its pages may link to each other.
     app_page: RefCell<AppPage>,
@@ -123,8 +121,8 @@ define_class!(
                     .access
                     .allows_webview_in(
                         &url,
-                        self.ivars().allow_origin.borrow().as_ref(),
-                        self.ivars().allow_navigation.borrow().as_ref(),
+                        self.ivars().limits.origin.borrow().as_ref(),
+                        self.ivars().limits.navigation.borrow().as_ref(),
                     );
             if !allowed {
                 log::warn!(target: "js", "web view navigation to {url} is not granted");
@@ -261,6 +259,7 @@ impl WebHandler {
         id: NodeId,
         control: EngineControl,
         access: std::sync::Arc<nsh_engine::Access>,
+        limits: Rc<web_download::WebLimits>,
         download: Rc<web_download::Transport>,
         evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
     ) -> Retained<Self> {
@@ -271,8 +270,7 @@ impl WebHandler {
             download,
             events_downloads: Cell::new(false),
             defer_downloads: Cell::new(false),
-            allow_origin: RefCell::default(),
-            allow_navigation: RefCell::default(),
+            limits,
             app_page: RefCell::default(),
             navigation: Cell::default(),
             downloading: RefCell::default(),
@@ -310,13 +308,13 @@ impl WebHandler {
 
     /// The web view's `allowOrigin`: its next navigations are checked with it.
     pub(crate) fn set_allow_origin(&self, origin: Option<nsh_core::access::WebOrigin>) {
-        *self.ivars().allow_origin.borrow_mut() = origin;
+        *self.ivars().limits.origin.borrow_mut() = origin;
     }
 
     /// The web view's `allowNavigation`: its next navigations are checked
     /// with it.
     pub(crate) fn set_allow_navigation(&self, hosts: Option<nsh_core::access::WebHosts>) {
-        *self.ivars().allow_navigation.borrow_mut() = hosts;
+        *self.ivars().limits.navigation.borrow_mut() = hosts;
     }
 
     /// The app itself opens `page`: its next navigations are checked with it.
@@ -501,12 +499,27 @@ impl WebHost {
         let emit: web_download::Emit = Rc::new(move |kind, payload| {
             emit_control.dispatch_event(id, kind, payload);
         });
-        // A download's redirects take the grant its navigations do.
-        let grant = access.clone();
-        let allows: web_download::Allows =
-            Rc::new(move |url: &str| url.is_empty() || grant.allows_webview(url));
+        // A download's redirects are held to what its navigations are.
+        let limits = Rc::new(web_download::WebLimits::default());
+        let (grant, own) = (access.clone(), limits.clone());
+        let allows: web_download::Allows = Rc::new(move |url: &str| {
+            url.is_empty()
+                || grant.allows_webview_in(
+                    url,
+                    own.origin.borrow().as_ref(),
+                    own.navigation.borrow().as_ref(),
+                )
+        });
         let download = web_download::Transport::new(mtm, emit, allows);
-        let handler = WebHandler::new(mtm, id, control, access, download, evaluations.clone());
+        let handler = WebHandler::new(
+            mtm,
+            id,
+            control,
+            access,
+            limits,
+            download,
+            evaluations.clone(),
+        );
         Self {
             view,
             web: None,

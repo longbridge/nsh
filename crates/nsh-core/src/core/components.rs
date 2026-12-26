@@ -10095,13 +10095,13 @@ impl<M: TextEngine> Core<M> {
                 // content (`data:`, `blob:`) reaches no host, and stays
                 // allowed as it was. So does one of a URL scheme the web
                 // view serves, whichever page asks: its bytes are the app's.
-                let refused = (!self.access.is_unrestricted()
-                    && !page_content(&offer.url)
-                    && !self.access.allows_webview(&offer.url)
-                    && !self
-                        .key(id)
-                        .is_ok_and(|key| self.serves_web_url(key, &offer.url)))
-                .then(|| super::not_granted("the download", &offer.url, "webview.hosts"));
+                // A web view's `allowOrigin` and `allowNavigation` hold for
+                // its downloads as they do for its pages.
+                let refused = if page_content(&offer.url) {
+                    None
+                } else {
+                    self.refuses_download(id, &offer.url)
+                };
                 if let Some(message) = &refused {
                     self.deny(message.clone());
                 }
