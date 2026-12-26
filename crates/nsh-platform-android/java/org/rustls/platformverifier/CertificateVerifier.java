@@ -9,7 +9,9 @@
 // so the verifier is ported rather than linked. The Rust crate calls
 // `verifyCertificateChain` over JNI and reads `VerificationResult.code` and
 // `.message`: those names and signatures must stay as upstream defines them.
-// The upstream test-only mock roots are left out.
+// The upstream test-only mock roots are left out, and the trust manager follows
+// the app's network security config, where upstream gives it the system's key
+// store.
 
 package org.rustls.platformverifier;
 
@@ -48,7 +50,10 @@ import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
 import javax.security.auth.x500.X500Principal;
 
-/** Verifies TLS server chains against the system trust store; called from Rust only. */
+/**
+ * Verifies TLS server chains as the platform's own connections ({@code fetch}'s) do, by the app's network security
+ * config; called from Rust only.
+ */
 final class CertificateVerifier {
     private static final String TAG = "rustls-platform-verifier-android";
 
@@ -101,17 +106,19 @@ final class CertificateVerifier {
     private static synchronized X509TrustManagerExtensions systemTrustManager() {
         if (!systemTrustManagerCreated) {
             systemTrustManagerCreated = true;
-            systemTrustManager = createTrustManager(systemKeystore());
+            systemTrustManager = createTrustManager();
         }
         return systemTrustManager;
     }
 
-    private static X509TrustManagerExtensions createTrustManager(KeyStore keystore) {
+    private static X509TrustManagerExtensions createTrustManager() {
         TrustManager[] managers;
         try {
             TrustManagerFactory factory =
                     TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-            factory.init(keystore);
+            // No store of its own: a key store given here replaces the app's
+            // network security config, its trust anchors and pins with it.
+            factory.init((KeyStore) null);
             managers = factory.getTrustManagers();
         } catch (RuntimeException | NoSuchAlgorithmException | KeyStoreException e) {
             Log.w(TAG, "exception thrown creating a TrustManager: " + e);
@@ -175,7 +182,8 @@ final class CertificateVerifier {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             // Revocation is best effort and at the end entity only; roots an
-            // administrator or user installed skip it unless OCSP is stapled
+            // administrator or user installed, or the app's network security
+            // config added, skip it unless OCSP is stapled
             // (rustls/rustls-platform-verifier#69).
             if (ocspResponse == null && !isKnownRoot(validChain.get(validChain.size() - 1))) {
                 return new VerificationResult(OK, null);

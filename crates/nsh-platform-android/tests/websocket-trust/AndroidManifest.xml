@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.longbridge.nsh.websockettrustchecks">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+  <uses-permission android:name="android.permission.INTERNET" />
+  <application android:debuggable="true" android:networkSecurityConfig="@xml/network_security" />
+  <instrumentation android:name="com.longbridge.nsh.WebSocketTrustRegression" android:targetPackage="com.longbridge.nsh.websockettrustchecks" />
+</manifest>
