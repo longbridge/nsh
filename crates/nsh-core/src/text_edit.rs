@@ -918,15 +918,17 @@ fn cluster_start(s: &str, at: usize) -> usize {
         (c, kind) = (left, before);
         start = chars.as_str().len();
     }
+    if !joined {
+        return start;
+    }
     // What a joiner joins shows from the first character on.
-    while joined {
+    loop {
         let end = next_cluster(s, start);
         if end >= at {
-            break;
+            return start;
         }
         start = end;
     }
-    start
 }
 
 /// What a character counts as, for word boundaries.
