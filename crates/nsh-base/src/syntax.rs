@@ -356,9 +356,11 @@ mod syntect_syntaxes {
             let first = rest
                 .split(|c: char| c.is_whitespace() || matches!(c, ',' | '{' | '}'))
                 .next()?;
-            (!first.is_empty() && first.len() < language.len())
-                .then(|| named(first))
-                .flatten()
+            (!first.is_empty()
+                && first.len() < language.len()
+                && !first.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| named(first))
+            .flatten()
         })
     }
 
@@ -372,9 +374,8 @@ mod syntect_syntaxes {
             "shell" | "console" | "shellscript" | "shellsession" => "sh",
             "golang" => "go",
             // TSX reads JSX too (no JSX grammar of its own here).
-            "jsx" | "javascriptreact" | "typescriptreact" => "tsx",
+            "jsx" | "javascriptreact" => "tsx",
             "mjs" | "cjs" => "js",
-            "mts" | "cts" => "ts",
             "c++" => "cpp",
             "c#" | "csharp" => "cs",
             // `fs` is GLSL's extension too.
@@ -388,8 +389,6 @@ mod syntect_syntaxes {
             "plist" | "xsl" | "atom" | "xjb" | "wsf" => "xml",
             "mkd" | "mkdown" | "gfm" | "mdx" => "md",
             "ipython" | "python3" => "py",
-            // `.tex` is LaTeX's extension (`find_syntax_by_token` hits plain TeX's name first).
-            "tex" => "latex",
             "php-template" => "php",
             "nginxconf" => "nginx",
             "apache" | "apacheconf" => "htaccess",

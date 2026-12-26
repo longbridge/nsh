@@ -607,8 +607,9 @@ static LATEX: LanguageConfig = LanguageConfig {
     extensions: &["tex", "ltx", "sty", "cls", "dtx", "ins", "bbx", "cbx"],
     line_comment: Some("%"),
     block_comment: None,
-    auto_close: PAIRS_DOUBLE,
-    word_chars: ":-@",
+    // `\"` is an umlaut (`G\"odel`), and prose quotes are ``...''.
+    auto_close: BRACKETS,
+    word_chars: "@",
     tab_size: 2,
     string_quotes: "",
     indent_rule: Some(latex_indent),
@@ -623,7 +624,7 @@ static BIBTEX: LanguageConfig = LanguageConfig {
     extensions: &["bib", "bibtex"],
     line_comment: Some("%"),
     block_comment: None,
-    auto_close: PAIRS_DOUBLE,
+    auto_close: BRACKETS,
     word_chars: ":-",
     tab_size: 2,
     string_quotes: "\"",
@@ -1560,6 +1561,10 @@ mod tests {
         // An apostrophe in Markdown prose stays single.
         assert!(!language("md").should_auto_close('\'', Some('n'), Some('t')));
         assert!(language("md").should_auto_close('`', Some(' '), None));
+        assert!(!language("latex").should_auto_close('"', Some('\\'), None));
+        assert!(!language("bib").should_auto_close('"', Some(' '), None));
+        assert!(language("latex").should_auto_close('{', Some('G'), None));
+        assert!(language("bib").should_auto_close('{', Some(' '), None));
     }
 
     #[test]
@@ -1586,8 +1591,8 @@ mod tests {
         assert!(language("rust").is_word_char('字'));
         assert!(!language("rust").is_word_char('-'));
         assert!(language("latex").is_word_char('@'));
-        assert!(language("latex").is_word_char(':'));
-        assert!(language("latex").is_word_char('-'));
+        assert!(!language("latex").is_word_char(':'));
+        assert!(!language("latex").is_word_char('-'));
         assert!(language("bib").is_word_char(':'));
         assert!(language("bib").is_word_char('-'));
         assert!(!language("bib").is_word_char('@'));

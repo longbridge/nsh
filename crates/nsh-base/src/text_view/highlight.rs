@@ -772,6 +772,10 @@ mod syntect_highlighter {
                 ",",
                 "{}",
                 "{.}",
+                "{1}",
+                "{1,3}",
+                "{1-3}",
+                "1,3",
                 "{text}",
                 "{.text .numberLines}",
             ] {
