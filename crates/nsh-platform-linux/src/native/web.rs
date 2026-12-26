@@ -109,10 +109,14 @@ const HANDLER: &str = "nsh";
 /// posts, so what the page posts starts with `token`. Only this script knows
 /// it: it runs in the page alone, and keeps the functions it hands the token
 /// to, which a page could otherwise replace to read it and use it later from
-/// a frame of another page.
+/// a frame of another page. For the same reason it runs once in a window:
+/// WebKit runs it again when the page calls `document.open()`, with what the
+/// page replaced by then.
 fn bridge(token: &str) -> String {
     format!(
-        "(function () {{ 'use strict'; const handler = window.webkit.messageHandlers.{HANDLER}, post = handler.postMessage, \
+        "(function () {{ 'use strict'; if ('__nshBridge' in window) return; \
+         Object.defineProperty(window, '__nshBridge', {{ value: true }}); \
+         const handler = window.webkit.messageHandlers.{HANDLER}, post = handler.postMessage, \
          apply = Reflect.apply, string = String, token = '{token}'; \
          window.nsh = {{ postMessage: function (data) {{ apply(post, handler, [token + string(data)]); }} }}; }})();"
     )
@@ -1427,12 +1431,15 @@ mod tests {
             });
             let session = NetworkSession::new_ephemeral().unwrap();
             let web = WebView::new(&session, &content).unwrap();
-            // The page posts once its frame has, so its message is the last.
+            // The page posts once its frame has, so its message is the last. It
+            // opens its document again first, which runs the script again.
             web.load_html(
                 "<!doctype html><script>const seen = [String(nsh.postMessage)];\
                  webkit.messageHandlers.nsh.__proto__.postMessage = (m) => seen.push(m);\
                  window.String = Reflect.apply = (...a) => seen.push(JSON.stringify(a));\
-                 addEventListener('message', (e) => nsh.postMessage(e.data + ' ' + seen.join()))</script>\
+                 addEventListener('message', (e) => {\
+                 document.open(); document.write('<html></html>'); document.close();\
+                 nsh.postMessage(e.data + ' ' + seen.join()) })</script>\
                  <iframe sandbox='allow-scripts' srcdoc=\"<script>\
                  window.webkit.messageHandlers.nsh.postMessage('forged');\
                  parent.postMessage('bridge ' + typeof window.nsh, '*')</script>\"></iframe>",
