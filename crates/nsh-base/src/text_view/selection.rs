@@ -1204,6 +1204,16 @@ fn md_line(inlines: &[Inline]) -> String {
     out
 }
 
+/// A line ending in inline code or math is a space, not a hard break
+/// followed by a possible Markdown block marker.
+fn inline_source(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(['\r', '\n']) {
+        text.replace("\r\n", "\n").replace(['\r', '\n'], " ").into()
+    } else {
+        text.into()
+    }
+}
+
 fn md_inlines(inlines: &[Inline], out: &mut String) {
     for inline in inlines {
         md_inline(inline, out);
@@ -1245,6 +1255,7 @@ fn md_inline(inline: &Inline, out: &mut String) {
         Inline::Subscript { content } => tag("sub", content, out),
         Inline::Small { content } => tag("small", content, out),
         Inline::Code { code } => {
+            let code = inline_source(code);
             // The delimiter is longer than any run of backticks inside, and
             // a space on each side keeps a backtick from touching it or a
             // space of the code from being stripped as the span's own.
@@ -1291,7 +1302,7 @@ fn md_inline(inline: &Inline, out: &mut String) {
             out.push(')');
         }
         Inline::Math { tex } => {
-            let _ = write!(out, "${tex}$");
+            let _ = write!(out, "${}$", inline_source(tex));
         }
         Inline::Break => out.push_str("\\\n"),
         Inline::FootnoteReference { label, .. } => {
@@ -1327,7 +1338,12 @@ fn escape_block_start(out: &mut String, from: usize) {
     while let Some(end) = out[at..].find('\n') {
         at += end + 1;
         let line = out[at..].split('\n').next().unwrap_or_default().trim();
-        if !line.is_empty() && ['-', '='].iter().any(|c| line.trim_matches(*c).is_empty()) {
+        // A column alignment marker can turn the preceding line into a table.
+        let dashes = line.strip_prefix(':').unwrap_or(line);
+        let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+        if (!dashes.is_empty() && dashes.trim_matches('-').is_empty())
+            || (!line.is_empty() && line.trim_matches('=').is_empty())
+        {
             out.insert(at, '\\');
         } else {
             escape_line_start(out, at);
@@ -2044,6 +2060,14 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_code_and_math_keep_their_contents() {
+        for md in ["See `a\n2. b` here", "See $x =\n2. y$ here"] {
+            let copied = to_markdown(&doc(md));
+            assert_eq!(copied, md.replace('\n', " "), "{copied}");
+        }
+    }
+
+    #[test]
     fn line_breaks_stay_in_their_cell_heading_and_paragraph() {
         // A cell and a heading are one line in Markdown: a backslash at its
         // end is no break there.
@@ -2053,7 +2077,7 @@ mod tests {
             assert_eq!(doc(&copied), doc(md));
         }
         // A line after a break starts no list, heading or rule.
-        for text in ["- b", "+ b", "1. b", "---", "==="] {
+        for text in ["- b", "+ b", "1. b", "---", "===", ":-:", ":--", "--:"] {
             let source = Parser::new().html(&format!("<p>a<br>{text}</p>"));
             let copied = to_markdown(&source);
             assert_eq!(doc(&copied), source, "{copied}");
