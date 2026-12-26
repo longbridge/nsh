@@ -3480,6 +3480,39 @@ fn shrinking_columns_during_column_resize_cancels_resize_and_tap() {
         .unwrap();
 }
 
+#[test]
+fn a_column_resize_the_system_cancels_restores_the_width_and_is_no_tap() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<
+        DynamicColumnOps,
+    >()));
+    app.wait_for("id:resize:symbol").unwrap();
+    let down = || TouchAction::Down {
+        target: "id:resize:symbol".into(),
+        position: Some(point(px(0.0), px(10.0))),
+    };
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            down(),
+            TouchAction::Move {
+                position: point(px(30.0), px(10.0)),
+            },
+            TouchAction::Cancel,
+        ],
+    )])
+    .unwrap();
+    // Out and back.
+    app.wait_for("Mode 0 moves 0 resizes 2 snap init").unwrap();
+
+    // A tap right after it is the first of a double press, not its second.
+    app.touch(&[TouchPointer::new(2, vec![down(), TouchAction::Up])])
+        .unwrap();
+    app.press_key("f10").unwrap();
+    app.press_key("f9").unwrap();
+    app.wait_for("Mode 2 moves 0 resizes 2 snap [\"symbol\", \"last\"] [100.0, 110.0]")
+        .unwrap();
+}
+
 /// A table exposing its `menu_target()` across column changes.
 #[component]
 fn DynamicContextMenuTarget() -> impl IntoElement {

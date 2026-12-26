@@ -825,7 +825,14 @@ Things that were found the hard way. Read the section of the area you change bef
   (`Backdrop.needsRenderNodes`), and so does one whose content changes on frame after frame and takes over a
   millisecond to draw in software, and longer than the RenderThread would take to walk the views behind
   (`Backdrop.costly`): by time alone, a list of cards under several blurs went to the nodes too, and each backdrop
-  made the RenderThread walk its hundreds of views on every frame. A page scrolling under a blur changes on every
+  made the RenderThread walk its hundreds of views on every frame. The walk is estimated at 2.5 µs a view for one or
+  two backdrops attached to the window that are drawn (have a display list), multiplied by their number, since each
+  makes the walk again; three or more keep the earlier 20 µs a view. A lone backdrop over a card grid can then stay
+  on render nodes when its picture is the slower of the two (measured on a Xiaomi 14 and a Pixel 10 Pro). While the
+  content under it keeps changing, a picture that was costly is tried again after 120 frames, then 480 and 960, so
+  the recording does not land in the slowest frames of every fling; the wait is back to 120 when the picture is no
+  longer costly or the content stands still, and three or more drawn backdrops keep 30 frames. A page scrolling
+  under a blur changes on every
   frame though its cards only move, so a box of a card's size is drawn into a picture of its own once
   (`Backdrop.drawKept`), and that picture into each recording, until an invalidation in the box reaches the box
   around it (`Box.onDescendantInvalidated`); a box out of the blur's reach is neither drawn nor looked into (#8020).
@@ -1006,7 +1013,11 @@ Things that were found the hard way. Read the section of the area you change bef
   `setSingleLine`, `setInputType` and `setKeyListener` restart the keyboard as well and drop the composing span, even
   when they set what is already set: `InputBox.configure` calls them only as the type, `multiline` or `editable`
   changes, so a field restyled while an input method composes keeps the composition
-  (`tests/input-composition/run.py`).
+  (`tests/input-composition/run.py`). A restart also ends the repeat of a held Delete in Gboard, so an editor's hidden
+  input takes the text before the caret after a Delete as an edit of its own text (`InputBox.refill`). Some versions and
+  layouts of Gboard delete with `deleteSurroundingText`, and the input runs empty: with `setText`, the held Delete
+  stopped at each 128 bytes and at the start of each textblock. Others send `KEYCODE_DEL`, which the engine takes, and
+  the input still holds the text deleted: with `setText`, it stopped after one character.
 - **Android, input selection after attachment**: a navigation screen can be measured while detached. `TextView` then
   caches disabled cursor controllers because its root has no window parameters; attachment alone does not refresh
   them, and another `requestLayout` may reuse the text layout. `InputBox` reapplies the current break strategy on
@@ -1328,6 +1339,8 @@ Things that were found the hard way. Read the section of the area you change bef
   `cliclick` over a hidden title bar, macOS 26.6). Moving the window from a loop instead, one `setFrameOrigin:` per
   event (#2295), trails the pointer, as the app sets every frame. `input::window_press` keeps the press and lets
   AppKit deliver its drags, as GPUI's `start_window_move` does.
+  Non-activating panels move this way too, with another app in front as well (macOS 27.2), also when `isMovable` is
+  false. Above the menu bar's level (`aboveDock`) the window server lets any window go over the menu bar.
 
 - **A view's display link follows the window to another screen but keeps the frame rates it was asked for**: one
   resumed while the window was on a 60 Hz screen (range 60–60) and kept running by a looping animation or the

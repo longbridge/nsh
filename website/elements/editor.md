@@ -431,7 +431,7 @@ decoration's range does; an edit that deletes a marked range leaves an empty one
 ### Your own highlighting
 
 A decoration's `token` colors its text as the built-in highlighting colors that kind of token (`comment`, `keyword`,
-`string`, `number`, `title`, `attr`, `built`, `deletion`), in place of what the built-in highlighter found there: the
+`string`, `number`, `title`, `attr`, `built`, `deletion`, `bold`, `italic`, `operator`), in place of what the built-in highlighter found there: the
 app's own highlighter (a language server's semantic tokens, a parser of its own) maps its tokens onto these and gets
 the editor's colors in light and dark. The innermost decoration's token wins; `class` and `style` apply over it.
 `highlighting={false}` turns the built-in highlighter off, so the app's tokens color the text alone, while `language`

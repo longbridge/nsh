@@ -571,7 +571,8 @@ The paste event (`.on_paste(..)`, TSX `onPaste`) tells what the user pasted, fro
 Paste or a keyboard's image: `text`, `html`, `files` and `uris`. `html` is the same content with its formatting, as a
 browser, an office suite or a rich text editor copied it (on Linux and the web). `files` are what the clipboard held as data, such as a
 screenshot or an image copied from a page or another app: `File`s whose bytes the app can upload or show, named
-`image.png` (or the type it is). `uris` are the `file:` URLs of files copied in a file manager, as a file drop's.
+`image.png` (or the type it is). `uris` are the `file:` URLs of files copied in a file manager, as a file drop's;
+Android gives copied files as `files`, and no `uris`.
 The platform reads the clipboard as the user pastes, and only then.
 
 The input inserts the pasted text by itself, as it always does: the event comes before the `onChange` of that text.
