@@ -11,3 +11,10 @@ test("a frame of the page cannot post to the app", async () => {
   await app.press("id:reload");
   await app.waitFor("text:first, 42, frame: undefined, token: false, next page, next page");
 });
+
+test("a page already shown is heard once the app listens, and its frame is not", async () => {
+  const app = await open("./WebViewLateMessage.tsx");
+  await app.waitFor("text:shown");
+  await app.press("id:listen");
+  await app.waitFor("text:heard: the page");
+});
