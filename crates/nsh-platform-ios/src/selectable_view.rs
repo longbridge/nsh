@@ -1250,6 +1250,9 @@ impl AreaResponder {
             }
             return false;
         }
+        if !self.is_pointer(recognizer) && crate::system_context_menu::over_link_menu(&area, at) {
+            return false;
+        }
         // A long press or a pointer press begins on a text (a pointer press
         // anywhere while something is selected, which it clears). Only the
         // part of a text that shows counts: a scroll view may clip it out

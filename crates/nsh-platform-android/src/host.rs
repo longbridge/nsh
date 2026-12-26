@@ -1873,6 +1873,14 @@ extern "system" fn Java_com_longbridge_nsh_Native_event(
         EventKind::EditAction => {
             EventPayload::Map(vec![("action", PayloadValue::Str(read_text()))])
         }
+        // A native popup menu choice (`count`: item id) or dismissal (`x != 0.0`).
+        EventKind::Menu => {
+            if x != 0.0 {
+                EventPayload::Map(vec![("closed", PayloadValue::Bool(true))])
+            } else {
+                EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(count as u32)))])
+            }
+        }
         // A page's transition: `count` is 1 when it is closing.
         EventKind::TransitionStart | EventKind::TransitionEnd | EventKind::GestureCancel => {
             nsh_core::navigation::transition_payload(count != 0)

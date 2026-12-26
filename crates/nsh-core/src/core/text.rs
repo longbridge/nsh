@@ -689,9 +689,13 @@ impl<M: TextEngine> Core<M> {
                         }
                         // Where it goes (`TextView`'s links), for platforms
                         // that make it a hyperlink (the web's `<a href>`).
-                        if let Some(href) = child.props.as_ref().and_then(|p| p.href.clone()) {
-                            out.link_hrefs
-                                .push(crate::text::LinkHref::new(out.links.len() as u32, href));
+                        if let Some(props) = child.props.as_ref()
+                            && let Some(href) = props.href.clone()
+                        {
+                            out.link_hrefs.push(
+                                crate::text::LinkHref::new(out.links.len() as u32, href)
+                                    .with_menu(props.link_menu.clone()),
+                            );
                         }
                         out.links.push(crate::text::TextLink {
                             start,

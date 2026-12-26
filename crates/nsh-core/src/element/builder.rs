@@ -2708,6 +2708,31 @@ pub trait Interactive: Element {
         self
     }
 
+    /// Internal: attaches touch link context menu metadata ([`Prop::LinkMenu`])
+    /// to a `TextView` link for iOS's root `UIContextMenuInteraction`.
+    #[doc(hidden)]
+    fn __link_menu(
+        mut self,
+        menu: impl IntoReactive<Option<std::sync::Arc<crate::props::LinkMenu>>>,
+    ) -> Self {
+        super::host::bind_prop(self.node(), menu, Prop::LinkMenu);
+        self
+    }
+
+    /// Internal: listens for native events dispatched directly to a host view
+    /// (used by `TextView` on iOS to receive root-level link menu selections).
+    #[doc(hidden)]
+    fn __on_native_event<M>(
+        mut self,
+        listener: impl super::IntoListener<super::NativeEvent, M>,
+    ) -> Self {
+        self.node().handlers.push((
+            crate::EventKind::NativeEvent,
+            super::events::typed(listener.into_listener(), super::events::native),
+        ));
+        self
+    }
+
     /// How long a press must last to be a long press, in milliseconds.
     fn long_press_delay(mut self, ms: f32) -> Self {
         super::host::set(self.node(), Prop::LongPressDelay(Some(ms)));

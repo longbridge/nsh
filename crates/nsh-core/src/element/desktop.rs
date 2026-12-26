@@ -1794,7 +1794,7 @@ pub fn set_application_menu(items: impl Into<Option<Vec<MenuItem>>>) {
 /// (at once off desktops), so a button that opened it can look pressed
 /// until then; it need not be awaited.
 pub fn popup_menu(items: Vec<MenuItem>) -> Answer<()> {
-    popup(items, None)
+    popup(items, None, false)
 }
 
 /// As [`popup_menu`], with the menu's top left corner at `at` (the
@@ -1802,24 +1802,31 @@ pub fn popup_menu(items: Vec<MenuItem>) -> Answer<()> {
 /// [`on_context_menu`](super::Interactive::on_context_menu)'s
 /// `page_position`; TS: `Menu.popup(items, at)`).
 pub fn popup_menu_at(items: Vec<MenuItem>, at: Point<Points>) -> Answer<()> {
-    popup(items, Some(at))
+    popup(items, Some(at), false)
 }
 
-fn popup(items: Vec<MenuItem>, at: Option<Point<Points>>) -> Answer<()> {
+/// Internal: opens a native popup menu on Android for `TextView` touch links
+/// without mounting a per-`TextView` context-menu component.
+#[doc(hidden)]
+pub fn __touch_popup_menu_at(items: Vec<MenuItem>, at: Point<Points>) -> Answer<()> {
+    popup(items, Some(at), true)
+}
+
+fn popup(items: Vec<MenuItem>, at: Option<Point<Points>>, allow_android: bool) -> Answer<()> {
     let (answer, slot) = Answer::new();
-    if !desktop_os() {
+    if !desktop_os() && !(allow_android && super::os() == Os::Android) {
         slot.borrow_mut().deliver(());
         return answer;
     }
     let menus = super::view_menus();
     let owner = Owner::current();
     let mut handlers = Vec::new();
-    let items = desktop::MenuItem::with_inline_expanded(&decode(
-        items,
-        super::os() == Os::MacOs,
-        &owner,
-        &mut handlers,
-    ));
+    let decoded = decode(items, super::os() == Os::MacOs, &owner, &mut handlers);
+    let items = if super::os() == Os::Android {
+        decoded
+    } else {
+        desktop::MenuItem::with_inline_expanded(&decoded)
+    };
     let generation = {
         let mut m = menus.borrow_mut();
         // One context menu at a time: one shown before is closed by now.

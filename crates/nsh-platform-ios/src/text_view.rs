@@ -932,6 +932,51 @@ impl TextView {
         text.link_at(u32::try_from(index).ok()?).copied()
     }
 
+    /// Whether any link span in this text carries touch link menu metadata.
+    pub(crate) fn has_link_menu(&self) -> bool {
+        self.ivars()
+            .text
+            .borrow()
+            .as_ref()
+            .is_some_and(|t| t.link_hrefs.iter().any(|h| h.menu.is_some()))
+    }
+
+    /// The innermost link span with a non-blank `href` and touch link menu
+    /// metadata under `point` (view coordinates), together with its URL, menu
+    /// metadata, and the `AttributedText` snapshot it belongs to.
+    pub(crate) fn link_with_menu_at(
+        &self,
+        point: CGPoint,
+    ) -> Option<(TextLink, Arc<str>, nsh_core::LinkMenu, Arc<AttributedText>)> {
+        let text = self.ivars().text.borrow().clone()?;
+        if text.links.is_empty() || text.link_hrefs.is_empty() {
+            return None;
+        }
+        let layout = self.ivars().layout.borrow();
+        let (layout, content) = layout.as_ref()?;
+        let layout = layout.downcast::<CoreTextLayout>()?;
+        let index = layout.char_at(CGPoint::new(
+            point.x - content.origin.x.0 as CGFloat,
+            point.y - content.origin.y.0 as CGFloat,
+        ))?;
+        let index = u32::try_from(index).ok()?;
+        let entry_for = |link_index: usize| {
+            text.link_hrefs
+                .iter()
+                .find(|h| h.link as usize == link_index)
+                .filter(|h| !h.href.trim().is_empty() && h.menu.is_some())
+        };
+        let (i, link) = text
+            .links
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| index >= l.start && index < l.end && entry_for(*i).is_some())
+            .min_by_key(|(_, l)| l.end - l.start)?;
+        let entry = entry_for(i)?;
+        let menu = entry.menu.as_deref()?.clone();
+        Some((*link, entry.href.clone(), menu, text))
+    }
+
     fn has_text(&self) -> bool {
         self.ivars()
             .text

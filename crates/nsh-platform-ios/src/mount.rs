@@ -695,6 +695,8 @@ struct Slot {
     edge_element: Option<Retained<objc2::runtime::AnyObject>>,
     /// The scroll view and edge it names, counted in `Mounter::soft_edges`.
     edge_named: Option<(NodeId, nsh_core::ScrollEdge)>,
+    /// Whether this node carries touch link menu metadata (`Mounter::link_menus`).
+    has_link_menu: bool,
 }
 
 impl Slot {
@@ -757,6 +759,7 @@ impl Slot {
             applied: AppliedDynamic::default(),
             edge_element: None,
             edge_named: None,
+            has_link_menu: false,
         }
     }
 }
@@ -919,6 +922,10 @@ pub(crate) struct Mounter {
     touch_trackers: Vec<(NodeId, Retained<crate::touch::TouchTracker>)>,
     /// Views listening to touches (the trackers run while there are any).
     touch_listeners: usize,
+    /// Root-level link context menu hosts: on the root and on each modal's root.
+    link_menu_hosts: Vec<(NodeId, Retained<crate::system_context_menu::NshLinkMenu>)>,
+    /// Mounted nodes carrying touch link menu metadata (shared with hosts).
+    link_menus: Rc<std::cell::Cell<usize>>,
     /// The native gestures a JS responder keeps from taking its touches:
     /// the pans of the scroll views and the swipe back of the stacks around
     /// it.
@@ -1100,6 +1107,8 @@ impl Mounter {
             dirty_sticky: Default::default(),
             touch_trackers: Vec::new(),
             touch_listeners: 0,
+            link_menu_hosts: Vec::new(),
+            link_menus: Rc::new(std::cell::Cell::new(0)),
             blocked_gestures: Vec::new(),
             content_sizes: Default::default(),
             narrowed: Vec::new(),
@@ -1618,6 +1627,9 @@ impl Mounter {
                     if self.touch_listeners > 0 {
                         self.add_touch_tracker(id);
                     }
+                    if self.link_menus.get() > 0 {
+                        self.add_link_menu_host(id);
+                    }
                 }
                 if self.layout_animation.is_some() {
                     self.created.push(id);
@@ -1786,7 +1798,18 @@ impl Mounter {
                     if s.events.contains(EventKind::Touch) {
                         self.touch_listener_changed(false);
                     }
+                    if s.has_link_menu {
+                        self.link_menus.set(self.link_menus.get().saturating_sub(1));
+                    }
                     self.touch_trackers.retain(|(root, _)| *root != id);
+                    self.link_menu_hosts.retain(|(root, menu)| {
+                        if *root == id {
+                            menu.detach();
+                            false
+                        } else {
+                            true
+                        }
+                    });
                     for key in [&s.image_key, &s.placeholder_key].into_iter().flatten() {
                         self.images.cancel(id, key);
                     }
@@ -2043,11 +2066,14 @@ impl Mounter {
                         // transition, drawn over the new lines.
                         self.text_colors.text_changed(view, &old, &text, style);
                     }
+                    let has_menu = text.link_hrefs.iter().any(|h| h.menu.is_some())
+                        || view.link_menu().is_some();
                     view.set_layout(text, layout, content);
                     // Pressable spans need the block's press recognizer.
                     if links {
                         self.set_events(id, events);
                     }
+                    self.set_slot_link_menu(id, has_menu);
                 }
             }
             MountItem::Events { id, events } => self.set_events(id, events),
@@ -3476,6 +3502,46 @@ impl Mounter {
         }
     }
 
+    /// Updates the surface's active touch link menu count for `id`, ensuring
+    /// the root view and every modal carry an `NshLinkMenu` host while any
+    /// link menu is mounted. Existing hosts stay attached when the count drops
+    /// to zero so an already-open link menu survives a document recycle.
+    fn set_slot_link_menu(&mut self, id: NodeId, has: bool) {
+        let Some(s) = self.slot_mut(id) else {
+            return;
+        };
+        if s.has_link_menu == has {
+            return;
+        }
+        s.has_link_menu = has;
+        if has {
+            self.link_menus.set(self.link_menus.get() + 1);
+            self.add_link_menu_host(nsh_core::ROOT_ID);
+            let modals: Vec<NodeId> = self.modal_attached.iter().map(|&(id, _)| id).collect();
+            for modal in modals {
+                self.add_link_menu_host(modal);
+            }
+        } else {
+            self.link_menus.set(self.link_menus.get().saturating_sub(1));
+        }
+    }
+
+    fn add_link_menu_host(&mut self, root: NodeId) {
+        if self.link_menu_hosts.iter().any(|(id, _)| *id == root) {
+            return;
+        }
+        let Some(view) = self.slot(root).map(|s| s.native.view().retain()) else {
+            return;
+        };
+        let host = crate::system_context_menu::NshLinkMenu::attach(
+            &view,
+            self.mtm,
+            self.control.clone(),
+            self.link_menus.clone(),
+        );
+        self.link_menu_hosts.push((root, host));
+    }
+
     /// Tracks touches on the root view `root` (the surface or a modal).
     fn add_touch_tracker(&mut self, root: NodeId) {
         if self.touch_trackers.iter().any(|(id, _)| *id == root) {
@@ -3511,6 +3577,14 @@ impl Mounter {
                 Some(s) => {
                     if target.is_none() {
                         target = Some((id, v.retain()));
+                        if let Native::Text(tv) = &s.native {
+                            let local = v.convertPoint_fromView(point, Some(view));
+                            if let Some(link) = tv.link_at(local)
+                                && link.events.contains(EventKind::Touch)
+                            {
+                                path.push(link.node);
+                            }
+                        }
                     }
                     if s.events.contains(EventKind::Touch) {
                         path.push(id);
@@ -6449,6 +6523,7 @@ impl Mounter {
         let (control, mtm, target) = (self.control.clone(), self.mtm, self.target.clone());
         let native_id = props.native_id.clone();
         let edge_element = props.scroll_edge_element;
+        let prop_has_link_menu = props.link_menu.is_some();
         let Some(s) = self.slot_mut(id) else { return };
         s.key_capture = props.key_capture.clone();
         s.disabled = props.accessibility.state.disabled;
@@ -6560,6 +6635,11 @@ impl Mounter {
                 .props(&self.scroll_watchers, id, &scroll, &self.target, native_id);
         }
         self.set_scroll_edge_element(id, edge_element);
+        let has_menu = prop_has_link_menu
+            || self
+                .slot(id)
+                .is_some_and(|s| matches!(&s.native, Native::Text(tv) if tv.has_link_menu()));
+        self.set_slot_link_menu(id, has_menu);
     }
 
     /// `ios={{ scrollEdgeElement }}`: the view shapes the edge effect of
@@ -7803,6 +7883,9 @@ impl Mounter {
 
 impl Drop for Mounter {
     fn drop(&mut self) {
+        for (_, host) in self.link_menu_hosts.drain(..) {
+            host.detach();
+        }
         // The app stopped: the host's handles to its scroll views die.
         self.scrolls.clear(&self.scroll_watchers);
         // The link retains its target; invalidating breaks the cycle.

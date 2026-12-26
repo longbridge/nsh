@@ -495,6 +495,9 @@ final class Mounter {
     /** Stacks and shown modals, oldest first (the back button tries the newest). */
     private final java.util.ArrayList<StackBox> stacks = new java.util.ArrayList<>();
     private final java.util.ArrayList<ModalHost> shownModals = new java.util.ArrayList<>();
+    /** Active native popup menu (`DesktopCommand::PopupMenu`) and its 0x0 anchor view. */
+    private SystemMenus.Popup popupMenu;
+    private View popupAnchor;
 
     /** Re-syncs the tab bars when stacks, screens, or their visibility changed in a batch. */
     private boolean bottomBarDirty;
@@ -3623,6 +3626,7 @@ final class Mounter {
      */
     void closeModals() {
         leaveWebFullScreen();
+        closePopup(true, true);
         // Another view of the activity may be the one whose menu is open.
         SystemMenus.dismissIf(this::holdsComponent);
         java.util.ArrayList<java.util.function.Supplier<Runnable>> alerts = new java.util.ArrayList<>();
@@ -3630,6 +3634,78 @@ final class Mounter {
         // Closes each unanswered; what would show it again is dropped.
         for (java.util.function.Supplier<Runnable> alert : alerts) alert.get();
         for (int i = 0; i < modals.size(); i++) modals.valueAt(i).leaveWindow();
+    }
+
+    private void showPopup(boolean hasAt, float x, float y, String title, java.util.List<SystemMenus.Entry> entries) {
+        closePopup(true);
+        ViewGroup surface = shownModals.isEmpty() ? host : shownModals.get(shownModals.size() - 1).popupHost();
+        if (entries.isEmpty() || !surface.isAttachedToWindow()) {
+            event(1, Native.MENU, null, 0, 1f, 0f);
+            return;
+        }
+        View anchor = new View(context);
+        anchor.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        if (surface instanceof android.widget.FrameLayout) {
+            surface.addView(anchor, new android.widget.FrameLayout.LayoutParams(
+                    0, 0, android.view.Gravity.TOP | android.view.Gravity.LEFT));
+        } else {
+            surface.addView(anchor, new ViewGroup.LayoutParams(0, 0));
+        }
+        if (hasAt) {
+            View origin = surface == host ? host : surface.getRootView();
+            int[] originAt = new int[2], surfaceAt = new int[2];
+            origin.getLocationOnScreen(originAt);
+            surface.getLocationOnScreen(surfaceAt);
+            anchor.setTranslationX(originAt[0] + x * density - surfaceAt[0]);
+            anchor.setTranslationY(originAt[1] + y * density - surfaceAt[1]);
+        }
+        SystemMenus.Popup popup = SystemMenus.popup(context, night(), anchor, android.view.Gravity.START, title,
+                entries, e -> {
+                    try {
+                        event(1, Native.MENU, null, Integer.parseInt(e.id), 0f, 0f);
+                    } catch (NumberFormatException ignored) {
+                    }
+                });
+        popup.setOnDismissListener(() -> {
+            if (popupMenu != popup) return;
+            popupMenu = null;
+            removePopupAnchor();
+            event(1, Native.MENU, null, 0, 1f, 0f);
+        });
+        popupMenu = popup;
+        popupAnchor = anchor;
+        if (hasAt) surface.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        popup.show();
+    }
+
+    void dismissPopupIn(ViewGroup container) {
+        if (popupAnchor != null && popupAnchor.getParent() == container) closePopup(false);
+    }
+
+    private void closePopup(boolean silent) {
+        closePopup(silent, false);
+    }
+
+    private void closePopup(boolean silent, boolean immediate) {
+        SystemMenus.Popup popup = popupMenu;
+        View anchor = popupAnchor;
+        if (silent) {
+            popupMenu = null;
+            popupAnchor = null;
+        }
+        if (immediate && anchor != null) SystemMenus.dismissIf(v -> v == anchor);
+        if (popup != null) popup.dismiss();
+        if (silent && anchor != null && anchor.getParent() instanceof ViewGroup) {
+            ((ViewGroup) anchor.getParent()).removeView(anchor);
+        }
+    }
+
+    private void removePopupAnchor() {
+        View anchor = popupAnchor;
+        popupAnchor = null;
+        if (anchor != null && anchor.getParent() instanceof ViewGroup) {
+            ((ViewGroup) anchor.getParent()).removeView(anchor);
+        }
     }
 
     /** Whether {@code view} is in a native component of this app, in its page or a dialog. */
@@ -4261,6 +4337,31 @@ final class Mounter {
                 if (v instanceof InputBox) ((InputBox) v).placeCaret(x * density, y * density);
                 break;
             }
+            case 77: {
+                // `DesktopCommand::PopupMenu`: native popup menu anchored at a surface point.
+                boolean hasAt = b.getInt() != 0;
+                float x = b.getFloat(), y = b.getFloat();
+                String title = (String) objects[b.getInt()];
+                int count = b.getInt();
+                java.util.List<SystemMenus.Entry> entries = new java.util.ArrayList<>(count);
+                for (int i = 0; i < count; i++) {
+                    int itemId = b.getInt();
+                    String label = (String) objects[b.getInt()];
+                    boolean enabled = b.getInt() != 0;
+                    SystemMenus.Entry entry = new SystemMenus.Entry();
+                    entry.id = Integer.toString(itemId);
+                    entry.label = label;
+                    entry.key = entry.id;
+                    entry.disabled = !enabled;
+                    entries.add(entry);
+                }
+                showPopup(hasAt, x, y, title.isEmpty() ? null : title, entries);
+                break;
+            }
+            case 78:
+                // `DesktopCommand::ClosePopupMenu`: core owner gone while menu is open.
+                closePopup(true);
+                break;
             case 73:
                 // `Command::PerfMonitor`: the app turns the performance monitor on or off (`setFpsEnabled`).
                 host.setMeasuring(b.getInt() != 0);
@@ -5877,6 +5978,14 @@ final class Mounter {
     /** Listens to taps: a press listener other than `onLongPress`, which alone leaves the taps to the views around. */
     boolean handlesTap(int id) {
         return wants(id, Native.PRESS) || wants(id, Native.PRESS_IN) || wants(id, Native.PRESS_OUT);
+    }
+
+    /** Whether {@code id} is a link view carrying a touch link context menu ({@code TextView} linked image). */
+    boolean isLinkMenuBox(int id) {
+        A11y a = a11y.get(id);
+        return a != null && a.role == A11y.ROLE_LINK
+                && wants(id, Native.LONG_PRESS)
+                && wants(id, Native.CONTEXT_MENU);
     }
 
     boolean hasPan(int id) {

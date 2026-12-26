@@ -612,8 +612,14 @@ final class ModalHost {
         }
     }
 
+    /** The modal's container, where a native popup menu over this modal anchors. */
+    ViewGroup popupHost() {
+        return container;
+    }
+
     void dismiss() {
         if (dialog == null || closing) return;
+        mounter.dismissPopupIn(container);
         // A presentation through the shader still running ends first: the
         // dialog shows and `onShow` goes out before it goes.
         finishChange();

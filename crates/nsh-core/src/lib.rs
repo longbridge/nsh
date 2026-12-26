@@ -253,3 +253,5 @@ pub use crate::{
         Decomposed, MAX_TRANSFORMS, Matrix, Transform, TransformKind, TransformOp, translation,
     },
 };
+#[doc(hidden)]
+pub use props::{LinkMenu, LinkMenuItem};

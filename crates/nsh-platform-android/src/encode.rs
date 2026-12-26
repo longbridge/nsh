@@ -930,8 +930,7 @@ pub(crate) fn encode(
                     | Command::MeasureScrollPosition { .. }
                     | Command::ScrollToEnd { .. }
                     | Command::ScrollBy { .. }
-                    // Desktops only.
-                    | Command::Desktop(_)
+                    // Other desktop commands are handled in `Command::Desktop` below.
                     // The app's address: Android keeps none (App Links only
                     // come in).
                     | Command::SetAppUrl(_)
@@ -943,6 +942,42 @@ pub(crate) fn encode(
                     // No eyedropper (`Environment::screen_color`): the core
                     // answers no color first.
                     | Command::PickScreenColor { .. } => e.int(-1),
+                    // Native popup menu (`Mounter.showPopup` / `closePopup`).
+                    Command::Desktop(desktop) => match &*desktop {
+                        nsh_core::desktop::DesktopCommand::PopupMenu { items, at } => {
+                            let (title, actions) = match items.as_ref() {
+                                [
+                                    nsh_core::desktop::MenuItem::Submenu {
+                                        label,
+                                        inline: true,
+                                        items: inner,
+                                        ..
+                                    },
+                                ] => (label.as_str(), inner.as_slice()),
+                                other => ("", other),
+                            };
+                            let actions: Vec<_> = actions
+                                .iter()
+                                .filter_map(|item| match item {
+                                    nsh_core::desktop::MenuItem::Action(action) => Some(action),
+                                    _ => None,
+                                })
+                                .collect();
+                            e.int(77);
+                            e.bool(at.is_some());
+                            e.float(at.map_or(0.0, |p| p.x.0));
+                            e.float(at.map_or(0.0, |p| p.y.0));
+                            e.string(title.to_owned());
+                            e.int(actions.len() as i32);
+                            for action in actions {
+                                e.int(action.id as i32);
+                                e.string(action.label.clone());
+                                e.bool(action.enabled);
+                            }
+                        }
+                        nsh_core::desktop::DesktopCommand::ClosePopupMenu => e.int(78),
+                        _ => e.int(-1),
+                    },
                     // `WebBox.downloadRequest` (`WebDownloads.java`): the
                     // request's id, the operation (0 start, 1 cancel, 2 one
                     // this runtime does not know, answered as unsupported), the
@@ -3175,5 +3210,94 @@ mod tests {
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
         assert_eq!(reset_ints[reset_ints.len() - 2..], [-1, -1]);
+    }
+
+    #[test]
+    fn encodes_desktop_popup_menu_and_close() {
+        use nsh_core::desktop::{DesktopCommand, MenuAction, MenuItem};
+        use nsh_core::{EventKind, Point, Points};
+        use std::sync::Arc;
+
+        assert_eq!(kind_from(50), Some(EventKind::Menu));
+
+        let action = |id: u32, label: &str, enabled: bool| {
+            MenuItem::Action(MenuAction {
+                id,
+                label: label.into(),
+                shortcut: None,
+                enabled,
+                checked: None,
+                role: None,
+                when: Default::default(),
+                icon: None,
+                symbol: None,
+                destructive: false,
+                subtitle: None,
+            })
+        };
+
+        let encode_cmd = |cmd: DesktopCommand| {
+            let batch = MountBatch {
+                items: vec![MountItem::Command {
+                    id: 1,
+                    command: Command::Desktop(Box::new(cmd)),
+                }],
+            };
+            let encoded = encode(batch, 0, &mut Default::default());
+            let ints: Vec<i32> = encoded
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect();
+            (ints, encoded.objects)
+        };
+
+        // Rust menu item ids start at 1 << 31 (menus::FIRST_ID): verify the bit pattern
+        // survives i32 wire encoding and unsigned reconstruction back to u32.
+        let open_id: u32 = (1u32 << 31) + 7;
+        let copy_id: u32 = (1u32 << 31) + 8;
+        let (ints, objects) = encode_cmd(DesktopCommand::PopupMenu {
+            items: Arc::from([MenuItem::Submenu {
+                label: "https://example.com".into(),
+                inline: true,
+                enabled: true,
+                icon: None,
+                symbol: None,
+                items: vec![
+                    action(open_id, "Open Link", true),
+                    action(copy_id, "Copy Link", false),
+                ],
+            }]),
+            at: Some(Point::new(Points(42.5), Points(128.0))),
+        });
+        assert_eq!(ints[0], COMMAND);
+        assert_eq!(ints[1], 1);
+        assert_eq!(ints[2], 77);
+        assert_eq!(ints[3], 1);
+        assert_eq!(ints[4], 42.5f32.to_bits() as i32);
+        assert_eq!(ints[5], 128.0f32.to_bits() as i32);
+        assert!(matches!(&objects[ints[6] as usize], Obj::Str(s) if s == "https://example.com"));
+        assert_eq!(ints[7], 2);
+        assert_eq!(ints[8] as u32, open_id);
+        assert!(matches!(&objects[ints[9] as usize], Obj::Str(s) if s == "Open Link"));
+        assert_eq!(ints[10], 1);
+        assert_eq!(ints[11] as u32, copy_id);
+        assert!(matches!(&objects[ints[12] as usize], Obj::Str(s) if s == "Copy Link"));
+        assert_eq!(ints[13], 0);
+
+        let (flat_ints, flat_objects) = encode_cmd(DesktopCommand::PopupMenu {
+            items: Arc::from([action(3, "Save", true)]),
+            at: None,
+        });
+        assert_eq!(flat_ints[2], 77);
+        assert_eq!(flat_ints[3], 0);
+        assert!(matches!(&flat_objects[flat_ints[6] as usize], Obj::Str(s) if s.is_empty()));
+        assert_eq!(flat_ints[7], 1);
+        assert_eq!(flat_ints[8], 3);
+
+        let (close_ints, _) = encode_cmd(DesktopCommand::ClosePopupMenu);
+        assert_eq!(close_ints, vec![COMMAND, 1, 78]);
     }
 }

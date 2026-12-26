@@ -2714,6 +2714,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             this.view = view;
         }
 
+        Box target() {
+            return target;
+        }
+
         void forward(MotionEvent e, boolean taps, Mounter mounter) {
             int action = e.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
