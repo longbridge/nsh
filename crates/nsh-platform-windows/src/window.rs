@@ -2212,6 +2212,8 @@ fn handle(
             // settings changed (`SPI_SETWHEELSCROLLLINES` / `SPI_SETWHEELSCROLLCHARS`).
             if msg == WM_SETTINGCHANGE {
                 clear_wheel_settings();
+                // Its own, turned from the user's I-beam.
+                crate::cursor::scheme_changed();
                 crate::window_state::displays_changed(surface);
             }
         }
@@ -2887,7 +2889,7 @@ fn touch_or_pen(
             hit.0 as u32 == HTCLIENT
         };
         if over_client {
-            set_cursor(crate::input::cursor(surface, x, y));
+            set_cursor(hwnd, crate::input::cursor(surface, x, y));
         }
     }
     Some(LRESULT(0))
@@ -3571,11 +3573,10 @@ fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
         let _ = GetCursorPos(&mut p);
         let _ = ScreenToClient(hwnd, &mut p);
     }
-    set_cursor(crate::input::cursor(
-        surface,
-        p.x as f32 / scale,
-        p.y as f32 / scale,
-    ));
+    set_cursor(
+        hwnd,
+        crate::input::cursor(surface, p.x as f32 / scale, p.y as f32 / scale),
+    );
 }
 
 /// True when the system cursor currently lies over `hwnd` (or one of its
@@ -3652,7 +3653,7 @@ pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
 }
 
 /// Sets the cursor shown over the window.
-pub(crate) fn set_cursor(cursor: crate::input::Cursor) {
+pub(crate) fn set_cursor(hwnd: HWND, cursor: crate::input::Cursor) {
     use crate::input::Cursor;
     let id = match cursor {
         Cursor::Hidden => {
@@ -3668,7 +3669,8 @@ pub(crate) fn set_cursor(cursor: crate::input::Cursor) {
         }
         Cursor::Arrow => IDC_ARROW,
         Cursor::Hand => IDC_HAND,
-        Cursor::Text => IDC_IBEAM,
+        Cursor::VerticalText if crate::cursor::set_vertical_text(dpi(hwnd)) => return,
+        Cursor::Text | Cursor::VerticalText => IDC_IBEAM,
         Cursor::Crosshair => IDC_CROSS,
         Cursor::Move => IDC_SIZEALL,
         Cursor::NotAllowed => IDC_NO,
