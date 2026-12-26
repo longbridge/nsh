@@ -103,7 +103,7 @@ An extension is a directory with its own `nsh.json` and an entry module:
 }
 ```
 
-- `id` is the extension's own id. Certificates, revocations and rollback protection work by it, so a certificate
+- `id` is the extension's own id. Certificates and rollback protection work by it, so a certificate
   for `com.example.notes.*` can cover your app's extensions.
 - The entry's default export is `activate`. The app calls it with its API. A build without a default export fails.
   `activate` may optionally return a cleanup function (`() => void | Promise<void>`) that NSH calls before activating an
@@ -212,8 +212,7 @@ await Extensions.uninstall("com.example.notes.tools");
 
 To download and verify an update without activating it until the next launch, use `downloadExtension()` from
 [`nsh/updater`](../modules/nsh-updater.md). Every runtime install enforces the same cryptographic and policy checks as
-launch before touching disk or the VM: trusted `extensions.roots`, revocation lists, rollback floor, host id, API
-version, host profile (`minRuntime` and required nshm), and capability ceiling. An extension whose `activate(api)`
+launch before touching disk or the VM: trusted `extensions.roots`, rollback floor, host id, API version, host profile (`minRuntime` and required nshm), and capability ceiling. An extension whose `activate(api)`
 returns a cleanup function detaches cleanly on upgrade and uninstall; if activation throws, the trial rolls back and
 any previously running build stays active without affecting the app. Uninstalling removes the extension's files while
 keeping its rollback floor in the trust store.

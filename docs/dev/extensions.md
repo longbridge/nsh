@@ -137,7 +137,7 @@ const results = await Extensions.activate(api); // [{ id, version, ok, error? }]
   - Both `install` and `uninstall` bind exclusively to the immutable host-provided `updater_config` validated against
     `bundle.app_id` at engine startup (never falling back to replaceable package assets).
   - Off the engine thread, the engine runs the exact launch verification checks (Ed25519 signature and certificate chain
-    against shipped `extensions.roots`, revocation list, trust-store rollback floor, single-segment extension id,
+    against shipped `extensions.roots`, trust-store rollback floor, single-segment extension id,
     symlink confinement and case-insensitive directory alias checks, host app id, API version compatibility,
     `HostProfile`, capability ceiling, and bounded extracted asset count/bytes) before touching disk or the VM. Any
     failure rejects without modifying running extensions or disk state.

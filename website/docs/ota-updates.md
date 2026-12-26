@@ -62,8 +62,8 @@ nsh certify --root keys/root.secret --key keys/release.pub --apps com.example.no
 
 The root certifies the release key for the app's id; the app trusts only the root, so a new release key or
 certificate needs no app update. A certificate lasts 365 days unless `--days` says otherwise: certify the release key
-again before it runs out. [Signed Packages](./signed-packages.md#keys-two-levels) explains the keys, and how to revoke
-a release key or a package.
+again before it runs out. [Signed Packages](./signed-packages.md#keys-two-levels) explains the keys, and
+[Retire a key](#retire-a-key) how to stop trusting one.
 
 > [!CAUTION]
 > Keep `root.secret` offline, for example on an encrypted drive in a safe: whoever has it can make every installed
@@ -401,7 +401,7 @@ The packages live in the `updates` directory of the app's data directory (`proce
 | `next.nshpkg` | Downloaded and verified, not run yet |
 | `trying.nshpkg` | Started, on trial |
 | `current.nshpkg` | The package that last proved healthy |
-| `trust/` | The builds accepted before and the revocations |
+| `trust/` | The builds accepted before |
 | `packages/` | The running package's images and fonts |
 
 | Platform | The app's data directory |
@@ -416,8 +416,8 @@ The packages live in the `updates` directory of the app's data directory (`proce
 
 1. A `trying.nshpkg` still there means the last start never proved healthy: the app crashed or was killed during the
    trial. It is deleted.
-2. A `next.nshpkg` is verified again: signed by a release key one of the roots certifies, not revoked, for this app,
-   for this runtime, its build higher than the app's own and not older than any build accepted before. It becomes
+2. A `next.nshpkg` is verified again: signed by a release key one of the roots certifies, for this app, for this
+   runtime, its build higher than the app's own and not older than any build accepted before. It becomes
    `trying.nshpkg` and runs on trial. Refused, it is deleted.
 3. Otherwise `current.nshpkg` runs when it still verifies and its build is higher than the app's own; otherwise it is
    deleted.
@@ -446,7 +446,17 @@ thrown later, in an event handler for example, is reported as usual and does not
 
 An accepted build raises the floor: from then on the app refuses older builds, even ones a trusted key signed, so an
 old package with a known bug cannot be made to run again. To withdraw a bad package, publish a newer build with the
-fix, and [revoke](./signed-packages.md#revoke-keys-and-packages) the bad one if it must not run anywhere.
+fix: apps run it from the start after they downloaded it.
+
+### Retire a key
+
+Which keys an app trusts is fixed when it is built. To stop trusting a release key, for example one that leaked, make a
+new root, certify a new release key with it, and ship a new app build with only the new root in `"packages": { "roots" }`.
+That build runs none of the packages certified by the old root, those already installed included. Apps in the field
+trust the old root until they are updated to it.
+
+OTA updates do not apply [revocation lists](./signed-packages.md#revoke-keys-and-packages): `nsh revoke` is for host
+apps that open packages with `NshTrust` and give it the list.
 
 ## Troubleshooting
 
@@ -475,7 +485,6 @@ The error starts with `package refused:` and says why:
 | ``signed by key `…`, which is not trusted`` | The release key's certificate is from a root the app does not trust |
 | `the signature does not verify` | The package changed after it was signed |
 | `the release key's certificate does not cover this package: …` | The certificate expired or covers other app ids: certify the key again |
-| `revoked: …` | The release key or the package is revoked |
 | ``app `…` build 13 is older than build 14, which was accepted before`` | Rollback protection: publish a higher build |
 | `its build 13 is not newer than the app's 13` | Raise `build` |
 | `it is com.example.other, the app is com.example.notes` | The package is another app's |

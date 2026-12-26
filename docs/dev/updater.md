@@ -95,7 +95,7 @@ update" means the dev server's reload on save (`nsh run`) and is not used for it
    `checkForExtension` filters the same way (`Config::check_extension`).
 4. `downloadPackage` writes `<data dir>/<app id>/updates/next-<sha256>.nshpkg.part` (resuming an existing partial with
    HTTP `Range`), checks size and SHA-256, verifies it with the roots as the launcher will (`UpdaterHost::verify_package`,
-   the engine's `updates::verify_download`: signature, certificate, revocations, app id, build, runtime, and the
+   the engine's `updates::verify_download`: signature, certificate, app id, build, runtime, and the
    nshm and parts it needs against the engine's host profile; nothing accepted), then renames it to `next.nshpkg`. Transport and HTTP failures keep the part for the next call; a refused
    package (hash, size or verification failure) removes it. When the entry offers a patch from a package the device
    has, the patch downloads instead, is checked against the manifest and verified as a whole download; any failure
@@ -255,6 +255,8 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
 
 ## Limits
 
+- No revocation list reaches `updates/trust`: `TrustStore::update_revocations` is called for host apps (`NshTrust`) and
+  `nsh verify` only. An app stops trusting a key with a new app build that has other `packages.roots`.
 - iOS and Android Google Play (`.aab`) builds only check and report a link (`--link`): stores do not allow replacing
   the binary, and neither `.aab` bundles nor the embedded `nsh.aar` SDK declare `REQUEST_INSTALL_PACKAGES` or
   `UpdateApkProvider`. Direct Android `.apk` builds self-update via the system package installer; OTA packages of the

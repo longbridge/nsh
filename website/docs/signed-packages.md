@@ -326,7 +326,9 @@ nsh revoke --root keys/root.secret --extend revocations.json --key 3428d7136788c
 
 A trust store only accepts a list with a higher sequence number than the one it has, so an old list cannot be
 replayed to un-revoke something. Publish the newest list where your apps fetch it, and apply it with
-`updateRevocations` before opening packages.
+`updateRevocations` before opening packages. Lists reach only the host apps that do this: an app that takes
+[OTA updates](./ota-updates.md) applies none, and stops trusting a key with
+[a new app build](./ota-updates.md#retire-a-key).
 
 ## Rollback protection
 
@@ -457,7 +459,8 @@ refused there too.
 1. Keep the root key offline; certify a release key per team or per app family, for a year or less.
 2. Raise `build` in `nsh.json` for every release; `nsh publish` refuses a package without one.
 3. Run `nsh verify --root root.pub` on the package before uploading it.
-4. Ship `root.pub` inside the host app; ship revocation lists separately, so you can revoke without an app update.
+4. Ship `root.pub` inside the host app; ship revocation lists separately, so you can revoke without an app update
+   (OTA updates [need one](./ota-updates.md#retire-a-key)).
 5. If a release key leaks, revoke it (`nsh revoke --extend … --key <id>`), certify a new one and publish again.
 6. With a platform that signs for its apps, give CI a root of its own that only the test apps trust, and ship the
    platform's root in the production apps; the platform signs CI's packages again (`nsh publish <package>`).
