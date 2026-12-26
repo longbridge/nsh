@@ -300,7 +300,7 @@ jobs:
 
       - name: Install website dependencies
         working-directory: website
-        run: bun install
+        run: bun install --frozen-lockfile
 
       # `build` runs `cargo xtask web` first: nsh.wasm, the player and every
       # demo in website/demos, into website/public/play, and the gallery
