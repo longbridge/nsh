@@ -740,8 +740,8 @@ pub(crate) unsafe fn host<'a>(handle: jlong) -> &'a Arc<Host> {
 
 /// Gives the WebSocket client's TLS verifier (rustls-platform-verifier,
 /// `CertificateVerifier.java`) the app's Context, once per process, so
-/// `wss://` trusts the system's roots (and those a user or administrator
-/// installed) rather than a compiled-in set (#914).
+/// `wss://` trusts the roots the app's network security config names (the
+/// system's by default) rather than a compiled-in set (#914).
 #[cfg(feature = "websocket")]
 fn init_tls_verifier(env: &mut JNIEnv<'_>, view: &JObject<'_>) {
     static DONE: std::sync::Once = std::sync::Once::new();

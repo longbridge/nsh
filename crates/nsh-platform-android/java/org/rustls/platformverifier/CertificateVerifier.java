@@ -182,9 +182,10 @@ final class CertificateVerifier {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             // Revocation is best effort and at the end entity only; roots an
-            // administrator or user installed, or the app's network security
-            // config added, skip it unless OCSP is stapled
-            // (rustls/rustls-platform-verifier#69).
+            // administrator or user installed skip it unless OCSP is stapled
+            // (rustls/rustls-platform-verifier#69). A root that only the app's
+            // network security config has always goes without: the check takes
+            // its anchors from the system's key store.
             if (ocspResponse == null && !isKnownRoot(validChain.get(validChain.size() - 1))) {
                 return new VerificationResult(OK, null);
             }

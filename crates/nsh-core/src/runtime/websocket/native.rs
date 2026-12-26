@@ -354,7 +354,9 @@ fn tls_config() -> Result<rustls::ClientConfig, JsError> {
         .map_err(failed)?;
     // The system trust store: roots the OS (or an administrator) trusts,
     // such as a corporate proxy's, verify without NSH bundling them. On
-    // Android the host initializes the verifier over JNI first.
+    // Android the app's network security config decides which roots those are
+    // (by default not the installed ones), and the host initializes the
+    // verifier over JNI first.
     let builder = builder
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(

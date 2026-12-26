@@ -52,7 +52,9 @@ const QUEUE: usize = 1024;
 /// Certificates verify against the system trust store, as `fetch`'s and the
 /// `websocket` module's do (`nsh_core::runtime::websocket`): a root the OS
 /// or an administrator trusts, such as a corporate proxy's, verifies here
-/// too. On Android the host initializes the verifier over JNI first.
+/// too. On Android the app's network security config decides which roots those
+/// are (by default not the installed ones), and the host initializes the
+/// verifier over JNI first.
 fn tls() -> std::result::Result<tokio_tungstenite::Connector, String> {
     static CONFIG: std::sync::OnceLock<
         std::result::Result<std::sync::Arc<rustls::ClientConfig>, String>,
