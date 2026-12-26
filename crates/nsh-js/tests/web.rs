@@ -2664,6 +2664,109 @@ fn canvas_arguments_may_draw_on_their_context() {
 }
 
 #[test]
+fn fetch_ignores_overridden_weakref_and_prototype_deref() {
+    for harden in [false, true] {
+        let host = Host::with_options(nsh_js::HostOptions {
+            harden,
+            ..Default::default()
+        })
+        .unwrap();
+        host.eval_source(
+            r#"
+            globalThis.out = [];
+            let spoofCtorCalls = 0;
+            let spoofDerefCalls = 0;
+            let protoDerefCalls = 0;
+            let victimChunks = 0;
+            let victimController;
+            const victim = new ReadableStream({
+                type: "bytes",
+                start(c) { victimController = c; },
+            });
+            const victimReader = victim.getReader();
+            victimReader.read().then((r) => {
+                if (!r.done) victimChunks++;
+            });
+
+            const ac = new AbortController();
+            const RealWeakRef = globalThis.WeakRef;
+            RealWeakRef.prototype.deref = function () {
+                protoDerefCalls++;
+                ac.abort();
+                for (let i = 0; i < 64; i++) fetch("http://example.invalid/");
+                return victimController;
+            };
+            globalThis.WeakRef = class {
+                constructor(target) {
+                    spoofCtorCalls++;
+                    this.target = target;
+                }
+                deref() {
+                    spoofDerefCalls++;
+                    ac.abort();
+                    for (let i = 0; i < 64; i++) fetch("http://example.invalid/");
+                    return victimController;
+                }
+            };
+
+            globalThis.resp = fetch("https://example.com/stream", { signal: ac.signal });
+            globalThis.finish = async () => {
+                const r = await globalThis.resp;
+                const text = await r.text();
+                victimController.close();
+                await Promise.resolve();
+                globalThis.out = {
+                    text,
+                    spoofCtorCalls,
+                    spoofDerefCalls,
+                    protoDerefCalls,
+                    victimChunks,
+                };
+            };
+            "#,
+        )
+        .unwrap();
+        let ops = take(&host);
+        let id = started(&NetworkQueue { ops })[0].0;
+        // Deliver Head, Data, and End before app code reads `response.body`,
+        // exercising both weak_controller creation and weak_deref resolution.
+        host.fetch_event(id, FetchEvent::Head(head(200, &[])));
+        host.fetch_event(id, FetchEvent::Data(b"hello ".to_vec()));
+        host.fetch_event(id, FetchEvent::Data(b"world".to_vec()));
+        host.fetch_event(id, FetchEvent::End);
+        // No extra fetches should have been spawned by a re-entrant deref().
+        assert!(take(&host).is_empty());
+        host.eval_source("finish();").unwrap();
+        host.run_jobs();
+        assert_eq!(
+            read_out(&host),
+            r#"{"text":"hello world","spoofCtorCalls":0,"spoofDerefCalls":0,"protoDerefCalls":0,"victimChunks":0}"#
+        );
+    }
+}
+
+#[test]
+fn fetch_still_cancels_collected_unread_response_when_weakref_is_deleted() {
+    let host = Host::new().unwrap();
+    host.eval_source(
+        r#"
+        WeakRef.prototype.deref = () => ({});
+        delete globalThis.WeakRef;
+        fetch("https://example.com/abandoned");
+        "#,
+    )
+    .unwrap();
+    let ops = take(&host);
+    let id = started(&NetworkQueue { ops })[0].0;
+    host.fetch_event(id, FetchEvent::Head(head(200, &[])));
+    host.run_jobs();
+    // Collect the unreferenced Response and its ReadableStream.
+    host.collect_garbage();
+    host.fetch_event(id, FetchEvent::Data(b"chunk".to_vec()));
+    assert_eq!(take(&host), vec![(id, FetchOp::Cancel)]);
+}
+
+#[test]
 fn writable_stream_and_abort_signal_any_cannot_forge_abort_via_globals() {
     for harden in [false, true] {
         let host = Host::with_options(nsh_js::HostOptions {
