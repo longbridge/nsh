@@ -1923,6 +1923,49 @@ mod tests {
         .unwrap();
     }
 
+    /// What reading a `<Window>`'s handler throws is reported, as what the
+    /// handler throws is.
+    #[test]
+    fn a_throwing_window_handler_getter_is_reported() {
+        use std::{cell::RefCell, rc::Rc};
+
+        let mut host = desktop_host();
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let seen = errors.clone();
+        host.set_error_handler(Box::new(move |e| seen.borrow_mut().push(e.message.clone())));
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { Window } from "nsh/desktop";
+            mount(() => Window({
+                id: "popup",
+                get onBoundsChange() { throw new Error("bounds"); },
+                get onOpenChange() { throw new Error("open change"); },
+            }));
+            "#,
+        )
+        .unwrap();
+        let id = opened_window_id(&host, "popup");
+        for event in [
+            WindowEvent::State(Box::new(sample_state(800.0))),
+            WindowEvent::State(Box::new(sample_state(900.0))),
+            WindowEvent::Closed {
+                cause: WindowCloseCause::Escape,
+            },
+        ] {
+            host.dispatch_event(
+                id,
+                EventKind::Window,
+                &EventPayload::Window(Box::new(event)),
+            );
+            assert!(!host.has_exception());
+        }
+        let errors = errors.borrow();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("bounds"), "{errors:?}");
+        assert!(errors[1].contains("open change"), "{errors:?}");
+    }
+
     fn desktop_host() -> Host {
         let host = Host::new().unwrap();
         host.set_environment(&Environment {

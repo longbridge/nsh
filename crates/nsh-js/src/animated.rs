@@ -2346,24 +2346,17 @@ unsafe extern "C" fn configure_next(
     // SAFETY: an inline check; `setTimeout(onEnd, duration)`.
     unsafe {
         if qjs::JS_IsFunction(cx, on_end) {
+            let global = qjs::JS_GetGlobalObject(cx);
+            let set_timeout = qjs::JS_GetPropertyStr(cx, global, c"setTimeout".as_ptr());
             let delay = timeout.map_or_else(
                 || get(cx, config, c"duration"),
                 |ms| qjs::JS_NewFloat64(f64::from(ms.ceil())),
             );
-            if qjs::JS_IsException(delay) {
-                return delay;
-            }
-            let global = qjs::JS_GetGlobalObject(cx);
-            let set_timeout = qjs::JS_GetPropertyStr(cx, global, c"setTimeout".as_ptr());
             let mut args = [on_end, delay];
             let r = qjs::JS_Call(cx, set_timeout, UNDEFINED, 2, args.as_mut_ptr());
-            for v in [args[1], set_timeout, global] {
+            for v in [r, args[1], set_timeout, global] {
                 qjs::JS_FreeValue(cx, v);
             }
-            if qjs::JS_IsException(r) {
-                return r;
-            }
-            qjs::JS_FreeValue(cx, r);
         }
     }
     UNDEFINED

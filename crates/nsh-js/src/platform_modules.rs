@@ -867,4 +867,46 @@ mod tests {
             )
             .unwrap();
     }
+
+    /// What reading a native component's handler throws is reported.
+    #[test]
+    fn a_throwing_component_handler_getter_is_reported() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nsh_core::{EventKind, EventPayload, Op};
+
+        let mut host = Host::new().unwrap();
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let seen = errors.clone();
+        host.set_error_handler(Box::new(move |e| seen.borrow_mut().push(e.message.clone())));
+        host.eval_source(
+            r#"
+            import { mount, nativeComponent } from "nsh";
+            const Probe = nativeComponent("Probe", { events: ["ready"] });
+            mount(() => Probe({ get onReady() { throw new Error("boom"); } }));
+            "#,
+        )
+        .unwrap();
+        let id = host
+            .take_ops()
+            .ops
+            .into_iter()
+            .find_map(|op| match op {
+                Op::Listen { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        host.dispatch_event(
+            id,
+            EventKind::NativeEvent,
+            &EventPayload::Native {
+                name: "ready".into(),
+                data: serde_json::Value::Null.into(),
+            },
+        );
+        let errors = errors.borrow();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("boom"), "{errors:?}");
+        assert!(!host.has_exception());
+    }
 }
