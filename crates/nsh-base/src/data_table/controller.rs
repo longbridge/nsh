@@ -96,7 +96,9 @@ pub(crate) struct State {
     digit: Option<(String, f32)>,
     reported_rows: Option<Range<usize>>,
     reported_cols: Option<Range<usize>>,
-    /// The row count `onLoadMore` fired for last.
+    /// The row count `onLoadMore` fired at, until the count changes. Not also
+    /// until `hasMore` turns true again: an app that turns it off during a load
+    /// would repeat a failing one without end.
     load_more_at: Option<usize>,
 }
 
@@ -926,6 +928,9 @@ impl Dt {
                     let cols_changed = st.reported_cols.as_ref() != Some(&cols);
                     if cols_changed {
                         st.reported_cols = Some(cols.clone());
+                    }
+                    if st.load_more_at != Some(total) {
+                        st.load_more_at = None;
                     }
                     let near = has_more && !loading && total > 0 && rows.end + threshold >= total;
                     let load = near && st.load_more_at != Some(total);
