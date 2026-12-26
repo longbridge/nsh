@@ -101,35 +101,46 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// What was taken out of cells that show another row elsewhere goes at
-    /// once, not with the turn's layout animation.
+    /// once, not with the turn's layout animation. Those that go one after
+    /// another share the animations around them, so that the platforms can
+    /// take them out together (`detach_batch.rs`).
     pub(super) fn drop_left_rows(&mut self) {
         let taken_out = std::mem::take(&mut self.list_motion.taken_out);
-        let Some(mut current) = self.list_motion.layout else {
+        let Some(mut current) = self.list_motion.layout.filter(|a| a.delete.is_some()) else {
             return;
         };
-        let mut left: FxHashSet<NodeId> = taken_out
+        // Each of those views, and whether it is out yet.
+        let mut left: FxHashMap<NodeId, bool> = taken_out
             .into_iter()
             .filter(|&(_, cell)| self.left_its_place(cell))
-            .map(|(id, _)| id)
+            .map(|(id, _)| (id, false))
             .collect();
         if left.is_empty() {
             return;
         }
+        let mut at_once = false;
         for item in std::mem::take(&mut self.mount) {
-            match item {
-                MountItem::LayoutAnimation(animation) => current = animation,
+            let out = match item {
+                MountItem::Remove { id } | MountItem::Delete { id } => left.get_mut(&id),
+                _ => None,
+            };
+            if let MountItem::LayoutAnimation(animation) = item {
+                current = animation;
+                at_once = false;
+            } else if let Some(out) = out {
                 // Once it is out, deleting it animates nothing.
-                MountItem::Remove { id } | MountItem::Delete { id } if left.remove(&id) => {
-                    self.mount.extend([
-                        MountItem::LayoutAnimation(LayoutAnimation::default()),
-                        item,
-                        MountItem::LayoutAnimation(current),
-                    ]);
-                    continue;
+                if !std::mem::replace(out, true) && !at_once && current.delete.is_some() {
+                    at_once = true;
+                    self.mount
+                        .push(MountItem::LayoutAnimation(LayoutAnimation::default()));
                 }
-                _ => {}
+            } else if std::mem::take(&mut at_once) {
+                self.mount.push(MountItem::LayoutAnimation(current));
             }
             self.mount.push(item);
+        }
+        if at_once {
+            self.mount.push(MountItem::LayoutAnimation(current));
         }
     }
 
