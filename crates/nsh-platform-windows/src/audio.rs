@@ -143,16 +143,18 @@ struct Voice {
     /// The sound it plays, until it stops or its buffer ends.
     sound: Option<u32>,
     started: Instant,
-    /// The decoded audio the submitted buffer points into, kept until the
-    /// voice plays something else or is destroyed.
-    keep: Option<Arc<Vec<f32>>>,
+    /// The decoded audio its buffers point into. XAudio2 may read a buffer
+    /// until the end of the audio thread's pass, also after `Stop` and
+    /// `FlushSourceBuffers`: audio leaves only while it is
+    /// [`Self::idle`], or once the voice is destroyed.
+    keep: Vec<Arc<Vec<f32>>>,
 }
 
 impl Drop for Voice {
     fn drop(&mut self) {
         // SAFETY: the voice is destroyed once, here; it is not used
-        // afterwards. `keep` drops after this, so XAudio2 no longer reads
-        // the buffer.
+        // afterwards. The call waits for the audio thread's pass, and
+        // `keep` drops after it, so XAudio2 no longer reads the buffers.
         unsafe { self.source.DestroyVoice() };
     }
 }
@@ -192,15 +194,13 @@ impl Voice {
             format,
             sound: None,
             started: now,
-            keep: None,
+            keep: Vec::new(),
         })
     }
 
-    /// Whether it plays nothing (its buffer ended, or it was stopped).
+    /// Whether XAudio2 is done with its buffers: they ended, or it was
+    /// stopped and the audio thread's pass has let go of them.
     fn idle(&self) -> bool {
-        if self.sound.is_none() {
-            return true;
-        }
         let mut state = XAUDIO2_VOICE_STATE::default();
         // SAFETY: a call on a live voice with an out pointer to a local.
         unsafe {
@@ -208,6 +208,21 @@ impl Voice {
                 .GetState(&mut state, XAUDIO2_VOICE_NOSAMPLESPLAYED)
         };
         state.BuffersQueued == 0
+    }
+
+    /// Keeps `samples` for a buffer about to be submitted, and lets go of
+    /// what it played before when XAudio2 is done with it.
+    fn keep(&mut self, samples: &Arc<Vec<f32>>) {
+        if self.idle() {
+            self.keep.clear();
+        }
+        if !self.keeps(samples) {
+            self.keep.push(samples.clone());
+        }
+    }
+
+    fn keeps(&self, samples: &Arc<Vec<f32>>) -> bool {
+        self.keep.iter().any(|kept| Arc::ptr_eq(kept, samples))
     }
 
     /// Stops it and drops what it had queued.
@@ -226,6 +241,23 @@ impl Inner {
     fn shutdown(&mut self) {
         self.voices.clear();
         self.engine = None;
+    }
+
+    /// Lets go of an unloaded sound's audio. A voice that was just stopped
+    /// is destroyed, which waits for the end of the audio thread's pass (a
+    /// few milliseconds at most; the others are idle then). One that plays
+    /// another sound by now keeps it until that ends.
+    fn release(&mut self, samples: &Arc<Vec<f32>>) {
+        self.voices.retain_mut(|voice| {
+            if !voice.keeps(samples) {
+                return true;
+            }
+            if voice.idle() {
+                voice.keep.clear();
+                return true;
+            }
+            voice.sound.is_some()
+        });
     }
 }
 
@@ -266,12 +298,7 @@ pub(crate) fn command(
         ),
         AudioCommand::Play { volume, rate, .. } => speaker.play(id, *volume, *rate),
         AudioCommand::Stop { .. } => speaker.stop(id),
-        AudioCommand::Unload { .. } => {
-            speaker.stop(id);
-            let mut inner = speaker.inner.borrow_mut();
-            inner.sounds.remove(&id);
-            inner.loading.remove(&id);
-        }
+        AudioCommand::Unload { .. } => speaker.unload(id),
         AudioCommand::Open { src, settings, .. } => {
             let player = Player::new(id, key, src, *settings, base, control.clone());
             speaker.inner.borrow_mut().players.insert(id, player);
@@ -626,14 +653,14 @@ impl Speaker {
             oldest
         };
         let voice = &mut voices[index];
+        voice.keep(&samples);
         let buffer = XAUDIO2_BUFFER {
             AudioBytes: (samples.len() * 4) as u32,
             pAudioData: samples.as_ptr().cast(),
             ..Default::default()
         };
         // SAFETY: calls on a live voice. The buffer points into `samples`,
-        // which the voice keeps (below) until it plays something else or is
-        // destroyed, after its buffers were flushed.
+        // which the voice keeps (above) for as long as XAudio2 may read it.
         let started = unsafe {
             let _ = voice.source.FlushSourceBuffers();
             let _ = voice.source.SetVolume(volume, 0);
@@ -645,7 +672,6 @@ impl Speaker {
         };
         match started {
             Ok(()) => {
-                voice.keep = Some(samples);
                 voice.sound = Some(id);
                 voice.started = now;
             }
@@ -662,8 +688,16 @@ impl Speaker {
         let mut inner = self.inner.borrow_mut();
         for voice in inner.voices.iter_mut().filter(|v| v.sound == Some(id)) {
             voice.halt();
-            voice.keep = None;
         }
+    }
+
+    fn unload(&self, id: u32) {
+        self.stop(id);
+        let mut inner = self.inner.borrow_mut();
+        if let Some(sound) = inner.sounds.remove(&id) {
+            inner.release(&sound.samples);
+        }
+        inner.loading.remove(&id);
     }
 
     /// The player `id`, for a notification.
@@ -1112,9 +1146,14 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, time::Duration};
+    use std::{
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
 
-    use super::{AudioEvent, decode, decode_off_main, extension};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    use super::{AudioEvent, Decoded, Format, Speaker, decode, decode_off_main, extension};
 
     /// A WAV file of `millis` of a 440 Hz tone: 32-bit IEEE float mono at 8 kHz.
     ///
@@ -1176,6 +1215,53 @@ mod tests {
             Err(message) if message.contains("Media Foundation is not available") => {}
             other => panic!("not decoded: {other:?}"),
         }
+    }
+
+    /// Needs an output device; without one nothing plays, and it passes.
+    #[test]
+    fn a_sound_outlives_the_buffers_that_point_into_it() {
+        // SAFETY: COM for this test's thread, which XAudio2 needs.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let speaker = Speaker::default();
+        let format = Format {
+            channels: 1,
+            rate: 48_000,
+        };
+        let sound = |id: u32| {
+            let samples = Arc::new(vec![0.0f32; 48_000]);
+            let weak = Arc::downgrade(&samples);
+            let decoded = Decoded { samples, format };
+            speaker.inner.borrow_mut().sounds.insert(id, decoded);
+            weak
+        };
+        let (first, second) = (sound(1), sound(2));
+        speaker.play(1, 1.0, 1.0);
+        if speaker.inner.borrow().voices.is_empty() {
+            return;
+        }
+        // Another sound takes the voice over while its buffer may be read,
+        // as when all voices play.
+        {
+            let mut inner = speaker.inner.borrow_mut();
+            let samples = inner.sounds[&2].samples.clone();
+            let voice = &mut inner.voices[0];
+            voice.halt();
+            voice.keep.push(samples);
+            voice.sound = Some(2);
+        }
+        speaker.unload(1);
+        let voices = || speaker.inner.borrow().voices.len();
+        let playing = speaker.inner.borrow().voices[0].sound;
+        assert_eq!(
+            (voices(), playing),
+            (1, Some(2)),
+            "the other sound was cut off"
+        );
+        // Unloaded while it plays: gone with its voice, or once that is idle.
+        speaker.unload(2);
+        assert!(first.upgrade().is_none() && second.upgrade().is_none());
+        let inner = speaker.inner.borrow();
+        assert!(inner.voices.iter().all(|voice| voice.keep.is_empty()));
     }
 
     #[test]
