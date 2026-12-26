@@ -16,7 +16,7 @@ use super::{Error, MAX_BYTES, MAX_DEPTH, SVG_NS, href, layers, matching};
 const MAX_ATTRIBUTES: usize = 1024;
 
 /// The bytes of a document too short for [`MAX_ATTRIBUTES`], as one takes five.
-const SHORT: usize = 5 * MAX_ATTRIBUTES;
+pub(super) const SHORT: usize = 5 * MAX_ATTRIBUTES;
 
 /// The namespace prefixes of a document.
 const MAX_PREFIXES: usize = 64;
@@ -252,6 +252,23 @@ fn references(text: &str) -> usize {
         .skip(1)
         .filter(|rest| !known.iter().any(|name| rest.starts_with(name)))
         .count()
+}
+
+/// All nodes of a document, and how deep each is: 0 for its root.
+pub(super) fn levels<'a>(doc: &'a Document<'_>) -> impl Iterator<Item = (Node<'a, 'a>, u32)> {
+    let (mut level, mut last) = (0, doc.root());
+    doc.descendants().map(move |node| {
+        if let Some(parent) = node.parent() {
+            // The parent is the node before this, or around that.
+            while last != parent {
+                last = last.parent().unwrap_or(parent);
+                level -= 1;
+            }
+            last = node;
+            level += 1;
+        }
+        (node, level)
+    })
 }
 
 /// Refuses the styles of a document that the CSS parser takes too much for.

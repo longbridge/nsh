@@ -263,6 +263,15 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
             ),
         ),
         (
+            "such a selector after a string that ends a block",
+            format!(
+                "<style>a{{b:'}} @media{{ '}} x{}{{mask:none}}</style>{}{}",
+                " g".repeat(19),
+                "<g>".repeat(40),
+                "</g>".repeat(40)
+            ),
+        ),
+        (
             "a selector of very many siblings",
             format!(
                 "<style>*{}{{fill:red}}</style>{shape}{}",

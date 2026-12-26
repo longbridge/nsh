@@ -19,7 +19,7 @@ use resvg::usvg::roxmltree::{Document, Node};
 use super::{
     Error,
     layers::MAX_VISITS,
-    limits::{Css, Set, each_element, style_properties, style_text},
+    limits::{Css, SHORT, Set, each_element, levels, style_properties, style_text},
 };
 
 /// The most time usvg may take to match a document's rules and to apply them,
@@ -90,12 +90,13 @@ pub(super) fn properties(name: &str) -> u64 {
 /// Refuses stylesheets that take usvg too long to match with the elements, or
 /// too much memory to apply. simplecss recurses along a selector's combinators,
 /// so this needs the stack of [`super::guarded`].
-pub(super) fn check(doc: &Document<'_>, sheets: &Sheets<'_>) -> Result<(), Error> {
+pub(super) fn check(doc: &Document<'_>, sheets: &Sheets<'_, '_>) -> Result<(), Error> {
     if is_small(doc, sheets)? {
         return Ok(());
     }
     let mut sheet = simplecss::StyleSheet::new();
-    for text in &sheets.texts {
+    let texts: Vec<_> = sheets.texts().collect();
+    for text in &texts {
         sheet.parse_more(text);
     }
     let mut spent = 0u64;
@@ -179,23 +180,28 @@ pub(super) fn check(doc: &Document<'_>, sheets: &Sheets<'_>) -> Result<(), Error
 /// Whether the stylesheets stay within the limits even if every rule
 /// matched every element that has the class it is for, which is quick to tell;
 /// not where that takes more than counting elements and selectors.
-fn is_small(doc: &Document<'_>, sheets: &Sheets<'_>) -> Result<bool, Error> {
+fn is_small(doc: &Document<'_>, sheets: &Sheets<'_, '_>) -> Result<bool, Error> {
     /// The elements that take less to go through than most stylesheets.
     const FEW: u64 = 64;
 
-    let texts = &sheets.texts;
     let is_plain = !sheets.uses && !has_entities(doc);
-    if is_plain
-        && !texts.is_empty()
-        && sheets.elements <= FEW
-        && Rules::of_any(texts).fit(doc, sheets, true)
-    {
+    // So little cannot ask for many values through many elements.
+    if is_plain && sheets.styles.is_empty() && doc.input_text().len() <= SHORT {
         return Ok(true);
     }
+    if is_plain && !sheets.styles.is_empty() {
+        let is_tiny = |rules: Rules<'_>| rules.are_tiny(doc, sheets);
+        if Rules::of_plain(sheets).is_some_and(is_tiny)
+            || sheets.elements <= FEW && Rules::of_any(sheets).fit(doc, sheets, true)
+        {
+            return Ok(true);
+        }
+    }
+    let texts: Vec<_> = sheets.texts().collect();
     let mut css = Css::new("");
     css.sets = Some(Vec::new());
     let mut sorted = 0u64;
-    for text in texts {
+    for text in &texts {
         css = css.then(text);
         css.stylesheet();
         sorted = sorted.saturating_add(SORT * css.selectors + css.parts);
@@ -258,23 +264,68 @@ impl<'a> Rules<'a> {
         }
     }
 
-    /// The most that rules in so many bytes may take.
-    fn of_any(texts: &[Cow<'_, str>]) -> Self {
-        let bytes: u64 = texts.iter().map(|text| text.len() as u64).sum();
-        // Each selector of a list has a rule with the declarations.
-        let commas = texts.iter().flat_map(|text| text.bytes());
-        let list = commas.filter(|byte| *byte == b',').count() as u64 + 1;
+    /// The most that the rules may take if all selectors are lists of names, as
+    /// most are, which is quicker to tell than to read them; none otherwise.
+    fn of_plain(sheets: &Sheets<'_, '_>) -> Option<Self> {
+        let (mut bytes, mut selectors, mut longest) = (0, 0, 0);
+        for text in sheets.texts() {
+            bytes += text.len() as u64;
+            // simplecss may read less as selectors, such as nothing in a block
+            // of an `@media`. It starts at the text, after a `}`, or after the
+            // `;` of an `@import`, and so does this.
+            let mut at = 0;
+            let mut list = 1;
+            let (mut named, mut ended) = (false, false);
+            while let Some(&byte) = text.as_bytes().get(at) {
+                at += 1;
+                match byte {
+                    b' ' | b'\t' | b'\n' | b'\r' | b'\x0C' => ended = named,
+                    b',' => {
+                        list += 1;
+                        (named, ended) = (false, false);
+                    }
+                    b'{' => {
+                        selectors += list;
+                        longest = longest.max(list);
+                        at += text[at..].find('}').map_or(text.len(), |end| end + 1);
+                        list = 1;
+                        (named, ended) = (false, false);
+                    }
+                    b'}' if !named && list == 1 => {}
+                    b'@' if !named && list == 1 => {
+                        let rest = &text[at..];
+                        let end = rest.find([';', '{', '}']).unwrap_or(rest.len());
+                        let is_rule = rest.starts_with(|c: char| c.is_ascii_alphabetic());
+                        if !is_rule || rest[end..].starts_with('}') {
+                            return None;
+                        }
+                        at += end + 1;
+                    }
+                    // More after a space is for the elements within.
+                    _ if ended || !PLAIN[usize::from(byte)] => return None,
+                    _ => named = true,
+                }
+            }
+            selectors += list;
+            longest = longest.max(list);
+        }
+        Some(Self::of_bytes(bytes, selectors, longest))
+    }
+
+    /// The most that rules in so many bytes may take, with so many selectors
+    /// in one list.
+    fn of_bytes(bytes: u64, selectors: u64, list: u64) -> Self {
+        // Each selector of a list has a rule with the declarations. `font` sets
+        // 14 properties with seven bytes, and others one with three.
         let set = bytes.saturating_mul(3 * list);
         Self {
-            // The last may have none.
-            selectors: bytes + 1,
+            selectors,
             first: bytes,
-            ancestors: u32::MAX,
-            attributes: texts.iter().any(|text| text.contains('[')),
-            before: true,
+            ancestors: 0,
+            attributes: false,
+            before: false,
             all: Set {
                 parts: bytes,
-                // `font` sets 14 with seven, and others one with three.
                 properties: set,
                 bytes: set,
             },
@@ -282,28 +333,37 @@ impl<'a> Rules<'a> {
         }
     }
 
+    /// The most that rules in so many bytes may take.
+    fn of_any(sheets: &Sheets<'_, '_>) -> Self {
+        let (mut bytes, mut list, mut attributes) = (0, 1, false);
+        for text in sheets.texts() {
+            bytes += text.len() as u64;
+            list += text.bytes().filter(|byte| *byte == b',').count() as u64;
+            attributes |= text.contains('[');
+        }
+        Self {
+            ancestors: u32::MAX,
+            attributes,
+            before: true,
+            // The last may have none.
+            ..Self::of_bytes(bytes, bytes + 1, list)
+        }
+    }
+
     /// Whether they stay within the limits even if all matched every element
     /// that has the class they are for.
-    fn fit(&self, doc: &Document<'_>, sheets: &Sheets<'_>, inherits: bool) -> bool {
+    fn fit(&self, doc: &Document<'_>, sheets: &Sheets<'_, '_>, inherits: bool) -> bool {
         let (mut elements, mut attributes, mut longest, mut between) = (0u64, 0, 0, 0);
         let (mut set, mut most) = (Set::default(), Set::default());
-        let (mut deepest, mut depth, mut last) = (1u32, 0, doc.root());
-        for node in doc.descendants() {
-            if (self.ancestors > 0 || inherits)
-                && let Some(parent) = node.parent()
-            {
-                // The parent is the node before this, or around that.
-                while last != parent {
-                    last = last.parent().unwrap_or(parent);
-                    depth -= 1;
-                }
-                last = node;
-                depth += 1;
-                deepest = deepest.max(depth);
-            }
+        let (mut deepest, mut others) = (1, 0);
+        for (node, level) in levels(doc) {
+            deepest = level.max(deepest);
             if !node.is_element() {
+                others += 1;
                 continue;
             }
+            // Those between two elements come right before the second.
+            between = between.max(std::mem::take(&mut others));
             elements += 1;
             attributes = attributes.max(node.attributes().len() as u64);
             let mut value = node.tag_name().name().len() as u64 / 8;
@@ -321,11 +381,6 @@ impl<'a> Rules<'a> {
                         own.add(self.classes.get(name).copied().unwrap_or_default());
                     }
                 }
-            }
-            if self.before {
-                let before = node.prev_siblings().skip(1);
-                let nodes = before.take_while(|node| !node.is_element());
-                between = between.max(nodes.count() as u64);
             }
             longest = longest.max(value);
             if !self.classes.is_empty() {
@@ -374,7 +429,7 @@ impl<'a> Rules<'a> {
     /// Whether they stay within the limits even if all matched every element,
     /// which needs no look at them: what they hold takes no more than the text
     /// of the document, if nothing is copied. Most are so small.
-    fn are_tiny(&self, doc: &Document<'_>, sheets: &Sheets<'_>) -> bool {
+    fn are_tiny(&self, doc: &Document<'_>, sheets: &Sheets<'_, '_>) -> bool {
         let set = &self.all;
         // What is in many elements is tried for each of them.
         if self.attributes || self.before || self.ancestors > 0 || set.parts != self.first {
@@ -394,7 +449,7 @@ impl<'a> Rules<'a> {
         }
         // Each value that is looked for goes through what all have, at most. A
         // property of a `style` takes half a byte, as `font` sets 14.
-        let around = (set.properties + NAME)
+        let around = (set.properties.min(PROPERTIES) + NAME)
             .saturating_mul(sheets.elements)
             .saturating_add(2 * doc.input_text().len() as u64);
         let inherited = most_inherited(doc, set.bytes.saturating_mul(sheets.elements));
@@ -410,6 +465,18 @@ fn most_inherited(doc: &Document<'_>, bytes: u64) -> u64 {
     (doc.input_text().len() as u64 + bytes / 3) / 3
 }
 
+/// The bytes of a selector for a name, a class or an id.
+static PLAIN: [bool; 256] = {
+    let mut plain = [false; 256];
+    let mut at = 0;
+    while at < 128 {
+        let byte = at as u8;
+        plain[at] = byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'#' | b'-' | b'_');
+        at += 1;
+    }
+    plain
+};
+
 /// Whether the document declares entities, so that it may hold more than its
 /// text.
 fn has_entities(doc: &Document<'_>) -> bool {
@@ -419,11 +486,13 @@ fn has_entities(doc: &Document<'_>) -> bool {
 
 /// Whether a value may be taken from the elements around: one that [`check`]
 /// counts.
-fn has_inherit(doc: &Document<'_>, sheets: &Sheets<'_>) -> bool {
-    let mut styles = doc.descendants().filter_map(|node| node.attribute("style"));
-    sheets.inherits
-        || sheets.texts.iter().any(|text| text.contains(INHERIT))
-        || sheets.styles && styles.any(|style| style.contains(INHERIT))
+fn has_inherit(doc: &Document<'_>, sheets: &Sheets<'_, '_>) -> bool {
+    let mut attributes = doc.descendants().flat_map(|node| node.attributes());
+    sheets.texts().any(|text| text.contains(INHERIT))
+        || attributes.any(|attribute| {
+            let value = attribute.value();
+            value == INHERIT || attribute.name() == "style" && value.contains(INHERIT)
+        })
 }
 
 /// What applying the declarations of rules takes.
@@ -538,43 +607,33 @@ impl simplecss::Element for Counted<'_, '_> {
     }
 }
 
-/// The stylesheets usvg reads, and the elements they are for.
+/// The stylesheets of a document, and the elements they are for.
 #[derive(Default)]
-pub(super) struct Sheets<'a> {
-    texts: Vec<Cow<'a, str>>,
+pub(super) struct Sheets<'a, 'input> {
+    /// Every `<style>`, also of a kind that usvg does not read.
+    pub(super) styles: Vec<Node<'a, 'input>>,
     elements: u64,
     /// Whether some of the elements may be copied.
     uses: bool,
-    /// Whether an attribute takes its value from the elements around.
-    inherits: bool,
-    /// Whether some have a `style`, which may do so too.
-    styles: bool,
 }
 
-impl<'a> Sheets<'a> {
-    /// Takes the next element of the document, and returns its id.
-    pub(super) fn add(&mut self, node: Node<'a, '_>) -> Option<&'a str> {
+impl<'a, 'input> Sheets<'a, 'input> {
+    /// Takes the next element of the document.
+    pub(super) fn add(&mut self, node: Node<'a, 'input>) {
         self.elements += 1;
-        let mut id = None;
-        for attribute in node.attributes() {
-            let value = attribute.value();
-            self.inherits |= value == INHERIT;
-            match attribute.name() {
-                "id" if attribute.namespace().is_none() => id = Some(value),
-                "style" => self.styles = true,
-                _ => {}
-            }
-        }
         match node.tag_name().name() {
             "use" => self.uses = true,
-            "style" => {
-                let kind = node.attribute("type").unwrap_or_default();
-                if kind.is_empty() || kind.eq_ignore_ascii_case("text/css") {
-                    self.texts.push(style_text(node));
-                }
-            }
+            "style" => self.styles.push(node),
             _ => {}
         }
-        id
+    }
+
+    /// Those usvg reads.
+    fn texts(&self) -> impl Iterator<Item = Cow<'a, str>> {
+        let read = self.styles.iter().filter(|style| {
+            let kind = style.attribute("type").unwrap_or_default();
+            kind.is_empty() || kind.eq_ignore_ascii_case("text/css")
+        });
+        read.map(|style| style_text(*style))
     }
 }

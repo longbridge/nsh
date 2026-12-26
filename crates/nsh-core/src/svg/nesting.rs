@@ -7,10 +7,10 @@
 //!
 //! The bound is an upper one whatever a reference looks like. It does not read
 //! references as usvg does, where a difference would hide one: any `#` in a
-//! value or a stylesheet with a `url` counts as a reference to every element
-//! whose `id` starts alike ([`key`]). It takes time linear in the document,
-//! but for reading a stylesheet's rules ([`Nesting::by_class`]), which is
-//! limited.
+//! value with a `url`, or after a parenthesis in a stylesheet with one, counts
+//! as a reference to every element whose `id` starts alike ([`key`]). It takes
+//! time linear in the document, but for reading a stylesheet's rules
+//! ([`Nesting::by_class`]), which is limited.
 
 use std::{
     borrow::Cow,
@@ -118,6 +118,17 @@ fn key(id: &str) -> &str {
 /// The keys of what `text` may refer to.
 fn references(text: &str) -> impl Iterator<Item = &str> {
     text.match_indices('#').map(|(at, _)| key(&text[at + 1..]))
+}
+
+/// The keys of what the `url()`s in `text` may refer to, which leaves out the
+/// colors of a stylesheet. usvg takes white space and a quote before the `#`.
+fn url_references(text: &str) -> impl Iterator<Item = &str> {
+    let is_url = |&(at, _): &(usize, &str)| {
+        let before = text[..at].trim_end_matches(|c: char| c.is_whitespace() || "'\"".contains(c));
+        before.ends_with('(')
+    };
+    let found = text.match_indices('#').filter(is_url);
+    found.map(|(at, _)| key(&text[at + 1..]))
 }
 
 /// Whether `text` holds what every reference but an `href` starts with. A
@@ -375,7 +386,7 @@ impl<'a> Graph<'a> {
             inherit |= has_word(text, "inherit") && OWN.iter().any(|name| has_word(text, name));
             self.context |= is_context(text);
             if rules.is_none() && has_url(text) {
-                for key in references(text) {
+                for key in url_references(text) {
                     let key = self.key(key)?;
                     self.anywhere.insert(key);
                 }
@@ -470,6 +481,12 @@ impl<'a> Graph<'a> {
 
     /// Adds the elements referred to, after the references.
     fn add_elements(&mut self, doc: &Document<'_>) -> Option<()> {
+        if let [root] = &mut *self.vertices {
+            // Nothing is referred to.
+            let deepest = limits::levels(doc).map(|(_, level)| level).max();
+            root.levels = u64::from(deepest.unwrap_or(0)) + 1;
+            return Some(());
+        }
         // By XML node: its level, and the vertex of the element it is in.
         let mut nodes: Vec<(u64, usize)> = Vec::new();
         // Parents come before what is in them.
