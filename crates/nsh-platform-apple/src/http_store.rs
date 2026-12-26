@@ -7,7 +7,13 @@
 //! its cache directory. Whichever stores they are, a response that belongs to
 //! a signed-in user is kept in memory only ([`MemoryOnly`]).
 
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+};
 
 use nsh_engine::CacheOptions;
 use objc2::{
@@ -17,7 +23,7 @@ use objc2::{
 use objc2_foundation::{
     NSCachedURLResponse, NSHTTPCookieStorage, NSHTTPURLResponse, NSObjectProtocol, NSString, NSURL,
     NSURLCache, NSURLCacheStoragePolicy, NSURLRequest, NSURLSessionConfiguration,
-    NSURLSessionDataTask, ns_string,
+    NSURLSessionDataTask, NSURLSessionTask, ns_string,
 };
 use rustc_hash::FxHashSet;
 
@@ -102,51 +108,33 @@ pub enum Keep {
     InMemory,
     /// What the server allows: it went without.
     Allowed,
-    /// The thread that made the request is looking at the cookies kept for
-    /// its URL ([`MemoryOnly::look`]).
-    Looking,
-    /// Not known: a redirect led it to another URL, or nobody looked.
-    Unknown,
+    /// Depends on the cookies kept for its URL ([`MemoryOnly::settle`]);
+    /// [`MemoryOnly::changes`] as it was made.
+    Unknown(u32),
 }
 
-impl Keep {
-    /// Of a request just made with `method` and `headers`, with the kept
-    /// cookies if `cookies`. [`Keep::Looking`] asks for
-    /// [`MemoryOnly::look`].
-    pub fn new(method: &str, headers: &[(String, String)], store: bool, cookies: bool) -> Self {
-        let named = |name: &str| {
-            ["authorization", "cookie", "proxy-authorization"]
-                .iter()
-                .any(|credential| name.eq_ignore_ascii_case(credential))
+/// What the headers of a response say to [`MemoryOnly::settle`].
+#[derive(Clone, Copy, Debug)]
+pub struct Answer {
+    sets_cookie: bool,
+    /// Without `Cache-Control: no-store`.
+    may_be_stored: bool,
+}
+
+impl Answer {
+    pub fn new(headers: &[(String, String)]) -> Self {
+        let mut answer = Self {
+            sets_cookie: false,
+            may_be_stored: true,
         };
-        if !store {
-            Self::Nothing
-        } else if headers.iter().any(|(name, _)| named(name)) {
-            Self::InMemory
-        } else if !cookies {
-            Self::Allowed
-        } else if method == "GET" {
-            Self::Looking
-        } else {
-            // The cache keeps answers to GETs only: it does not ask.
-            Self::Unknown
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("set-cookie") {
+                answer.sets_cookie = true;
+            } else if name.eq_ignore_ascii_case("cache-control") {
+                answer.may_be_stored = !value.to_ascii_lowercase().contains("no-store");
+            }
         }
-    }
-
-    /// The request was redirected.
-    pub fn redirected(&mut self) {
-        if matches!(self, Self::Allowed | Self::Looking) {
-            *self = Self::Unknown;
-        }
-    }
-
-    /// The response's head is here.
-    pub fn answered(&mut self, headers: &[(String, String)]) {
-        if *self != Self::Nothing
-            && (headers.iter()).any(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
-        {
-            *self = Self::InMemory;
-        }
+        answer
     }
 }
 
@@ -161,6 +149,8 @@ pub struct MemoryOnly {
     /// again about each response it takes from the cache, and what a request
     /// without credentials finds there would be written to the disk.
     urls: Mutex<FxHashSet<usize>>,
+    /// Goes up with each response that sets a cookie, or takes one away.
+    changes: AtomicU32,
 }
 
 // SAFETY: `NSHTTPCookieStorage` and `NSURLCache` are thread-safe
@@ -176,17 +166,64 @@ impl MemoryOnly {
             cookies: configuration.HTTPCookieStorage(),
             cache: configuration.URLCache(),
             urls: Mutex::default(),
+            changes: AtomicU32::new(0),
         }
     }
 
-    /// What [`Keep::Looking`] comes to for a request for `url`. It takes a
-    /// microsecond or two: the thread that made the request asks once the
-    /// request is on its way, so the response does not wait for it, and the
-    /// answer is about the cookies it went with.
-    pub fn look(&self, url: &NSURL) -> Keep {
-        match self.has_cookies(url) {
-            true => Keep::InMemory,
-            false => Keep::Allowed,
+    /// Of a request about to be made with `method` and `headers`, with the
+    /// kept cookies if `cookies`; `store`: not `cache: "no-store"`.
+    pub fn keep(
+        &self,
+        method: &str,
+        headers: &[(String, String)],
+        store: bool,
+        cookies: bool,
+    ) -> Keep {
+        let named = |name: &str| {
+            ["authorization", "cookie", "proxy-authorization"]
+                .iter()
+                .any(|credential| name.eq_ignore_ascii_case(credential))
+        };
+        if !store {
+            Keep::Nothing
+        } else if method != "GET" || headers.iter().any(|(name, _)| named(name)) {
+            // (The cache keeps answers to GETs only.)
+            Keep::InMemory
+        } else if cookies {
+            Keep::Unknown(self.changes.load(Ordering::Relaxed))
+        } else {
+            Keep::Allowed
+        }
+    }
+
+    /// A redirect sets a cookie, which the next request goes with.
+    pub fn redirected(&self, response: &NSHTTPURLResponse) {
+        if (response.valueForHTTPHeaderField(ns_string!("Set-Cookie"))).is_some() {
+            self.changes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// What `keep` comes to, now that the response to `task` starts with
+    /// `answer`. Called once the app has the head: it looks at the cookies (a
+    /// microsecond or two) while the body is on its way.
+    pub fn settle(&self, keep: Keep, task: &NSURLSessionTask, answer: Answer) -> Keep {
+        if answer.sets_cookie {
+            self.changes.fetch_add(1, Ordering::Relaxed);
+        }
+        match keep {
+            Keep::Nothing => keep,
+            _ if answer.sets_cookie => Keep::InMemory,
+            Keep::Unknown(changes) if answer.may_be_stored => {
+                let url = task.currentRequest().and_then(|request| request.URL());
+                // Cookies that came or went while it was under way: it may
+                // have gone with some that are no longer there.
+                let changed = self.changes.load(Ordering::Relaxed) != changes;
+                match changed || url.is_none_or(|url| self.has_cookies(&url)) {
+                    true => Keep::InMemory,
+                    false => Keep::Allowed,
+                }
+            }
+            _ => keep,
         }
     }
 
@@ -211,7 +248,7 @@ impl MemoryOnly {
             Keep::Nothing => return None,
             Keep::InMemory => true,
             Keep::Allowed => false,
-            Keep::Looking | Keep::Unknown => self.is_signed_in(task, proposed),
+            Keep::Unknown(_) => self.is_signed_in(task, proposed),
         };
         let url = || task.currentRequest().and_then(|request| request.URL());
         let mut urls = self.urls.lock().unwrap_or_else(|e| e.into_inner());

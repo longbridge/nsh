@@ -21,7 +21,7 @@ use nsh_core::image::loader::Transport;
 use nsh_engine::{
     FetchEvent, FetchEvents, FetchTask, HttpBody, HttpCache, HttpHead, HttpRequest, Network,
 };
-use nsh_platform_apple::http_store::{self, EmbeddedApp, Keep, MemoryOnly};
+use nsh_platform_apple::http_store::{self, Answer, EmbeddedApp, Keep, MemoryOnly};
 use objc2::{
     AnyThread, DefinedClass, define_class, msg_send,
     rc::{Retained, autoreleasepool},
@@ -98,9 +98,6 @@ fn report(session: u32, task: &NSURLSessionTask, event: FetchEvent) {
     let mut tasks = tasks().lock().expect("tasks");
     let done = matches!(event, FetchEvent::End | FetchEvent::Failed(_));
     if let Some(task) = tasks.get_mut(&key) {
-        if let FetchEvent::Head(head) = &event {
-            task.keep.answered(&head.headers);
-        }
         (task.events)(event);
     }
     if done {
@@ -275,7 +272,7 @@ impl UrlSessionNetwork {
         let task = session.session.dataTaskWithRequest(&ns);
         let key = (session.number, task.taskIdentifier());
         let store = request.cache != HttpCache::NoStore;
-        let keep = Keep::new(&request.method, &request.headers, store, cookies);
+        let keep = (self.memory_only).keep(&request.method, &request.headers, store, cookies);
         // The thread that writes a streamed body reports, too.
         let writer = writer.map(|output| {
             let shared = Arc::new(Mutex::new(std::mem::replace(&mut events, Box::new(|_| {}))));
@@ -295,14 +292,6 @@ impl UrlSessionNetwork {
             tx
         });
         task.resume();
-        if keep == Keep::Looking {
-            let found = self.memory_only.look(&url);
-            if let Some(task) = tasks().lock().expect("tasks").get_mut(&key)
-                && task.keep == Keep::Looking
-            {
-                task.keep = found;
-            }
-        }
         Box::new(Task { task, key, body })
     }
 }
@@ -415,16 +404,13 @@ define_class!(
         fn will_redirect(
             &self,
             _session: &NSURLSession,
-            task: &NSURLSessionTask,
-            _response: &NSHTTPURLResponse,
+            _task: &NSURLSessionTask,
+            response: &NSHTTPURLResponse,
             request: &NSURLRequest,
             completion: &block2::DynBlock<dyn Fn(*mut NSURLRequest)>,
         ) {
             let next = if self.ivars().follow {
-                let key = (self.ivars().session, task.taskIdentifier());
-                if let Some(task) = tasks().lock().expect("tasks").get_mut(&key) {
-                    task.keep.redirected();
-                }
+                self.ivars().memory_only.redirected(response);
                 request as *const NSURLRequest as *mut NSURLRequest
             } else {
                 std::ptr::null_mut()
@@ -470,8 +456,10 @@ define_class!(
         ) {
             match head(response, requested(task)) {
                 Ok(head) => {
+                    let answer = Answer::new(&head.headers);
                     report(self.ivars().session, task, FetchEvent::Head(head));
                     completion.call((NSURLSessionResponseDisposition::Allow,));
+                    self.settle(task, answer);
                 }
                 Err(e) => {
                     report(self.ivars().session, task, FetchEvent::Failed(e));
@@ -489,9 +477,13 @@ define_class!(
             completion: &block2::DynBlock<dyn Fn(*mut NSCachedURLResponse)>,
         ) {
             let key = (self.ivars().session, task.taskIdentifier());
-            // Not known: cancelled, or an image's ([`embedded_network`]).
-            let keep =
-                (tasks().lock().expect("tasks").get(&key)).map_or(Keep::Unknown, |task| task.keep);
+            let keep = tasks().lock().expect("tasks").get(&key).map(|t| t.keep);
+            // An image's ([`embedded_network`]) has a delegate of its own;
+            // else it was cancelled.
+            let keep = keep.unwrap_or_else(|| match task.delegate() {
+                Some(_) => Keep::Unknown(0),
+                None => Keep::Nothing,
+            });
             let response = self.ivars().memory_only.to_store(task, proposed, keep);
             completion.call((response
                 .as_ref()
@@ -511,6 +503,21 @@ define_class!(
 );
 
 impl Delegate {
+    /// Settles how much of `task`'s response is stored.
+    fn settle(&self, task: &NSURLSessionTask, answer: Answer) {
+        let key = (self.ivars().session, task.taskIdentifier());
+        let known = |keep: Option<Keep>| {
+            let mut tasks = tasks().lock().expect("tasks");
+            let task = tasks.get_mut(&key)?;
+            task.keep = keep.unwrap_or(task.keep);
+            Some(task.keep)
+        };
+        // Not under the lock: it asks the cookies.
+        if let Some(keep) = known(None) {
+            known(Some(self.ivars().memory_only.settle(keep, task, answer)));
+        }
+    }
+
     fn new(session: u32, follow: bool, memory_only: Arc<MemoryOnly>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(DelegateIvars {
             session,
@@ -666,22 +673,29 @@ mod tests {
         assert!(network().image_transport().is_none());
     }
 
-    /// The cookie a redirect sets counts for the response it leads to.
+    /// What a response is known to be allowed when its head arrives.
     #[test]
-    fn a_redirect_that_signs_in_keeps_the_answer_off_the_disk() {
-        let mut keep = Keep::new("GET", &[], true, true);
-        assert_eq!(keep, Keep::Looking);
-        keep.redirected();
-        assert_eq!(keep, Keep::Unknown);
-        keep.answered(&[("set-cookie".into(), "a=1".into())]);
-        assert_eq!(keep, Keep::InMemory);
-        let token = [("authorization".into(), "Bearer x".into())];
-        let mut keep = Keep::new("GET", &token, true, false);
-        keep.redirected();
-        assert_eq!(keep, Keep::InMemory);
-        let mut keep = Keep::new("GET", &token, false, true);
-        keep.answered(&[("Set-Cookie".into(), "a=1".into())]);
-        assert_eq!(keep, Keep::Nothing);
+    fn credentials_settle_how_much_of_a_response_is_stored() {
+        let stores = MemoryOnly::new(&http_store::configuration(None));
+        let header = |name: &str| [(name.to_owned(), "x".to_owned())];
+        let url = NSURL::URLWithString(&NSString::from_str("https://settle.example/")).unwrap();
+        let task = NSURLSession::sharedSession().dataTaskWithURL(&url);
+        let plain = Answer::new(&[]);
+        let signs_in = Answer::new(&header("set-cookie"));
+        let made = |headers: &[_], store, cookies| stores.keep("GET", headers, store, cookies);
+
+        let keep = made(&[], true, true);
+        assert_eq!(stores.settle(keep, &task, plain), Keep::Allowed);
+        assert_eq!(made(&header("authorization"), true, false), Keep::InMemory);
+        assert_eq!(made(&[], true, false), Keep::Allowed);
+        assert_eq!(made(&header("Cookie"), false, true), Keep::Nothing);
+        assert_eq!(stores.settle(Keep::Nothing, &task, signs_in), Keep::Nothing);
+        assert_eq!(
+            stores.settle(Keep::Allowed, &task, signs_in),
+            Keep::InMemory
+        );
+        // Another response signed the user in or out while it was under way.
+        assert_eq!(stores.settle(keep, &task, plain), Keep::InMemory);
     }
 
     #[test]
