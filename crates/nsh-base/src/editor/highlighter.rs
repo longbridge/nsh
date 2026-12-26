@@ -251,8 +251,9 @@ impl EditorToken {
     /// highlight captures (`keyword`, `function.method`, `type.builtin`,
     /// `string.special`, `comment.documentation`, `property`, ...) and
     /// TextMate scopes (`keyword.control.rust`, `entity.name.function`,
-    /// `string.quoted.double`). `None` for what keeps the text's own
-    /// color: variables, punctuation, operators.
+    /// `string.quoted.double`, `keyword.operator.word`, `markup.bold`,
+    /// `markup.italic`). `None` for what keeps the text's own color:
+    /// variables, punctuation, bare `operator` captures.
     pub fn from_scope(scope: &str) -> Option<EditorToken> {
         let scope = scope.trim_start_matches('@');
         let is = |prefix: &str| {
@@ -319,6 +320,8 @@ impl EditorToken {
             "entity.other.inherited-class",
         ]) {
             EditorToken::Title
+        } else if any(&["keyword.operator"]) {
+            EditorToken::Operator
         } else if any(&[
             "keyword",
             "storage",
@@ -329,6 +332,10 @@ impl EditorToken {
             "markup.heading",
         ]) {
             EditorToken::Keyword
+        } else if any(&["markup.bold", "markup.strong", "text.strong"]) {
+            EditorToken::Bold
+        } else if any(&["markup.italic", "markup.emphasis", "text.emphasis"]) {
+            EditorToken::Italic
         } else {
             return None;
         })

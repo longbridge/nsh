@@ -387,7 +387,7 @@ pub enum EditorOverviewRulerLane {
 pub enum EditorToken {
     /// Comments (italic).
     Comment,
-    /// Keywords, and operators that are words (`as`, `typeof`).
+    /// Keywords, storage modifiers and headings.
     Keyword,
     /// Strings, regular expressions, escapes.
     String,
@@ -401,6 +401,13 @@ pub enum EditorToken {
     Built,
     /// Removed lines.
     Deletion,
+    /// Bold markup text (no color of its own).
+    Bold,
+    /// Italic markup text (no color of its own).
+    Italic,
+    /// Operators that are words (`as`, `typeof`, `in`), colored by the
+    /// theme's `syntax.operator` key or as `Keyword` when unset.
+    Operator,
 }
 
 impl EditorToken {
@@ -416,6 +423,9 @@ impl EditorToken {
             Self::Attr => Token::Attr,
             Self::Built => Token::Built,
             Self::Deletion => Token::Deletion,
+            Self::Bold => Token::Bold,
+            Self::Italic => Token::Italic,
+            Self::Operator => Token::Operator,
         }
     }
 }
