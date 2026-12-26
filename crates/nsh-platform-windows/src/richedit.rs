@@ -138,6 +138,15 @@ fn call0(
     unsafe { guarded_vtable!(what, entry, (this: *mut c_void = services) -> HRESULT) }
 }
 
+fn try_guarded_bstr(call: impl FnOnce(*mut *mut c_void) -> Option<HRESULT>) -> Option<Vec<u16>> {
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let hr = call(&mut raw);
+    // SAFETY: the called method wrote an out BSTR (or null), freed on drop.
+    let bstr = unsafe { windows::core::BSTR::from_raw(raw as *const u16) };
+    hr?.ok().ok()?;
+    Some(bstr.to_vec())
+}
+
 /// The text of `services` (`TxGetText`); `None` when the call failed or the services threw.
 fn try_get_text_raw(services: *mut c_void) -> Option<Vec<u16>> {
     // SAFETY: `services` is a live `ITextServices2`.
@@ -146,19 +155,13 @@ fn try_get_text_raw(services: *mut c_void) -> Option<Vec<u16>> {
             .base__
             .TxGetText
     };
-    let mut raw: *mut c_void = std::ptr::null_mut();
-    // SAFETY: live services with an out BSTR, ours once the call returns.
-    let hr = unsafe {
+    try_guarded_bstr(|out| unsafe {
         guarded_vtable!(
             "TxGetText",
             entry,
-            (this: *mut c_void = services, out: *mut *mut c_void = &mut raw) -> HRESULT,
+            (this: *mut c_void = services, out: *mut *mut c_void = out) -> HRESULT,
         )
-    };
-    // SAFETY: the BSTR the services allocated (or null), freed when dropped.
-    let bstr = unsafe { windows::core::BSTR::from_raw(raw as *const u16) };
-    hr?.ok().ok()?;
-    Some(bstr.to_vec())
+    })
 }
 
 /// `ITextDocument::Range` behind [`guarded`].
@@ -185,6 +188,41 @@ fn tom_range(
     // SAFETY: non-null owned `ITextRange` returned by `ITextDocument::Range`.
     (!raw.is_null())
         .then(|| unsafe { windows::Win32::UI::Controls::RichEdit::ITextRange::from_raw(raw) })
+}
+
+/// The text of `range` and the story length, or `None` when either call fails.
+fn try_tom_range_text(
+    range: &windows::Win32::UI::Controls::RichEdit::ITextRange,
+) -> Option<(Vec<u16>, usize)> {
+    #[cfg(test)]
+    if FAIL_NEXT_TOM_TEXT.with(|f| f.replace(false)) {
+        return None;
+    }
+    let mut story_len = 0i32;
+    // SAFETY: live `ITextRange` with a local out value.
+    let hr = unsafe {
+        guarded_vtable!(
+            "ITextRange::GetStoryLength",
+            Interface::vtable(range).GetStoryLength,
+            (
+                this: *mut c_void = range.as_raw(),
+                out: *mut i32 = &mut story_len,
+            ) -> HRESULT,
+        )
+    }?;
+    hr.ok().ok()?;
+    let story_len = usize::try_from(story_len).ok()?;
+    let text = try_guarded_bstr(|out| unsafe {
+        guarded_vtable!(
+            "ITextRange::GetText",
+            Interface::vtable(range).GetText,
+            (
+                this: *mut c_void = range.as_raw(),
+                out: *mut *mut c_void = out,
+            ) -> HRESULT,
+        )
+    })?;
+    Some((text, story_len))
 }
 
 /// `EN_CHANGE`: the text changed.
@@ -607,6 +645,8 @@ thread_local! {
     static FAIL_NEXT_SET_TEXT: Cell<bool> = const { Cell::new(false) };
     #[cfg(test)]
     static FAIL_NEXT_SET_SEL: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static FAIL_NEXT_TOM_TEXT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Causes the next [`Editor::try_set_text`] call on this thread to fail once.
@@ -619,6 +659,12 @@ pub(crate) fn fail_next_set_text() {
 #[cfg(test)]
 pub(crate) fn fail_next_set_selection() {
     FAIL_NEXT_SET_SEL.with(|f| f.set(true));
+}
+
+/// Causes the next TOM prefix read on this thread to fail once.
+#[cfg(test)]
+fn fail_next_tom_text() {
+    FAIL_NEXT_TOM_TEXT.with(|f| f.set(true));
 }
 
 /// While a field is drawn ([`Editor::drawing`]).
@@ -1326,6 +1372,28 @@ impl Editor {
     /// The text (plain, lines broken by `\r`, as the services keep it).
     pub(crate) fn text_units(&self) -> Vec<u16> {
         self.try_text_units().unwrap_or_default()
+    }
+
+    /// The prefix of up to `max_units` UTF-16 units, lines broken by `\r` as
+    /// the services keep them.
+    pub(crate) fn try_text_units_up_to(&self, max_units: usize) -> Option<Vec<u16>> {
+        if max_units == 0 {
+            return Some(Vec::new());
+        }
+        use windows::Win32::UI::Controls::RichEdit::ITextDocument;
+        let bits = self.host().props.borrow().bits;
+        if let Ok(doc) = self.services.cast::<ITextDocument>()
+            && let Some(range) = tom_range(&doc, 0, max_units.min(i32::MAX as usize) as i32)
+            && let Some((mut units, story_len)) = try_tom_range_text(&range)
+        {
+            let available =
+                story_len.saturating_sub(usize::from(has_implicit_paragraph_mark(bits)));
+            units.truncate(max_units.min(available));
+            return Some(units);
+        }
+        let mut units = self.try_text_units()?;
+        units.truncate(max_units);
+        Some(units)
     }
 
     /// Replaces the text (no undo, no notification but `EN_CHANGE`), returning
@@ -2760,12 +2828,18 @@ unsafe extern "system" fn tx_get_back_style(_: This, style: *mut TXTBACKSTYLE) -
     S_OK
 }
 
+/// Whether rich-text host bits imply RichEdit's final paragraph mark, which
+/// is not part of the field's text.
+fn has_implicit_paragraph_mark(bits: u32) -> bool {
+    bits & TXTBIT_RICHTEXT != 0
+}
+
 /// The text of `services`, whose host's property bits are `bits`: rich
 /// text always ends with a paragraph mark of its own, which is not the
 /// field's text and is left out. Returns `None` when `TxGetText` fails.
 fn try_text_of(services: *mut c_void, bits: u32) -> Option<Vec<u16>> {
     let mut units = try_get_text_raw(services)?;
-    if bits & TXTBIT_RICHTEXT != 0 && units.last() == Some(&u16::from(b'\r')) {
+    if has_implicit_paragraph_mark(bits) && units.last() == Some(&u16::from(b'\r')) {
         units.pop();
     }
     Some(units)
@@ -3669,6 +3743,64 @@ pub(crate) mod tests {
                 assert_eq!(e.try_selection(units.len()), Some(sel));
                 // Confirm the armed `fail_next_get_text` was NOT consumed by `try_selection`.
                 assert_eq!(e.try_text_units(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn text_units_up_to_reads_only_the_prefix() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            EM_SETTEXTMODE, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_PLAINTEXT, TM_RICHTEXT,
+            TXTBIT_MULTILINE,
+        };
+
+        for (bits, mode) in [
+            (
+                TXTBIT_RICHTEXT | TXTBIT_MULTILINE,
+                TM_RICHTEXT.0 | TM_MULTILEVELUNDO.0 | TM_MULTICODEPAGE.0,
+            ),
+            (
+                TXTBIT_MULTILINE,
+                TM_PLAINTEXT.0 | TM_MULTILEVELUNDO.0 | TM_MULTICODEPAGE.0,
+            ),
+        ] {
+            let e = Editor::new(
+                HWND::default(),
+                Props {
+                    bits,
+                    ..Props::default()
+                },
+                Box::new(|| {}),
+                Box::new(|| {}),
+            )
+            .expect("RichEdit");
+            e.send(EM_SETTEXTMODE, mode as usize, 0);
+            for text in ["", "abc", "a\u{1F600}b\nc", "abc\n"] {
+                assert!(e.try_set_text(text));
+                let full = e.try_text_units().expect("full text");
+                for end in 0..=full.len() + 2 {
+                    assert_eq!(
+                        e.try_text_units_up_to(end),
+                        Some(full[..end.min(full.len())].to_vec()),
+                        "bits {bits:#x}, text {text:?}, end {end}"
+                    );
+                }
+                e.fail_next_get_text();
+                assert_eq!(
+                    e.try_text_units_up_to(2),
+                    Some(full[..2.min(full.len())].to_vec())
+                );
+                assert_eq!(
+                    e.try_text_units(),
+                    None,
+                    "the prefix read leaves TxGetText untried"
+                );
+                fail_next_tom_text();
+                assert_eq!(
+                    e.try_text_units_up_to(2),
+                    Some(full[..2.min(full.len())].to_vec()),
+                    "a failed TOM read falls back to a truncated TxGetText"
+                );
             }
         }
     }
