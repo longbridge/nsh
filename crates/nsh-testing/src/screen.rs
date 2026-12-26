@@ -298,6 +298,9 @@ pub struct Screen {
     /// `header_view`; `Some(false)` on desktop/web/TUI: mounts `header_view`
     /// and ignores `left`/`right`/`title`; `None`: platform unspecified).
     native_header: Option<bool>,
+    /// A `contentInset` that changes leaves the offset of a scroll view that
+    /// is not at its start alone (iOS).
+    keeps_offsets: bool,
     /// The header items of each screen, from its options.
     headers: HashMap<NodeId, ScreenHeader>,
     /// Under a system bar: the text the bar shows as each screen's title
@@ -2088,6 +2091,12 @@ impl Screen {
     /// (`true`: iOS/Android; `false`: desktop/web/TUI).
     pub(crate) fn set_native_header(&mut self, native_header: bool) {
         self.native_header = Some(native_header);
+    }
+
+    /// Whether a scroll view away from its start keeps its offset when its
+    /// `contentInset` changes, as UIKit's do.
+    pub(crate) fn set_keeps_offsets(&mut self, keeps: bool) {
+        self.keeps_offsets = keeps;
     }
 
     /// The platform draws `bar` over its stacks' screens and places their
@@ -4759,19 +4768,24 @@ impl Screen {
     }
 
     /// Scroll view `id`'s `contentInset` changed, its first offset having
-    /// been `was`: as on the platforms, the view stays as far from its start
-    /// as it was, and its content moves with the room before it.
+    /// been `was`. One at its start stays there; any other stays as far from
+    /// it as it was, its content moving with the room before it, or keeps its
+    /// offset ([`Screen::set_keeps_offsets`]).
     fn start_moved(&mut self, id: NodeId, was: Points) {
         let (start, _) = self.scroll_range(id);
+        let keeps = self.keeps_offsets;
         if start != was
             && let Some(scroll) = self.scroll_mut(id)
         {
-            if scroll.horizontal {
-                scroll.x += start - was;
+            let at = if scroll.horizontal {
+                &mut scroll.x
             } else {
-                scroll.y += start - was;
+                &mut scroll.y
+            };
+            if !keeps || *at <= was {
+                *at += start - was;
+                self.moved(id);
             }
-            self.moved(id);
         }
         self.pull_back(id);
     }

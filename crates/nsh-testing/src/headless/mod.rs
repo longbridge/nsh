@@ -724,6 +724,7 @@ impl Headless {
         } else {
             screen.set_native_header(false);
         }
+        screen.set_keeps_offsets(environment.os == Os::Ios);
         if windows.is_some() {
             // The app host's root is not a user window.
             screen.set_window_hidden(ROOT_ID, true);
@@ -5899,6 +5900,54 @@ mod tests {
             .unwrap();
         app.wait_for("Refreshes 1").unwrap();
         app.wait_for("List at -40").unwrap();
+    }
+
+    /// A page under a header that grows from 40 to 90 points.
+    #[component]
+    fn UnderHeader() -> impl IntoElement {
+        let (grown, at) = (signal(false), signal(0.0_f32));
+        let above = move || nsh_core::EdgeInsets {
+            top: px(if grown.get() { 90.0 } else { 40.0 }),
+            ..Default::default()
+        };
+        view()
+            .flex_1()
+            .child(text(move || format!("At {}", at.get())))
+            .child(text("Header").on_press(move || grown.update(|g| *g = !*g)))
+            .child(
+                scroll()
+                    .test_id("page")
+                    .flex_1()
+                    .content_inset(above)
+                    .on_scroll(move |e: &ScrollEvent| at.set(e.offset.y.0))
+                    .child(view().h(px(5000.0))),
+            )
+    }
+
+    #[test]
+    fn a_changed_content_inset_moves_the_offset_as_the_platform_does() {
+        for (os, then) in [
+            (Os::MacOs, "At 50"),
+            (Os::Android, "At 50"),
+            (Os::Ios, "At 100"),
+        ] {
+            let mut config = EngineConfig::new(crate::windowed_root::<UnderHeader>());
+            config.environment.os = os;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            app.wait_for("At -40").unwrap();
+            // A page at its start stays there.
+            app.press("Header").unwrap();
+            app.wait_for("At -90").unwrap();
+            app.press("Header").unwrap();
+            app.wait_for("At -40").unwrap();
+            app.scroll("id:page", px(140.0)).unwrap();
+            app.wait_for("At 100").unwrap();
+            app.press("Header").unwrap();
+            app.wait_for(then).unwrap();
+            app.press("Header").unwrap();
+            app.wait_for("At 100").unwrap();
+        }
     }
 
     /// Rows whose app moves the list 1000 points on as it passes 100 and
