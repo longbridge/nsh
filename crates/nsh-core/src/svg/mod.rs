@@ -432,17 +432,13 @@ fn check_text(doc: &roxmltree::Document<'_>) -> Result<bool, Error> {
     // where the last one wins.
     let mut ids: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
     let mut links: HashMap<&str, roxmltree::Node<'_, '_>> = HashMap::new();
-    let mut css = limits::Css::default();
     for node in doc.descendants().filter(roxmltree::Node::is_element) {
         if let Some(id) = node.attribute("id") {
             ids.entry(id).or_insert(node);
             links.insert(id, node);
         }
-        if let Some(style) = node.attribute("style") {
-            css.attribute(style)?;
-        }
     }
-    limits::stylesheets(&mut css, doc)?;
+    limits::check_css(doc, &ids)?;
     let mut resources = HashMap::new();
     for (&id, &node) in &links {
         if let Some(kind) = ResourceKind::of(node.tag_name().name()) {

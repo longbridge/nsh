@@ -176,6 +176,49 @@ fn text_the_parsers_repeat_is_refused_before_they_read_it() {
             "at-rules without a name",
             format!("<style>{}</style>{shape}", "@".repeat(200_000)),
         ),
+        (
+            "a style that is copied",
+            format!(
+                "<g id='a'><g style='x:{}'/></g><defs>{}</defs>",
+                "+".repeat(40_000),
+                "<use href='#a'/>".repeat(200)
+            ),
+        ),
+        (
+            "a copy of copies of a style",
+            format!(
+                "<g id='a' style='x:{}'/><g id='b'>{}</g>{}",
+                "+".repeat(1_000),
+                "<use href='#a'/>".repeat(200),
+                "<use href='#b'/>".repeat(200)
+            ),
+        ),
+        (
+            "copies of a style without errors",
+            format!(
+                "<g id='a' style='x:{}'/>{}",
+                "a".repeat(400_000),
+                "<use href='#a'/>".repeat(20_000)
+            ),
+        ),
+        (
+            "copies in a cycle",
+            format!(
+                "<g id='a' style='x:{}'>{1}{1}</g><g id='b'>{2}</g><g id='c'>{3}</g>",
+                "+".repeat(2_000),
+                "<use href='#b'/>",
+                "<use href='#c'/>",
+                "<use href='#a'/>"
+            ),
+        ),
+        ("many namespaces", {
+            let declared: String = (0..4_000).map(|i| format!("xmlns:n{i}='{i}' ")).collect();
+            format!("<g {declared}>{}</g>", "<g xmlns:z=''/>".repeat(50_000))
+        }),
+        (
+            "a long namespace",
+            format!("<g xmlns:a='{}'/>", "a".repeat(100_000)),
+        ),
         ("many attributes", {
             let attributes: String = (0..60_000).map(|i| format!("a{i}='' ")).collect();
             format!("<g {attributes}/>")
@@ -233,6 +276,53 @@ fn large_drawings_are_read() {
                 .repeat(100_000),
         ),
         (
+            "rules after a comment with an apostrophe",
+            format!(
+                "<style>/* don't {{ edit */{}</style>{shape}",
+                ".a,.b > c{fill:url(#a);stroke:#123;content:'(;'}".repeat(800)
+            ),
+        ),
+        (
+            "an image in a style",
+            format!(
+                "<g style='background:url(data:image/png;base64,{})'>{shape}</g>",
+                "A1/+".repeat(500_000)
+            ),
+        ),
+        (
+            "data in a script",
+            format!(
+                "<script><![CDATA[{}]]></script><!-- {} -->{shape}",
+                r#""a","xmlns","#.repeat(40_000),
+                r#"<g "a" "#.repeat(40_000)
+            ),
+        ),
+        (
+            "uses that lead to themselves",
+            format!(
+                "<g id='a' style='{0}'>{shape}<use href='#a'/></g><use id='b' href='#c'/><g id='c' style='{0}'>{shape}<use href='#b'/></g>",
+                "fill:red;stroke:#abc;stroke-width:1.5;".repeat(10),
+            ),
+        ),
+        (
+            "a copy with both kinds of link",
+            (1..25).fold(
+                format!("<g id='g0' style='x:{}'/>", "+".repeat(300)),
+                |all, i| {
+                    let last = i - 1;
+                    format!("{all}<g id='g{i}'><use href='#g{last}' xlink:href='#g{last}'/></g>")
+                },
+            ),
+        ),
+        (
+            "copies of a shape with a style",
+            format!(
+                "<defs><rect id='a' style='{}'/></defs>{}",
+                "fill:red;stroke:#abc;stroke-width:1.5;".repeat(10),
+                "<use href='#a'/>".repeat(20_000)
+            ),
+        ),
+        (
             "escaped names",
             "<rect width='9' height='9' id='a&amp;b'/>".repeat(20_000),
         ),
@@ -243,9 +333,34 @@ fn large_drawings_are_read() {
         assert!(peak < LIMIT, "{name} held {peak} bytes");
     }
 
+    // Each use names one of many nested elements: they are walked once.
+    let ids = 0..900;
+    let nested: String = ids.clone().map(|i| format!("<g id='n{i}'>")).collect();
+    let uses: String = ids.map(|i| format!("<use href='#n{i}'/>")).collect();
+    let nested = document(&format!(
+        "<defs>{nested}<g style='x:{}'/>{}{}</defs>{uses}",
+        "a".repeat(300),
+        "<g/>".repeat(20_000),
+        "</g>".repeat(900)
+    ));
+    assert_eq!(read(&nested).0, Err(Error::TooManyNodes));
+
+    // Illustrator may write a style as an entity.
+    let styles: String = (0..60)
+        .map(|i| format!("<!ENTITY st{i} \"fill:#123;stroke:#456;stroke-width:{i};\">"))
+        .collect();
+    let paths: String = (0..4_000)
+        .map(|i| format!("<path style='&st{};' d='M0 0h9v9z'/>", i % 60))
+        .collect();
+    let styles = format!("<!DOCTYPE svg [{styles}]>{}", document(&paths));
+    assert_eq!(read(&styles).0, Ok(()));
+
     // As Illustrator writes them.
-    let namespaces: String = ('a'..'k')
-        .map(|name| format!("<!ENTITY {name} \"http://ns.example.com/{name}/1.0/\">"))
+    let namespaces: String = ('a'..='z')
+        .map(|name| {
+            let path = "extensions/".repeat(9);
+            format!("<!ENTITY {name} \"http://ns.example.com/{path}{name}/1.0/\">")
+        })
         .collect();
     let entities = format!(
         "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"x.dtd\" [{namespaces}]>{}",

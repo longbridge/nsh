@@ -355,9 +355,10 @@
   platform's text engine uses, and raster `data:` images are decoded by resvg's `raster-images` feature. A nested SVG
   is refused rather than drawn because its tree and images would sit outside `MAX_BYTES` and the layer budget below.
   `svg/limits.rs` checks the text before the XML and CSS parsers, which have no limits of their own, read it: XML
-  entities that repeat much text, elements of more than 4096 attributes, stylesheets whose rules copy their declarations
-  for very many selectors, and styles with so many declarations that simplecss reads them again for seconds. Its counts
-  may be too high, never too low. What usvg takes to convert shared resources is not bounded.
+  entities that repeat much text, elements of more than 1024 attributes, more than 64 namespace prefixes, stylesheets
+  whose rules copy their declarations for very many selectors, and styles so long that simplecss reads them again for
+  seconds. Its `Css` reads as simplecss 0.2 does and must change with it. What usvg takes to convert shared resources is
+  not bounded.
   A document is at most `svg::MAX_BYTES` (16 MiB; a `.svgz` inflates that far and no further), its `<text>` is at
   most `svg::MAX_TEXT_CHARS` (64 Ki) characters as usvg expands `<use>`, `<tref>` and resource references (each
   reference counts what it copies; a clip path, mask, pattern, marker or filter lays out its text where it is used,
