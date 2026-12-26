@@ -523,9 +523,7 @@ fn update_area(surface: &Surface) {
     let area = match &*surface.chrome.controls.borrow() {
         Some((start, end)) => {
             for slot in [start, end] {
-                let visible = !fullscreen && !slot.controls().is_empty();
-                slot.controls().set_visible(visible);
-                slot.set_visible(visible);
+                slot.show(fullscreen);
             }
             if fullscreen {
                 Edges::default()

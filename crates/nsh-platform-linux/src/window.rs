@@ -430,6 +430,13 @@ impl ControlsBar {
             .and_downcast::<gtk::WindowControls>()
             .expect("controls bar holds window controls")
     }
+
+    /// Shows the buttons there are, none in full screen. The controls stay
+    /// visible in the bar: GTK hears of no change of hidden ones, and would
+    /// keep their old width.
+    pub(crate) fn show(&self, fullscreen: bool) {
+        self.set_visible(!fullscreen && !self.controls().is_empty());
+    }
 }
 
 fn ensure_controls_bar_style() {
@@ -899,7 +906,20 @@ fn connect(surface: &Rc<Surface>, id: NodeId, window: &gtk::Window, view: &NshVi
         }
     };
     window.connect_maximized_notify(changed(surface));
-    window.connect_fullscreened_notify(changed(surface));
+    let weak = Rc::downgrade(surface);
+    window.connect_fullscreened_notify(move |window| {
+        if let Some(surface) = weak.upgrade() {
+            // The buttons first: the title bar's area goes by them.
+            let placed = surface.windows.borrow().get(&id).and_then(|w| {
+                let bar = w.attributes.title_bar.unwrap_or_default();
+                Some((w.controls.clone()?, bar))
+            });
+            if let Some((controls, bar)) = placed {
+                place_controls(window, &controls, bar);
+            }
+            state_changed(&surface, id);
+        }
+    });
     window.connect_visible_notify(changed(surface));
     let weak = Rc::downgrade(surface);
     window.connect_visible_notify(move |window| {
@@ -1497,16 +1517,19 @@ fn update_header(surface: &Rc<Surface>, id: NodeId) {
             wc.set_decoration_layout(Some(&layout));
             controls_scheme(&wc, main_dark(surface));
         }
-        // Re-check theme artwork once styled: the buttons' colors come from
-        // the theme.
-        let again = controls.clone();
+        place_controls(&window, &controls, title_bar);
+        // Re-check theme artwork and re-measure once styled: the buttons'
+        // colors and sizes come from the theme.
+        let again = (window.clone(), controls.clone());
         let weak = Rc::downgrade(surface);
         glib::idle_add_local_once(move || {
+            let (window, controls) = again;
             if let Some(surface) = weak.upgrade() {
                 let dark = main_dark(&surface);
-                controls_scheme(&again.0.controls(), dark);
-                controls_scheme(&again.1.controls(), dark);
+                controls_scheme(&controls.0.controls(), dark);
+                controls_scheme(&controls.1.controls(), dark);
             }
+            place_controls(&window, &controls, title_bar);
         });
         Some(controls)
     } else {
@@ -1599,16 +1622,8 @@ fn title_bar_area(surface: &Surface, id: NodeId) -> EdgeInsets {
     }
 }
 
-/// Places window `id`'s buttons, and reports its title bar area when it
-/// changed.
+/// Reports window `id`'s title bar area when it changed.
 fn title_bar_changed(surface: &Surface, id: NodeId) {
-    let placed = surface.windows.borrow().get(&id).and_then(|w| {
-        let bar = w.attributes.title_bar.unwrap_or_default();
-        Some((w.controls.clone()?, bar, w.window.is_fullscreen()))
-    });
-    if let Some((controls, bar, fullscreen)) = placed {
-        place_controls(&controls, bar, fullscreen);
-    }
     let area = title_bar_area(surface, id);
     {
         let mut windows = surface.windows.borrow_mut();
@@ -1641,13 +1656,17 @@ fn bar_height(controls: &(ControlsBar, ControlsBar), bar: &TitleBarOptions) -> f
     )
 }
 
-/// Centers the window buttons in the app's title bar (none in full screen).
-fn place_controls(controls: &(ControlsBar, ControlsBar), bar: TitleBarOptions, fullscreen: bool) {
+/// Centers the window buttons in the app's title bar, or hides them while
+/// `window` is in full screen.
+fn place_controls(
+    window: &gtk::Window,
+    controls: &(ControlsBar, ControlsBar),
+    bar: TitleBarOptions,
+) {
+    let fullscreen = window.is_fullscreen();
     let slots = [&controls.0, &controls.1];
     for slot in slots {
-        let visible = !fullscreen && !slot.controls().is_empty();
-        slot.controls().set_visible(visible);
-        slot.set_visible(visible);
+        slot.show(fullscreen);
     }
     if fullscreen {
         return;
@@ -3813,6 +3832,53 @@ mod tests {
             assert_eq!(title_bar_area(&surface, 42), EdgeInsets::default());
 
             assert!(removed(&surface, &view));
+            drop(restore);
+        });
+    }
+
+    /// Buttons that change out of sight, as in full screen, take the room of
+    /// the ones there are once they show again.
+    #[test]
+    fn buttons_changed_while_hidden_take_their_new_room() {
+        crate::gtk_test::run(|| {
+            let restore = RestoreDecorationLayout::set(":minimize,maximize,close");
+            let surface = crate::gtk_test::surface();
+            let open_window = |id: NodeId, attributes: &WindowAttributes| {
+                let view = NshView::new(id, nsh_core::ViewKind::View);
+                let mut open_opts = OpenWindow::default();
+                open_opts.options.attributes = attributes.clone();
+                open(&surface, &view, &open_opts);
+                batch_applied(&surface);
+                batch_applied(&surface);
+                assert!(crate::gtk_test::wait_until(|| {
+                    title_bar_area(&surface, id).right > Points(0.0)
+                }));
+                view
+            };
+            let mut attributes = WindowAttributes::default();
+            let mut bar = TitleBarOptions::default();
+            bar.style = TitleBarStyle::Hidden;
+            attributes.title_bar = Some(bar);
+            let view = open_window(44, &attributes);
+            let (_, buttons) = surface.windows.borrow()[&44]
+                .controls
+                .clone()
+                .expect("hidden title bar controls");
+
+            buttons.show(true);
+            assert_eq!(title_bar_area(&surface, 44).right, Points(0.0));
+            let mut fewer = WindowAttributes::default();
+            fewer.maximizable = Some(false);
+            set_attributes(&surface, 44, &fewer);
+            // As much as in a window that never had more.
+            attributes.merge(&fewer);
+            let other = open_window(45, &attributes);
+            assert!(crate::gtk_test::wait_until(|| {
+                title_bar_area(&surface, 44) == title_bar_area(&surface, 45)
+            }));
+
+            assert!(removed(&surface, &view));
+            assert!(removed(&surface, &other));
             drop(restore);
         });
     }
