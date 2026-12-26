@@ -53,9 +53,10 @@ pub(super) struct ListMotion {
     appeared: FxHashSet<Key>,
     /// The views taken out of a cell in the commit, each with that cell.
     taken_out: Vec<(NodeId, Key)>,
-    /// The parent the last view was taken out of in the commit, and the cell
-    /// it is in: until another view, maybe one around it, changes its place.
-    pub(super) taken_from: Option<(Key, Option<Key>)>,
+    /// The parent the last view was taken out of in the commit, and the view
+    /// around that parent, each with the cell it shows in: until another
+    /// view, maybe one around them, changes its place.
+    pub(super) taken_from: Option<[(Key, Option<Key>); 2]>,
 }
 
 impl ListMotion {
@@ -105,12 +106,26 @@ impl<M: TextEngine> Core<M> {
             self.list_motion.taken_from = None;
             return;
         }
-        // Views that go together share their parent.
+        // Views that go together share their parent, or the view around it.
         let cell = match self.list_motion.taken_from {
-            Some((from, cell)) if from == parent => cell,
-            _ => self.row_cell(parent),
+            Some([(from, cell), _]) if from == parent => cell,
+            last => {
+                let node = &self.nodes[parent as usize];
+                let around = match last {
+                    Some([_, around]) if around.0 == node.parent => around,
+                    _ => (node.parent, self.row_cell(node.parent)),
+                };
+                let cell = if matches!(node.slot, Some(CellSlot::Item(_))) {
+                    Some(parent)
+                } else if node.shows_apart() {
+                    None
+                } else {
+                    around.1
+                };
+                self.list_motion.taken_from = Some([(parent, cell), around]);
+                cell
+            }
         };
-        self.list_motion.taken_from = Some((parent, cell));
         if let Some(cell) = cell {
             self.list_motion.taken_out.push((id, cell));
         }
@@ -147,33 +162,34 @@ impl<M: TextEngine> Core<M> {
     /// the commit to the layout animations it has, `current` first.
     fn take_out_at_once(&mut self, left: &mut [(NodeId, Key)], mut current: LayoutAnimation) {
         let mut at_once = false;
-        // Two layout animations at most around each.
-        let more = Vec::with_capacity(self.mount.len() + 2 * left.len());
-        for item in std::mem::replace(&mut self.mount, more) {
+        // Where a layout animation goes, and which.
+        let mut switches = Vec::new();
+        for (at, item) in self.mount.iter().enumerate() {
             let out = match item {
                 MountItem::Remove { id } | MountItem::Delete { id } => {
-                    left.binary_search_by_key(&id, |&(id, _)| id).ok()
+                    left.binary_search_by_key(id, |&(id, _)| id).ok()
                 }
                 _ => None,
             };
             if let MountItem::LayoutAnimation(animation) = item {
-                current = animation;
+                current = *animation;
                 at_once = false;
-            } else if let Some(at) = out {
+            } else if let Some(out) = out {
                 // Once it is out, deleting it animates nothing.
-                let out = std::mem::replace(&mut left[at].1, NO_KEY) == NO_KEY;
+                let out = std::mem::replace(&mut left[out].1, NO_KEY) == NO_KEY;
                 if !out && !at_once && current.delete.is_some() {
                     at_once = true;
-                    self.mount
-                        .push(MountItem::LayoutAnimation(LayoutAnimation::default()));
+                    switches.push((at, LayoutAnimation::default()));
                 }
             } else if std::mem::take(&mut at_once) {
-                self.mount.push(MountItem::LayoutAnimation(current));
+                switches.push((at, current));
             }
-            self.mount.push(item);
         }
         if at_once {
-            self.mount.push(MountItem::LayoutAnimation(current));
+            switches.push((self.mount.len(), current));
+        }
+        for (at, animation) in switches.into_iter().rev() {
+            self.mount.insert(at, MountItem::LayoutAnimation(animation));
         }
     }
 
