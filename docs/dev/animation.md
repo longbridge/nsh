@@ -125,6 +125,9 @@
   the content of those that changed size). The platforms know nothing of the scope: before handing out the batch,
   the core leads each run of frames with the layout animation it takes, an empty one for the rest
   (`core/layout_scope.rs`), as the platforms animate a frame with the last `MountItem::LayoutAnimation` before it.
+  With reduced motion the core plays neither kind, except on `LayoutCurve::Keyboard`: the system still slides its
+  keyboard in, and what makes room for it moves along (`Core::layout_animates`). A commit's animation then goes out
+  without its phases, as the browser runtime ends `configureNext` (`onEnd`) with the batch it comes in.
   Insertions and removals are not scoped (their animations are decided per batch on iOS, Android and the web).
   A list's rows under a turn's layout animation (`core/list_motion.rs`): the core's `ScrollBy` that keeps what shows
   in place (an inverted list's distance from the end, the visible rows) applies at once on the platforms, and a

@@ -431,34 +431,31 @@ fn upload() -> impl IntoElement {
 
 ## 减少动态效果
 
-当用户打开 iOS 的"减弱动态效果"或 Android 的"移除动画"时，`reduce_motion()`（Rust）和 `reduceMotion()`（TSX）为 `true`。你的动画按你编写的方式运行，所以用它，或 Tailwind 的 `motion-reduce:` 和 `motion-safe:` 变体，把大幅度的运动替换为淡入淡出或直接切换：
+当用户打开 iOS 的"减弱动态效果"或 Android 的"移除动画"时，`reduce_motion()`（Rust）和 `reduceMotion()`（TSX）为 `true`。动效和布局动画会[自动遵循这一设置](./animation.md#减少动态效果)。其他动画按你编写的方式运行，所以用它，或 Tailwind 的 `motion-reduce:` 和 `motion-safe:` 变体，把大幅度的运动替换为淡入淡出或直接切换：
 
 ```tsx tabs
 import { View } from "nsh";
 import { reduceMotion } from "nsh";
-import { LayoutAnimation } from "nsh";
 
-const toggle = () => {
-  if (!reduceMotion()) LayoutAnimation.configureNext(LayoutAnimation.Presets.spring);
-  expanded.set(!expanded());
-};
+const open = () => (reduceMotion() ? panel.set(0) : panel.spring(0));
 
 <View onPress={open} class="transition active:scale-95 motion-reduce:transition-none" />
 <View class="motion-safe:animate-bounce" />
 ```
 
 ```rust tabs
-use nsh_core::{element::LayoutAnimation, prelude::*};
+use nsh_core::prelude::*;
 
-let toggle = move || {
-    if !reduce_motion() {
-        animate_layout(LayoutAnimation::SPRING);
+let open = move || {
+    if reduce_motion() {
+        panel.set(0.0);
+    } else {
+        panel.spring(0.0, Spring::default());
     }
-    expanded.update(|e| *e = !*e);
 };
 
 view()
-    .on_press(toggle)
+    .on_press(open)
     .when(!reduce_motion(), |v| v.active(|s| s.scale(0.95)))
 ```
 

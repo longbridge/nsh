@@ -11285,7 +11285,9 @@ impl<M: TextEngine> Core<M> {
             keyboard_moved |= self.restyle_env();
         }
         let duration = self.components.environment.keyboard_duration;
-        if keyboard_moved && duration > 0.0 && self.layout_animation.is_none() {
+        // Reduced motion keeps the app's own from playing.
+        let own = (self.layout_animation).is_some_and(|a| self.layout_animates(&a));
+        if keyboard_moved && duration > 0.0 && !own {
             use crate::props::{LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition};
             self.layout_animation = Some(LayoutAnimation {
                 create: None,
