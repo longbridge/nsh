@@ -77,7 +77,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use gtk4::{self as gtk, gdk, glib, prelude::*};
@@ -101,11 +101,40 @@ use super::{
 };
 use crate::{decor::rgba, surface::Surface, view::NshView};
 
-/// The script message handler the bridge posts to.
-const HANDLER: &str = "nsh";
+/// Lets pages talk to the app: `window.nsh.postMessage(data)`, which posts to
+/// the script message handler `handler`. WebKit gives every frame of a page
+/// its handlers and does not name the frame that posts, so `handler` is a name
+/// no page can guess ([`handler_name`]) and WebKit does not list. Only this
+/// script knows it: it runs in the page alone. It also runs once in a window:
+/// WebKit runs it again when the page calls `document.open()`, with what the
+/// page replaced by then, which could read the name for a frame to use later.
+fn bridge(handler: &str) -> String {
+    format!(
+        "(function () {{ 'use strict'; if ('__nshBridge' in window) return; \
+         Object.defineProperty(window, '__nshBridge', {{ value: true }}); \
+         const handler = window.webkit.messageHandlers.{handler}, \
+         post = handler.postMessage.bind(handler), string = String; \
+         window.nsh = {{ postMessage: function (data) {{ post(string(data)); }} }}; }})();"
+    )
+}
 
-/// Lets pages talk to the app: `window.nsh.postMessage(data)`.
-const BRIDGE: &str = "window.nsh = window.nsh || { postMessage: function (data) { window.webkit.messageHandlers.nsh.postMessage(String(data)); } };";
+/// The `handler` of [`bridge`], with 128 random bits: one for the process, as
+/// no page reads it and GLib keeps the name of every signal connected to.
+fn handler_name() -> Result<&'static str, String> {
+    static NAME: OnceLock<Result<String, String>> = OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        use std::{fmt::Write, io::Read};
+        let mut bytes = [0u8; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut random| random.read_exact(&mut bytes))
+            .map_err(|err| format!("no random numbers for the web view: {err}"))?;
+        Ok(bytes.iter().fold("nsh".to_owned(), |mut name, byte| {
+            let _ = write!(name, "{byte:02x}");
+            name
+        }))
+    });
+    name.as_deref().map_err(Clone::clone)
+}
 
 /// `scrollable: false`: the top document does not scroll.
 const NO_SCROLL: &str = "html, body { overflow: hidden !important; }";
@@ -297,7 +326,8 @@ impl WebHost {
             evaluations: std::cell::OnceCell::new(),
         });
         let content = UserContentManager::new()?;
-        content.register_script_message_handler(HANDLER);
+        let handler = handler_name()?;
+        content.register_script_message_handler(handler);
         let session = if incognito {
             NetworkSession::new_ephemeral()?
         } else {
@@ -336,7 +366,7 @@ impl WebHost {
         };
         let message = {
             let shared = shared.clone();
-            content.connect_script_message_received(HANDLER, move |data| {
+            content.connect_script_message_received(handler, move |data| {
                 shared.emit(EventKind::Message, || {
                     EventPayload::Map(vec![("data", PayloadValue::Str(data))])
                 });
@@ -431,7 +461,10 @@ impl WebHost {
         if scripts_changed {
             self.content.remove_all_scripts();
             let add = |source: &str, time| self.content.add_script(source, time);
-            add(BRIDGE, UserScriptInjectionTime::Start);
+            // It has a name: the host was made with it.
+            if let Ok(handler) = handler_name() {
+                add(&bridge(handler), UserScriptInjectionTime::Start);
+            }
             if let Some(js) = &p.injected_js_before {
                 add(js, UserScriptInjectionTime::Start);
             }
@@ -525,7 +558,9 @@ impl Drop for WebHost {
         if let Some(id) = self.message.take() {
             self.content.disconnect(id);
         }
-        self.content.unregister_script_message_handler(HANDLER);
+        if let Ok(handler) = handler_name() {
+            self.content.unregister_script_message_handler(handler);
+        }
     }
 }
 
@@ -648,8 +683,10 @@ fn is_download(decision: &ResponsePolicyDecision) -> bool {
         .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("attachment"))
 }
 
-/// The page's `getUserMedia` gets what the app's `webview.media` grants;
-/// WebKit's other permission requests keep its own handling.
+/// The page's `getUserMedia` gets what the app's `webview.media` grants, and
+/// so do its frames: [`decide_policy`] holds those to the hosts the web view
+/// may show, and WebKit does not say which one asks. WebKit's other permission
+/// requests keep its own handling.
 fn permission_request(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
     use nsh_core::access::WebMedia;
     let allows = |media| {
@@ -1365,6 +1402,65 @@ mod tests {
             // Nothing holds it once its last web view is gone, so WebKit
             // ends its network process.
             assert!(ended.upgrade().is_none());
+        });
+    }
+
+    /// #8282: a sandboxed frame reaches WebKit's message handler as the page
+    /// does, and what it posts is not taken for the page's. The page cannot
+    /// read what tells them apart.
+    #[test]
+    fn hears_the_page_and_not_its_frames() {
+        crate::gtk_test::run(|| {
+            let content = match UserContentManager::new() {
+                Ok(content) => content,
+                Err(err) => {
+                    eprintln!("{err}: skipped");
+                    return;
+                }
+            };
+            let handler = handler_name().unwrap();
+            assert_eq!(handler.len(), 35);
+            assert!(content.register_script_message_handler(handler));
+            content.add_script(&bridge(handler), UserScriptInjectionTime::Start);
+            let heard = Rc::new(RefCell::new(Vec::new()));
+            content.connect_script_message_received(handler, {
+                let heard = heard.clone();
+                move |message| heard.borrow_mut().push(message)
+            });
+            let session = NetworkSession::new_ephemeral().unwrap();
+            let web = WebView::new(&session, &content).unwrap();
+            // The page posts once its frame has tried to. It opens its document
+            // again first, which runs the script again, and tells what both
+            // saw: neither may see the handler's name.
+            web.load_html(
+                "<!doctype html><script>const seen = [String(nsh.postMessage)];\
+                 const messageHandlers = new Proxy({}, { get: (_, name) => {\
+                 seen.push(name); return { postMessage() {} } } });\
+                 Object.defineProperty(webkit.__proto__, 'messageHandlers', { get: () => messageHandlers });\
+                 window.String = Reflect.apply = (...a) => seen.push(JSON.stringify(a));\
+                 Function.prototype.bind = function () { seen.push('bound'); return this };\
+                 addEventListener('message', (e) => {\
+                 document.open(); document.write('<html></html>'); document.close();\
+                 nsh.postMessage(e.data + ' ' + seen.join()) })</script>\
+                 <iframe sandbox='allow-scripts' srcdoc=\"<script>\
+                 const all = window.webkit.messageHandlers, names = Reflect.ownKeys(all);\
+                 for (const name in all) names.push(name);\
+                 for (const name of ['nsh', ...names]) { try { all[name].postMessage('forged') } catch {} }\
+                 parent.postMessage('bridge ' + typeof window.nsh + ' [' + names.map(String) + ']', '*')\
+                 </script>\"></iframe>",
+                None,
+            );
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let context = glib::MainContext::default();
+            while heard.borrow().is_empty() {
+                assert!(std::time::Instant::now() < end, "the page never posted");
+                context.iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let heard = heard.borrow();
+            assert_eq!(heard.len(), 1, "{heard:?}");
+            assert!(heard[0].starts_with("bridge undefined [] "), "{heard:?}");
+            assert!(!heard[0].contains(handler), "{heard:?}");
         });
     }
 

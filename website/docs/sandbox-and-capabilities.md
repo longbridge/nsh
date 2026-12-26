@@ -258,6 +258,10 @@ for when a page first needs them. On Android the microphone also needs `MODIFY_A
 without asking; `nsh package` writes it too, and an app that embeds NSH declares it in its own manifest beside
 `RECORD_AUDIO`. The development hosts (`nsh run`) carry the usage descriptions for any app. Pages need a secure context (`https:` or `localhost`) for `getUserMedia`.
 
+A frame inside the page (an `iframe` with `allow="camera; microphone"`) captures only when it is of the page's own origin or
+of one the web view may show: list a meeting service's host under `hosts` to embed its call. `allowOrigin` and
+`allowNavigation` count here as they do for pages.
+
 ```json
 { "capabilities": { "webview": { "hosts": ["phone.example.com"], "media": ["microphone"] } } }
 ```

@@ -154,13 +154,10 @@ use webview2_com::{
         COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_DOWN, COREWEBVIEW2_MOUSE_EVENT_KIND_X_BUTTON_UP,
         COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS, COREWEBVIEW2_MOVE_FOCUS_REASON,
         COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT, COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS,
-        COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PERMISSION_KIND,
-        COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
-        COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
-        COREWEBVIEW2_PHYSICAL_KEY_STATUS, COREWEBVIEW2_POINTER_EVENT_KIND,
-        COREWEBVIEW2_PREFERRED_COLOR_SCHEME, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
-        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_PROCESS_FAILED_KIND,
-        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+        COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+        COREWEBVIEW2_POINTER_EVENT_KIND, COREWEBVIEW2_PREFERRED_COLOR_SCHEME,
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+        COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_WEB_ERROR_STATUS,
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
         ICoreWebView2, ICoreWebView2_2, ICoreWebView2_4, ICoreWebView2_13,
@@ -195,7 +192,7 @@ use windows::{
     core::{BOOL, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, w},
 };
 
-use super::{Emitter, draw_placeholder, error};
+use super::{Emitter, draw_placeholder, error, web_frame};
 use crate::{
     compose::{Placement, Portal},
     input::{Modifiers, PointerKind, WheelEvent},
@@ -916,6 +913,9 @@ pub(crate) struct WebItem {
     /// Whether the initial `BRIDGE` document script registration is still in
     /// flight.
     bridge_pending: Cell<bool>,
+    /// Whether the profile still forgets its saved capture permissions
+    /// ([`web_frame::forget_saved`]).
+    saved_pending: Cell<bool>,
     /// Navigations and commands waiting for in-flight document script
     /// registrations to finish before the next document loads.
     pending_actions: RefCell<PendingActions>,
@@ -1006,6 +1006,7 @@ impl WebItem {
             applied: RefCell::new(None),
             queued: RefCell::new(Vec::new()),
             bridge_pending: Cell::new(false),
+            saved_pending: Cell::new(false),
             pending_actions: RefCell::default(),
             defer_pending: Cell::new(0),
             flushing_pending: Cell::new(false),
@@ -1737,30 +1738,22 @@ impl WebItem {
             item.on_web_message(data);
             Ok(())
         }));
+        let watched = self.watch_frames(webview);
         let weak = Rc::downgrade(self);
         let permission = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
             let Some(item) = weak.upgrade().filter(|item| item.is_active()) else {
-                // SAFETY: a retained controller may only finish existing downloads.
-                return unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY) };
+                // A retained controller may only finish existing downloads.
+                return web_frame::answer(&args, false);
             };
-            let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
-            // SAFETY: WebView2 calls on the event's live object.
-            unsafe { args.PermissionKind(&mut kind)? };
-            let media = match kind {
-                COREWEBVIEW2_PERMISSION_KIND_MICROPHONE => WebMedia::Microphone,
-                COREWEBVIEW2_PERMISSION_KIND_CAMERA => WebMedia::Camera,
-                // Other permissions keep WebView2's own handling.
-                _ => return Ok(()),
-            };
-            let state = if item.allows_media(media) {
-                COREWEBVIEW2_PERMISSION_STATE_ALLOW
-            } else {
-                log::warn!(target: "js", "web view {} capture is not granted: add it to capabilities.webview.media", media.as_str());
-                COREWEBVIEW2_PERMISSION_STATE_DENY
-            };
-            // SAFETY: as above.
-            unsafe { args.SetState(state) }
+            match web_frame::media(&args)? {
+                // Its frames answer for themselves, while they are watched.
+                Some(media) => {
+                    let watched = watched.as_ref().is_some_and(|watched| watched.get());
+                    web_frame::answer(&args, item.grants_media(media) && watched)
+                }
+                None => Ok(()),
+            }
         }));
         let weak = Rc::downgrade(self);
         let failed = ProcessFailedEventHandler::create(Box::new(move |_, args| {
@@ -1808,6 +1801,66 @@ impl WebItem {
             let _ = webview.add_WebMessageReceived(&message, &mut token);
             let _ = webview.add_ProcessFailed(&failed, &mut token);
         }
+    }
+
+    /// Answers what the page's frames ask to capture ([`web_frame::watch`]);
+    /// `None` when nothing does. An app without `webview.media` captures
+    /// nothing, so its frames are not listened to.
+    fn watch_frames(self: &Rc<Self>, webview: &ICoreWebView2) -> Option<Rc<Cell<bool>>> {
+        if ![WebMedia::Camera, WebMedia::Microphone]
+            .into_iter()
+            .any(|media| self.allows_media(media))
+        {
+            return None;
+        }
+        let incognito = self.props.borrow().as_ref().is_some_and(|p| p.incognito);
+        if !incognito {
+            let folder = profile_folder(&self.surface.upgrade()?.native.app_id.borrow());
+            self.saved_pending.set(true);
+            let me = Rc::downgrade(self);
+            let forgotten = move || {
+                if let Some(item) = me.upgrade() {
+                    item.saved_pending.set(false);
+                    item.flush_pending_actions();
+                }
+            };
+            if let Err(err) = web_frame::forget_saved(webview, folder, forgotten) {
+                log::debug!("web view: the saved capture permissions stay: {err}");
+            }
+        }
+        let weak = Rc::downgrade(self);
+        web_frame::watch(
+            webview,
+            Rc::new(move |media, frame| {
+                weak.upgrade().is_some_and(|item| {
+                    item.is_active() && item.grants_media(media) && item.allows_frame(media, frame)
+                })
+            }),
+        )
+        .map_err(|err| log::warn!("web view: this WebView2 runtime reports no frames: {err}"))
+        .ok()
+    }
+
+    /// Whether `frame` may capture, once the app is granted `media`: at the
+    /// page's own origin, or at one the web view may show.
+    fn allows_frame(&self, media: WebMedia, frame: &web_frame::Frame) -> bool {
+        let webview = self.webview.borrow().clone();
+        let mut page = PWSTR::null();
+        let page = webview.and_then(|webview| {
+            // SAFETY: a WebView2 call on the live web view; the string is
+            // taken over.
+            unsafe { webview.Source(&mut page).ok().map(|()| take_pwstr(page)) }
+        });
+        let page = page.as_deref().and_then(web_origin);
+        let allowed = frame.captures(&|url| {
+            let origin = web_origin(url);
+            origin.is_some()
+                && (origin == page || self.allows(url.strip_prefix("blob:").unwrap_or(url), false))
+        });
+        if !allowed {
+            log::warn!(target: "js", "web view {} capture is refused for a frame of {}, which the web view may not show", media.as_str(), frame.url());
+        }
+        allowed
     }
 
     /// Emits navigation completion or error events for an active page.
@@ -2726,6 +2779,16 @@ impl WebItem {
         access.is_some_and(|a| a.allows_web_media(media))
     }
 
+    /// [`Self::allows_media`] for a request, which says why when it is
+    /// refused.
+    fn grants_media(&self, media: WebMedia) -> bool {
+        let granted = self.allows_media(media);
+        if !granted {
+            log::warn!(target: "js", "web view {} capture is not granted: add it to capabilities.webview.media", media.as_str());
+        }
+        granted
+    }
+
     pub(crate) fn set(self: &Rc<Self>, surface: &Rc<Surface>, view: &NshView, p: &WebProps) {
         self.background.set(view.state().style.background_color);
         let first = self.props.borrow_mut().replace(p.clone()).is_none();
@@ -2774,6 +2837,7 @@ impl WebItem {
     /// required by the current page configuration is still in flight.
     fn scripts_pending(&self) -> bool {
         self.bridge_pending.get()
+            || self.saved_pending.get()
             || self.scripts.borrow().is_pending()
             || self.scroll_script.borrow().is_pending()
     }
@@ -4498,6 +4562,23 @@ fn navigation_allowed(
         return true;
     }
     access.allows_webview_with(url, origin)
+}
+
+/// The origin of `url`, its scheme and its host with the port, in lower case.
+/// `None` where it has none of its own (`about:blank`, `data:`).
+fn web_origin(url: &str) -> Option<(String, String)> {
+    let url = url.strip_prefix("blob:").unwrap_or(url);
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    let host = authority.rsplit('@').next()?.to_ascii_lowercase();
+    let port = match scheme.as_str() {
+        "http" => ":80",
+        "https" => ":443",
+        _ => "",
+    };
+    let host = host.strip_suffix(port).unwrap_or(&host).to_owned();
+    Some((scheme, host))
 }
 
 /// Whether `url` names content of the page itself (`data:`, `blob:`), which
@@ -6427,6 +6508,40 @@ mod tests {
             None,
             "data:text/html,<p>x</p>"
         ));
+    }
+
+    /// #8281: a frame of the page's own origin captures as the page does;
+    /// any other needs a grant.
+    #[test]
+    fn compares_origins() {
+        for (a, b) in [
+            ("https://a.test/", "https://a.test/meet?room=1#x"),
+            ("https://a.test:443/", "HTTPS://A.test"),
+            ("http://a.test/", "http://a.test:80/x"),
+            ("http://127.0.0.1:8302/", "http://127.0.0.1:8302/frame"),
+            ("app-assets://app/", "app-assets://app/index.html"),
+            ("blob:https://a.test/0b9f", "https://a.test/"),
+        ] {
+            assert_eq!(web_origin(a), web_origin(b), "{a} {b}");
+        }
+        for (a, b) in [
+            ("http://a.test/", "https://a.test/"),
+            ("https://a.test:8443/", "https://a.test/"),
+            ("https://b.a.test/", "https://a.test/"),
+            ("https://evil.test/", "https://evil.test@a.test/"),
+            ("https://evil.test/", "https://a.test/https://evil.test/"),
+        ] {
+            assert_ne!(web_origin(a), web_origin(b), "{a} {b}");
+        }
+        for url in [
+            "",
+            "null",
+            "about:blank",
+            "data:text/html,hi",
+            "blob:null/0b9f",
+        ] {
+            assert_eq!(web_origin(url), None, "{url}");
+        }
     }
 
     #[test]
