@@ -613,7 +613,7 @@ view()
 | 选项 | Rust | 说明 |
 |---|---|---|
 | `inputRange` | 输入切片 | 递增的输入节点。 |
-| `outputRange` | 输出切片，或 `AnimationOutput` | 每个节点对应一个输出：数字、颜色（`"#rrggbb"`、`"rgba(…)"`、颜色名）或角度（`"45deg"`、`"1rad"`）。 |
+| `outputRange` | 输出切片，或 `AnimationOutput` | 每个节点对应一个输出：数字、颜色（`"#rrggbb"`、`"rgba(…)"`、颜色名）或角度（`"45deg"`、`"1rad"`）。颜色按预乘 alpha 混合，与 CSS 相同：渐变到 `"transparent"` 时色相不变。 |
 | `extrapolate` | `Interpolation::extrapolate(Extrapolate::Extend)` | 输入范围之外：`"clamp"`（默认，截断）、`"extend"`（延续两端的线段）或 `"identity"`（直接输出输入值）。 |
 | `extrapolateLeft`、`extrapolateRight` | `extrapolate_left`、`extrapolate_right` | 同上，只作用于一侧。 |
 | `easing` | `easing` | 塑造每一段的曲线。 |

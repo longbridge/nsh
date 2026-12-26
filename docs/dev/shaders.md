@@ -264,6 +264,8 @@ one) and shadows cast by a `shadowPath` alone, which it would blur but not draw 
 path of their own and are drawn). The pictures of views AppKit has just shown again (navigation hides the screens
 under the top one) wait for the next display frame: until AppKit displays the window their layers are out of the tree,
 where they draw y up.
+What changes in an input (its text, selection, composition, scroll or focus) has the pictures around it taken
+again too.
 
 Where there is no GPU device (`Renderer::new` is `None`), and while it opens, macOS masks no children: an effect or a
 screen effect shows them as they are, a transition starts no run, and a page's or a dialog's `transitionShader`

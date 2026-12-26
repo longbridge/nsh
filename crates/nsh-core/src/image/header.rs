@@ -50,11 +50,26 @@ pub fn set_reader(size: ReadSize, sniff: Sniff) {
 /// Reads an image's `(width, height)` in pixels from its header using
 /// `imagesize`. Passed to [`set_reader`] by the web gate.
 pub fn read_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.starts_with(b"BM") {
+        return bmp_size(bytes);
+    }
     let size = imagesize::blob_size(bytes).ok()?;
     Some((
         u32::try_from(size.width).ok()?,
         u32::try_from(size.height).ok()?,
     ))
+}
+
+/// A BMP's size: `imagesize` reads the height of one stored from the top
+/// down (negative) as billions, and the 16-bit sides of an OS/2 one as one
+/// number.
+fn bmp_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let at = |i: usize| Some(i32::from_le_bytes(*bytes.get(i..)?.first_chunk()?));
+    let half = |i: usize| Some(u16::from_le_bytes(*bytes.get(i..)?.first_chunk()?).into());
+    if at(14)? == 12 {
+        return Some((half(18)?, half(20)?));
+    }
+    Some((at(18)?.unsigned_abs(), at(22)?.unsigned_abs()))
 }
 
 /// Sniffs the MIME type of an image from its header using `imagesize`.
@@ -102,6 +117,23 @@ mod tests {
         0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
         0, 2, 0, 0, 0, 3, 8, 6, 0, 0, 0,
     ];
+
+    #[test]
+    fn a_bmp_tells_its_size_in_every_layout() {
+        let bmp = |header: u32, sides: &[u8]| {
+            let mut bytes = b"BM\0\0\0\0\0\0\0\0\x36\0\0\0".to_vec();
+            bytes.extend(header.to_le_bytes());
+            bytes.extend(sides);
+            bytes.extend([1, 0, 24, 0]);
+            bytes
+        };
+        let sides = |w: i32, h: i32| [w.to_le_bytes(), h.to_le_bytes()].concat();
+        assert_eq!(read_size(&bmp(40, &sides(800, 600))), Some((800, 600)));
+        // Rows from the top down, and an OS/2 file's 16-bit sides.
+        assert_eq!(read_size(&bmp(40, &sides(800, -600))), Some((800, 600)));
+        assert_eq!(read_size(&bmp(12, &[32, 3, 88, 2])), Some((800, 600)));
+        assert_eq!(read_size(b"BM"), None);
+    }
 
     #[test]
     fn gate_slot_returns_none_until_installed_then_reads_headers() {

@@ -4612,15 +4612,13 @@ final class Mounter {
                     if (image == null) {
                         keys = new String[] {"id", "has"};
                         values = new Object[] {(double) request, false};
-                    } else if (image[1] == null) {
+                    } else if (image[0] == null) {
                         keys = new String[] {"id", "has", "tooLarge"};
-                        values = new Object[] {(double) request, true, (double) (Integer) image[2]};
+                        values = new Object[] {(double) request, true, (double) (Long) image[1]};
                     } else {
-                        String uri = "data:" + image[0] + ";base64,"
-                                + android.util.Base64.encodeToString((byte[]) image[1], android.util.Base64.NO_WRAP);
                         keys = new String[] {"id", "has", "uri", "width", "height"};
-                        values = new Object[] {(double) request, true, uri,
-                                (double) (Integer) image[2], (double) (Integer) image[3]};
+                        values = new Object[] {(double) request, true, image[0],
+                                (double) (Integer) image[1], (double) (Integer) image[2]};
                     }
                     host.post(() -> eventMap(1, Native.CLIPBOARD, keys, values));
                 }, "nsh-clipboard").start();
