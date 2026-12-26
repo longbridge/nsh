@@ -19,9 +19,10 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::{HashMap, VecDeque},
     rc::{Rc, Weak},
     sync::{
-        Arc,
+        Arc, LazyLock, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -71,7 +72,8 @@ use crate::{
 pub(crate) const WM_NSH_WAKE: u32 = WM_APP + 1;
 /// A frame of the ticker ([`Surface::tick`]).
 pub(crate) const WM_NSH_TICK: u32 = WM_APP + 2;
-/// A closure from another thread ([`UiThread::invoke`]); `lparam` owns it.
+/// A closure from another thread waits in [`CALLS`] ([`UiThread::invoke`]).
+/// No payload crosses the window: any process of the session can post this.
 const WM_NSH_CALL: u32 = WM_APP + 3;
 /// A context menu to show ([`crate::chrome::show_popup`]).
 pub(crate) const WM_NSH_MENU: u32 = WM_APP + 4;
@@ -243,6 +245,9 @@ fn register_classes() {
             Some(hinstance),
             None,
         ) {
+            // Closures left by an ended thread whose window had this handle.
+            let stale = calls().remove(&(hwnd.0 as isize));
+            drop(stale);
             DISPATCHER.with(|d| d.set(hwnd.0 as isize));
         }
     }
@@ -1118,23 +1123,37 @@ impl UiThread {
         if self.0 == 0 {
             return;
         }
-        let boxed: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(f));
-        let raw = Box::into_raw(boxed);
-        // SAFETY: the dispatcher takes ownership of `raw` when it gets the
-        // message; if posting fails it is freed here.
-        unsafe {
-            if PostMessageW(
+        let mut calls = calls();
+        let queue = calls.entry(self.0).or_default();
+        queue.push_back(Box::new(f));
+        // One message for each closure, posted under the lock, so the
+        // closure of a failed post is the last one.
+        // SAFETY: a plain post; it runs no window procedure.
+        let posted = unsafe {
+            PostMessageW(
                 Some(HWND(self.0 as *mut _)),
                 WM_NSH_CALL,
                 WPARAM(0),
-                LPARAM(raw as isize),
+                LPARAM(0),
             )
-            .is_err()
-            {
-                drop(Box::from_raw(raw));
-            }
-        }
+        };
+        let failed = match posted {
+            Ok(()) => None,
+            Err(_) => queue.pop_back(),
+        };
+        // Its captures' drops are other code: not under the lock.
+        drop(calls);
+        drop(failed);
     }
+}
+
+type Call = Box<dyn FnOnce() + Send>;
+
+/// The closures waiting for each dispatcher window, first come first run.
+static CALLS: LazyLock<Mutex<HashMap<isize, VecDeque<Call>>>> = LazyLock::new(Default::default);
+
+fn calls() -> MutexGuard<'static, HashMap<isize, VecDeque<Call>>> {
+    CALLS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 unsafe extern "system" fn dispatch_proc(
@@ -1144,9 +1163,14 @@ unsafe extern "system" fn dispatch_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_NSH_CALL {
-        // SAFETY: `UiThread::invoke` posted a leaked box of this type.
-        let f = unsafe { Box::from_raw(lparam.0 as *mut Box<dyn FnOnce() + Send>) };
-        f();
+        let call = calls()
+            .get_mut(&(hwnd.0 as isize))
+            .and_then(VecDeque::pop_front);
+        // The lock is released: the closure may invoke others. None waits
+        // when the message is another process's.
+        if let Some(call) = call {
+            call();
+        }
         return LRESULT(0);
     }
     // SAFETY: default handling.
@@ -1837,6 +1861,10 @@ fn handle(
             }
         }
         WM_DPICHANGED => {
+            // Refresh cached display scales before `SetWindowPos` emits
+            // synchronous `WM_WINDOWPOSCHANGED` bounds reports, without
+            // reporting the pre-resize rectangle at the new scale first.
+            crate::window_state::refresh_displays(surface);
             // In full screen it keeps covering its monitor.
             if !is_full_screen(hwnd) && !crate::window_state::placing(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
@@ -1857,7 +1885,8 @@ fn handle(
             sync_size(surface, hwnd);
             crate::chrome::dpi_changed(surface, hwnd);
             crate::tray::refresh(hwnd);
-            crate::window_state::displays_changed(surface);
+            // Re-sync main window state after the resize and chrome DPI update.
+            crate::window_state::report_main(surface);
         }
         WM_MOUSEMOVE => {
             if from_touch() {
@@ -2064,7 +2093,9 @@ fn handle(
             } else {
                 String::from_utf16_lossy(&[unit])
             };
-            crate::text_input::char_input(surface, &text);
+            if !crate::system::char_input(surface, &text) {
+                crate::text_input::char_input(surface, &text);
+            }
             return Some(LRESULT(0));
         }
         WM_IME_SETCONTEXT
@@ -2073,6 +2104,9 @@ fn handle(
         | WM_IME_ENDCOMPOSITION
         | WM_IME_NOTIFY
         | WM_IME_REQUEST => {
+            if let Some(handled) = crate::system::ime(surface, hwnd, msg, wparam, lparam) {
+                return handled;
+            }
             return crate::text_input::ime(surface, hwnd, msg, wparam, lparam);
         }
         WM_SETFOCUS => {
@@ -3818,6 +3852,44 @@ pub(crate) fn test_child(parent: HWND) -> HWND {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Any process of the session can post the dispatcher's message: it
+    /// carries nothing, so one with a made-up address runs only what waits.
+    #[test]
+    fn a_foreign_dispatch_message_is_harmless() {
+        let ui = UiThread::current();
+        let dispatcher = HWND(ui.0 as *mut _);
+        let forged = [0, 1, 8, isize::MAX];
+        for address in forged {
+            // SAFETY: sends to this thread's own dispatcher.
+            unsafe { SendMessageW(dispatcher, WM_NSH_CALL, None, Some(LPARAM(address))) };
+        }
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        for n in 0..3 {
+            let ran = ran.clone();
+            ui.invoke(move || ran.lock().unwrap().push(n));
+        }
+        // SAFETY: as above.
+        unsafe { SendMessageW(dispatcher, WM_NSH_CALL, None, Some(LPARAM(1))) };
+        assert_eq!(*ran.lock().unwrap(), [0]);
+        let mut message = MSG::default();
+        // SAFETY: this thread's own messages.
+        while unsafe {
+            PeekMessageW(
+                &mut message,
+                Some(dispatcher),
+                WM_NSH_CALL,
+                WM_NSH_CALL,
+                PM_REMOVE,
+            )
+        }
+        .as_bool()
+        {
+            // SAFETY: as above.
+            unsafe { DispatchMessageW(&message) };
+        }
+        assert_eq!(*ran.lock().unwrap(), [0, 1, 2]);
+    }
 
     #[test]
     fn capped_slots_keep_the_requested_average_without_catching_up() {

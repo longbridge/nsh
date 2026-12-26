@@ -1303,6 +1303,14 @@ fn manifest_xml(
         Cleartext::Any => r#" android:usesCleartextTraffic="true""#,
         Cleartext::Dev(_) => r#" android:networkSecurityConfig="@xml/nsh_dev_network_security""#,
     };
+    // Back as Android 13's callbacks, whose attribute the manifest of an app
+    // that targets an earlier level does not compile with: the runtime then
+    // takes it as the back key.
+    let back = if apk.target_sdk >= 33 {
+        "\n        android:enableOnBackInvokedCallback=\"true\""
+    } else {
+        ""
+    };
     let backup = if apk.backup {
         ""
     } else if data_extraction_rules(apk) {
@@ -1475,8 +1483,7 @@ fn manifest_xml(
         </intent>{queries}
     </queries>
     <application android:label="{label}"{icon}{cleartext}{backup}
-        android:extractNativeLibs="{extract}"
-        android:enableOnBackInvokedCallback="true"
+        android:extractNativeLibs="{extract}"{back}
         android:supportsRtl="true"
         android:theme="{theme}">{rust}{share_meta}
         <!-- Serves the app's own files to the apps that open them
@@ -4026,6 +4033,21 @@ mod tests {
         );
         assert!(!manifest.contains("dataExtractionRules"), "{manifest}");
         assert!(!super::data_extraction_rules(&old));
+    }
+
+    #[test]
+    fn back_callbacks_are_declared_from_the_level_that_has_them() {
+        for (target_sdk, declared) in [(28, false), (32, false), (33, true)] {
+            let manifest = manifest_of(&super::Apk {
+                target_sdk,
+                ..apk(false, false)
+            });
+            assert_eq!(
+                manifest.contains(r#"android:enableOnBackInvokedCallback="true""#),
+                declared,
+                "{target_sdk}: {manifest}"
+            );
+        }
     }
 
     fn text(files: &[super::ResFile], dir: &str) -> String {

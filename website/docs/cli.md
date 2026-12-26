@@ -602,9 +602,10 @@ Verifies a package as an app trusting the given roots would. Without `--root`, o
 nsh symbolicate <MAP> [INPUT]
 ```
 
-Rewrites the bundle positions (`bundle.js:LINE:COL`) of an error a package reported to your sources and prints the
-result. `MAP` is a source map (`<package>.map` from `nsh publish --source-map file`, `bundle.js.map`) or a package that
-holds one; `INPUT` is the error text (default: standard input).
+Rewrites the bundle positions (`bundle.js:LINE:COL`) of an error a package or a packaged app reported to your sources
+and prints the result. `MAP` is a source map (`<Name>-<target>.map` from `nsh package`, `<package>.map` from
+`nsh publish --source-map file`, `bundle.js.map`) or a signed package that holds one; `INPUT` is the error text, such as
+an app's log file (default: standard input).
 
 ### nsh revoke
 

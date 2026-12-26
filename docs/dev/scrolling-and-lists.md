@@ -52,6 +52,12 @@
   `ListState::reorder`): a row that stays keeps its cell, its content and its measured size wherever it moves, and so
   do the rows a moved row passes (a window of rows that slides, an item sorted to the top); only new keys need cells.
   The visible rows stay in place, anchored on the first of them, from that row, that kept its order.
+- **Rust row lifetimes**: before a cell's queued computations run, the reactive runtime settles its list's bound count
+  and keys. Removed cells are disposed before their computations start; retained cells read their updated
+  positions. Nested lists settle the outer list first, even when the inner list's own rows did not change.
+  This also applies to components built on Rust lists, such as `Tree`. The scheduler does not pre-settle
+  list structure on direct memo reads in a running handler or effect. A computation that itself changes the
+  list and then reads `Position::index()` may still dispose itself while running; this ordering covers queued work only.
 - **Input**: fingers (and pens) drag scroll views; on the desktop backends and the web the mouse never does (dragging
   the content is a touchscreen's way to scroll): it scrolls with the wheel, the touchpad, the keyboard and the
   indicator (a scroll bar), and its drags are the app's (pans, responders, text selection). On Linux, Windows and desktop Web, the indicator shows while scrolling or when the pointer reaches its draggable thumb;
@@ -109,7 +115,10 @@
   zoom scale (AppKit shows it as the container layer's scale, and hit tests and converts the zoomed children), committed
   on every move; the offset is UIKit's zoomed `contentOffset`, along both axes; trackpad pinches and Control + wheel zoom
   the innermost zoomable view around the pointer (`scroll.rs`'s `pinch`), wheels and trackpads scroll it both ways, and
-  texts and canvases are drawn again at the zoomed resolution when a zoom ends. GPUI: the zoom is `nsh_core::scroll`'s
+  texts and canvases are drawn again at the zoomed resolution when a zoom ends, and the still images in
+  sight that need no download are decoded again at their zoomed size, then and when a pan ends (`image::sharpen_in`); a
+  zoom raises none past about 64 MiB of pixels.
+  GPUI: the zoom is `nsh_core::scroll`'s
   (`ScrollState::zoom`, offsets along both axes, `pinch`, `zoomTo`), on for the backends that set
   `ScrollState::can_zoom` (GPUI, Windows and Linux); the children are drawn scaled by the zoom (`ViewState::child_matrix`,
   which hit tests follow), glyphs at the zoomed size every frame. Windows draws, hit tests and exposes to UI Automation
@@ -199,6 +208,8 @@ origin, while an ordinary one translates by `clamp(offset + value - start, 0, en
   belong to an inverted list whose content length changed (shifting inverted coordinates relative to mounted frames),
   or the items changed, and shows them as it places them; the few untouched cells the window leaves behind while
   scrolling stay shown (skipped by screen readers via `Core::set_left_behind`).
+  Those in the render window, and those past the end of content that got shorter, also move out of the way: even a
+  hidden view keeps a browser's scroll range as long as it reaches, and the list would stay scrolled past its rows.
   If a spare cell still shows a previously measured row, the list measures it with the bound rows before
   anchoring, resolving scroll commands and choosing the window.
   A row coming back into the window takes back the spare cell that still shows it (the window shrank and grew back

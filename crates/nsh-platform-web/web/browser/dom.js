@@ -67,7 +67,7 @@ export function createDom(invoke, values, reactive, live, wake) {
           ownedNodes.set(key, list);
           reactive.cleanup(() => {
             ownedNodes.delete(key);
-            if (live() && !values.closed && list.length) invoke(317, [list]);
+            if (live() && !values.closed && list.length) { invoke(317, [list]); wake(); }
           });
         }
         list.push(id);
@@ -223,7 +223,8 @@ export function createDom(invoke, values, reactive, live, wake) {
   };
   const each = (source, render, key) => {
     const id = call(310, []);
-    reactive.cleanup(() => call(312, [id]));
+    let gone = false;
+    reactive.cleanup(() => { gone = true; call(312, [id]); });
     // A function a row renders (an `<If>` whose branch is an expression)
     // gets a memo under the row's root, as QuickJS' rows do
     // (`own_row_output` in nsh-js' `dom.rs`): called by the list's memo,
@@ -238,6 +239,9 @@ export function createDom(invoke, values, reactive, live, wake) {
     };
     return reactive.computed(() => {
       const items = source();
+      // Reading the items may let the rows go: in a list's cell, the row read brings the list up to date,
+      // which may dispose the cell while this runs. No one takes what this gives then.
+      if (gone) return [];
       return reactive.untracked(() => call(311, [id, items, factory, key]));
     });
   };

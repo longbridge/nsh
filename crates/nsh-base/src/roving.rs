@@ -511,6 +511,10 @@ impl Bar {
             open_menu: Default::default(),
         }
     }
+
+    pub(crate) fn is_disabled(&self) -> bool {
+        untracked(|| self.disabled.try_get()).unwrap_or(true)
+    }
 }
 
 /// A bar's open menu: what opens or closes it.

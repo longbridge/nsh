@@ -1223,6 +1223,37 @@ mod streaming {
         }
     }
 
+    #[cfg(feature = "math")]
+    fn formula_reply() -> String {
+        let mut text = String::new();
+        for i in 0..6 {
+            text.push_str(&format!(
+                "Section {i} derives $E = mc^2$, $x = \\frac{{-b \\pm \\sqrt{{b^2 - 4ac}}}}{{2a}}$, $\\int_0^\\infty e^{{-x^2}}\\,dx = \\frac{{\\sqrt{{\\pi}}}}{{2}}$, $\\lim_{{n \\to \\infty}} \\left(1 + \\frac{{1}}{{n}}\\right)^n = e$, $\\sum_{{n=1}}^{{\\infty}} \\frac{{1}}{{n^2}} = \\frac{{\\pi^2}}{{6}}$, $\\begin{{pmatrix}} 1 & 2 \\\\ 3 & 4 \\end{{pmatrix}}$, $\\mathbb{{R}}^n \\to \\mathcal{{L}}$, and $f(x) = \\begin{{cases}} x^2 & x \\geq 0 \\\\ -x & \\text{{otherwise}} \\end{{cases}}$ in one open paragraph before moving on.\n\n> Quoted check {i}: $E = mc^2$, $\\int_0^\\infty e^{{-x^2}}\\,dx = \\frac{{\\sqrt{{\\pi}}}}{{2}}$, $\\sum_{{n=1}}^{{\\infty}} \\frac{{1}}{{n^2}} = \\frac{{\\pi^2}}{{6}}$, and $x = \\frac{{-b \\pm \\sqrt{{b^2 - 4ac}}}}{{2a}}$ streamed across multiple chunks.\n\n$$\n\\sum_{{n=1}}^{{\\infty}} \\frac{{1}}{{n^2}} = \\frac{{\\pi^2}}{{6}}\n$$\n\n",
+            ));
+        }
+        text
+    }
+
+    /// `cargo test --release -p nsh-base --features math --test base
+    /// bench_text_view_formula_streaming -- --ignored --nocapture --test-threads=1`.
+    #[cfg(feature = "math")]
+    #[test]
+    #[ignore]
+    fn bench_text_view_formula_streaming() {
+        let source = formula_reply();
+        let (times, items) = stream(&source);
+        let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
+        let total: f64 = times.iter().map(ms).sum();
+        let last = &times[times.len().saturating_sub(10)..];
+        let last: f64 = last.iter().map(ms).sum::<f64>() / last.len() as f64;
+        println!(
+            "formula stream ({} B, {} updates): {total:.1} ms total | {last:.3} ms last-10 avg | {} items",
+            source.len(),
+            times.len(),
+            items.iter().sum::<usize>()
+        );
+    }
+
     /// The 400-row table and 400-item list of [`bench_text_view_streaming`]
     /// with each update split: p50/p95, updates over a 120 Hz frame
     /// (8.3 ms), and the commit phases (`Core::take_commit_phases`) summed

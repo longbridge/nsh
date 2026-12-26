@@ -864,10 +864,10 @@ public class NshView extends FrameLayout {
 
     /**
      * Reports the notification press {@code intent} carries to the app, if it does. The activity showing this view
-     * calls it from {@code onCreate} and {@code onNewIntent}, with {@code Notifications} of {@code nsh}: a press opens
-     * the app's launcher activity. An intent with extras that a notification NSH did not show (a push service's SDK's)
-     * may have opened goes to the handler Rust code sets with {@code nsh::notifications::set_foreign_handler} instead,
-     * once per intent. UI thread.
+     * calls it from {@code onCreate} (with the launch intent, when it is not being recreated) and {@code onNewIntent},
+     * with {@code Notifications} of {@code nsh}: a press opens the app's launcher activity. An intent with extras that
+     * a notification NSH did not show (a push service's SDK's) may have opened goes to the handler Rust code sets with
+     * {@code nsh::notifications::set_foreign_handler} instead, once per intent. UI thread.
      *
      * @param intent the activity's intent
      */
@@ -904,12 +904,14 @@ public class NshView extends FrameLayout {
     /**
      * Hands the app the URL {@code intent} carries, if it is an {@code ACTION_VIEW} intent with one ({@link #openUrl}).
      * The activity showing this view calls it from {@code onCreate} (with the launch intent, when it is not being
-     * recreated) and {@code onNewIntent}.
+     * recreated) and {@code onNewIntent}. Does nothing for a launch from the recent apps list, which repeats the
+     * intent the task started with.
      *
      * @param intent the activity's intent
      */
     public void handleUrlSchemeIntent(android.content.Intent intent) {
         if (intent == null || !android.content.Intent.ACTION_VIEW.equals(intent.getAction())) return;
+        if ((intent.getFlags() & android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
         android.net.Uri data = intent.getData();
         if (data != null) openUrl(data.toString());
     }
@@ -1030,6 +1032,7 @@ public class NshView extends FrameLayout {
             mounter.destroyComponents();
             mounter.cancelAnimations();
             endShaders();
+            mounter.forgetViews();
         });
     }
 
@@ -1076,9 +1079,10 @@ public class NshView extends FrameLayout {
 
     private float keyboard;
     /**
-     * The keyboard height a modal reported, in pixels, or 0 when none holds it. A dialog is its own window: the
-     * activity's insets never see the keyboard that window raised, so the modal reports it and this stands in for
-     * the activity's until the dialog closes.
+     * The keyboard height a modal reported, in pixels, or 0 when none holds it. A dialog is its own window: from
+     * Android 11 on the activity's insets never see the keyboard that window raised (before, the keyboard is in the
+     * insets of every window it covers), so the modal reports it and this stands in for the activity's until the
+     * dialog closes.
      */
     private float modalKeyboard;
     /**
@@ -1172,10 +1176,8 @@ public class NshView extends FrameLayout {
         if (handle == 0) return;
         float top = 0, right = 0, bottom = 0, left = 0, ime = 0;
         if (insets != null) {
-            int[] bars = SafeInsets.from(insets);
-            int keyboardBottom = Build.VERSION.SDK_INT >= 30
-                    ? mounter.keyboardHeight(this, insets)
-                    : 0;
+            int[] bars = SafeInsets.from(this, insets);
+            int keyboardBottom = mounter.keyboardHeight(this, insets);
             int[] gaps = gaps();
             int gapLeft = gaps[0], gapTop = gaps[1], gapRight = gaps[2], gapBottom = gaps[3];
             top = Math.max(0, bars[0] - gapTop);
@@ -1186,9 +1188,9 @@ public class NshView extends FrameLayout {
             // bottom safe area under it included).
             ime = Math.min(getHeight(), Math.max(0, keyboardBottom - gapBottom));
         }
-        // A modal holding the keyboard owns the inset: this window's own ime is
-        // zero while a dialog has the focus, and reporting that would take the
-        // app's fields back under the keys.
+        // A modal holding the keyboard owns the inset: from Android 11 on this
+        // window's own ime is zero while a dialog has the focus, and reporting
+        // that would take the app's fields back under the keys.
         boolean settle = false;
         if (modalKeyboard == 0 && ime != keyboard) {
             keyboard = ime;
@@ -1256,9 +1258,9 @@ public class NshView extends FrameLayout {
     /**
      * A modal window's keyboard height, in pixels (0 when its keyboard went away).
      *
-     * A dialog owns its own window and its own insets, so the activity never learns about the keyboard that window
-     * raised. The modal reports it here, and the environment carries it while the dialog is up; {@link
-     * #keyboardFromModal}(0) hands the inset back to the activity.
+     * A dialog owns its own window and its own insets, so from Android 11 on the activity never learns about the
+     * keyboard that window raised. The modal reports it here, and the environment carries it while the dialog is up;
+     * {@link #keyboardFromModal}(0) hands the inset back to the activity.
      */
     void keyboardFromModal(int px) {
         if (modalKeyboard == px) return;
@@ -1500,6 +1502,8 @@ public class NshView extends FrameLayout {
 
     /** The back key's press went to the app (its release does too). */
     private boolean backKeyDown;
+    /** The down time of the last press, and of the last one {@link #forgetBackKey} ended. */
+    private long backKeyTime, forgottenBackKey;
 
     /**
      * The back key, as the window dispatches it without an
@@ -1520,16 +1524,43 @@ public class NshView extends FrameLayout {
         if (e.getAction() == android.view.KeyEvent.ACTION_DOWN) {
             if (e.getRepeatCount() == 0) {
                 backKeyDown = !exiting && handle != 0 && isShown() && mounter.wantsBack();
+                backKeyTime = e.getDownTime();
             } else if (backKeyDown) {
                 keys.backKey(e);
             }
             return backKeyDown;
         }
-        if (e.getAction() != android.view.KeyEvent.ACTION_UP || !backKeyDown) return false;
+        if (e.getAction() != android.view.KeyEvent.ACTION_UP) return false;
+        // `forgetBackKey`'s own, whatever press is down by now.
+        if (e.isCanceled() && e.getDownTime() == forgottenBackKey) return true;
+        if (!backKeyDown) return false;
         backKeyDown = false;
+        // First: going back may take this view off its window.
+        forgetBackKey(e);
         keys.backKey(e);
         if (!e.isCanceled()) handleBack();
         return true;
+    }
+
+    /**
+     * Ends a back gesture's press in the window, which would otherwise hand
+     * the next one to this view alone, wanted or not. From Android 13 the
+     * window makes the gesture's down and up itself, at once
+     * ({@code ViewRootImpl.sendBackKeyEvent}): the up comes in, and clears
+     * who took the down, while the down still waits for the input method, so
+     * this view is noted after that. A second, cancelled up clears it.
+     */
+    private void forgetBackKey(android.view.KeyEvent up) {
+        // Only the window's own up is a system key with a down time of its own.
+        if (Build.VERSION.SDK_INT < 33 || up.getDeviceId() != android.view.KeyCharacterMap.VIRTUAL_KEYBOARD
+                || (up.getFlags() & android.view.KeyEvent.FLAG_VIRTUAL_HARD_KEY) == 0
+                || up.getDownTime() != up.getEventTime()) {
+            return;
+        }
+        forgottenBackKey = backKeyTime;
+        new android.view.inputmethod.BaseInputConnection(this, false).sendKeyEvent(new android.view.KeyEvent(
+                backKeyTime, up.getEventTime(), android.view.KeyEvent.ACTION_UP, up.getKeyCode(), 0, up.getMetaState(),
+                up.getDeviceId(), up.getScanCode(), up.getFlags() | android.view.KeyEvent.FLAG_CANCELED, up.getSource()));
     }
 
     /** Whether the app wants back presses (registers the callback). */
@@ -1957,7 +1988,7 @@ public class NshView extends FrameLayout {
      * them, without the host's additional insets.
      */
     private int[] barsInView(WindowInsets insets) {
-        int[] bars = SafeInsets.from(insets);
+        int[] bars = SafeInsets.from(this, insets);
         int[] gaps = gaps();
         return new int[] {
             Math.max(0, bars[0] - gaps[1]),

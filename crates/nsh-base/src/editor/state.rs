@@ -199,6 +199,9 @@ impl SpanTags {
 pub(crate) struct RowContent {
     pub(crate) spans: Vec<Span>,
     pub(crate) folded: bool,
+    /// Text of the row follows that is not drawn
+    /// ([`DRAWN_CHARS`](super::display::DRAWN_CHARS)).
+    pub(crate) cut: bool,
     /// The decorations whose line styles cover the row's line.
     pub(crate) line_decorations: Vec<usize>,
     /// The row's height as the app's values are (the core grows it by the
@@ -385,7 +388,9 @@ pub(crate) struct State {
     /// copies of the document.
     pub(crate) unechoed: std::collections::VecDeque<(usize, u64)>,
     /// The app has passed a reported text back as `value` (it is
-    /// controlled): only then is a `value` in `unechoed` read as an echo.
+    /// controlled): until then, `unechoed` matches only its oldest pending
+    /// report (`front`), so a non-echoing app can still set an earlier
+    /// text.
     pub(crate) echoes: bool,
     /// `reported` is a text `onChange` reported (not the app's `value`)
     /// that the app has not passed back yet.
@@ -625,7 +630,7 @@ impl State {
         }
         match self.buffer.last_line_span() {
             Some(span) => {
-                self.display.edited(&self.buffer, span);
+                self.display.edited(&self.buffer, span, changes);
                 if let Some(h) = &mut self.highlighter {
                     let edit = match changes {
                         [change] => {
@@ -1174,8 +1179,11 @@ impl State {
         if row >= self.display.row_count() {
             return RowContent::default();
         }
-        let info = self.display.row(row).clone();
+        let mut info = self.display.row(row).clone();
         let row_text = self.display.row_text(&self.buffer, row);
+        // What the row draws: a very long one, its start.
+        let cut = row_text.range.end < info.range.end;
+        info.range = row_text.range.clone();
         let line_start = self.buffer.line_start(info.line);
         // Boundaries where the style changes, in buffer offsets.
         let mut cuts: Vec<usize> = vec![info.range.start, info.range.end];
@@ -1447,6 +1455,7 @@ impl State {
         RowContent {
             spans,
             folded,
+            cut,
             line_decorations,
             line_height: (height != self.line_height()).then(|| height / scale),
         }
@@ -2072,15 +2081,20 @@ impl State {
     pub(crate) fn match_rects(&self, rows: Range<usize>) -> Vec<(Rect, bool)> {
         let current = self.current_match();
         let (start, end) = self.rows_offsets(rows.clone());
-        let first = self.matches.partition_point(|m| m.end < start);
+        let mut i = self.matches.partition_point(|m| m.end < start);
         let mut out = Vec::new();
-        for (i, m) in self.matches[first..].iter().enumerate() {
-            if m.start > end {
-                break;
+        while let Some(m) = self.matches.get(i).filter(|m| m.start <= end) {
+            // Those past a very long row's cut show nowhere.
+            let row = self.display.row_of(&self.buffer, m.start);
+            let shown = self.display.row(row).range.end;
+            if m.start >= self.display.drawn(&self.buffer, row).end && m.end <= shown {
+                i += self.matches[i..].partition_point(|m| m.end <= shown).max(1);
+                continue;
             }
             for r in self.range_rects(m.clone(), rows.clone(), false) {
-                out.push((r, current == Some(first + i)));
+                out.push((r, current == Some(i)));
             }
+            i += 1;
         }
         out
     }
@@ -2253,19 +2267,15 @@ impl State {
         usize::MAX
     }
 
-    /// The text offsets rows `rows` cover.
+    /// The text offsets rows `rows` draw.
     fn rows_offsets(&self, rows: Range<usize>) -> (usize, usize) {
         let count = self.display.row_count();
         if count == 0 {
             return (0, 0);
         }
         let first = self.display.row(rows.start.min(count - 1)).range.start;
-        let last = self
-            .display
-            .row(rows.end.saturating_sub(1).min(count - 1))
-            .range
-            .end;
-        (first, last)
+        let last = rows.end.saturating_sub(1).min(count - 1);
+        (first, self.display.drawn(&self.buffer, last).end)
     }
 
     /// The size of the rows' box: the widest row (without soft wrap) and
@@ -2499,7 +2509,11 @@ fn label_key(decoration: &EditorDecoration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::editor::{buffer::EditKind, commands::Outcome, display::units};
+    use crate::editor::{
+        buffer::EditKind,
+        commands::Outcome,
+        display::{DRAWN_CHARS, units},
+    };
 
     /// Folds by indentation: lines 0..=4 under line 0, 1..=2 under line 1.
     const TEXT: &str = "fn a() {\n    if x {\n        y();\n    }\n    z();\n}\nw\n";
@@ -4726,6 +4740,54 @@ mod tests {
                 ("da".to_owned(), Some(Token::Keyword), true),
                 ("一b".to_owned(), Some(Token::Keyword), false),
             ]
+        );
+    }
+
+    #[test]
+    fn a_very_long_line_draws_its_start_and_keeps_its_text() {
+        let line = "const value = compute(1, 2);".repeat(48_571);
+        let mut st = state(&format!("{line}\nlast"));
+        let drawn = |st: &State| {
+            let content = st.row_content(0, None);
+            assert!(content.cut);
+            content.spans.iter().map(|s| s.text.len()).sum::<usize>()
+        };
+        assert_eq!(drawn(&st), DRAWN_CHARS);
+        assert!(!st.row_content(1, None).cut);
+        // Typing at the line's end edits the text; the caret is at the cut.
+        let cut = st.caret_point(DRAWN_CHARS);
+        st.selections = Selections::single(Selection::caret(line.len()));
+        assert_eq!(st.caret_point(line.len()), cut);
+        if let Outcome::Edited(changes) = st.editing(10, |e| e.insert("x")) {
+            st.changed(&changes);
+        }
+        assert_eq!(st.buffer.text(), format!("{line}x\nlast"));
+        assert_eq!(drawn(&st), DRAWN_CHARS);
+        // The whole line is selected, its rectangle up to the cut.
+        st.selections = Selections::single(Selection::new(0, line.len() + 1));
+        assert_eq!(
+            st.buffer.slice(st.selections.primary().range()),
+            format!("{line}x")
+        );
+        let rects = st.selection_rects(0..2);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].size.width, cut.x);
+        // Every match is found; those past the cut show nowhere.
+        st.search = Some(EditorSearch {
+            query: "last".into(),
+            ..Default::default()
+        });
+        st.find();
+        assert_eq!(st.match_rects(0..2).len(), 1);
+        st.search = Some(EditorSearch {
+            query: "value".into(),
+            ..Default::default()
+        });
+        st.find();
+        assert_eq!(st.matches.len(), MATCH_LIMIT);
+        assert_eq!(
+            st.match_rects(0..2).len(),
+            DRAWN_CHARS / "const value = compute(1, 2);".len()
         );
     }
 }

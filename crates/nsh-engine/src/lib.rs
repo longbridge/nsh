@@ -966,7 +966,18 @@ pub fn verify_package(
         .verify(bytes, BYTECODE_VERSION)
         .map_err(|e| e.to_string())?;
     runs_on(&package, host).map_err(|e| e.to_string())?;
-    unpack_verified_package(package, assets_root)
+    unpack_verified_package(package, assets_root).map_err(|e| match e {
+        UnpackError::Bundle(e) | UnpackError::Write(e) => e,
+    })
+}
+
+/// Why [`unpack_verified_package`] failed.
+#[cfg(feature = "js-core")]
+pub(crate) enum UnpackError {
+    /// The package's bundle cannot be read.
+    Bundle(String),
+    /// Its assets could not be written: they may be another time.
+    Write(String),
 }
 
 /// Whether `host` meets `package`'s requirements. Its minimum runtime was
@@ -980,30 +991,43 @@ pub(crate) fn runs_on(
     host.check(&package.requirements)
 }
 
+/// Held while a package's assets are written or deleted: callers at once do
+/// not write, or delete, the same ones.
+#[cfg(feature = "js-core")]
+pub(crate) static UNPACKED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// In the directory of a package's assets once they are all written.
+#[cfg(feature = "js-core")]
+pub(crate) const COMPLETE: &str = ".complete";
+
 /// Writes the assets of `package`, already verified, under `assets_root`
 /// (`<root>/<app id>/<package identity>/`, once per package): the second half
 /// of [`verify_package`], for callers that check the verified header first
-/// (`updates::open`) and so verify once.
+/// (`updates::open`) and so verify once. What a failure leaves there is not
+/// [`COMPLETE`]; it is not deleted, as another process may be writing it.
 #[cfg(feature = "js-core")]
 pub(crate) fn unpack_verified_package(
     package: nsh_package::VerifiedPackage,
     assets_root: &std::path::Path,
-) -> Result<LoadedPackage, String> {
-    let bundle = Bundle::from_package(&package)?;
+) -> Result<LoadedPackage, UnpackError> {
+    let bundle = Bundle::from_package(&package).map_err(UnpackError::Bundle)?;
     let dir = assets_root.join(&package.app.id).join(&package.sha256);
-    let done = dir.join(".complete");
+    let done = dir.join(COMPLETE);
+    let _unpacked = UNPACKED.lock().unwrap_or_else(|e| e.into_inner());
     if !done.exists() {
-        let assets = dir.join("assets");
-        for (path, data) in &package.assets {
-            // Paths were checked (relative, no `..`) when the package was read.
-            let dest = assets.join(path);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&dest, data).map_err(|e| format!("{}: {e}", dest.display()))?;
-        }
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        std::fs::write(&done, b"").map_err(|e| e.to_string())?;
+        let write = |path: &std::path::Path, data: &[u8]| {
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(path, data))
+                .map_err(|err| format!("{}: {err}", path.display()))
+        };
+        // Paths were checked (relative, no `..`) when the package was read.
+        package
+            .assets
+            .iter()
+            .try_for_each(|(path, data)| write(&dir.join("assets").join(path), data))
+            .and_then(|()| write(&done, b""))
+            .map_err(UnpackError::Write)?;
     }
     Ok(LoadedPackage {
         bundle,
@@ -1148,6 +1172,15 @@ pub trait MountSink: Send + 'static {
     /// thread).
     fn run_on_main_thread(&self, task: MainThreadTask) {
         task.run();
+    }
+
+    /// Measures the platform's header bar when a layout first needs its
+    /// height, in place of [`EngineConfig::header_heights`]: for a platform
+    /// where measuring is slow enough to delay the first frame. Called on
+    /// the engine's thread. `None` (the default): the configured heights.
+    #[doc(hidden)]
+    fn header_heights_source(&self) -> Option<nsh_core::HeaderHeightsSource> {
+        None
     }
 
     /// The engine laid the app out at `size` ([`EngineControl::resize`]):
@@ -3765,6 +3798,9 @@ impl<M: TextEngine + 'static> Driver<M> {
         core.set_font_scale(app_env.font_scale);
         core.set_class_environment(class_environment(&app_env));
         core.set_header_heights(config.header_heights.0, config.header_heights.1);
+        if let Some(source) = sink.header_heights_source() {
+            core.__set_header_heights_source(source);
+        }
         core.set_safe_area(insets(&app_env));
         core.set_environment(ui_environment(&app_env, config.viewport / app_env.ui_scale));
         // After the environment: a surface without a window takes no
@@ -3834,11 +3870,7 @@ impl<M: TextEngine + 'static> Driver<M> {
                 message: format!("font failed: {uri}: {err}"),
                 package: late,
             });
-            let result = match config.assets.as_deref() {
-                Some(assets) => assets.read(font.uri),
-                None => Err("this host cannot load assets".to_owned()),
-            }
-            .and_then(|data| core.register_font_or_report(&data, report));
+            let result = register_asset_font(&mut core, config.assets.as_deref(), font.uri, report);
             if let Err(err) = result {
                 log::error!("font failed: {}: {err}", font.uri);
                 let message = format!("font failed: {}: {err}", font.uri);
@@ -4850,7 +4882,12 @@ impl<M: TextEngine + 'static> Driver<M> {
         // renders in the commit.
         let tasks = turn_start.map(|s| s.elapsed());
         state.load_fonts(script, assets.as_deref(), &**sink);
+        // Only here: the pages this leaves are released below, before
+        // another message can reach what is in them (while quitting, by the
+        // next commit or with the core).
+        state.core.set_page_parting(true);
         let batch = state.commit(script);
+        state.core.set_page_parting(false);
         if !self.quitting
             && state.submit_mount(&**sink, batch)
             && let (Some(start), Some(tasks)) = (turn_start, tasks)
@@ -4861,6 +4898,12 @@ impl<M: TextEngine + 'static> Driver<M> {
                 start.elapsed().as_micros(),
                 tasks.as_micros(),
             );
+        }
+        // The page this turn's batch replaced is freed now that the batch is
+        // on its way (`Core::set_page_parting`).
+        if !self.quitting && state.core.has_parted_pages() {
+            let batch = state.commit(script);
+            state.submit_mount(&**sink, batch);
         }
         // The trial's period is over: the main thread answers after this
         // turn's batch, and the answer tells the trial the app is healthy
@@ -5173,6 +5216,57 @@ impl LateFontErrors {
     fn take(&self) -> Vec<LateFontError> {
         std::mem::take(&mut *self.0.borrow_mut())
     }
+}
+
+/// Whether `uri` targets an extension asset (`asset:/ext/…`) or contains a
+/// parent traversal segment (`..`) that could reach `ext/`, so font loading
+/// stays on [`Assets::read`] (and `DynamicAssets`'s extension confinement)
+/// instead of searching launch-time asset directories on disk.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_extension_asset_uri(uri: &str) -> bool {
+    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let rel = path
+        .split_at_checked(7)
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case("asset:/"))
+        .map_or(path, |(_, rest)| rest)
+        .trim_start_matches(['/', '\\']);
+    let mut segments = rel
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty() && *segment != ".");
+    let Some(first) = segments.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("ext") || first == ".." || segments.any(|segment| segment == "..")
+}
+
+/// Registers an `asset:/` font: tries file-backed registration lazily when
+/// the [`TextEngine`] supports it and `uri` is not an extension asset,
+/// falling back to reading the bytes into memory via [`Assets::read`].
+fn register_asset_font<M: TextEngine>(
+    core: &mut Core<M>,
+    assets: Option<&dyn Assets>,
+    uri: &str,
+    report: impl FnOnce(String) + 'static,
+) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(assets) = assets
+        && !is_extension_asset_uri(uri)
+    {
+        match core.register_font_file(|| assets.base()?.asset_file(uri)) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(err) => {
+                log::debug!(
+                    "font file registration failed for {uri}, falling back to bytes: {err}"
+                );
+            }
+        }
+    }
+    match assets {
+        Some(assets) => assets.read(uri),
+        None => Err("this host cannot load assets".to_owned()),
+    }
+    .and_then(|data| core.register_font_or_report(&data, report))
 }
 
 struct State<M: TextEngine> {
@@ -6015,11 +6109,7 @@ impl<M: TextEngine> State<M> {
             let report = self
                 .late_fonts
                 .reporter(move |err| LateFontError::Script(format!("{late}: {err}")));
-            let result = match assets {
-                Some(assets) => assets.read(&uri),
-                None => Err("this host cannot load assets".to_owned()),
-            }
-            .and_then(|data| self.core.register_font_or_report(&data, report));
+            let result = register_asset_font(&mut self.core, assets, &uri, report);
             if let Err(err) = result {
                 script.report(
                     sink,
@@ -7845,6 +7935,112 @@ mod tests {
             })
             .collect();
         assert_eq!(frames, [50.0, 20.0]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn register_asset_font_skips_base_probes_on_byte_only_engine_and_extension_uris() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use nsh_core::{ApproxTextEngine, AttributedText, Points, Size, TextEngine, TextLayout};
+
+        use super::{Assets, Core, is_extension_asset_uri, register_asset_font};
+
+        for uri in [
+            "asset:/ext/demo/Old.ttf",
+            "asset:///EXT/demo/Old.ttf?v=1#frag",
+            "ASSET:/ext/demo/Old.ttf",
+            "asset:/\\ext\\demo\\Old.ttf",
+            "asset:/./ext/demo/Old.ttf",
+            "asset:/fonts/../ext/demo/Old.ttf",
+            "asset:/../ext/demo/Old.ttf",
+        ] {
+            assert!(is_extension_asset_uri(uri), "expected extension URI: {uri}");
+        }
+        for uri in [
+            "asset:/@app/fonts/Script.ttf",
+            "asset:/extra/Font.ttf",
+            "asset:/fonts/ext/Font.ttf",
+            "asset:/fonts/a..b.ttf",
+            "asset:/fonts/Script.ttf?next=../ext",
+            "asset:/",
+        ] {
+            assert!(
+                !is_extension_asset_uri(uri),
+                "expected non-extension URI: {uri}"
+            );
+        }
+
+        struct ByteOnlyFonts(ApproxTextEngine, Arc<Mutex<Vec<Vec<u8>>>>);
+
+        impl TextEngine for ByteOnlyFonts {
+            type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+            fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+                self.0.prepare(text)
+            }
+
+            fn measure(
+                &self,
+                prepared: &Self::Prepared,
+                max_width: Option<Points>,
+            ) -> Size<Points> {
+                self.0.measure(prepared, max_width)
+            }
+
+            fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+                self.0.layout(prepared, size)
+            }
+
+            fn register_font(&self, data: &[u8]) -> Result<(), String> {
+                self.1.lock().unwrap().push(data.to_vec());
+                Ok(())
+            }
+        }
+
+        struct ProbeAssets {
+            base_calls: Arc<AtomicUsize>,
+            reads: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Assets for ProbeAssets {
+            fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
+                self.reads.lock().unwrap().push(uri.to_owned());
+                Ok(b"fake-font-bytes".to_vec())
+            }
+
+            fn base(&self) -> Option<nsh_core::image::loader::AssetBase> {
+                self.base_calls.fetch_add(1, Ordering::SeqCst);
+                Some(nsh_core::image::loader::AssetBase::Directory(
+                    std::path::PathBuf::from("/nonexistent"),
+                ))
+            }
+        }
+
+        let registered = Arc::new(Mutex::new(Vec::new()));
+        let base_calls = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let assets = ProbeAssets {
+            base_calls: base_calls.clone(),
+            reads: reads.clone(),
+        };
+        let mut core = Core::new(
+            ByteOnlyFonts(ApproxTextEngine, registered.clone()),
+            Size::new(Points(100.0), Points(100.0)),
+        );
+        register_asset_font(
+            &mut core,
+            Some(&assets),
+            "asset:/@app/fonts/Script.ttf",
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(base_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*reads.lock().unwrap(), ["asset:/@app/fonts/Script.ttf"]);
+        assert_eq!(*registered.lock().unwrap(), [b"fake-font-bytes".to_vec()]);
     }
 }
 

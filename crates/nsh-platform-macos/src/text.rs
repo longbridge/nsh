@@ -327,9 +327,28 @@ fn font_weight(weight: u16) -> NSFontWeight {
     }
 }
 
+/// `color` for CoreGraphics. The last few of each thread are kept: a frame
+/// draws many texts in few colors, and making one asks its color space
+/// about its profile every time.
 pub(crate) fn cg_color(color: Color) -> CFRetained<CGColor> {
-    let (r, g, b, a) = color.to_f64();
-    CGColor::new_srgb(r, g, b, a)
+    const KEPT: usize = 16;
+    thread_local! {
+        /// Oldest first.
+        static COLORS: RefCell<Vec<(Color, CFRetained<CGColor>)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+    COLORS.with_borrow_mut(|kept| {
+        if let Some((_, made)) = kept.iter().find(|(c, _)| *c == color) {
+            return made.clone();
+        }
+        let (r, g, b, a) = color.to_f64();
+        let made = CGColor::new_srgb(r, g, b, a);
+        if kept.len() == KEPT {
+            kept.remove(0);
+        }
+        kept.push((color, made.clone()));
+        made
+    })
 }
 
 /// The font of the first run of `line`.
@@ -1167,6 +1186,27 @@ impl Prepared {
         }
     }
 
+    /// [`Self::frame_size`] of a text with a line limit that is so short
+    /// for its box that it likely fits one line (a cell of a table), when
+    /// all of it is within the limit: its frame tells that itself, where
+    /// finding the limit's last line first breaks the same lines twice.
+    /// `None` when the text may be cut, for the caller to find out.
+    fn frame_of_label(&self, width: CGFloat) -> Option<(CFRetained<CTFrame>, CGSize)> {
+        /// About as wide as a character gets in most fonts, in ems. A guess
+        /// too low costs a frame, not a wrong size.
+        const CHARACTER: CGFloat = 0.65;
+        // The limit's last line is found without the indent.
+        if self.max_lines == 0
+            || self.indent != 0.0
+            || self.length as CGFloat * self.strut_size * CHARACTER > width
+        {
+            return None;
+        }
+        // SAFETY: `frame` is a live `CTFrame`.
+        self.frame_size(width)
+            .filter(|(frame, _)| unsafe { frame.lines().count() <= self.max_lines as CFIndex })
+    }
+
     /// The narrowest box, from `widest` up to `width` (the box `lines` were
     /// typeset in), that CoreText breaks into the same lines. It can decide
     /// a break on more than the width the line then takes (a line of Han
@@ -1696,7 +1736,9 @@ impl TextEngine for CoreTextEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let width = max_width.map_or(CGFloat::MAX, |w| w.0 as CGFloat);
-        let last = (prepared.max_lines > 0).then(|| prepared.last_line(prepared.max_lines, width));
+        let whole = prepared.frame_of_label(width);
+        let last = (prepared.max_lines > 0 && whole.is_none())
+            .then(|| prepared.last_line(prepared.max_lines, width));
         // Lines cut by `numberOfLines` are measured by CoreText alone (a
         // frame of them sets its last line apart from the rest), and laying
         // them out typesets all of the text again.
@@ -1705,7 +1747,8 @@ impl TextEngine for CoreTextEngine {
             location: 0,
             length: last.end,
         });
-        let measured = cut.is_none().then(|| prepared.frame_size(width)).flatten();
+        let measured =
+            whole.or_else(|| cut.is_none().then(|| prepared.frame_size(width)).flatten());
         let size = match measured {
             Some((frame, mut size)) => {
                 if prepared.may_undermeasure_last_line && size.height > 0.0 {
@@ -1938,16 +1981,26 @@ impl TextEngine for CoreTextEngine {
 
 /// Writes font data to `<temp>/nsh-fonts/<hash>.font` (once).
 fn font_file(data: &[u8]) -> std::io::Result<std::path::PathBuf> {
-    use std::hash::{Hash, Hasher};
+    use std::{
+        hash::{Hash, Hasher},
+        sync::atomic::{AtomicU64, Ordering},
+    };
     let mut hasher = std::hash::DefaultHasher::new();
     data.hash(&mut hasher);
     let dir = std::env::temp_dir().join("nsh-fonts");
     let path = dir.join(format!("{:016x}.font", hasher.finish()));
     if !path.exists() {
+        static WRITES: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(&dir)?;
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, data)?;
-        std::fs::rename(&tmp, &path)?;
+        // A file of this write's own: another process may store the same font
+        // at this moment, and would move away a name both write.
+        let n = WRITES.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+        std::fs::write(&tmp, data)
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
     }
     Ok(path)
 }
@@ -3693,6 +3746,18 @@ pub(crate) fn clear(surface: &crate::surface::Surface) {
     surface.selection.area.clear(surface);
 }
 
+/// The batch is applied: the selection of a text it took out (`gone`) ends
+/// with it, not when the view is freed.
+pub(crate) fn end_batch(
+    surface: &crate::surface::Surface,
+    gone: impl Fn(&crate::view::NshView) -> bool,
+) {
+    if let Some(view) = surface.selection.get().filter(gone) {
+        select(&view, None);
+        surface.selection.set(None);
+    }
+}
+
 /// The primary button went down: on `view`'s selectable text at `(x, y)`
 /// (view coordinates), or elsewhere (`None`), the `clicks`th click in a
 /// row; `over_press` if a press target (a link, `onPress`) is under it.
@@ -4713,6 +4778,32 @@ mod tests {
         // An opaque color is a tint, at about 30%.
         assert_eq!(tint(Some(Color(0x2563_ebff))), Color(0x2563_eb4d));
         assert_eq!(tint(None), Color(0x007a_ff4d));
+    }
+
+    #[test]
+    fn a_font_stored_by_several_at_once_is_stored_for_each() {
+        for round in 0..20u32 {
+            let mut data = vec![7u8; 200_000];
+            data.extend(std::process::id().to_le_bytes());
+            data.extend(round.to_le_bytes());
+            let start = std::sync::Barrier::new(8);
+            let paths: Vec<_> = std::thread::scope(|scope| {
+                let stores: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            super::font_file(&data)
+                        })
+                    })
+                    .collect();
+                stores.into_iter().map(|s| s.join().unwrap()).collect()
+            });
+            for path in &paths {
+                let path = path.as_ref().expect("the font is stored");
+                assert!(std::fs::read(path).unwrap() == data, "a font cut short");
+            }
+            let _ = std::fs::remove_file(paths[0].as_ref().unwrap());
+        }
     }
 
     #[test]
@@ -7933,6 +8024,74 @@ mod cut_lines {
                     "{s}: its first word at {left}..{right}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod labels {
+    use super::*;
+
+    /// A text short for its box is measured from its frame alone: its size,
+    /// and whether it is cut, are what breaking the limit's lines first
+    /// gives.
+    #[test]
+    fn a_label_measures_as_its_broken_lines_do() {
+        let engine = CoreTextEngine::default();
+        let mut frames = 0;
+        for s in [
+            "",
+            "123.456",
+            "a\nb",
+            "a\nb\nc",
+            "ab\n",
+            "WWWWWWWW",
+            "中文，标点",
+            "שלום 12",
+            "a\u{2028}b",
+        ] {
+            for max_lines in [1, 2] {
+                // Through the widths each fits its lines at.
+                let widths = (40..600).map(|w| Some(w as f32 / 4.0));
+                for width in widths.chain([None, Some(400.0)]) {
+                    let mut text = AttributedText {
+                        max_lines,
+                        ..Default::default()
+                    };
+                    text.push(s, ResolvedTextStyle::default());
+                    let prepared = engine.prepare(&text);
+                    let at = width.map_or(CGFloat::MAX, |w| w as CGFloat);
+                    let context = format!("{s:?} in {max_lines} lines {width:?} wide");
+                    let end = prepared.last_line(max_lines, at).end;
+                    if let Some((_, size)) = prepared.frame_of_label(at) {
+                        frames += 1;
+                        assert_eq!(end, prepared.length, "{context}: not cut");
+                        let (_, whole) = prepared.frame_size(at).unwrap();
+                        assert_eq!(size, whole, "{context}");
+                    }
+                    // Not taken for a label: the limit's lines are broken.
+                    let mut slow = engine.prepare(&text);
+                    slow.strut_size = 1.0e9;
+                    assert_eq!(
+                        engine.measure(&prepared, width.map(Points)),
+                        engine.measure(&slow, width.map(Points)),
+                        "{context}"
+                    );
+                }
+            }
+        }
+        assert!(frames > 20, "{frames} measured from their frame");
+    }
+
+    #[test]
+    fn colors_are_the_ones_asked_for_past_the_kept() {
+        // More than are kept, twice.
+        for i in (0..40u32).chain(0..40) {
+            let color = Color(i << 24 | 0xff);
+            let made = cg_color(color);
+            // SAFETY: an RGBA color's own components.
+            let red = unsafe { *CGColor::components(Some(&made)) };
+            assert!((red - CGFloat::from(i) / 255.0).abs() < 1e-6, "{i}: {red}");
         }
     }
 }

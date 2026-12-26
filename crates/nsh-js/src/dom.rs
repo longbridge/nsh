@@ -2751,6 +2751,25 @@ pub(crate) fn pan_gated(cx: *mut JsContext, id: NodeId) -> bool {
     !p.is_null() && unsafe { (*p).pan_gated }
 }
 
+/// The closest of node `id` and its ancestors that `is` accepts.
+pub(crate) fn closest(
+    cx: *mut JsContext,
+    id: NodeId,
+    is: impl Fn(NodeId) -> bool,
+) -> Option<NodeId> {
+    let mut at = dom(cx).by_id(id);
+    while !at.is_null() {
+        // SAFETY: live node data; `parent_ptr` points to a live parent or null.
+        unsafe {
+            if is((*at).id) {
+                return Some((*at).id);
+            }
+            at = (*at).parent_ptr;
+        }
+    }
+    None
+}
+
 /// Whether `node` is `of` or an ancestor of it.
 pub(crate) fn is_ancestor_of(cx: *mut JsContext, node: NodeId, of: NodeId) -> bool {
     is_ancestor(cx, node, of)
@@ -3641,7 +3660,8 @@ fn insert_effect(
 /// The insert of an array holding functions (`items`, borrowed): each
 /// function gets a memo of its own, so a change in one runs only that one
 /// and the others' nodes stay (not made again), and one render effect
-/// shows them all.
+/// shows them all. A function alone in it is inserted as it would be
+/// outside an array ([`insert_run`]).
 fn insert_items(
     cx: *mut JsContext,
     parent: JsValue,
@@ -3649,6 +3669,11 @@ fn insert_items(
     items: JsValue,
     shown: JsValue,
 ) -> Result<(), JsValue> {
+    if let Some(func) = lone_function(cx, items) {
+        let r = insert_effect(cx, insert_run, [parent, marker, func, shown]);
+        unsafe { qjs::JS_FreeValue(cx, func) };
+        return r;
+    }
     let memos = memoize_run(cx, items);
     let r = insert_effect(
         cx,
@@ -3659,6 +3684,37 @@ fn insert_items(
         unsafe { qjs::JS_FreeValue(cx, memos) };
     }
     r
+}
+
+/// The function (owned) that is all array `items` holds, in arrays of its
+/// own or not: what a component gives that shows only its children
+/// (`<>{props.children}</>`). The effect of an array would call the
+/// functions of an array it gives itself, and so make them all again when
+/// any one changes. Not an `<Each>`, whose rows the array's effect shows.
+fn lone_function(cx: *mut JsContext, items: JsValue) -> Option<JsValue> {
+    // SAFETY: reads of live values; `at` is owned.
+    unsafe {
+        let mut at = qjs::JS_DupValue(cx, items);
+        for _ in 0..=MAX_DEPTH {
+            if qjs::JS_IsFunction(cx, at)
+                && node_ptr(cx, at).is_null()
+                && each_handle(cx, at).is_null()
+            {
+                return Some(at);
+            }
+            let mut len: i64 = 0;
+            if !qjs::JS_IsArray(at) || qjs::JS_GetLength(cx, at, &mut len) != 0 || len != 1 {
+                break;
+            }
+            let only = qjs::JS_GetPropertyUint32(cx, at, 0);
+            qjs::JS_FreeValue(cx, at);
+            at = only;
+        }
+        qjs::JS_FreeValue(cx, at);
+        // What reading it threw, if anything: rendering it reports that.
+        qjs::JS_FreeValue(cx, qjs::JS_GetException(cx));
+    }
+    None
 }
 
 /// Whether `v` is a function that [`memoize_run`] should wrap in an
@@ -3680,32 +3736,74 @@ fn needs_item_memo(cx: *mut JsContext, v: JsValue) -> bool {
 /// For an array of children holding functions, a copy with a memo for each
 /// function (owned), made under the running owner; `None` otherwise.
 fn memoize_run(cx: *mut JsContext, value: JsValue) -> Option<JsValue> {
-    // SAFETY: reads of a live value.
+    // One function has no sibling to keep: what shows the array calls it.
+    memoize_items(cx, value, 2)
+}
+
+/// [`memoize_run`] of an array of at least `min` items. The functions of
+/// the arrays in it (a component that returns a fragment gives one) get
+/// memos too: one effect shows them all, so a function left as it is there
+/// would run again, and make its nodes again, when any other one changes.
+fn memoize_items(cx: *mut JsContext, value: JsValue, min: usize) -> Option<JsValue> {
+    match memoize_within(cx, value, min, 0, &mut { MAX_ARRAY_ITEMS }) {
+        Ok(memos) => memos,
+        Err(()) => {
+            // Left as it is, and rendering it reports the error.
+            // SAFETY: frees the pending exception, if any.
+            unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
+            None
+        }
+    }
+}
+
+/// [`memoize_items`] with `budget` array items left to read; `Err` when the
+/// arrays are too long or too deep to render.
+fn memoize_within(
+    cx: *mut JsContext,
+    value: JsValue,
+    min: usize,
+    depth: u32,
+    budget: &mut u32,
+) -> Result<Option<JsValue>, ()> {
+    // SAFETY: a type check of a live value.
     if unsafe { !qjs::JS_IsArray(value) } {
-        return None;
+        return Ok(None);
     }
-    let Some(items) = array_items(cx, value) else {
-        // Too long: left as it is, and rendering it reports the error.
-        // SAFETY: frees the pending exception.
-        unsafe { qjs::JS_FreeValue(cx, qjs::JS_GetException(cx)) };
-        return None;
-    };
-    let functions = items.iter().filter(|&&v| needs_item_memo(cx, v)).count();
-    if items.len() < 2 || functions == 0 {
-        free_values(cx, items);
-        return None;
+    if depth > MAX_DEPTH {
+        return Err(());
     }
-    let items = items
-        .into_iter()
-        .map(|v| {
-            if needs_item_memo(cx, v) {
-                item_memo(cx, v)
-            } else {
-                v
+    let mut items = array_items_within(cx, value, budget).ok_or(())?;
+    // Beside another item, a function in an array has a sibling even when it
+    // is alone there.
+    let min = if items.len() > 1 { 1 } else { min };
+    let mut changed = false;
+    for i in 0..items.len() {
+        let v = items[i];
+        // SAFETY: a type check of a live value.
+        if unsafe { qjs::JS_IsArray(v) } {
+            match memoize_within(cx, v, min, depth + 1, budget) {
+                Ok(Some(memos)) => {
+                    items[i] = memos;
+                    // SAFETY: the copy holds what it needs of `v`.
+                    unsafe { qjs::JS_FreeValue(cx, v) };
+                    changed = true;
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    free_values(cx, items);
+                    return Err(());
+                }
             }
-        })
-        .collect();
-    Some(new_array(cx, items))
+        } else if items.len() >= min && needs_item_memo(cx, v) {
+            items[i] = item_memo(cx, v);
+            changed = true;
+        }
+    }
+    if !changed {
+        free_values(cx, items);
+        return Ok(None);
+    }
+    Ok(Some(new_array(cx, items)))
 }
 
 /// A memo of `func` (owned), one function of an array of children, made
@@ -3748,11 +3846,12 @@ unsafe extern "C" fn item_run(
     // branch of its own, `{cond ? a : b}{props.children}`): each gets a memo
     // too, as `insert_run` gives them, or the array's effect would call
     // them all, and make their nodes again, when any one of them changes.
+    // Even a lone one: this memo's own siblings are shown by that effect.
     // Not the outputs of an `<Each>`'s rows: the rows own memos of the
     // functions they render (`own_row_output`), which the effect reads.
     if unsafe { qjs::JS_IsArray(r) }
         && each_handle(cx, unsafe { *data }).is_null()
-        && let Some(memos) = memoize_run(cx, r)
+        && let Some(memos) = memoize_items(cx, r, 1)
     {
         // SAFETY: the copy holds what it needs of `r`.
         unsafe { qjs::JS_FreeValue(cx, r) };
@@ -3780,12 +3879,21 @@ unsafe extern "C" fn insert(
 /// `None` (an exception pending) when its length throws or is longer than
 /// [`MAX_ARRAY_ITEMS`].
 fn array_items(cx: *mut JsContext, array: JsValue) -> Option<Vec<JsValue>> {
+    array_items_within(cx, array, &mut { MAX_ARRAY_ITEMS })
+}
+
+/// [`array_items`] with `budget` array items left to read.
+fn array_items_within(
+    cx: *mut JsContext,
+    array: JsValue,
+    budget: &mut u32,
+) -> Option<Vec<JsValue>> {
     // SAFETY: a type check of a live value.
     if unsafe { !qjs::JS_IsArray(array) } {
         return Some(Vec::new());
     }
     // The length is read once: a proxy's could change between reads.
-    let len = take_len(cx, array, &mut { MAX_ARRAY_ITEMS })?;
+    let len = take_len(cx, array, budget)?;
     // SAFETY: reads of a live array.
     Some(
         (0..len)
@@ -4541,12 +4649,34 @@ unsafe extern "C" fn cond(
     argc: c_int,
     argv: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: dups the memos and functions own.
-    let when = unsafe { qjs::JS_DupValue(cx, arg(argc, argv, 0)) };
+    let args = [arg(argc, argv, 0), arg(argc, argv, 1), arg(argc, argv, 2)];
+    cond_with(cx, args, false)
+}
+
+/// [`cond`] of `[when, then, otherwise]` (borrowed). `tracked`: the
+/// branches are readers of props ([`prop_reader`]), whose getters hold the
+/// app's expression as written, so a branch is made again when what that
+/// expression reads changes. The compiler's branches are untracked: it
+/// gives an expression in one a function of its own.
+fn cond_with(cx: *mut JsContext, args: [JsValue; 3], tracked: bool) -> JsValue {
+    let [when, then, otherwise] = args;
+    // SAFETY: a dup the memo owns.
+    let when = unsafe { qjs::JS_DupValue(cx, when) };
     let condition = reactive::memo(cx, when, true);
-    let mut data = [condition, arg(argc, argv, 1), arg(argc, argv, 2)];
-    let func = unsafe { qjs::JS_NewCFunctionData(cx, Some(cond_run), 0, 0, 3, data.as_mut_ptr()) };
-    unsafe { qjs::JS_FreeValue(cx, condition) };
+    let mut data = [condition, then, otherwise];
+    // SAFETY: the function keeps dups of `data`; `condition` is ours.
+    let func = unsafe {
+        let f = qjs::JS_NewCFunctionData(
+            cx,
+            Some(cond_run),
+            0,
+            c_int::from(tracked),
+            3,
+            data.as_mut_ptr(),
+        );
+        qjs::JS_FreeValue(cx, condition);
+        f
+    };
     let branch = reactive::memo(cx, func, false);
     reactive::finish_value(cx, branch)
 }
@@ -4554,9 +4684,7 @@ unsafe extern "C" fn cond(
 /// `cond(when, then)` (borrowed values): `then()` while `when()` is truthy,
 /// nothing otherwise (owned; an exception value when it throws).
 pub(crate) fn cond_value(cx: *mut JsContext, when: JsValue, then: JsValue) -> JsValue {
-    let mut args = [when, then, UNDEFINED];
-    // SAFETY: borrowed arguments, as `cond` takes them.
-    unsafe { cond(cx, UNDEFINED, 3, args.as_mut_ptr()) }
+    cond_with(cx, [when, then, UNDEFINED], false)
 }
 
 unsafe extern "C" fn cond_run(
@@ -4564,10 +4692,10 @@ unsafe extern "C" fn cond_run(
     _this: JsValue,
     _argc: c_int,
     _argv: *mut JsValue,
-    _magic: c_int,
+    tracked: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: three data values (`cond`).
+    // SAFETY: three data values (`cond_with`).
     let (condition, then, otherwise) = unsafe { (*data, *data.add(1), *data.add(2)) };
     let c = unsafe { qjs::JS_Call(cx, condition, UNDEFINED, 0, ptr::null_mut()) };
     if unsafe { qjs::JS_IsException(c) } {
@@ -4579,9 +4707,13 @@ unsafe extern "C" fn cond_run(
     if !unsafe { qjs::JS_IsFunction(cx, branch) } {
         return UNDEFINED;
     }
-    reactive::untracked_with(cx, || unsafe {
-        qjs::JS_Call(cx, branch, UNDEFINED, 0, ptr::null_mut())
-    })
+    // SAFETY: a live function, kept by this one's data.
+    let render = || unsafe { qjs::JS_Call(cx, branch, UNDEFINED, 0, ptr::null_mut()) };
+    if tracked != 0 {
+        render()
+    } else {
+        reactive::untracked_with(cx, render)
+    }
 }
 
 /// A key rows are matched by: objects by identity, primitives by value.
@@ -5946,8 +6078,10 @@ unsafe extern "C" fn provider(
     reactive::finish_value(cx, rendered)
 }
 
-/// The provider's owner: sets the value, then renders the children in a
-/// memo under it (so functions among them run with the value in reach).
+/// The provider's owner: sets the value, then renders the children under it
+/// (so functions among them run with the value in reach). Two memos: one
+/// reads the children, one flattens what they give, so a function among them
+/// that changes does not read the children, and make its siblings, again.
 unsafe extern "C" fn provider_run(
     cx: *mut JsContext,
     _this: JsValue,
@@ -5965,35 +6099,68 @@ unsafe extern "C" fn provider_run(
         }
         reactive::provide(cx, key, value);
         qjs::JS_FreeValue(cx, value);
-        let children = qjs::JS_GetPropertyStr(cx, props, c"children".as_ptr());
+        let children = children_memo(cx, props);
         if qjs::JS_IsException(children) {
             return children;
         }
-        // A function among the children gets a memo of its own, made once
-        // here, as an error boundary's children do: the memo below then
-        // runs again for the child whose value changed, reading the
-        // others' kept values, and never calls a sibling's function again
-        // (which would make what it makes anew).
-        let children = if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
-            let memo = item_memo(cx, children);
-            if qjs::JS_IsException(memo) {
-                return memo;
-            }
-            memo
-        } else {
-            match memoize_run(cx, children) {
-                Some(memos) => {
-                    qjs::JS_FreeValue(cx, children);
-                    memos
-                }
-                None => children,
-            }
-        };
         let mut fdata = [children];
         let func = qjs::JS_NewCFunctionData(cx, Some(children_run), 0, 0, 1, fdata.as_mut_ptr());
         qjs::JS_FreeValue(cx, children);
         reactive::memo(cx, func, false)
     })
+}
+
+/// A memo of `props.children` (owned), made under the owner that set a
+/// context for them (an `ErrorBoundary`, a `Loading`, a provider, a
+/// `<Window>` off the desktops): it reads them, so that owner does not run
+/// again, which would set the context again on top of itself.
+pub(crate) fn children_memo(cx: *mut JsContext, props: JsValue) -> JsValue {
+    let mut data = [props];
+    // SAFETY: the function keeps a dup of the props; the memo takes it.
+    let func =
+        unsafe { qjs::JS_NewCFunctionData(cx, Some(read_children), 0, 0, 1, data.as_mut_ptr()) };
+    if unsafe { qjs::JS_IsException(func) } {
+        return func;
+    }
+    reactive::memo(cx, func, false)
+}
+
+/// A run of a [`children_memo`]. Tracked: a lone child's getter holds the
+/// app's expression as written (`{items().map(..)}`), with no effect of its
+/// own, so it is read again when what it reads changes. A function among
+/// the children gets a memo of its own here, so that it runs under the
+/// context too, and a change in it makes none of its siblings again.
+///
+/// A getter that throws keeps the memo's last value, and its error goes to
+/// the boundary above: a memo that fails runs again when it is read, and
+/// the children would render twice.
+unsafe extern "C" fn read_children(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: one data value (`children_memo`); values got are owned.
+    unsafe {
+        let owner = reactive::owner_handle(cx);
+        let children = qjs::JS_GetPropertyStr(cx, *data, c"children".as_ptr());
+        if qjs::JS_IsException(children) {
+            reactive::fail_running(cx, owner);
+            return qjs::JS_DupValue(cx, arg(argc, argv, 0));
+        }
+        if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
+            return item_memo(cx, children);
+        }
+        match memoize_items(cx, children, 1) {
+            Some(memos) => {
+                qjs::JS_FreeValue(cx, children);
+                memos
+            }
+            None => children,
+        }
+    }
 }
 
 /// Unwraps children: functions called (tracked), arrays flattened.
@@ -6402,19 +6569,17 @@ unsafe extern "C" fn if_component(
     argv: *mut JsValue,
 ) -> JsValue {
     let props = arg(argc, argv, 0);
-    let mut args = [
+    let args = [
         prop_reader(cx, props, "when"),
         prop_reader(cx, props, "children"),
         prop_reader(cx, props, "else"),
     ];
-    // SAFETY: `cond` keeps dups of what it uses; ours are freed.
-    unsafe {
-        let r = cond(cx, UNDEFINED, 3, args.as_mut_ptr());
-        for v in args {
-            qjs::JS_FreeValue(cx, v);
-        }
-        r
+    let r = cond_with(cx, args, true);
+    for v in args {
+        // SAFETY: `cond_with` keeps dups of what it uses; ours are freed.
+        unsafe { qjs::JS_FreeValue(cx, v) };
     }
+    r
 }
 
 /// The global `Each` (`<Each of key>` called as a component: the compiler
@@ -6555,9 +6720,8 @@ unsafe extern "C" fn boundary_run(
     }
 }
 
-/// The memo of an `ErrorBoundary`'s children: names the boundary in its
-/// context, then renders them (untracked). A function among them gets a
-/// memo of its own here, so that it runs under the boundary too.
+/// The owner of an `ErrorBoundary`'s children: names the boundary in its
+/// context, then renders them.
 unsafe extern "C" fn boundary_view(
     cx: *mut JsContext,
     _this: JsValue,
@@ -6566,28 +6730,10 @@ unsafe extern "C" fn boundary_view(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: two data values (`boundary_run`); values got are owned.
+    // SAFETY: two data values (`boundary_run`).
     let (failed, props) = unsafe { (*data, *data.add(1)) };
     reactive::provide(cx, reactive::boundary_key(cx), failed);
-    reactive::untracked_with(cx, || unsafe {
-        let children = qjs::JS_GetPropertyStr(cx, props, c"children".as_ptr());
-        if qjs::JS_IsException(children) {
-            // Caught here, not as the memo's failure: a failed memo runs
-            // again when it is read, and the children would render twice.
-            reactive::catch_pending_at(cx, failed);
-            return UNDEFINED;
-        }
-        if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
-            return item_memo(cx, children);
-        }
-        match memoize_run(cx, children) {
-            Some(memos) => {
-                qjs::JS_FreeValue(cx, children);
-                memos
-            }
-            None => children,
-        }
-    })
+    children_memo(cx, props)
 }
 
 /// An `ErrorBoundary`'s `reset`: renders its children again.
@@ -6646,8 +6792,8 @@ pub(crate) unsafe extern "C" fn loading(
     }
 }
 
-/// The memo of a `Loading`'s children: names the boundary's count in its
-/// context, then renders them (untracked).
+/// The owner of a `Loading`'s children: names the boundary's count in its
+/// context, then renders them.
 unsafe extern "C" fn loading_view(
     cx: *mut JsContext,
     _this: JsValue,
@@ -6656,25 +6802,10 @@ unsafe extern "C" fn loading_view(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: two data values (`loading`); values got are owned.
+    // SAFETY: two data values (`loading`).
     let (count, props) = unsafe { (*data, *data.add(1)) };
     reactive::provide(cx, reactive::loading_key(cx), count);
-    reactive::untracked_with(cx, || unsafe {
-        let children = qjs::JS_GetPropertyStr(cx, props, c"children".as_ptr());
-        if qjs::JS_IsException(children) {
-            return children;
-        }
-        if qjs::JS_IsFunction(cx, children) && node_ptr(cx, children).is_null() {
-            return item_memo(cx, children);
-        }
-        match memoize_run(cx, children) {
-            Some(memos) => {
-                qjs::JS_FreeValue(cx, children);
-                memos
-            }
-            None => children,
-        }
-    })
+    children_memo(cx, props)
 }
 
 /// A run of a `Loading`'s memo: the fallback while first loads run, else
@@ -8128,6 +8259,184 @@ mod tests {
         assert_eq!(reported(&host), ["1"]);
     }
 
+    /// So do dynamic children in nested arrays (components beside each other
+    /// that return fragments): a change in one fragment makes nothing of
+    /// another again, whether the fragments are among the children as they
+    /// are, given by a function there, or in a fragment of their own.
+    #[test]
+    fn dynamic_children_of_sibling_fragments_run_alone() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ cleanup, mount, signal }} from "nsh";
+            import {{ component, cond, element, insert }} from "nsh:rt";
+            const shown = signal(false);
+            const open = signal(true);
+            const log = [];
+            globalThis.toggle = () => shown.update((v) => !v);
+            globalThis.close = () => open.set(false);
+            globalThis.check = () => report(log.splice(0));
+            const Card = () => [() => cond(() => shown(), () => text("card"))];
+            const Field = (props) => {{
+                log.push(`make ${{props.name}}`);
+                cleanup(() => log.push(`drop ${{props.name}}`));
+                return text(props.name);
+            }};
+            const Ticket = (props) => [
+                () => cond(() => open(), () => component(Field, {{ name: props.name }})),
+            ];
+            const card = () => component(Card, {{}});
+            const ticket = (name) => component(Ticket, {{ name }});
+            mount(() => {{
+                const root = element("view");
+                for (const children of [
+                    [card(), ticket("plain")],
+                    [card(), () => ticket("given")],
+                    [[card(), [ticket("nested")]]],
+                ]) {{
+                    const v = element("view");
+                    insert(v, children);
+                    insert(root, v);
+                }}
+                return root;
+            }});
+            check();
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["make plain","make given","make nested"]"#)
+        );
+        host.eval_script("toggle.js", "toggle(); toggle(); toggle(); check()")
+            .unwrap();
+        assert_eq!(reported(&host).last().map(String::as_str), Some("[]"));
+        // Each still follows what it reads itself.
+        host.eval_script("close.js", "close(); check()").unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["drop plain","drop given","drop nested"]"#)
+        );
+    }
+
+    /// So do the children of a component that shows only them
+    /// (`<>{props.children}</>`): the `children` getter is alone in its
+    /// fragment, but what it gives has siblings of its own.
+    #[test]
+    fn dynamic_children_of_a_lone_getter_run_alone() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ cleanup, mount, signal }} from "nsh";
+            import {{ component, cond, element, insert }} from "nsh:rt";
+            const shown = signal(false);
+            const open = signal(true);
+            const log = [];
+            globalThis.toggle = () => shown.update((v) => !v);
+            globalThis.close = () => open.set(false);
+            globalThis.check = () => report(log.splice(0));
+            const Group = (props) => [() => props.children];
+            const Field = () => {{
+                log.push("make");
+                cleanup(() => log.push("drop"));
+                return text("field");
+            }};
+            mount(() => {{
+                const v = element("view");
+                insert(v, component(Group, {{
+                    get children() {{
+                        return [
+                            () => cond(() => shown(), () => text("card")),
+                            () => cond(() => open(), () => component(Field, {{}})),
+                        ];
+                    }},
+                }}));
+                return v;
+            }});
+            check();
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["make"]"#)
+        );
+        host.eval_script("toggle.js", "toggle(); toggle(); toggle(); check()")
+            .unwrap();
+        assert_eq!(reported(&host).last().map(String::as_str), Some("[]"));
+        // It still follows what it reads itself.
+        host.eval_script("close.js", "close(); check()").unwrap();
+        assert_eq!(
+            reported(&host).last().map(String::as_str),
+            Some(r#"["drop"]"#)
+        );
+    }
+
+    /// A function alone in a fragment is shown as one outside it: an array it
+    /// gives again, changed in place, shows the change, and one that throws
+    /// runs once.
+    #[test]
+    fn a_function_alone_in_a_fragment_runs_as_a_bare_one() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{BOUNDARY}
+            const items = signal(["a"], {{ equals: false }});
+            let runs = 0;
+            globalThis.push = () => {{
+                const list = items();
+                list.push("b");
+                items.set(list);
+            }};
+            const Bad = () => {{
+                const t = element("text");
+                insert(t, [() => {{
+                    runs++;
+                    throw new Error("bad");
+                }}]);
+                return t;
+            }};
+            mount(() => {{
+                const v = element("view");
+                const t = element("text");
+                insert(t, [[() => items()]]);
+                insert(v, t);
+                insert(v, boundary(() => component(Bad, {{}}), "outer"));
+                insert(v, text("runs " + runs));
+                return v;
+            }});
+            "#
+        ))
+        .unwrap();
+        assert_eq!(texts(&host), ["a", "outer caught bad", "runs 1"]);
+        host.eval_script("push.js", "push()").unwrap();
+        assert_eq!(texts(&host), ["a", "b"]);
+    }
+
+    /// Children too deep or too many to read are an error, not a hang, with
+    /// a function among them as without: an array holding itself twice
+    /// doubles at each level.
+    #[test]
+    fn dynamic_children_in_an_array_holding_itself_are_an_error() {
+        let host = Host::new().unwrap();
+        let error = host
+            .eval_source(
+                r#"
+                import { mount } from "nsh";
+                import { element, insert } from "nsh:rt";
+                mount(() => {
+                    const v = element("view");
+                    const children = [() => null];
+                    children.push(children, children);
+                    insert(v, children);
+                    return v;
+                });
+                "#,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nested too deeply"), "{error}");
+    }
+
     /// `contentStyle` moves a scroll view's children into a view
     /// it styles, whatever order props and children come in.
     #[test]
@@ -8300,6 +8609,89 @@ mod tests {
             Some(r#"["dark"]"#),
             "{texts:?}"
         );
+    }
+
+    /// A lone child is read again under the context set once for it: setting
+    /// it again on each run would stack a frame per run, which every lookup
+    /// walks and whose drop recurses. A list down to one function runs it
+    /// under the boundary as well.
+    #[test]
+    fn a_lone_child_read_many_times_keeps_one_context() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ context, mount, signal, ErrorBoundary, Loading }} from "nsh";
+            import {{ component }} from "nsh:rt";
+            const Theme = context("light");
+            const n = signal(0);
+            const seen = [];
+            const props = () => ({{
+                value: "dark",
+                fallback: (error) => text(`caught ${{error?.message}}`),
+                get children() {{
+                    const value = n();
+                    return [value].map((v) => () => {{
+                        if (v < 0) throw new Error("item");
+                        if (v % 50000 === 0) seen.push(`${{v}} ${{Theme()}}`);
+                        return null;
+                    }});
+                }},
+            }});
+            mount(() => [ErrorBoundary, Loading, Theme.Provider].map((C) => component(C, props())));
+            globalThis.run = () => {{ for (let i = 1; i <= 100000; i++) n.set(i); report(seen); }};
+            globalThis.fail = () => n.set(-1);
+            "#
+        ))
+        .unwrap();
+        host.eval_script("run.js", "run()").unwrap();
+        assert_eq!(
+            reported(&host),
+            [concat!(
+                r#"["0 light","0 light","0 dark","50000 light","50000 light","50000 dark","#,
+                r#""100000 light","100000 light","100000 dark"]"#
+            )]
+        );
+        // Without a boundary above, the two others throw out of the write.
+        assert!(host.eval_script("fail.js", "fail()").is_err());
+        assert_eq!(texts(&host), ["caught item"]);
+    }
+
+    /// A lone child that throws under providers is rendered once: a memo that
+    /// failed runs again for each reader, which nested providers double each
+    /// time. The error goes to the boundary, or out of `mount` without one.
+    #[test]
+    fn a_providers_child_that_throws_is_rendered_once() {
+        for boundary in [true, false] {
+            let host = Host::new().unwrap();
+            let result = host.eval_source(&format!(
+                r#"{REPORT}
+                import {{ context, mount, ErrorBoundary, Loading }} from "nsh";
+                import {{ component }} from "nsh:rt";
+                const Theme = context("light");
+                let runs = 0;
+                globalThis.count = () => report(runs);
+                const provide = (depth) => component(depth % 2 ? Theme.Provider : Loading, {{
+                    value: "dark",
+                    get children() {{
+                        if (depth) return provide(depth - 1);
+                        runs++;
+                        throw new Error("child");
+                    }},
+                }});
+                mount(() => {boundary}
+                    ? component(ErrorBoundary, {{
+                        fallback: (error) => text(`caught ${{error.message}}`),
+                        get children() {{ return provide(5); }},
+                    }})
+                    : provide(5));
+                "#
+            ));
+            assert_eq!(result.is_ok(), boundary, "{result:?}");
+            let shown = texts(&host);
+            assert_eq!(shown.iter().any(|t| t == "caught child"), boundary);
+            host.eval_script("count.js", "count()").unwrap();
+            assert_eq!(texts(&host), ["1"], "boundary: {boundary}");
+        }
     }
 
     #[test]

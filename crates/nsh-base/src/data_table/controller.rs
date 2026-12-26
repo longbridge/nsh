@@ -96,7 +96,9 @@ pub(crate) struct State {
     digit: Option<(String, f32)>,
     reported_rows: Option<Range<usize>>,
     reported_cols: Option<Range<usize>>,
-    /// The row count `onLoadMore` fired for last.
+    /// The row count `onLoadMore` fired at, until the count changes. Not also
+    /// until `hasMore` turns true again: an app that turns it off during a load
+    /// would repeat a failing one without end.
     load_more_at: Option<usize>,
 }
 
@@ -127,6 +129,8 @@ pub(crate) struct Dt {
     pub(crate) layout_rev: Signal<u64>,
     /// The data or what is drawn over it (selection, hover) changed.
     pub(crate) data_rev: Signal<u64>,
+    /// The sequence of the columns' keys changed.
+    columns_rev: Signal<u64>,
     /// Cell/column selection and cell menu target; unchanged on row selection.
     pub(crate) cell_marks: Signal<CellMarks>,
     pub(crate) cell_range: Signal<Option<DataTableCellRange>>,
@@ -289,6 +293,7 @@ impl Dt {
             })),
             layout_rev: signal(0),
             data_rev: signal(0),
+            columns_rev: signal(0),
             cell_marks: signal((None, None, None)),
             cell_range: signal(None),
             row_marks: signal((None, None)),
@@ -395,9 +400,11 @@ impl Dt {
             let defs = dt.props.columns.with(Clone::clone);
             untracked(|| {
                 let specs: Vec<Spec> = defs.iter().map(spec_of).collect();
+                let keys_changed;
                 {
                     let mut st = dt.st.borrow_mut();
                     let old = std::mem::take(&mut st.defs);
+                    keys_changed = !old.iter().map(|d| &d.key).eq(defs.iter().map(|d| &d.key));
                     let index: std::collections::HashMap<&str, usize> = old
                         .iter()
                         .enumerate()
@@ -448,6 +455,9 @@ impl Dt {
                 }
                 dt.resizing.borrow_mut().take();
                 dt.handle_tap.borrow_mut().take();
+                if keys_changed {
+                    dt.columns_rev.update(|r| *r += 1);
+                }
                 dt.bump_layout();
                 dt.bump_data();
                 dt.auto_fit();
@@ -664,7 +674,10 @@ impl Dt {
     /// The single-line text drawn in a native cell: line breaks fold into
     /// spaces so trailing lines are not silently dropped on a one-line row,
     /// while `copy`, `dump` and `renderCell` still receive the raw text.
+    /// Tracks the columns' keys too: `def` can name another column after an
+    /// update of the columns alone.
     pub(crate) fn display_cell_text(&self, row: usize, def: usize) -> SharedString {
+        self.columns_rev.get();
         single_line(self.cell_text(row, def))
     }
 
@@ -915,6 +928,9 @@ impl Dt {
                     let cols_changed = st.reported_cols.as_ref() != Some(&cols);
                     if cols_changed {
                         st.reported_cols = Some(cols.clone());
+                    }
+                    if st.load_more_at != Some(total) {
+                        st.load_more_at = None;
                     }
                     let near = has_more && !loading && total > 0 && rows.end + threshold >= total;
                     let load = near && st.load_more_at != Some(total);
@@ -2462,31 +2478,37 @@ impl Dt {
 
     /// The text of the selection, with tabs between columns and line breaks between rows.
     pub(crate) fn selection_text(&self) -> Option<String> {
-        let sel = self.st.borrow().selection;
-        let mut text = String::new();
-        match sel {
+        let st = self.st.borrow();
+        let (rows, columns) = match &st.selection {
             Selection::None => return None,
-            Selection::Cell(row, def) => self.write_cell(row, def, &mut text),
-            Selection::Range(range) => return self.range_text(range),
-            Selection::Row(row) => {
-                let order = self.st.borrow().columns.order().to_vec();
-                for (i, &def) in order.iter().enumerate() {
-                    if i > 0 {
+            Selection::Range(range) => return self.range_text(*range),
+            Selection::Cell(row, def) => (*row..*row + 1, std::slice::from_ref(def)),
+            Selection::Row(row) => (*row..*row + 1, st.columns.order()),
+            Selection::Column(def) => (
+                0..self.row_count().min(COPY_ROWS),
+                std::slice::from_ref(def),
+            ),
+        };
+        let start = self.props.data_start.get_untracked() as usize;
+        let mut text = String::new();
+        self.props.data.with_untracked(|data| {
+            for (i, row) in rows.enumerate() {
+                if i > 0 {
+                    text.push('\n');
+                }
+                let at = row.checked_sub(start).filter(|&at| at < data.len());
+                for (j, &def) in columns.iter().enumerate() {
+                    if j > 0 {
                         text.push('\t');
                     }
-                    self.write_cell(row, def, &mut text);
-                }
-            }
-            Selection::Column(def) => {
-                let rows = self.row_count().min(COPY_ROWS);
-                for row in 0..rows {
-                    if row > 0 {
-                        text.push('\n');
+                    if let Some(at) = at
+                        && let Some(column) = st.defs.get(def)
+                    {
+                        data.cell(at, &column.key, def).write_to(&mut text);
                     }
-                    self.write_cell(row, def, &mut text);
                 }
             }
-        }
+        });
         Some(text)
     }
 

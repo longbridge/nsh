@@ -101,6 +101,14 @@ than `lineHeight`; every place that turns rows into points (carets, selections, 
 `minRows` / `maxRows`, the overview ruler) asks the display map for a row's top and height rather than multiplying
 by the line height. New decorations lay out again only the lines whose fonts changed.
 
+A row draws at most 10 000 characters (`DRAWN_CHARS`, Monaco's `stopRenderingLineAfter`), as text engines lay a
+paragraph out whole: `DisplayMap::drawn` is the part of a row that is drawn, cut between graphemes and never inside a
+label (which counts as one character, however long its text), and a muted `⋯` follows it. Everything else keeps the
+whole row: the buffer, selections, copying, search and edits. What is placed past the cut (a caret, the end of a
+selection, a match revealed) is placed at it, and a press right of it puts the caret there. With `softWrap` an edit of
+a line longer than 10 000 bytes wraps again only from two rows before it to the first row that starts where one did
+(`DisplayMap::rewrap`).
+
 ### Rendering and virtualization
 
 The view is a vertical `Scroll` of a row of the gutter and the text area (a horizontal `Scroll` without soft wrap).
@@ -180,6 +188,8 @@ typed text. The row keeps its tokens and decorations, and the composed span take
 Marks drawn over the row after the caret (selections, matches, brackets, whitespace, diagnostics, links) move aside by
 the composed text's width in that font, and the
 placeholder hides while a composition shows in an empty editor. The sink is emptied when the caret moves (unless a composition is under way) and once it holds 256 bytes.
+A press while an input method composes first ends the composition where it was typed, as in a native text field, and is
+made once the commit is in the text (`Ed::after_composition`).
 A paste reaches the sink as a paste event (`PasteBehavior::Report`). When the editor is not read-only, `Ed::paste_event`
 forwards the `PasteEvent` to `onPaste` through `Input::__on_paste_forward` (granting exact-path `fs/promises` read
 access for `uris` only on delivery to a listening JS handler), and then inserts `p.text` through `Editing::paste` when
@@ -337,7 +347,9 @@ gpui-component's highlighters leave a long document's new text until their backg
 touches with the text (`LineEdit`): typed text takes the color of the token it extends and the rest of the line keeps
 its colors until the highlighter gives the line new ones, so colors do not flicker. Lines not highlighted again keep
 the tokens they had. Laying the same text out again (a font, the tab size, folds, wrapping) keeps every token, and
-highlights the lines it brought into view. On WebAssembly there are no threads: jobs run in place, 4 ms per frame. `highlighting={false}`
+highlights the lines it brought into view. The built-in highlighter gives a line of more than 20 000 characters no
+tokens and goes on after it from the state before it (`MAX_LINE_CHARS`, Monaco's `maxTokenizationLineLength`): a job
+ends between lines, so such a line held its thread for seconds at each edit. On WebAssembly there are no threads: jobs run in place, 4 ms per frame. `highlighting={false}`
 drops the highlighter (and never loads the syntaxes for it) while the language keeps deciding comments, brackets and
 indentation.
 
@@ -586,6 +598,8 @@ readers skip inline hints (matching Monaco).
   (parsed from 40 lines before them) until the parse reaches them, which can differ inside a long comment or string.
 - At most 10 000 search matches are found and 1000 undo steps kept.
 - On touch screens the sweep after a long press does not extend the selection: the handles do.
+- Without `softWrap`, the text of a line past its first 10 000 characters is not shown (`softWrap` shows all of it),
+  and a line of more than 20 000 has no built-in highlighting.
 - An end-of-line empty-range label never soft-wraps; a long one extends past the wrap column and forces horizontal scroll.
 - A block is as tall as the app gives it: its content is not measured, and what does not fit is clipped.
 - The text is the scroll views' content and moves in the frame they scroll; a scroll that outruns the rows made ahead

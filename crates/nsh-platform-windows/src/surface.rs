@@ -360,6 +360,8 @@ pub(crate) struct Surface {
     control: RefCell<Option<EngineControl>>,
     #[cfg(test)]
     recorded_events: RefCell<Option<Vec<(NodeId, EventKind, EventPayload)>>>,
+    #[cfg(test)]
+    recorded_environments: RefCell<Option<Vec<Environment>>>,
     /// The URLs the app was launched with, for the next engine to start
     /// ([`Surface::set_launch_links`]).
     launch_links: RefCell<Vec<String>>,
@@ -564,6 +566,8 @@ impl Surface {
             control: RefCell::new(None),
             #[cfg(test)]
             recorded_events: RefCell::new(None),
+            #[cfg(test)]
+            recorded_environments: RefCell::new(None),
             launch_links: RefCell::new(Vec::new()),
             rx: RefCell::new(None),
             pending: RefCell::new(Arc::new(AtomicBool::new(false))),
@@ -1216,6 +1220,22 @@ impl Surface {
             .unwrap_or_default()
     }
 
+    /// Records environments passed to [`Surface::set_environment`] when they change.
+    #[cfg(test)]
+    pub(crate) fn record_environments(&self) {
+        *self.recorded_environments.borrow_mut() = Some(Vec::new());
+    }
+
+    /// Drains environments recorded since [`Surface::record_environments`] or the last call.
+    #[cfg(test)]
+    pub(crate) fn take_environments(&self) -> Vec<Environment> {
+        self.recorded_environments
+            .borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     #[cfg(test)]
     pub(crate) fn retry_state_for_test(&self) -> (u8, bool) {
         (self.retry_count.get(), self.retry_armed.get())
@@ -1257,6 +1277,10 @@ impl Surface {
         // The embedding app's settings over the system's.
         self.host_environment.get().apply(&mut environment);
         if self.environment.replace(environment) != environment {
+            #[cfg(test)]
+            if let Some(log) = self.recorded_environments.borrow_mut().as_mut() {
+                log.push(environment);
+            }
             self.control(|c| c.set_environment(environment));
             crate::system::environment_applied(self);
         }
@@ -1452,9 +1476,8 @@ impl Surface {
 
     /// The change stamp of the last request to draw the whole window
     /// ([`Surface::invalidate`]). What such a request redraws may have
-    /// changed without a view saying so (a video's frame, a native
-    /// component, the theme): a shader's picture of its children taken
-    /// before it is taken again.
+    /// changed without a view saying so (the theme, say): a shader's
+    /// picture of its children taken before it is taken again.
     pub(crate) fn whole_change(&self) -> u64 {
         self.whole_change.get()
     }

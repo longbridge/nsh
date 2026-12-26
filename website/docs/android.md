@@ -521,8 +521,8 @@ meaning: links (`ACTION_VIEW`, which reach `onLink`), shares and the system's ot
 task opened again from Recents. Each intent is handed over once, so an activity recreated with it does not report it
 again. The handler runs on the UI thread, and `set_foreign_handler` panics elsewhere. There is one handler, so the
 app's crate owns it and passes presses on to the modules it uses; a later call replaces it. An app that embeds
-`NshView` passes its activity's intents to `NshView.handleNotificationIntent` in `onCreate` and `onNewIntent`, which
-hands these presses over too.
+`NshView` passes its activity's intents to `NshView.handleNotificationIntent` in `onCreate`, when `savedInstanceState`
+is `null`, and in `onNewIntent`, which hands these presses over too.
 
 ## Limits
 
@@ -614,6 +614,8 @@ config of the app may override it). The release `nsh.aar` does not.
 - **Safe area.** The view reports as insets only the parts of the system bars and the keyboard that overlap it, so an
   `NshView` below a toolbar gets no top inset. For edge-to-edge content, draw behind the system bars and let the app use
   `env(safe-area-inset-*)` padding / `safeAreaInsets()` (`safe_area()` in Rust).
+- **Hidden system bars.** The status and navigation bars the host hid stay hidden while a dialog or an alert of the
+  app's is open. An app that sets [`statusBar`](../modules/nsh-base.md#status-bar) decides on the status bar itself.
 - **Configuration changes.** An activity recreated on rotation or a theme change destroys the view, and the app starts
   again from scratch. To keep it running, declare the changes the activity handles itself; packaged NSH apps use:
 

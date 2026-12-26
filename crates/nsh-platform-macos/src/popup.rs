@@ -55,7 +55,8 @@ use objc2::{
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSBackingStoreType, NSColor, NSEvent, NSEventMask,
     NSPanel, NSResponder, NSScreen, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowLevel, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindow, NSWindowCollectionBehavior, NSWindowLevel, NSWindowOrderingMode, NSWindowSharingType,
+    NSWindowStyleMask,
 };
 use objc2_core_graphics::{kCGDockWindowLevel, kCGMainMenuWindowLevel};
 use objc2_foundation::{NSEdgeInsets, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
@@ -371,6 +372,13 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         .panel
         .setInitialFirstResponder(Some(keeps.as_deref().unwrap_or(&popup.host)));
     sync_pointer(&popup, NSEvent::mouseLocation());
+    // AppKit does not leave a child window out of screen captures with its
+    // parent. A spare panel may be behind too: a host changes its window's
+    // sharing type without telling.
+    let sharing = crate::window::overlay_sharing_type(surface, popup.root_id, owner);
+    if popup.panel.sharingType() != sharing {
+        popup.panel.setSharingType(sharing);
+    }
     // A spare panel is ordered in already.
     if !shown {
         // A child window stays above its parent and moves with it.
@@ -428,6 +436,22 @@ pub(crate) fn set_appearance(surface: &Surface, appearance: Option<&NSAppearance
                 }
             };
             popup.panel.setAppearance(target);
+        }
+    });
+}
+
+/// The app took the window `owner` out of screen captures or put it back
+/// (`capture`): the panels of its overlays follow, those waiting for the
+/// next one too.
+pub(crate) fn set_sharing_type(owner: &NSWindow, sharing: NSWindowSharingType) {
+    OPEN.with_borrow(|open| {
+        for popup in open.iter().filter(|p| &*p.owner == owner) {
+            popup.panel.setSharingType(sharing);
+        }
+    });
+    SPARES.with_borrow(|spares| {
+        for spare in spares.iter().filter(|s| &*s.owner == owner) {
+            spare.panel.setSharingType(sharing);
         }
     });
 }
@@ -653,6 +677,15 @@ pub(crate) fn is_host_of(root: &NshView, view: &NSView) -> bool {
     OPEN.with_borrow(|o| {
         o.iter()
             .any(|p| &p.root == root && std::ptr::eq::<NSView>(&**p.host, view))
+    })
+}
+
+/// The overlay whose panel's host is `view`.
+pub(crate) fn overlay_in(view: &NSView) -> Option<NshView> {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .find(|p| std::ptr::eq::<NSView>(&**p.host, view))
+            .map(|p| p.view.clone())
     })
 }
 

@@ -365,8 +365,8 @@ impl<M: TextEngine> Core<M> {
         }
         self.take_from(new_key, parent);
         self.groups_changed(new_key, parent);
-        if !self.containers.is_empty() {
-            self.container_moved(new_key);
+        if !self.containers.is_empty() || self.left_containers > 0 {
+            self.container_moved(new_key, NO_KEY);
         }
         let child_node = &self.nodes[new_key as usize];
         if child_node
@@ -660,8 +660,8 @@ impl<M: TextEngine> Core<M> {
         // it is: what differs from what it took where it was is made again.
         self.take_from(child, parent);
         self.groups_changed(child, parent);
-        if !self.containers.is_empty() {
-            self.container_moved(child);
+        if !self.containers.is_empty() || self.left_containers > 0 {
+            self.container_moved(child, old_parent);
         }
         let child_node = &self.nodes[child as usize];
         if child_node
@@ -775,8 +775,12 @@ impl<M: TextEngine> Core<M> {
 
     /// Detaches `key` from its parent (Remove op).
     pub(super) fn detach(&mut self, key: Key) {
+        let old_parent = self.nodes[key as usize].parent;
         self.input_bar_moves(key);
         self.unlink(key, true);
+        if (!self.containers.is_empty() || self.left_containers > 0) && old_parent != NO_KEY {
+            self.container_detached(key, old_parent);
+        }
         let mut keys = self.components.executor.keys.borrow_mut();
         if keys.has_tracked_hosts()
             && (!self.nodes[key as usize].children.is_empty()
@@ -1142,6 +1146,9 @@ impl<M: TextEngine> Core<M> {
         if key == self.root {
             return Ok(());
         }
+        if self.nodes[key as usize].kind == Kind::Modal {
+            self.forget_js_window(id);
+        }
         // What the core made for its `tooltip` goes first, out of it.
         if !self.overlay_state.tooltips.is_empty() {
             self.tooltip_released(id);
@@ -1195,6 +1202,7 @@ impl<M: TextEngine> Core<M> {
         self.invalidate_parent_column(key);
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
+        self.left_containers -= usize::from(node.left_container());
         self.slots.remove(id as usize);
         if node.rare().parent_corners {
             self.parent_cornered.remove(&id);

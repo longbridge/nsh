@@ -300,6 +300,9 @@ ignores `screenOrientation` and lets the app fill the window in any orientation 
 The back gesture and key already reach the app as Android 13's back callbacks, and the app already draws edge to edge,
 as API 35 asked.
 
+An app that targets less than API 33 gets the back gesture as a press of the back key, without the predictive back
+animation.
+
 ### Minimum API level
 
 Android packages run on API 26 (Android 8) or later, the level NSH's runtime runs on. An app whose
@@ -1636,6 +1639,10 @@ A packaged app logs its warnings, its errors and its `console.log` and `console.
 unified log on macOS and iOS, under the app's id (Console, or `log stream --predicate 'subsystem == "com.example.notes"'`),
 logcat on Android, the debugger's output on Windows, standard error on Linux and the browser console on the web. See
 [A packaged app's logs](./dev-server-and-debugging.md#a-packaged-apps-logs).
+
+Except on the web, errors in a TSX app's code are logged with positions in its bundle. `nsh package` writes the source
+map that turns them into yours next to the package, as `<Name>-<target>.map`; keep it with each release
+([Errors from a packaged app](./dev-server-and-debugging.md#errors-from-a-packaged-app)).
 
 ## Finding the runtime
 

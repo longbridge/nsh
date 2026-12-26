@@ -468,7 +468,7 @@ set_foreign_handler(Chats);
 所以 NSH 把带 extras、又没有别的含义的 intent 当作这样的点击：链接（`ACTION_VIEW`，交给 `onLink`）、分享和系统的其他 action
 都不算，从最近任务重新打开任务也不算。每个 intent 只交一次，用它重建的 activity 不会再报一次。处理者在 UI 线程运行，在其他线程调用
 `set_foreign_handler` 会 panic。处理者只有一个，所以由应用 crate 持有，再转给它使用的模块；之后的调用会替换它。嵌入 `NshView` 的应用
-在 `onCreate` 和 `onNewIntent` 里把 activity 的 intent 传给 `NshView.handleNotificationIntent`，这些点击也由它交出。
+在 `onCreate`（仅当 `savedInstanceState` 为 `null`）和 `onNewIntent` 里把 activity 的 intent 传给 `NshView.handleNotificationIntent`，这些点击也由它交出。
 
 ## 限制
 
@@ -556,6 +556,8 @@ adb reverse tcp:8790 tcp:8790
   `adjustResize`；若使用 `adjustPan`，系统会改为平移整个窗口。
 - **安全区域。** 视图只把与它重叠的系统栏和键盘部分作为 insets 上报，所以位于工具栏下方的 `NshView` 不会有顶部
   inset。如需全面屏（edge-to-edge）内容，请在系统栏后方绘制，并让应用使用 `env(safe-area-inset-*)` 内边距 / `safeAreaInsets()`（Rust 中是 `safe_area()`）。
+- **隐藏的系统栏。** 应用的弹窗或提示框打开时，宿主隐藏的状态栏和导航栏仍然隐藏。应用自己设置了
+  [`statusBar`](../modules/nsh-base.md#status-bar) 时，状态栏由应用决定。
 - **配置变更。** 旋转屏幕或切换主题时，Activity 被重建会销毁该视图，应用随之从头启动。若要让它保持运行，请声明由
   Activity 自行处理的配置变更；打包出的 NSH 应用使用的是：
 

@@ -965,7 +965,7 @@ mod tests {
         let flag = Arc::new(Flag(Default::default()));
         let waker = Waker::from(flag.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut next = Box::pin(watch.next());
+        let mut next = std::pin::pin!(watch.next());
         assert!(next.as_mut().poll(&mut cx).is_pending());
         // Written on another thread, as another window's engine does.
         std::thread::spawn(move || writing.set("k".into(), "v".into()).unwrap())

@@ -34,6 +34,8 @@ mod deleted_scroll;
 mod deleted_tracking;
 #[cfg(target_os = "macos")]
 mod disabled_region_tab;
+#[cfg(all(target_os = "macos", feature = "js"))]
+mod dock_reopen;
 #[cfg(target_os = "macos")]
 mod download_redirect;
 #[cfg(target_os = "macos")]
@@ -144,6 +146,8 @@ mod popup_menu_dispatch;
 mod presenting;
 #[cfg(target_os = "macos")]
 mod press_momentum;
+#[cfg(all(target_os = "macos", feature = "updater"))]
+mod quit_answer;
 #[cfg(target_os = "macos")]
 mod quit_requests;
 #[cfg(target_os = "macos")]
@@ -158,6 +162,8 @@ mod reload_prompt;
 mod removed_focus;
 #[cfg(target_os = "macos")]
 mod scaled_input;
+#[cfg(target_os = "macos")]
+mod screen_density;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod screenshot_images;
 #[cfg(target_os = "macos")]
@@ -196,6 +202,8 @@ mod sticky_lookup;
 mod tap_feedback;
 #[cfg(target_os = "macos")]
 mod text_clip;
+#[cfg(target_os = "macos")]
+mod text_input_bubble;
 #[cfg(target_os = "macos")]
 mod text_view_selection;
 #[cfg(target_os = "macos")]
@@ -246,6 +254,8 @@ mod window_layout;
 mod window_mode_layout;
 #[cfg(target_os = "macos")]
 mod window_press;
+#[cfg(all(target_os = "macos", feature = "shader"))]
+mod window_screen_effect;
 #[cfg(target_os = "macos")]
 mod window_tab_layout;
 #[cfg(target_os = "macos")]
@@ -272,6 +282,12 @@ fn main() {
                 app_appearance::run_case();
             } else if std::env::var_os("NSH_APP_APPEARANCE_CHECK_ONLY").is_some() {
                 app_appearance::run();
+            } else if std::env::var_os("NSH_QUIT_ANSWER_CASE").is_some() {
+                #[cfg(feature = "updater")]
+                quit_answer::run_case();
+            } else if std::env::var_os("NSH_QUIT_ANSWER_CHECK_ONLY").is_some() {
+                #[cfg(feature = "updater")]
+                quit_answer::run();
             } else if std::env::var_os("NSH_QUIT_CHECK_CASE").is_some() {
                 quit_requests::run_case();
             } else if std::env::var_os("NSH_QUIT_CHECK_ONLY").is_some() {
@@ -282,6 +298,12 @@ fn main() {
             } else if std::env::var_os("NSH_IMPLICIT_QUIT_CHECK_ONLY").is_some() {
                 #[cfg(feature = "js")]
                 implicit_quit::run();
+            } else if std::env::var_os("NSH_DOCK_REOPEN_CASE").is_some() {
+                #[cfg(feature = "js")]
+                dock_reopen::run_case();
+            } else if std::env::var_os("NSH_DOCK_REOPEN_CHECK_ONLY").is_some() {
+                #[cfg(feature = "js")]
+                dock_reopen::run();
             } else if std::env::var_os("NSH_RELOAD_PROMPT_CASE").is_some() {
                 #[cfg(feature = "dev")]
                 reload_prompt::run_case();
@@ -316,6 +338,9 @@ fn main() {
             } else if std::env::var_os("NSH_SHADER_CONTENT_CHECK_ONLY").is_some() {
                 #[cfg(feature = "shader")]
                 shader_content::run();
+            } else if std::env::var_os("NSH_WINDOW_SCREEN_EFFECT_CHECK_ONLY").is_some() {
+                #[cfg(feature = "shader")]
+                window_screen_effect::run();
             } else if mount::bench_only() {
                 mount::bench_alone();
             } else if std::env::var_os("NSH_LEAF_BENCH_ONLY").is_some() {
@@ -443,6 +468,7 @@ fn main() {
             } else if std::env::var_os("NSH_KEYBOARD_CHECK_ONLY").is_some() {
                 window_press::run();
                 keyboard::run();
+                text_input_bubble::run();
             } else if std::env::var_os("NSH_CLAMPED_SCROLL_CHECK_ONLY").is_some() {
                 clamped_scroll::run();
             } else if std::env::var_os("NSH_DELETED_SCROLL_CHECK_ONLY").is_some() {
@@ -480,6 +506,8 @@ fn main() {
                 input_wheel_chain::run();
             } else if std::env::var_os("NSH_SELECTION_AUTOSCROLL_CHECK_ONLY").is_some() {
                 selection_autoscroll::run();
+            } else if std::env::var_os("NSH_SCREEN_DENSITY_CHECK_ONLY").is_some() {
+                screen_density::run();
             } else if std::env::var_os("NSH_SCROLL_HOVER_CHECK_ONLY").is_some() {
                 scroll_hover::run();
             } else if std::env::var_os("NSH_FADING_SCROLL_CHECK_ONLY").is_some() {
@@ -545,10 +573,14 @@ fn main() {
             } else if std::env::var_os("NSH_WINDOW_CAPTURE_CHECK_ONLY").is_some() {
                 window_capture::run();
             } else {
+                #[cfg(feature = "updater")]
+                quit_answer::run();
                 quit_requests::run();
                 app_appearance::run();
                 #[cfg(feature = "js")]
                 implicit_quit::run();
+                #[cfg(feature = "js")]
+                dock_reopen::run();
                 window_press::run();
                 window_hover::run();
                 title_bar::run();
@@ -564,6 +596,8 @@ fn main() {
                 hover_cursor::run();
                 #[cfg(feature = "shader")]
                 shader_content::run();
+                #[cfg(feature = "shader")]
+                window_screen_effect::run();
                 #[cfg(feature = "shader")]
                 gpu_view::run();
                 canvas_bounds::run();
@@ -592,6 +626,7 @@ fn main() {
                 window_tab_layout::run();
                 presenting::run();
                 keyboard::run();
+                text_input_bubble::run();
                 ime::run();
                 input_hidden::run();
                 input_tab_stops::run();
@@ -640,6 +675,7 @@ fn main() {
                 fading_scroll::run();
                 #[cfg(feature = "dev")]
                 scroll_indicator_hold::run();
+                screen_density::run();
                 scroll_hover::run();
                 tooltip_hover::run();
                 tooltip_panel_reuse::run();

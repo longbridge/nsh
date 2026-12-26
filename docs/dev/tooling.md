@@ -313,7 +313,8 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   bytecode does not compile, the patch went out already: the build's error is shown and the next build's patch
   applies to it. The runtime runs the changed modules again, plus the importers of modules
   that do not accept their own updates, up to the entry. The bundler's hot transform (`crates/nsh-bundler/src/hot.rs`,
-  before the JSX is compiled) wraps top-level components (capitalized functions whose body has JSX) in stable proxies
+  before the JSX is compiled) wraps top-level components (capitalized functions with JSX, other than factories that
+  only return functions) in stable proxies
   keyed by module and name, with a signature of their code plus the module's other code: a proxy is a memo over a
   version signal, so instances render again only when their signature changed (or a dependency module changed) and the
   rest of the app keeps its state. Top-level `context()` results keep their identity (taking the new default), and
@@ -336,6 +337,9 @@ to that file. `C-h e` opens its log/error panel; closing it gives every row back
   makes the host reload. Verified on the iOS simulator, the Android emulator and Mac Catalyst.
 - Stacks are symbolicated with source maps: bundling produces a hidden source map (the TSX→JSX→JS maps are composed with
   `rolldown_sourcemap::collapse_sourcemaps`), sent along with the bundle; the engine rewrites `bundle.js:L:C` to `App.tsx:L:C` before reporting.
+  `nsh package` compiles with `nsh_js::Strip::Source`, as `publish` does, and writes the map to
+  `<out>/<Name>-<target>.map` (`source_map_path`) instead of into the app: the app logs `bundle.js:L:C` and
+  `nsh symbolicate` maps it.
 
 ## `nsh build --split`
 

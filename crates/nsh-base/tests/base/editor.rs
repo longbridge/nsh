@@ -775,6 +775,57 @@ fn late_echoes_of_a_long_burst_of_typing_keep_it_in_order() {
     see(&mut app, &value(&format!("x{long}!")));
 }
 
+/// Typing two or more keys before the very first `onChange` report comes
+/// back still recognizes that oldest report as an echo rather than
+/// replacing the text and moving the caret back.
+#[test]
+fn late_echoes_of_initial_typing_keep_the_caret_at_the_end() {
+    let mut app = start_component::<LaggingParent>("Queued 0");
+    app.type_text("id:editor", "ab").unwrap();
+    see(&mut app, "Queued 2");
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 1");
+    see(&mut app, "ab");
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 0");
+    see(&mut app, "ab");
+    app.type_text("id:editor", "g").unwrap();
+    see(&mut app, &value("abg"));
+    see(&mut app, "abg");
+
+    // Typing again after only the first report echoed (while the second is
+    // still in flight) keeps every keystroke in order once the queue drains.
+    let mut app = start_component::<LaggingParent>("Queued 0");
+    app.type_text("id:editor", "ab").unwrap();
+    see(&mut app, "Queued 2");
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 1");
+    app.type_text("id:editor", "g").unwrap();
+    see(&mut app, &value("abg"));
+    see(&mut app, "Queued 2");
+    app.press("id:echo").unwrap();
+    app.press("id:echo").unwrap();
+    see(&mut app, "Queued 0");
+    see(&mut app, "abg");
+}
+
+/// A long burst typed right after mount (with no prior warm-up echo) keeps
+/// every keystroke in order as the late echoes replay.
+#[test]
+fn late_echoes_of_an_initial_long_burst_keep_it_in_order() {
+    let mut app = start_component::<LaggingParent>("Queued 0");
+    let long = "the quick brown fox jumps over the lazy dog, ".repeat(4);
+    app.type_text("id:editor", &long).unwrap();
+    let n = long.chars().count();
+    see(&mut app, &format!("Queued {n}"));
+    for _ in 0..n {
+        app.press("id:echo").unwrap();
+    }
+    see(&mut app, "Queued 0");
+    app.type_text("id:editor", "!").unwrap();
+    see(&mut app, &value(&format!("{long}!")));
+}
+
 /// An app that binds `value` to its own draft signal (never echoing `onChange`
 /// back) can still write an earlier typed text such as a revert/history state.
 #[component]
@@ -821,6 +872,70 @@ fn non_echoing_app_can_write_back_an_earlier_typed_text() {
     app.press("id:revert-ab").unwrap();
     app.press("id:read-api").unwrap();
     see(&mut app, &value("ab"));
+}
+
+#[component]
+fn NonEchoingInitialDraftParent() -> impl IntoElement {
+    let draft = signal(String::from("init"));
+    let last = signal(String::from("init"));
+    let ed = component_ref::<Editor>();
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                editor()
+                    .value(move || SharedString::from(draft.get()))
+                    .on_change(move |text: &SharedString| last.set(text.to_string()))
+                    .component_ref(&ed)
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Value {:?}", last.get())))
+        .child(
+            view()
+                .test_id("revert-initxy")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || draft.set("initxy".into())),
+        )
+        .child(
+            view()
+                .test_id("reset-init")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || draft.set("init".into())),
+        )
+        .child(
+            view()
+                .test_id("read-api")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = ed.api::<EditorApi>() {
+                        last.set(api.value());
+                    }
+                }),
+        )
+}
+
+#[test]
+fn non_echoing_app_can_reset_to_its_initial_value() {
+    let mut app = start_component::<NonEchoingInitialDraftParent>("Value \"init\"");
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    app.type_text("id:editor", "xyz").unwrap();
+    see(&mut app, &value("initxyz"));
+    app.press("id:revert-initxy").unwrap();
+    app.press("id:read-api").unwrap();
+    see(&mut app, &value("initxy"));
+
+    focus(&mut app);
+    keys(&mut app, &["backspace", "backspace"]);
+    app.type_text("id:editor", "!").unwrap();
+    see(&mut app, &value("init!"));
+    app.press("id:reset-init").unwrap();
+    app.press("id:read-api").unwrap();
+    see(&mut app, &value("init"));
+    see(&mut app, "init");
 }
 
 /// Imperative `set_value` clears pending unechoed history on a controlled
@@ -939,6 +1054,233 @@ fn a_search_finds_its_matches_and_replace_all_replaces_them() {
     see(&mut app, &value("baz bar baz\nbaz"));
     see(&mut app, "Matches 0 -");
     see(&mut app, "baz bar baz");
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct RegexSearchProps {
+    text: String,
+    query: String,
+}
+
+#[component]
+fn RegexSearchHarness(props: RegexSearchProps) -> impl IntoElement {
+    let selections = signal(String::from("0:0"));
+    let matches = signal(String::from("-"));
+    let search = signal(None::<EditorSearch>);
+    let ed = component_ref::<Editor>();
+    let api = move |f: &dyn Fn(&EditorApi)| {
+        if let Some(api) = ed.api::<EditorApi>() {
+            f(&api);
+        }
+    };
+    let button = move |id: &str, f: Box<dyn Fn(&EditorApi)>| {
+        view()
+            .test_id(id)
+            .w(px(20.0))
+            .h(px(20.0))
+            .on_press(move || api(&*f))
+    };
+    let query = props.query;
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                editor()
+                    .default_value(props.text)
+                    .search(move || search.get())
+                    .on_selection_change(move |all: &Vec<EditorSelection>| {
+                        selections.set(selections_text(all));
+                    })
+                    .on_search_change(move |r: &EditorSearchResult| {
+                        let current = r.current.map_or("-".to_string(), |c| c.to_string());
+                        matches.set(format!("{} {current}", r.count));
+                    })
+                    .component_ref(&ed)
+                    .size_full(),
+            ),
+        )
+        .child(text(move || format!("Sel {}", selections.get())))
+        .child(text(move || format!("Matches {}", matches.get())))
+        .child(
+            view()
+                .flex_row()
+                .child(
+                    view()
+                        .test_id("search")
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .on_press(move || {
+                            let mut s = EditorSearch::new(query.clone());
+                            s.regex = true;
+                            search.set(Some(s));
+                        }),
+                )
+                .child(button(
+                    "find-next",
+                    Box::new(|a| a.run(EditorCommand::FindNext)),
+                ))
+                .child(button(
+                    "find-prev",
+                    Box::new(|a| a.run(EditorCommand::FindPrevious)),
+                )),
+        )
+}
+
+fn start_regex_search(text: &str, query: &str) -> Headless {
+    let props = RegexSearchProps {
+        text: text.into(),
+        query: query.into(),
+    };
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<RegexSearchHarness>(
+            move || props.clone(),
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Matches 0 -").unwrap();
+    app
+}
+
+#[test]
+fn find_next_and_previous_step_through_zero_length_regex_matches() {
+    let mut app = start_regex_search("one\ntwo\nthree", "^");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 3 0");
+    see(&mut app, "Sel 0:0");
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 1", "Sel 1:0"),
+        ("Matches 3 2", "Sel 2:0"),
+        ("Matches 3 0", "Sel 0:0"),
+    ] {
+        app.press("id:find-next").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 2", "Sel 2:0"),
+        ("Matches 3 1", "Sel 1:0"),
+        ("Matches 3 0", "Sel 0:0"),
+    ] {
+        app.press("id:find-prev").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+
+    let mut app = start_regex_search("one\ntwo\nthree", "$");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 3 -");
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 0", "Sel 0:3"),
+        ("Matches 3 1", "Sel 1:3"),
+        ("Matches 3 2", "Sel 2:5"),
+        ("Matches 3 0", "Sel 0:3"),
+    ] {
+        app.press("id:find-next").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 2", "Sel 2:5"),
+        ("Matches 3 1", "Sel 1:3"),
+        ("Matches 3 0", "Sel 0:3"),
+    ] {
+        app.press("id:find-prev").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+
+    let mut app = start_regex_search("一\n二三\n四五六", "^");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 3 0");
+    see(&mut app, "Sel 0:0");
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 1", "Sel 1:0"),
+        ("Matches 3 2", "Sel 2:0"),
+        ("Matches 3 0", "Sel 0:0"),
+    ] {
+        app.press("id:find-next").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 2", "Sel 2:0"),
+        ("Matches 3 1", "Sel 1:0"),
+        ("Matches 3 0", "Sel 0:0"),
+    ] {
+        app.press("id:find-prev").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+
+    let mut app = start_regex_search("一\n二三\n四五六", "$");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 3 -");
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 0", "Sel 0:1"),
+        ("Matches 3 1", "Sel 1:2"),
+        ("Matches 3 2", "Sel 2:3"),
+        ("Matches 3 0", "Sel 0:1"),
+    ] {
+        app.press("id:find-next").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 2", "Sel 2:3"),
+        ("Matches 3 1", "Sel 1:2"),
+        ("Matches 3 0", "Sel 0:1"),
+    ] {
+        app.press("id:find-prev").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+
+    // Consecutive multibyte zero-length matches on one Chinese line.
+    let mut app = start_regex_search("中文", "x*");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 3 0");
+    see(&mut app, "Sel 0:0");
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 1", "Sel 0:1"),
+        ("Matches 3 2", "Sel 0:2"),
+        ("Matches 3 0", "Sel 0:0"),
+    ] {
+        app.press("id:find-next").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+    for (expected_matches, expected_sel) in [
+        ("Matches 3 2", "Sel 0:2"),
+        ("Matches 3 1", "Sel 0:1"),
+        ("Matches 3 0", "Sel 0:0"),
+    ] {
+        app.press("id:find-prev").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+
+    // Mixed non-empty and zero-length matches.
+    let mut app = start_regex_search("aab", "a*");
+    app.press("id:search").unwrap();
+    see(&mut app, "Matches 2 -");
+    for (expected_matches, expected_sel) in [
+        ("Matches 2 0", "Sel 0:0-0:2"),
+        ("Matches 2 1", "Sel 0:3"),
+        ("Matches 2 0", "Sel 0:0-0:2"),
+    ] {
+        app.press("id:find-next").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
+    for (expected_matches, expected_sel) in
+        [("Matches 2 1", "Sel 0:3"), ("Matches 2 0", "Sel 0:0-0:2")]
+    {
+        app.press("id:find-prev").unwrap();
+        see(&mut app, expected_matches);
+        see(&mut app, expected_sel);
+    }
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -1370,6 +1712,40 @@ fn a_long_text_makes_only_the_rows_in_view() {
         (20..150).contains(&rows),
         "{rows} rows made after scrolling"
     );
+}
+
+#[test]
+fn a_very_long_line_shows_its_start_and_stays_whole() {
+    // A minified file's one line (nsh#7749).
+    let line = "const value = compute(1, 2);".repeat(48_571);
+    for wrap in [false, true] {
+        let mut app = start(props(&line));
+        if wrap {
+            app.press("id:wrap").unwrap();
+        }
+        // The characters the rows hand the platform to lay out.
+        let drawn = |s: &Screen| s.texts().iter().map(|t| t.chars().count()).sum::<usize>();
+        app.wait_until("the rows' texts", Duration::from_secs(20), |s| {
+            drawn(s) > 1_000 && s.texts().iter().any(|t| t.contains('⋯')) != wrap
+        })
+        .unwrap();
+        let shown = drawn(app.screen());
+        assert!(shown < 12_000, "{shown} characters");
+        // Typing at the line's end adds to the whole text.
+        focus(&mut app);
+        keys(&mut app, &["ctrl+end"]);
+        app.type_text("id:editor", "!").unwrap();
+        let text = app
+            .screen()
+            .input_text("id:editor")
+            .unwrap()
+            .unwrap()
+            .to_owned();
+        assert_eq!(text.len(), line.len() + 1);
+        assert!(text.starts_with(&line) && text.ends_with('!'));
+        let shown = drawn(app.screen());
+        assert!(shown < 12_000, "{shown} characters");
+    }
 }
 
 /// What the editor reported last (`onScroll`): `[x, y, content width,
@@ -2185,6 +2561,28 @@ fn a_press_under_the_text_of_a_min_rows_editor_focuses_it() {
         .unwrap();
     see(&mut app, "Focused 1");
     see(&mut app, "Sel 0:5");
+}
+
+/// A press elsewhere ends what an input method composes where it was typed,
+/// as in a native text field, then puts the caret at the press.
+#[test]
+fn a_press_elsewhere_commits_the_composition_where_it_was_typed() {
+    let mut app = start(props("alpha\ngamma"));
+    app.press_at("text:gamma", point(px(500.0), px(5.0)))
+        .unwrap();
+    see(&mut app, "Sel 1:5");
+    app.compose("id:editor", "ni").unwrap();
+    see(&mut app, &value("alpha\ngamma"));
+    app.press_at("text:alpha", point(px(1.0), px(5.0))).unwrap();
+    see(&mut app, &value("alpha\ngammani"));
+    see(&mut app, "Sel 0:0");
+    app.compose("id:editor", "h").unwrap();
+    // In the line composed in, past what is composed.
+    app.wait(Duration::from_secs(1)).unwrap();
+    app.press_at("text:halpha", point(px(500.0), px(5.0)))
+        .unwrap();
+    see(&mut app, &value("halpha\ngammani"));
+    see(&mut app, "Sel 0:6");
 }
 
 /// A text color as a Rust app types it (`StyleRefinement`), not as

@@ -125,7 +125,15 @@ final class Mounter {
             DevActivity.systemBars(activity, night);
         }
         if (barStyle >= 0 || ownsSystemBars) SystemUi.statusBar(context, style, barHidden, night);
-        for (ModalHost m : shownModals) m.systemBars(style, barHidden, night);
+        for (ModalHost m : shownModals) m.systemBars(style, dialogBarHidden(), night);
+    }
+
+    /**
+     * Whether the status bar is hidden while a dialog is up: as the app asked, else as it is over the app's window,
+     * which the host may have hidden it over.
+     */
+    private boolean dialogBarHidden() {
+        return barStyle >= 0 ? barHidden : SystemUi.statusBarHidden(host);
     }
 
     /** Dark appearance as shown: the app's, else the system's. */
@@ -412,6 +420,8 @@ final class Mounter {
     private float frameContentWidth, frameContentHeight;
     /** Views created by the batch being applied. */
     private final java.util.HashSet<Integer> created = new java.util.HashSet<>();
+    /** Those placed without an animation first, where their move starts: a shared element at its pair's frame. */
+    private final java.util.HashSet<Integer> placed = new java.util.HashSet<>();
     /**
      * Images set on a box with no size yet. Their frame may still come later in the batch, so they load once it ends,
      * at their natural size ({@link Images#UNSIZED}) if the box still has none: an app may size the box from
@@ -950,6 +960,7 @@ final class Mounter {
                     throw new IllegalStateException("nsh: unknown mount opcode " + op);
             }
         }
+        if (!replaced.isEmpty()) dropReplaced();
         if (!dirtySticky.isEmpty()) {
             for (int i = 0; i < dirtySticky.size(); i++) {
                 ScrollBox box = dirtySticky.get(i);
@@ -964,6 +975,7 @@ final class Mounter {
             frameContentId = -1;
         }
         created.clear();
+        placed.clear();
         staleValues.clear();
         if (!unsizedImages.isEmpty()) loadUnsizedImages();
         finishNavigation();
@@ -1085,6 +1097,11 @@ final class Mounter {
                             eventMap(id, Native.PROGRESS, new String[] {"loaded", "total"},
                                     new Object[] {(double) loaded, (double) total});
                         }
+                    }
+
+                    @Override
+                    public void changed(String uri) {
+                        imageChanged(self[0], uri);
                     }
                 }, (image, error) -> placeholderDone(self[0], image));
                 self[0].mounter = this;
@@ -1568,17 +1585,11 @@ final class Mounter {
             area.remove();
             selectableViews.remove(id);
         }
-        screenOptions.remove(id);
-        scrollFollowScreens.remove(id);
         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).detachScroll();
         navShaders.delete(id);
         Animator running = layoutAnimators.get(id);
         if (running != null) running.cancel();
         stopEffects(id);
-        // Ids are never reused, so nothing overwrites these entries later (#6028).
-        effects.remove(id);
-        stickyHosts.remove(id);
-        forgetStickyOffset(id);
         if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
         if (v != null && v.getParent() != null && inKeptPage(v)) {
             keptDeleted.add(v);
@@ -1596,7 +1607,22 @@ final class Mounter {
             unkeyScroll((ScrollBox) v);
         }
         if (v == focused) focused = null;
+        forget(id);
+        if (accessibilityClicked == v) accessibilityClicked = null;
+    }
+
+    /**
+     * Drops what is kept by the id of a view that is gone. An app never uses an id twice, so nothing overwrites these
+     * entries later (#6028).
+     */
+    private void forget(int id) {
         views.remove(id);
+        effects.remove(id);
+        stickyHosts.remove(id);
+        forgetStickyOffset(id);
+        hosts.delete(id);
+        screenOptions.remove(id);
+        scrollFollowScreens.remove(id);
         headerItems.remove(id);
         headerSizes.remove(id);
         statics.remove(id);
@@ -1612,7 +1638,59 @@ final class Mounter {
         a11y.remove(id);
         held.remove(id);
         looks.remove(id);
-        if (accessibilityClicked == v) accessibilityClicked = null;
+        trackedStates.delete(id);
+        currentStates.delete(id);
+        panActivations.remove(id);
+    }
+
+    /**
+     * Another app replaced the one that ran. No {@code DELETE} follows for its views, and the next app counts its ids
+     * from the start again: a view of it would take over what the old one of the same id was bound to (the turn a
+     * spinner had stopped at, a faded view's alpha). The old page stays on screen until the new app draws
+     * ({@link #dropReplaced}).
+     */
+    void forgetViews() {
+        // The focus its views lose is no blur for the next app (`moving`).
+        boolean wasMoving = moving;
+        moving = true;
+        try {
+            // Nothing of the old app is left to close a dialog or to go back in a stack.
+            closeModals();
+            hideKeyboardIn(root);
+            if (root.hasFocus()) host.requestFocus();
+        } finally {
+            moving = wasMoving;
+        }
+        for (int i = 0; i < modals.size(); i++) touchTrackers.remove(modals.valueAt(i).touches());
+        modals.clear();
+        shownModals.clear();
+        stacks.clear();
+        for (int i = 0; i < selectableViews.size(); i++) selectableViews.valueAt(i).remove();
+        selectableViews.clear();
+        for (int i = views.size() - 1; i >= 0; i--) {
+            View v = views.valueAt(i);
+            // A list still gliding finds its sticky cells by their ids.
+            if (v instanceof ScrollBox) ((ScrollBox) v).forgetSticky();
+            forget(views.keyAt(i));
+        }
+        // The root is the next app's too, without what this one listened to.
+        views.put(1, root);
+        root.events = 0;
+        root.setClickable(false);
+        replaced.clear();
+        for (int i = 0; i < root.getChildCount(); i++) replaced.add(root.getChildAt(i));
+    }
+
+    /** The page of an app another one replaced, in the root until that one draws. */
+    private final java.util.ArrayList<View> replaced = new java.util.ArrayList<>();
+
+    /** As the new app shows a page or a dialog, the old one's page goes, in the same frame. */
+    private void dropReplaced() {
+        boolean shows = modals.size() > 0;
+        for (int i = 0; !shows && i < root.getChildCount(); i++) shows = !replaced.contains(root.getChildAt(i));
+        if (!shows) return;
+        for (View v : replaced) if (v.getParent() == root) root.removeView(v);
+        replaced.clear();
     }
 
     private void frame(int id, float x, float y, float w, float h) {
@@ -1648,8 +1726,11 @@ final class Mounter {
         Transition t = layoutAnimation != null ? layoutAnimation[1] : null;
         // A view never placed has no frame to move from; one placed zero
         // high (a collapsed reveal) or zero wide grows from it, as on iOS.
-        boolean moves = t != null && !created.contains(id) && (f.right > f.left || f.bottom > f.top);
         int[] from = {f.left, f.top, f.right, f.bottom};
+        // A view of this batch appears in its place, unless the core put it where its move starts.
+        boolean fresh = created.contains(id);
+        if (fresh && t == null) placed.add(id);
+        boolean moves = t != null && (!fresh || placed.contains(id)) && (f.right > f.left || f.bottom > f.top);
         int[] to = {px(x), px(y), px(x + w), px(y + h)};
         Animator running = layoutAnimators.get(id);
         if (running != null && !moves) running.cancel();
@@ -3106,7 +3187,7 @@ final class Mounter {
                 modal.show();
                 shownModals.remove(modal);
                 shownModals.add(modal);
-                modal.statusBar(Math.max(barStyle, 0), barHidden, night());
+                modal.statusBar(Math.max(barStyle, 0), dialogBarHidden(), night());
             } else {
                 modal.dismiss();
                 shownModals.remove(modal);
@@ -3304,15 +3385,29 @@ final class Mounter {
     }
 
     /**
-     * The view is destroyed ({@link NshView#destroy}): its dialogs go now, as when the activity goes
-     * ({@link ModalHost#leaveWindow}), and do not come back; so does a page's full screen. No {@code DELETE} closes
+     * The view is destroyed ({@link NshView#destroy}): its dialogs, alerts and menu go now, as when the activity goes
+     * ({@link #leaveWindows}), and do not come back; so does a page's full screen. No {@code DELETE} closes
      * them any more, so their windows would otherwise stay over the activity until it goes, and a window still laid
      * out reports its insets ({@code ModalHost.Container#report}) through the handle {@link NshView#destroy} has
      * released.
      */
     void closeModals() {
         leaveWebFullScreen();
+        // Another view of the activity may be the one whose menu is open.
+        SystemMenus.dismissIf(this::holdsComponent);
+        java.util.ArrayList<java.util.function.Supplier<Runnable>> alerts = new java.util.ArrayList<>();
+        for (int i = 0; i < dialogMoves.size(); i++) alerts.add(dialogMoves.valueAt(i));
+        // Closes each unanswered; what would show it again is dropped.
+        for (java.util.function.Supplier<Runnable> alert : alerts) alert.get();
         for (int i = 0; i < modals.size(); i++) modals.valueAt(i).leaveWindow();
+    }
+
+    /** Whether {@code view} is in a native component of this app, in its page or a dialog. */
+    private boolean holdsComponent(View view) {
+        for (Object at = view; at instanceof View; at = ((View) at).getParent()) {
+            if (at instanceof ComponentBox) return views.get(((ComponentBox) at).nodeId()) == at;
+        }
+        return false;
     }
 
     /** Shows the dialogs and alerts {@link #leaveWindows} took in the activity made again, the focus as it was. */
@@ -3565,6 +3660,11 @@ final class Mounter {
         int maxPx = Math.max(width, height), coverWidth = cover ? width : 0, coverHeight = cover ? height : 0;
         if (side <= image.sharpenedSide || !shown.coarserThan(side)) return;
         image.sharpenedSide = side;
+        decodeAgain(image, maxPx, coverWidth, coverHeight);
+    }
+
+    /** Requests the source of {@code image} again; the one shown stays until then, and the app hears of nothing. */
+    private void decodeAgain(ImageBox image, int maxPx, int coverWidth, int coverHeight) {
         image.sharpening = true;
         image.requestedPx = maxPx;
         image.coverWidth = coverWidth;
@@ -3575,6 +3675,24 @@ final class Mounter {
         image.requestedPx = 0;
         image.sharpening = false;
         sharpened(image, cached);
+    }
+
+    /**
+     * File {@code uri}, which {@code image} shows, was written again since it was read: what it has now replaces the
+     * one shown once decoded.
+     */
+    private void imageChanged(ImageBox image, String uri) {
+        if (views.get(image.id) != image || !image.imageShown || image.requestedPx != 0 || !uri.equals(image.uri)) return;
+        int maxPx = longestSide(image);
+        if (image.resizeMode == 3) maxPx = Images.NATURAL;
+        else if (maxPx <= 0) maxPx = Images.UNSIZED;
+        // As it was loaded (`loadImage`), so views alike share the bitmap.
+        Box.Frame f = Box.frame(image);
+        boolean cover = CoverDecode.fills(image.resizeMode) && maxPx > 0;
+        image.sharpenedSide = 0;
+        decodeAgain(image, maxPx,
+                cover ? f.right - f.left : maxPx > 0 && zoomsIn(image) ? CoverDecode.SAMPLED : 0,
+                cover ? f.bottom - f.top : 0);
     }
 
     /**
@@ -4441,10 +4559,9 @@ final class Mounter {
     /** The last drag that took the keyboard along ({@code keyboardDismissMode} "interactive"). */
     KeyboardDrag keyboardDrag;
 
-    /** How far the keyboard reaches up the window of {@code in}, for the layout, by {@code insets} (Android 11+). */
-    @android.annotation.TargetApi(30)
+    /** How far the keyboard reaches up the window of {@code in}, for the layout, by {@code insets}. */
     int keyboardHeight(View in, android.view.WindowInsets insets) {
-        int reported = insets.getInsets(android.view.WindowInsets.Type.ime()).bottom;
+        int reported = SafeInsets.keyboard(in, insets);
         return keyboardDrag == null ? reported : keyboardDrag.layoutHeight(in, reported);
     }
 
@@ -4537,7 +4654,7 @@ final class Mounter {
     }
 
     /** The height of {@code v} once its layout animation ends: the one the layout gave it. */
-    private static int laidOutHeight(View v) {
+    static int laidOutHeight(View v) {
         ViewGroup.LayoutParams lp = v.getLayoutParams();
         if (lp instanceof Box.Frame && ((Box.Frame) lp).mover != null) {
             Box.Frame f = (Box.Frame) lp;

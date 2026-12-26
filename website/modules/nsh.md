@@ -2395,6 +2395,9 @@ only the running app: one left on screen after the app exits does nothing.
 On Windows, pressing a notification brings a focusable app window to the foreground, preferring an unminimized window and restoring a minimized one if none is open on screen.
 Hidden windows stay hidden, and the app still receives `press` when there is no window to activate.
 
+On Android, an embedding app's activity passes its intent in `onCreate` only when `savedInstanceState` is `null`: an
+activity made again has the intent of a press reported before, and the app would get it twice.
+
 ### Notifications.permission
 
 `permission()` answers without asking, `requestPermission()` shows the system's prompt the first time. Both resolve with
@@ -2589,6 +2592,8 @@ An app that embeds NSH owns its schemes and hands a URL to its view: `AppView.op
 (Swift), `NshView.openUrl` or `NshView.handleUrlSchemeIntent` (Android). A Universal Link reaches the embedding app's
 `scene(_:continue:)` as an activity: hand its `webpageURL` to `NshAppView.openURL` too, which checks it against the
 links the app claims.
+On Android, the activity hands over its intent in `onNewIntent`, and in `onCreate` only when `savedInstanceState` is
+`null`: an activity made again has the intent of a link opened before.
 
 ### UrlScheme.url
 
@@ -3300,7 +3305,7 @@ interface KeyBindingOptions {
 | `keymap.bind({ … })` | one `on_key` per keystroke |
 | `keymap.label(keystroke)` | `key_label(keystroke)` |
 
-A binding made inside a `<Window>` is window-scoped: it fires only while that window has the focus. A binding made in the app root is app-wide; `scope: "app"` makes that explicit, and `scope: "window"` in the app root is an error (there is no window to scope to). A Rust binding lives as long as the component (the owner) that made it; the handler gets the keystroke as written.
+A binding made inside a `<Window>` is window-scoped: it fires only while that window has the focus. A binding made in the app root is app-wide; `scope: "app"` makes that explicit, and `scope: "window"` in the app root is an error (there is no window to scope to). On the desktops a `forFocus` binding fires in the window of the view with the focus, wherever it is made, unless it says `scope: "app"`: a window keeps its focus while another one has the keyboard. A Rust binding lives as long as the component (the owner) that made it; the handler gets the keystroke as written.
 
 Shortcuts work on macOS, Windows, Linux and in browsers (the browser's own keys, such as Ctrl+T or Cmd+W, never reach the page), and on iOS and Android with a hardware keyboard: an iPad's, a Mac's running an iPad app, a tablet's or a Chromebook's, the simulator's and the emulator's. The same code runs everywhere; without a keyboard, no key fires the bindings.
 

@@ -21,7 +21,9 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool},
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSURL};
+use objc2_foundation::{
+    NSObject, NSObjectProtocol, NSString, NSURL, NSURLErrorCancelled, NSURLErrorDomain, ns_string,
+};
 use objc2_ui_kit::{UIView, UIViewAutoresizing};
 use rustc_hash::FxHashSet;
 
@@ -368,7 +370,7 @@ impl WebHandler {
         // SAFETY: NSError's documented domain and code, as on macOS.
         let (domain, code): (Retained<NSString>, isize) =
             unsafe { (msg_send![error, domain], msg_send![error, code]) };
-        if downloading && domain.to_string() == "WebKitErrorDomain" && code == 102 {
+        if ignore_navigation_error(&domain, code, downloading) {
             return;
         }
         // SAFETY: `localizedDescription` of an NSError.
@@ -385,6 +387,14 @@ fn navigation_key(navigation: &AnyObject) -> usize {
 }
 
 /// `{ url, title, loading, canGoBack, canGoForward }` of a WKWebView.
+/// Whether a WebKit navigation error is a benign cancellation or download
+/// handoff that should not surface as `onError`.
+fn ignore_navigation_error(domain: &NSString, code: isize, downloading: bool) -> bool {
+    // SAFETY: Foundation exports NSURLErrorDomain as an immutable NSString.
+    (code == NSURLErrorCancelled && domain.isEqualToString(unsafe { NSURLErrorDomain }))
+        || (downloading && code == 102 && domain.isEqualToString(ns_string!("WebKitErrorDomain")))
+}
+
 fn navigation_state(web: &AnyObject, loading: bool) -> EventPayload {
     // SAFETY: WKWebView getters.
     let (url, title, back, forward) = unsafe {

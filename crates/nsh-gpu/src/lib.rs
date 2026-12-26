@@ -43,8 +43,12 @@
 //!
 //! The device is shared by the views of a surface: a high-performance
 //! adapter, with all of its features and limits (read them from
-//! [`GpuContext::device`]). Where no GPU answers, GPU views draw nothing of
-//! their own.
+//! [`GpuContext::device`]), except for `max_non_sampler_bindings`, which is
+//! 65,536. On Windows (Direct3D 12) that is the room all live bind groups
+//! share, empty slots of a texture array included. A bind group that does not
+//! fit loses the device, and with it every GPU view of the surface, so keep
+//! bind groups and reuse them rather than make new ones for each draw. Where no
+//! GPU answers, GPU views draw nothing of their own.
 //!
 //! A native surface left without GPU views closes its device after a while,
 //! which gives its memory back, and the next view opens another. So what is

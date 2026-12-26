@@ -941,7 +941,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
                     || p.item.as_ref().is_some_and(item_inside)
                     || p.candidates.iter().any(|(v, _)| inside(v))
                     || p.pressed.iter().any(&inside)
-                    || p.pinch.as_ref().is_some_and(&inside)
+                    || p.pinch.as_ref().is_some_and(inside)
                     || (p.reporting && p.path.contains(&removed_id))
                     || match &p.mode {
                         Mode::Pan(v) | Mode::Scroll(v, _) | Mode::Thumb(v, _) => inside(v),
@@ -1021,7 +1021,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
             if p.candidates.len() != before || target_removed {
                 p.gate = None;
             }
-            if p.pinch.as_ref().is_some_and(&inside) {
+            if p.pinch.as_ref().is_some_and(inside) {
                 p.pinch = None;
             }
             let active_owner = match &p.mode {
@@ -1110,7 +1110,7 @@ fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
     {
         input.latch.borrow_mut().take();
     }
-    if input.wheel_listener.borrow().taker().is_some_and(&inside) {
+    if input.wheel_listener.borrow().taker().is_some_and(inside) {
         input.wheel_listener.borrow_mut().clear();
     }
     if input.hover_item.borrow().as_ref().is_some_and(item_inside) {
@@ -1520,6 +1520,9 @@ fn context_menu_for(
     modifiers: Modifiers,
     pointer_type: nsh_core::PointerType,
 ) -> bool {
+    if crate::system::context_menu(surface, x, y) {
+        return true;
+    }
     let Some(hit) = pick(&surface.input_root(), x, y, true) else {
         return false;
     };
@@ -2005,7 +2008,7 @@ fn wheel_event(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
                 chain(&hit.view),
                 |v| v.state().events.contains(EventKind::Wheel),
                 // A multiline field scrolls its own lines.
-                |v| matches!(v.kind(), ViewKind::Scroll | ViewKind::Input),
+                |v| v.kind() == ViewKind::Scroll || crate::text_input::scrolls_text(v),
             )?;
             let along = input::wheel_along(
                 view.state().props.pan_activation,
@@ -2150,6 +2153,12 @@ pub(crate) fn key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
 /// of its own over NSH's).
 pub(crate) fn keyboard_context_menu_opened(surface: &Surface) -> bool {
     surface.input.context_key.replace(false)
+}
+
+/// Notes that a keyboard shortcut opened a context menu so the follow-up
+/// `WM_CONTEXTMENU` (`lparam == -1`) is swallowed.
+pub(crate) fn mark_keyboard_context_menu_opened(surface: &Surface) {
+    surface.input.context_key.set(true);
 }
 
 /// Tab and Shift + Tab move the keyboard focus between the stops, in tree
@@ -10791,5 +10800,93 @@ mod tests {
         );
 
         reset(&surface);
+    }
+
+    #[test]
+    fn wheel_over_single_line_input_reaches_ancestor_wheel_listener() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let host = view(
+            &surface.root,
+            901,
+            ViewKind::View,
+            rect(0.0, 0.0, 300.0, 200.0),
+        );
+        host.state_mut().events.set(EventKind::Wheel, true);
+
+        let single = view(&host, 902, ViewKind::Input, rect(10.0, 10.0, 200.0, 32.0));
+        crate::text_input::create(&surface, &single);
+        crate::text_input::config(
+            &surface,
+            &single,
+            &nsh_core::InputConfig {
+                multiline: false,
+                ..Default::default()
+            },
+        );
+
+        let multi = view(&host, 903, ViewKind::Input, rect(10.0, 60.0, 200.0, 80.0));
+        crate::text_input::create(&surface, &multi);
+        crate::text_input::config(
+            &surface,
+            &multi,
+            &nsh_core::InputConfig {
+                multiline: true,
+                ..Default::default()
+            },
+        );
+
+        // Single-line input is not scrollable: ancestor onWheel takes and latches the event.
+        assert!(wheel_event(
+            &surface,
+            &WheelEvent {
+                x: 50.0,
+                y: 20.0,
+                dx: 0.0,
+                dy: 48.0,
+                precise: false,
+                modifiers: Modifiers::default(),
+                time: 1.0,
+            },
+        ));
+        let single_events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter(|(_, k, _)| *k == EventKind::Wheel)
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(single_events, vec![901]);
+        assert_eq!(
+            surface
+                .input
+                .wheel_listener
+                .borrow()
+                .taker()
+                .map(|v| v.id()),
+            Some(901)
+        );
+
+        // Multiline input scrolls its own text: ancestor observes the wheel without taking/latching it.
+        reset(&surface);
+        assert!(!wheel_event(
+            &surface,
+            &WheelEvent {
+                x: 50.0,
+                y: 90.0,
+                dx: 0.0,
+                dy: 48.0,
+                precise: false,
+                modifiers: Modifiers::default(),
+                time: 2.0,
+            },
+        ));
+        let multi_events: Vec<_> = surface
+            .take_events()
+            .into_iter()
+            .filter(|(_, k, _)| *k == EventKind::Wheel)
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(multi_events, vec![901]);
+        assert!(surface.input.wheel_listener.borrow().taker().is_none());
     }
 }

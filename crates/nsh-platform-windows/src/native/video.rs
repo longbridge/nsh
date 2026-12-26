@@ -220,7 +220,7 @@ impl VideoItem {
                 self.pump(surface);
             }
         }
-        surface.invalidate();
+        self.changed(surface);
     }
 
     /// Shows `source` (an image) under the video until its first frame.
@@ -247,7 +247,7 @@ impl VideoItem {
                 {
                     *item.poster.borrow_mut() = Some(bitmap);
                     if let Some(surface) = item.surface() {
-                        surface.invalidate();
+                        item.changed(&surface);
                     }
                 }
             }
@@ -429,14 +429,14 @@ impl VideoItem {
                 self.want_frame.set(Some(surface.clock() + FRAME_WAIT));
                 self.pump(surface);
             }
-            MF_MEDIA_ENGINE_EVENT_PAUSE => surface.invalidate(),
+            MF_MEDIA_ENGINE_EVENT_PAUSE => self.changed(surface),
             MF_MEDIA_ENGINE_EVENT_ENDED => {
                 let repeat = self.props.borrow().as_ref().is_some_and(|p| p.repeat);
                 if !repeat {
                     self.status.ended.set(true);
                     self.emitter.emit(EventKind::End, || EventPayload::None);
                 }
-                surface.invalidate();
+                self.changed(surface);
             }
             MF_MEDIA_ENGINE_EVENT_ERROR => {
                 if self.status.failed.replace(true) {
@@ -490,7 +490,7 @@ impl VideoItem {
         };
         if fresh && self.transfer(&engine) {
             self.want_frame.set(None);
-            surface.invalidate();
+            self.changed(surface);
         }
         // SAFETY: calls on a live engine.
         let (paused, ended) = unsafe { (engine.IsPaused().as_bool(), engine.IsEnded().as_bool()) };
@@ -509,7 +509,7 @@ impl VideoItem {
                     .emit(EventKind::Progress, || progress_payload(time, duration));
                 // The control bar's time and scrubber move with it.
                 if self.controls() {
-                    surface.invalidate();
+                    self.changed(surface);
                 }
             }
         }
@@ -623,6 +623,15 @@ impl VideoItem {
 
     fn surface(&self) -> Option<Rc<Surface>> {
         Surface::by_key(self.key)
+    }
+
+    /// What the video shows changed: its view alone draws again, in the
+    /// window it is in. [`crate::view::NshView::changed`] rather than
+    /// `redraw`, for a shader on the video's own view to take it again.
+    fn changed(&self, surface: &Surface) {
+        if let Some(view) = super::view_of(surface, self.id) {
+            view.changed();
+        }
     }
 
     fn draw_bar(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
@@ -773,6 +782,11 @@ impl Hosted for VideoItem {
         cx.pop();
     }
 
+    fn clips_to_bounds(&self) -> bool {
+        // `draw` clips the poster, the picture and the control bar.
+        true
+    }
+
     fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
         // Only the drawn control bar: touches elsewhere go to the view.
         self.bar_shown(size) && x >= 0.0 && x < size.0 && y >= size.1 - BAR && y < size.1
@@ -815,7 +829,7 @@ impl Hosted for VideoItem {
             PointerKind::Up | PointerKind::Cancel => self.scrubbing.set(false),
             _ => return false,
         }
-        surface.invalidate();
+        self.changed(&surface);
         true
     }
 
@@ -1545,5 +1559,144 @@ mod tests {
                     .is_some_and(|p| p.rate.is_nan())
             );
         });
+    }
+
+    /// Whatever changes in a video draws its own view again, whole, in the
+    /// window it is in: not the rest of that window, and nothing in the
+    /// app's other windows.
+    #[test]
+    fn a_change_draws_only_the_video_again() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::app_window::tests::{has_test_damage, open_test_window, take_test_damage};
+
+        const WINDOW: NodeId = 7;
+        const IN_MAIN: NodeId = 20;
+        const IN_WINDOW: NodeId = 21;
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        surface.resized((800, 600), 1.0);
+        open_test_window(surface, WINDOW, None);
+        let mut items = Vec::new();
+        for (parent, id) in [(ROOT_ID, IN_MAIN), (WINDOW, IN_WINDOW)] {
+            items.extend([
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Video,
+                },
+                MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id,
+                    frame: crate::geom::rect(20.0, 30.0, 400.0, 200.0),
+                },
+            ]);
+        }
+        surface.apply(&nsh_core::MountBatch { items });
+        let props = VideoProps {
+            source: Some("https://example.invalid/clip.mp4".into()),
+            controls: true,
+            paused: true,
+            ..Default::default()
+        };
+        let video = |id| match surface.native.hosts.borrow().get(&id) {
+            Some(super::super::Host::Video(item)) => item.clone(),
+            _ => panic!("no video {id}"),
+        };
+        let press = |item: &VideoItem, kind| {
+            let (start, end) = scrubber(400.0);
+            assert!(item.pointer(&ItemPointer {
+                kind,
+                x: (start + end) / 2.0,
+                y: 200.0 - BAR / 2.0,
+                clicks: 1,
+                modifiers: crate::input::Modifiers::default(),
+                button: 0,
+                pointer: 1,
+                touch: false,
+                pen: false,
+            }));
+        };
+        let notify = |item: &Rc<VideoItem>, event: MF_MEDIA_ENGINE_EVENT| {
+            item.notified(surface, item.serial.get(), event.0 as u32, 0, 0);
+        };
+        type Change<'a> = (&'a str, &'a dyn Fn(&Rc<VideoItem>));
+        let changes: [Change<'_>; 6] = [
+            ("new props", &|item| {
+                item.set(
+                    surface,
+                    &VideoProps {
+                        resize_mode: ResizeMode::Cover,
+                        ..props.clone()
+                    },
+                    None,
+                );
+            }),
+            ("scrubbing", &|item| press(item, PointerKind::Down)),
+            ("the end of scrubbing", &|item| press(item, PointerKind::Up)),
+            ("a pause", &|item| notify(item, MF_MEDIA_ENGINE_EVENT_PAUSE)),
+            ("the end", &|item| notify(item, MF_MEDIA_ENGINE_EVENT_ENDED)),
+            ("another source", &|item| {
+                item.set(
+                    surface,
+                    &VideoProps {
+                        source: None,
+                        ..props.clone()
+                    },
+                    None,
+                );
+            }),
+        ];
+
+        for id in [IN_MAIN, IN_WINDOW] {
+            let item = video(id);
+            let view = surface.view(id).expect("its view");
+            item.set(surface, &props, None);
+            assert!(item.engine.borrow().is_some(), "expected live media engine");
+            for (what, change) in &changes {
+                let _ = surface.take_damage();
+                let _ = take_test_damage(surface, WINDOW);
+                let before = view.changes();
+                change(&item);
+                let in_main = id == IN_MAIN;
+                assert_eq!(surface.has_damage(), in_main, "{what}: main window");
+                assert_eq!(
+                    has_test_damage(surface, WINDOW),
+                    !in_main,
+                    "{what}: the app's own window"
+                );
+                assert!(
+                    view.changes() > before,
+                    "{what}: a shader picturing the video takes it again"
+                );
+                let damage = if in_main {
+                    surface.take_damage()
+                } else {
+                    take_test_damage(surface, WINDOW)
+                };
+                let damage = damage.unwrap_or_else(|| panic!("{what}: the whole window"));
+                assert!(
+                    damage.iter().any(|d| d.left <= 20.0
+                        && d.top <= 30.0
+                        && d.right >= 420.0
+                        && d.bottom >= 230.0),
+                    "{what}: the whole video, not {damage:?}"
+                );
+                for d in &damage {
+                    assert!(
+                        d.left >= 18.0 && d.top >= 28.0 && d.right <= 422.0 && d.bottom <= 232.0,
+                        "{what}: only the video, not {damage:?}"
+                    );
+                }
+            }
+            item.close();
+        }
+
+        // SAFETY: test app host window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 }

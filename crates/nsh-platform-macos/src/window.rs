@@ -384,6 +384,9 @@ pub(crate) struct Held {
     closable: Cell<bool>,
     /// Whether the app asked for a transparent window (`transparent`).
     transparent: Cell<bool>,
+    /// Whether it shows in screen captures, once the app has set it
+    /// (`capture`).
+    capture: Cell<Option<bool>>,
     /// Its backdrop under the root.
     backdrop: RefCell<Option<Retained<NSVisualEffectView>>>,
     /// Its title bar.
@@ -398,6 +401,9 @@ pub(crate) struct Held {
     /// deferred to avoid allocating `NSThemeFrame` / titlebar chrome for apps
     /// that only open their own `<Window>` roots; upgraded before showing.
     pub(crate) deferred_chrome: Cell<bool>,
+    /// Whether the standalone app's host window has shown. Its chrome alone
+    /// does not say so: the app may configure the chrome of an unshown host.
+    pub(crate) shown: Cell<bool>,
 }
 
 impl Default for Held {
@@ -416,12 +422,14 @@ impl Default for Held {
             minimizable: Cell::new(true),
             closable: Cell::new(true),
             transparent: Cell::new(false),
+            capture: Cell::new(None),
             backdrop: RefCell::new(None),
             title_bar: TitleBar::default(),
             pending_close: Cell::new(None),
             serial: Cell::new(0),
             focused: Cell::new(false),
             deferred_chrome: Cell::new(false),
+            shown: Cell::new(false),
         }
     }
 }
@@ -1126,7 +1134,9 @@ fn apply(
         window.setHasShadow(shadow);
     }
     if let Some(capture) = a.capture {
+        held.capture.set(Some(capture));
         window.setSharingType(sharing_type(capture));
+        crate::popup::set_sharing_type(window, sharing_type(capture));
     }
     if a.transparent.is_some() || a.backdrop.is_some() {
         let transparent = a.transparent.unwrap_or(held.transparent.get());
@@ -1143,6 +1153,20 @@ fn apply(
     if let Some(progress) = a.progress {
         dock::set(surface.key(), id, progress);
     }
+}
+
+/// The sharing type the panels of `window`'s overlays open with, `id` its
+/// root view's node: what the app set (`capture`), else what the host gave
+/// its own window. The getter does not tell the first: on macOS 27.2 it may
+/// stay at `.none` once the window is back in captures.
+pub(crate) fn overlay_sharing_type(
+    surface: &Surface,
+    id: NodeId,
+    window: &NSWindow,
+) -> NSWindowSharingType {
+    with_held(surface, id, |held| held.capture.get())
+        .flatten()
+        .map_or_else(|| window.sharingType(), sharing_type)
 }
 
 /// The sharing type of a window that does (`capture`) or does not show in
@@ -1603,9 +1627,11 @@ fn with_target_watch(surface: &Surface, id: NodeId, f: impl FnOnce(&Watch)) {
 
 /// Materializes the standalone host window's standard chrome before it is
 /// shown (or configured with titlebar chrome), when [`crate::run_app`] created
-/// it borderless and deferred because it does not show at launch.
+/// it borderless and deferred because it does not show at launch. Call it only
+/// right before the host shows: it records that ([`Held::shown`]).
 pub(crate) fn ensure_main_chrome(surface: &Surface, window: &NSWindow) {
     let held = &surface.main_window;
+    held.shown.set(true);
     if !held.deferred_chrome.replace(false) {
         return;
     }
@@ -1711,6 +1737,7 @@ fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, 
         window.orderFrontRegardless();
     }
     crate::box_none::shown(window);
+    crate::shader::window_shown(surface);
 }
 
 /// How [`order_front`] activates the app (and [`panel_window`], for an
@@ -1962,6 +1989,8 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     if crate::file_drop::accepting(surface) {
         crate::file_drop::register(view.ns());
     }
+    // Screen shaders of its first render were mounted on the root it was under.
+    crate::shader::window_opened(surface, view);
     resized(surface, view);
     crate::fps::attach_for_surface(surface);
     // Shown with its first frame, or late.
@@ -2192,6 +2221,7 @@ pub(crate) fn main_shown(surface: &Surface) {
     if let Some(window) = surface.root.ns().window() {
         crate::window_state::shown(&surface.window, &window);
     }
+    crate::shader::window_shown(surface);
 }
 
 // --- Reports ------------------------------------------------------------------------------
@@ -2484,6 +2514,8 @@ pub(crate) fn is_key(window: &NSWindow) -> bool {
 /// and both it and the one that was report their state, as AppKit's key
 /// changes do; the one that was hears that it lost the keyboard.
 pub(crate) fn became_key(surface: &Surface, window: &NSWindow) {
+    // An overlay's panel holds the keyboard for its window.
+    let window = &*crate::popup::key_window(objc2::Message::retain(window));
     if !in_background(surface.mtm) || !window.canBecomeKeyWindow() {
         return;
     }

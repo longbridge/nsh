@@ -399,6 +399,14 @@ pub(crate) fn executable_name(name: &str) -> String {
     }
 }
 
+/// Where [`package`] writes the source map of the bundle it packages for
+/// `target`: named by the target too, as packages of several share `out`
+/// and their bundles differ (each has its target's id).
+fn source_map_path(out: &Path, name: &str, target: PackageTarget) -> PathBuf {
+    let target = clap::ValueEnum::to_possible_value(&target).expect("a target has a name");
+    out.join(format!("{}-{}.map", output_stem(name), target.get_name()))
+}
+
 /// The stem a package's output files are named with: the app's name
 /// without what Windows does not allow in file names. A package is written
 /// wherever `nsh package` runs, Windows included, and copied to wherever it
@@ -2551,9 +2559,18 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         crate::build::rust_root()
     } else {
         let split = matches!(options.target, PackageTarget::Web);
-        let built = crate::build::compile_package(&entry, split, config)
+        let mut built = crate::build::compile_package(&entry, split, config)
             .map_err(|e| e.into_error(&entry))?;
         ui::done(format!("built {} {}", ui::path(&entry), built.summary("")));
+        // Beside the package, never in it: it holds the app's sources. A
+        // browser reports positions in the site's own files, not in this
+        // bundle, so a web app gets none.
+        if !split && let Some(map) = built.source_map.take() {
+            crate::sign::write_source_map(
+                &source_map_path(options.out, &name, options.target),
+                &map,
+            )?;
+        }
         built
     };
     // The terminal host does not update itself.
@@ -3145,10 +3162,8 @@ fn package_linux(
     if let Some(json) = built.capabilities_json() {
         fs::write(resources.join("capabilities.json"), json)?;
     }
-    crate::app_assets::copy(
-        built.assets_for(options.target.asset_target()),
-        &resources.join("assets"),
-    )?;
+    let target = options.target.asset_target();
+    crate::app_assets::copy(built.assets_for(target), &resources.join("assets"), target)?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     let info = desktop_app_json(config, name, id, version);
     fs::write(resources.join("app.json"), info.to_string())?;
@@ -3292,10 +3307,8 @@ fn package_tui(
     if let Some(json) = built.capabilities_json() {
         fs::write(resources.join("capabilities.json"), json)?;
     }
-    crate::app_assets::copy(
-        built.assets_for(options.target.asset_target()),
-        &resources.join("assets"),
-    )?;
+    let target = options.target.asset_target();
+    crate::app_assets::copy(built.assets_for(target), &resources.join("assets"), target)?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     fs::write(
         resources.join("app.json"),
@@ -3449,10 +3462,8 @@ fn package_macos(
     if let Some(json) = built.capabilities_json() {
         fs::write(nsh.join("capabilities.json"), json)?;
     }
-    crate::app_assets::copy(
-        built.assets_for(options.target.asset_target()),
-        &nsh.join("assets"),
-    )?;
+    let target = options.target.asset_target();
+    crate::app_assets::copy(built.assets_for(target), &nsh.join("assets"), target)?;
     copy_apple_sounds(config, built, &resources)?;
     let version = config.version.as_deref().unwrap_or("1.0.0");
     let mut info = serde_json::json!({ "name": name, "id": id, "version": version });
@@ -7569,6 +7580,17 @@ mod tests {
             assert_eq!(tar_stem, stem, "{name}");
             assert_eq!(dir, out.join(stem), "{name}");
             assert_eq!(archive, out.join(format!("{stem}.tar.gz")), "{name}");
+            for (target, map) in [
+                (PackageTarget::Linux, "linux"),
+                (PackageTarget::Android, "android"),
+                (PackageTarget::IosSimulator, "ios-simulator"),
+            ] {
+                assert_eq!(
+                    source_map_path(out, name, target),
+                    out.join(format!("{stem}-{map}.map")),
+                    "{name}"
+                );
+            }
         }
     }
 

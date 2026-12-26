@@ -197,7 +197,7 @@ CARGO_TARGET_WASM32_WASIP1_RUNNER="node $PWD/.github/ci/wasi-test.mjs" cargo tes
 `crates/nsh-cli/src/web.rs`. The CLI finds the runtimes as it finds the others (`runtime::web`, `WebKind::Browser` /
 `Dev`): `runtime/web/nsh-browser.wasm`, `nsh-dev.wasm`, `browser/` and `nsh.js` in the distribution (`cargo xtask dist` puts them there);
 in a checkout it builds `nsh-platform-web` with `--profile web --target wasm32-unknown-unknown` whatever its own
-profile (a debug build is several times larger and slower; `AR_wasm32_unknown_unknown` defaults to `llvm-ar`), with
+profile (a debug build is several times larger and slower; `AR_wasm32_unknown_unknown` defaults to `llvm-ar`, and on Windows `runtime::web_build_flags` resolves `clang.exe` and `llvm-ar.exe` from `LIBCLANG_PATH` or `Program Files\LLVM\bin` when neither `PATH` nor a `CC`/`AR` variable names one), with
 `--no-default-features --features published-page` for the published one and `--no-default-features --features dev` for the development host's, copies the result to `nsh-browser.wasm` / `nsh-dev.wasm` next to it (both
 build to the same file) and takes `nsh.js` from the crate.
 
@@ -568,6 +568,11 @@ The browser calls the glue's closures outside any `nsh_*` call (a WebSocket mess
 the page pump: `LocalEngine::set_wake` hooks the engine's notifications to the `request_pump` import, which
 `Player.requestPump` coalesces into one `nsh_pump`.
 
+The app's own timers and promises are the browser's too: nothing pumps after one. So whatever `web/browser/` calls that
+queues work for the core asks for a pump itself, with the `wake` its module is given (`requestPump`). A write without it
+shows at the engine's next deadline or the next input. `browser-check.py` (`idle-writes`) writes from a timer while the
+engine has nothing due.
+
 ## What WebAssembly changes in the shared crates
 
 - **No threads.** `nsh_engine::LocalEngine` drives the engine from the host's event loop: `pump()` handles what was
@@ -812,7 +817,16 @@ shared by the document's players (the doubled class wins over the runtime's rule
 `.nsh-v:focus`, as inline styles did). What the mounter styles itself is fixed classes in its stylesheet (scroll axes,
 snapping, fits, hidden states, the press cursor `nsh-pointer`, `nsh-inert` for `pointerEvents`), or classes it names
 the same way from the CSS it makes (`cssClass`: a blur, an image's tint and mask, the latter over the
-view's own background with a tripled class). A second hash of each text in Rust tells two texts with the same name
+view's own background with a tripled class). A view whose style's opacity is 0, with no animated opacity and no pointer events, is also
+marked `nsh-asleep` once its opacity transition has finished (the browser's own end of it, which a clock that holds the
+page's animations holds too; `updateAsleep`, `sleepAfterFade`). The class clips the view away and gives it
+`content-visibility: auto`, so Chromium skips its content's style, layout and paint. Firefox and WebKit do not count
+the clip and draw as before. `auto`, not `hidden`: nothing inside `hidden` can take or keep the focus. Only the view
+has it, as Chromium checks each such element against the viewport every frame, and a scroll view does not sleep, as
+Chromium would report its offset as 0. Scroll views in it lose their `reading-flow` until it wakes (`nsh-reading`):
+Chrome crashes on one in content it skips (`pitfalls.md`, "Web, browsers"). The browser takes in styles
+changed meanwhile only as the view wakes, so `endOldTransitions` ends the transitions they start, except those of
+the batch that wakes it. A second hash of each text in Rust tells two texts with the same name
 apart: the later one then gets a view's own rule.
 
 `borderCurve: "continuous"` is a tripled class of `border-radius` and `corner-shape` that `nsh.js` makes from the
@@ -1143,7 +1157,9 @@ browsers' touches into what phones report:
   the app's first, in a new session, so this load's later entries count as earlier ones), come as `open` with the
   entry's address; an app that shows nothing for a forward goes back where it
   was (`syncHistory`). A back the app refused (`popOnBack={false}`, `onBackPress`) sends nothing: the entries come
-  again, and when no page went the top one gets the address it showed (`shownUrl`). `page` events are checked as
+  again, and when no page went the top one gets the address it showed (`shownUrl`). A page or dialog that is only asked
+  (`backRefused`) and is still there after its answer gets them in the `popstate` itself, so a pop the app makes a task
+  later goes back over them. `page` events are checked as
   `http(s)` URLs (`check_page_url`) instead of against the app's schemes, and every address the app sets by
   `check_address` (length, no whitespace), where it calls.
 - **Address moves the app did not make** (`UrlScheme.on("change")`): each entry's state also has its place among this

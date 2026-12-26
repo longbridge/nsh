@@ -2213,11 +2213,11 @@
 		function make(sourced, source, fetcher, options, tracked) {
 			if (typeof fetcher !== "function") throw new TypeError("resource: the fetcher is not a function");
 			const initial = options != null && "initialValue" in Object(options);
-			const id = invoke(800, [initial]);
+			const handle = { id: invoke(800, [initial]) };
+			finalizers.register(handle, handle.id);
 			const value = reactive.signal(initial ? options.initialValue : void 0);
 			const error = reactive.signal(void 0), state = reactive.signal(initial ? "ready" : "unresolved"), trigger = reactive.signal(0);
 			const read = () => value();
-			finalizers.register(read, id);
 			let refetching = false;
 			let controller;
 			let release = initial ? void 0 : reactive.holdLoading?.();
@@ -2229,7 +2229,7 @@
 			if (release) reactive.cleanup(letGo);
 			const settle = (run, ok, result) => {
 				if (!live()) return;
-				const next = invoke(ok ? 804 : 805, [id, run]);
+				const next = invoke(ok ? 804 : 805, [handle.id, run]);
 				if (next === void 0) return;
 				controller = void 0;
 				reactive.batch(() => {
@@ -2249,7 +2249,7 @@
 					trigger.update((n) => n + 1);
 				},
 				mutate(next) {
-					const status = invoke(806, [id]);
+					const status = invoke(806, [handle.id]);
 					reactive.batch(() => {
 						value.set(next);
 						error.set(void 0);
@@ -2264,18 +2264,18 @@
 				trigger();
 				const key = sourced ? typeof sourceKey === "function" ? sourceKey() : sourceKey : void 0;
 				reactive.cleanup(() => {
-					invoke(803, [id]);
+					invoke(803, [handle.id]);
 					controller?.abort();
 				});
 				const begin = reactive.untracked(() => {
 					const refreshing = refetching;
 					refetching = false;
 					if (sourced && (key === void 0 || key === null || key === false)) {
-						state.set(invoke(802, [id]));
+						state.set(invoke(802, [handle.id]));
 						letGo();
 						return;
 					}
-					const [run, status] = invoke(801, [id]);
+					const [run, status] = invoke(801, [handle.id]);
 					controller = new AbortController();
 					state.set(status);
 					return {
@@ -3489,9 +3489,9 @@
 		};
 		const batch = (fn) => call(107, fn);
 		const untracked = (fn) => call(108, fn);
-		const root = (fn) => call(105, (handle) => fn(() => {
+		const root = (fn, tracked = false) => call(105, (handle) => fn(() => {
 			if (handle && live()) call(106, handle);
-		}));
+		}), tracked);
 		const getOwner = () => call(110);
 		const runWithOwner = (owner, fn) => call(111, owner, fn);
 		const listen = (owner, fn) => {
@@ -3504,6 +3504,7 @@
 			}
 		};
 		const memoize = (value) => typeof value === "function" ? computed(() => memoize(value())) : Array.isArray(value) ? value.map(memoize) : value;
+		const readChildren = (props) => computed(() => memoize(props.children));
 		const context = (defaultValue) => {
 			const key = {}, fallback = { value: defaultValue };
 			const read = () => call(112, key, fallback.value);
@@ -3513,7 +3514,7 @@
 				return root((dispose) => {
 					if (parent) runWithOwner(parent, () => cleanup(dispose));
 					call(113, key, props.value);
-					return untracked(() => memoize(props.children));
+					return readChildren(props);
 				});
 			};
 			return read;
@@ -3525,7 +3526,7 @@
 				if (state) return untracked(() => typeof props.fallback === "function" ? props.fallback(state[0], () => failed.set(void 0)) : props.fallback);
 				return computed(() => {
 					call(113, boundaryKey, failed);
-					return untracked(() => memoize(props.children));
+					return readChildren(props);
 				});
 			});
 		};
@@ -3559,7 +3560,7 @@
 			const count = signal(0);
 			const view = computed(() => {
 				call(113, loadingKey, count);
-				return untracked(() => memoize(props.children));
+				return readChildren(props);
 			});
 			untracked(view);
 			let shown = false, fallback, made = false;
@@ -3968,7 +3969,10 @@
 						ownedNodes.set(key, list);
 						reactive.cleanup(() => {
 							ownedNodes.delete(key);
-							if (live() && !values.closed && list.length) invoke(317, [list]);
+							if (live() && !values.closed && list.length) {
+								invoke(317, [list]);
+								wake();
+							}
 						});
 					}
 					list.push(id);
@@ -4140,7 +4144,11 @@
 		};
 		const each = (source, render, key) => {
 			const id = call(310, []);
-			reactive.cleanup(() => call(312, [id]));
+			let gone = false;
+			reactive.cleanup(() => {
+				gone = true;
+				call(312, [id]);
+			});
 			const factory = (value, position) => {
 				const item = reactive.signal(value), index = reactive.signal(position);
 				return reactive.root((dispose) => {
@@ -4159,6 +4167,7 @@
 			};
 			return reactive.computed(() => {
 				const items = source();
+				if (gone) return [];
 				return reactive.untracked(() => call(311, [
 					id,
 					items,
@@ -4294,7 +4303,13 @@
 
 //#endregion
 //#region ../nsh-platform-web/web/browser/components.js
-	function createComponents(invoke, values, reactive, dom) {
+	const CLOSING = 2;
+	function createComponents(invoke, values, reactive, dom, wake) {
+		const write = (op, args) => {
+			const result = invoke(op, args);
+			wake();
+			return result;
+		};
 		const states = /* @__PURE__ */ new WeakMap();
 		const handler = (name) => "on" + name[0].toUpperCase() + name.slice(1);
 		const propsOf = (read) => new Proxy({}, {
@@ -4312,6 +4327,33 @@
 				return value == null ? null : Object.getPrototypeOf(Object(value));
 			}
 		});
+		const lazyChildren = (props, shown) => {
+			const when = reactive.computed(() => Boolean(shown()));
+			const closing = () => {
+				const open = props.open;
+				return open == null ? shown() === CLOSING : !open;
+			};
+			let made;
+			const dispose = () => {
+				const last = made;
+				made = void 0;
+				last?.dispose();
+			};
+			reactive.cleanup(dispose);
+			return reactive.computed(() => {
+				if (!when()) return void dispose();
+				if (made && reactive.untracked(closing)) {
+					closing();
+					return made.children;
+				}
+				dispose();
+				made = reactive.root((dispose) => ({
+					dispose,
+					children: props.children
+				}), true);
+				return made.children;
+			});
+		};
 		const make = (spec, call) => function(props = {}) {
 			const rt = dom.rt;
 			const node = rt.element("view");
@@ -4324,17 +4366,17 @@
 				lazy: reactive.signal(false)
 			};
 			states.set(node, state);
-			if (spec.events.length || spec.lazy || spec.props.some((p) => p.kind === "renderer")) invoke(305, [
+			if (spec.events.length || spec.lazy || spec.props.some((p) => p.kind === "renderer")) write(305, [
 				node,
 				"onNativeEvent",
 				true
 			]);
 			if (spec.events.some((name) => handler(name) in props)) {
-				invoke(316, [node, true]);
-				reactive.cleanup(() => invoke(316, [node, false]));
+				write(316, [node, true]);
+				reactive.cleanup(() => write(316, [node, false]));
 			}
 			const disposeRender = (entry) => {
-				invoke(306, [node, entry.holder]);
+				write(306, [node, entry.holder]);
 				entry.dispose();
 			};
 			reactive.cleanup(() => {
@@ -4376,7 +4418,7 @@
 				};
 				invoke(210, []);
 				try {
-					for (const prop of spec.props) if (prop.kind === "value" || prop.kind === "renderer") update(prop.name, (value) => invoke(206, [
+					for (const prop of spec.props) if (prop.kind === "value" || prop.kind === "renderer") update(prop.name, (value) => write(206, [
 						spec.id,
 						node,
 						prop.name,
@@ -4398,7 +4440,7 @@
 				reactive.untracked(() => props.ref(api));
 			}
 			if (spec.props.some((prop) => prop.kind === "children") && "children" in props) {
-				const children = spec.lazy ? rt.cond(state.lazy, () => props.children) : reactive.computed(() => props.children);
+				const children = spec.lazy ? lazyChildren(props, state.lazy) : reactive.computed(() => props.children);
 				rt.insert(node, children, anchor);
 			}
 			return node;
@@ -4412,10 +4454,13 @@
 			component(id, name, value) {
 				const current = state(id);
 				if (!current) return;
-				reactive.batch(() => reactive.listen(current.owner, () => {
-					const fn = current.props[handler(name)];
-					if (typeof fn === "function") return fn(value);
-				}));
+				reactive.batch(() => {
+					if (name === "openChange" && typeof value?.open === "boolean" && reactive.untracked(current.lazy)) current.lazy.set(value.open || CLOSING);
+					reactive.listen(current.owner, () => {
+						const fn = current.props[handler(name)];
+						if (typeof fn === "function") return fn(value);
+					});
+				});
 			},
 			children(id, wanted) {
 				state(id)?.lazy.set(wanted);
@@ -4458,7 +4503,7 @@
 				const current = state(id), entries = current?.renders.get(prop), entry = entries?.get(key);
 				if (!entry) return;
 				entries.delete(key);
-				invoke(306, [current.node, entry.holder]);
+				write(306, [current.node, entry.holder]);
 				entry.dispose();
 			}
 		};
@@ -6060,7 +6105,12 @@
 			development: info.development === true
 		};
 	}
-	function createEnvironment(reactive, invoke, dom) {
+	function createEnvironment(reactive, invoke, dom, wake) {
+		const write = (op, args) => {
+			const result = invoke(op, args);
+			wake();
+			return result;
+		};
 		const fields = Object.fromEntries(Object.entries({
 			window: {
 				width: 0,
@@ -6151,7 +6201,7 @@
 			if (scale !== "system" && !(f32 > 0 && f32 < Infinity)) throw new TypeError("setFontScale: expected a finite number above 0 or \"system\"");
 			requestedFontScale = scale === "system" ? null : scale;
 			if (requestedFontScale !== null && reactive.untracked(fields.fontScale) !== scale) fields.fontScale.set(scale);
-			invoke(410, [requestedFontScale]);
+			write(410, [requestedFontScale]);
 		};
 		const device = {
 			horizontalSizeClass: () => fields.horizontalSizeClass(),
@@ -6197,7 +6247,7 @@
 					return invoke(402, [name, fields.colorScheme() === "dark"]);
 				},
 				setTheme(theme) {
-					invoke(406, [theme]);
+					write(406, [theme]);
 					tokens.update((value) => value + 1);
 				}
 			},
@@ -6266,7 +6316,7 @@
 					"dark",
 					"system"
 				].includes(scheme)) setColorScheme(scheme);
-				if (typeof statusBar === "string") invoke(405, [statusBar]);
+				if (typeof statusBar === "string") write(405, [statusBar]);
 				if (typeof app === "string") appInfo = readAppInfo(app);
 			}
 		};
@@ -6281,7 +6331,12 @@
 	* them too (ops 407, 408 and 409), for the core's components and the language
 	* it reports. The browser's own `Intl` formats every language, so the
 	* bundle's language data stays unused here. */
-	function createI18n(reactive, invoke, env) {
+	function createI18n(reactive, invoke, env, wake) {
+		const write = (op, args) => {
+			const result = invoke(op, args);
+			wake();
+			return result;
+		};
 		let translations = Object.create(null);
 		const version = reactive.signal(0);
 		/** `key`'s text in `locale`, each shorter tag, then English. */
@@ -6313,7 +6368,7 @@
 				},
 				setLocale(locale) {
 					if (locale == null) {
-						invoke(408, [null]);
+						write(408, [null]);
 						return;
 					}
 					let tag;
@@ -6324,7 +6379,7 @@
 					}
 					if (typeof locale !== "string" || !tag) throw new RangeError("setLocale: expected a BCP 47 language tag (\"zh-CN\") or null");
 					env.showLocale(tag);
-					invoke(408, [tag]);
+					write(408, [tag]);
 				},
 				availableLocales: () => {
 					version();
@@ -6355,7 +6410,7 @@
 					}
 					translations = next;
 					version.update((value) => value + 1);
-					invoke(409, [JSON.stringify(added)]);
+					write(409, [JSON.stringify(added)]);
 				}
 			},
 			setup(json) {
@@ -6374,7 +6429,7 @@
 				}
 				translations = next;
 				version.update((value) => value + 1);
-				invoke(407, [json]);
+				write(407, [json]);
 			}
 		};
 	}
@@ -6769,6 +6824,8 @@
 	function createHot(reactive, report) {
 		const factories = /* @__PURE__ */ new Map();
 		const fixed = /* @__PURE__ */ new Set();
+		const waits = /* @__PURE__ */ new Map();
+		const evaluating = /* @__PURE__ */ new Map();
 		const modules = /* @__PURE__ */ new Map();
 		const importers = /* @__PURE__ */ new Map();
 		const components = /* @__PURE__ */ new Map();
@@ -6778,7 +6835,8 @@
 		const undo = /* @__PURE__ */ new Map();
 		const renders = /* @__PURE__ */ new Map();
 		const pending = /* @__PURE__ */ new Map();
-		let natives = {}, entry = null, current = null;
+		let natives = {}, entry = null;
+		let current = null;
 		let forced = false;
 		let stale = [];
 		let applied = true;
@@ -6818,7 +6876,8 @@
 			modules.set(id, {
 				exports,
 				components: 0,
-				accepts: false
+				accepts: false,
+				ready: null
 			});
 			run(id);
 			return exports;
@@ -6840,6 +6899,42 @@
 			return Object.keys(exports).every((key) => proxies.has(exports[key]));
 		};
 		const run = (id) => {
+			const running = waits.has(id) ? after(id, waits.get(id), 0) : evaluate(id);
+			running?.catch(() => {});
+			const module = modules.get(id);
+			if (module) module.ready = running;
+			return running;
+		};
+		const after = (id, list, from) => {
+			for (let at = from; at < list.length; at++) {
+				const dep = list[at];
+				evaluating.set(id, dep);
+				try {
+					load(dep);
+				} catch (error) {
+					evaluating.delete(id);
+					throw error;
+				}
+				if (inCycle(dep, id)) continue;
+				const running = modules.get(dep)?.ready;
+				if (running) return running.then(() => after(id, list, at + 1), (error) => {
+					evaluating.delete(id);
+					throw error;
+				});
+			}
+			evaluating.delete(id);
+			return evaluate(id) ?? Promise.resolve();
+		};
+		const inCycle = (dep, id) => {
+			let at = dep;
+			for (let steps = 0; steps <= evaluating.size; steps++) {
+				if (!evaluating.has(at)) return false;
+				at = evaluating.get(at);
+				if (at === id) return true;
+			}
+			return false;
+		};
+		const evaluate = (id) => {
 			const factory = factories.get(id), module = modules.get(id);
 			if (!factory || !module) throw new TypeError(`nsh hot: no module ${id}`);
 			module.components = 0;
@@ -6854,22 +6949,34 @@
 			}
 			const exports = fixed.has(id) ? module.exports : {};
 			const record = { exports };
-			const previous = current;
-			current = id;
-			let failure = null;
+			const frame = current = {
+				id,
+				previous: current,
+				ended: false
+			};
+			const finish = (ok) => {
+				frame.ended = true;
+				while (current?.ended) current = current.previous;
+				const left = pending.get(id) ?? [];
+				pending.delete(id);
+				undoRenders(left);
+				if (!ok) return;
+				if (record.exports !== module.exports) forward(module.exports, record.exports);
+				module.accepts = accepts(module, module.exports);
+			};
+			let running;
 			try {
-				factory(record, exports, (spec) => require(id, spec));
+				running = factory(record, exports, (spec) => require(id, spec));
 			} catch (error) {
-				failure = { error };
-			} finally {
-				current = previous;
+				finish(false);
+				throw error;
 			}
-			const left = pending.get(id) ?? [];
-			pending.delete(id);
-			undoRenders(left);
-			if (failure) throw failure.error;
-			if (record.exports !== module.exports) forward(module.exports, record.exports);
-			module.accepts = accepts(module, module.exports);
+			if (running instanceof Promise) return running.then(() => finish(true), (error) => {
+				finish(false);
+				throw error;
+			});
+			finish(true);
+			return null;
 		};
 		const affected = (changed) => {
 			const rerun = /* @__PURE__ */ new Set(), queue = [...changed];
@@ -6892,6 +6999,33 @@
 			for (const id of sorted(rerun)) visit(id);
 			return order;
 		};
+		const rerun = (order, from, defined) => {
+			for (let at = from; at < order.length; at++) {
+				forced = !defined.has(order[at]);
+				let running;
+				try {
+					running = run(order[at]);
+				} catch (error) {
+					finishUpdate();
+					throw error;
+				}
+				if (running) return running.then(() => rerun(order, at + 1, defined), (error) => {
+					finishUpdate();
+					throw error;
+				});
+			}
+			const versions = finishUpdate();
+			reactive.batch(() => {
+				for (const version of versions) version.update((n) => n + 1);
+			});
+			return null;
+		};
+		const finishUpdate = () => {
+			forced = false;
+			const versions = stale.map((key) => components.get(key)?.version).filter(Boolean);
+			stale = [];
+			return versions;
+		};
 		const render = (key, version, props) => reactive.computed(() => {
 			version();
 			const fn = components.get(key)?.fn;
@@ -6905,15 +7039,17 @@
 		});
 		return {
 			hot: {
-				define(id, factory, isFixed) {
+				define(id, factory, isFixed, waitsFor) {
 					id = String(id);
 					factories.set(id, factory);
+					if (waitsFor) waits.set(id, waitsFor);
 					if (isFixed) fixed.add(id);
 				},
 				start(id, namespaces) {
 					entry = String(id);
 					natives = namespaces ?? {};
 					load(entry);
+					return modules.get(entry).ready ?? void 0;
 				},
 				update(defs) {
 					applied = false;
@@ -6926,29 +7062,13 @@
 					const order = affected(changed);
 					if (!order) return false;
 					applied = true;
-					let failure = null;
-					for (const id of order) {
-						forced = !defined.has(id);
-						try {
-							run(id);
-						} catch (error) {
-							failure = { error };
-							break;
-						}
-					}
-					forced = false;
-					const versions = stale.map((key) => components.get(key)?.version).filter(Boolean);
-					stale = [];
-					if (failure) throw failure.error;
-					reactive.batch(() => {
-						for (const version of versions) version.update((n) => n + 1);
-					});
+					rerun(order, 0, defined)?.catch(report);
 					return true;
 				},
 				component(module, name, fn, sig) {
 					const key = keyOf(module, name);
 					sig = String(sig);
-					const owner = current && modules.get(current);
+					const owner = current && modules.get(current.id);
 					if (owner) owner.components++;
 					const existing = components.get(key);
 					if (existing) {
@@ -7008,8 +7128,8 @@
 			},
 			rendered(app, dispose) {
 				if (current === null) return;
-				let list = renders.get(current);
-				if (!list) renders.set(current, list = []);
+				let list = renders.get(current.id);
+				if (!list) renders.set(current.id, list = []);
 				list.push({
 					app,
 					dispose
@@ -7017,12 +7137,12 @@
 			},
 			reuse(app, props) {
 				if (current === null) return null;
-				const list = pending.get(current);
+				const list = pending.get(current.id);
 				if (!list) return null;
 				if (!(props !== null && (typeof props === "object" || typeof props === "function")) && list.length && list[0].app === app) {
 					const render = list.shift();
-					let done = renders.get(current);
-					if (!done) renders.set(current, done = []);
+					let done = renders.get(current.id);
+					if (!done) renders.set(current.id, done = []);
 					done.push(render);
 					return render.dispose;
 				}
@@ -7031,8 +7151,8 @@
 			},
 			undoOnRerun(f) {
 				if (current === null) return false;
-				let list = undo.get(current);
-				if (!list) undo.set(current, list = []);
+				let list = undo.get(current.id);
+				if (!list) undo.set(current.id, list = []);
 				list.push(f);
 				return true;
 			},

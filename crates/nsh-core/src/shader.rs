@@ -440,7 +440,8 @@ pub fn crossfade() -> Option<Shader> {
     CROSSFADE
         .get_or_init(|| {
             compile_source(
-                "fn shade(uv: vec2f) -> vec4f {\n    return mix(sample_from(uv), sample_to(uv), nsh.progress);\n}\n",
+                // Mix premultiplied color so fading to transparent does not darken toward black.
+                "fn shade(uv: vec2f) -> vec4f {\n    let a = sample_from(uv);\n    let b = sample_to(uv);\n    let alpha = mix(a.a, b.a, nsh.progress);\n    let color = mix(a.rgb * a.a, b.rgb * b.a, nsh.progress);\n    return vec4f(color / max(alpha, 0.0001), alpha);\n}\n",
             )
             .map_err(|e| log::warn!(target: "js", "the cross-fade: {e}"))
             .ok()
@@ -552,8 +553,9 @@ pub struct GlslProgram {
     pub vertex: String,
     /// The fragment shader.
     pub fragment: String,
-    /// The name of the uniform block of the built-ins in `fragment`, when
-    /// it reads them (bind it to 0).
+    /// The name of the uniform block of the built-ins in `fragment`, or in
+    /// `vertex` when `fragment` does not read them. Bind it to 0, WebGL's
+    /// default for a block: when both stages read them, each has its own.
     pub builtins_block: Option<String>,
     /// The name of the uniform block of `struct Uniforms`, when it reads it
     /// (bind it to 1).
@@ -1067,9 +1069,9 @@ fn glsl_es(module: &Module, info: &ModuleInfo) -> Result<GlslProgram, ShaderErro
             .map_err(|e| ShaderError::new(format!("GLSL ES: {e}")))?;
         Ok::<_, ShaderError>((out, reflection))
     };
-    let (vertex, _) = write(naga::ShaderStage::Vertex, "nsh_vertex")?;
+    let (vertex, vertex_reflection) = write(naga::ShaderStage::Vertex, "nsh_vertex")?;
     let (fragment, reflection) = write(naga::ShaderStage::Fragment, "nsh_fragment")?;
-    let block = |name: &str| {
+    let block = |reflection: &glsl::ReflectionInfo, name: &str| {
         reflection.uniforms.iter().find_map(|(handle, block)| {
             (module.global_variables[*handle].name.as_deref() == Some(name)).then(|| block.clone())
         })
@@ -1086,8 +1088,10 @@ fn glsl_es(module: &Module, info: &ModuleInfo) -> Result<GlslProgram, ShaderErro
         })
         .collect();
     Ok(GlslProgram {
-        builtins_block: block("nsh"),
-        uniforms_block: block("uniforms"),
+        // naga names a stage's blocks for that stage. The vertex stage reads
+        // the built-ins even when `shade` does not.
+        builtins_block: block(&reflection, "nsh").or_else(|| block(&vertex_reflection, "nsh")),
+        uniforms_block: block(&reflection, "uniforms"),
         pictures,
         vertex,
         fragment,
@@ -1705,5 +1709,19 @@ fn shade(uv: vec2f) -> vec4f {
         assert!(glsl.fragment.contains("uniform"), "{}", glsl.fragment);
         assert!(glsl.builtins_block.is_some());
         assert!(glsl.uniforms_block.is_some());
+    }
+
+    /// The vertex stage reads the built-ins whatever `shade` reads, so a
+    /// renderer always has a block to give them.
+    #[cfg(feature = "glsl")]
+    #[test]
+    fn a_shader_that_reads_no_builtins_still_names_their_block() {
+        let shader =
+            Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }")
+                .unwrap();
+        let glsl = shader.glsl_es().expect("translates");
+        let block = glsl.builtins_block.as_deref().expect("the vertex block");
+        assert!(glsl.vertex.contains(block), "{}", glsl.vertex);
+        assert_eq!(glsl.uniforms_block, None);
     }
 }

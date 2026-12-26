@@ -13,7 +13,8 @@ repository.workspace = true
 workspace = true
 
 [build-dependencies]
-# `os_log_with_type`, a C macro, compiled into a function (`src/os_log.c`).
+# `os_log_with_type`, a C macro, compiled into a function (`src/os_log.c`),
+# and the sound calls that raise, caught (`src/sound_calls.m`).
 cc.workspace = true
 
 # Empty off Apple platforms (like the platform crates off their targets).

@@ -1303,6 +1303,85 @@ fn a_child_moved_into_a_wrapper_in_a_button_is_laid_out_in_it() {
     assert!(results[0].failure.is_none(), "{:?}", results[0]);
 }
 
+/// #7518: content JS made once keeps working as the component around it is
+/// made again (`{frame(height(), content)}` with a `TitleBar`).
+#[test]
+fn content_kept_as_the_component_around_it_is_made_again_works() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/KeptContent.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 4);
+    for result in &results {
+        assert!(result.failure.is_none(), "{result:?}");
+    }
+}
+
+/// `<Menu>{items().map(..)}</Menu>` and `<Popover>{on() ? a : b}</Popover>`:
+/// the one child follows the signals its expression reads while it shows.
+#[test]
+fn a_lazy_component_s_lone_child_follows_its_expression() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo().parent().unwrap().join("queries/LoneChild.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert!(result.failure.is_none(), "{result:?}");
+    }
+}
+
+/// `<Sheet open={user() !== null}>{card(user()!)}</Sheet>`: the child is not
+/// read again while the component goes, which `user.set(null)` starts.
+#[test]
+fn a_closing_component_keeps_its_lone_child() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/ClosingChild.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 7);
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The same of `ErrorBoundary`, `Loading`, a context's `Provider`, a
+/// `NavPage` and a `Window`; what the child fails with goes to its own
+/// boundary, and a `Loading` keeps showing its children.
+#[test]
+fn a_boundary_s_lone_child_follows_its_expression() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    for (file, tests) in [
+        ("queries/LoneBoundaryChild.test.tsx", 4),
+        ("queries/LoneWindowChild.test.tsx", 2),
+    ] {
+        let file = todo().parent().unwrap().join(file);
+        let results = run_file(&run, &file, &mut |_| {}).unwrap();
+        assert_eq!(results.len(), tests);
+        for result in &results {
+            assert!(result.failure.is_none(), "{result:?}");
+        }
+    }
+}
+
 #[test]
 fn data_table_rows_follow_new_arrays_of_kept_and_new_rows() {
     let run = TestRun {

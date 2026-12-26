@@ -47,7 +47,7 @@
   `alignContent: flex-start` outside grids, minimum sizes of 0: Yoga's, which spare measuring every item's
   min-content size; `min-width: auto` written out is CSS's automatic minimum). Colors (`crates/nsh-core/src/css.rs`) are hex, `rgb()`, `hsl()`, `oklch()`, `oklab()`, names and
   `color-mix()` of any of them (CSS Color 5: `in srgb`, `srgb-linear`, `xyz`, `oklab`, `oklch` or `hsl`, hue methods
-  for the polar spaces, premultiplied alpha), packed to sRGB with clamped channels.
+  for the polar spaces, premultiplied alpha; functions nested at most `MAX_EXPR_DEPTH` deep), packed to sRGB with clamped channels.
 - **Tailwind** (`class` / `classList` on every element): JS only passes the strings; the core resolves them (how, and
   what is cached: `crates/nsh-core/src/tailwind/mod.rs`, `core/classes.rs`). The inline `style` always wins over classes; a key set to `undefined` sets nothing, so the class value (or the default) stays, while `null` sets the default.
   Later utilities win over earlier ones (components append a `class` prop, no `tailwind-merge`); variant rules apply
@@ -63,7 +63,7 @@
   `@container/name`; `Condition::container`, `deps::CONTAINER`: the nearest ancestor `@container`'s content width as last
   laid out, `Core::container_width`; `Core::containers` lists the containers with the width their subtree was
   resolved at, and `Core::sync_containers` restyles a subtree whose container's width changed after a layout, in
-  another commit round; an insert into a container restyles what it brings, `container_moved`; a width a container
+  another commit round; moving a node into, out of, or between containers restyles what it brings, `container_moved`; a width a container
   comes back to in one commit stops it, the cycle rule; resolved uncached), `portrait:` /
   `landscape:`, `ios:` / `android:` / `web:`, `terminal:`, `pointer-fine:` / `pointer-coarse:` (CSS's `pointer` media
   feature: fine on the desktops, a desktop browser and a terminal (`Environment::desktop()`), coarse on touch), `rtl:` / `ltr:`, `motion-safe:` / `motion-reduce:`, `active:` / `hover:` /

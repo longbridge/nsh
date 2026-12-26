@@ -280,6 +280,10 @@ const ENTER_LATE_MS = 250;
  * (a connection that went dead without the browser noticing, a proxy that
  * holds the response) would otherwise hold every later load of the module. */
 const SIDE_STALL_MS = 10_000;
+/** How long a shader's picture stays as it is before its canvas goes
+ * (`dropStillPictures`): longer than the pauses of content that keeps
+ * changing, whose canvas is drawn again in place. */
+const STILL_PICTURE_MS = 1000;
 
 /** A side module download's progress (`compileSide`): when it last
  * progressed (`at`), whether it still waits on the network (`waiting`), and
@@ -480,6 +484,18 @@ const KEYFRAMES = `
 :where(.nsh-box-none > *) { pointer-events: auto; }
 .nsh-box-none { pointer-events: none; }
 .nsh-inert, .nsh-inert * { pointer-events: none !important; }
+/* A view that can show nothing and take nothing (\`updateAsleep\`). Its clip leaves nothing of it in sight, so the
+   browser skips its content's style, layout and paint, as it does off screen. \`auto\` rather than \`hidden\`: the content
+   can still take the focus, which has the browser draw it for as long as it holds it. On the view alone: Chromium checks
+   each element that has it against the viewport every frame, so a long list's rows would cost more than they save. Not
+   on a scroll view, which draws as before: skipped, Chromium has it report offset 0. */
+.nsh-asleep:not(.nsh-scroll) { clip-path: inset(100%) !important; content-visibility: auto; }
+/* What reads its children in the order they are on screen (\`orderReading\`); in the DOM's order in a sleeping view.
+   Chrome (seen in 151 and 159) crashes the page over a \`reading-flow\` in content that \`content-visibility: auto\`
+   skips from its first layout on, whatever puts it out of sight. Not given back while the focus is inside: the order
+   would change as Tab moves, which then passes stops over. */
+.nsh-reading { reading-flow: source-order; }
+.nsh-asleep:not(.nsh-scroll) .nsh-reading { reading-flow: normal; }
 .nsh-clip { overflow: clip; }
 /* A shared element's move clips its children to its moving bounds, whatever its \`overflow\` (\`op_fc\`). */
 .nsh-move-clip.nsh-move-clip { overflow: clip; }
@@ -566,6 +582,11 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
   -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
 .nsh-root .nsh-area .nsh-noselect.nsh-noselect, .nsh-root .nsh-area .nsh-noselect.nsh-noselect *,
 .nsh-root .nsh-area.nsh-area img, .nsh-root .nsh-area.nsh-area video { -webkit-user-select: none; user-select: none; }
+/* While a mouse drag moves beside a text's runs (\`textDragMove\`), keep the
+   text element itself out of native drag hit-testing so the browser does
+   not snap the selection back between \`mousemove\` and \`selectionchange\`;
+   its \`.nsh-run\` children keep \`user-select: text\`. */
+.nsh-root .nsh-mending.nsh-mending.nsh-mending { -webkit-user-select: none; user-select: none; }
 /* A page's header (the app's view): above the page's content. */
 .nsh-page-header { z-index: 1; }
 .nsh-screen { isolation: isolate; }
@@ -1158,6 +1179,20 @@ function restoreTransform(el) {
   if (el.style.transform !== base) el.style.transform = base;
 }
 
+/** When a change of `prop` under the transitions of rule `style` has
+ * ended (ms after it): 0 when it does not transition. */
+function transitionEnd(style, prop) {
+  const props = (style.transitionProperty || "").split(",").map((p) => p.trim());
+  const i = props.findIndex((p) => p === prop || p === "all");
+  if (i < 0) return 0;
+  const ms = (list) => {
+    const all = (list || "0s").split(",");
+    const v = all[i % all.length].trim();
+    return (parseFloat(v) || 0) * (v.endsWith("ms") ? 1 : 1000);
+  };
+  return Math.max(0, ms(style.transitionDuration) + ms(style.transitionDelay));
+}
+
 /** Puts `el` in class `name` in place of its previous one of `slot`. */
 function swapClass(el, slot, name) {
   const old = el[slot];
@@ -1292,6 +1327,145 @@ function runEdge(run, end) {
   return end ? [last, last.data.length] : [first, 0];
 }
 
+/** Where a caret at viewport point (`x`, `y`) lands inside `run` (whose rect
+ * is `box`). Falls back to the nearer logical edge when caret hit-testing
+ * misses the run. */
+function runCaretAt(run, box, x, y = (box.top + box.bottom) / 2) {
+  const caret = document.caretPositionFromPoint?.(x, y);
+  if (caret && run.contains(caret.offsetNode)) return [caret.offsetNode, caret.offset];
+  const range = document.caretRangeFromPoint?.(x, y);
+  if (range && run.contains(range.startContainer)) return [range.startContainer, range.startOffset];
+  return runEdge(run, (x - box.left > box.right - x) !== (getComputedStyle(run).direction === "rtl"));
+}
+
+/** Collects the non-empty `.nsh-run` children of `text` belonging to the line
+ * nearest viewport `y`, in DOM order as `[run, box]` pairs. Uses binary search
+ * when `text` has many children laid out top-to-bottom, falling back to a full
+ * scan if non-monotonic layout (such as multi-column runs) is detected. */
+function nearestLineRuns(text, y) {
+  const away = (box) => (y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0);
+  // The nearest run: the upper one of two equidistant lines across a gap, and
+  // the lower one on the shared edge of two touching lines, matching the
+  // browser's [top, bottom) hit-test box.
+  const better = (b, best) => {
+    const db = away(b[1]), d = away(best[1]);
+    if (db !== d) return db < d;
+    return d === 0 && y >= best[1].bottom && y < b[1].bottom;
+  };
+  const pickLine = (boxes) => {
+    if (!boxes.length) return null;
+    const [, near] = boxes.reduce((best, b) => (better(b, best) ? b : best));
+    return boxes.filter(([, box]) => box.top < near.bottom && near.top < box.bottom);
+  };
+  const fullScan = () => {
+    const boxes = [];
+    for (const child of text.children) {
+      if (child.classList.contains("nsh-run") && child.textContent) {
+        boxes.push([child, child.getBoundingClientRect()]);
+      }
+    }
+    return pickLine(boxes);
+  };
+  const children = text.children;
+  const n = children.length;
+  if (n <= 64) return fullScan();
+  const isRun = (i) => {
+    const el = children[i];
+    return !!el && el.classList.contains("nsh-run") && el.textContent.length > 0;
+  };
+  let first = -1;
+  for (let i = 0; i < n; i++) if (isRun(i)) { first = i; break; }
+  if (first < 0) return null;
+  let last = first;
+  for (let i = n - 1; i > first; i--) if (isRun(i)) { last = i; break; }
+  const firstBox = children[first].getBoundingClientRect();
+  if (first === last) return [[children[first], firstBox]];
+  const lastBox = children[last].getBoundingClientRect();
+  if (firstBox.top > lastBox.bottom) return fullScan();
+  // Spot-check quartile points (and the run before the midpoint) so a
+  // multi-column or out-of-order layout falls back to a full scan immediately.
+  let prevTop = firstBox.top;
+  for (const frac of [0.25, 0.5, 0.75]) {
+    const idx = first + Math.floor((last - first) * frac);
+    if (idx <= first || idx >= last || !isRun(idx)) continue;
+    const box = children[idx].getBoundingClientRect();
+    if (box.bottom < prevTop - 1) return fullScan();
+    if (idx > first && isRun(idx - 1) && children[idx - 1].getBoundingClientRect().top > box.bottom + 1) return fullScan();
+    prevTop = Math.max(prevTop, box.top);
+  }
+  if (lastBox.bottom < prevTop - 1) return fullScan();
+
+  // Binary search for the first run whose bottom > y.
+  let lo = first, hi = last;
+  let loTop = firstBox.top, hiBottom = lastBox.bottom;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    let k = -1;
+    for (let i = mid; i >= lo; i--) if (isRun(i)) { k = i; break; }
+    if (k < 0) {
+      for (let i = mid + 1; i <= hi; i++) if (isRun(i)) { k = i; break; }
+      if (k < 0) break;
+      lo = k;
+    }
+    const box = children[k].getBoundingClientRect();
+    if (box.bottom < loTop - 1 || box.top > hiBottom + 1) return fullScan();
+    if (box.bottom <= y) {
+      lo = k + 1;
+      loTop = Math.max(loTop, box.top);
+    } else {
+      hi = k;
+      hiBottom = Math.min(hiBottom, box.bottom);
+    }
+  }
+  let pivot = Math.min(lo, last);
+  if (!isRun(pivot)) {
+    let found = -1;
+    for (let i = pivot; i <= last; i++) if (isRun(i)) { found = i; break; }
+    if (found < 0) for (let i = pivot - 1; i >= first; i--) if (isRun(i)) { found = i; break; }
+    if (found < 0) return null;
+    pivot = found;
+  }
+
+  // Expand left and right from `pivot` across full line bands so a short run
+  // on a mixed-font-size line never stops the scan before a taller run of the
+  // same line (or a touching / equidistant sibling line) is seen.
+  const pivotBox = children[pivot].getBoundingClientRect();
+  let bestAway = away(pivotBox);
+  const expand = (start, step, limit) => {
+    const out = [];
+    let curTop = pivotBox.top;
+    let curBottom = pivotBox.bottom;
+    let crossed = 0;
+    for (let i = start; step > 0 ? i <= limit : i >= limit; i += step) {
+      if (!isRun(i)) continue;
+      const box = children[i].getBoundingClientRect();
+      if (step < 0 ? box.top > curBottom + 1 : box.bottom < curTop - 1) return null;
+      const d = away(box);
+      const nextBand = step < 0 ? box.bottom <= curTop : box.top >= curBottom;
+      if (nextBand) {
+        const pastY = step < 0 ? box.bottom <= y : box.top >= y;
+        if (crossed >= 2 && pastY && d > bestAway) break;
+        crossed = d < bestAway ? 0 : crossed + 1;
+        curTop = box.top;
+        curBottom = box.bottom;
+      } else {
+        if (box.top < curTop) curTop = box.top;
+        if (box.bottom > curBottom) curBottom = box.bottom;
+      }
+      if (d < bestAway) bestAway = d;
+      out.push([children[i], box]);
+    }
+    return out;
+  };
+  const left = expand(pivot - 1, -1, first);
+  if (!left) return fullScan();
+  const right = expand(pivot + 1, 1, last);
+  if (!right) return fullScan();
+  left.reverse();
+  left.push([children[pivot], pivotBox], ...right);
+  return pickLine(left);
+}
+
 /**
  * Where a selection at the viewport point (`x`, `y`) goes in `text`, a
  * text's element of absolutely placed runs, as a page's text would take
@@ -1303,14 +1477,8 @@ function runEdge(run, end) {
  * element itself, before every run.
  */
 function textCaretAt(text, x, y) {
-  const runs = [...text.querySelectorAll(":scope > .nsh-run")].filter((run) => run.textContent);
-  if (!runs.length) return null;
-  const boxes = runs.map((run) => [run, run.getBoundingClientRect()]);
-  const away = (box) => (y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0);
-  // The line: the nearest run's (the first, the upper one, of two as
-  // near), its runs in the text's order and left to right.
-  const [, near] = boxes.reduce((best, b) => (away(b[1]) < away(best[1]) ? b : best));
-  const logical = boxes.filter(([, box]) => box.top < near.bottom && near.top < box.bottom);
+  const logical = nearestLineRuns(text, y);
+  if (!logical?.length) return null;
   const line = [...logical].sort((a, b) => a[1].left - b[1].left);
   // The line's direction is the text's: a run's own may differ (`nsh-rtl`).
   const rtl = getComputedStyle(text).direction === "rtl";
@@ -1319,12 +1487,7 @@ function textCaretAt(text, x, y) {
   if (x >= line[line.length - 1][1].right) return edge(!rtl);
   // Over the line, above or below its runs: the character at `x` on it.
   const [run, box] = line.find(([, b]) => x <= b.right) ?? line[line.length - 1];
-  const middle = (box.top + box.bottom) / 2;
-  const caret = document.caretPositionFromPoint?.(x, middle);
-  if (caret && run.contains(caret.offsetNode)) return [caret.offsetNode, caret.offset];
-  const range = document.caretRangeFromPoint?.(x, middle);
-  if (range && run.contains(range.startContainer)) return [range.startContainer, range.startOffset];
-  return runEdge(run, (x - box.left > box.right - x) !== (getComputedStyle(run).direction === "rtl"));
+  return runCaretAt(run, box, x);
 }
 
 /** The runs of the paragraph `run` is in: from the run after the last hard
@@ -2908,6 +3071,7 @@ class Player {
     this.views.clear();
     this.mouseTracked.clear();
     this.wheelTracked.clear();
+    this.clearTextDrag();
     this.scrolls?.clear();
     this.relating = null;
     root._id = ROOT_ID;
@@ -3547,6 +3711,7 @@ class Player {
       for (const el of focusing) if (this.view(el._id) === el) this.focusPressable(el);
     }
     if (this.autoFocusing?.size) this.focusAppeared();
+    if (this.woken) this.endOldTransitions(batch);
   }
 
   /** The `autoFocus` inputs the batch put in the page take the focus now,
@@ -3825,7 +3990,7 @@ class Player {
         if (f && (child._id !== undefined || child._list)) kids.push(horizontal ? [f[0], f[1], child] : [f[1], f[0], child]);
       }
       kids.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-      if (host.style.readingFlow !== "source-order") host.style.readingFlow = "source-order";
+      host.classList.add("nsh-reading");
       // Each child's position along the axis is its order when those are
       // apart by a pixel or more: a cell keeps it while the list scrolls,
       // so only the cells bound to other rows are written again (the rank
@@ -4281,6 +4446,7 @@ class Player {
     }
     el._styledIn = this.batchCount;
     swapClass(el, "_class", name);
+    this.updateAsleep(el);
     if (el._screen) this.screenFill(el);
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {
@@ -4435,6 +4601,7 @@ class Player {
     const shown = prop === "border-color" || prop === "color" ? el._animation[prop] : el.style.getPropertyValue(prop);
     if (shown === value) return;
     el._animation[prop] = value;
+    if (prop === "opacity") this.updateAsleep(el);
     if (prop === "border-color") {
       // Borders are drawn by an overlay.
       if (el._border) el._border.style.borderColor = value;
@@ -5012,6 +5179,7 @@ class Player {
     else delete el.dataset.testid;
     const pe = props.pointerEvents;
     el.classList.toggle("nsh-inert", pe === "none");
+    this.updateAsleep(el);
     el.classList.toggle("nsh-box-none", pe === "box-none");
     el.classList.toggle("nsh-area", !!props.selectableView);
     // `hitSlop`, as [top, right, bottom, left]: the box around the view `.nsh-slop` draws for the hit test.
@@ -6229,6 +6397,7 @@ class Player {
     }
     cx.setTransform(ratio, 0, 0, ratio, m * ratio, m * ratio);
     s.fresh[input] = true;
+    c._paintedAt = performance.now();
     return { canvas: c, cx };
   }
 
@@ -6757,7 +6926,10 @@ class Player {
   /** The shared WebGL 2 context; `null` where there is none (said once). */
   shaderGl() {
     if (this._shaderGl !== undefined) return this._shaderGl;
-    const canvas = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(1, 1) : document.createElement("canvas");
+    // Never in the document, but not an `OffscreenCanvas`: Firefox reads the
+    // whole of one back for each copy to a view (`drawShader`), tens of
+    // milliseconds for a large one, and copies this one on the GPU.
+    const canvas = document.createElement("canvas");
     const gl = canvas.getContext("webgl2", { premultipliedAlpha: true, antialias: false, preserveDrawingBuffer: false });
     if (!gl) {
       console.warn("[nsh] shaders: no WebGL 2; shader views draw nothing");
@@ -6934,6 +7106,12 @@ class Player {
   /** The texture of picture `input` (transparent without one), uploaded again after a paint. */
   shaderTexture(gl, s, input) {
     const picture = s.pictures[input];
+    // Its canvas went (`dropStillPictures`): the texture still shows it.
+    const kept = !picture && !s.fresh[input] && s.textures[input];
+    if (kept) {
+      gl.bindTexture(gl.TEXTURE_2D, kept);
+      return kept;
+    }
     if (!picture) {
       if (!this._emptyTexture) {
         this._emptyTexture = gl.createTexture();
@@ -6960,8 +7138,38 @@ class Player {
       for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) {
         gl.texParameteri(gl.TEXTURE_2D, k, v);
       }
+      if (input < 2) this.stillPicturesTimer ??= setTimeout(() => this.dropStillPictures(), STILL_PICTURE_MS);
     }
     return t;
+  }
+
+  /**
+   * Lets go of the canvases of pictures that have not changed for
+   * `STILL_PICTURE_MS`: their textures show them from then on, and a
+   * change paints a new canvas. Only what a view holds and what is behind
+   * it: a transition's pictures go with it (`endTransition`).
+   */
+  dropStillPictures() {
+    this.stillPicturesTimer = null;
+    const now = performance.now();
+    let next = Infinity;
+    for (const { _shader: s } of this.shaderViews) {
+      if (!s) continue;
+      for (const input of [0, 1]) {
+        const c = s.pictures[input];
+        // One not uploaded yet is all there is of it.
+        if (!c || s.fresh[input] || !s.textures[input]) continue;
+        const left = c._paintedAt + STILL_PICTURE_MS - now;
+        if (left > 0) {
+          next = Math.min(next, left);
+          continue;
+        }
+        // Frees its pixels now, not when it is collected.
+        c.width = c.height = 0;
+        s.pictures[input] = null;
+      }
+    }
+    if (next < Infinity) this.stillPicturesTimer = setTimeout(() => this.dropStillPictures(), Math.ceil(next));
   }
 
   /**
@@ -9066,7 +9274,10 @@ class Player {
    * it pops unless `popOnBack` is false. */
   goBack(screen) {
     if (screen._events?.has("onBackRequest")) this.event(screen._id, "onBackRequest");
-    if (screen._screen?.preventBack) return;
+    if (screen._screen?.preventBack) {
+      this.backRefused = true;
+      return;
+    }
     const stack = screen.parentNode;
     const screens = stack ? [...stack.children].filter((s) => s._kind === "screen") : [];
     const below = screens[screens.indexOf(screen) - 1];
@@ -9250,6 +9461,75 @@ class Player {
     if (!browser || !top || !this.modalGoing(top)) return top;
     const modals = [...this.root.children].filter((el) => el._kind === "modal" && !this.modalGoing(el));
     return modals[modals.length - 1] ?? null;
+  }
+
+  /**
+   * Puts view `el` to sleep while it can show nothing and take nothing:
+   * its style's opacity is 0, no animation writes its opacity, and it takes
+   * no pointer events (a page stacked under the shown one, a menu closed
+   * with `opacity-0 pointer-events-none`). Asleep (`.nsh-asleep`), its
+   * subtree costs the browser no style, layout or paint, so the animations
+   * and changes inside it are free while no one can see them; a page of a
+   * few such screens otherwise repaints all of them for each frame a spinner
+   * on one of them draws. The engine still lays it out (its frames are
+   * inline), its texts and labels stay in the DOM (Chromium leaves them out
+   * of the accessibility tree), and a view in it can take the focus, by a
+   * command or by Tab, and keep it. It falls asleep once its opacity
+   * transition has finished (`sleepAfterFade`), and wakes in the batch that
+   * shows it or makes it a target.
+   */
+  updateAsleep(el) {
+    const style = CLASSES.rules.get(el._class)?.style;
+    const asleep = style?.opacity === "0" && !el._animation?.opacity && el.classList.contains("nsh-inert");
+    if (asleep === !!el._asleep) return;
+    el._asleep = asleep;
+    if (!asleep) {
+      if (el.classList.contains("nsh-asleep")) (this.woken ??= []).push(el);
+      el.classList.remove("nsh-asleep");
+    } else if (!transitionEnd(style, "opacity")) el.classList.add("nsh-asleep");
+    else queueMicrotask(() => this.sleepAfterFade(el._id));
+  }
+
+  /**
+   * Puts view `id` to sleep once the opacity transition its style started
+   * has finished: the browser's own end of it, so a clock that holds the
+   * page's animations (a frame capture, a paused test clock) holds this too.
+   * Run after the batch that styled it, so the browser takes in the batch's
+   * styles once. Looked up by id: `retag` may have replaced the element.
+   */
+  sleepAfterFade(id) {
+    const el = this.views.get(id);
+    if (!el?._asleep) return;
+    const fade = el.isConnected ? el.getAnimations?.().find((a) => a.transitionProperty === "opacity") : null;
+    if (!fade || fade.playState === "finished") {
+      el.classList.add("nsh-asleep");
+      return;
+    }
+    // Cancelled (restyled meanwhile): asleep still, it waits for the next one.
+    fade.finished.then(
+      () => this.sleepAfterFade(id),
+      () => this.sleepAfterFade(id),
+    );
+  }
+
+  /**
+   * Ends the transitions of what changed in the views `batch` woke while
+   * they slept. The browser takes in those styles only now, and would run
+   * their transitions in sight, long after the change. What the batch itself
+   * changed still transitions.
+   */
+  endOldTransitions(batch) {
+    const changed = new Set(batch.map((item) => item[1]));
+    for (const el of this.woken) {
+      for (const a of el.getAnimations?.({ subtree: true }) ?? []) {
+        if (!a.transitionProperty || !a.pending) continue;
+        const target = a.effect.target;
+        // The view's own `clip-path` comes back from the one that hid its content.
+        const own = target === el && a.transitionProperty === "clip-path";
+        if (own || !changed.has(target.closest(".nsh-v")?._id)) a.finish();
+      }
+    }
+    this.woken = null;
   }
 
   /** `back`, for an entry the browser went back over (`popState`). */
@@ -10053,6 +10333,7 @@ class Player {
       // does not let go back gets its entry again.
       this.historyDepth = at;
       let popped = 0;
+      let refused = false;
       // The core answers a back press in the call that reports it: a
       // `Command::Back` with nothing to go back (`defaultBack`) comes while
       // it is asked.
@@ -10061,7 +10342,16 @@ class Player {
       if (e.hasUAVisualTransition) this.browserMoved();
       this.backAsked = true;
       try {
-        while (at + popped < have && this.browserBack()) popped++;
+        while (at + popped < have) {
+          this.backRefused = false;
+          const depth = this.backDepth();
+          if (!this.browserBack()) break;
+          // Only asked (`popOnBack` false, a dialog that does not close by
+          // itself), and the app did not go back as it answered.
+          refused = this.backRefused && this.backDepth() >= depth;
+          if (refused) break;
+          popped++;
+        }
       } finally {
         this.backAsked = false;
       }
@@ -10079,8 +10369,16 @@ class Player {
       // The app kept its page: its entry keeps the address it showed (an
       // app's `onChange` sets the address of a page it went back to part of
       // the way).
-      if (kept && !popped) this.pageUrl ??= this.shownUrl;
-      this.syncHistorySoon();
+      // The page's own depth, as a dialog it opened as it was asked has its
+      // entry above (`writeEarlierUrls`).
+      if (kept && !popped && this.pageUrl == null) {
+        this.pageUrl = this.shownUrl;
+        this.pageUrlDepth = have;
+      }
+      // Now, not a task later: the app may go back itself before that (a
+      // pop from a timer), and the address would go on the entry under it.
+      if (refused) this.syncHistory();
+      else this.syncHistorySoon();
       if (kept) return;
     }
     // The app went back: the address is the entry's (`UrlScheme.url()`),
@@ -10605,6 +10903,8 @@ class Player {
       el._closed = true;
       this.event(el._id, "onDismiss");
       this.dismiss(el, true);
+    } else {
+      this.backRefused = true;
     }
   }
 
@@ -12939,6 +13239,7 @@ class Player {
         p.scrolls = null;
         this.pointerUp({ pointerId, buttons: 0 }, true);
       }
+      this.clearTextDrag();
       if (this._selectionDrag != null) {
         this._selectionDrag = null;
         this.areaSelectionChanged();
@@ -12956,6 +13257,8 @@ class Player {
     root.addEventListener("pointerdown", (e) => this.textDragPointer(e), true);
     window.addEventListener("pointermove", (e) => this.textDragPointer(e), true);
     window.addEventListener("pointerup", (e) => this.textDragPointer(e), true);
+    window.addEventListener("pointercancel", (e) => this.textDragPointer(e), true);
+    window.addEventListener("mousemove", (e) => this.textDragMove(e), true);
     // A selectable view's `onSelectionChange`: what a copy would give.
     document.addEventListener("selectionchange", () => {
       this.mendTextSelection();
@@ -13447,10 +13750,11 @@ class Player {
   }
 
   /** The Tab stops under `scope`, in DOM order (a scroll view's content
-   * in its `reading-order`, as the browser reads it, `orderReading`), with
-   * overlays placed after the view their `tabAfter` names when `placed`,
-   * as `nsh_core::input::tab_order` walks: right after it, before its
-   * children; one whose view is not met stays where it is. */
+   * in its `reading-order` where the browser reads it so: not in a
+   * sleeping view, `orderReading`), with overlays placed after the view
+   * their `tabAfter` names when `placed`, as `nsh_core::input::tab_order`
+   * walks: right after it, before its children; one whose view is not met
+   * stays where it is. */
   tabStops(scope, placed) {
     const out = [];
     const waiting = new Map();
@@ -13458,7 +13762,7 @@ class Player {
       if (el.inert) return;
       if (el.matches(TAB_STOPS) && el.tabIndex >= 0 && !el.disabled && el.getClientRects().length > 0) out.push(el);
       let children = [...el.children];
-      if (el.style?.readingFlow === "source-order") {
+      if (el.classList.contains("nsh-reading") && getComputedStyle(el).readingFlow === "source-order") {
         children.sort((a, b) => (Number(a.style?.readingOrder) || 0) - (Number(b.style?.readingOrder) || 0));
       } else if (placed && this.restacked) {
         // Views a `zIndex` moved after their siblings go back to their
@@ -14731,6 +15035,7 @@ class Player {
       return;
     }
     if (e.button === 0 && e.detail === 3 && this.selectParagraph(e.target)) {
+      this.clearTextDrag();
       e.preventDefault();
       return;
     }
@@ -14777,24 +15082,161 @@ class Player {
     return true;
   }
 
-  /** A primary mouse button's press, moves and release: where a drag that
-   * selects text went down and where it is (viewport points) while the
+  /** Marks `el` (or clears the previous element when null) as non-selectable
+   * while a drag moves over its blank background beside its `.nsh-run` lines,
+   * so native `mousemove` drag hit-testing skips the element instead of
+   * snapping the selection back before `selectionchange` mends it. */
+  setMendingText(el) {
+    const prev = this._mendingText ?? null;
+    if (prev === el) return;
+    prev?.classList?.remove("nsh-mending");
+    el?.classList?.add("nsh-mending");
+    this._mendingText = el ?? null;
+  }
+
+  /** Starts tracking an active mouse text drag and attaches a capture-phase
+   * `scroll` listener so autoscrolling or wheel-scrolling with a stationary
+   * pointer keeps updating `.nsh-mending` and the mended selection. */
+  startTextDrag(drag) {
+    this.textDrag = drag;
+    if (!this._textDragScroll && typeof window !== "undefined") {
+      this._textDragScroll = () => this.textDragScroll();
+      window.addEventListener?.("scroll", this._textDragScroll, { capture: true, passive: true });
+    }
+  }
+
+  /** Ends any in-flight mouse text drag, detaches its temporary scroll
+   * listener, and restores its temporary class. */
+  clearTextDrag() {
+    this.setMendingText(null);
+    this.textDrag = null;
+    if (this._textDragScroll && typeof window !== "undefined") {
+      window.removeEventListener?.("scroll", this._textDragScroll, true);
+      this._textDragScroll = null;
+    }
+  }
+
+  /** Resolves and caches the drag's starting caret once (while `drag.from`
+   * still matches the initial viewport layout before scrolling), dropping the
+   * cache cleanly if the text node is later detached or shortened. */
+  dragAnchor(drag) {
+    if (!("anchor" in drag)) {
+      const el = this.textBlankAt(drag.from[0], drag.from[1]);
+      drag.anchor = el ? textCaretAt(el, drag.from[0], drag.from[1]) : null;
+    }
+    const anchor = drag.anchor;
+    if (!anchor) return null;
+    const [node, offset] = anchor;
+    if (!node?.isConnected || !this.root.contains(node)
+        || (node.nodeType === 3 && offset > node.data.length)) {
+      drag.anchor = null;
+      return null;
+    }
+    return anchor;
+  }
+
+  /** Returns `el` when it is a selectable text container inside this player
+   * holding `.nsh-run` children (meaning a hit on `el` itself landed beside
+   * its runs, not on one); null otherwise. */
+  textBlankTarget(el) {
+    if (!el || !this.root.contains(el) || !el.querySelector?.(":scope > .nsh-run") || !this.selectableText(el)) return null;
+    return el;
+  }
+
+  /** The selectable text element directly under viewport point (`x`, `y`)
+   * when that point is beside its `.nsh-run` lines (on the element itself,
+   * not on a run); null otherwise. */
+  textBlankAt(x, y) {
+    return this.textBlankTarget(document.elementFromPoint(x, y));
+  }
+
+  /** Resolves the blank selectable text element for a pointer/mouse event,
+   * reusing `e.target` when the event targets a DOM node to avoid an extra
+   * `elementFromPoint` hit-test on long texts. */
+  textBlankForEvent(e) {
+    const t = e.target;
+    if (t && t !== window && t !== document) return this.textBlankTarget(t);
+    return this.textBlankAt(e.clientX, e.clientY);
+  }
+
+  /** A primary mouse button's press, moves, release and cancel: where a drag
+   * that selects text went down and where it is (viewport points) while the
    * button is held. On the release the selection is mended once more, as
    * the drag left it. */
   textDragPointer(e) {
+    if (e.type === "pointercancel") {
+      if (!e.pointerType || e.pointerType === "mouse") this.clearTextDrag();
+      return;
+    }
     if (e.pointerType !== "mouse") return;
     if (e.type === "pointerdown") {
-      this.textDrag = e.button === 0 && this.editable(e.target)
-        ? { from: [e.clientX, e.clientY], to: [e.clientX, e.clientY] }
-        : null;
+      this.clearTextDrag();
+      if (e.button === 0 && this.editable(e.target)
+          && !e.target?.closest?.(".nsh-field, .nsh-dialog-input, iframe, video")) {
+        const from = [e.clientX, e.clientY];
+        const anchorEl = e.shiftKey ? null : this.textBlankForEvent(e);
+        this.startTextDrag({
+          from,
+          to: [e.clientX, e.clientY],
+          anchor: anchorEl ? textCaretAt(anchorEl, from[0], from[1]) : null,
+        });
+      }
       return;
     }
     if (!this.textDrag) return;
+    if (e.type === "pointermove" && e.buttons != null && !(e.buttons & 1)) {
+      this.clearTextDrag();
+      return;
+    }
     this.textDrag.to = [e.clientX, e.clientY];
     if (e.type === "pointerup") {
-      this.mendTextSelection();
-      this.textDrag = null;
+      this.mendTextSelection(this.textBlankForEvent(e));
+      this.clearTextDrag();
     }
+  }
+
+  /** While a mouse drag moves over the blank background of a selectable text
+   * element, suppresses native drag hit-testing on that element and mends
+   * the selection synchronously before the browser updates it. */
+  textDragMove(e) {
+    if (!this.textDrag) return;
+    if (e.buttons != null && !(e.buttons & 1)) {
+      this.clearTextDrag();
+      return;
+    }
+    this.textDrag.to = [e.clientX, e.clientY];
+    const el = getSelection()?.rangeCount ? this.textBlankForEvent(e) : null;
+    this.setMendingText(el);
+    if (el) this.mendTextSelection(el);
+  }
+
+  /** Re-evaluates `.nsh-mending` and the mended focus when a container scrolls
+   * while a mouse text drag holds the pointer stationary (e.g. browser
+   * autoscroll or wheel scrolling), so selection never freezes under
+   * `.nsh-mending` and cleanly exits `.nsh-mending` if a run scrolls under
+   * the pointer. */
+  textDragScroll() {
+    const drag = this.textDrag;
+    const sel = getSelection();
+    if (!drag || !sel?.rangeCount) return;
+    const [x, y] = drag.to;
+    const wasMending = this._mendingText != null;
+    const el = this.textBlankAt(x, y);
+    this.setMendingText(el);
+    if (el) {
+      this.mendTextSelection(el);
+      return;
+    }
+    if (!wasMending) return;
+    const hit = document.elementFromPoint(x, y);
+    const run = hit?.closest?.(".nsh-run");
+    if (!run || !this.root.contains(run) || !this.selectableText(run)) return;
+    const focus = runCaretAt(run, run.getBoundingClientRect(), x, y);
+    if (!focus) return;
+    const [a, ao] = this.dragAnchor(drag) ?? [sel.anchorNode, sel.anchorOffset];
+    const [f, fo] = focus;
+    if (a === sel.anchorNode && ao === sel.anchorOffset && f === sel.focusNode && fo === sel.focusOffset) return;
+    sel.setBaseAndExtent(a, ao, f, fo);
   }
 
   /** While a mouse drag selects text: an end of the selection whose point
@@ -14805,17 +15247,13 @@ class Player {
    * line selected back to the text's start. The selection is set only
    * when an end moves, so the `selectionchange` it makes mends nothing
    * and sets nothing again. True when it was set. */
-  mendTextSelection() {
+  mendTextSelection(focusEl) {
     const drag = this.textDrag;
     const sel = getSelection();
     if (!drag || !sel?.rangeCount) return false;
-    const mend = ([x, y]) => {
-      const el = document.elementFromPoint(x, y);
-      if (!el || !this.root.contains(el) || !el.querySelector(":scope > .nsh-run") || !this.selectableText(el)) return null;
-      return textCaretAt(el, x, y);
-    };
-    const anchor = mend(drag.from);
-    const focus = mend(drag.to);
+    const anchor = this.dragAnchor(drag);
+    const el = focusEl !== undefined ? focusEl : this.textBlankAt(drag.to[0], drag.to[1]);
+    const focus = el ? textCaretAt(el, drag.to[0], drag.to[1]) : null;
     const [a, ao] = anchor ?? [sel.anchorNode, sel.anchorOffset];
     const [f, fo] = focus ?? [sel.focusNode, sel.focusOffset];
     if (a === sel.anchorNode && ao === sel.anchorOffset && f === sel.focusNode && fo === sel.focusOffset) return false;

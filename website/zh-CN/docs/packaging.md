@@ -265,6 +265,8 @@ platform（`sdkmanager "platforms;android-36"`）。不通过 Google Play 分发
 目标 API 36 对 NSH 应用的影响：在宽度至少 600 dp 的屏幕上（平板、展开的折叠屏），Android 会忽略 `screenOrientation`，让应用以任意方向
 铺满窗口（见[屏幕方向](#屏幕方向)）。返回手势和返回键本来就以 Android 13 的返回回调交给应用，应用也已经按 API 35 的要求 edge-to-edge 绘制。
 
+目标低于 API 33 的应用以返回键的形式收到返回手势，没有预测性返回动画。
+
 ### 最低 API 级别
 
 Android 包运行在 API 26（Android 8）及以上，这是 NSH 运行时支持的级别。应用的 [Java 库](#java-代码)需要更新的 Android 时，用
@@ -1360,6 +1362,9 @@ Rust 应用的包就是它的 runner：用你的 crate 构建，挂载好根组�
 打包后的应用把它的警告、错误以及 `console.log` 和 `console.info` 日志写入平台日志：macOS 和 iOS 上是统一日志，以应用的 id 为子系统（“控制台”
 应用，或 `log stream --predicate 'subsystem == "com.example.notes"'`），Android 上是 logcat，Windows 上是调试器输出，Linux
 上是标准错误，Web 上是浏览器控制台。参见[打包应用的日志](./dev-server-and-debugging.md#a-packaged-apps-logs)。
+
+除 Web 外，TSX 应用代码的报错以 bundle 中的位置写入日志。`nsh package` 会在包旁边写出 `<Name>-<target>.map`，用它可以换成源码位置；
+请随每个发布版本保存一份（[打包应用的报错](./dev-server-and-debugging.md#errors-from-a-packaged-app)）。
 
 ## 查找运行时
 

@@ -298,8 +298,8 @@ are `Restrict`, so out-of-range indices read in range as they do under wgpu. `ns
 encodes the layer for `nsh.js`'s `op_sh` as JSON: the program's key (its hash), both shaders, the block names, the
 words, the slots as `[word, kind]`, `animated`, `paused` and the optional `frameRate` of a fill.
 
-`nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on an `OffscreenCanvas` where there is
-one), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
+`nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on a `<canvas>` outside the
+document: Firefox copies an `OffscreenCanvas` through main memory), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
 corner of the shared canvas at its size times the device pixel ratio and zoom (at most 4096 a side), and the picture
 is copied on the GPU into the view's own `<canvas class="nsh-shader">` (`drawImage` of that corner), which is inserted
 first among the view's children and inherits its `border-radius`. The shared canvas fits the largest view that draws
@@ -397,7 +397,7 @@ Effects, transitions and page shaders sit on the same program, layer and rendere
   read back (`render::Readback`) only once a view in them changed since the last picture (`NshView::changed` stamps
   the view and every view it is in, `NshView::changes`, and a `ShaderInput` item stamps the shader's view; a shader's
   own frame only `redraw`s, which stamps the views it is in) or the whole window was asked to draw again
-  (`Surface::whole_change`: a video's frame, a native component, the theme), and given to the shader when their pixels
+  (`Surface::whole_change`: the theme, say), and given to the shader when their pixels
   changed. A shader reading `nsh.time` over still children reads them once
   (`shader.rs`'s `an_effect_reads_its_children_back_only_after_a_change`). The target and the CPU-readable bitmap
   they are read through, and the pixels, are kept while the size, the scale and the device stay; Direct2D maps the

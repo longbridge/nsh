@@ -396,6 +396,55 @@ fn hiding_and_showing_a_column_keeps_its_width_and_place() {
         .unwrap();
 }
 
+/// Columns whose keys change while the data stays: `f5` leaves the first out,
+/// `f6` swaps the two that are left.
+#[component]
+fn ColumnsChange() -> impl IntoElement {
+    let keys = signal(vec!["symbol", "last", "change"]);
+    on_key("f5", move |_| keys.set(vec!["last", "change"]));
+    on_key("f6", move |_| keys.set(vec!["change", "last"]));
+    data_table()
+        .h(px(120.0))
+        .columns(move || keys.get().into_iter().map(column).collect::<Vec<_>>())
+        .data(
+            DataTableRows::new(1)
+                .texts("symbol", ["AAPL"])
+                .texts("last", ["231.5"])
+                .texts("change", ["1.2"]),
+        )
+}
+
+#[test]
+fn native_cells_follow_their_columns_when_only_the_columns_change() {
+    let mut app = desktop(EngineConfig::new(
+        nsh_testing::windowed_root::<ColumnsChange>(),
+    ));
+    // The titles and the cells from left to right.
+    let shown = |app: &Headless| {
+        let mut texts: Vec<_> = ["symbol", "last", "change", "AAPL", "231.5", "1.2"]
+            .into_iter()
+            .filter_map(|t| {
+                let at = app
+                    .screen()
+                    .layout(&format!("text:{t}"))
+                    .ok()??
+                    .bounds
+                    .origin;
+                Some(((at.y.0 as i32, at.x.0 as i32), t))
+            })
+            .collect();
+        texts.sort_unstable();
+        texts.into_iter().map(|(_, t)| t).collect::<Vec<_>>()
+    };
+    app.wait_for("AAPL").unwrap();
+    app.press_key("f5").unwrap();
+    app.settle();
+    assert_eq!(shown(&app), ["last", "change", "231.5", "1.2"]);
+    app.press_key("f6").unwrap();
+    app.settle();
+    assert_eq!(shown(&app), ["change", "last", "1.2", "231.5"]);
+}
+
 /// [`Quotes`] in a page that `id:toggle` hides with `display: none` and
 /// shows again, as an app keeps a visited page alive.
 #[component]
@@ -934,6 +983,60 @@ fn copying_a_range_over_the_row_limit_keeps_every_selected_column() {
     assert!(text.ends_with("\t\t99998\nlast copied\t\t99999"));
     // There are 99,999 row separators and one newline inside a quoted cell.
     assert_eq!(text.matches('\n').count(), 100_000);
+}
+
+#[component]
+fn CopyWindow() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    for (key, row, column) in [
+        ("f5", Some(1), None),
+        ("f6", Some(2), None),
+        ("f7", Some(4), None),
+        ("f8", None, Some(2)),
+    ] {
+        on_key(key, move |_| {
+            let api = table.api::<DataTableApi>().unwrap();
+            let mut selection = DataTableSelection::default();
+            selection.row = row;
+            selection.column = column;
+            api.select(Some(selection));
+            api.copy();
+        });
+    }
+    let mut last = column("last");
+    last.fixed = nsh_base::data_table::ColumnFixed::Right;
+    let mut hidden = column("hidden");
+    hidden.hidden = true;
+    data_table()
+        .component_ref(&table)
+        .h(px(120.0))
+        .row_selectable(true)
+        .column_selectable(true)
+        .columns(vec![last, hidden, column("first")])
+        .row_count(100_001u32)
+        .data_start(2)
+        .data(
+            DataTableRows::new(2)
+                .texts("first", ["a\t\"b\"\r\nc", "d"])
+                .texts("hidden", ["skip", "skip"])
+                .numbers("last", [1.0, 2.0]),
+        )
+}
+
+#[test]
+fn copying_rows_and_columns_keeps_raw_fields_and_gaps_outside_the_window() {
+    let mut app = start::<CopyWindow>();
+    for (key, expected) in [("f5", "\t"), ("f6", "a\t\"b\"\r\nc\t1"), ("f7", "\t")] {
+        app.set_clipboard(None);
+        app.press_key(key).unwrap();
+        assert_eq!(app.screen().clipboard(), Some(expected));
+    }
+    app.press_key("f8").unwrap();
+    let screen = app.screen();
+    let copied = screen.clipboard().unwrap();
+    let tail = copied.strip_prefix("\n\na\t\"b\"\r\nc\nd").unwrap();
+    assert_eq!(tail.len(), 100_000 - 4);
+    assert!(tail.bytes().all(|b| b == b'\n'));
 }
 
 /// Cells and ranges select; column `a` is fixed to the right, so the

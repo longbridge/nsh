@@ -320,6 +320,12 @@ pub(crate) fn takes(
 /// Imagination's PCI vendor id.
 const IMAGINATION: u32 = 0x1010;
 
+/// The most buffers and textures the live bind groups of a device hold.
+///
+/// Direct3D 12 allocates a descriptor heap this large when the device opens
+/// (default: a million, 32 to 64 MB); the other backends ignore it.
+pub(crate) const NON_SAMPLER_BINDINGS: u32 = 65_536;
+
 /// Whether `adapter` is Vulkan on a PowerVR GPU whose driver opens a device
 /// fine and then dereferences a null pointer inside `vkQueueSubmit`, taking
 /// the app's main thread with it: the low-end Rogue GE8xxx parts (GE8300,
@@ -394,10 +400,8 @@ impl Renderer {
             if trying_vulkan && let Some(guard) = &vulkan_guard {
                 guard.begin_vulkan(&info);
             }
-            // Direct3D 12 allocates a descriptor heap this large when the
-            // device opens (default: a million); other backends ignore it.
             let required_limits = wgpu::Limits {
-                max_non_sampler_bindings: 65_536,
+                max_non_sampler_bindings: NON_SAMPLER_BINDINGS,
                 ..wgpu::Limits::downlevel_webgl2_defaults()
             }
             .using_resolution(adapter.limits());
@@ -1292,7 +1296,10 @@ impl ShaderView {
         if elapsed >= duration || self.collapsed() || !self.has_input(ShaderInput::To) {
             return false;
         }
-        self.transition = Some((now - (duration - elapsed), duration));
+        // A clock may not reach back past the computer's start (Windows): a
+        // longer run starts over.
+        let since = now.checked_sub(duration - elapsed).unwrap_or(now);
+        self.transition = Some((since, duration));
         self.backwards = !self.backwards;
         self.to_held = !self.to_held;
         self.dirty = true;
@@ -2862,6 +2869,37 @@ mod tests {
         let end = start + Duration::from_millis(1500);
         assert!(!view.replaces_children(end), "it ended");
         assert!(!view.has_input(ShaderInput::From));
+    }
+
+    #[test]
+    fn crossfade_to_transparent_stays_premultiplied() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(1.0), px(1.0)), 1.0);
+        let Some(crossfade) = nsh_core::shader::crossfade() else {
+            eprintln!("no cross-fade: skipped");
+            return;
+        };
+        let fade =
+            ShaderLayer::new(crossfade, &[], &mut Vec::new()).with_role(ShaderRole::Transition);
+        view.set_layer(Some(Arc::new(fade)));
+        let start = Instant::now();
+        view.set_input(
+            &renderer,
+            ShaderInput::From,
+            Some((&[255, 255, 255, 255], 1, 1, 4)),
+        );
+        view.set_input(&renderer, ShaderInput::To, Some((&[0, 0, 0, 0], 1, 1, 4)));
+        view.start_transition(Duration::from_millis(1000), start);
+        let f = frame_at(&mut view, &renderer, start + Duration::from_millis(500));
+        let p = pixel(&f, 0, 0);
+        assert!(
+            p.iter().all(|c| (120..=135).contains(c)),
+            "expected premultiplied halfway fade near [128, 128, 128, 128], got {p:?}"
+        );
     }
 
     #[test]

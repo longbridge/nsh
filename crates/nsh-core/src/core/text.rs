@@ -3,6 +3,11 @@
 use super::*;
 
 impl<M: TextEngine> Core<M> {
+    #[inline]
+    pub(super) fn merge_paint_spans(&self) -> bool {
+        self.text_engine.shapes_across_paint_spans()
+    }
+
     pub(super) fn text_cx(&mut self, layout: LayoutId) -> &mut TextContext<M::Prepared> {
         match self.layout.get_node_context_mut(layout) {
             Some(LeafContext::Text(cx)) => cx,
@@ -436,6 +441,7 @@ impl<M: TextEngine> Core<M> {
             .layout
             .expect("text block has layout");
         let colors_at_draw = self.text_engine.draws_colors_from_text();
+        let merge_paint_spans = self.text_engine.shapes_across_paint_spans();
         let cx = self.text_cx(layout);
         cx.deferred = deferred;
         cx.spacers = spacers;
@@ -485,8 +491,9 @@ impl<M: TextEngine> Core<M> {
         }
         cx.metadata_changed = false;
         let can_overflow = cx.text.no_wrap || text.no_wrap;
-        let same_layout =
-            cx.text.layout_eq(&text) && cx.alignments == alignments && cx.options == options;
+        let same_layout = cx.text.layout_eq_for(&text, merge_paint_spans)
+            && cx.alignments == alignments
+            && cx.options == options;
         let old_options = cx.options;
         cx.alignments = alignments;
         cx.options = options;
@@ -511,7 +518,8 @@ impl<M: TextEngine> Core<M> {
             p.reset();
         }
         if !same_layout {
-            cx.layout_hash = text_layout_hash(&cx.alignments, &cx.text, &cx.options);
+            cx.layout_hash =
+                text_layout_hash(&cx.alignments, &cx.text, &cx.options, merge_paint_spans);
             let measured_in = cx.cache.take().map(|(width, _)| width);
             cx.baseline = None;
             cx.estimated_at = 0;
@@ -927,6 +935,7 @@ impl<M: TextEngine> Core<M> {
             return false;
         }
         let (block_id, created, block_layout) = (block.id, block.created, block.layout);
+        let hidden = created && self.displays_none(key);
         let width = block_layout.and_then(|l| self.text_cx(l).attachment_width);
         let old = self.nodes[key as usize]
             .rare
@@ -953,11 +962,7 @@ impl<M: TextEngine> Core<M> {
             }
             if created && (dirty || new) {
                 // Its own frame follows the text; its subtree's now.
-                let children = std::mem::take(&mut self.nodes[a as usize].children);
-                for &child in &children {
-                    self.emit_frames(child);
-                }
-                self.nodes[a as usize].children = children;
+                self.emit_attachment_frames(a, hidden);
             }
         }
         // Views that left the block and were not moved natively elsewhere.
@@ -1025,11 +1030,7 @@ impl<M: TextEngine> Core<M> {
             }
             resized = true;
             if self.nodes[a as usize].created {
-                let children = std::mem::take(&mut self.nodes[a as usize].children);
-                for &child in &children {
-                    self.emit_frames(child);
-                }
-                self.nodes[a as usize].children = children;
+                self.emit_attachment_frames(a, false);
             }
         }
         self.nodes[key as usize].set_rare(attached, |r| &mut r.attached);

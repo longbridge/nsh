@@ -22,6 +22,45 @@ fn cell(text: &str) -> TableCell {
 }
 
 #[test]
+fn later_inline_declarations_win_at_equal_priority() {
+    let html = "<p style='display:none;display:block'>one</p>\
+                <p style='display:block; DISPLAY: none'>two</p>\
+                <p style='display:none !important; display:block'>three</p>\
+                <p style='display:none!important; display:block !IMPORTANT'>four</p>";
+    assert_eq!(doc(html), [p(vec![t("one")]), p(vec![t("four")])]);
+}
+
+#[test]
+fn unsupported_inline_styles_keep_the_usable_fallback() {
+    let html = concat!(
+        "<p><span style='color:#ff0000;color:color(display-p3 1 0 0)'>red</span>",
+        "<img src='x' style='width:100px;width:calc(100% - 1px);height:40px;height:var(--h)!important'></p>"
+    );
+    assert_eq!(
+        doc(html),
+        [p(vec![
+            Inline::TextStyle {
+                content: vec![t("red")],
+                color: Some("#ff0000".into()),
+            },
+            sized("x", pt(100.0), pt(40.0)),
+        ])]
+    );
+    let html = concat!(
+        "<p style='text-align:center;text-align:-webkit-center'>center</p>",
+        "<p style='display:none;display:bogus'>hidden</p>",
+        "<p style='display:block!important;display:none'>shown</p>"
+    );
+    assert_eq!(
+        aligns(&doc(html)),
+        [
+            ("center".into(), ColumnAlign::Center),
+            ("shown".into(), ColumnAlign::None)
+        ]
+    );
+}
+
+#[test]
 fn paragraphs_and_containers() {
     assert_eq!(
         doc("<p>One</p><p>Two</p>"),
@@ -322,6 +361,13 @@ fn task_lists() {
     assert_eq!(states, vec![Some(true), Some(false), Some(false), None]);
     assert_eq!(items[0].children, vec![p(vec![t("done")])]);
     assert_eq!(items[2].children, vec![p(vec![t("in p")])]);
+}
+
+#[test]
+fn hidden_code_annotations_are_omitted() {
+    let html = "<pre><span hidden>01</span>a<br hidden><span style='display:none'>x</span>\
+                <br><code>b<span aria-hidden='true'>!</span></code></pre>";
+    assert_eq!(Parser::new().html(html).plain_text(), "a\nb");
 }
 
 #[test]
@@ -904,4 +950,30 @@ fn an_aligned_paragraph_serializes_its_alignment() {
     let json = serde_json::to_value(doc("<p align=\"center\">A</p><p>B</p>")).unwrap();
     assert_eq!(json[0]["align"], "center");
     assert!(json[1].get("align").is_none());
+}
+
+/// One wide row does not fill every other with as many empty cells: a row
+/// that misses many stays short, and all that is written is kept.
+#[test]
+fn a_very_wide_row_leaves_the_others_short() {
+    let cells = |source: &str| -> Vec<Vec<usize>> {
+        let [Block::Table(t)] = &doc(source)[..] else {
+            panic!("one table");
+        };
+        t.rows
+            .iter()
+            .map(|row| row.iter().map(TableCell::span).collect())
+            .collect()
+    };
+    let table = |wide: usize| {
+        let wide = "<td colspan=\"64\"></td>".repeat(wide);
+        format!("<table><tr>{wide}</tr><tr><td>a</td><td>b</td></tr></table>")
+    };
+    assert_eq!(cells(&table(1)), [vec![64], vec![1; 64]]);
+    assert_eq!(cells(&table(2)), [vec![64, 64], vec![1, 1]]);
+    // 6,400 columns in 5,000 rows, from 100 KB.
+    let wide = "<td colspan=\"64\"></td>".repeat(100);
+    let rows = "<tr><td>a</td></tr>".repeat(5_000);
+    let read = cells(&format!("<table><tr>{wide}</tr>{rows}</table>"));
+    assert_eq!(read.iter().map(Vec::len).sum::<usize>(), 5_100);
 }

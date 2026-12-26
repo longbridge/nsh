@@ -933,15 +933,19 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
                     if room(e.position.y) {
                         return;
                     }
-                    // A Mod-click on the definition link keeps the caret where
-                    // it is.
-                    if down.on_definition_link(e.position, e.modifiers, e.clicks) {
-                        down.focus();
-                    } else {
-                        down.press(e.position, e.page_position, e.modifiers, e.clicks);
-                    }
-                    down.text_press(e.position, e.page_position, e.modifiers, e.clicks);
-                    down.definition_press(e.position, e.modifiers, e.clicks);
+                    let (at, page) = (e.position, e.page_position);
+                    let (modifiers, clicks) = (e.modifiers, e.clicks);
+                    down.after_composition(move |ed| {
+                        // A Mod-click on the definition link keeps the caret
+                        // where it is.
+                        if ed.on_definition_link(at, modifiers, clicks) {
+                            ed.focus();
+                        } else {
+                            ed.press(at, page, modifiers, clicks);
+                        }
+                        ed.text_press(at, page, modifiers, clicks);
+                        ed.definition_press(at, modifiers, clicks);
+                    });
                 }
             }
         })
@@ -955,13 +959,11 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
                 if room(e.position.y) {
                     return;
                 }
-                tap.tap(e.position, e.page_position, e.clicks);
-                tap.text_press(
-                    e.position,
-                    e.page_position,
-                    Default::default(),
-                    e.clicks.max(1),
-                );
+                let (at, page, clicks) = (e.position, e.page_position, e.clicks);
+                tap.after_composition(move |ed| {
+                    ed.tap(at, page, clicks);
+                    ed.text_press(at, page, Default::default(), clicks.max(1));
+                });
             }
         })
         // A long press selects the word under the finger (touch screens;
@@ -972,7 +974,8 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
                 if let EventPayload::Press(e) = p
                     && !room(e.position.y)
                 {
-                    long.long_press(e.position, e.page_position);
+                    let (at, page) = (e.position, e.page_position);
+                    long.after_composition(move |ed| ed.long_press(at, page));
                 }
             })
         })
@@ -1471,6 +1474,13 @@ fn spans(ed: Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<A
             }
             out.push(el.into_element());
         }
+    }
+    if content.cut {
+        let mark = text(super::display::CUT_MARK);
+        out.push(
+            mark.text_color(move || theme().muted_foreground)
+                .into_element(),
+        );
     }
     if content.folded {
         let ed = ed.clone();

@@ -138,7 +138,8 @@ keeps `columns` in sync with that event: passing the previous input sequence aga
 
 The header window lists definition indexes, not column identities. A retained index can point at a different
 key. Its title and controls are rebuilt when the key, title, alignment, sortability or resize setting changes,
-not for width changes alone.
+not for width changes alone. The texts of native cells follow `Dt::columns_rev`, which moves when the sequence of
+keys changes: hovers, selections and width drags read no text again, nor do widths the app writes back.
 
 ## Hidden columns
 
@@ -242,7 +243,7 @@ methods the ref's. Deliberate differences:
 - The sort cycle is unsorted, ascending, descending (gpui-component's starts descending): the order users expect.
 - `onColumnResize` reports the column's key and width at every step of a drag (gpui-component sends every width,
   keyless, once at the end).
-- `onLoadMore` fires once per number of rows and waits while `loading` (gpui-component's `load_more` comes again on
+- `onLoadMore` fires once until the number of rows changes, as `List`'s, and waits while `loading` (gpui-component's `load_more` comes again on
   every range change, for the delegate to guard).
 - One `onSelectionChange` with `{ selection }`, a `{ row?, column? }` or `null`, replaces `SelectRow` / `SelectColumn` / `SelectCell` /
   `ClearSelection`; the arrow keys skip columns that do not select (gpui-component's land on them).
