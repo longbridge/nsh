@@ -79,10 +79,14 @@ pub enum Error {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Config {
-    /// The app's id: what finds the installed app ([`install`]). A manifest
-    /// and the package it names may carry another id (an app moved to a new
-    /// one): the manifest's signature is what binds an update to the app.
+    /// The app's id: what finds the installed app ([`install`]), and the id
+    /// its manifests carry.
     pub id: String,
+    /// The id its manifests may carry instead: `nsh.json`'s, when this
+    /// package has another (`nsh package --id`, or an Android application id
+    /// made from it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_id: Option<String>,
     /// The running version.
     pub version: String,
     /// The app's display name (`nsh.json` `"name"`), which the built-in
@@ -125,6 +129,9 @@ pub struct Config {
     /// HTTP permission for the manifest selected by this check only.
     #[serde(skip)]
     runtime_http: Option<RuntimeHttp>,
+    /// The channel selected for this check ([`Config::channel`]).
+    #[serde(skip)]
+    selected_channel: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,6 +430,7 @@ impl Config {
             url: Some(url.to_owned()),
             channels: BTreeMap::new(),
             runtime_http,
+            selected_channel: None,
             ..self.clone()
         })
     }
@@ -443,6 +451,7 @@ impl Config {
             url: Some(url.clone()),
             channels: BTreeMap::new(),
             runtime_http: None,
+            selected_channel: Some(name.to_owned()),
             ..self.clone()
         })
     }
@@ -467,7 +476,9 @@ impl Config {
 
     /// What the manifest offers this machine (`platform`: [`platform`]), if
     /// it is newer than the running version. Fails on a bad signature, a
-    /// manifest for another app, or a URL that is not HTTPS.
+    /// manifest of another app (unless it [replaces](Manifest::replaces) this
+    /// one) or of another [channel](Manifest::channel), or a URL that is not
+    /// HTTPS.
     ///
     /// On Android, passing `"android"` (what [`platform`] returns) checks
     /// `android-<arch>` first and falls back to `"android"`; passing an
@@ -514,6 +525,7 @@ impl Config {
     ) -> Result<Option<Available>, Error> {
         self.need_source()?;
         let parsed = self.open(manifest, signature)?;
+        self.is_for_this_app(&parsed)?;
         let mut version = semver::Version::parse(&parsed.version)
             .map_err(|e| Error::Manifest(format!("version {:?}: {e}", parsed.version)))?;
         let mut current =
@@ -579,6 +591,12 @@ impl Config {
         }
         self.need_source()?;
         let parsed = self.open(manifest, signature)?;
+        self.is_for_this_app(&parsed)?;
+        if !self.is_own_id(&parsed.id) {
+            // The app moved to a new id with a new app: a package of that
+            // one does not run here.
+            return Ok(None);
+        }
         let allow_http = self.runtime_http == Some(RuntimeHttp::Package)
             || self.packages.as_ref().is_some_and(|p| p.allow_http);
         self.offered_package(parsed, running_build, host, allow_http)
@@ -736,9 +754,29 @@ impl Config {
         }
     }
 
-    /// The manifest, its signature checked. Its id is not checked against
-    /// the app's: an update may move the app to a new id or name, and the
-    /// signature, with the manifest's URL, decides what installs.
+    /// Whether `id` is this app's: the package's, or the one of the app it
+    /// was made from.
+    fn is_own_id(&self, id: &str) -> bool {
+        id == self.id || self.manifest_id.as_deref() == Some(id)
+    }
+
+    /// Fails for a manifest of another app: a key may sign the manifests of
+    /// several.
+    fn is_for_this_app(&self, manifest: &Manifest) -> Result<(), Error> {
+        if self.is_own_id(&manifest.id) || manifest.replaces.iter().any(|old| self.is_own_id(old)) {
+            return Ok(());
+        }
+        let id = self.manifest_id.as_ref().unwrap_or(&self.id);
+        Err(Error::Manifest(format!(
+            "the manifest is {:?}'s, not {id:?}'s, and does not say it replaces it (nsh.json \
+             \"updater\": {{ \"replaces\" }})",
+            manifest.id
+        )))
+    }
+
+    /// The manifest, its signature and its channel checked. One that names
+    /// no channel, as every manifest did before they could, is taken from
+    /// any source; whose app it is, the caller checks.
     fn open(&self, manifest: &[u8], signature: Option<&[u8]>) -> Result<Manifest, Error> {
         if let Some(key) = &self.public_key {
             let signature =
@@ -747,6 +785,17 @@ impl Config {
         }
         let parsed: Manifest =
             serde_json::from_slice(manifest).map_err(|e| Error::Manifest(e.to_string()))?;
+        if let Some(channel) = &parsed.channel
+            && self.selected_channel.as_ref() != Some(channel)
+        {
+            return Err(Error::Manifest(format!(
+                "the manifest is of the channel {channel:?}, not {}",
+                match &self.selected_channel {
+                    Some(name) => format!("{name:?}"),
+                    None => "the app's default source".to_owned(),
+                }
+            )));
+        }
         Ok(parsed)
     }
 }
@@ -764,8 +813,19 @@ pub fn version_at_least(have: &str, needs: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct Manifest {
-    /// The app's id.
+    /// The app's id. An app of another id refuses the manifest, unless
+    /// `replaces` names it.
     pub id: String,
+    /// Ids the app had before (`nsh.json` `"updater": { "replaces" }`):
+    /// apps installed under them take this manifest and move to `id`.
+    /// Omitted when empty; older runtimes take a manifest of any id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaces: Vec<String>,
+    /// The channel it is published to (`nsh update-manifest --channel`):
+    /// only a check of that channel takes it. Omitted for one that any
+    /// source may serve; older runtimes ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     /// The version it offers.
     pub version: String,
     /// What changed, for the app to show.
@@ -1641,18 +1701,126 @@ mod tests {
         );
     }
 
+    /// `latest.json` with the fields of `extra` added or replaced.
+    fn manifest_with(extra: serde_json::Value) -> Vec<u8> {
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&manifest("2.0.0", "https://x.dev/a.tar.gz")).unwrap();
+        for (key, field) in extra.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+        serde_json::to_vec(&value).unwrap()
+    }
+
+    fn found(config: &Config, manifest: &[u8]) -> Result<Option<String>, Error> {
+        let signature = signed(manifest);
+        config
+            .check(manifest, Some(signature.as_bytes()), "linux-x86_64")
+            .map(|found| found.map(|a| a.version))
+    }
+
+    /// One key may sign several apps' manifests: an app takes its own, and
+    /// one that says it replaces it (an app moved to a new id).
     #[test]
-    fn a_manifest_of_another_id_is_taken_plain_http_is_refused() {
-        // An app moving to a new id: the signature binds, not the id.
-        let other = manifest("2.0.0", "https://x.dev/a.tar.gz");
-        let other = String::from_utf8(other)
-            .unwrap()
-            .replace("com.example.app", "com.other");
-        let found = config()
-            .check(other.as_bytes(), None, "linux-x86_64")
-            .unwrap()
-            .unwrap();
-        assert_eq!(found.version, "2.0.0");
+    fn only_the_apps_own_manifest_is_taken() {
+        let app = with_channels(&[]);
+        let own = manifest_with(serde_json::json!({}));
+        assert_eq!(found(&app, &own).unwrap().as_deref(), Some("2.0.0"));
+        let other = manifest_with(serde_json::json!({ "id": "com.other" }));
+        let error = found(&app, &other).unwrap_err().to_string();
+        assert!(
+            error.contains("the manifest is \"com.other\"'s, not \"com.example.app\"'s"),
+            "{error}"
+        );
+        let elsewhere = manifest_with(
+            serde_json::json!({ "id": "com.other", "replaces": ["com.example.older"] }),
+        );
+        assert!(found(&app, &elsewhere).is_err());
+        let moved = manifest_with(serde_json::json!({
+            "id": "com.other", "replaces": ["com.example.older", "com.example.app"]
+        }));
+        assert_eq!(found(&app, &moved).unwrap().as_deref(), Some("2.0.0"));
+        // Unsigned manifests, from GitHub, too.
+        assert!(config().check(&other, None, "linux-x86_64").is_err());
+
+        // Packages are checked by the same rule; one of the new id is not
+        // offered to the old app, which could not run it.
+        let app = takes_packages();
+        let package = |extra: serde_json::Value| {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&package_manifest(13, "0.1.0")).unwrap();
+            for (key, field) in extra.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            let bytes = serde_json::to_vec(&value).unwrap();
+            app.check_package(&bytes, None, 12, &runtime_only())
+        };
+        assert!(package(serde_json::json!({})).unwrap().is_some());
+        assert!(package(serde_json::json!({ "id": "com.other" })).is_err());
+        let moved = serde_json::json!({ "id": "com.other", "replaces": ["com.example.app"] });
+        assert_eq!(package(moved).unwrap(), None);
+    }
+
+    /// A package built with an id of its own (`--id`, an Android application
+    /// id) takes the manifests of the app it was made from.
+    #[test]
+    fn a_package_with_its_own_id_takes_its_apps_manifest() {
+        let mut config = with_channels(&[]);
+        config.id = "com.example.app.beta".into();
+        let own = manifest_with(serde_json::json!({}));
+        assert!(found(&config, &own).is_err());
+        config.manifest_id = Some("com.example.app".into());
+        assert_eq!(found(&config, &own).unwrap().as_deref(), Some("2.0.0"));
+        // Or manifests of its own, which its packages (`.nshpkg`) need: they
+        // run only under the id of the installed app.
+        let its_own = manifest_with(serde_json::json!({ "id": "com.example.app.beta" }));
+        assert_eq!(found(&config, &its_own).unwrap().as_deref(), Some("2.0.0"));
+        let other = manifest_with(serde_json::json!({ "id": "com.other" }));
+        assert!(found(&config, &other).is_err());
+        let read = Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap();
+        assert_eq!(read, config);
+    }
+
+    /// A manifest published to a channel is taken from that channel only;
+    /// one that names none, as all did before, from any source.
+    #[test]
+    fn a_channels_manifest_is_taken_from_that_channel_only() {
+        let config = with_channels(&[
+            ("beta", "https://dl.example.com/beta/latest.json"),
+            ("nightly", "https://dl.example.com/nightly/latest.json"),
+        ]);
+        let beta = config.channel("beta").unwrap();
+        let nightly = config.channel("nightly").unwrap();
+        let unnamed = manifest_with(serde_json::json!({}));
+        for source in [&config, &beta, &nightly] {
+            assert_eq!(found(source, &unnamed).unwrap().as_deref(), Some("2.0.0"));
+        }
+        let to_beta = manifest_with(serde_json::json!({ "channel": "beta" }));
+        assert_eq!(found(&beta, &to_beta).unwrap().as_deref(), Some("2.0.0"));
+        let error = found(&config, &to_beta).unwrap_err().to_string();
+        assert!(
+            error.contains("of the channel \"beta\", not the app's default source"),
+            "{error}"
+        );
+        assert!(found(&nightly, &to_beta).is_err());
+    }
+
+    /// A manifest without the newer fields is written as before, so older
+    /// runtimes and tools read what they did.
+    #[test]
+    fn a_plain_manifest_has_no_new_fields() {
+        let mut plain = Manifest::default();
+        plain.id = "com.example.app".into();
+        plain.version = "1.0.0".into();
+        assert_eq!(
+            serde_json::to_string(&plain).unwrap(),
+            r#"{"id":"com.example.app","version":"1.0.0","platforms":{}}"#
+        );
+        let config = serde_json::to_value(with_channels(&[])).unwrap();
+        assert!(config.get("manifestId").is_none());
+    }
+
+    #[test]
+    fn plain_http_archives_are_refused() {
         let plain = manifest("2.0.0", "http://x.dev/a.tar.gz");
         assert!(config().check(&plain, None, "linux-x86_64").is_err());
     }

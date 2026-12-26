@@ -25,6 +25,11 @@ in `crates/nsh-core/src/runtime/updater.rs`, the toolchain's side in `crates/nsh
    Play Store link keeps Play Store users on the Play Store.
    With `{ channel }` it reads that channel's manifest instead (`Config::channel`); a name the asset does not declare
    rejects before any request.
+   A manifest is this app's when its `id`, or one its `replaces` names, is `Config::id` or `Config::manifest_id`
+   (`nsh.json`'s id, written when the package has another: `--id`, an Android application id made from it)
+   (`Config::is_for_this_app`). One with a `channel` is taken only by a check of that channel, not from the default
+   source or a runtime feed (`Config::open`). Manifests without these fields, from an earlier `nsh`, pass as before when
+   they carry the app's id; runtimes older than the fields ignore them.
 4. `downloadUpdate` streams the asset into `<data dir>/updates/download-<sha256>.part` (resuming an existing partial
    with HTTP `Range`), checks its size and SHA-256 (and ZIP/APK structure on Android via `nsh_updater::apk::validate_apk`),
    and renames it to `download-<sha256>`. When `Available::delta`
@@ -156,7 +161,9 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
   manifest at run time, which the user chooses in its settings. `"channels"` keeps the choice of *where* in the
   package: the code passes a name, `Config::channel` looks it up, and every channel needs HTTPS and `publicKey` as
   `url` does. Only the source changes, so the id, the signature and the newer-version check hold on every channel,
-  and leaving one never downgrades. `checkForPackage` reads only the default source, unless the app opts in to
+  and leaving one never downgrades. The manifest names its channel (`nsh update-manifest --channel`) only when asked to:
+  a stable release is often the same signed file in every channel, and a beta moved to the default source must be
+  written again without it. `checkForPackage` reads only the default source, unless the app opts in to
   runtime feeds (below).
 - **Runtime feeds are an opt-in exception** (#3298). A build serving several self-hosted servers learns the feed
   at run time. `updater.source: "runtime"` lets `checkForUpdate({ url })` and `checkForPackage({ url })` name the
@@ -180,6 +187,9 @@ outside its own resources sets an empty `Bundle::updater_config` itself. `runnin
 - **Signing.** `SHA-256` in the manifest does not help if the host is compromised, since the manifest comes from the
   same place. A custom host therefore needs `publicKey`; GitHub may have one. The signature has its own context, so a
   signature over a manifest is not valid as anything else signed by a `nsh keygen` key, or the other way around.
+- **An app that moves to a new id says so.** `nsh.json` `"updater": { "replaces" }` lists every id it had, not only the
+  last, since an installed app may skip releases; it goes into each manifest, where the signature covers it. A package
+  (`.nshpkg`) of the new id is not offered to the old app (`check_package`), which could not run it.
 - **`releases/latest/download/`, not the GitHub API.** No 60 requests per hour limit, and it skips drafts and
   prereleases. The archives' relative URLs resolve next to it, so they follow the newest release too: one published
   between a check and its download moves them to a release without those files. GitHub releases therefore write
