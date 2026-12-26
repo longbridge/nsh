@@ -143,6 +143,8 @@ struct State {
     top: usize,
     bottom: usize,
     cursor_visible: bool,
+    /// The character printed last, which REP repeats.
+    last: Option<char>,
     auto_wrap: bool,
     modes: TerminalModes,
     events: Vec<TerminalEmulatorEvent>,
@@ -175,6 +177,7 @@ impl VtEmulator {
                 top: 0,
                 bottom: rows - 1,
                 cursor_visible: true,
+                last: None,
                 auto_wrap: true,
                 modes: TerminalModes::default(),
                 events: Vec::new(),
@@ -579,6 +582,7 @@ impl Perform for State {
             };
         }
         self.check_row(y);
+        self.last = Some(ch);
         if self.x + width >= self.cols {
             self.x = self.cols - 1;
             self.wrap_pending = true;
@@ -670,6 +674,15 @@ impl Perform for State {
             ([], 'X') => {
                 let (x, y) = (self.x, self.y);
                 self.erase(y, x, x + n);
+            }
+            ([], 'b') => {
+                // The character printed last again, `n` times: a screen of
+                // it at most, as in xterm.
+                if let Some(ch) = self.last {
+                    for _ in 0..n.min(self.cols * self.rows) {
+                        self.print(ch);
+                    }
+                }
             }
             ([], '@') => {
                 // Cells from the cursor move right; those past the last
@@ -893,6 +906,22 @@ mod tests {
         let mut t = term(5, 2);
         t.feed(b"hello\r\nworld\x1b[1;3H\x1b[K\x1b[2;2H\x1b[1P");
         assert_eq!(screen(&t), ["he", "wrld"]);
+    }
+
+    #[test]
+    fn repeats_the_last_character() {
+        // How ncurses draws a rule with `TERM=xterm-256color`.
+        let mut t = term(8, 2);
+        t.feed(b"-\x1b[5b|");
+        assert_eq!(screen(&t), ["------|", ""]);
+        // Printed as if sent again: in the style of now, wrapping.
+        t.feed(b"\x1b[31m\x1b[b\x1b[2b");
+        assert_eq!(screen(&t), ["------||", "||"]);
+        assert_eq!(t.line(1).runs[0].style.fg, Some(TerminalColor::Indexed(1)));
+        // Nothing printed yet: nothing to repeat.
+        let mut t = term(8, 1);
+        t.feed(b"\x1b[5b");
+        assert_eq!(screen(&t), [""]);
     }
 
     #[test]
