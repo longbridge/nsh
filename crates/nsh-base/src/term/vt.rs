@@ -449,6 +449,24 @@ impl State {
         self.wrap_pending = false;
     }
 
+    /// The row `n` above the cursor: the scroll region's first at most,
+    /// from inside it or below it.
+    fn up(&self, n: usize) -> usize {
+        let top = if self.y >= self.top { self.top } else { 0 };
+        self.y.saturating_sub(n).max(top)
+    }
+
+    /// The row `n` below the cursor: the scroll region's last at most,
+    /// from inside it or above it.
+    fn down(&self, n: usize) -> usize {
+        let last = if self.y <= self.bottom {
+            self.bottom
+        } else {
+            self.rows - 1
+        };
+        (self.y + n).min(last)
+    }
+
     fn erase(&mut self, y: usize, from: usize, to: usize) {
         let to = to.min(self.cols);
         if from >= to {
@@ -691,12 +709,14 @@ impl Perform for State {
         }
         let n = arg(params, 0, 1);
         match (intermediates, action) {
-            ([], 'A') => self.goto(self.x, self.y.saturating_sub(n)),
-            ([], 'B' | 'e') => self.goto(self.x, self.y + n),
+            ([], 'A') => self.goto(self.x, self.up(n)),
+            ([], 'B') => self.goto(self.x, self.down(n)),
+            // Unlike `B`, a place on the screen: no margin stops it.
+            ([], 'e') => self.goto(self.x, self.y + n),
             ([], 'C' | 'a') => self.goto(self.x + n, self.y),
             ([], 'D') => self.goto(self.x.saturating_sub(n), self.y),
-            ([], 'E') => self.goto(0, self.y + n),
-            ([], 'F') => self.goto(0, self.y.saturating_sub(n)),
+            ([], 'E') => self.goto(0, self.down(n)),
+            ([], 'F') => self.goto(0, self.up(n)),
             ([], 'G' | '`') => self.goto(n - 1, self.y),
             ([], 'd') => self.goto(self.x, n - 1),
             ([], 'H' | 'f') => self.goto(arg(params, 1, 1) - 1, n - 1),
@@ -1016,6 +1036,29 @@ mod tests {
         let mut t = term(5, 2);
         t.feed(b"shell\x1b[?1049h\x1b[2Jvim\x1b[?1049l");
         assert_eq!(screen(&t)[0], "shell");
+    }
+
+    #[test]
+    fn cursor_moves_stop_at_the_scroll_region() {
+        let at = |t: &VtEmulator| t.cursor().map(|c| (c.col, c.row)).unwrap();
+        let mut t = term(4, 6);
+        // A status line under the region, as a package manager's progress.
+        t.feed(b"\x1b[6;1Hbar\x1b[2;5r\x1b[3;2H\x1b[99B");
+        assert_eq!(at(&t), (1, 4));
+        t.feed(b"\x1b[99A");
+        assert_eq!(at(&t), (1, 1));
+        t.feed(b"\x1b[9E");
+        assert_eq!(at(&t), (0, 4));
+        t.feed(b"\x1b[9F");
+        assert_eq!(at(&t), (0, 1));
+        // From outside it, up to the screen's edges.
+        t.feed(b"\x1b[6;1H\x1b[9B");
+        assert_eq!(at(&t), (0, 5));
+        t.feed(b"\x1b[1;1H\x1b[9A");
+        assert_eq!(at(&t), (0, 0));
+        // A place names a row of the screen.
+        t.feed(b"\x1b[6d");
+        assert_eq!(at(&t), (0, 5));
     }
 
     #[test]
