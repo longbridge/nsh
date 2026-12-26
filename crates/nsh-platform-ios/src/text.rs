@@ -11,10 +11,10 @@ use nsh_platform_apple::{
     core_text::{
         DeviceScale, TruncationGrowthCache, background_key, clamped_last_line, decoration_key,
         ellipsis_key, ellipsis_reaching_past, ellipsis_token, fixed_line_tops,
-        is_near_natural_line_height, line_ends_paragraph, line_metrics, measure_last_line_deficit,
-        paragraph_is_rtl, placed_line_ascent, reaches_past, segment_content_end, slant_fallbacks,
-        starts_rtl, strikethrough_key, strut_baseline, styled_face, trimmed_line_width,
-        truncated_line_growth, truncated_line_x, underline_key,
+        is_near_natural_line_height, line_ends_at_break, line_ends_paragraph, line_metrics,
+        measure_last_line_deficit, paragraph_is_rtl, placed_line_ascent, reaches_past,
+        segment_content_end, slant_fallbacks, starts_rtl, strikethrough_key, strut_baseline,
+        styled_face, trimmed_line_width, truncated_line_growth, truncated_line_x, underline_key,
     },
     generations::Generations,
 };
@@ -1786,16 +1786,13 @@ impl TextEngine for CoreTextEngine {
         if let Some(last) = cut
             && prepared.ellipsize != EllipsizeMode::Clip
         {
-            let wraps = segment_content_end(&prepared.string, last.start) >= last.end;
-            if wraps && max_width.is_some() {
+            let range = CFRange {
+                location: last.start,
+                length: last.end - last.start,
+            };
+            if max_width.is_some() && !line_ends_at_break(&prepared.string, range) {
                 size.width = width.max(0.0);
-            } else if let Some(line) = prepared.truncate(
-                CFRange {
-                    location: last.start,
-                    length: last.end - last.start,
-                },
-                width,
-            ) {
+            } else if let Some(line) = prepared.truncate(range, width) {
                 size.width = size
                     .width
                     .max(trimmed_line_width(&line) + 1e-4)
