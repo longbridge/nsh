@@ -469,12 +469,16 @@ fn prev_char(s: &str, at: usize) -> usize {
 }
 
 /// Two consecutive characters in these ranges always have a boundary
-/// between them. Leave out combining marks (including U+0483..U+0489)
-/// and Hangul jamo, which can join the character before them.
+/// between them. Include punctuation so it doesn't send both itself and
+/// the preceding letter through the segmenter. Leave out marks such as
+/// U+3099 and U+309A (voicing kana), joiners and Hangul jamo.
 fn plain(c: char) -> bool {
     matches!(c as u32,
-        0..=0x02FF | 0x0370..=0x0482 | 0x048A..=0x052F
-        | 0x3400..=0x9FFF | 0xAC00..=0xD7A3)
+        0..=0x02FF | 0x0370..=0x0482 | 0x048A..=0x052F | 0x0620..=0x064A
+        | 0x1E00..=0x200A | 0x2010..=0x2027 | 0x2030..=0x205F
+        | 0x20A0..=0x20BF | 0x2100..=0x2BFF | 0x3000..=0x3029
+        | 0x3030..=0x3098 | 0x309B..=0x9FFF | 0xAC00..=0xD7A3
+        | 0xFF01..=0xFF9D)
 }
 
 /// True when `c` joins the character before it into one cluster: marks
@@ -491,6 +495,8 @@ fn extends(c: char) -> bool {
 
 /// The end of the cluster (Unicode's extended grapheme cluster) starting at
 /// `at`. A line break's two characters are one each.
+// Keep the fast path in the loops that scan a whole line, including web layout.
+#[inline(always)]
 pub fn next_cluster(s: &str, at: usize) -> usize {
     let rest = &s[at..];
     let mut chars = rest.chars();
@@ -941,13 +947,21 @@ mod tests {
         assert_eq!(word_at("\n", 1), (1, 1));
     }
 
-    // Vowel signs and viramas of the scripts of India, and the vowels and
-    // finals of Hangul written as jamo, join the letter before them.
+    #[test]
+    fn ordinary_prose_stays_on_the_fast_path() {
+        let prose = "你好，世界！「かな」カナ。ｶﾅ “It’s”—العربية";
+        for c in prose.chars() {
+            assert!(plain(c), "{c:?}");
+        }
+    }
+
     #[test]
     fn plain_runs_keep_their_boundaries_next_to_marks_and_joiners() {
         for text in [
             "AzΩβДя中가",
             "a\u{300}б\u{483}中\u{fe00}",
+            "か\u{3099}ハ\u{309a}ｶ\u{ff9e}ﾊ\u{ff9f}。",
+            "中\u{302a}ب\u{64b}،",
             "\u{600}0a",
             "가\u{11a8}나",
             "1\u{fe0f}\u{20e3}👨‍👩‍👧",
@@ -964,6 +978,8 @@ mod tests {
         assert_eq!(word_at(syllable, 3), (0, syllable.len()));
     }
 
+    // Vowel signs and viramas of the scripts of India, and the vowels and
+    // finals of Hangul written as jamo, join the letter before them.
     #[test]
     fn letters_keep_their_vowel_signs_and_finals() {
         let ends = |s: &str| {
