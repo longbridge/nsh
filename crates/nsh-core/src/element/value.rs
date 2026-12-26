@@ -2,7 +2,7 @@
 //! conversion of props, event data, arguments and results from and to JS
 //! values ([`JsValue`]) with their TypeScript types.
 
-use std::{borrow::Borrow, fmt, ops::Deref, sync::Arc};
+use std::{borrow::Borrow, cell::Cell, fmt, ops::Deref, sync::Arc};
 
 use super::js::{JsHost, JsIn, JsKind, JsOwned};
 use crate::{JsonValue, style::Color};
@@ -1007,10 +1007,45 @@ impl JsValue for Vec<u8> {
     }
 }
 
+/// Lists and dictionaries read inside one another at most. A type that
+/// holds itself (a tree's items, a menu's) reads itself once a level, on
+/// the native stack: data nested without end, or holding itself, would
+/// overflow it, which ends the process.
+const MAX_DEPTH: usize = 256;
+
+/// One level of [`MAX_DEPTH`], left when dropped.
+struct Level;
+
+impl Level {
+    fn enter() -> Result<Level, PropError> {
+        DEPTH.with(|depth| {
+            if depth.get() == MAX_DEPTH {
+                return Err(PropError(format!(
+                    "nested more than {MAX_DEPTH} levels deep"
+                )));
+            }
+            depth.set(depth.get() + 1);
+            Ok(Level)
+        })
+    }
+}
+
+impl Drop for Level {
+    fn drop(&mut self) {
+        DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+thread_local! {
+    /// The [`Level`]s entered on this thread.
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
 fn map_from_js<V: JsValue, M: FromIterator<(String, V)>>(value: JsIn<'_>) -> Result<M, PropError> {
     if value.kind() != JsKind::Object {
         return Err(value.expected("an object"));
     }
+    let _level = Level::enter()?;
     value
         .keys()?
         .into_iter()
@@ -1105,6 +1140,7 @@ impl<T: JsValue> JsValue for Vec<T> {
         let len = value
             .array_len()?
             .ok_or_else(|| value.expected("an array"))?;
+        let _level = Level::enter()?;
         // The length is JS's (the host limits what it reads): reserve a
         // bounded amount up front.
         let mut out = Vec::with_capacity(len.min(1024));
@@ -1176,7 +1212,7 @@ impl<A: JsValue, B: JsValue> JsValue for InContext<A, B> {
 
 #[cfg(test)]
 mod tests {
-    use super::{JsIn, JsValue, percent};
+    use super::{JsIn, JsValue, MAX_DEPTH, percent};
     use crate::element::{JsObject, json_host::JsonHost};
 
     #[derive(Debug, PartialEq, JsObject)]
@@ -1251,6 +1287,40 @@ mod tests {
             .unwrap_err()
             .0;
         assert!(error.starts_with("`count`: "), "{error}");
+    }
+
+    #[derive(Debug, JsObject)]
+    struct Nested {
+        #[prop(default)]
+        children: Vec<Nested>,
+        #[prop(default)]
+        named: std::collections::BTreeMap<String, Nested>,
+    }
+
+    #[test]
+    fn values_that_hold_themselves_are_read_to_a_depth() {
+        let host = JsonHost::default();
+        let read = |levels: usize, named: bool| {
+            let mut json = serde_json::json!({});
+            for _ in 0..levels {
+                json = if named {
+                    serde_json::json!({ "named": { "a": json } })
+                } else {
+                    serde_json::json!({ "children": [json] })
+                };
+            }
+            Nested::from_js(JsIn::new(&host, host.value(json)))
+        };
+        for named in [false, true] {
+            assert!(read(MAX_DEPTH, named).is_ok());
+            let error = read(MAX_DEPTH + 1, named).unwrap_err().0;
+            assert!(
+                error.ends_with("nested more than 256 levels deep"),
+                "{error}"
+            );
+            // A read that failed leaves no level behind.
+            assert!(read(MAX_DEPTH, named).is_ok());
+        }
     }
 
     /// Fields of one `Option` type in a row are read and written in a
