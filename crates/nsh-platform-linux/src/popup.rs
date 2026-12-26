@@ -104,7 +104,7 @@ thread_local! {
     static SHADOWS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
     /// The root views of this thread waiting for their windows to show
     /// ([`Waiting`]), whose drawing [`mark_frame`] follows.
-    static PROOFS: RefCell<Vec<Proof>> = const { RefCell::new(Vec::new()) };
+    static PROOFS: RefCell<Vec<Rc<Proof>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A surface's overlays shown beyond their windows.
@@ -133,10 +133,15 @@ struct Waiting {
 
 /// How far a window is to a frame the compositor answered: GDK draws no
 /// window again before the compositor took its last frame (`wl_surface.frame`),
-/// so one drawn twice shows.
+/// so one drawn twice shows. But at the same size: sway takes a hidden
+/// window's frame at once as it resizes the window.
 struct Proof {
     root: glib::WeakRef<NshView>,
-    drawn: Rc<Cell<u32>>,
+    /// The frames drawn since the wait began.
+    drawn: Cell<u32>,
+    /// Those since the last that proves nothing, and their size.
+    same: Cell<u32>,
+    size: Cell<(i32, i32)>,
 }
 
 impl Popups {
@@ -218,21 +223,20 @@ fn wait(surface: &Rc<Surface>, root: &NshView, mapped: bool) {
     };
     surface.popups.forget(root);
     // X11 has no such answer to wait for: a frame drawn is enough there.
-    let drawn = root.display().backend().is_wayland().then(|| {
-        let drawn = Rc::new(Cell::new(0));
-        PROOFS.with_borrow_mut(|p| {
-            p.push(Proof {
-                root: root.downgrade(),
-                drawn: drawn.clone(),
-            });
+    let proof = root.display().backend().is_wayland().then(|| {
+        let proof = Rc::new(Proof {
+            root: root.downgrade(),
+            drawn: Cell::new(0),
+            same: Cell::new(0),
+            size: Cell::new((0, 0)),
         });
-        drawn
+        PROOFS.with_borrow_mut(|p| p.push(proof.clone()));
+        proof
     });
     // Mapped during a frame (a batch taken before the paint), that one
     // still ends, with nothing drawn for the window as mapped now.
     let mapped_in = mapped.then(|| clock.frame_counter());
-    // The frames drawn before the first that counts, and the last seen.
-    let (before, seen) = (Cell::new(0), Cell::new(0));
+    let seen = Cell::new(0);
     let (weak, view) = (Rc::downgrade(surface), root.downgrade());
     let handler = clock.connect_after_paint(move |clock| {
         let (Some(surface), Some(root)) = (weak.upgrade(), view.upgrade()) else {
@@ -244,25 +248,24 @@ fn wait(surface: &Rc<Surface>, root: &NshView, mapped: bool) {
             .and_then(|n| n.surface())
             .is_some_and(|s| s.is_mapped());
         if Some(clock.frame_counter()) == mapped_in || !configured {
-            if let Some(drawn) = &drawn {
-                before.set(drawn.get());
-                seen.set(drawn.get());
+            if let Some(proof) = &proof {
+                proof.same.set(0);
             }
             root.queue_draw();
             return;
         }
-        if let Some(drawn) = &drawn {
-            let n = drawn.get();
-            if n < before.get() + 2 {
+        if let Some(proof) = &proof {
+            let drawn = proof.drawn.get();
+            if proof.same.get() < 2 {
                 // Once a frame: a window that does not show draws none,
                 // though its clock may tick for its popups.
-                if seen.replace(n) != n {
+                if seen.replace(drawn) != drawn {
                     root.queue_draw();
                 }
                 return;
             }
             // Takes the dot off ([`mark_frame`]).
-            if n % 2 == 1 {
+            if drawn % 2 == 1 {
                 root.queue_draw();
             }
         }
@@ -285,16 +288,44 @@ fn wait(surface: &Rc<Surface>, root: &NshView, mapped: bool) {
 /// the next one without an answer: a dot of the least alpha GTK draws, on in
 /// every other frame, is a change.
 pub(crate) fn mark_frame(root: &NshView, snapshot: &gtk::Snapshot) {
-    let drawn = PROOFS.with_borrow(|p| {
-        let proof = p.iter().find(|p| p.root.upgrade().as_ref() == Some(root))?;
-        Some(proof.drawn.replace(proof.drawn.get() + 1))
+    let proof = PROOFS.with_borrow(|p| {
+        p.iter()
+            .find(|p| p.root.upgrade().as_ref() == Some(root))
+            .cloned()
     });
-    if drawn.is_some_and(|n| n % 2 == 0) {
+    let Some(proof) = proof else {
+        return;
+    };
+    let size = root
+        .native()
+        .and_then(|n| n.surface())
+        .map(|s| (s.width(), s.height()))
+        .unwrap_or_default();
+    if proof.size.replace(size) != size {
+        proof.same.set(0);
+    }
+    proof.same.set(proof.same.get() + 1);
+    let drawn = proof.drawn.replace(proof.drawn.get() + 1);
+    if drawn % 2 == 0 {
         snapshot.append_color(
             &gdk::RGBA::new(0.0, 0.0, 0.0, 1.0 / 255.0),
             &graphene::Rect::new(0.0, 0.0, 1.0, 1.0),
         );
     }
+}
+
+/// Runs `draw`, which draws the root views for a picture and not into their
+/// windows: no frame of a wait ([`mark_frame`]).
+#[cfg(feature = "dev")]
+pub(crate) fn draw_aside(draw: impl FnOnce()) {
+    let proofs = PROOFS.take();
+    draw();
+    // GTK keeps what was drawn for the window's next frame, which would
+    // then count as none.
+    for root in proofs.iter().filter_map(|p| p.root.upgrade()) {
+        root.queue_draw();
+    }
+    PROOFS.set(proofs);
 }
 
 /// The open popups of `root`'s overlays.
@@ -1378,7 +1409,7 @@ mod tests {
         }
         // What `open` opens in a window sent to the scratchpad. The window
         // comes back by itself, so a blocked `open` returns too, late.
-        fn step(name: &str, open: impl FnOnce() -> gtk::Popover) {
+        fn step(name: &str, width: u32, open: impl FnOnce() -> gtk::Popover) {
             sway("[title=nsh-popup] move scratchpad");
             settle(300);
             let back = std::thread::spawn(|| {
@@ -1388,6 +1419,11 @@ mod tests {
             let started = std::time::Instant::now();
             let popover = open();
             settle(500);
+            // sway takes the hidden window's frame with each new size.
+            for width in [width, width + 10] {
+                sway(&format!("[title=nsh-popup] resize set {width} 430"));
+                settle(200);
+            }
             let waited = started.elapsed().as_millis() < 1500 && !popover.get_visible();
             back.join().expect("the window comes back");
             let shown = wait_until(|| popover.is_mapped());
@@ -1410,12 +1446,12 @@ mod tests {
             let popup = popups_of(&surface.root).pop().expect("the popup");
             popup.popover.clone()
         };
-        step("first", overlay);
+        step("first", 520, overlay);
         close(&surface, &popups_of(&surface.root)[0]);
         // The window keeps its size now, with nothing new to draw.
-        step("again", overlay);
+        step("again", 540, overlay);
         close(&surface, &popups_of(&surface.root)[0]);
-        step("menu", || {
+        step("menu", 560, || {
             let menu = gtk::Popover::new();
             menu.set_child(Some(&gtk::Label::new(Some("Copy"))));
             menu.set_parent(&surface.root);
