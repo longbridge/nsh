@@ -119,6 +119,9 @@ pub struct UpdatePrompt {
     /// Whether the user chose to download and install updates
     /// automatically.
     pub automatic: bool,
+    /// The update itself, when the app can install it: what the prompt
+    /// downloads and installs, also once a later check found another.
+    pub(super) update: Option<Rc<native::Pending>>,
     sys: System,
     url: String,
 }
@@ -149,29 +152,32 @@ impl UpdatePrompt {
         let progress = Box::new(move |p: UpdateProgress| {
             on_progress(p.received as u64, p.total.map(|t| t as u64))
         });
-        self.updating(native::download(self.sys.clone(), Some(progress), None))
+        self.updating(move |sys, update| native::download_held(sys, update, Some(progress)))
     }
 
     /// Installs the downloaded update and restarts the app into it.
     pub fn install_and_restart(&self) -> impl Future<Output = Result<(), String>> + 'static {
-        self.updating(native::install(self.sys.clone()))
+        self.updating(|sys, update| native::install(sys, Some(update)))
     }
 
     /// Installs the downloaded update as the app quits.
     pub fn install_on_quit(&self) -> impl Future<Output = Result<(), String>> + 'static {
-        self.updating(native::install_on_quit(self.sys.clone()))
+        self.updating(|sys, update| native::install_on_quit(sys, Some(update)))
     }
 
-    /// Runs `work`, the prompt known meanwhile as the one that updates
-    /// ([`Prompts::updating`]).
-    fn updating(
+    /// Runs `work` on the prompt's update, the prompt known meanwhile as the
+    /// one that updates ([`Prompts::updating`]).
+    fn updating<F: Future<Output = Result<(), JsError>>>(
         &self,
-        work: impl Future<Output = Result<(), JsError>> + 'static,
+        work: impl FnOnce(System, Rc<native::Pending>) -> F + 'static,
     ) -> impl Future<Output = Result<(), String>> + 'static {
         let prompt = self.clone();
         async move {
+            let sys = prompt.sys.clone();
+            let update = prompt.update.clone();
+            let update = update.ok_or_else(|| message(super::unavailable()))?;
             let _updating = Updating::begin(prompt);
-            work.await.map_err(message)
+            work(sys, update).await.map_err(message)
         }
     }
 
@@ -384,6 +390,8 @@ pub(super) async fn run(sys: System, prompts: Rc<Prompts>, options: UpdatePrompt
             return;
         }
     };
+    // Before anything waits: the next check replaces it.
+    let found = native::found(&sys);
     let AppUpdate {
         version,
         notes,
@@ -397,8 +405,9 @@ pub(super) async fn run(sys: System, prompts: Rc<Prompts>, options: UpdatePrompt
         Next::Nothing => return,
         Next::InstallOnQuit => {
             let installed = async {
-                native::download(sys.clone(), None, None).await?;
-                native::install_on_quit(sys.clone()).await
+                let update = found.ok_or_else(super::unavailable)?;
+                native::download_held(sys.clone(), update.clone(), None).await?;
+                native::install_on_quit(sys, Some(update)).await
             };
             match installed.await {
                 Ok(()) => log::info!("updater: version {version} installs as the app quits"),
@@ -415,6 +424,7 @@ pub(super) async fn run(sys: System, prompts: Rc<Prompts>, options: UpdatePrompt
         notes,
         can_install,
         automatic: preferences.automatic,
+        update: found,
         sys,
         url,
     };
