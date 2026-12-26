@@ -609,9 +609,12 @@ impl Perform for State {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        if let [b"0" | b"2", title, ..] = params {
+        // The parser splits at every `;`: those of the title are its own.
+        if let [b"0" | b"2", title @ ..] = params
+            && !title.is_empty()
+        {
             self.events.push(TerminalEmulatorEvent::Title(
-                String::from_utf8_lossy(title).into_owned(),
+                String::from_utf8_lossy(&title.join(&b';')).into_owned(),
             ));
         }
     }
@@ -1129,6 +1132,19 @@ mod tests {
                 TerminalEmulatorEvent::Title("hi".into()),
                 TerminalEmulatorEvent::Reply(b"\x1b[1;3R".to_vec()),
                 TerminalEmulatorEvent::Bell,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_title_keeps_its_semicolons() {
+        let mut t = term(5, 2);
+        t.feed(b"\x1b]0;make; ./run\x07\x1b]2;a;;b;\x1b\\");
+        assert_eq!(
+            t.take_events(),
+            [
+                TerminalEmulatorEvent::Title("make; ./run".into()),
+                TerminalEmulatorEvent::Title("a;;b;".into()),
             ]
         );
     }
