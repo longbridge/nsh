@@ -1105,10 +1105,12 @@ fn cluster_count(text: &str) -> usize {
 
 /// Advances one cluster from `pos` in `s`, returning `(next_byte, first_char, utf16_len)`.
 ///
-/// Nothing below U+0300 (UTF-8 lead byte `< 0xCC`) joins the character before
-/// it, unless that one [`prepends`]: such a character is a cluster of its
-/// own, which plain ASCII and standalone BMP/CJK runs find without
-/// [`next_cluster`].
+/// Before a character below U+0300 (UTF-8 lead byte `< 0xCC`) a character is
+/// a cluster of its own unless it [`prepends`], which plain ASCII and
+/// standalone BMP/CJK runs find without [`next_cluster`].
+///
+/// One cluster ends early: a sign that prepends stays apart from a space, an
+/// attachment or a CJK character, which are atoms of their own.
 #[inline]
 fn step_cluster(s: &str, pos: usize) -> Option<(usize, char, u32)> {
     let bytes = s.as_bytes();
@@ -1136,11 +1138,28 @@ fn step_cluster(s: &str, pos: usize) -> Option<(usize, char, u32)> {
 #[inline(never)]
 fn step_joined(s: &str, pos: usize, first_end: usize, c: char) -> (usize, u32) {
     let next = next_cluster(s, pos);
-    let mut len = c.len_utf16();
-    if next > first_end {
-        len += s[first_end..next].chars().map(char::len_utf16).sum::<usize>();
+    let len = c.len_utf16() as u32;
+    if next <= first_end {
+        return (first_end, len);
     }
-    (next, len as u32)
+    let after = &s[first_end..next];
+    if prepends(c) && after.starts_with(is_apart) {
+        return (first_end, len);
+    }
+    (
+        next,
+        len + after.chars().map(char::len_utf16).sum::<usize>() as u32,
+    )
+}
+
+/// Whether `c` is an atom of its own even after a sign that [`prepends`]: a
+/// space, an attachment or a CJK character, other than a mark.
+fn is_apart(c: char) -> bool {
+    match c {
+        ' ' | '\t' | OBJECT => true,
+        '\u{302A}'..='\u{302F}' | '\u{3099}' | '\u{309A}' | '\u{FF9E}' | '\u{FF9F}' => false,
+        _ => wrap::is_cjk(c),
+    }
 }
 
 /// Whether `c` joins even an ASCII digit after it: the number signs of
@@ -1148,7 +1167,8 @@ fn step_joined(s: &str, pos: usize, first_end: usize, c: char) -> (usize, u32) {
 #[inline]
 fn prepends(c: char) -> bool {
     matches!(c as u32,
-        0x0600..=0x0605 | 0x06DD | 0x070F | 0x0890..=0x0D4E | 0x11000..=0x11FFF)
+        0x0600..=0x0605 | 0x06DD | 0x070F | 0x0890 | 0x0891 | 0x08E2 | 0x0D4E
+            | 0x11000..=0x11FFF)
 }
 
 /// The end of the paragraph atom `from` is in: its break, or the end.
@@ -2935,6 +2955,19 @@ mod step_tests {
                 }
                 assert_eq!(at, s.len());
             }
+        }
+    }
+
+    #[test]
+    fn a_sign_before_a_digit_leaves_spaces_attachments_and_cjk_apart() {
+        for (s, end) in [
+            ("\u{6DD}1", 3),
+            ("\u{6DD} b", 2),
+            ("\u{6DD}\u{FFFC}", 2),
+            ("\u{6DD}中", 2),
+            ("\u{6DD}\u{3099}", 5),
+        ] {
+            assert_eq!(step_cluster(s, 0).map(|step| step.0), Some(end), "{s:?}");
         }
     }
 }
