@@ -3047,8 +3047,8 @@ struct Shadowed {
     all: Edges,
     /// The bounds of its glyphs, a point or two wider for their edges'
     /// antialiasing, and at whole points: a clip at a part of one would move
-    /// the shadow by it.
-    glyphs: Edges,
+    /// the shadow by it. Asked once something cuts them.
+    glyphs: OnceCell<Edges>,
     /// The last cut through the glyphs, and the node with it.
     last: RefCell<Option<(Edges, gsk::RenderNode)>>,
 }
@@ -3064,18 +3064,9 @@ fn draw_shadowed(
     cut: Edges,
 ) {
     let Shadowed { all, glyphs, last } = &**drawn.shadowed.get_or_init(|| {
-        let glyphs = node
-            .downcast_ref::<gsk::ShadowNode>()
-            .map_or_else(|| node.clone(), |shadow| shadow.child());
-        let [x0, y0, x1, y1] = edges(&glyphs.bounds());
         Box::new(Shadowed {
             all: edges(&node.bounds()),
-            glyphs: [
-                (x0 - 1.0).floor(),
-                (y0 - 1.0).floor(),
-                (x1 + 1.0).ceil(),
-                (y1 + 1.0).ceil(),
-            ],
+            glyphs: OnceCell::new(),
             last: RefCell::new(None),
         })
     });
@@ -3085,6 +3076,15 @@ fn draw_shadowed(
     let Some(shadowed) = node.downcast_ref::<gsk::ShadowNode>() else {
         return append(snapshot, state, node);
     };
+    let glyphs = glyphs.get_or_init(|| {
+        let [x0, y0, x1, y1] = edges(&shadowed.child().bounds());
+        [
+            (x0 - 1.0).floor(),
+            (y0 - 1.0).floor(),
+            (x1 + 1.0).ceil(),
+            (y1 + 1.0).ceil(),
+        ]
+    });
     // Only the edges that hide about a point of the glyphs or more: a view its
     // text's size cuts nothing, and may grow without a new node.
     let hides = [
