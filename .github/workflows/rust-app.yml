@@ -116,8 +116,9 @@ jobs:
         run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y libgtk-4-dev
       - name: Setup Rust
         if: runner.environment == 'github-hosted'
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
       # The self-hosted runners are shared: install the toolchain without
       # making it the machine's default (RUSTUP_TOOLCHAIN picks it).
@@ -187,8 +188,9 @@ jobs:
       # whose native entry (`cargo run`) uses GTK 4 on Linux.
       - name: Install clang, LLVM, GTK 4, WebKitGTK and GStreamer
         run: (grep -rls packages.microsoft.com /etc/apt/sources.list.d || true) | xargs -r sudo rm -f && sudo apt-get update && sudo apt-get install -y clang llvm libclang-dev libgtk-4-dev libwebkitgtk-6.0-dev
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown, wasm32-wasip1
       # The script of the page `nsh package --target web` writes.
       - name: Test the packaged page's script
