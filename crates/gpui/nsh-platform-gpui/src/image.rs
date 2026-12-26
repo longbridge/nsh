@@ -264,6 +264,10 @@ fn animation(
     }))
 }
 
+/// The most a still image takes decoded: over a photo of 200 megapixels. A
+/// file tells its size in a few bytes, and the decoder makes all of it.
+const MAX_STILL_BYTES: u64 = 1 << 30;
+
 /// Decodes a still image (any format the `image` crate reads), turned
 /// upright as its EXIF orientation says, its longest side at most
 /// `longest` pixels (0: its own).
@@ -274,6 +278,10 @@ fn decode_still(bytes: &[u8], longest: u32) -> Result<Pixels, String> {
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let mut decoder = reader.into_decoder().map_err(error)?;
+    if decoder.total_bytes() > MAX_STILL_BYTES {
+        let (w, h) = decoder.dimensions();
+        return Err(format!("an image of {w} × {h} pixels is too large"));
+    }
     let orientation = decoder.orientation().ok();
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(error)?;
     if let Some(orientation) = orientation {
@@ -2251,6 +2259,16 @@ mod tests {
             &[0, 0, 255, 255, 255, 0, 0, 128]
         );
         assert!(from_rgba((2, 2, &rgba)).is_err());
+    }
+
+    #[test]
+    fn a_canvas_too_large_is_refused_before_it_is_made() {
+        // A GIF of one 1 × 1 frame that says it is 65535 a side: 16 GiB.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend([255, 255, 255, 255, 0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        gif.extend([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b]);
+        let error = decoded(&gif, 64).err().unwrap();
+        assert!(error.contains("is too large"), "{error}");
     }
 
     #[test]

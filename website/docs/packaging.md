@@ -1563,9 +1563,9 @@ launcher's visual effects. Keep the artwork within the central circle of 66dp: a
 }
 ```
 
-- `foreground`: a square PNG with a transparent background, ideally 432×432 or larger.
-- `background`: a color (`"#rrggbb"`, `"#rrggbbaa"`) or a square PNG.
-- `monochrome` (optional): the artwork in one color on transparent, which Android 13 and later tint for themed icons.
+- `foreground`: an SVG, or a square PNG ideally 432×432 or larger, with a transparent background.
+- `background`: a color (`"#rrggbb"`, `"#rrggbbaa"`), or a square SVG or PNG.
+- `monochrome` (optional): an SVG or a square PNG, the artwork in one color on transparent, which Android 13 and later tint for themed icons.
 
 Only `icon.android` takes this form.
 
