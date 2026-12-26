@@ -6181,7 +6181,7 @@ tap id:reveal
 expect ⋯ 16
 expect Scrolled: 760 900
 expect line 41
-# b.txt's line 22 is row 15 of 17 (300): its bottom at the viewport's.
+# Line 22 of "b.txt " is row 15 of 17 (300), aligned to the viewport bottom.
 tap id:reveal-patch
 expect Patch scrolled: 220
 expect b22
