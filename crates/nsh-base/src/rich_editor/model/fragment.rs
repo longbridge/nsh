@@ -350,7 +350,8 @@ impl Fragment {
         Fragment::from_joined(content)
     }
 
-    /// The part between `from` and `to`, cutting nodes that cross them.
+    /// The part between `from` and `to`, cutting nodes that cross them. A
+    /// text cut down to half a surrogate pair is left out.
     pub fn cut(&self, from: usize, to: usize) -> Fragment {
         let to = to.min(self.size);
         if from == 0 && to == self.size {
@@ -367,7 +368,13 @@ impl Fragment {
                 if end > from {
                     let child = if pos < from || end > to {
                         if child.is_text() {
-                            child.cut(from.saturating_sub(pos), child.node_size().min(to - pos))
+                            let text = child
+                                .cut(from.saturating_sub(pos), child.node_size().min(to - pos));
+                            if text.node_size() == 0 {
+                                pos = end;
+                                continue;
+                            }
+                            text
                         } else {
                             child.cut(
                                 from.saturating_sub(pos + 1),
@@ -575,6 +582,20 @@ mod tests {
         assert_eq!(f.cut(0, 14), f);
         assert_eq!(f.text_between(0, 14, Some("\n"), None), "hello\nworld");
         assert_eq!(f.text_between(3, 10, Some("|"), None), "llo|wo");
+    }
+
+    #[test]
+    fn a_cut_inside_a_surrogate_pair_leaves_no_empty_text() {
+        let s = schema();
+        let d = p(&s, vec![t(&s, "😀")]);
+        // The half that ends the cut goes, the one that starts it stays whole.
+        for (from, to, text) in [(0, 1, ""), (1, 2, "😀")] {
+            let cut = d.cut(from, to);
+            assert_eq!(cut.child_count(), usize::from(!text.is_empty()));
+            assert_eq!(cut.text_content(), text);
+            assert!(cut.check().is_ok(), "{from}..{to}");
+        }
+        assert_eq!(p(&s, vec![t(&s, "a😀b")]).cut(0, 2).text_content(), "a");
     }
 
     /// The original linear `find_index`, the reference for the indexed one.
