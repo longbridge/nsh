@@ -581,8 +581,8 @@ The input decides at once, from the prop, because the system asks it on the spot
 
 The event then comes before anything is inserted, so the app can allow the paste, cancel it or rewrite it. The
 ref's `insertText` (Rust `insert_text`) puts the text it allows in place of the selection as the user's edit:
-`maxLength` and the line rules apply, `onChange` reports it, and on Linux, Windows and the web it is one step of the input's
-undo history, so Ctrl+Z takes it out again. A new `value` replaces the text instead.
+`maxLength` and the line rules apply, `onChange` reports it, and on macOS, Linux, Windows, Android and the web it is one step
+of the input's undo history, so one undo takes it out again. A new `value` replaces the text instead.
 
 On macOS, an input that lost the focus takes the text too, over the selection it had, and stays unfocused. A menu or a
 button can therefore insert into the field the user was editing. A single-line input keeps an undo history only while
