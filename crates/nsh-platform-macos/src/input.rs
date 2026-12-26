@@ -1794,6 +1794,12 @@ pub(crate) fn is_key_stop(view: &NshView) -> bool {
             return false;
         }
     }
+    reachable_by_keys(view)
+}
+
+/// Whether the keyboard focus may go to `view`: it is shown
+/// ([`NshView::seen_by_keys`]) and the pointer could reach it.
+fn reachable_by_keys(view: &NshView) -> bool {
     view.can_target() && !view.ns().isHiddenOrHasHiddenAncestor() && view.seen_by_keys()
 }
 
@@ -1835,14 +1841,62 @@ fn focus_control_with(surface: &Surface, view: &NshView, reveal: bool) {
     let Some(window) = view.key_window() else {
         return;
     };
-    // A field that edits keeps the focus while a click is handled (the
-    // view refuses it then): the window takes it first, as `blur()` does.
-    if crate::text_input::editing_in(&root_in(surface, &window)) {
-        crate::popup::make_first_responder(&window, None);
-    }
     let before = IN_PLACE.replace(!reveal);
-    crate::popup::make_first_responder(&window, Some(view.ns()));
+    hand_focus(surface, &window, view.ns());
     IN_PLACE.set(before);
+}
+
+/// Makes `to` the first responder of `window`. A field that edits keeps the
+/// focus while a click is handled (the view refuses it then): the window
+/// takes it first, as `blur()` does.
+fn hand_focus(surface: &Surface, window: &objc2_app_kit::NSWindow, to: &objc2_app_kit::NSView) {
+    if crate::text_input::editing_in(&root_in(surface, window)) {
+        crate::popup::make_first_responder(window, None);
+    }
+    crate::popup::make_first_responder(window, Some(to));
+}
+
+/// `focus()` on a web view: its page (`page`, the `WKWebView` in `view`)
+/// gets the keyboard, as a click into it gives it, and WebKit puts the
+/// caret back where the page had it. A web view needs no `focusable` for
+/// that; `focusable={false}` and `disabled` keep the focus out, as on
+/// Windows. A window under a modal dialog keeps the focus it has.
+pub(crate) fn focus_page(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    page: &objc2_app_kit::NSView,
+    reveal: bool,
+) {
+    if !view.state().props().focus_stop(true) || !reachable_by_keys(view) {
+        return;
+    }
+    let Some(window) = view.key_window() else {
+        return;
+    };
+    if crate::native::focused_web(surface, &window) == Some(view.id())
+        || crate::window::is_blocked(surface, Some(&root_in(surface, &window)))
+    {
+        return;
+    }
+    if is_key_stop(view) {
+        // A `focusable` web view is a stop of its own: it has NSH's focus
+        // (`focus:`, `onFocus`) while its page has the keyboard. AppKit may
+        // have moved that on by itself (a click into a field): the blur of
+        // a focus it had before comes first.
+        let now = crate::popup::focus_window(&window)
+            .firstResponder()
+            .and_then(|r| r.downcast::<objc2_app_kit::NSView>().ok());
+        crate::native::focus_moved(now.as_deref());
+        focus_control_with(surface, view, reveal);
+        if has_key_focus(view) {
+            crate::native::hand_to_page(surface, view, &window, page);
+        }
+        return;
+    }
+    hand_focus(surface, &window, page);
+    if reveal {
+        crate::scroll::reveal(surface, view);
+    }
 }
 
 /// `blur()` on a view that is not an input and has the keyboard focus

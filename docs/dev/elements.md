@@ -419,7 +419,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   headless driver moves its focus (`focus_calls`); on a view that is not a stop it does nothing. A `blur()` takes the
   focus off its own view only: on a view without the focus it leaves an input editing elsewhere alone; only the
   root's (`dismiss_keyboard`) ends any editing. On macOS a web view has the focus while its page does
-  (`native::focused_web`), so its `blur()` takes the keyboard back from the page. Linux grabs the
+  (`native::focused_web`), so its `blur()` takes the keyboard back from the page, and its `focus()` makes the
+  `WKWebView` the first responder (`input::focus_page`; `focusable={false}` keeps it out): one asked for before the
+  `WKWebView` is made waits for it, unless a later `focus()`, `blur()` or `dismiss_keyboard`, or the user, moves the focus first (`native::WaitingFocus`). Linux grabs the
   stop's widget (`key_focus::focus`), Android requests the native focus on a managed stop
   (`Mounter.focusManaged`, focusable in touch mode for that session), and keeps a request for a view not shown yet (a
   page in the batch that pushes it or under its transition shader, a dialog's content before its window shows) until

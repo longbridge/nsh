@@ -421,6 +421,8 @@ pub fn sign_in() -> impl IntoElement {
 
 在 macOS、Web 和 Android 上，可按压视图的 ref 的 `focus()` 和 `blur()` 也会像 Tab 一样移动键盘焦点（[键盘焦点](../elements/index.md#键盘焦点)）；在 Android 上，该视图在这次焦点期间可在触摸模式下获得焦点，默认按钮失去焦点后又恢复为触摸中性。
 
+在 macOS 和 Windows 上，对 [`WebView`](./web-view-and-video.md) 的 ref 调用 `focus()` 会把键盘交给其中的页面，用户可以接着页面光标处继续输入（例如页面上方的应用对话框关闭之后）；`blur()` 再把键盘收回。
+
 Rust 中的 `dismiss_keyboard()` 和 TSX 中 `nsh` 的 `Keyboard.dismiss()` 让当前拥有焦点的输入框失去焦点：
 
 ```tsx tabs

@@ -423,6 +423,8 @@ An input's ref has:
 
 On macOS, the web and Android, `focus()` and `blur()` on the ref of a view that takes presses move the keyboard focus as Tab does ([keyboard focus](../elements/index.md#keyboard-focus)); on Android the view is focusable in touch mode for that focus session, and a default button is touch-neutral again once it blurs.
 
+On macOS and Windows, `focus()` on a [`WebView`](./web-view-and-video.md)'s ref gives its page the keyboard, and the user types on where the page's caret was (after an app's dialog over the page closes); `blur()` takes it back.
+
 `dismiss_keyboard()` in Rust and `Keyboard.dismiss()` from `nsh` in TSX unfocus whichever input has focus:
 
 ```tsx tabs
